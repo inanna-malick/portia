@@ -285,6 +285,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     );
     assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
     assert_eq!(raw_req.bank, CartridgeBank::Base);
+    assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));
     assert!(raw_req.stop_token_ids.contains(&TOKEN_THINK_CLOSE));
     assert_eq!(
         raw_req.stop_token_ids,
@@ -590,8 +591,10 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         .find(|row| row.boundary == portia_runtime::CaptureBoundary::AfterSelect)
         .expect("direct projection capture on the post-think schedule");
     assert_eq!((column.position, column.target_token_id), (1, 912));
+    let raw_req = mock_fallback.last_raw_req.unwrap();
+    assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));
     assert_eq!(
-        mock_fallback.last_raw_req.unwrap().stop_token_ids,
+        raw_req.stop_token_ids,
         [QWEN3_THINK_CLOSE, QWEN3_IM_END, 151_643]
     );
 }

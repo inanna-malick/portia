@@ -2,8 +2,45 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 import math
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class QwenSamplingVocabulary:
+    """Token rows accepted by the loaded HF tokenizer, before any grammar or stop policy."""
+
+    effective_size: int
+    plain_size: int
+    think_close: int | None
+
+    @classmethod
+    def from_tokenizer(cls, tokenizer: Any) -> QwenSamplingVocabulary:
+        effective = len(tokenizer)
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        plain = backend.get_vocab_size(with_added_tokens=False) if backend is not None else effective
+        close = backend.token_to_id("</think>") if backend is not None else None
+        if not 0 < plain <= effective:
+            raise ValueError(f"Invalid Qwen tokenizer widths: plain={plain}, effective={effective}")
+        return cls(effective, plain, close)
+
+    def mask_logits(self, logits: Any, phase: str | None = None) -> Any:
+        """Intersect a single row or batch with the vocabulary without modifying cached logits."""
+        width = logits.shape[-1]
+        if phase == "ThinkingBody":
+            close = self.think_close
+            if close is None or not self.plain_size <= close < min(width, self.effective_size):
+                raise ValueError("ThinkingBody requires a checkpoint </think> added token in the LM head")
+            masked = logits.clone()
+            masked[..., self.plain_size:] = float("-inf")
+            masked[..., close] = logits[..., close]
+            return masked
+        if self.effective_size >= width:
+            return logits
+        masked = logits.clone()
+        masked[..., self.effective_size:] = float("-inf")
+        return masked
 
 
 def sample_next_token(
@@ -80,4 +117,4 @@ def sample_next_token(
     return int(sampled_t.item())
 
 
-__all__ = ["sample_next_token"]
+__all__ = ["QwenSamplingVocabulary", "sample_next_token"]

@@ -26,6 +26,8 @@
 
 ## Verification
 
+Filesystem tokenizer loads merge the checkpoint's `tokenizer_config.json` decoder before building the grammar trie. Use `TokenizerHarness::from_hf_tokenizer_json_bytes` to check a specific exported backend or the original bytes in isolation.
+
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p lark-bpe-proptest"
 ```

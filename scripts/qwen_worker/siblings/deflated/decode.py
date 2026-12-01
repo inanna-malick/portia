@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 import torch
 
+from worker_common.sampling import QwenSamplingVocabulary
 from .. import deflated as _pkg
 from .request import _SiblingPlan
 
@@ -26,6 +27,7 @@ class _LaneObservations:
 
 
 def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
+    vocabulary = QwenSamplingVocabulary.from_tokenizer(engine.tokenizer)
     saved_rope = engine._read_model_rope_deltas()
     try:
         engine._write_model_rope_deltas(None)
@@ -197,6 +199,7 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                     for s_i in range(eff_stage_a_steps):
                         nxt_tid = _pkg._sample_with_generator(
                             logits_k,
+                            vocabulary=vocabulary,
                             temperature=plan.temperature,
                             top_p=plan.top_p,
                             min_p=plan.min_p,
@@ -334,6 +337,7 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                                 assert lane_cur_logits[idx] is not None
                                 nxt_tid = _pkg._sample_with_generator(
                                     lane_cur_logits[idx],  # type: ignore[arg-type]
+                                    vocabulary=vocabulary,
                                     temperature=plan.temperature,
                                     top_p=plan.top_p,
                                     min_p=plan.min_p,
@@ -401,6 +405,7 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                             for step_b in range(eff_stage_a_steps, plan.max_new_tokens):
                                 nxt_tid = _pkg._sample_with_generator(
                                     logits_k,
+                                    vocabulary=vocabulary,
                                     temperature=plan.temperature,
                                     top_p=plan.top_p,
                                     min_p=plan.min_p,

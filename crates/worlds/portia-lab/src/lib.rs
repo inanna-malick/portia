@@ -74,7 +74,7 @@ pub use nursery_cmd::{
     build_act_trees_for_filter, build_calibration_scenario_bank, build_eval_scenario_bank,
     build_rust_sweep_fixtures, diagnose_failed_scenario_packet, format_scale_band_cli_slug,
     load_scenario_bank_json, parse_nursery_act_filter, parse_nursery_scale_band,
-    rewrite_scenario_branch_tree, rewrite_single_scenario_node, run_oracle_capture_harvest,
+    open_capture_tokenizer, rewrite_scenario_branch_tree, rewrite_single_scenario_node, run_oracle_capture_harvest,
     run_procedural_nursery_tree_sweep, save_verified_scenario_bank_json,
     validate_calibration_payload, validate_rewritten_utterance, verify_scenario_bank_sqlite_h0,
     AbortKind, AncestorWaveSummary, BucketStats, CompactNodeTranscriptTurn, ForensicFailurePacket,

@@ -541,6 +541,7 @@ fn batched_raw_tokens_and_cross_family_falcon_scale_row_a2_custody_parity() {
     for (lane, p_ids) in ragged_prompts.iter().enumerate() {
         let single = worker
             .generate_raw_tokens(GenerateRawTokensRequest {
+                phase: None,
                 slot_id: Some("default".to_owned()),
                 prompt_token_ids: p_ids.clone(),
                 prefix_slot_id: None,

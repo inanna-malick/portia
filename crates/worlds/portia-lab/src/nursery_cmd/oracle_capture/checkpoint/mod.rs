@@ -1,6 +1,9 @@
 //! A completed physical tree is independent of the worker's KV cache. Save its measured rows
 //! and evidence as one immutable directory, then resume in the original tree and row order.
 mod source;
+mod tokenizer;
+pub use tokenizer::open_capture_tokenizer;
+pub(super) use tokenizer::{CaptureTokenizer, TokenizerBinding};
 use super::{
     parallel::HarvesterShard, procedural::ProceduralHarvestWorkUnit, HarvestGeometrySetup,
     OracleCaptureHarvestConfig,
@@ -209,13 +212,12 @@ impl Checkpoints {
 
     /// Keep the original filename on fresh captures. When a previous publication still
     /// points to different bytes, publish the new sidecar under its own immutable name.
-    pub(super) fn sidecar_name(&self) -> Result<String> {
+    pub(super) fn sidecar_name(&self, digest: &str) -> Result<String> {
         let canonical = super::activation_sidecar_name(&self.output)?;
         let path = self.output.with_file_name(&canonical);
         if !self.output.is_file() || !path.exists() {
             return Ok(canonical);
         }
-        let digest = hash_local_file_sha256(&self.pending_sidecar())?.0;
         if hash_local_file_sha256(&path)?.0 == digest {
             return Ok(canonical);
         }
@@ -280,11 +282,11 @@ mod tests {
             width: 0,
         };
         std::fs::write(store.pending_sidecar(), b"old weights")?;
-        let canonical = store.sidecar_name()?;
+        let canonical = store.sidecar_name(&hash_local_file_sha256(&store.pending_sidecar())?.0)?;
         store.publish(&canonical, &canonical)?;
         assert_eq!(canonical, "capture.json.activations.safetensors");
         std::fs::write(store.pending_sidecar(), b"new weights")?;
-        let versioned = store.sidecar_name()?;
+        let versioned = store.sidecar_name(&hash_local_file_sha256(&store.pending_sidecar())?.0)?;
         assert_ne!(canonical, versioned);
         assert_eq!(
             serde_json::from_reader::<_, String>(File::open(&output)?)?,

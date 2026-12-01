@@ -92,6 +92,7 @@ pub(super) fn effective_timeout_for_request(
             DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
         )),
         WorkerRequest::RuntimeMetadata
+        | WorkerRequest::EffectiveTokenizerChunk { .. }
         | WorkerRequest::ResetSession
         | WorkerRequest::ResetTaskState
         | WorkerRequest::Prefill { .. }

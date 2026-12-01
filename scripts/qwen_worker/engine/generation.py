@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from worker_common.sampling import QwenSamplingVocabulary
+
 from .. import engine as _pkg
 from . import Any, PinnedGpuBitmaskBuffer, _KvSlotState
 
@@ -236,10 +238,7 @@ class _TokenGeneration:
         special = set(getattr(self.tokenizer, "all_special_ids", ())) | {ll_tok.eos_token}
         blocked = [tid for tid in special.difference(legal_stop_token_ids) if 0 <= tid < masked.numel()]
         masked[blocked] = float("-inf")
-        stops = {tid: masked[tid].clone() for tid in legal_stop_token_ids if limit <= tid < masked.numel()}
         masked[limit:] = float("-inf")
-        for tid, value in stops.items():
-            masked[tid] = value
         if not self.torch.isfinite(masked).any().item():
             raise self._current_slot().fail_span("llguidance bitmask has no finite legal token before span delimiter")
         return masked
@@ -417,8 +416,10 @@ class _TokenGeneration:
                 masked[t] = logits[t]
             logits = masked
 
+        vocabulary = QwenSamplingVocabulary.from_tokenizer(self.tokenizer)
         next_tid = _pkg.sample_next_token(
-            logits,
+            vocabulary.mask_logits(logits, phase),
+            empty_error="no finite legal token after Qwen vocabulary constraints",
             temperature=temperature,
             top_p=top_p,
             min_p=min_p,

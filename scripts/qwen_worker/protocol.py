@@ -77,12 +77,22 @@ def _sanitize_wire_provenance(engine: Any, raw_prov: dict[str, Any], hello_paylo
     out["model_mismatch_override"] = bool(out["model_mismatch_override"])
     out["cartridge_mounted"] = bool(out["cartridge_mounted"])
     out["actual_model_loaded"] = bool(out["actual_model_loaded"])
+    if "effective_tokenizer_sha256" in raw_prov:
+        out["effective_tokenizer_sha256"] = raw_prov["effective_tokenizer_sha256"]
     compat = raw_prov.get("compatibility_key")
     if isinstance(compat, dict):
         out["compatibility_key"] = compat
     if isinstance(hello_payload, dict):
         out["measured_hello"] = hello_payload
     return out
+
+
+def effective_tokenizer_chunk(data: bytes, offset: int) -> dict[str, Any]:
+    """Return a bounded part of the HF export without assuming a shared filesystem."""
+    if type(offset) is not int or not 0 <= offset < len(data):
+        raise ValueError("invalid effective tokenizer chunk offset")
+    return {"status": "effective_tokenizer_chunk", "total_bytes": len(data),
+            "hex": data[offset:offset + 512 * 1024].hex()}
 
 
 def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict[str, Any]:
@@ -108,6 +118,8 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         raise RuntimeError(
             f"worker_poisoned: {getattr(engine, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
         )
+    if op == "effective_tokenizer_chunk":
+        return effective_tokenizer_chunk(engine.effective_tokenizer_bytes, req["offset"])
     if op == "reload_cartridge":
         return engine.reload_cartridge(
             req.get("cartridge_path"),

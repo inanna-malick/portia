@@ -105,7 +105,8 @@ fn verify_piece(tokenizer: &Tokenizer, id: u32, expected: &str) -> Result<()> {
 
 /// Verify the tokenizer against the effective SQL plan before publishing its readouts.
 pub fn verify_sql_plan_tokenizer(plan: &LoweredSqlCircuitPlan, path: &Path) -> Result<()> {
-    let tokenizer = Tokenizer::from_file(path)
+    let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path)?;
+    let tokenizer = Tokenizer::from_bytes(bytes)
         .map_err(|e| anyhow!("loading SQL plan tokenizer {}: {e}", path.display()))?;
     let verify_id = |id: TokenId| -> Result<()> {
         let piece = authored_piece(id)

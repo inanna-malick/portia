@@ -178,6 +178,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         )
         del pre_hello
         resolved_family = measured_hello["canonical_model_family"]
+        self.effective_tokenizer_bytes = self.tokenizer.backend_tokenizer.to_str().encode("utf-8")
         self.runtime_provenance = {
             "requested_model": requested_model,
             "resolved_model_family": resolved_family,
@@ -188,6 +189,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "cartridge_mounted": bool(self.cartridges or self.permanent_static_layers),
             "actual_model_loaded": True,
             "checkpoint_revision": loaded_revision,
+            "effective_tokenizer_sha256": hashlib.sha256(self.effective_tokenizer_bytes).hexdigest(),
             "resolved_model_path": str(resolved),
             "device": str(self.device),
             "dtype": str(self.load_dtype),

@@ -55,6 +55,7 @@ fn infer_cancel_target_for_request(
     let single = |opt: Option<String>| opt.map(|s| HttpCancelTarget::ExactSlots(vec![s]));
     match req {
         WorkerRequest::RuntimeMetadata
+        | WorkerRequest::EffectiveTokenizerChunk { .. }
         | WorkerRequest::ReloadCartridgeBundle { .. }
         | WorkerRequest::ReloadCartridge { .. }
         | WorkerRequest::PageInactiveSlots { .. }

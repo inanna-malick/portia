@@ -89,6 +89,8 @@ class CheckpointWorker:
         raw = (snapshot / "tokenizer.json").read_bytes()
         raw_tokenizer = Tokenizer.from_str(raw.decode())
         backend = self.tokenizer.backend_tokenizer.to_str().encode()
+        self.effective_tokenizer_bytes = backend
+        self.effective_tokenizer_sha256 = sha(backend)
         (self.root / "effective-tokenizer.json").write_bytes(backend)
         added = self.tokenizer.get_added_vocab()
         added_bytes = compact(added)
@@ -96,6 +98,8 @@ class CheckpointWorker:
         config = json.loads((snapshot / "config.json").read_bytes())
         text_config = config.get("text_config", config)
         self.logits_width = int(text_config["vocab_size"])
+        self.capture_width = int(text_config["hidden_size"])
+        self.sampling_vocabulary = QwenSamplingVocabulary.from_tokenizer(self.tokenizer)
         controls = {}
         for word in ["<|im_start|>", "<|im_end|>", "<tool_response>", "<think>", "</think>", " ASK]", "⚖️"]:
             controls[word] = {"raw": raw_tokenizer.encode(word, add_special_tokens=False).ids,
@@ -180,6 +184,7 @@ class CheckpointWorker:
             scores[legal] = 0
         else:
             scores = self.shape_logits
+        scores = self.sampling_vocabulary.mask_logits(scores, phase=req.get("phase"))
         sampler_mask = np.packbits(torch.isfinite(scores).numpy(), bitorder="little").tobytes()
         slot.last_sampler_mask = sampler_mask
         event.update(sampler_mask_sha256=store_blob(self.root / "sampler_masks", ".bin", sampler_mask),
@@ -314,7 +319,12 @@ class CheckpointWorker:
         # are never represented as neural predictions or measurements.
         alternates = self.encode(" No", split=True) + self.encode(" Yes", split=True)
         top = list(dict.fromkeys(top + alternates))
-        layers = {str(i): {"pre_mlp": [0.0], "residual": [0.0]} for i in req.get("capture_layers", [])}
+        layers = {}
+        if req.get("capture_layers"):
+            # Distinct physical prefixes receive distinct deterministic fixture rows.
+            fingerprint = hashlib.sha256(np.asarray(slot.ids, dtype="<u4").tobytes()).digest()
+            row = [int.from_bytes(fingerprint[:3], "big") / (1 << 24)] + [0.0] * (self.capture_width - 1)
+            layers = {str(i): {"pre_mlp": row, "residual": row} for i in req["capture_layers"]}
         event.update(capture_layers=list(layers), fixture_rank_ids=top)
         return {"status": "consumed_token" if op == "consume_token" else "prefilled",
                 "token_ids": ids, "captured_layers": layers, "top_token_ids": top}
@@ -331,11 +341,14 @@ class CheckpointWorker:
                  "decision_index": self.turn_index, "tensor_bank_mounted": False,
                  "reset_kv": req.get("reset_kv", False)}
         try:
+            if op == "effective_tokenizer_chunk":
+                return effective_tokenizer_chunk(self.effective_tokenizer_bytes, req["offset"])
             if op == "runtime_metadata":
                 return {"status": "runtime_metadata", "executable_ready": True,
                         "available_banks": self.cfg["banks"], "provenance": {
                             "requested_model": self.cfg["model"], "cartridge_mounted": False,
                             "actual_model_loaded": False, "checkpoint_revision": self.snapshot.name,
+                            "effective_tokenizer_sha256": self.effective_tokenizer_sha256,
                             "resolved_model_path": str(self.snapshot), "device": "cpu"}}
             if op in ("begin_task", "reset_task_state", "reset_session"):
                 slot.reset_span()
@@ -381,6 +394,8 @@ if __name__ == "__main__":
     from worker_common.utf8_stream import IncrementalUtf8Decoder
     from qwen_worker.engine.generation import _TokenGeneration
     from qwen_worker.kv_slot import _KvSlotState
+    from qwen_worker.protocol import effective_tokenizer_chunk
+    from worker_common.sampling import QwenSamplingVocabulary
 
     class CpuMaskEngine(_TokenGeneration):
         def __init__(self, tokenizer, ll_tokenizer):

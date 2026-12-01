@@ -84,12 +84,12 @@ pub fn verify_qwen3_tool_and_stop_tokens(
     layout: &ResolvedCheckpointLayout,
 ) -> Result<QwenToolTokenWitness, V2CompilerError> {
     let tok_path = checkpoint_dir.join("tokenizer.json");
-    let raw = std::fs::read_to_string(&tok_path).map_err(|e| V2CompilerError::InvalidConfig {
+    let raw = safetensors_surgeon::read_checkpoint_tokenizer(&tok_path).map_err(|e| V2CompilerError::InvalidConfig {
         context: "verify_qwen3_tool_and_stop_tokens",
         reason: format!("failed to read {}: {e}", tok_path.display()),
     })?;
     let doc: Value =
-        serde_json::from_str(&raw).map_err(|e| V2CompilerError::InvalidConfig {
+        serde_json::from_slice(&raw).map_err(|e| V2CompilerError::InvalidConfig {
             context: "verify_qwen3_tool_and_stop_tokens",
             reason: format!("invalid JSON in {}: {e}", tok_path.display()),
         })?;
