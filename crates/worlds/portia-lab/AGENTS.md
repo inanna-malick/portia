@@ -64,3 +64,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-lab"
 Nursery oracle capture builds typed SQL scale plans via `portia_sql::recipes` before serializing the capture. Compile those captures with the same SQL plan validator as the CLI.
 
 Opt-in capture shrinking emits a measured one-cover fail/pass boundary for each eligible failing isobar arm. Both endpoints replay the original prompt, SQL and warrant on the disposable worker. Missing rankings cannot certify either endpoint.
+
+For SQL harvest with a measured installed rail, `--receiver-rails REGISTRATION` imports a `portia-sql-receiver-rails-v1` document. Its `receivers` map keys are full scoped clipboard or MarginAssist leaf names. Each value has `request` and `witness` bindings with relative `path` and raw `sha256`. The witness points to the original consumer safetensors. The harvester verifies checkpoint identity, consumer site and both file digests, then attaches that capture to the output. The input reader lives in `oracle_capture/procedural/rails.rs`.

@@ -50,6 +50,7 @@ pub struct SqlMeasurementLeaf {
     pub scoped: String,
     pub name: String,
     pub mount: MountPolicy,
+    pub consumes_native_rail: bool,
     pub duty: Option<SqlMeasurementDuty>,
 }
 
@@ -141,6 +142,7 @@ impl SqlRecipe {
                             scoped: format!("{path}{name}"),
                             name: name.to_owned(),
                             mount,
+                            consumes_native_rail: matches!(w.organ(), Organ::MarginAssist{..}|Organ::PinIntent{..}),
                             duty: declared.get(name).cloned(),
                         });
                     }

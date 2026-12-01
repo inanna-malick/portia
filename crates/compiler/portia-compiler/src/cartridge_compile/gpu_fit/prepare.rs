@@ -194,6 +194,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    let mut registered_native=native_leaves.clone();
+    registered_native.extend(allocation.allocated_wires.iter().filter(|w|
+        crate::cartridge_compile::category_v2::registered_leaf(source.evidence,w)).map(|w|w.label.clone()));
+    let native_leaves=&registered_native;
     if let Some(receipt) = &profile {
         crate::ir::placement::verify_selected_allocation(receipt, &allocation)?;
     }
@@ -352,7 +356,16 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             } else {
                 let archive=source.evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
                 let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&stage_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
-                for row in rows {
+                for (ordinal,row) in rows.iter().enumerate() {
+                    if let Some(origins)=source.evidence.physical_histories.rows.get(evidence_key) {
+                        ensure!(origins.len()==rows.len(),"native rows and history registration differ in length");
+                        let id=origins[ordinal].context("unregistered native source sample")?;
+                        let origin=source.evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
+                        ensure!(origin.world_id==row.world_id && origin.fold==row.fold && origin.pack==row.pack && origin.role==row.role,"native observation changed its physical supervision");
+                        ensure!(staged.on.iter().chain(&staged.off).map(|r|r.history_index).chain(staged.native.values().flatten().map(|r|r.history_index))
+                            .any(|n| archive.histories[n].same_requested_cursor(origin)), "native physical source was not present in the mounted predecessor pass");
+                        continue;
+                    }
                     let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
                     let id=table.get(row.row).context("native evidence selector exceeds the receiver matrix")?;
                     ensure!(id.world_id==row.world_id && id.pack==row.pack && id.fold==row.fold && id.role==row.role, "{key}: native fit evidence disagrees with measured receiver history");

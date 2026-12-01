@@ -101,3 +101,5 @@ The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its 
 The staged forward planner in `lowering/staged/online/relational.rs` binds both ends of a joint attention fit to the same physical precursor, checkpoint and registered token histories. It checks the staged activation sidecar again during fit preparation.
 
 `export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
+
+Staged native group restoration in `cartridge_compile/category_v2/physical/staged.rs` reopens the predecessor capture for each selected group, reloads the installed native blocks, and retains the original allocated slots.

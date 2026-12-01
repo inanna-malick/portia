@@ -272,7 +272,22 @@ fn source_rows(
         | K::Off(t, l)
         | K::OffResidual(t, l)
         | K::HeadwindGuard(t, l, _) => (t, l),
-        K::Pin(_) | K::NaturalKey(..) | K::BackgroundKey(..) => return Ok(None),
+        K::Pin(port) => {
+            let mut found=BTreeSet::new();
+            for w in &allocation.allocated_wires {
+                if matches!(w.wire.trigger(),TriggerHandle::Locus(l) if l.id()==port.locus) {
+                    if let Some(ids)=evidence.physical_histories.native_cursors.get(&w.label) {
+                        for &i in ids {
+                            evidence.physical_histories.tapes.get(i).ok_or_else(||bad("unregistered native control cursor"))?
+                                .verify_effective_banks(&BTreeSet::new())?;
+                            found.insert(i);
+                        }
+                    }
+                }
+            }
+            return Ok((!found.is_empty()).then(||found.into_iter().collect()));
+        }
+        K::NaturalKey(..) | K::BackgroundKey(..) => return Ok(None),
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -310,6 +325,22 @@ fn source_rows(
         } else {
             leaf.label.as_str()
         };
+        if let Organ::PinIntent{clipboard}=leaf.wire.organ() {
+            if evidence.stages.get(name).is_none() {
+                for slot in &clipboard.slots {
+                    let port=crate::lowering::PinReceiver{group:leaf.coalesce_group_id,port:crate::lowering::PinCapturePort::Read(slot.id),
+                        locus:match slot.read {portia_arch::wire::PulseDriver::SemanticTwinDiode{locus}=>locus,_=>continue},layer};
+                    if let Some(ids)=source_rows(K::Pin(port),stage,allocation,evidence)?{
+                        for i in ids {
+                            let role=evidence.physical_histories.tapes[i].role;
+                            let wanted=matches!(key,K::On(..)|K::Residual(..))==(role==R::Positive);
+                            if wanted && seen.insert(i){out.push(i);}
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let Some(labels) = evidence.stages.get(name) else {
             continue;
         };

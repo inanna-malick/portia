@@ -21,6 +21,23 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", sum.finalize()))
 }
 
+/// Open the recorded physical rail consumer and recover its signed checkpoint layer.
+pub fn receiver_rail_capture_layer(dir:&Path,w:&RailConsumerWitness)->Result<portia_core::LayerIndex>{
+    let name=Path::new(&w.capture_file);
+    ensure!(name.components().count()==1 && matches!(name.components().next(),Some(Component::Normal(_))),"invalid physical rail capture filename");
+    let base=dir.canonicalize()?;
+    let path=base.join(name).canonicalize()?;
+    ensure!(path.starts_with(base) && hash_file(&path)?==w.capture_sha256,"physical rail capture escaped custody or changed");
+    let (_,header)=read_safetensors_header(&path)?;
+    let meta=header.metadata().as_ref().context("missing consumer rail metadata")?;
+    ensure!(meta.get("request_sha256")==Some(&w.request_sha256) &&
+        serde_json::from_str::<Vec<Vec<u32>>>(meta.get("prefixes").context("missing rail prefixes")?)?==w.consumer_prefixes &&
+        serde_json::from_str::<BTreeMap<String,String>>(meta.get("source_files").context("missing rail source")?)?==w.source_files &&
+        serde_json::from_str::<BTreeMap<String,String>>(meta.get("baseline_files").context("missing rail baseline")?)?==w.baseline_files,
+        "rail capture request, source or consumer prefixes differ from witness");
+    Ok(portia_core::LayerIndex::new(meta.get("consumer_layer").context("missing physical rail layer")?.parse()?))
+}
+
 /// Check the native rail producer against the same checkpoint inventory that
 /// attests mounted banks; verified pre-MLP or Delta rows must still come from
 /// their respective consumption site.
