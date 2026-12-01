@@ -67,7 +67,7 @@ class WireTests(unittest.TestCase):
         for post in (False, True):
             model = CpuProbe()
             tokenizer = ByteTokenizer()
-            meta = captured_forks(post)
+            meta = captured_forks(post, extra_refusal=True)
             raw = meta['operational_tape']
             warm = next(d for d in meta['oracle_decisions'] if d['entry'] == 'warm')
             observed = observation_capture(post)['operational_tape']
