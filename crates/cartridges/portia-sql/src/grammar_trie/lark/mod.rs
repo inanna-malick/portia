@@ -9,6 +9,7 @@ pub(in crate::grammar_trie) use dml_builder::assemble_specialized_portable_lark;
 mod keywords_and_idents;
 mod numeric_exprs;
 mod scalar_args;
+mod scoped_rules;
 mod select_scoping;
 
 /// Branches of the SQL grammar. The catalog-only subset is audited in isolation; live SQL
