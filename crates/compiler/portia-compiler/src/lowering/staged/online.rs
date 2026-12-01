@@ -7,6 +7,7 @@ use crate::cartridge_compile::gpu_fit::{
 use crate::error::V2CompilerError;
 use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ, TriggerHandle};
 use crate::wire::WireCartridgeManifestJson;
+use portia_arch::wire::deployment::BankRoutingPlan;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,6 +48,7 @@ pub struct StageForwardRequest<'a> {
     pub pass: StagePass,
     pub mounted_groups: &'a BTreeSet<usize>,
     pub executable_sha256: Option<String>,
+    pub bank_routing_plan: Option<&'a BankRoutingPlan>,
     pub manifest: Option<&'a WireCartridgeManifestJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_native_checkpoint: Option<InstalledNativeStage>,
@@ -100,10 +102,24 @@ impl<'a> StageForwardRequest<'a> {
         mounted_groups: &'a BTreeSet<usize>,
         manifest: Option<&'a WireCartridgeManifestJson>,
         evidence: &FitEvidence,
+        bank_routing_plan: Option<&'a BankRoutingPlan>,
     ) -> Result<Self, V2CompilerError> {
         if manifest.is_some() == mounted_groups.is_empty() {
             return Err(bad(
                 "projected stage mount does not match its registered groups",
+            ));
+        }
+        let banks = super::replay::installed_banks(manifest);
+        if let Some(routing) = bank_routing_plan {
+            routing.validate()?;
+            if !banks.is_subset(&routing.steered_banks) {
+                return Err(bad(
+                    "physical stage mounts a bank outside the registered routing",
+                ));
+            }
+        } else if !banks.is_empty() {
+            return Err(bad(
+                "dynamic stage requires its explicit bank routing policy",
             ));
         }
         let source = &evidence.physical_histories;
@@ -132,6 +148,19 @@ impl<'a> StageForwardRequest<'a> {
                     .tapes
                     .get(row)
                     .ok_or_else(|| bad("online source references absent tape"))?;
+                origin.verify_effective_banks(&BTreeSet::new())?;
+                if bank_routing_plan.is_some_and(|r| {
+                    origin.spans.iter().any(|s| {
+                        !r.steered_banks.contains(&s.requested_bank)
+                            && !r
+                                .declared_base_passthrough_banks
+                                .contains(&s.requested_bank)
+                    })
+                }) {
+                    return Err(bad(
+                        "requested source bank is outside the registered protocol",
+                    ));
+                }
                 let local = *lookup.entry(row).or_insert_with(|| {
                     let x = histories.len();
                     histories.push(origin.clone());
@@ -161,6 +190,7 @@ impl<'a> StageForwardRequest<'a> {
                 .map(|m| m.physical_executable_sha256())
                 .transpose()?,
             manifest,
+            bank_routing_plan,
             installed_native_checkpoint: None,
             histories,
             inputs,
@@ -205,7 +235,25 @@ fn source_rows(
         if !passed && leaf.wire.trigger() != trigger {
             continue;
         }
-        let name = leaf.wire.leaf_name.as_deref().unwrap_or(&leaf.label);
+        let name = if evidence.stages.contains_key(&leaf.label) {
+            leaf.label.as_str()
+        } else if let Some(name) = leaf.wire.leaf_name.as_deref() {
+            if evidence.stages.contains_key(name)
+                && allocation
+                    .allocated_wires
+                    .iter()
+                    .filter(|w| w.wire.leaf_name.as_deref() == Some(name))
+                    .count()
+                    != 1
+            {
+                return Err(bad(format!(
+                    "ambiguous unscoped physical history selector {name}"
+                )));
+            }
+            name
+        } else {
+            leaf.label.as_str()
+        };
         let Some(labels) = evidence.stages.get(name) else {
             continue;
         };
@@ -305,9 +353,18 @@ impl StageForwardRequest<'_> {
             || response.request_sha256 != request_sha256
             || response.installed_substrate_sha256 != installed
             || response.executable_sha256 != self.executable_sha256
-            || response.histories != self.histories
+            || response.histories.len() != self.histories.len()
+            || !self
+                .histories
+                .iter()
+                .zip(&response.histories)
+                .all(|(a, b)| a.same_requested_cursor(b))
         {
             return Err(bad("stage forward used a different request, physical checkpoint, mounted executable or token/bank history"));
+        }
+        let installed_banks = super::replay::installed_banks(self.manifest);
+        for observed in &response.histories {
+            observed.verify_effective_banks(&installed_banks)?;
         }
         if !response
             .sidecar
@@ -365,9 +422,10 @@ impl StageForwardRequest<'_> {
             margin_calibration: Default::default(),
         };
         let (registry, mut replay) =
-            arm.registry_from_tensors(stage, allocation, &self.histories, tensors, Some(bind))?;
+            arm.registry_from_tensors(stage, allocation, &response.histories, tensors, Some(bind))?;
         replay.verify(
             self.executable_sha256.as_deref(),
+            &installed_banks,
             stage,
             &registry,
             stages,
@@ -392,6 +450,7 @@ pub struct OnlineLayout {
     pub circuit: crate::ir::Circuit,
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
+    pub bank_routing: Option<BankRoutingPlan>,
     pub checkpoint: FitCheckpoint,
     pub plan_sha256: String,
     pub widened_slots: usize,
@@ -433,6 +492,7 @@ impl OnlineLayout {
             circuit: circuit.into_owned(),
             allocation,
             evidence: evidence.clone(),
+            bank_routing: plan.bank_routing.clone(),
             checkpoint,
             plan_sha256: format!(
                 "{:x}",

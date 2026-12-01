@@ -12,7 +12,8 @@ pub struct StageInterferenceReceipt {
     pub allocation_sha256: String,
     pub predecessor_executable_sha256: Option<String>,
     pub deployed_executable_sha256: Option<String>,
-    pub history_sha256: String,
+    pub predecessor_history_sha256: String,
+    pub deployed_history_sha256: String,
     pub predecessor_inputs_sha256: String,
     pub deployed_inputs_sha256: String,
     pub min_signed_bf16_input_delta: f64,
@@ -55,7 +56,8 @@ impl StageInterferenceReport {
                 || !sha(&s.predecessor_groups, &s.predecessor_executable_sha256)
                 || !sha(&s.deployed_groups, &s.deployed_executable_sha256)
                 || [
-                    &s.history_sha256,
+                    &s.predecessor_history_sha256,
+                    &s.deployed_history_sha256,
                     &s.predecessor_inputs_sha256,
                     &s.deployed_inputs_sha256,
                 ]
@@ -74,6 +76,7 @@ impl StageInterferenceReport {
                     && s.max_bf16_input_delta != 0.0)
                 || (s.predecessor_groups == s.deployed_groups
                     && (s.predecessor_executable_sha256 != s.deployed_executable_sha256
+                        || s.predecessor_history_sha256 != s.deployed_history_sha256
                         || s.max_bf16_input_delta != 0.))
             {
                 return Err(format!("invalid staged receiver proof at index {index}"));

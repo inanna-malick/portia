@@ -51,11 +51,14 @@ fn stage_replay(
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
     use portia_compiler::lowering::ReceiverInput;
     let mut spans: Vec<CaptureBankSpan> = Vec::new();
-    for &(bank, id) in tokens {
-        if let Some(last) = spans.last_mut().filter(|last| last.bank == bank) {
+    for &(requested_bank, id) in tokens {
+        let bank = manifest.filter(|m| m.banks.contains_key(&WireBankKey(requested_bank)))
+            .map_or(CartridgeBank::Base, |_| requested_bank);
+        if let Some(last) = spans.last_mut().filter(|last| last.requested_bank == requested_bank) {
             last.token_ids.push(id);
         } else {
             spans.push(CaptureBankSpan {
+                requested_bank,
                 bank,
                 token_ids: vec![id],
             });
