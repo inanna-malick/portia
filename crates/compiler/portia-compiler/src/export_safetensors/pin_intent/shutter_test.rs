@@ -28,20 +28,7 @@ pub(in crate::export_safetensors) fn physical(
         rail: axis,
         wires: vec![],
     };
-    let pulse = phase.bootstrap_slots(&[0.; 32], 32, 1e-5).unwrap();
-    let rows = |v: Vec<f32>, w| {
-        v.chunks_exact(w)
-            .map(|row| row.iter().map(|x| bf16::from_f32(*x).to_f32()).collect())
-            .collect()
-    };
-    let driver = WireSlotEntryJson {
-        slot_lo: 96,
-        slot_hi: 160,
-        w_gate: rows(pulse.gate_rows, 32),
-        w_up: rows(pulse.up_rows, 32),
-        w_down: rows(pulse.down_cols, 64),
-        ..Default::default()
-    };
+    let driver = phase_carrier_entry(&source, 96..160, &phase, 32, 1e-5).unwrap();
     let mut manifest = WireCartridgeManifestJson {
         model_id: Some("custom/qwen3.5".into()),
         base_intermediate_size: 96,
@@ -67,12 +54,12 @@ pub(in crate::export_safetensors) fn physical(
     install(&manifest, "active");
     let req = prepare_rail_capture(
         &RailCapturePlan {
-            baseline_checkpoint: "base".into(),
+            baseline_checkpoint: "producer".into(),
             producer_checkpoint: "active".into(),
             layer: 1,
             consumer_prefixes: witness.consumer_prefixes.clone(),
-            frame: witness.frame.clone(),
-            producer_slot_lo: 32,
+            frame: phase.clone(),
+            producer_slot_lo: 96,
             probe_count: 32,
             amplitude: 1e-5,
         },
@@ -88,6 +75,24 @@ pub(in crate::export_safetensors) fn physical(
     let on: RailConsumerWitness =
         serde_json::from_reader(std::fs::File::open(dir.join("phase-observed.json")).unwrap())
             .unwrap();
+    verify_phase_carrier(
+        &source,
+        &dir.join("active"),
+        dir,
+        &on,
+        LayerIndex::new(1),
+        96..160,
+    )
+    .unwrap();
+    assert!(verify_phase_carrier(
+        &source,
+        &dir.join("active"),
+        dir,
+        &on,
+        LayerIndex::new(1),
+        97..161
+    )
+    .is_err());
     let load = |w: &RailConsumerWitness| {
         let bytes = std::fs::read(dir.join(&w.capture_file)).unwrap();
         let archive = safetensors::SafeTensors::deserialize(&bytes).unwrap();

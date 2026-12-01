@@ -323,7 +323,7 @@ def capture_shutter(root):
     capture_rail(
         root / "phase-request.json",
         root / "phase-observed.json",
-        baseline=root / "base",
+        baseline=root / "producer",
         producer=root / "active",
         device="cpu",
     )
