@@ -30,11 +30,12 @@ pub enum PinReadout {
     PhysicalVector { direction: Vec<f32> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RailInitPolicy {
     DirectNative,
     Token0SwiGlu,
+    CapturedToken0SwiGlu(Box<super::RailConsumerWitness>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

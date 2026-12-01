@@ -70,3 +70,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 Static placement candidates use `export_safetensors/receipt/placement/` to verify the exact manifest and checkpoint against a pinned operator result. The verifier recalculates the registered static SQL writer's held-out mode repairs, bilateral gains, background and ablation gates on the original and COUNT projections. `--placement-diagnostic` enables export to collect this evidence. Read the typed `placement_custody` in the export receipt to distinguish supervised release from a diagnostic checkpoint.
 
 `export_safetensors/pin_intent.rs` lowers checked lexical events into grouped DeltaNet heads and verifies source/staged checkpoint vocabulary and norm operands. Its stock oracle is `pin_intent_stock_hf_export_latches_independently_until_discharge_or_close`.
+
+`export_safetensors/pin_intent/transport.rs` binds the complete precursor checkpoint and cold/warm consumer evidence, verifies the physical layer-0 SwiGLU producer, and checks full-vocabulary disarmed stock logits before lowering a later recurrent reader.

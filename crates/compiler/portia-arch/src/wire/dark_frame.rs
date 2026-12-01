@@ -120,3 +120,19 @@ impl OmegaDarkFrame {
         })
     }
 }
+
+/// A CPU-verified precursor archive and the location of the producer slots in it.
+/// The stock measurement records are content-addressed separately from the
+/// distributed patched checkpoint. The live model needs no capture tables.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailConsumerWitness {
+    pub frame: OmegaDarkFrame,
+    pub producer_slot_lo: usize,
+    pub probe_count: usize,
+    pub amplitude: f32,
+    pub consumer_prefixes: Vec<Vec<u32>>,
+    pub source_files: std::collections::BTreeMap<String, String>,
+    pub capture_file: String,
+    pub capture_sha256: String,
+}

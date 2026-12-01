@@ -378,7 +378,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
     }
     if !cart.pin_intents.is_empty() {
-        plan = pin_intent::lower(checkpoint_dir, &cart.pin_intents, plan)?;
+        if cart.pin_intents.iter().any(|s|matches!(s.rail_init,portia_arch::wire::RailInitPolicy::CapturedToken0SwiGlu(_))) {
+            ensure!(cart.vocab_patches.is_empty() && resolved_projected_dense_edits.is_empty(),"transport witness requires a separately staged upstream checkpoint");
+        }
+        plan = pin_intent::lower(checkpoint_dir,cartridge_json.parent().context("missing cartridge parent")?, &cart.pin_intents, plan)?;
     }
 
     for proj in &resolved_projected_dense_edits {

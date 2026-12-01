@@ -9,7 +9,7 @@ pub mod placement;
 pub use portia_core::wire_layer as layer;
 mod dark_frame;
 pub mod manifest;
-pub use dark_frame::{DarkReadoutClaim, DarkWireId, OmegaDarkFrame};
+pub use dark_frame::{DarkReadoutClaim, DarkWireId, OmegaDarkFrame, RailConsumerWitness};
 mod pin_intent;
 pub use pin_intent::{PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy};
 pub mod receipt;
