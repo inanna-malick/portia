@@ -184,6 +184,103 @@ fn write_plan(capture: &Path, dir: &Path) -> Result<(PathBuf, CaptureHistory)> {
     Ok((input, history))
 }
 
+/// Replay the second receiver's exact tokens once on stock. The fixture's real layer-2 attention
+/// transports the earlier fitted thought write from coordinate 28 into router residual coordinate 30.
+fn verify_router_transport(
+    run: &Path,
+    checkpoint: &Path,
+    scripts: &Path,
+    cli: &Path,
+) -> Result<()> {
+    let precursor = run.join("stage-1-predecessors");
+    let mut request = json_file(&precursor.join("request.json"))?;
+    ensure!(
+        request["executable_sha256"].is_string()
+            && request["mounted_groups"]
+                .as_array()
+                .is_some_and(|g| !g.is_empty()),
+        "required earlier edit was not installed"
+    );
+    let target = request["inputs"]
+        .as_array()
+        .context("no stage operands")?
+        .iter()
+        .find(|op| {
+            op["hook"] == "residual_after_attention"
+                && op["layer"] == 2
+                && op["history_indices"].as_array().is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        id.as_u64()
+                            .and_then(|i| request["histories"].get(i as usize))
+                            .is_some_and(|h| h["role"] == "positive")
+                    })
+                })
+        })
+        .and_then(|op| op["tensor"].as_str())
+        .context("no positive physical router residual")?
+        .to_string();
+    let control = run.join("stock-router-ablation");
+    fs::create_dir(&control)?;
+    request["executable_sha256"] = Value::Null;
+    request["manifest"] = Value::Null;
+    request["mounted_groups"] = json!([]);
+    let req = control.join("request.json");
+    fs::write(&req, serde_json::to_vec(&request)?)?;
+    let mut cmd =
+        Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
+    cmd.env("PYTHONPATH", scripts)
+        .env("PORTIA_CLI_BIN", cli)
+        .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
+        .arg(&req)
+        .arg("--response")
+        .arg(control.join("response.json"))
+        .arg("--checkpoint")
+        .arg(checkpoint)
+        .args(["--device", "cpu"]);
+    command(cmd)?;
+    let read = |dir: &Path| -> Result<(Value, f64)> {
+        let response = json_file(&dir.join("response.json"))?;
+        let file = &response["sidecar"];
+        let (_, rows) = portia_compiler::ir::bind_and_verify_activation_sidecar(
+            &dir.join(file["path"].as_str().context("missing measured sidecar")?),
+            Some(file["sha256"].as_str().context("missing sidecar digest")?),
+            None,
+        )?;
+        let value = *rows
+            .get(&target)
+            .and_then(|a| a.first())
+            .and_then(|v| v.get(30))
+            .context("missing physical receiver coordinate")?;
+        Ok((response, value))
+    };
+    let (base, stock) = read(&control)?;
+    let (forward, candidate) = read(&precursor)?;
+    let control_rows: Vec<CaptureHistory> = serde_json::from_value(base["histories"].clone())?;
+    let fitted_rows: Vec<CaptureHistory> = serde_json::from_value(forward["histories"].clone())?;
+    ensure!(
+        base["executable_sha256"].is_null()
+            && !forward["executable_sha256"].is_null()
+            && control_rows.len() == fitted_rows.len()
+            && control_rows
+                .iter()
+                .zip(&fitted_rows)
+                .all(|(a, b)| a.same_requested_cursor(b)
+                    && a.spans.iter().all(|s| s.bank == CartridgeBank::Base)),
+        "stock ablation did not use identical source tokens on bare weights"
+    );
+    ensure!(
+        stock == 0. && candidate > 0.,
+        "earlier thought write did not reach the router: stock={stock}, candidate={candidate}"
+    );
+    fs::write(
+        control.join("measured-transport.json"),
+        serde_json::to_vec(
+            &json!({"layer":2,"coordinate":30,"stock":stock,"installed":candidate,"predecessor_executable_sha256":forward["executable_sha256"]}),
+        )?,
+    )?;
+    Ok(())
+}
+
 #[test]
 fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -289,6 +386,10 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
     }
     let (input, history) = write_plan(&capture, &dir)?;
     let output = dir.join("two-stage.json");
+    ensure!(
+        !output.exists() && !dir.join("two-stage.json.fit").exists(),
+        "use a fresh PostThink smoke output directory"
+    );
     let mut cmd = Command::new(cli);
     cmd.current_dir(&repo)
         .args([
@@ -320,6 +421,13 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
         .next()
         .context("missing fit transaction")??
         .path();
+    for i in [0, 1] {
+        ensure!(
+            run.join(format!("fit-{i}/fit-response.json")).is_file(),
+            "missing numerical stage transaction"
+        );
+    }
+    verify_router_transport(&run, &checkpoint, &scripts, cli)?;
     let archive: StageEvidenceArchive =
         serde_json::from_slice(&fs::read(run.join("stage-evidence.json"))?)?;
     ensure!(archive
