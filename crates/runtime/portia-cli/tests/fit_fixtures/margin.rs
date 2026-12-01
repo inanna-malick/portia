@@ -85,6 +85,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         };
         let world_id = format!("f{}-w{}", i / 6, i % 6);
         let h = CaptureHistory {
+            intervention: None,
             world_id: world_id.clone(),
             pack: "fixture".into(),
             fold,
