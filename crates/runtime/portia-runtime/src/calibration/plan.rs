@@ -6,7 +6,7 @@ use super::types::{CalibrationPlanMode, CapturedPlanStepRow};
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use portia_core::coords::LayerMap;
-use portia_core::bpe::{heal_delimiter_crossing, QwenThinkingTokens, TOKEN_NEWLINE};
+use portia_core::bpe::{heal_delimiter_crossing, QwenThinkingTokens};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PenOwner};
 
@@ -75,6 +75,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     mode: Mode,
     plan_res: CartridgeBank,
+    newline_id: u32,
     plan_mode: CalibrationPlanMode,
     capture: &CaptureRequest,
     mut prev_layers: LayerMap<CapturedLayerState>,
@@ -89,7 +90,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
         } => {
             let mut plan_rows = Vec::with_capacity(plan_tokens.len());
             for (step_index, (tid, piece)) in plan_tokens.into_iter().enumerate() {
-                let is_close = tid == TOKEN_NEWLINE || piece == "\n";
+                let is_close = piece == "\n";
                 let comp = select_competitor_token_id(&prev_top_ids, tid, tid);
                 plan_rows.push(CapturedPlanStepRow {
                     step_index,
@@ -167,14 +168,14 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
 
                 // Counterfactual ramble after a complete sentence (`>= 14` chars ending `.`/`。`/`!`/`?`):
                 if step_i > 0
-                    && sampled.token_id != TOKEN_NEWLINE
+                    && sampled.token_id != newline_id
                     && plan_ended_complete_sentence(&consumed_text)
                 {
                     plan_rows.push(CapturedPlanStepRow {
                         step_index: step_i,
                         is_close_boundary: true,
                         sampled_token_id: sampled.token_id,
-                        target_token_id: TOKEN_NEWLINE,
+                        target_token_id: newline_id,
                         competitor_token_id: sampled.token_id,
                         top_token_ids: cur_top,
                         token_piece: "\n".to_string(),
@@ -183,12 +184,12 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                     let out = worker.consume_token(
                         plan_res,
                         PenOwner::PayloadPen,
-                        TOKEN_NEWLINE,
+                        newline_id,
                         capture,
                     )?;
                     prev_layers = out.captured_layers;
                     prev_top_ids = out.top_token_ids;
-                    span1_tids.push(TOKEN_NEWLINE);
+                    span1_tids.push(newline_id);
                     consumed_text.push('\n');
                     terminated_with_newline = true;
                     break;
@@ -250,10 +251,10 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             }
             if !terminated_with_newline {
                 let out =
-                    worker.consume_token(plan_res, PenOwner::PayloadPen, TOKEN_NEWLINE, capture)?;
+                    worker.consume_token(plan_res, PenOwner::PayloadPen, newline_id, capture)?;
                 prev_layers = out.captured_layers;
                 prev_top_ids = out.top_token_ids;
-                span1_tids.push(TOKEN_NEWLINE);
+                span1_tids.push(newline_id);
                 consumed_text.push('\n');
             }
             Ok(PlanCalibrationOutcome {

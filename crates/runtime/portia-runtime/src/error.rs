@@ -149,6 +149,8 @@ pub enum CalibrationError {
     },
     #[error("on-policy Plan generation produced empty plan text")]
     EmptyGeneratedPlan,
+    #[error("tokenized calibration header {wire:?} does not encode {mode}")]
+    ModeHeaderMismatch { mode: Mode, wire: String },
     #[error("empty forced route suffix")]
     EmptyForcedRouteSuffix,
     #[error("worker returned no token IDs for a nonempty calibration prefill; cannot record exact replay")]

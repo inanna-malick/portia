@@ -5,7 +5,7 @@ use super::types::ForcedPayloadSpec;
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use portia_core::coords::LayerMap;
-use portia_core::relay::RelayPhase;
+use portia_core::relay::{has_completed_close_tag_outside_literals, RelayPhase};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, NonEmptyLiterals, PenOwner};
 
 pub(super) struct ForcedStepRecord {
@@ -21,16 +21,11 @@ pub(super) struct ForcedSpanSteps {
 }
 
 pub(super) fn select_competitor_token_id(top_token_ids: &[u32], sampled_token_id: u32, target_id: u32) -> u32 {
-    let fallback = if sampled_token_id != target_id {
-        sampled_token_id
-    } else {
-        target_id ^ 1
-    };
     top_token_ids
         .iter()
         .copied()
         .find(|&cand| cand != target_id)
-        .unwrap_or(fallback)
+        .unwrap_or(sampled_token_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54,6 +49,13 @@ pub(super) fn resolve_forced_payload_tokens<W: WorkerTransport + ?Sized>(
             }
             let suffix: String = close_tag_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
             if suffix != format!("\n{}", mode.route_tag().close_tag()) {
+                return Err(CalibrationError::CloseTagRouteMismatch { mode }.into());
+            }
+            let body: String = body_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
+            let wire = format!("{body}{suffix}");
+            if !has_completed_close_tag_outside_literals(&wire, mode, portia_sql_types::lexer::sql_has_unclosed_quote)
+                || !close_tag_tokens.last().is_some_and(|(_, piece)| piece.ends_with('>'))
+            {
                 return Err(CalibrationError::CloseTagRouteMismatch { mode }.into());
             }
             let mut body_steps = Vec::with_capacity(body_tokens.len());
@@ -121,6 +123,7 @@ fn step_pre_tokenized<W: WorkerTransport + ?Sized>(
         preceding_layers: prev_layers.clone(),
     };
     let out = worker.consume_token(consume_bank, PenOwner::PayloadPen, target_tid, capture)?;
+    super::verify_consumed_id(target_tid, &out.token_ids)?;
     *prev_layers = out.captured_layers;
     *prev_top_ids = out.top_token_ids;
     Ok(rec)

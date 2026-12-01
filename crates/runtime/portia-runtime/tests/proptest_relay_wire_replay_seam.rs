@@ -325,7 +325,7 @@ proptest! {
                 &mut cal_worker,
                 1,
                 &history,
-                Mode::Result,
+                common::calibration_header(Mode::Result),
                 CalibrationPlanMode::TeacherForced {
                     plan_line: "Finish.".to_string(),
                     plan_tokens: vec![(3001, " Finish.".to_string()), (TOKEN_NEWLINE, "\n".to_string())],

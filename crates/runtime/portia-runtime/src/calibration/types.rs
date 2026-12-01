@@ -5,11 +5,6 @@ use crate::error::{CalibrationError, Result};
 use crate::stdio_client::CapturedLayerState;
 use crate::wire::{emit_replay_spans_for_turn_with_style, EpisodeSpanKind, EpisodeWireSpan, ObservationWireChunk};
 use portia_core::coords::LayerMap;
-use portia_core::bpe::{
-    TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
-    TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT,
-    TOKEN_SPACE_WRITE,
-};
 use portia_core::{CartridgeBank, Mode};
 use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle, POST_MODE_FRAMING, POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX};
 use serde::{Deserialize, Serialize};
@@ -260,38 +255,21 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
     Ok(())
 }
 
-/// Exact checkpoint-family `(token_id, piece)` pairs for `" <MODE>]"` (including closing `]` `tid = 60`!)
-/// consumed under [`portia_core::CartridgeBank::OrientTrunk`].
-#[must_use]
-pub fn canonical_mode_header_tokens_with_pieces(
-    mode: Mode,
-    family: Option<&portia_core::ModelFamily>,
-) -> Vec<(u32, &'static str)> {
-    let mut out = if family.is_some_and(portia_core::ModelFamily::is_qwen3) {
-        match mode {
-            Mode::Probe => vec![(5308, " PRO"), (11594, "BE")],
-            Mode::Read => vec![(18666, " READ")],
-            Mode::Ask => vec![(5752, " AS"), (42, "K")],
-            Mode::Write => vec![(38552, " WRITE")],
-            Mode::Result => vec![(28536, " RESULT")],
-            Mode::Abstain => vec![(14137, " AB"), (784, "ST"), (6836, "AIN")],
+/// Checkpoint encoding of the complete router-owned header and the forced plan delimiter.
+pub struct CalibrationTurnTokens {
+    pub(super) mode: Mode,
+    pub(super) tokens: Vec<(u32, String)>,
+    pub(super) newline_id: u32,
+}
+
+impl CalibrationTurnTokens {
+    pub fn new(mode: Mode, tokens: Vec<(u32, String)>, newline_id: u32) -> Result<Self> {
+        let wire: String = tokens.iter().map(|(_, s)| s.as_str()).collect();
+        if wire != format!(" {}]", mode.as_str()) {
+            return Err(CalibrationError::ModeHeaderMismatch { mode, wire }.into());
         }
-    } else {
-        match mode {
-            Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
-            Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
-            Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
-            Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
-            Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
-            Mode::Abstain => vec![
-                (TOKEN_SPACE_AB, " AB"),
-                (TOKEN_CONT_ST, "ST"),
-                (TOKEN_CONT_AIN, "AIN"),
-            ],
-        }
-    };
-    out.push((TOKEN_CLOSE_BRACKET, "]"));
-    out
+        Ok(Self { mode, tokens, newline_id })
+    }
 }
 
 /// Whether `Plan:` is generated on-policy or teacher-forced during calibration capture (`|Type| == |ValidStates|`).
@@ -419,19 +397,11 @@ pub fn classify_payload_capture_boundaries(
         return positions;
     }
     let full_body: String = body_tokens.iter().map(|(_, p)| p.as_str()).collect();
+    let close: String = close_tag_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
+    let is_result = portia_core::RouteTag::Result.accepted_close_tags().contains(&close.trim());
     let sql_head = || {
-        let close: String = close_tag_tokens
-            .iter()
-            .map(|(_, piece)| piece.as_str())
-            .collect();
-        if portia_core::RouteTag::ToDatabase
-            .accepted_close_tags()
-            .contains(&close.trim())
-        {
-            portia_sql_types::lexer::select_projection_head(&full_body)
-        } else {
-            None
-        }
+        portia_core::RouteTag::ToDatabase.accepted_close_tags().contains(&close.trim())
+            .then(|| portia_sql_types::lexer::select_projection_head(&full_body)).flatten()
     };
     positions.insert(0, CaptureBoundary::Opener);
     positions.insert(
@@ -462,23 +432,18 @@ pub fn classify_payload_capture_boundaries(
                 .entry(body_tokens.len() / 2)
                 .or_insert(CaptureBoundary::Background);
         }
-    } else if full_body.starts_with("RETURN rows\n") || full_body.starts_with("RETURN empty\n") {
-        if body_tokens.len() > 1 {
-            positions.insert(1, CaptureBoundary::Field);
-        }
+    } else if let Some(byte) = portia_core::ResultPayload::selector_byte(&full_body).filter(|_| is_result) {
+        let mut end = 0;
+        let fork = body_tokens.iter().position(|(_, piece)| {
+            end += piece.len();
+            byte < end
+        }).expect("selector byte belongs to the concatenated token pieces");
+        positions.insert(fork, CaptureBoundary::Field);
         if body_tokens.len() > 2 {
-            let interior_len = body_tokens.len() - 2;
-            let stride = (interior_len / 8).max(1);
-            let mut pos = 2usize;
-            while pos < body_tokens.len() {
-                positions
-                    .entry(pos)
-                    .or_insert(CaptureBoundary::Background);
-                pos += stride;
+            let stride = ((body_tokens.len() - 2) / 8).max(1);
+            for index in (1..body_tokens.len()).step_by(stride) {
+                positions.entry(index).or_insert(CaptureBoundary::Background);
             }
-            positions
-                .entry((body_tokens.len() / 2).max(2))
-                .or_insert(CaptureBoundary::Background);
         }
     } else if let Some(head) = sql_head() {
         let mut byte = 0;

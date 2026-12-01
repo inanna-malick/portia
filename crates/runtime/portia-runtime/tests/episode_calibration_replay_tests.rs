@@ -12,7 +12,7 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
         let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
         worker.provenance.resolved_model_family = Some(source.parse().unwrap());
         let capture = |worker: &mut ScriptedWorker, cache: Option<&mut CalibrationPrefixSlotCache>, history: &[CalibrationHistoryEntry]| {
-            drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, Mode::Probe,
+            drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, common::calibration_header(Mode::Probe),
                 CalibrationPlanMode::TeacherForced { plan_line: " Inspect.".into(), plan_tokens: vec![(801, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())] },
                 ForcedPayloadSpec::PreTokenized { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
                 &CaptureRequest::none())
@@ -74,7 +74,7 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
         mode: Mode::Probe, plan: "\n".into(), payload: "SHOW TABLES;".into(),
     }, obs.clone()];
     let capture = |worker: &mut ScriptedWorker, cache: &mut CalibrationPrefixSlotCache, history: &[CalibrationHistoryEntry], plan_mode| {
-        drive_calibration_turn_with_prefix_cache(worker, Some(cache), history.len() / 2, history, Mode::Probe, plan_mode,
+        drive_calibration_turn_with_prefix_cache(worker, Some(cache), history.len() / 2, history, common::calibration_header(Mode::Probe), plan_mode,
             ForcedPayloadSpec::PreTokenized { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
             &CaptureRequest::none()).unwrap()
     };
@@ -686,7 +686,7 @@ proptest! {
             &mut worker,
             0,
             &history,
-            mode,
+            common::calibration_header(mode),
             CalibrationPlanMode::TeacherForced {
                 plan_line: plan.clone(),
                 plan_tokens: vec![(3001, format!(" {}", plan.trim())), (TOKEN_NEWLINE, "\n".into())],
@@ -874,7 +874,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         &mut worker,
         0,
         &history,
-        Mode::Result,
+        common::calibration_header(Mode::Result),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
         ForcedPayloadSpec::PreTokenized {
             body_tokens: vec![(7001, "{\"rows\":[],\"summary\":\"".into()), (7002, "ok".into()), (7003, "\"}".into())],
@@ -896,7 +896,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         &mut worker_wire,
         0,
         &history,
-        Mode::Probe,
+        common::calibration_header(Mode::Probe),
         CalibrationPlanMode::TeacherForced {
             plan_line: "Inspect tables.".into(),
             plan_tokens: vec![(3201, " Inspect tables.".into()), (TOKEN_NEWLINE, "\n".into())],
@@ -986,7 +986,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         &mut live_client,
         1,
         &multi_turn_hist,
-        Mode::Read,
+        common::calibration_header(Mode::Read),
         CalibrationPlanMode::TeacherForced {
             plan_line: "Read t.".into(),
             plan_tokens: vec![(301, " Read t.".into()), (TOKEN_NEWLINE, "\n".into())],
