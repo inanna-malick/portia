@@ -16,7 +16,6 @@ fn external_capture_rejects_missing_obligations_and_missing_production_geometry(
     let tmp = tempfile::tempdir().unwrap();
     let in_missing_path = tmp.path().join("external_no_obs.json");
     let in_obs_path = tmp.path().join("external_with_obs.json");
-    let out_path = tmp.path().join("out.json");
 
     let no_obs_json = serde_json::json!({
         "status": "activations",
@@ -24,14 +23,21 @@ fn external_capture_rejects_missing_obligations_and_missing_production_geometry(
             "22": [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
         }
     });
-    std::fs::write(&in_missing_path, serde_json::to_string(&no_obs_json).unwrap()).unwrap();
-    let err_missing = compile_cartridge(
+    std::fs::write(
         &in_missing_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &out_path,
+        serde_json::to_string(&no_obs_json).unwrap(),
     )
-    .expect_err("external capture without obligations must fail");
+    .unwrap();
+    let err_missing = CompileCartridgeInputSpec::read(&in_missing_path)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_missing_path,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect_err("external capture without obligations must fail");
     assert!(err_missing.to_string().contains("obligations"));
 
     let d = 8usize;
@@ -83,25 +89,31 @@ fn external_capture_rejects_missing_obligations_and_missing_production_geometry(
         ..CompileCartridgeInputSpec::default()
     };
     std::fs::write(&in_obs_path, serde_json::to_string(&with_obs_spec).unwrap()).unwrap();
-    let err_geom = compile_cartridge(
-        &in_obs_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &out_path,
-    )
-    .expect_err("production compile without model geometry must fail");
+    let err_geom = CompileCartridgeInputSpec::read(&in_obs_path)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_obs_path,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect_err("production compile without model geometry must fail");
     assert!(err_geom.to_string().contains(
         "Production compile requires `compiler_weight_geometry` or explicit `mode_target_vectors`"
     ));
 
     // Under AllowSyntheticFixtures + ReadOnly, Mode::Write is pruned and Mode::Read resolves synthetic target:
-    let (ro_cart, ro_prov) = compile_cartridge(
-        &in_obs_path,
-        CompileSessionMutability::ReadOnly,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        &out_path,
-    )
-    .expect("synthetic fixture ReadOnly compile must succeed");
+    let (ro_cart, ro_prov) = CompileCartridgeInputSpec::read(&in_obs_path)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_obs_path,
+                CompileSessionMutability::ReadOnly,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .expect("synthetic fixture ReadOnly compile must succeed");
     assert!(ro_prov.read_only);
     assert_eq!(ro_prov.active_modes, CompileSessionMutability::READ_ONLY_MODES);
     assert_eq!(
