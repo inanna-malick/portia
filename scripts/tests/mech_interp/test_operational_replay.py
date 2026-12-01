@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
-from mech_interp.fisher_compiler.capture import localized_abstain_openers
+from mech_interp.circuit_gpu_fitter.fisher.capture import localized_abstain_openers
 from mech_interp.sql_organs.operational_replay import _BYTE_ALPHABET, load_operational_tapes, replay_tape
 
 
@@ -245,7 +245,7 @@ class OperationalReplayTests(unittest.TestCase):
                 load_operational_tapes(meta, ByteTokenizer())
 
     def test_production_cannot_drop_native_v2_anchors(self):
-        from mech_interp.fisher_compiler.capture import require_compilable_capture
+        from mech_interp.circuit_gpu_fitter.fisher.capture import require_compilable_capture
         meta = native_capture(True)
         with self.assertRaisesRegex(ValueError, 'requires v2'):
             require_compilable_capture(meta)

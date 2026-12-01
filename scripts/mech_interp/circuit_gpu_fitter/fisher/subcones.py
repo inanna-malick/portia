@@ -1,7 +1,7 @@
 """Partition trajectories and solve Fisher reverse-bias slot pairs."""
 from __future__ import annotations
 
-from .. import fisher_compiler as _pkg
+from .. import fisher as _pkg
 from .capture import _fit_sibling_pair_indices
 from .router import _orient_fit_indices, physical_orient_fit_rows
 
@@ -228,7 +228,7 @@ def solve_fisher_reverse_bias_slot_pair(
     centroid_ray_up: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     d = int(X_pos_bal.shape[1])
-    s_dev = _pkg.torch.device("cuda") if _pkg.torch.cuda.is_available() else _pkg.torch.device("cpu")
+    s_dev = X_pos_bal.device
     Xp = X_pos_bal.to(device=s_dev, dtype=_pkg.torch.float64)
     np_cnt = max(1, Xp.shape[0])
 
@@ -313,7 +313,7 @@ def solve_fisher_reverse_bias_slot_pair(
                 if bad_b.any():
                     w_bg_rows = _pkg.torch.where(bad_b, _pkg.torch.minimum(w_bg_rows * 3.2, w_bg_cap), w_bg_rows)
 
-    wg = wg_d.detach().cpu().float()
+    wg = wg_d.detach().float()
     with _pkg.torch.no_grad():
         if centroid_ray_up:
             if X_pos_bal.shape[0] > 0:
@@ -325,7 +325,7 @@ def solve_fisher_reverse_bias_slot_pair(
             else:
                 wu = _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
         else:
-            wu = wu_d.detach().cpu().float()
+            wu = wu_d.detach().float()
             up_vals = X_pos_bal @ wu
             up_mean = float(up_vals.mean().item()) if up_vals.numel() > 0 else 1.0
             if abs(up_mean) > 0.05:
@@ -462,7 +462,7 @@ def _solve_two_factor_span_diode(
          `∑_c α_c SiLU(Xp_cal @ wg_c) * (Xp_cal @ wu_c) ≈ 1.0`.
     """
     d = int(Xp.shape[1])
-    s_dev = _pkg.torch.device("cuda") if _pkg.torch.cuda.is_available() else _pkg.torch.device("cpu")
+    s_dev = Xp.device
     subs = _pkg._split_subcones_centered_outliers(
         Xp,
         min_cos=min_internal_cos,
@@ -509,7 +509,7 @@ def _solve_two_factor_span_diode(
                         wn_u_list[bi] = _pkg.torch.where(
                             bad_u, (wn_u_list[bi] * 3.0).clamp(min=0.35 * 2.2 ** u_step, max=24.0), wn_u_list[bi]
                         )
-        wu_shared = _polish_up_outliers(wu_d, Gu, Xp_u, up_negs).detach().cpu().float()
+        wu_shared = _polish_up_outliers(wu_d, Gu, Xp_u, up_negs).detach().float()
     else:
         c_pos = _pkg.F.normalize(Xp.float().mean(dim=0), dim=0)
         up_mean = float((Xp.float() @ c_pos).mean().item())
@@ -577,7 +577,7 @@ def _solve_two_factor_span_diode(
                     if bad_n.any():
                         boosted = (wns[bi] * 3.2).clamp_min(0.40 * 2.2 ** min(st, 6))
                         wns[bi] = _pkg.torch.where(bad_n, _pkg.torch.minimum(boosted, wn_caps[bi]), wns[bi])
-        raw_pairs.append((wg_d.detach().cpu().float(), wu_shared.clone()))
+        raw_pairs.append((wg_d.detach().float(), wu_shared.clone()))
 
     Xp_cal = Xp_cal_ref if (Xp_cal_ref is not None and Xp_cal_ref.shape[0] > 0) else Xp
     with _pkg.torch.no_grad():
@@ -595,7 +595,7 @@ def _solve_two_factor_span_diode(
         for sub_idx, (gate, up) in enumerate(pairs):
             offset = 0
             for chunk in interior_rows.split(8192):
-                rows = chunk.detach().cpu().float()
+                rows = chunk.detach().float()
                 acts = (_pkg.F.silu(rows @ gate) * (rows @ up)).abs()
                 peak = float(acts.max().item())
                 if not peak < 0.02:
@@ -623,8 +623,8 @@ def solve_positive_neutral_carrier(
     d = int(X_pos_bal.shape[1])
     if X_pos_bal.shape[0] == 0:
         return _pkg.torch.zeros(d, dtype=_pkg.torch.float32)
-    c_pos = _pkg.F.normalize(X_pos_bal.float().cpu().mean(dim=0), dim=0)
-    up_fb = float((X_pos_bal.float().cpu() @ c_pos).mean().item())
+    c_pos = _pkg.F.normalize(X_pos_bal.float().mean(dim=0), dim=0)
+    up_fb = float((X_pos_bal.float() @ c_pos).mean().item())
     wu_fb = c_pos * (float(u_pos) / max(0.10, abs(up_fb))) * (1.0 if up_fb >= 0.0 else -1.0)
     has_bg = Xb is not None and Xb.shape[0] > 0
     if (not nonempty_negs and not has_bg) or d < 8:
@@ -680,8 +680,8 @@ def solve_positive_neutral_carrier(
                 if bool(bad_n.any().item()):
                     w_negs[bi] = _pkg.torch.where(bad_n, _pkg.torch.clamp(w_negs[bi] * 3.8 + neg_step[bi], max=neg_caps[bi]), w_negs[bi])
 
-    wu_cpu = wu_d.detach().cpu().float()
-    pos_mean = float((X_pos_bal.float().cpu() @ wu_cpu).mean().item())
+    wu_cpu = wu_d.detach().float()
+    pos_mean = float((X_pos_bal.float() @ wu_cpu).mean().item())
     if not _pkg.np.isfinite(pos_mean) or pos_mean <= 0.12 * float(u_pos):
         return wu_fb
     gain = float(u_pos) / pos_mean

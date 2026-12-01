@@ -1,4 +1,4 @@
-"""Adversarial offline CPU tests for Station S2 (`compile_rank_r_nope_relational_bridge`)."""
+"""Adversarial offline CPU tests for Station S2 (`fit_relational_bridge`)."""
 from __future__ import annotations
 
 import math
@@ -16,10 +16,10 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from mech_interp.model_hooks import _get_norm_multiplier, apply_exact_rmsnorm  # noqa: E402
-from mech_interp.v6_compiler import (  # noqa: E402
+from mech_interp.circuit_gpu_fitter.transport import (  # noqa: E402
     RelationalBridgeReceipt,
     RelationalMatchPair,
-    compile_rank_r_nope_relational_bridge,
+    fit_relational_bridge,
 )
 
 D_MODEL, BASE_M, GQA_LAYER = 48, 64, 1
@@ -181,15 +181,9 @@ def _build_mini_model_and_fixture(
     return model, pairs, X_ddl_off, X_qry_off, X_bg, v_forb_basis
 
 
-def _eval_entries_delta(entries: tuple[dict[str, object], ...], X: torch.Tensor) -> tuple[torch.Tensor, float]:
-    dh, max_act = torch.zeros_like(X, dtype=torch.float32), 0.0
-    for ent in entries:
-        wg, wu = torch.tensor(ent["w_gate"], dtype=torch.float32), torch.tensor(ent["w_up"], dtype=torch.float32)
-        wd = torch.tensor(ent["w_down"], dtype=torch.float32)
-        act = F.silu(X @ wg.T) * (X @ wu.T)
-        max_act = max(max_act, float(act.abs().max().item()))
-        dh = dh + act @ wd.T
-    return dh, max_act
+def _eval_entries_delta(coefficients, X: torch.Tensor) -> tuple[torch.Tensor, float]:
+    act = F.silu(X @ coefficients.gate.T) * (X @ coefficients.up.T)
+    return act @ coefficients.down, float(act.abs().max())
 
 
 def _nope_pair_margins(
@@ -226,7 +220,7 @@ def _nope_pair_margins(
 
 class RelationalBridgeTests(unittest.TestCase):
     def test_head_tangent_matches_rmsnorm_directional_derivative(self):
-        from mech_interp.v6_compiler.relational_bridge import _head_norm_tangent
+        from mech_interp.circuit_gpu_fitter.transport.relational_bridge import _head_norm_tangent
         rows = torch.tensor([[2., 1., -1.], [-1., 3., 0.]], dtype=torch.float64)
         scale = torch.tensor([1., .7, 1.2], dtype=torch.float64)
         norm = _MiniRMSNorm(3, one_plus=False, init_scale=scale)
@@ -234,32 +228,11 @@ class RelationalBridgeTests(unittest.TestCase):
             lambda x: scale * x * (x.square().mean() + norm.eps).rsqrt(), row) for row in rows]).mean(0)
         torch.testing.assert_close(_head_norm_tangent(norm, rows, scale, norm.eps), exact)
 
-    def _assert_valid_slot_entries(self, entries: tuple[dict[str, object], ...], expected_lo: int, rank_r: int) -> torch.Tensor:
-        self.assertTrue(1 <= len(entries) <= rank_r)
-        cursor = expected_lo
-        wd_cols: list[torch.Tensor] = []
-        for idx, ent in enumerate(entries):
-            self.assertTrue({"slot_lo", "slot_hi", "w_gate", "w_up", "w_down"}.issubset(ent.keys()))
-            raw_lo, raw_hi = ent["slot_lo"], ent["slot_hi"]
-            self.assertTrue(isinstance(raw_lo, int) and not isinstance(raw_lo, bool))
-            self.assertTrue(isinstance(raw_hi, int) and not isinstance(raw_hi, bool))
-            lo, hi = int(raw_lo), int(raw_hi)
-            if idx == 0:
-                self.assertEqual(lo, expected_lo)
-            self.assertGreaterEqual(lo, cursor)
-            self.assertEqual(hi - lo, 2)
-            cursor = hi
-            for key in ("w_gate", "w_up", "w_down"):
-                self.assertIsInstance(ent[key], list)
-            wg = torch.tensor(ent["w_gate"], dtype=torch.float64)
-            wu = torch.tensor(ent["w_up"], dtype=torch.float64)
-            wd = torch.tensor(ent["w_down"], dtype=torch.float64)
-            self.assertEqual(tuple(wg.shape), (2, D_MODEL))
-            self.assertEqual(tuple(wu.shape), (2, D_MODEL))
-            self.assertEqual(tuple(wd.shape), (D_MODEL, 2))
-            self.assertTrue(bool(torch.isfinite(wg).all() and torch.isfinite(wu).all() and torch.isfinite(wd).all()))
-            wd_cols.append(wd)
-        return torch.cat(wd_cols, dim=1)
+    def _assert_coefficients(self, coefficients, rank_r: int) -> torch.Tensor:
+        for tensor in (coefficients.gate, coefficients.up, coefficients.down):
+            self.assertEqual(tensor.shape, (2 * rank_r, D_MODEL))
+            self.assertTrue(torch.isfinite(tensor).all())
+        return coefficients.down.T.double()
 
     def test_constant_spotlight_cannot_discriminate_same_ddl_decoys(self) -> None:
         for interleaved in (True, False):
@@ -285,9 +258,9 @@ class RelationalBridgeTests(unittest.TestCase):
     def test_interleaved_qwen35_intra_ddl_discrimination_and_nullspace_guards(self) -> None:
         model, pairs, X_ddl_off, X_qry_off, X_bg, v_forb = _build_mini_model_and_fixture(interleaved_q_gate=True)
         self.assertEqual(tuple(model.model.layers[GQA_LAYER].self_attn.q_proj.weight.shape), (2 * NUM_Q_H * HEAD_DIM, D_MODEL))
-        receipt = compile_rank_r_nope_relational_bridge(
+        receipt = fit_relational_bridge(
             model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg,
-            v_forb_basis=v_forb, rank_r=3, slot_lo_key=64, slot_lo_qry=80,
+            v_forb_basis=v_forb, rank_r=3,
         )
         self.assertIsInstance(receipt, RelationalBridgeReceipt)
         self.assertEqual((receipt.upstream_layer, receipt.gqa_layer, receipt.rank_r), (0, GQA_LAYER, 3))
@@ -298,22 +271,22 @@ class RelationalBridgeTests(unittest.TestCase):
         self.assertLess(receipt.forb_leak_max, 1e-5)
         self.assertLess(receipt.off_cursor_act_max, 0.02)
 
-        wd_k = self._assert_valid_slot_entries(receipt.key_entries, expected_lo=64, rank_r=3)
-        wd_q = self._assert_valid_slot_entries(receipt.query_entries, expected_lo=80, rank_r=3)
+        wd_k = self._assert_coefficients(receipt.key, rank_r=3)
+        wd_q = self._assert_coefficients(receipt.query, rank_r=3)
         wd_all = torch.cat([wd_k, wd_q], dim=1)
         gamma_in = _get_norm_multiplier(model.model.layers[GQA_LAYER].input_layernorm, D_MODEL, torch.device("cpu"), model=model).double()
         wv_scaled = model.model.layers[GQA_LAYER].self_attn.v_proj.weight.detach().double() * gamma_in.unsqueeze(0)
         self.assertLess(float((wv_scaled @ wd_all).norm(dim=0).max().item()), 1e-5)
         self.assertLess(float((v_forb.double() @ wd_all).norm(dim=0).max().item()), 1e-5)
 
-        _, off_k = _eval_entries_delta(receipt.key_entries, torch.cat([X_ddl_off, X_bg], dim=0))
-        _, off_q = _eval_entries_delta(receipt.query_entries, torch.cat([X_qry_off, X_bg], dim=0))
+        _, off_k = _eval_entries_delta(receipt.key, torch.cat([X_ddl_off, X_bg], dim=0))
+        _, off_q = _eval_entries_delta(receipt.query, torch.cat([X_qry_off, X_bg], dim=0))
         self.assertLess(max(off_k, off_q), 0.02)
 
         post_margins = _nope_pair_margins(
             model, pairs, receipt.copy_heads,
-            lambda x: _eval_entries_delta(receipt.key_entries, x)[0],
-            lambda x: _eval_entries_delta(receipt.query_entries, x)[0],
+            lambda x: _eval_entries_delta(receipt.key, x)[0],
+            lambda x: _eval_entries_delta(receipt.query, x)[0],
         )
         self.assertTrue(all(m > 0.5 for m in post_margins), f"Expected all 6 pairs positive, got {post_margins}")
         self.assertGreater(sum(post_margins) / len(post_margins), 1.0)
@@ -321,31 +294,31 @@ class RelationalBridgeTests(unittest.TestCase):
     def test_rectangular_qwen3_q_proj_layout_and_none_forb_basis(self) -> None:
         model, pairs, X_ddl_off, X_qry_off, X_bg, _ = _build_mini_model_and_fixture(interleaved_q_gate=False, seed=20261130)
         self.assertEqual(tuple(model.model.layers[GQA_LAYER].self_attn.q_proj.weight.shape), (NUM_Q_H * HEAD_DIM, D_MODEL))
-        receipt = compile_rank_r_nope_relational_bridge(
+        receipt = fit_relational_bridge(
             model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg,
-            v_forb_basis=None, rank_r=3, slot_lo_key=0, slot_lo_qry=12,
+            v_forb_basis=None, rank_r=3,
         )
         self.assertGreater(receipt.mean_matched_vs_decoy_margin_after, receipt.mean_matched_vs_decoy_margin_before + 1.0)
         self.assertLess(receipt.q_gate_leak_max, 1e-5)
         self.assertLess(receipt.wv_leak_max, 1e-5)
         self.assertLess(receipt.forb_leak_max, 1e-5)
         self.assertLess(receipt.off_cursor_act_max, 0.02)
-        self._assert_valid_slot_entries(receipt.key_entries, expected_lo=0, rank_r=3)
-        self._assert_valid_slot_entries(receipt.query_entries, expected_lo=12, rank_r=3)
+        self._assert_coefficients(receipt.key, rank_r=3)
+        self._assert_coefficients(receipt.query, rank_r=3)
 
     def test_fail_closed_validation_errors(self) -> None:
         model, pairs, X_ddl_off, X_qry_off, X_bg, v_forb = _build_mini_model_and_fixture(interleaved_q_gate=True)
         for bad_layer in (-1, 0, 2, 5):
             with self.subTest(bad_layer=bad_layer), self.assertRaises(ValueError):
-                compile_rank_r_nope_relational_bridge(model, bad_layer, pairs, X_ddl_off, X_qry_off, X_bg)
+                fit_relational_bridge(model, bad_layer, pairs, X_ddl_off, X_qry_off, X_bg)
         with self.assertRaises(ValueError):
-            compile_rank_r_nope_relational_bridge(model, GQA_LAYER, [], X_ddl_off, X_qry_off, X_bg)
+            fit_relational_bridge(model, GQA_LAYER, [], X_ddl_off, X_qry_off, X_bg)
         for bad_rank in (0, -1):
             with self.subTest(bad_rank=bad_rank), self.assertRaises(ValueError):
-                compile_rank_r_nope_relational_bridge(model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, rank_r=bad_rank)
+                fit_relational_bridge(model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, rank_r=bad_rank)
         no_attn_model, *_ = _build_mini_model_and_fixture(interleaved_q_gate=True, include_self_attn_on_gqa=False)
         with self.assertRaises(ValueError):
-            compile_rank_r_nope_relational_bridge(no_attn_model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, v_forb_basis=v_forb)
+            fit_relational_bridge(no_attn_model, GQA_LAYER, pairs, X_ddl_off, X_qry_off, X_bg, v_forb_basis=v_forb)
 
 
 if __name__ == "__main__":

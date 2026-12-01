@@ -1,4 +1,4 @@
-"""Adversarial unit tests for Station S1 (`mech_interp.v6_compiler.propagator`)."""
+"""Adversarial unit tests for Station S1 (`mech_interp.circuit_gpu_fitter.transport.propagator`)."""
 from __future__ import annotations
 
 import copy
@@ -17,7 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from mech_interp.v6_compiler import (  # noqa: E402
+from mech_interp.circuit_gpu_fitter.transport import (  # noqa: E402
     TransportBasisReceipt,
     fit_laminar_transport_basis,
     propagate_aux_entries_with_transport,

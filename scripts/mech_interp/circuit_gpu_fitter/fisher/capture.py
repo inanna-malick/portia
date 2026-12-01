@@ -1,7 +1,7 @@
 """Validate circuit plans, hydrate sidecars and bind capture provenance."""
 from __future__ import annotations
 
-from .. import fisher_compiler as _pkg
+from .. import fisher as _pkg
 
 from dataclasses import dataclass
 import json
@@ -17,7 +17,7 @@ from portia_schemas.capture_and_plan import (
 )
 
 import torch
-from ..activation_sidecar import read_activation_sidecar, tensors_content_sha256 as _compute_tensors_content_sha256
+from ...activation_sidecar import read_activation_sidecar, tensors_content_sha256 as _compute_tensors_content_sha256
 from .prosthetics import _resolve_final_norm_scale, _resolve_rmsnorm_convention_and_eps, _scale_raw_norm_weight
 
 
