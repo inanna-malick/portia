@@ -348,7 +348,6 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
         .collect();
     for bank in [
         "Prefill:User",
-        "Prefill:Schema",
         "Prefill:ToolObs",
         "OrientTrunk",
         "ModePayload:Probe",
@@ -360,6 +359,11 @@ fn rpc_stdio_server_manages_concurrent_sessions_autocommit_wal_backup_and_forens
     ] {
         assert!(mounted_banks.contains(bank), "missing CartridgeBank {bank}: {mounted_banks:?}");
     }
+    // Literal schema markup in an operator message must retain user provenance.
+    assert!(!mounted_banks.contains("Prefill:Schema"));
+    assert!(dump["spans"].as_array().unwrap().iter().any(|span|
+        span["mounted_bank"] == "Prefill:User"
+            && span["raw_text"].as_str().is_some_and(|text| text.contains("<schema>CREATE TABLE wallets"))));
     assert_eq!(dump["spans"][0]["captured_pre_mlp_l2_norms"], json!([5.0]));
     assert_eq!(dump["spans"][0]["token_ids"], json!([101, 102, 103]));
     let dump2 = client.call_ok(
