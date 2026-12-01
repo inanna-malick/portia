@@ -1,5 +1,6 @@
 //! Checkpoint tokenizer selection and plain or explicitly framed encoding.
 use crate::model_identity::EffectiveTokenizer;
+pub use portia_core::bpe::{NaturalVocabCeiling, NaturalVocabulary, PlainBpeTokens};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
