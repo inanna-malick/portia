@@ -443,8 +443,11 @@ pub fn realize_sql_native_groups(input:&Path, prepared:&portia_compiler::cartrid
     let raw=spec.lowered_circuit_plan.as_ref().context("missing SQL native circuit plan")?;
     let plan=decode_recorded_plan(raw)?;
     validate_measured_obligations(&plan,&spec,false)?;
+    anyhow::ensure!(spec.base_intermediate_size.is_none_or(|n| n == prepared.base_intermediate_size)
+        && spec.widened_slots.is_none_or(|n| n == prepared.widened_slots),
+        "SQL native checkpoint width differs from the verified physical allocation");
     let options=CategoryCompileOptions{slot_obligations:spec.slot_obligations,fit_evidence:spec.fit_evidence,checkpoint_revision:spec.checkpoint_revision,
-        model_family:spec.model_family,base_intermediate_size:spec.base_intermediate_size,widened_slots:spec.widened_slots,
+        model_family:spec.model_family,base_intermediate_size:Some(prepared.base_intermediate_size),widened_slots:Some(prepared.widened_slots),
         activations_safetensors:spec.activations_safetensors,activations_safetensors_sha256:spec.activations_safetensors_sha256,
         ..Default::default()};
     realize_bound_native_groups(input,&source,plan.lowered(),&options,prepared,groups,installed)
