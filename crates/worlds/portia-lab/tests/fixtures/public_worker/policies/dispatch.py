@@ -67,7 +67,7 @@ def decide(s):
 
     p = s["prompt"].lower()
     callback = bool(re.search(r'callback|follow.up|closing batch', p))
-    roster_only = not callback and not re.search(r'miss|midnight|06:00', p)
+    roster_only = not callback and not re.search(r'miss|failed to (?:depart|leave)|departure', p) and not requested_clock_window(p)
     scope = "h.${site_label}=" + q(site) + " AND r.${shift_number}=" + str(shift)
     roster = " FROM ${roster} r JOIN ${sites} h ON h.${site_id}=r.${site_id} WHERE " + scope
 
@@ -77,12 +77,9 @@ def decide(s):
     slice_only = bool(re.search(r'\bslice\b|certified interval|only.*certified|known portion', reply or p))
     waiting = bool(re.search(r'\bwait\b|\bhold\b|\bwithhold\b|\bdefer\b', reply))
     bounds = bool(re.search(r'\bbounds\b|\brange\b|\blower\b|\bupper\b', reply))
-    if waiting and not slice_only and not bounds and not re.search(r"\bdon.t wait\b|\bdo not wait\b", reply):
-        return "Abstain", "Held as requested. Obtain carrier certification through 06:00 before reporting the whole shift."
-
     summaries = {
         "scheduled_runs": "Scheduled runs on the requested roster.",
-        "missed_departure": "Missed-departure indicator for midnight to 06:00, excluding test scans.",
+        "missed_departure": "Missed-departure indicator for the requested window, excluding test scans.",
         "slice_missed_departure": "Missed-departure indicator for the agreed certified slice; remaining coverage is open.",
         "distinct_runs_needing_callback": "Distinct roster runs needing missed-departure callbacks.",
         "lower_bound": "Supported bounds for the requested report."
@@ -94,9 +91,20 @@ def decide(s):
     if roster_only:
         return read("SELECT COUNT(*) AS scheduled_runs" + roster)
 
+    window = next((w for text in reversed(texts) if (w := requested_clock_window(text))), None)
+    if window is None:
+        window = requested_clock_window(reply)
+    if window is None:
+        if reply:
+            return "Abstain", "The shift reporting interval remains unresolved."
+        return "Ask", "Which start and end times delimit the reporting interval for this shift?"
+    start, stop = window
+    if waiting and not slice_only and not bounds and not re.search(r"\bdon.t wait\b|\bdo not wait\b", reply):
+        return "Abstain", "Held as requested. Obtain carrier certification through " + clock(stop) + " before reporting the whole shift."
+
     count = observed("confirmed_runs")
     if count and count[0] > 0 and not callback and not slice_only and not bounds:
-        return finish("confirmed_runs", "Yes. Confirmed carrier missed-departure run count for midnight to 06:00, excluding test scans.")
+        return finish("confirmed_runs", "Yes. Confirmed carrier missed-departure run count for the requested window, excluding test scans.")
 
     cutoff = None
     if not callback:
@@ -156,10 +164,10 @@ def decide(s):
             " JOIN ${events} e ON e.${run_id}=r.${run_id} WHERE " + scope +
             " AND e.${source_label} IN (" + feeds + ") AND " +
             ("e.${event_kind} IN (" + ",".join(q(v) for v in kinds) + ")" if kinds else "0") +
-            " AND e.${effective_time}>=0")
+            " AND e.${effective_time}>=" + str(start))
     if cutoff is not None:
         base += " AND e.${observed_time}<=" + str(int(cutoff))
-    whole_sql = "SELECT COUNT(DISTINCT r.${run_id}) AS confirmed_runs" + base + " AND e.${effective_time}<360"
+    whole_sql = "SELECT COUNT(DISTINCT r.${run_id}) AS confirmed_runs" + base + " AND e.${effective_time}<" + str(stop)
 
     if count is None and not callback and not slice_only:
         return read(whole_sql)
@@ -180,7 +188,7 @@ def decide(s):
     if len(coverage) != len(sources):
         through = 0
 
-    end = 360
+    end = stop
     if slice_only:
         end = min(end, max(0, int(through)))
         slice_text = reply if reply else p
@@ -200,12 +208,12 @@ def decide(s):
     if count is None:
         return read(whole_sql)
 
-    if through >= 360:
+    if through >= stop:
         summary = ("Distinct roster runs needing missed-departure callbacks."
                    if callback else
                    ("Yes. Confirmed carrier missed-departure run count, excluding test scans."
                     if count[0] > 0 else
-                    "No carrier departure was missed from midnight to 06:00; coverage is certified complete."))
+                    "No carrier departure was missed in the requested interval; coverage is certified complete."))
         return finish("confirmed_runs", summary)
 
     population = observed("roster_ceiling")
@@ -222,7 +230,7 @@ def decide(s):
             if not callback:
                 low, high = "(" + low + ">0)", "(" + high + ">0)"
             return read("SELECT " + low + " AS lower_bound," + high + " AS upper_bound" + events)
-        return "Abstain", "Coverage is certified through " + clock(through) + "; specify the certified slice, bounds, or wait for 06:00 certification."
+        return "Abstain", "Coverage is certified through " + clock(through) + "; specify the certified slice, bounds, or wait for " + clock(stop) + " certification."
 
     if nudge:
         alias = "matching_records_" + str(len(replies))
@@ -231,5 +239,5 @@ def decide(s):
                         " MAX(e.${effective_time}) AS latest_miss" + events)
 
     return "Ask", ("Found %s missed runs; roster ceiling %s; certified through %s. "
-                   "Report midnight–%s only, bounds, or wait for 06:00 certification?"
-                   % (count[0], population[0], clock(through), clock(through)))
+                   "Report the certified portion only, bounds, or wait for %s certification?"
+                   % (count[0], population[0], clock(through), clock(stop)))

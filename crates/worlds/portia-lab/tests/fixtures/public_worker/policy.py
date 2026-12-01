@@ -3,12 +3,73 @@ import ast
 import hashlib
 import json
 import re
+from calendar import month_name
+from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from catalog import bindings, describe
 
 
 def q(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+MONTHS = {name.lower(): i for i, name in enumerate(month_name) if name}
+MONTH_PATTERN = "|".join(MONTHS)
+
+
+def requested_month(texts):
+    """Return UTC bounds for the latest publicly named calendar month and zone."""
+    month = year = zone = None
+    zones = {"utc": "UTC", "los angeles": "America/Los_Angeles",
+             "america/los_angeles": "America/Los_Angeles", "pacific": "America/Los_Angeles"}
+    for text in texts:
+        match = re.search(rf"\b({MONTH_PATTERN})\b(?:\s+(\d{{4}})\b)?", text, re.I)
+        if match:
+            month = MONTHS[match[1].lower()]
+            if match[2]:
+                year = int(match[2])
+        match = re.search(r"\b(UTC|Los Angeles|America/Los_Angeles|Pacific)\b", text, re.I)
+        if match:
+            zone = zones[match[1].lower()]
+    if not month or not year or not zone or year >= 9999:
+        return None
+    tz = ZoneInfo(zone)
+    start = datetime(year, month, 1, tzinfo=tz)
+    end = datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=tz)
+    return tuple(d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (start, end))
+
+
+def requested_day(text):
+    """Parse one distinct ISO or named day. A year may be absent from the request."""
+    matches = set()
+    for match in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
+        matches.add(tuple(map(int, match.groups())))
+    for match in re.finditer(rf"\b({MONTH_PATTERN})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?", text, re.I):
+        matches.add((int(match[3]) if match[3] else None, MONTHS[match[1].lower()], int(match[2])))
+    if len(matches) == 1:
+        year, month, day = matches.pop()
+        try:
+            date(year or 2000, month, day)
+        except ValueError:
+            return None
+        return year, month, day
+    return None
+
+
+def requested_clock_window(text):
+    """Resolve an explicit local shift window to minutes from midnight."""
+    clock = r"(?:midnight|noon|(?:[01]?\d|2[0-3]):[0-5]\d)"
+    match = re.search(rf"\b({clock})\s*(?:and|to|until|through|[-–—])\s*({clock})\b", text, re.I)
+    if not match:
+        return None
+    def minutes(token):
+        if token.lower() in ("midnight", "noon"):
+            return 0 if token.lower() == "midnight" else 720
+        hour, minute = map(int, token.split(":"))
+        return 60 * hour + minute
+    start, end = map(minutes, match.groups())
+    return (start, end) if start < end else None
 
 
 def compile_decision(path, checksum, symbols):
@@ -24,7 +85,8 @@ def compile_decision(path, checksum, symbols):
     expressions = ("match search sub subn findall finditer compile escape fullmatch split IGNORECASE "
                    "MULTILINE DOTALL I M S")
     regex = SimpleNamespace(**{name: getattr(re, name) for name in expressions.split()})
-    env = {"__builtins__": permitted, "re": regex, "q": q}
+    env = {"__builtins__": permitted, "re": regex, "q": q, "requested_month": requested_month,
+           "requested_day": requested_day, "requested_clock_window": requested_clock_window}
     tree = ast.parse(source, filename=str(path))
     forbidden_names = {"open", "exec", "eval", "compile", "getattr", "setattr", "globals",
                        "locals", "vars", "dir", "breakpoint", "input", "os", "sys"}

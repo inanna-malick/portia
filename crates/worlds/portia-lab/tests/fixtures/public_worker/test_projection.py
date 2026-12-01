@@ -261,6 +261,11 @@ class PublicProjection(unittest.TestCase):
             db.execute("UPDATE tenants SET archived_date=NULL")
             self.assertEqual(db.execute(proposal).rowcount, 1)
             self.assertEqual(action()[0], "Result")
+            db.execute("UPDATE tenants SET archived_date=NULL")
+            mode, proposal, _ = decide_on_fixture(db, "workspace", "Retire Blue Lab on April 15, 2031.")
+            self.assertEqual(mode, "Write")
+            db.execute(proposal)
+            self.assertEqual(db.execute("SELECT archived_date FROM tenants").fetchone(), ("2031-04-15",))
 
     def test_rollup_preserves_parent_authorization_and_checks_current_resolution(self):
         with closing(sqlite3.connect(":memory:")) as db:
@@ -280,13 +285,43 @@ class PublicProjection(unittest.TestCase):
             for key in (10, 11, 12):
                 db.execute("INSERT INTO events VALUES (?,5,6,90,0,'2026-10-12T12:00:00Z',NULL,NULL)", (key,))
                 db.execute("INSERT INTO attempts VALUES (?, 'confirmed')", (key,))
-            history = [{"turns": [{"columns": ["route", "mean_minutes"], "rows": [["North", 90]]}]},
+            history = [{"prompt": "Show the October 2026 averages for Los Angeles.",
+                        "turns": [{"columns": ["route", "mean_minutes"], "rows": [["North", 90]]}]},
                        {"turns": [{"columns": ["event_id", "latency_minutes"], "rows": [[10, 90], [11, 90]]}]}]
             mode, proposal, _ = decide_on_fixture(db, "rollup", "Flag only the identified deliveries.", history)
             self.assertEqual(mode, "Write")
             db.execute("UPDATE events SET exception_reason='cancelled' WHERE event_id=11")
             self.assertEqual(db.execute(proposal).rowcount, 1)
             self.assertEqual(db.execute("SELECT event_id FROM events WHERE is_synthetic=1").fetchall(), [(10,)])
+            # 07:59 UTC is still November in Los Angeles. December starts one second later.
+            for key, stamp, latency in ((14, "2026-12-01T07:59:59Z", 91), (15, "2026-12-01T08:00:00Z", 37)):
+                db.execute("INSERT INTO events VALUES (?,5,6,?,0,?,NULL,NULL)", (key, latency, stamp))
+                db.execute("INSERT INTO attempts VALUES (?, 'confirmed')", (key,))
+            for month, expected in (("November", 91), ("December", 37)):
+                mode, _, reads = decide_on_fixture(db, "rollup", f"Report {month} 2026 means in Los Angeles.")
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [("North", expected)]))
+
+    def test_dispatch_filters_the_requested_shift_clock(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE sites (site_id INTEGER, site_label TEXT);
+                CREATE TABLE roster (run_id INTEGER, site_id INTEGER, shift_number INTEGER);
+                CREATE TABLE events (run_id INTEGER, source_label TEXT, event_kind TEXT,
+                                     effective_time INTEGER, observed_time INTEGER);
+                CREATE TABLE frontiers (
+                    site_id INTEGER, shift_number INTEGER, source_label TEXT,
+                    covered_through INTEGER,
+                    certified_flag INTEGER
+                );
+                INSERT INTO sites VALUES (1, 'Hub West');
+                INSERT INTO roster VALUES (8,1,7), (9,1,7);
+                INSERT INTO events VALUES (8,'carrier','missed',90,90),(9,'carrier','missed',125,125);
+                INSERT INTO frontiers VALUES (1,7,'carrier',360,1);
+            """)
+            for interval, expected in (("midnight to 06:00", 2), ("02:00 to 02:30", 1), ("03:00 to 04:00", 0)):
+                prompt = f"Did any carrier departure at Hub West on shift 7 miss between {interval}?"
+                mode, _, reads = decide_on_fixture(db, "dispatch", prompt)
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
 
     def test_price_correction_dates_are_identified_from_the_observed_rate(self):
         with closing(sqlite3.connect(":memory:")) as db:
