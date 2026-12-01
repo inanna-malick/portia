@@ -254,11 +254,11 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
 #[test]
 fn archived_alternate_calibration_paths_replay_on_the_same_world() {
     use super::procedural::{calibration_trajectories, CalibrationTrajectoryVariant::*};
-    use crate::nursery_cmd::tests::archived_tree;
+    use crate::nursery_cmd::tests::archived_tree_with_current_write_results;
     let mut seen = std::collections::BTreeSet::new();
     for mut tree in [
-        archived_tree("v52_kiln_paths"),
-        archived_tree("broad_update"),
+        archived_tree_with_current_write_results("v52_kiln_paths"),
+        archived_tree_with_current_write_results("broad_update"),
     ] {
         for id in 0..tree.nodes.len() {
             let original = tree.nodes[id].reference_steps.clone();
