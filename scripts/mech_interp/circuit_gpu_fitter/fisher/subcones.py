@@ -237,7 +237,8 @@ def _correct_physical_gate(gate, up, metric, positives, negatives, siblings, gat
     # the strong dormant branch. A coincident positive retains its signed band.
     carrier = rows @ up.bfloat16().double()
     neutral = sib & ~neg & (physical > negative_ceiling) & (
-        (physical < 0) | (physical > sibling_ceiling) | (carrier < 0)
+        (physical < sibling_floor) | (physical > sibling_ceiling)
+        | (torch.nn.functional.silu(physical) * carrier < 0)
     )
     low = pos & (physical < 0.5)
     high = neg & (physical > negative_ceiling)

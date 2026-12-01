@@ -140,6 +140,15 @@ class WorkerTest(unittest.TestCase):
         self.assertLess((rows[2].double() @ gate).item(), -6.)
         self.assertGreater((rows[0].double() @ gate).item(), .5)
         self.assertLess((sibling.bfloat16().double() @ gate).abs().item(), .10)
+        physical_rows = torch.cat((rows[[0, 2]], sibling)).bfloat16().double()
+        gates, carriers, writers = (
+            after[self.fisher["outputs"][role]].bfloat16().double()
+            for role in ("gate", "up", "down")
+        )
+        writes = (torch.nn.functional.silu(physical_rows @ gates.T) * (physical_rows @ carriers.T)) @ writers
+        self.assertGreater((writes[0] @ data["contrast"].double()).item(), 0.)
+        self.assertLess(writes[1].norm().item(), .02)
+        self.assertLess(writes[2].norm().item(), .02)
         for role in ("up", "down"):
             name = self.fisher["outputs"][role]
             self.assertTrue(torch.equal(before[name], after[name]))

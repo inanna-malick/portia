@@ -69,7 +69,7 @@ impl FitRequest {
                 anyhow::bail!("a shutter request requires installed recurrent registers")
             }
         };
-        manifest.bind_projected_bank_release(routing, installed, shutters, rapid_projection)?;
+        manifest.bind_dynamic_bank_release(routing, installed, shutters, rapid_projection)?;
         Ok(())
     }
 }
