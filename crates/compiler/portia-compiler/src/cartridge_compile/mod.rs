@@ -7,6 +7,7 @@ pub(crate) mod elaborate;
 pub mod input_specs;
 pub mod gpu_fit;
 pub(crate) mod pipeline;
+pub use pipeline::realize_native_leaves;
 pub mod prepare;
 #[cfg(test)]
 mod tests;
@@ -28,12 +29,11 @@ pub use prepare::{
 };
 
 use crate::wire::layer::LayerMap;
-use crate::wire::{WireBisimulationReceipt, WireCartridgeManifestJson};
-use anyhow::Result;
+use crate::wire::WireBisimulationReceipt;
 use portia_core::{Mode, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Session mutability mode (`ReadOnly` vs `ReadWrite`), pruning `Mode::Write` obligations when `ReadOnly`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -192,7 +192,7 @@ pub struct CompileCartridgeInputSpec {
     pub allow_synthetic_fixture_targets: bool,
 }
 
-/// Provenance & bisimulation receipt produced by [`compile_cartridge`].
+/// Provenance & bisimulation receipt produced by [`realize_native_leaves`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompileProvenanceReceipt {
     pub capture_source: CaptureSource,
@@ -202,54 +202,4 @@ pub struct CompileProvenanceReceipt {
     pub active_modes: Vec<Mode>,
     #[serde(flatten)]
     pub bisim: WireBisimulationReceipt,
-}
-
-/// Compile a [`WireCartridgeManifestJson`] in pure Rust (`ReadWrite`, `ProductionCheckpointOnly`).
-pub fn compile_cartridge_command(
-    input_json: &Path,
-    out_json: &Path,
-) -> Result<WireCartridgeManifestJson> {
-    let (cartridge, _) = compile_cartridge(
-        input_json,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        out_json,
-    )?;
-    Ok(cartridge)
-}
-
-/// Compile explicit [`PipeSlotObligationSpec`]s from `input_json` into `out_json` via `ir::Circuit`.
-pub fn compile_cartridge(
-    input_json: &Path,
-    mutability: CompileSessionMutability,
-    target_policy: TargetReadoutPolicy,
-    out_json: &Path,
-) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    compile_cartridge_with_plan_validator(
-        input_json,
-        mutability,
-        target_policy,
-        out_json,
-        CompileCartridgeInputSpec::reject_embedded_plan,
-    )
-}
-
-/// Compile after the domain owner validates any embedded plan; hash the original capture metadata.
-pub fn compile_cartridge_with_plan_validator(
-    input_json: &Path,
-    mutability: CompileSessionMutability,
-    target_policy: TargetReadoutPolicy,
-    out_json: &Path,
-    validate_plan: impl FnOnce(&serde_json::value::RawValue, &CompileCartridgeInputSpec) -> Result<()>,
-) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
-    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, validate_plan)?;
-    let gaps = spec.capture_scope.as_ref().map_or(&[][..], |scope| scope.reasons.as_slice());
-    if !gaps.is_empty() {
-        anyhow::bail!("targeted diagnostic capture lacks required calibration coverage: {}", gaps.join("; "));
-    }
-    anyhow::ensure!(
-        spec.status != CaptureStatus::DiagnosticActivations,
-        "targeted diagnostic capture lacks the required calibration coverage"
-    );
-    pipeline::compile_cartridge_input(spec, input_json, mutability, target_policy, out_json)
 }

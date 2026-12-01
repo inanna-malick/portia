@@ -14,14 +14,22 @@ use portia_core::{CartridgeBank, MountPolicy, SpanGrammarSource};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Compile a [`WireCartridgeManifestJson`] and [`CompileProvenanceReceipt`] via `portia-compiler`.
-pub fn compile_cartridge_input(
+/// Realize a domain-validated native capture in memory. Relative sidecars resolve
+/// against the original capture path. Publication belongs to the fitting pipeline.
+pub fn realize_native_leaves(
     spec: super::CompileCartridgeInputSpec,
     input_json: &Path,
     mutability: CompileSessionMutability,
     target_policy: TargetReadoutPolicy,
-    out_json: &Path,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
+    let gaps = spec.capture_scope.as_ref().map_or(&[][..], |scope| scope.reasons.as_slice());
+    if !gaps.is_empty() {
+        anyhow::bail!("targeted diagnostic capture lacks required calibration coverage: {}", gaps.join("; "));
+    }
+    anyhow::ensure!(
+        spec.status != super::CaptureStatus::DiagnosticActivations,
+        "targeted diagnostic capture lacks the required calibration coverage"
+    );
     let prep = prepare::prepare_compile_inputs(spec, input_json, mutability, target_policy)?;
 
     let mut elaborated = elaborate::elaborate_circuit_and_geometry(&prep)?;
@@ -91,15 +99,6 @@ pub fn compile_cartridge_input(
             bail!("required payload bank {bank} has no nonzero verified slots");
         }
     }
-
-    let compact_json = cartridge
-        .to_json_compact()
-        .context("failed to serialize WireCartridgeManifestJson")?;
-    if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(out_json, compact_json)
-        .with_context(|| format!("failed to write compiled cartridge to {out_json:?}"))?;
 
     let provenance = CompileProvenanceReceipt {
         capture_source: prep.capture_source,

@@ -95,7 +95,7 @@ mod downstream_api_witness {
     use crate::{
         apply_partial_rope_in_place,
         cartridge_compile::{
-            compile_cartridge, compile_cartridge_command, verify_wire_cartridge_bisimulation,
+            realize_native_leaves, verify_wire_cartridge_bisimulation,
             CompileSessionMutability, MountTarget, ObligationSource, PipeSlotObligationSpec,
             SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
         },
