@@ -14,7 +14,7 @@ The in-weight backend lowers native head payloads through safetensors-surgeon. T
   `mask_and_rescue.rs` evaluates state-exact `[vocab_size]` masks and EOS-rescue drains.
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
-- `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle in `tests/stock_qwen35.rs` measures recurrent state drift and disarmed logits after 1,000 hold tokens.
+- `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle lives on the real compiler export path in `portia-compiler::export_safetensors::tests` and `safetensors-surgeon/tests/hf_dark_pin.py`.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
 - `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
   decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`
@@ -27,4 +27,4 @@ keeps its independent oracles in `tests/suite/`. Keep the fixture exporters at
 the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name.
 `tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
 
-`in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords. The native port verifier streams every embedding row, checks the receiver RMSNorm gain, and requires inactive upstream residual writers for deeper receivers. Normal export applies these checks to both source and staged weights.
+The native lexical receiver streams every effective BF16 embedding row. It resolves a positive homogeneous reference and signed read/write projections at the real first-layer input RMSNorm. The native card parks dormant keys at the last, unqueried address, calibrates each read channel against its checkpoint gain, and checks staged operand and tokenizer identity. The stock oracle compares tied BF16 logits, FP32-cloned cache drift after 1,000 cached and chunked holds, and stock greedy token recovery.

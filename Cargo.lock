@@ -4391,6 +4391,7 @@ name = "portia-tensor-vm"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "half",
  "proptest",
  "safetensors",
  "safetensors-surgeon",
