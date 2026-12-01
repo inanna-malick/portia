@@ -10,7 +10,10 @@ fn decode_recorded_plan(raw: &serde_json::value::RawValue) -> Result<LoweredSqlC
 
 /// Reconstruct and verify the SQL circuit without reserializing the capture's wire plan.
 pub fn validate_sql_plan(raw: &serde_json::value::RawValue, spec: &CompileCartridgeInputSpec) -> Result<()> {
-    let plan = decode_recorded_plan(raw)?;
+    validate_measured_obligations(&decode_recorded_plan(raw)?, spec)
+}
+
+fn validate_measured_obligations(plan: &LoweredSqlCircuitPlan, spec: &CompileCartridgeInputSpec) -> Result<()> {
     for (rule, recipe) in &plan.orient_router.margin_assists {
         let mut supplied = spec.obligations.iter().flatten().filter(|o| o.obligation_id == rule.as_str());
         let obligation = supplied.next().with_context(|| {
@@ -49,6 +52,15 @@ impl SqlRecipeSnapshot {
         family: Option<&str>,
         config: portia_compiler::QwenCheckpointConfig,
     ) -> Result<Self> {
+        Self::for_capture(dir, family, config, None)
+    }
+
+    fn for_capture(
+        dir: &Path,
+        family: Option<&str>,
+        config: portia_compiler::QwenCheckpointConfig,
+        measured_precision: Option<portia_core::ComputeDtype>,
+    ) -> Result<Self> {
         let path = dir.join("tokenizer.json");
         let tokenizer = super::load_sql_tokenizer(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -64,7 +76,7 @@ impl SqlRecipeSnapshot {
         let compat = portia_arch::model_identity::compute_snapshot_compatibility_key(
             dir,
             family,
-            portia_core::ComputeDtype::parse_canonical(precision)?,
+            measured_precision.unwrap_or(portia_core::ComputeDtype::parse_canonical(precision)?),
             None,
         )?;
         let topology =
@@ -127,8 +139,10 @@ pub fn sql_circuit_plan_from_capture_json(
     selection: CaptureRecipeSelection,
 ) -> Result<(LoweredSqlCircuitPlan, std::path::PathBuf)> {
     let mut recorded_plan = None;
-    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw, _| {
-        recorded_plan = Some(decode_recorded_plan(raw)?);
+    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw, capture| {
+        let plan = decode_recorded_plan(raw)?;
+        validate_measured_obligations(&plan, capture)?;
+        recorded_plan = Some(plan);
         Ok(())
     })?;
     let directory = tokenizer
@@ -160,7 +174,12 @@ pub fn sql_circuit_plan_from_capture_json(
         };
         return Ok((plan, path));
     }
-    let checkpoint = SqlRecipeSnapshot::open(&checkpoint_dir()?, spec.model_family.as_deref())?;
+    let directory = checkpoint_dir()?;
+    let checkpoint = SqlRecipeSnapshot::for_capture(
+        &directory, spec.model_family.as_deref(),
+        portia_compiler::QwenCheckpointConfig::from_checkpoint_dir(&directory)?,
+        recorded_plan.as_ref().map(|plan| plan.topology().compatibility.compute_dtype()),
+    )?;
     let tokenizer_path = checkpoint.directory.join("tokenizer.json");
     if let Some(old) = &recorded_plan {
         ensure!(old.topology() == &checkpoint.topology, "fresh SQL recipe checkpoint differs from recorded topology");
@@ -201,13 +220,15 @@ pub fn sql_circuit_plan_from_capture_json(
         style,
     )
     .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
+    let mut measured_count = None;
     for layer in std::iter::once(plan.target_layer).chain(plan.aux_layer) {
         let observed = sidecar.as_ref().and_then(|file| file.shapes.get(&format!("activations.{layer}")).copied())
             .or_else(|| spec.activations.get(&portia_core::LayerIndex::new(layer))
-                .and_then(|rows| rows.first().map(|first| [rows.len(), first.len()])));
+                .and_then(|rows| rows.first().filter(|first| rows.iter().all(|r| r.len() == first.len())).map(|first| [rows.len(), first.len()])));
         if selection == CaptureRecipeSelection::Refresh {
-            ensure!(matches!(observed, Some([n, w]) if n > 0 && w == d_model),
-                "fresh SQL recipe requires measured activation rows at layer {layer} with width {d_model}");
+            let [count, width] = observed.with_context(|| format!("fresh SQL recipe requires measured activation rows at layer {layer}"))?;
+            ensure!(count > 0 && width == d_model, "fresh layer {layer} requires nonempty rows of width {d_model}");
+            ensure!(measured_count.get_or_insert(count) == &count, "fresh SQL target and auxiliary capture rows are unaligned");
         } else if layer == plan.target_layer {
             let width = observed.map(|[_, w]| w).or(geometry_width).context("capture lacks its measured residual width")?;
             ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
@@ -240,7 +261,9 @@ pub fn publish_sql_circuit_plan(
     super::verify_sql_plan_tokenizer(plan, path)
         .with_context(|| format!("verifying SQL recipe token IDs with {}", path.display()))?;
     if let Some(snapshot) = path.parent().filter(|dir| dir.join("config.json").is_file()) {
-        let checkpoint = SqlRecipeSnapshot::open(snapshot, Some(plan.topology().compatibility.canonical_model_family()))?;
+        let key = &plan.topology().compatibility;
+        let checkpoint = SqlRecipeSnapshot::for_capture(snapshot, Some(key.canonical_model_family()),
+            portia_compiler::QwenCheckpointConfig::from_checkpoint_dir(snapshot)?, Some(key.compute_dtype()))?;
         ensure!(&checkpoint.topology == plan.topology(), "SQL plan topology or checkpoint identity differs from the selected snapshot");
     }
     portia_compiler::report::write_json_bytes_atomic(out, &serde_json::to_vec_pretty(plan)?)

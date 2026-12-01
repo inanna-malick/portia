@@ -343,6 +343,8 @@ fn capture_export_preserves_the_recorded_router_selection() {
     run_compile(&out, &["--emit-circuit-plan", "--model", "2b-base"]).unwrap();
     let mut recorded: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
     fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
+    // Worker precision is independent of BF16 checkpoint storage. Replayed CPU captures ran FP32.
+    recorded["topology"]["compatibility"]["compute_dtype"] = "float32".into();
     let selection = "exit_speaker_boost_rules";
     let defaults = recorded["domain_spec"]["orient_router"][selection].clone();
     for selection in [serde_json::json!([]), serde_json::json!(["R0_chitchat_ask"])] {
@@ -360,6 +362,9 @@ fn capture_export_preserves_the_recorded_router_selection() {
     if let Some(aux) = recorded["domain_spec"]["aux_layer"].as_u64() {
         fs::write(&capture, measured.to_string()).unwrap();
         assert!(run_compile(&out, &flags).is_err(), "every requested auxiliary site needs measured rows");
+        measured["activations"][aux.to_string()] = serde_json::json!([vec![0.0; 2048], vec![0.0;2048]]);
+        fs::write(&capture, measured.to_string()).unwrap();
+        assert!(run_compile(&out, &flags).is_err(), "mismatched target/aux physical row counts");
         measured["activations"][aux.to_string()] = serde_json::json!([vec![0.0; 2048]]);
     }
     fs::write(&capture, measured.to_string()).unwrap();
