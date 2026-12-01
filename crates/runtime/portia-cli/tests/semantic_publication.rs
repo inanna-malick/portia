@@ -37,6 +37,12 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "fit_fixtures/margin.rs"]
+mod margin;
+
+#[path = "fit_fixtures/mixed.rs"]
+mod mixed;
+
 fn py() -> Command {
     let mut p = Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
     p.env(
@@ -121,6 +127,7 @@ impl Event {
     }
 }
 struct Capture {
+    layer: portia_core::LayerIndex,
     events: [Vec<Event>; 2],
     slots: [ClipboardSlotId; 2],
     trigger: Locus,
@@ -157,7 +164,7 @@ impl Capture {
         };
         let pos = select(0, &|e| e.positive);
         let neg = select(0, &|e| !e.positive);
-        let layer = 0.into();
+        let layer = self.layer;
         let mut registry = CaptureRegistry::new();
         registry.bind_locus_slice(
             self.trigger,
@@ -232,14 +239,41 @@ impl Capture {
 }
 #[test]
 fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Result<()> {
+    publish_clipboard(false)
+}
+#[test]
+fn measured_native_source_drives_only_its_authorized_bank() -> Result<()> {
+    publish_clipboard(true)
+}
+
+fn publish_clipboard(transported: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fit_fixtures/semantic.py");
-    success(py().arg(&fixture).arg(root).output()?)?;
-    let installed = root.join("snapshots/semantic");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(if transported {
+        "../../foundation/safetensors-surgeon/tests/shutter.py"
+    } else {
+        "tests/fit_fixtures/semantic.py"
+    });
+    let rail = if transported {
+        Some(mixed::prepare(root, &fixture)?)
+    } else {
+        success(py().arg(&fixture).arg(root).output()?)?;
+        None
+    };
+    let installed = root.join(if transported {
+        "producer"
+    } else {
+        "snapshots/semantic"
+    });
+    let layer = portia_core::LayerIndex::new(usize::from(transported));
+    let base_width = InstalledSubstrate::read(&installed)?.base_intermediate_size;
     let identity = compute_snapshot_compatibility_key(
         &installed,
-        Some("Qwen/Qwen3.5-0.8B-Base"),
+        Some(if transported {
+            "custom/qwen3.5"
+        } else {
+            "Qwen/Qwen3.5-0.8B-Base"
+        }),
         ComputeDtype::Bfloat16,
         None,
     )?;
@@ -253,14 +287,26 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
         locus: Locus::new().id(),
     };
     let pin = PinIntentSpec {
-        layer: 0.into(),
-        rail_init: RailInitPolicy::DirectNative,
+        layer,
+        rail_init: if transported {
+            RailInitPolicy::Token0SwiGlu
+        } else {
+            RailInitPolicy::DirectNative
+        },
         span_close: event(),
         slots: slots
             .iter()
             .map(|&id| PinIntentSlot {
                 id,
-                phase_roles: Default::default(),
+                phase_roles: if transported && id == slots[0] {
+                    [(
+                        mixed::active(),
+                        portia_compiler::wire::deployment::recurrent::ShutterRole::WriteRead,
+                    )]
+                    .into()
+                } else {
+                    Default::default()
+                },
                 latch: event(),
                 discharge: event(),
                 read: event(),
@@ -286,12 +332,12 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
         .enumerate()
         .map(|(s, &local)| {
             let kernel = FitKernel::SemanticDarkControl {
-                ridge: 1e-6,
+                ridge: if transported { 1e-12 } else { 1e-6 },
                 margin: 2.,
             };
             Ok(PlannedKernel {
                 key: format!("control{s}"),
-                layer: 0.into(),
+                layer,
                 depends_on: vec![],
                 receivers: vec![FitReceiver::Clipboard {
                     leaf: "clipboard".into(),
@@ -343,6 +389,7 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
     let mut events: BTreeMap<String, Vec<Event>> =
         serde_json::from_slice(&fs::read(root.join("events.json"))?)?;
     let capture = Capture {
+        layer,
         events: [events.remove("0").unwrap(), events.remove("1").unwrap()],
         slots,
         trigger,
@@ -352,6 +399,7 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
     let mut histories = vec![];
     let base = capture.record(root, "base", &alloc, &stage, &mut histories, None)?;
     let mut evidence = FitEvidence {
+        receiver_rails: rail.into_iter().map(|w| ("clipboard".into(), w)).collect(),
         installed_substrate_sha256: Some(InstalledSubstrate::read(&installed)?.sha256),
         operands: Some(TensorFile {
             path: PathBuf::from("operands.safetensors"),
@@ -399,7 +447,7 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
         fs::write(
             path,
             serde_json::to_vec(
-                &json!({"lowered_circuit_plan_v2":plan,"fit_evidence":evidence,"checkpoint_revision":"semantic","base_intermediate_size":32,"activations_safetensors":"base.safetensors"}),
+                &json!({"lowered_circuit_plan_v2":plan,"fit_evidence":evidence,"checkpoint_revision":"semantic","base_intermediate_size":base_width,"activations_safetensors":"base.safetensors"}),
             )?,
         )?;
         Ok(())
@@ -410,7 +458,7 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
         plan: &plan,
         evidence: &evidence,
         checkpoint_revision: "semantic",
-        base_intermediate_size: 32,
+        base_intermediate_size: base_width,
         widened_slots: 8,
         placement: None,
         obligations: &[],
@@ -508,32 +556,43 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
         String::from_utf8_lossy(&rejected.stderr)
     );
     fs::write(&input, original)?;
-    success(py().arg(&fixture).arg(root).arg(&live).output()?)?;
-    // Compare each same-slot and crossed-slot read on the same held-out histories.
-    // The paired stock forwards also exercise both per-slot and global clearing.
-    let gains = |arm: &str| -> Result<BTreeMap<String, [f64; 3]>> {
-        Ok(serde_json::from_slice(&fs::read(
-            root.join(format!("{arm}-gains.json")),
-        )?)?)
-    };
-    let stock = gains("base")?;
-    let active = gains("deployed")?;
-    for written in 0..2 {
-        for read in 0..2 {
-            let k = format!("{written}.{read}");
-            let effect = std::array::from_fn::<_, 3, _>(|i| active[&k][i] - stock[&k][i]);
-            if written == read {
-                ensure!(effect[0] > 0.25, "retained stock slot {k} has {effect:?}");
-            } else {
+    if transported {
+        success(
+            py().arg(&fixture)
+                .arg("capture")
+                .arg(root)
+                .arg(&live)
+                .arg("deployed")
+                .output()?,
+        )?;
+    } else {
+        success(py().arg(&fixture).arg(root).arg(&live).output()?)?;
+        // Compare each same-slot and crossed-slot read on the same held-out histories.
+        // The paired stock forwards also exercise both per-slot and global clearing.
+        let gains = |arm: &str| -> Result<BTreeMap<String, [f64; 3]>> {
+            Ok(serde_json::from_slice(&fs::read(
+                root.join(format!("{arm}-gains.json")),
+            )?)?)
+        };
+        let stock = gains("base")?;
+        let active = gains("deployed")?;
+        for written in 0..2 {
+            for read in 0..2 {
+                let k = format!("{written}.{read}");
+                let effect = std::array::from_fn::<_, 3, _>(|i| active[&k][i] - stock[&k][i]);
+                if written == read {
+                    ensure!(effect[0] > 0.25, "retained stock slot {k} has {effect:?}");
+                } else {
+                    ensure!(
+                        effect[0].abs() < 0.02,
+                        "inactive sibling {k} has {effect:?}"
+                    );
+                }
                 ensure!(
-                    effect[0].abs() < 0.02,
-                    "inactive sibling {k} has {effect:?}"
+                    effect[1].abs() < 0.02 && effect[2].abs() < 0.02,
+                    "cleared stock slot {k} has {effect:?}"
                 );
             }
-            ensure!(
-                effect[1].abs() < 0.02 && effect[2].abs() < 0.02,
-                "cleared stock slot {k} has {effect:?}"
-            );
         }
     }
     let archive = evidence.stage_replay.as_mut().unwrap();
@@ -592,6 +651,9 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
             assert!(m[&format!("{fold}_write_min")] >= 1. && m[&format!("{fold}_read_min")] >= 1.);
             assert!(m[&format!("{fold}_latch_max_error")] <= 0.05);
         }
+    }
+    if transported {
+        return mixed::overlay(root, &final_input, &out, &installed, &published, &fixture);
     }
     // A downstream capture cannot adopt another original source or checkpoint.
     let source_bytes = fs::read(&final_input)?;
