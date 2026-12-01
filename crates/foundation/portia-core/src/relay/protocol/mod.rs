@@ -71,8 +71,6 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
 
     const DISPATCH_STYLE: RelayDispatchStyle;
 
-    /// Construct the initial protocol state for a turn under `bank_resolution`.
-
     /// Open a pure `TurnCoalgebraStep<Self>` from `spec` and `bank_resolution` (`ADR-05`).
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
