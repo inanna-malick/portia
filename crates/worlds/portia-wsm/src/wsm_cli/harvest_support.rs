@@ -380,15 +380,7 @@ pub(super) fn build_harvest_topology_witness(
             ckpt_dir.display()
         )
     })?;
-    let rotary_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor).round() as usize;
-    Ok(PlanTopologyWitness {
-        compatibility: compat,
-        rmsnorm_convention: cfg.rmsnorm_convention,
-        query_layout: cfg.query_layout,
-        layer_attention_kinds: cfg.layer_schedule,
-        tie_word_embeddings: cfg.tie_word_embeddings,
-        passthrough_rotary_dim: cfg.head_dim.saturating_sub(rotary_dim),
-    })
+    Ok(PlanTopologyWitness::from_checkpoint_config(compat, &cfg))
 }
 
 pub(super) fn load_required_harvest_norm_weight(ckpt_dir: &Path) -> Result<Vec<f64>> {

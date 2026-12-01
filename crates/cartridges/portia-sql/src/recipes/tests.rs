@@ -1,5 +1,22 @@
 use super::*;
 
+pub(super) fn test_tokenizer() -> tokenizers::Tokenizer {
+    tokenizers::Tokenizer::from_bytes(include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap()
+}
+
+pub(super) fn test_plan(family: Option<&str>, d_model: usize, aux: Option<usize>, target: usize, overlay: Option<ScaleTierOverlay>) -> Result<LoweredSqlCircuitPlan, V2CompilerError> {
+    use portia_core::{CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind, QueryLayout, RmsNormWeightConvention};
+    let family = family.unwrap_or("test/sql-fixture");
+    let topology = portia_compiler::ir::PlanTopologyWitness {
+        compatibility: CheckpointCompatibilityKey::new(family,&"1".repeat(64),&"2".repeat(64),ComputeDtype::Bfloat16,None).unwrap(),
+        rmsnorm_convention: RmsNormWeightConvention::OnePlusOffset,
+        query_layout: QueryLayout::InterleavedOutputGate,
+        layer_attention_kinds: (0..=target).map(|i| if i % 4 == 3 {LayerAttentionKind::FullGqa} else {LayerAttentionKind::GatedDeltaNet}).collect(),
+        tie_word_embeddings: true, passthrough_rotary_dim: 32,
+    };
+    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, d_model, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
+}
+
 #[test]
 fn dark_ribbon_wire_rejects_unknown_rule_and_twin() {
     for (rule, twin) in [
@@ -28,15 +45,15 @@ fn router_boost_rules_round_trip_legacy_empty_and_custom_plans() {
 
 #[test]
 fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b_9b() {
-    let p_08b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(15), 22, None)
+    let p_08b = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(15), 22, None)
         .expect("0.8B circuit plan");
-    let p_2b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
+    let p_2b = test_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
         .expect("2B circuit plan");
-    let p_4b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-4B-Base"), 2560, Some(19), 30, None)
+    let p_4b = test_plan(Some("Qwen/Qwen3.5-4B-Base"), 2560, Some(19), 30, None)
         .expect("4B circuit plan");
-    let p_9b = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, Some(23), 30, None)
+    let p_9b = test_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, Some(23), 30, None)
         .expect("9B circuit plan");
-    let p_9b_auto_aux = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, None, 30, None)
+    let p_9b_auto_aux = test_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, None, 30, None)
         .expect("9B auto-aux circuit plan");
     assert_eq!(p_9b_auto_aux, p_9b);
     assert_eq!(p_9b.aux_layer, Some(23));
@@ -79,8 +96,8 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         assert!(p.orient_router.centroid_ray_up);
         assert_eq!(p.orient_router.prior_turn_carryover_orth_rank, 4);
         assert_eq!(
-            p.sentence_period_diode.promote_token_id,
-            portia_core::TokenId::new(198)
+            p.turn_framing.plan().unwrap().sentence_period_diode.promote_token_id,
+            SqlRecipeTokens::resolve(&test_tokenizer()).unwrap().newlines[0]
         );
         let eyelid = p.gqa_habit_unblend.as_ref().unwrap();
         assert!(eyelid.enabled);
@@ -132,33 +149,33 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     );
 
     // Graduated interior `ModePlan` prosthetics (`Sub1B` & `Mid2B` splinted; `Mid4B+` graduated off):
-    assert_eq!(p_08b.step_zero_obligation_diodes.len(), 1);
-    assert!((p_08b.step_zero_obligation_diodes[0].base_amp - 2.15).abs() < 1e-12);
-    assert_eq!(p_08b.step_zero_induction_ledges.len(), 1);
+    assert_eq!(p_08b.turn_framing.plan().unwrap().step_zero_obligation_diodes.len(), 1);
+    assert!((p_08b.turn_framing.plan().unwrap().step_zero_obligation_diodes[0].base_amp - 2.15).abs() < 1e-12);
+    assert_eq!(p_08b.turn_framing.plan().unwrap().step_zero_induction_ledges.len(), 1);
     assert_eq!(
-        p_08b.step_zero_induction_ledges[0].name,
+        p_08b.turn_framing.plan().unwrap().step_zero_induction_ledges[0].name,
         "plan_abstain_refusal_step0"
     );
-    assert!(p_08b.payload_diodes.readonly_plan_step0_diode.is_some());
-    assert_eq!(p_2b.step_zero_obligation_diodes.len(), 1);
-    assert!((p_2b.step_zero_obligation_diodes[0].base_amp - 1.70).abs() < 1e-12);
-    assert_eq!(p_2b.step_zero_induction_ledges.len(), 1);
+    assert!(p_08b.turn_framing.plan().unwrap().readonly_plan_step0_diode.is_some());
+    assert_eq!(p_2b.turn_framing.plan().unwrap().step_zero_obligation_diodes.len(), 1);
+    assert!((p_2b.turn_framing.plan().unwrap().step_zero_obligation_diodes[0].base_amp - 1.70).abs() < 1e-12);
+    assert_eq!(p_2b.turn_framing.plan().unwrap().step_zero_induction_ledges.len(), 1);
     assert_eq!(
-        p_2b.step_zero_induction_ledges[0].name,
+        p_2b.turn_framing.plan().unwrap().step_zero_induction_ledges[0].name,
         "plan_abstain_refusal_step0"
     );
-    assert!(p_2b.payload_diodes.readonly_plan_step0_diode.is_some());
-    assert!(p_4b.step_zero_obligation_diodes.is_empty());
-    assert!(p_4b.step_zero_induction_ledges.is_empty());
-    assert!(p_4b.payload_diodes.readonly_plan_step0_diode.is_some());
-    assert!(p_9b.step_zero_obligation_diodes.is_empty());
-    assert!(p_9b.step_zero_induction_ledges.is_empty());
-    assert!(p_9b.payload_diodes.readonly_plan_step0_diode.is_some());
+    assert!(p_2b.turn_framing.plan().unwrap().readonly_plan_step0_diode.is_some());
+    assert!(p_4b.turn_framing.plan().unwrap().step_zero_obligation_diodes.is_empty());
+    assert!(p_4b.turn_framing.plan().unwrap().step_zero_induction_ledges.is_empty());
+    assert!(p_4b.turn_framing.plan().unwrap().readonly_plan_step0_diode.is_some());
+    assert!(p_9b.turn_framing.plan().unwrap().step_zero_obligation_diodes.is_empty());
+    assert!(p_9b.turn_framing.plan().unwrap().step_zero_induction_ledges.is_empty());
+    assert!(p_9b.turn_framing.plan().unwrap().readonly_plan_step0_diode.is_some());
 
     // JSON round-trip and call-to-call byte determinism:
     let json = serde_json::to_string(&p_2b).expect("serialize plan");
     let p_2b_repeat =
-        elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
+        test_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
             .expect("repeat 2B circuit plan");
     assert_eq!(json, serde_json::to_string(&p_2b_repeat).unwrap());
         let decoded: LoweredSqlCircuitPlan = serde_json::from_str(&json).expect("deserialize plan");
@@ -188,7 +205,7 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
 
 #[test]
 fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
-    let plan = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, Some(23), 30, None)
+    let plan = test_plan(Some("Qwen/Qwen3.5-9B-Base"), 4096, Some(23), 30, None)
         .expect("elaborate 9B plan");
     let json = serde_json::to_string(&plan).expect("serialize compact JSON");
     assert!(
@@ -221,7 +238,7 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
 
 #[test]
 fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
-    let plan = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
+    let plan = test_plan(Some("Qwen/Qwen3.5-2B-Base"), 2048, Some(15), 22, None)
         .expect("2B plan");
     let obs_clique = [
         Rule::R8aWriteTargetRow,
@@ -295,17 +312,17 @@ fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
 
 #[test]
 fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge() {
-    use portia_core::{CartridgeBank, QwenTurnWireStyle, WireBankKey};
+    use portia_core::{CartridgeBank, WireBankKey};
 
-    let p_4b_post = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-4B"), 2560, Some(19), 30, None)
+    let p_4b_post = test_plan(Some("Qwen/Qwen3.5-4B"), 2560, Some(19), 30, None)
         .expect("4B PostThinkDirect plan");
-    let p_08b_post = elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B"), 1024, Some(15), 22, None)
+    let p_08b_post = test_plan(Some("Qwen/Qwen3.5-0.8B"), 1024, Some(15), 22, None)
         .expect("0.8B PostThinkDirect plan");
-    let mut overlay = ScaleTierOverlay::for_tier(ModelScaleTier::Sub1B);
+    let mut overlay = ScaleTierOverlay::for_tier(ModelScaleTier::Sub1B, &SqlRecipeTokens::resolve(&test_tokenizer()).unwrap());
     let mut invalid_ledge = p_08b_post.shared_induction_ledges[0].clone();
     invalid_ledge.preceding_bank = CartridgeBank::ModePlan(portia_core::Mode::Abstain);
     overlay.step_zero_induction_ledges.push(invalid_ledge);
-    let err = elaborate_sql_scale_circuit_plan(
+    let err = test_plan(
         Some("Qwen/Qwen3.5-0.8B"),
         1024,
         Some(15),
@@ -315,10 +332,7 @@ fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge()
     .unwrap_err();
     assert!(err.to_string().contains("omitted preceding bank"));
     for p in [&p_4b_post, &p_08b_post] {
-        assert_eq!(p.wire_style, QwenTurnWireStyle::PostThinkDirect);
-        assert!(p.step_zero_obligation_diodes.is_empty());
-        assert!(p.step_zero_induction_ledges.is_empty());
-        assert!(p.payload_diodes.readonly_plan_step0_diode.is_none());
+        assert!(matches!(p.turn_framing, TurnFramingRecipe::PostThinkDirect {}));
         assert_eq!(
             p.shared_induction_ledges[0].preceding_bank,
             CartridgeBank::OrientTrunk
@@ -329,9 +343,22 @@ fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge()
         assert_eq!(&roundtrip, p);
     }
 
+    let mut direct = serde_json::to_value(&p_4b_post).unwrap();
+    assert_eq!(direct["turn_framing"], serde_json::json!({"kind": "post_think_direct"}));
+    direct["turn_framing"]["sentence_period_diode"] = serde_json::json!({});
+    assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(direct).is_err());
+    let mut unmeasured = serde_json::to_value(&p_4b_post).unwrap();
+    unmeasured["payload_diodes"].as_object_mut().unwrap().remove("write_openers");
+    let err = serde_json::from_value::<LoweredSqlCircuitPlan>(unmeasured).unwrap_err();
+    assert!(err.to_string().contains("Recompile this plan"));
     let tmp = tempfile::tempdir().expect("tempdir");
     let cap_path = tmp.path().join("postthink_capture.json");
     let out_path = tmp.path().join("postthink_plan.json");
+    // A valid empty safetensors file binds this offline fixture's weight metadata.
+    std::fs::write(tmp.path().join("model.safetensors"), [8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', 32, 32, 32, 32, 32, 32]).unwrap();
+    std::fs::write(tmp.path().join("tokenizer.json"),include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
+    let config = serde_json::json!({"_name_or_path":"custom/local-postthink-4b","model_type":"qwen3","dtype":"float32","hidden_size":8,"intermediate_size":16,"num_hidden_layers":32,"head_dim":8,"num_attention_heads":1,"num_key_value_heads":1,"rms_norm_eps":0.000001,"rope_theta":10000.0});
+    std::fs::write(tmp.path().join("config.json"), config.to_string()).unwrap();
     let cap_json = serde_json::json!({
         "status": "activations",
         "model_family": "custom/local-postthink-4b",
@@ -341,8 +368,7 @@ fn post_think_direct_recipe_and_export_omit_mode_plan_and_rewire_abstain_ledge()
     std::fs::write(&cap_path, serde_json::to_string(&cap_json).unwrap()).unwrap();
     let exported = emit_sql_circuit_plan_from_capture_json(&cap_path, &out_path)
         .expect("export PostThinkDirect circuit plan without ModePlan rows");
-    assert_eq!(exported.wire_style, QwenTurnWireStyle::PostThinkDirect);
-    assert!(exported.payload_diodes.readonly_plan_step0_diode.is_none());
+    assert!(exported.turn_framing.plan().is_none());
 }
 
 #[test]
@@ -358,9 +384,53 @@ fn emit_r3b_circuit_plans_from_capture_jsons() {
         ("2b", "Qwen/Qwen3.5-2B-Base", 2048_usize, 15_usize, 22_usize),
         ("4b", "Qwen/Qwen3.5-4B-Base", 2560_usize, 23_usize, 30_usize),
     ] {
-        let plan = elaborate_sql_scale_circuit_plan(Some(fam), d_model, Some(aux), tgt, None)
+        let plan = test_plan(Some(fam), d_model, Some(aux), tgt, None)
             .expect("elaborate plan");
         let json = serde_json::to_string_pretty(&plan).expect("serialize plan");
         std::fs::write(out_dir.join(format!("circuit_plan_r5b_{tag}.json")), json).expect("write plan json");
+    }
+}
+
+#[test]
+fn sql_relay_targets_follow_the_supplied_attention_schedule() {
+    use portia_core::{CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind::{FullGqa, GatedDeltaNet}, QueryLayout, RmsNormWeightConvention};
+    let mut topo = portia_compiler::ir::PlanTopologyWitness {
+        compatibility: CheckpointCompatibilityKey::new("test/schedule",&"a".repeat(64),&"b".repeat(64),ComputeDtype::Bfloat16,None).unwrap(),
+        rmsnorm_convention:RmsNormWeightConvention::OnePlusOffset, query_layout: QueryLayout::InterleavedOutputGate,
+        layer_attention_kinds: vec![FullGqa, FullGqa, FullGqa, GatedDeltaNet, GatedDeltaNet, FullGqa],
+        tie_word_embeddings: true, passthrough_rotary_dim: 32,
+    };
+    let plan = |topo: &portia_compiler::ir::PlanTopologyWitness| elaborate_sql_scale_circuit_plan(
+        &test_tokenizer(),topo,32,Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
+    let hybrid=plan(&topo);
+    assert_eq!(hybrid.relay_layers.unwrap(),SqlRelayLayers{next_gqa:Some(2),next_deltanet:Some(3)});
+    assert_eq!(hybrid,serde_json::from_value(serde_json::to_value(&hybrid).unwrap()).unwrap());
+    topo.layer_attention_kinds.fill(FullGqa);
+    topo.query_layout=QueryLayout::Plain;
+    topo.passthrough_rotary_dim=0;
+    let dense=plan(&topo);
+    assert!(dense.gqa_habit_unblend.is_none() && dense.deltanet_observation.is_none() && dense.relational_epistemic_bridge.is_none());
+    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,32,Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
+}
+
+#[test]
+fn result_fork_uses_the_first_divergent_native_token_and_its_byte_interval() {
+    let source: serde_json::Value = serde_json::from_slice(include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
+    for (extra, expected_offset) in [(vec!["RETURN rows", "RETURN empty"],0usize), (vec!["R","ETURN"],2)] {
+        let mut spec = source.clone();
+        if expected_offset == 2 {
+            spec["added_tokens"].as_array_mut().unwrap().retain(|token|token["content"]!="RETURN");
+        }
+        for text in extra {
+            let id=spec["model"]["vocab"].as_object().unwrap().len();
+            spec["model"]["vocab"][text]=id.into();
+            spec["added_tokens"].as_array_mut().unwrap().push(serde_json::json!({"id":id,"content":text,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}));
+        }
+        let tokenizer = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&spec).unwrap()).unwrap();
+        let tokens=SqlRecipeTokens::resolve(&tokenizer).unwrap();
+        assert_eq!(tokens.result_fork_offset,expected_offset);
+        let result=shared_payload_span_diode_plan(&tokens).result_array_open_diode.unwrap();
+        assert_eq!(result.fork_token_offset,expected_offset);
+        assert_eq!(result.promote_token_id.get(),tokenizer.encode("RETURN rows\n",false).unwrap().get_ids()[expected_offset]);
     }
 }

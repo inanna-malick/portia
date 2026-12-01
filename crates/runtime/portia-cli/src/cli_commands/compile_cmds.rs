@@ -168,26 +168,24 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
             }
             (None, None) => None,
         };
-        let (plan, plan_source) = match input {
-            Some(path) => (
-                portia_sql::recipes::sql_circuit_plan_from_capture_json(path)?,
-                portia_sql::recipes::SqlPlanSource::Capture(path),
-            ),
-            None => {
-                let model = source
-                    .as_ref()
-                    .context("--model is required without --input-json")?;
-                (
-                    plan_for_model(model)?,
-                    portia_sql::recipes::SqlPlanSource::Model(model),
-                )
-            }
+        let plan_source = match input {
+            Some(path) => portia_sql::recipes::SqlPlanSource::Capture(path),
+            None => portia_sql::recipes::SqlPlanSource::Model(source.as_ref().context("--model is required without --input-json")?),
         };
+        portia_sql::recipes::check_plan_destination(out_json, plan_source, tokenizer.as_deref())?;
+        let (plan, checkpoint_tokenizer) = match plan_source {
+            portia_sql::recipes::SqlPlanSource::Capture(path) => portia_sql::recipes::sql_circuit_plan_from_capture_json(path, tokenizer.as_deref())?,
+            portia_sql::recipes::SqlPlanSource::Model(model) => plan_for_model(model, tokenizer.as_deref())?,
+        };
+        if let Some(explicit) = tokenizer.as_deref().filter(|path| *path != checkpoint_tokenizer) {
+            portia_sql::recipes::verify_sql_plan_tokenizer(&plan, explicit)
+                .with_context(|| format!("verifying SQL recipe with {}", explicit.display()))?;
+        }
         portia_sql::recipes::publish_sql_circuit_plan(
             &plan,
             out_json,
             plan_source,
-            tokenizer.as_deref(),
+            &checkpoint_tokenizer,
         )?;
         if let Some(path) = tokenizer {
             eprintln!("Verified SQL recipe token IDs with {}", path.display());

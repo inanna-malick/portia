@@ -85,6 +85,15 @@ pub struct PlanTopologyWitness {
     pub passthrough_rotary_dim: usize,
 }
 
+impl PlanTopologyWitness {
+    pub fn from_checkpoint_config(compatibility: CheckpointCompatibilityKey, cfg: &portia_arch::qwen_config::QwenCheckpointConfig) -> Self {
+        let rotary_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor).round() as usize;
+        Self { compatibility, rmsnorm_convention: cfg.rmsnorm_convention, query_layout: cfg.query_layout,
+            layer_attention_kinds: cfg.layer_schedule.clone(), tie_word_embeddings: cfg.tie_word_embeddings,
+            passthrough_rotary_dim: cfg.head_dim.saturating_sub(rotary_dim) }
+    }
+}
+
 /// Versioned domain-parametric lowered circuit plan (`v2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
