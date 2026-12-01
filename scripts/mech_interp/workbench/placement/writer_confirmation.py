@@ -10,6 +10,36 @@ from .writer_capture import measure
 from .writer_fit import comparison, export
 
 
+def count_control(canonical, transfer):
+    receipt = {}
+    if canonical["world_id"] != transfer["world_id"]:
+        raise ValueError("COUNT control world ID differs from its canonical pair")
+    for key in ("closed_prefix", "open_prefix"):
+        if canonical[key] == transfer[key]:
+            raise ValueError("COUNT projection repeats the canonical wire")
+    for name, a, b in (
+        ("byte", transfer["closed_prefix"].encode(), transfer["open_prefix"].encode()),
+        ("token", transfer["closed_token_ids"], transfer["open_token_ids"]),
+    ):
+        if len(a) != len(b):
+            raise ValueError("COUNT control contains a wire length cue")
+        diff = [i for i, (x, y) in enumerate(zip(a, b, strict=True)) if x != y]
+        if len(diff) != 1:
+            raise ValueError(
+                "COUNT control must differ by one byte and one effective token"
+            )
+        pos = diff[0]
+        if name == "byte" and {a[pos], b[pos]} != {ord("0"), ord("1")}:
+            raise ValueError("COUNT result difference must be 0 versus 1")
+        receipt[name] = {
+            "position": pos,
+            "closed": a[pos],
+            "open": b[pos],
+            "length": len(a),
+        }
+    return receipt
+
+
 def completed_decisions(stock, active, sham, reader, actuator, grammar):
     named = {
         "stock": stock,
@@ -32,6 +62,10 @@ def completed_decisions(stock, active, sham, reader, actuator, grammar):
             }
             arms[arm] = {
                 "target": target,
+                "legal_modes": world["arms"][arm]["constrained"]["legal_modes"],
+                "native_grammar_sha256": world["arms"][arm]["constrained"][
+                    "grammar_sha256"
+                ],
                 "votes": votes,
                 "repair": target is not None
                 and votes["stock"] != target == votes["full"],
@@ -134,7 +168,7 @@ def confirm(args, key):
     catalog = {}
     all_original = json.loads(args.worlds.read_text())
     originals = {w["world_id"] for w in all_original}
-    confirmed_ids = set()
+    fresh_canonical = {}
     for fold, cohort, worldsfile in (
         ("fit", "original", args.worlds),
         ("retro", "original", args.worlds),
@@ -153,9 +187,17 @@ def confirm(args, key):
         if fold == "fresh":
             if ids & originals:
                 raise ValueError("new confirmation world overlaps original")
-            confirmed_ids = ids
-        if fold == "fresh_count" and ids != confirmed_ids:
+            fresh_canonical = {w["world_id"]: w for w in worlds}
+        if fold == "fresh_count" and ids != set(fresh_canonical):
             raise ValueError("COUNT requires paired confirmation world IDs")
+        count_evidence = (
+            {
+                str(w["world_id"]): count_control(fresh_canonical[w["world_id"]], w)
+                for w in worlds
+            }
+            if fold == "fresh_count"
+            else {}
+        )
         archive = load_archive(args, cohort, worldsfile, worlds)
         outputs = {}
         for name, model_dir in exported.items():
@@ -185,6 +227,8 @@ def confirm(args, key):
                 outputs["writer"],
                 grammar,
             )
+        if fold == "fresh_count":
+            summary["matched_count_wires"] = count_evidence
         summary["worlds_sha256"] = data_sha
         summary["native_archive"] = archive.sources
         summary["fit_world_ids"] = locked["fit_world_ids"]
