@@ -102,6 +102,9 @@ pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
 
 const fn organ_tag(organ: &Organ) -> &'static str {
     match organ {
+        Organ::DampHeadwind { .. } => "DampHeadwind",
+        Organ::MarginAssist { .. } => "MarginAssist",
+        Organ::PinIntent { .. } => "PinIntent",
         Organ::ResidualRotation { .. } => "ResidualRotation",
         Organ::SubmergedPointer { .. } => "SubmergedPointer",
         Organ::EpistemicStamp { .. } => "EpistemicStamp",
@@ -149,7 +152,19 @@ fn validate_leaf_topology(
     }
 
     match leaf.organ() {
-        Organ::ResidualRotation { .. } => Ok(()),
+        Organ::MarginAssist { .. }
+        | Organ::ResidualRotation { .. }
+        | Organ::DampHeadwind { .. } => Ok(()),
+        Organ::PinIntent { clipboard } => {
+            if topo.layer_attention_kinds[host_layer] != LayerAttentionKind::GatedDeltaNet {
+                return Err(V2CompilerError::UnsupportedTopologyOrgan {
+                    organ: name.into(),
+                    model_family: model_family.into(),
+                    reason: "PinIntent requires a Gated-DeltaNet layer".into(),
+                });
+            }
+            clipboard.validate(clipboard.slots.first().map_or(0, |s| s.readout.len()))
+        }
         Organ::ReflexGateClamp { target, .. } => {
             let target_mlp = target.target_mlp().get();
             if target_mlp >= num_layers {

@@ -288,6 +288,13 @@ def _record_forward_calls(model: torch.nn.Module) -> tuple[list[list[int]], Any]
 
 
 class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
+    def test_unexported_native_payload_is_rejected_by_worker_mount(self) -> None:
+        from worker_common.banks import validate_mlp_bundle_tensors
+
+        for field in ("pin_intents", "native_slot_replacements"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "export-safetensors"):
+                validate_mlp_bundle_tensors({field: [{}], "widened_slots": 1}, d_model=16, base_m=8, num_layers=1)
+
     def test_plain_prompt_continuation_replays_mux_history(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             engine, _, _ = _build_planted_qwen3_fixture(Path(td))

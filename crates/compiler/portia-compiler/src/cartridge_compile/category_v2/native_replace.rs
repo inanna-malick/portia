@@ -478,12 +478,12 @@ pub(super) fn emit_native_slot_replacement_bundle(
             .map(|t| t.compatibility.clone()),
         base_intermediate_size: params.base_inter,
         widened_slots: 0,
+        native_slot_replacements: wire_reps.clone(),
         vocab_patches: spec.vocab_patches.clone(),
         bisimulation_receipt: params.bisim_opt.clone(),
         ..Default::default()
     };
     let mut doc = serde_json::to_value(&manifest)?;
-    doc["native_slot_replacements"] = serde_json::to_value(&wire_reps)?;
     doc["native_slot_ablation_certificates"] = serde_json::to_value(&certs)?;
     if let Some((dn_mg, dn_zf, dn_rows)) = params.dev_neg_summary {
         doc["dev_neg_max_gate_bf16"] = serde_json::json!(dn_mg);
@@ -513,8 +513,8 @@ pub(super) fn emit_native_slot_replacement_bundle(
             sham_m.vocab_patches = sham_vp;
             sham_rcpts.push(vp_rcpt);
         }
+        sham_m.native_slot_replacements = sham_reps;
         let mut sd = serde_json::to_value(&sham_m)?;
-        sd["native_slot_replacements"] = serde_json::to_value(&sham_reps)?;
         sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
         sd["deployed_bf16_sham_receipts"] = serde_json::to_value(&deployed_sham_audits)?;
         write_json_atomic(so, &sd)?;
@@ -558,8 +558,8 @@ pub(super) fn emit_native_slot_replacement_bundle(
             let p = abd.join(format!("slot_ablation_{ord}.json"));
             let mut ab_m = manifest.clone();
             ab_m.bisimulation_receipt = None;
+            ab_m.native_slot_replacements = ab_reps;
             let mut ad = serde_json::to_value(&ab_m)?;
-            ad["native_slot_replacements"] = serde_json::to_value(&ab_reps)?;
             ad["obligation_id"] = serde_json::json!(rec.obligation.obligation_id);
             ad["layer_idx"] = serde_json::json!(layer_idx);
             ad["physical_slot"] = serde_json::json!(sj);

@@ -318,6 +318,7 @@ pub(in crate::inkling) fn lower_vocab_patches(
     patch_plan.insert_edit(
         embed_key,
         TensorEdit::ReplaceRows2D {
+            append: None,
             rows_by_index: embed_rows_by_idx,
         },
     )?;
@@ -328,6 +329,7 @@ pub(in crate::inkling) fn lower_vocab_patches(
         patch_plan.insert_edit(
             unembed_key,
             TensorEdit::ReplaceRows2D {
+                append: None,
                 rows_by_index: unembed_rows_by_idx,
             },
         )?;

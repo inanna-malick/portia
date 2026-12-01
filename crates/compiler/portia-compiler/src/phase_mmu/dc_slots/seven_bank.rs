@@ -191,6 +191,8 @@ where
         model_id: Some(cfg.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        pin_intents: Vec::new(),
+        native_slot_replacements: Vec::new(),
         base_intermediate_size: base_m,
         widened_slots: 2,
         banks,

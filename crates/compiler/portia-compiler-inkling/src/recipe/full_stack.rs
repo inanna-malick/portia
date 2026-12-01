@@ -585,6 +585,8 @@ pub fn compile_inkling_full_stack_exo_manifest(
         model_id: Some(recipe.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        pin_intents: Vec::new(),
+        native_slot_replacements: Vec::new(),
         base_intermediate_size: recipe.moe_intermediate_size,
         widened_slots: max_widened_slots,
         banks,

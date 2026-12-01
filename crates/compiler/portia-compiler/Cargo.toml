@@ -27,9 +27,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 
+tempfile.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 
 [[test]]
 name = "wsm_carrier_and_bf16_zero_suite"

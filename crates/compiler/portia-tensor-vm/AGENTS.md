@@ -26,3 +26,5 @@ Run `cargo test -p portia-tensor-vm` in the project nix-shell. The integration s
 keeps its independent oracles in `tests/suite/`. Keep the fixture exporters at
 the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name.
 `tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
+
+`in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords.

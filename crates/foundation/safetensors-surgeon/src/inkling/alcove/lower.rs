@@ -155,6 +155,7 @@ pub(super) fn lower_alcove_plan(
         patch_plan.insert_edit(
             resolved.router_weight,
             TensorEdit::ReplaceRows2D {
+                append: None,
                 rows_by_index: router_rows_by_idx,
             },
         )?;

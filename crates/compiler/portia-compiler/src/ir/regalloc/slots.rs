@@ -124,6 +124,7 @@ fn verify_non_vacuous_inhibitions(
 }
 
 type CoalesceKey = (
+    Option<usize>,
     TriggerHandle,
     String,
     usize,
@@ -198,17 +199,26 @@ pub(super) fn finalize_register_plan(
         out
     };
 
+    let mut damping_layers = BTreeSet::new();
     let mut group_index_by_key: BTreeMap<CoalesceKey, usize> = BTreeMap::new();
     let mut groups: Vec<AllocatedCoalescedGroup> = Vec::new();
     let mut allocated_wires = Vec::with_capacity(summary.wires.len());
 
     for (idx, (w, (label, span))) in summary.wires.into_iter().zip(labels_and_spans).enumerate() {
         let host_mlp_layer = w.wire.host_mlp_layer().get();
+        if matches!(w.wire.organ(), crate::ir::Organ::DampHeadwind { .. })
+            && !damping_layers.insert(host_mlp_layer)
+        {
+            return Err(V2CompilerError::WireIntegrity(format!("native headwind attribution for layer {host_mlp_layer} must be combined in one joint collateral audit")));
+        }
         let wire_bank_key = span.mount.wire_key().to_string();
         let inhibited_by = resolve_inhib(span.mount, &w.inhibited_by_uids);
         let inhib_key: Vec<(TriggerHandle, LayerIndex)> =
             inhibited_by.iter().map(|r| (r.trigger, r.layer)).collect();
         let key: CoalesceKey = (
+            (w.wire.required_slot_span() == 0
+                || matches!(w.wire.organ(), crate::ir::Organ::MarginAssist { .. }))
+            .then_some(w.uid),
             w.wire.trigger(),
             wire_bank_key.clone(),
             host_mlp_layer,
@@ -252,10 +262,13 @@ pub(super) fn finalize_register_plan(
     let mut books: BTreeMap<usize, LayerSlotBook> = BTreeMap::new();
     for g in &groups {
         if matches!(g.mount_policy, MountPolicy::PermanentStatic) {
-            books
-                .entry(g.host_mlp_layer)
-                .or_default()
-                .reserve_static(g.host_mlp_layer, 2, widened_slot_capacity)?;
+            books.entry(g.host_mlp_layer).or_default().reserve_static(
+                g.host_mlp_layer,
+                allocated_wires[g.member_wire_indices[0]]
+                    .wire
+                    .required_slot_span(),
+                widened_slot_capacity,
+            )?;
         }
     }
 
@@ -264,7 +277,9 @@ pub(super) fn finalize_register_plan(
         let (rel_lo, rel_hi) = books.entry(g.host_mlp_layer).or_default().alloc(
             g.mount_policy,
             g.host_mlp_layer,
-            2,
+            allocated_wires[g.member_wire_indices[0]]
+                .wire
+                .required_slot_span(),
             widened_slot_capacity,
         )?;
         g.rel_slot_lo = rel_lo;

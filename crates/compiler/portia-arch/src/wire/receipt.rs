@@ -138,6 +138,9 @@ impl<'de> Deserialize<'de> for ModeDecodeAudit {
 /// Provenance of the residuals a compiled cartridge's anti-echo legs were fitted against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResidualSource {
+    /// Programs containing exclusively audited direct margin or native control organs have no routing diode.
+    #[serde(rename = "physical_stance_audit")]
+    PhysicalStanceAudit,
     #[serde(rename = "observed_residuals")]
     ObservedResiduals,
     #[serde(rename = "solver_post_fit_gate_and_push_audit")]
@@ -158,6 +161,8 @@ pub struct ReceiptAcceptanceSummary {
     pub epistemic_bridges_ok: bool,
     pub deltanet_controls_ok: bool,
     pub reflex_clamps_ok: bool,
+    pub headwind_ok: bool,
+    pub margin_assists_ok: bool,
 }
 
 impl ReceiptAcceptanceSummary {
@@ -165,7 +170,11 @@ impl ReceiptAcceptanceSummary {
     #[inline]
     #[must_use]
     pub const fn organs_passed(self) -> bool {
-        self.epistemic_bridges_ok && self.deltanet_controls_ok && self.reflex_clamps_ok
+        self.epistemic_bridges_ok
+            && self.deltanet_controls_ok
+            && self.reflex_clamps_ok
+            && self.headwind_ok
+            && self.margin_assists_ok
     }
 
     /// Authoritative conjunction governing `WireBisimulationReceipt::bisimulation_holds`.
@@ -201,6 +210,9 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
         && r.min_positive_chordal_cosine.is_finite();
     let gates_ok = finite_gates
         && match r.residual_source {
+            ResidualSource::PhysicalStanceAudit => {
+                !r.headwind_audits.is_empty() || !r.margin_assists.is_empty()
+            }
             ResidualSource::ObservedResiduals => {
                 r.min_positive_gate_pre_silu > 0.0
                     && r.max_negative_gate_pre_silu <= -6.0
@@ -245,6 +257,29 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
             .deltanet_controls
             .iter()
             .all(crate::wire::audit::deltanet::DeltaNetControlAudit::passed),
+        margin_assists_ok: r.margin_assists.iter().all(|audit| {
+            (3.0..=5.0).contains(&audit.microturn_degrees)
+                && audit.clear_pivots > 0
+                && audit.deficient_pivots > 0
+                && audit.released_rows > 0
+                && (0.0..=0.02).contains(&audit.max_relative_pivot_error)
+                && (0.0..=0.02).contains(&audit.max_relative_release)
+        }),
+        headwind_ok: r.headwind_audits.iter().all(|audit| {
+            (2..=8).contains(&audit.channels.len())
+                && audit
+                    .channels
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == audit.channels.len()
+                && audit.twin_count > 0
+                && audit.background_count > 0
+                && audit.differential_push.is_finite()
+                && audit.differential_push > 0.
+                && audit.epsilon_bg.is_finite()
+                && (0.0..=audit.epsilon_bg).contains(&audit.max_background_l2)
+        }),
         reflex_clamps_ok: r
             .reflex_clamps
             .iter()
@@ -258,6 +293,10 @@ const fn default_leak_ceiling() -> f64 {
 
 #[derive(Serialize, Deserialize)]
 struct WireBisimulationReceiptWire {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    headwind_audits: Vec<crate::wire::HeadwindAudit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    margin_assists: Vec<crate::wire::MarginAssistAudit>,
     total_leaves_verified: usize,
     positive_rows_checked: usize,
     negative_rows_checked: usize,
@@ -303,6 +342,8 @@ impl Serialize for WireBisimulationReceipt {
             epistemic_bridges: self.epistemic_bridges.clone(),
             deltanet_controls: self.deltanet_controls.clone(),
             reflex_clamps: self.reflex_clamps.clone(),
+            headwind_audits: self.headwind_audits.clone(),
+            margin_assists: self.margin_assists.clone(),
         }
         .serialize(serializer)
     }
@@ -327,6 +368,8 @@ impl<'de> Deserialize<'de> for WireBisimulationReceipt {
             epistemic_bridges: wire.epistemic_bridges,
             deltanet_controls: wire.deltanet_controls,
             reflex_clamps: wire.reflex_clamps,
+            headwind_audits: wire.headwind_audits,
+            margin_assists: wire.margin_assists,
         };
         let actual = rcpt.bisimulation_holds();
         if let Some(claimed) = wire.bisimulation_holds {

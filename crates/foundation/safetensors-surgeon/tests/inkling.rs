@@ -470,6 +470,7 @@ fn new_tensor_edits_reject_invalid_ranks_bounds_and_f8_nan_before_staging() {
     p.insert_edit(
         "mat",
         TensorEdit::ReplaceRows2D {
+            append: None,
             rows_by_index: BTreeMap::from([(2, vec![1.0, 2.0])]),
         },
     )
@@ -489,6 +490,7 @@ fn new_tensor_edits_reject_invalid_ranks_bounds_and_f8_nan_before_staging() {
     p.insert_edit(
         "mat",
         TensorEdit::ReplaceRows2D {
+            append: None,
             rows_by_index: BTreeMap::from([(1, vec![1.0, 70_000.0])]),
         },
     )

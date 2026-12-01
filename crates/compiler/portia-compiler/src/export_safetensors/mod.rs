@@ -14,6 +14,7 @@
 //! directory before open-FD SHA-256 + header reload verification and no-clobber atomic publication (`R2-16`).
 
 mod hf_config;
+mod pin_intent;
 pub mod receipt;
 
 pub use receipt::{
@@ -55,7 +56,7 @@ use safetensors_surgeon::{
     CheckpointPatchPlan, DenseDeltaSource2D, LayerMlpAppendSpec, LayerNativeMlpReplaceSpec,
     MlpWidenPlan, NativeMlpSlotReplacePlan, OutputStrategy, PatchReceipt, TensorEdit,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -113,48 +114,7 @@ pub struct ExportSafetensorsOptions {
     pub native_slot_edits: Vec<LayerNativeMlpReplaceSpec>,
 }
 
-/// Serde wire representation of [`LayerNativeMlpReplaceSpec`] serialized under
-/// `"native_slot_replacements"` in native-width category v2 cartridge manifests.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WireNativeMlpReplaceSpecJson {
-    #[serde(alias = "layer_idx")]
-    pub layer_index: usize,
-    pub slot_indices: Vec<usize>,
-    /// Shape `[slot_indices.len(), hidden_size]` row-major.
-    pub gate_rows: Vec<f32>,
-    /// Shape `[slot_indices.len(), hidden_size]` row-major.
-    pub up_rows: Vec<f32>,
-    /// Shape `[hidden_size, slot_indices.len()]` row-major.
-    pub down_cols: Vec<f32>,
-    /// SHA-256 witness over the pre-edit `(gate_row, up_row, down_col)` triplets on the host checkpoint (`Astra B11`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub expected_base_triplet_sha256: String,
-}
-
-impl From<WireNativeMlpReplaceSpecJson> for LayerNativeMlpReplaceSpec {
-    fn from(wire: WireNativeMlpReplaceSpecJson) -> Self {
-        Self {
-            layer_index: wire.layer_index,
-            slot_indices: wire.slot_indices,
-            gate_rows: wire.gate_rows,
-            up_rows: wire.up_rows,
-            down_cols: wire.down_cols,
-        }
-    }
-}
-
-impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
-    fn from(spec: &LayerNativeMlpReplaceSpec) -> Self {
-        Self {
-            layer_index: spec.layer_index,
-            slot_indices: spec.slot_indices.clone(),
-            gate_rows: spec.gate_rows.clone(),
-            up_rows: spec.up_rows.clone(),
-            down_cols: spec.down_cols.clone(),
-            expected_base_triplet_sha256: String::new(),
-        }
-    }
-}
+pub use crate::wire::WireNativeMlpReplaceSpecJson;
 
 #[inline]
 fn canonical_bf16_le_bytes(v: f64, ctx: &str) -> Result<[u8; 2]> {

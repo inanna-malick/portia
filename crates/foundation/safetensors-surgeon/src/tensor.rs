@@ -125,6 +125,44 @@ mod tests {
     }
 
     #[test]
+    fn sparse_replacements_and_appends_compose_in_single_stream() {
+        let one = NonZeroUsize::new(1).unwrap();
+        for dtype in [Dtype::F32, Dtype::BF16, Dtype::F16] {
+            let info = info(dtype, 2, 2);
+            let input = encoded(dtype, &[1., 2., 3., 4.]);
+            let cases = [
+                (
+                    TensorEdit::ReplaceRows2D {
+                        rows_by_index: std::collections::BTreeMap::from([(1, vec![5., 6.])]),
+                        append: Some(RowFill::Values {
+                            added_rows: one,
+                            data: vec![7., 8.],
+                        }),
+                    },
+                    vec![1., 2., 5., 6., 7., 8.],
+                    vec![3, 2],
+                ),
+                (
+                    TensorEdit::ReplaceCols2D {
+                        cols_by_index: std::collections::BTreeMap::from([(1, vec![5., 6.])]),
+                        append: Some(ColFill::Values {
+                            added_cols: one,
+                            data: vec![7., 8.],
+                        }),
+                    },
+                    vec![1., 5., 7., 3., 6., 8.],
+                    vec![2, 3],
+                ),
+            ];
+            for (edit, expected, shape) in cases {
+                let (actual, bytes) = run(&info, &input, &edit).unwrap();
+                assert_eq!(actual.shape, shape);
+                assert_eq!(bytes, encoded(dtype, &expected));
+            }
+        }
+    }
+
+    #[test]
     fn all_float_edits_preserve_raw_prefixes() {
         for dtype in [Dtype::BF16, Dtype::F16, Dtype::F32] {
             let info = info(dtype, 2, 2);

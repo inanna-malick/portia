@@ -9,6 +9,8 @@ pub use portia_arch::wire::audit::{axes as types, ops};
 
 pub use self::types::{EpistemicAxis, EpistemicProjection, EpistemicWeights};
 
+pub mod stance;
+
 use crate::discovery::gqa_bus::GqaPointerLayer;
 use crate::error::V2CompilerError;
 use crate::ir::NonEmptyHeads;

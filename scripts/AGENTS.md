@@ -95,3 +95,5 @@ nix-shell --run 'OMP_NUM_THREADS=2 "$PORTIA_PYTHON" scripts/portia_inkling_stdio
 nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python scripts/portia_qwen_stdio_worker.py --self-test"
 nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'"
 ```
+
+Dynamic worker mounts reject `pin_intents` and `native_slot_replacements`. Export these tensors into the checkpoint before starting the worker.

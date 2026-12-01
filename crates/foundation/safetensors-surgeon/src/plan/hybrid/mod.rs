@@ -97,6 +97,26 @@ impl Qwen35HybridWidenPlan {
         }
     }
 
+    /// Append attention-only head additions to an existing dense MLP/vocabulary plan.
+    /// Retain its original shape requirements and reject competing edits before publication.
+    pub fn append_attention_to(self, checkpoint_dir: &Path, mut plan: CheckpointPatchPlan) -> Result<CheckpointPatchPlan> {
+        if self.added_mlp_slots != 0 || !self.mlp_payloads.is_empty() || plan.qwen35.is_some()
+            || plan.config_num_experts.is_some() || self.output_strategy != plan.output_strategy {
+            return Err(invalid("incompatible existing plan for Qwen3.5 attention widening"));
+        }
+        let attention = self.into_patch_plan(checkpoint_dir)?;
+        for (name, edit) in attention.edits {
+            plan.insert_edit(name, edit)?;
+        }
+        for (name, shape) in attention.expected_shapes {
+            if plan.expected_shapes.insert(name, shape).is_some_and(|old| old != shape) {
+                return Err(invalid("incompatible input geometry while composing Qwen3.5 widening"));
+            }
+        }
+        plan.qwen35 = attention.qwen35;
+        Ok(plan)
+    }
+
     /// Load only the config and shard headers. Check payloads and bind the lowered edits
     /// to the observed layer schedule, tensor shapes, dtypes and optional projections.
     pub fn into_patch_plan(mut self, checkpoint_dir: &Path) -> Result<CheckpointPatchPlan> {

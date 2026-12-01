@@ -7,6 +7,8 @@
 
 ---
 
+Paired stance captures use the category-v2 `slot_obligations[].contrastive_stance` field. `discovery/epistemic/stance.rs` measures raw and scaffolded trials against one native oracle at calibration time. The slot fitter reads the gate evidence in `stance.raw_pre_mlp.<layer>` and the posture contrast in `stance.{raw_residual,scaffolded_residual}.<layer>`, checks world folds and checkpoint revision, and compiles the shared Math/SQL posture shift into a permanent widened slot. The emitted cartridge contains the fitted weights and capture digest.
+
 ## Module Map (`Define -> Measure -> Solve -> Link -> Verify`)
 
 - `phase_mmu/dc_slots/{one_sided_gate,seven_bank}.rs` separate conic solving from bank assembly. `numerics/checkpoint/io/layer_weights.rs` loads layer weights against the resolved checkpoint layout.
@@ -16,6 +18,8 @@
   - `mod.rs`, `organ.rs`, `scope_types.rs` — `Circuit` (`then` / `>>`, `all` / `|`, `inhibits` / `&`, `subcone_union`, `mounted_on`), `HostSpan` (`HostSpan::to_span_cartridge`), 6-variant `Organ` (`ResidualRotation`, `SubmergedPointer`, `EpistemicStamp`, `EpistemicRead`, `DeltaNetControl`, `ReflexGateClamp`), `Locus`, `Axis`, `KeySpanLocus`.
   - `lowered_plan.rs` — Generic `LoweredCircuitPlan<D>` validates circuits, placements, and domain-supplied topology requirements. The SQL adapter and scale recipes live in `portia-sql/src/recipes/`.
   - `handles/`, `bus/`, `gqa/`, `regalloc/`, `capture_plan.rs` — Symbol tables, epistemic bus plans, and `so(d)` slot register allocation (`allocate_neural_registers`).
+- Stance programs sequence a native headwind release, measured readers and a downstream handoff. `solvers/mlp/headwind.rs` ranks native channels on same-hook failed/passed twins and rejects collateral writes on background controls. `solvers/mlp/margin.rs` realizes a saturated native-margin deficit with two deployed SwiGLU hinges and verifies clear, deficient and released rows.
+- `Organ::PinIntent` emits a static Qwen3.5 gated-DeltaNet clipboard. `export_safetensors/pin_intent.rs` lowers its latched obligation heads through `Qwen35HybridWidenPlan`. Unexported native edits require physical checkpoint export.
 - `src/numerics/` — Linear algebra & checkpoint geometry:
   - Re-exports [`portia-numerics`](../portia-numerics/AGENTS.md); `stratify` stays here because it uses conic solver quotas.
   - `checkpoint/` — HuggingFace `.safetensors` shard discovery (`checkpoint::hf_cache`), `Qwen35CheckpointConfig`, `wu_top_k = 96` top singular subspace, `RMSNorm` `1 + w` scaling, raw `target_post_attention_layernorm_weight` extraction, and `extract_compiler_weight_geometry_from_checkpoint`.
@@ -52,3 +56,5 @@
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 ```
+
+`export_safetensors/pin_intent.rs` maps the manifest clipboard onto head groups in a stock Qwen3.5 DeltaNet layer and composes the result with the other checkpoint edits.

@@ -91,6 +91,8 @@ fn sample_valid_receipt() -> WireBisimulationReceipt {
         mean_downstream_reflex_suppression: 0.18,
     };
     WireBisimulationReceipt {
+        headwind_audits: Vec::new(),
+        margin_assists: Vec::new(),
         total_leaves_verified: 4, positive_rows_checked: 8, negative_rows_checked: 16,
         min_positive_gate_pre_silu: 3.1, max_negative_gate_pre_silu: -8.1,
         max_negative_swiglu_leak_l2: 0.004, leak_ceiling: DEFAULT_SWIGLU_LEAK_CEILING,
@@ -380,6 +382,8 @@ fn minimal_receipt(mode_decode: ModeDecodeAudit) -> WireBisimulationReceipt {
         epistemic_bridges: Vec::new(),
         deltanet_controls: Vec::new(),
         reflex_clamps: Vec::new(),
+        headwind_audits: Vec::new(),
+        margin_assists: Vec::new(),
     }
 }
 

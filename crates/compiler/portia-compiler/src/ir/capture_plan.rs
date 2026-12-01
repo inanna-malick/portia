@@ -88,9 +88,14 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
                     | Organ::EpistemicStamp { .. }
                     | Organ::EpistemicRead { .. }
                     | Organ::DeltaNetControl { .. }
+                    | Organ::DampHeadwind { .. }
+                    | Organ::PinIntent { .. }
+                    | Organ::MarginAssist { .. }
                     | Organ::ReflexGateClamp { .. } => None,
                 };
                 let benign_contrast = match w.organ() {
+                    Organ::DampHeadwind { passed_twin, .. } => Some((*passed_twin, layer)),
+                    Organ::PinIntent { .. } | Organ::MarginAssist { .. } => None,
                     Organ::ReflexGateClamp {
                         benign_contrast, ..
                     } => benign_contrast.map(|loc| (loc, layer)),
@@ -246,6 +251,9 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
             Organ::ResidualRotation { .. }
             | Organ::SubmergedPointer { .. }
             | Organ::DeltaNetControl { .. }
+            | Organ::DampHeadwind { .. }
+            | Organ::PinIntent { .. }
+            | Organ::MarginAssist { .. }
             | Organ::ReflexGateClamp { .. } => {}
         }
     }

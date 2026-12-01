@@ -260,6 +260,8 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         model_id: Some("Qwen/Qwen3.5-0.8B".into()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        pin_intents: Vec::new(),
+        native_slot_replacements: Vec::new(),
         base_intermediate_size: 16,
         widened_slots: 8,
         banks: co_banks,
@@ -283,6 +285,8 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
             epistemic_bridges: Vec::new(),
             deltanet_controls: Vec::new(),
             reflex_clamps: Vec::new(),
+            headwind_audits: Vec::new(),
+            margin_assists: Vec::new(),
         }),
     };
     let obs_co = vec![
