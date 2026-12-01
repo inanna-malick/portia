@@ -7,7 +7,7 @@ use portia_compiler::{
         TokenReadoutContrastSpec,
     },
     lowering::{
-        online::{StageForwardRequest, StageForwardResponse},
+        online::{StageForwardRequest, StageForwardResponse, StageMount, StagePlacement, SubstrateMount},
         realize_allocated_native_groups, ModelGeometryTables, StagePass,
     },
     numerics::sod::ChordalAngleRad,
@@ -128,18 +128,21 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
      -> Result<(CaptureRegistry, StageReplay)> {
         let work = root.join(name);
         fs::create_dir(&work)?;
+        let source = SubstrateMount::from_installed(&substrate)?;
+        let mount = StageMount::from_projection(&allocation, groups, manifest, |_| {
+            Err(portia_compiler::V2CompilerError::WireIntegrity("margin fixture requested a native installation".into()))
+        })?;
         let request = StageForwardRequest::new(
             &plan_sha,
             &checkpoint,
-            &substrate.sha256,
+            &source,
             &allocation,
             stage,
             stage,
             pass,
-            groups,
-            manifest,
+            mount,
             &evidence,
-            None,
+            StagePlacement::PermanentStatic {},
         )?;
         let req = work.join("request.json");
         let rsp = work.join("response.json");

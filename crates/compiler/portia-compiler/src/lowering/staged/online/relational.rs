@@ -333,10 +333,11 @@ impl RelationalProbe {
 
     pub fn select(&self, request: &mut StageForwardRequest<'_>) -> Result<()> {
         ensure!(
-            &self.predecessors == request.mounted_groups,
+            request.mount.has_groups(&self.predecessors),
             "joint forward requires the exact physical predecessors"
         );
         request.logit_contrasts.clear();
+        request.placement.verify(&request.mount, &self.histories)?;
         request.histories.clone_from(&self.histories);
         request.inputs.clone_from(&self.inputs);
         Ok(())
@@ -432,51 +433,40 @@ impl RelationalProbe {
             plan_sha256: String,
             checkpoint_config_sha256: String,
             allocation_sha256: String,
-            installed_substrate_sha256: String,
+            installed_substrate_sha256: super::SubstrateMount,
             stage_index: usize,
             pass: super::StagePass,
-            mounted_groups: BTreeSet<usize>,
-            executable_sha256: Option<String>,
-            manifest: Option<crate::wire::WireCartridgeManifestJson>,
-            installed_native_checkpoint: Option<super::InstalledNativeStage>,
+            mount: super::StageMount<crate::wire::WireCartridgeManifestJson>,
+            placement: super::StagePlacement<portia_arch::wire::deployment::BankRoutingPlan>,
             inputs: Vec<ForwardOperand>,
             histories: Vec<CaptureHistory>,
         }
         let req: Issued = serde_json::from_slice(&request_bytes)?;
         let rsp: super::StageForwardResponse = serde_json::from_slice(&open("response.json")?)?;
+        req.mount.verify_projection(allocation)?;
+        req.placement.verify(&req.mount, &req.histories)?;
         ensure!(
-            req.schema_version == "portia-stage-forward-v1"
+            req.schema_version == "portia-stage-forward-v2"
                 && req.plan_sha256 == archive.plan_sha256
                 && req.allocation_sha256 == archive.allocation_sha256
                 && req.checkpoint_config_sha256 == archive.checkpoint_config_sha256
                 && req.pass == super::StagePass::Predecessors
                 && req.histories == self.histories
                 && req.inputs == self.inputs
-                && req.executable_sha256 == receipt.executable_sha256
-                && req.mounted_groups == self.predecessors
-                && req.installed_substrate_sha256 == source_sha
-                && req
-                    .manifest
-                    .as_ref()
-                    .map(|m| m.physical_executable_sha256())
-                    .transpose()?
-                    == receipt.executable_sha256
+                && req.mount.executable_sha256() == receipt.executable_sha256.as_deref()
+                && req.mount.has_groups(&self.predecessors)
+                && req.installed_substrate_sha256.sha256() == source_sha
                 && request_dir
                     .file_name()
                     .and_then(|s| s.to_str())
                     .is_some_and(|s| s.starts_with(&format!("joint-{}-", req.stage_index))),
             "joined capture selection changed at replay"
         );
-        let installed = req
-            .installed_native_checkpoint
-            .as_ref()
-            .map_or(source_sha, |n| n.installed_substrate_sha256.as_str());
         ensure!(
-            rsp.schema_version == "portia-stage-forward-result-v1"
+            rsp.schema_version == "portia-stage-forward-result-v2"
                 && rsp.request_sha256 == receipt.request_sha256
                 && rsp.histories == receipt.histories
-                && rsp.installed_substrate_sha256 == installed
-                && rsp.executable_sha256 == receipt.executable_sha256
+                && req.mount.observed(&req.installed_substrate_sha256, &rsp.mount)
                 && rsp.sidecar.sha256 == binding.raw_safetensors_sha256
                 && rsp.sidecar.path.as_path()
                     == Path::new(path.file_name().context("no joined tensor name")?),

@@ -8,7 +8,7 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_compiler::ir::CaptureStageSpec;
 use portia_compiler::lowering::{
-    online::{InstalledNativeStage, OnlineLayout, StageForwardRequest, StageForwardResponse},
+    online::{OnlineLayout, StageForwardRequest, StageForwardResponse, StageMount, SubstrateMount},
     project_stage_manifest, ArchivedStage, ArchivedStagePass, CaptureRegistry,
     StageEvidenceArchive, StagePass, StageReplay,
 };
@@ -87,7 +87,7 @@ struct Run<'a> {
     layout: &'a OnlineLayout,
     original_stages: Vec<CaptureStageSpec>,
     stages: Vec<CaptureStageSpec>,
-    substrate: String,
+    substrate: SubstrateMount,
 }
 type FittedGroup = (PreparedFit, FittedCandidate);
 struct Captured {
@@ -96,29 +96,35 @@ struct Captured {
 }
 
 impl Run<'_> {
-    fn invoke(
+    /// A native projection owns its temporary checkpoint until the worker has returned.
+    fn mount<'m>(
         &self,
-        request: &mut StageForwardRequest<'_>,
+        groups: &BTreeSet<usize>,
+        projected: Option<&'m WireCartridgeManifestJson>,
         directory: &Path,
         completed: &[FittedGroup],
-    ) -> Result<(StageForwardResponse, String)> {
-        let _native_tmp;
-        if let Some(projected) = request.manifest.filter(|m| !m.pin_intents.is_empty()) {
-            _native_tmp = tempfile::tempdir_in(directory)?;
+    ) -> Result<(StageMount<&'m WireCartridgeManifestJson>, Option<tempfile::TempDir>)> {
+        let mut installation = None;
+        let mut install = |manifest: &WireCartridgeManifestJson| -> Result<PathBuf> {
+            let tmp = tempfile::tempdir_in(directory)?;
             let sources = completed.iter().map(|(p, c)| (p, c)).collect::<Vec<_>>();
             let path = portia_compiler::cartridge_compile::gpu_fit::materialize_pin_precursor(
-                projected,
-                &sources,
-                self.installed,
-                _native_tmp.path(),
+                manifest, &sources, self.installed, tmp.path(),
             )?;
-            let identity = portia_compiler::wire::deployment::InstalledSubstrate::read(&path)?;
-            request.installed_native_checkpoint = Some(InstalledNativeStage {
-                path,
-                installed_substrate_sha256: identity.sha256,
-                executable_sha256: projected.physical_executable_sha256()?,
-            });
-        }
+            installation = Some(tmp);
+            Ok(path)
+        };
+        let mount = StageMount::from_projection(&self.layout.allocation, groups, projected, |manifest| {
+            install(manifest).map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))
+        })?;
+        Ok((mount, installation))
+    }
+
+    fn invoke(
+        &self,
+        request: &StageForwardRequest<'_>,
+        directory: &Path,
+    ) -> Result<(StageForwardResponse, String)> {
         let req = directory.join("request.json");
         let rsp = directory.join("response.json");
         write_json(&req, request)?;
@@ -166,7 +172,8 @@ impl Run<'_> {
             .work
             .join(format!("stage-{}-{name}", stage.stage_index));
         std::fs::create_dir(&directory)?;
-        let mut request = StageForwardRequest::new(
+        let (mount, _installation) = self.mount(groups, manifest, &directory, completed)?;
+        let request = StageForwardRequest::new(
             &self.layout.plan_sha256,
             &self.layout.checkpoint,
             &self.substrate,
@@ -174,12 +181,11 @@ impl Run<'_> {
             stage,
             &self.original_stages[stage.stage_index],
             pass,
-            groups,
-            manifest,
+            mount,
             &self.layout.evidence,
-            self.layout.bank_routing.as_ref(),
+            self.layout.bank_routing.as_ref().into(),
         )?;
-        let (response, digest) = self.invoke(&mut request, &directory, completed)?;
+        let (response, digest) = self.invoke(&request, &directory)?;
         let (registry, replay) = request.accept(
             response,
             &digest,
@@ -283,13 +289,15 @@ pub(super) fn run(
         .as_deref()
         .context("online physical capture requires --installed-checkpoint")?;
     let installed = installed.canonicalize()?;
-    let substrate = portia_compiler::wire::deployment::InstalledSubstrate::read(&installed)?.sha256;
+    let substrate = SubstrateMount::from_installed(
+        &portia_compiler::wire::deployment::InstalledSubstrate::read(&installed)?,
+    )?;
     ensure!(
         layout
             .evidence
             .installed_substrate_sha256
             .as_ref()
-            .is_some_and(|expected| expected == &substrate),
+            .is_some_and(|expected| expected == substrate.sha256()),
         "installed checkpoint differs from capture"
     );
     let work = workdir.canonicalize()?;

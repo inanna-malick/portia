@@ -73,6 +73,8 @@ Physical stage capture in `lowering/staged/` mounts allocated predecessor groups
 
 `export_safetensors/pin_intent/transport.rs` binds the complete precursor checkpoint and cold/warm consumer evidence, verifies the physical layer-0 SwiGLU producer, and checks full-vocabulary disarmed stock logits before lowering a later recurrent reader.
 
+`lowering/staged/online/mount.rs` binds every physical stage-forward v2 request to the authenticated resident checkpoint. The substrate arm carries no edits. An overlay carries its nonempty sorted group IDs, the same allocated projection's executable SHA-256, its manifest and its realization. Permanent SwiGLU writes replay on a static placement. Routed placement retains the authored bank policy during a bare substrate pass as well. Native clipboard projections name the independently fingerprinted installed checkpoint. Rust checks the observed effective checkpoint, exact groups and executable again when reopening joint relational evidence.
+
 `lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
 
 `cartridge_compile/gpu_fit/grammar.rs` compiles an explicit native grammar program against its installed substrate. The ordinary sealed compile path authenticates the protocol and every Base passthrough route, checks mode overrides with the installed BPE and emits a zero-parameter manifest.

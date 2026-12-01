@@ -116,6 +116,10 @@ pub(super) fn observe(
             .iter()
             .find(|s| s.stage_index == peer.stage_index)
             .context("missing original stage")?;
+        let name = format!("joint-{}-{ordinal}", peer.stage_index);
+        let dir = run.work.join(&name);
+        std::fs::create_dir(&dir)?;
+        let (mount, _installation) = run.mount(&probe.predecessors, manifest, &dir, completed)?;
         let mut request = StageForwardRequest::new(
             &run.layout.plan_sha256,
             &run.layout.checkpoint,
@@ -124,23 +128,19 @@ pub(super) fn observe(
             peer,
             original,
             StagePass::Predecessors,
-            &probe.predecessors,
-            manifest,
+            mount,
             &run.layout.evidence,
-            run.layout.bank_routing.as_ref(),
+            run.layout.bank_routing.as_ref().into(),
         )?;
         probe.select(&mut request)?;
-        let name = format!("joint-{}-{ordinal}", peer.stage_index);
-        let dir = run.work.join(&name);
-        std::fs::create_dir(&dir)?;
-        let (response, digest) = run.invoke(&mut request, &dir, completed)?;
+        let (response, digest) = run.invoke(&request, &dir)?;
         let (mut binding, _) = request.verify_observation(&response, &digest, &dir)?;
         binding.sidecar_rel_path = format!("{name}/{}", binding.sidecar_rel_path);
         let observation = RelationalObservation {
-            executable_sha256: request.executable_sha256.clone(),
+            executable_sha256: request.mount.executable_sha256().map(str::to_owned),
             mounted_groups: probe.predecessors.clone(),
             request_sha256: digest,
-            installed_substrate_sha256: run.substrate.clone(),
+            installed_substrate_sha256: run.substrate.sha256().into(),
             sidecar: binding,
             histories: response.histories,
             inputs: request.inputs,
@@ -162,7 +162,7 @@ pub(super) fn observe(
             op,
             archive,
             run.work,
-            &run.substrate,
+            run.substrate.sha256(),
             &run.layout.allocation,
         )?;
     }
