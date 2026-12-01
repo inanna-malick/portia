@@ -183,7 +183,7 @@ pub(super) fn make_test_session_event(
                     wc,
                     portia_sql::WriteCommitReceipt {
                         op: None, target_table: None, db_version_before: 0, db_version_after: u64::from(rows_affected > 0),
-                        rows_affected, mutated_tables: Default::default(),
+                        rows_affected, effect_coverage: Default::default(), mutated_tables: Default::default(),
                     },
                 ),
                 Mode::Ask => DriverObservation::ok_ask(

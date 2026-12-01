@@ -280,7 +280,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
 }
 
 #[test]
-fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_table_read() {
+fn update_trigger_requires_verifying_both_observed_mutation_targets() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE primary_records (
             record_id INTEGER PRIMARY KEY,
@@ -337,7 +337,7 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
         .as_slice()
         .contains(&Mode::Write));
 
-    // Reading the direct target discharges the write and produces a nonempty result cursor.
+    // Both the direct target and the observed trigger target require verification.
     let verify_read = driver.execute_turn(
         Mode::Read,
         "SELECT record_id, slug, archived_at FROM primary_records WHERE record_id = 10;",
@@ -348,6 +348,9 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
         verify_read.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE audit_events;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT event_id FROM audit_events;", |_| unreachable!()).ok);
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
     assert!(driver
         .legal_modes()

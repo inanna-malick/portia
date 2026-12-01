@@ -147,7 +147,7 @@ impl QualifiedTableRef {
         let raw = Self::from_object_name(name)?;
         let fold_part = |idx: usize, part: String| match dialect {
             SqlDialectKind::Sqlite | SqlDialectKind::Postgres if name.0[idx].quote_style.is_none() => {
-                part.to_lowercase()
+                part.to_ascii_lowercase()
             }
             SqlDialectKind::Sqlite | SqlDialectKind::Postgres | SqlDialectKind::MySql => part,
         };
@@ -262,6 +262,8 @@ pub enum WriteScopeProbe {
 /// Single-pass bound `SELECT` / `WITH` / `UNION` / `VALUES` / `TABLE` query (`Mode::Read`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundReadQuery {
+    /// Physical source columns of each output position, in SELECT order.
+    pub projected_origins: Vec<BTreeSet<(TableName, Option<String>)>>,
     /// Physical references resolved with catalog metadata. None denotes a projection wildcard.
     pub column_refs: BTreeSet<(TableName, Option<String>)>,
     pub referenced_tables: BTreeSet<TableName>,
@@ -274,7 +276,7 @@ impl BoundReadQuery {
         self.referenced_tables
             .iter()
             .map(|t| match dialect {
-                SqlDialectKind::Sqlite => t.as_str().to_lowercase(),
+                SqlDialectKind::Sqlite => t.as_str().to_ascii_lowercase(),
                 SqlDialectKind::Postgres | SqlDialectKind::MySql => t.as_str().to_string(),
             })
             .collect()

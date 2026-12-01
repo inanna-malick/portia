@@ -71,6 +71,8 @@ pub struct WriteCommitReceipt {
     pub db_version_after: u64,
     pub rows_affected: usize,
     pub mutated_tables: BTreeSet<TableName>,
+    #[serde(default)]
+    pub effect_coverage: crate::backend::WriteEffectCoverage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

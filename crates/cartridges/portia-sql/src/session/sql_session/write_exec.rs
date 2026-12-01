@@ -248,7 +248,7 @@ impl LiveSqlSessionDriver {
                     mutated_tables.extend(touched);
                     mutated_tables.extend(active_mutated);
                     self.write_ledger
-                        .record_committed_write(target_tbl_name.clone());
+                        .record_committed_write(mutated_tables.iter().cloned());
                     let receipt = WriteCommitReceipt {
                         op: Some(sql_write_op),
                         target_table: Some(target_tbl_name),
@@ -256,6 +256,7 @@ impl LiveSqlSessionDriver {
                         db_version_after: self.db_version,
                         rows_affected: affected,
                         mutated_tables,
+                        effect_coverage: outcome.effect_coverage,
                     };
                     self.task.committed_writes.push(receipt.clone());
                     DriverObservation::ok_committed_write(event_id, self.table_versions.clone(),

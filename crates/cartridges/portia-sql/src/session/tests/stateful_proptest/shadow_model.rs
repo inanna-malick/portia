@@ -190,9 +190,14 @@ impl ShadowSqliteEpistemicModel {
         self.task_write_executed = true;
         self.session_writes_committed += 1;
         self.pending_write = crate::PendingWriteObligation::None;
-        let target = TableName::from(target);
-        self.pending_write_verifications.push(target.clone());
-        self.pending_task_targets.insert(target);
+        let effects = std::iter::once(target).chain((target == "accounts" && mutated_data).then_some("audit_log"));
+        for relation in effects {
+            let name = TableName::from(relation);
+            if !self.pending_write_verifications.contains(&name) {
+                self.pending_write_verifications.push(name.clone());
+            }
+            self.pending_task_targets.insert(name);
+        }
     }
 
     pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) -> ReadPurpose {

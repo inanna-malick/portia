@@ -21,7 +21,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         "obs-0001", BTreeMap::new(), Some(ObservationOperation::SqlWrite(op)), WriteConfirmState::Ready,
         portia_sql::WriteCommitReceipt {
             op: Some(op), target_table: None, db_version_before: 0, db_version_after: 1,
-            rows_affected: 1, mutated_tables: Default::default(),
+            rows_affected: 1, effect_coverage: Default::default(), mutated_tables: Default::default(),
         },
     );
     let insert_obs = commit(portia_sql::SqlWriteOp::Insert);
