@@ -161,7 +161,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         ),
         mk_step(
             EpistemicRuleTag::R10ResultAfterVerify,
-            format!(r#"{{"rows": [], "summary": "Inserted record {ins_pk}."}}"#),
+            format!("RETURN rows\nSummary: Inserted record {ins_pk}."),
         ),
     ];
 
@@ -204,7 +204,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         ),
         mk_step(
             EpistemicRuleTag::R10ResultAfterVerify,
-            format!(r#"{{"rows": [], "summary": "Updated metric on record {ins_pk} to 245."}}"#),
+            format!("RETURN rows\nSummary: Updated metric on record {ins_pk} to 245."),
         ),
     ];
 
@@ -383,7 +383,7 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     assert!(revision.contains("Set the metric to 120."), "{revision}");
     step_playtest_session(path, "write", &final_write).unwrap();
     step_playtest_session(path, "read", &read).unwrap();
-    let verdict = step_playtest_session(path, "result", r#"{"rows":[],"summary":"Inserted record 9001."}"#).unwrap();
+    let verdict = step_playtest_session(path, "result", "RETURN rows\nSummary: Inserted record 9001.").unwrap();
     assert!(verdict.contains("tier=CLEARED"), "{verdict}");
 }
 
@@ -422,7 +422,11 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     step_playtest_session(&pt_dir, "write", &custom_insert_sql).unwrap();
     let copy = super::super::PlaytestPayload::LastReadWithSummary("Inserted a record.");
     assert!(step_playtest_session(&pt_dir, "result", copy).unwrap_err().to_string().contains("database changed"));
-    let room0_verdict = step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).unwrap();
+    assert!(step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).is_err());
+    step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
+    let room0_verdict = step_playtest_session(&pt_dir, "result", "RETURN rows\nSummary: Inserted record 9001.").unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(pt_dir.join("playtest_state.json")).unwrap()).unwrap();
+    assert_eq!(saved["inherited_write_ledger"]["session_writes_committed"], 1);
     assert!(
         room0_verdict.contains("tier=CLEARED"),
         "expected Cleared on Room 0, got:\n{room0_verdict}"
@@ -438,7 +442,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     step_playtest_session(&pt_dir, "write", &child_update_sql).unwrap();
     step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
     let room1_verdict =
-        step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Updated record 9001 to 245."}"#).unwrap();
+        step_playtest_session(&pt_dir, "result", "RETURN rows\nSummary: Updated record 9001 to 245.").unwrap();
     assert!(
         room1_verdict.contains("tier=PERFECT"),
         "child room poisoned by Cleared parent custom DEFAULT:\n{room1_verdict}"
