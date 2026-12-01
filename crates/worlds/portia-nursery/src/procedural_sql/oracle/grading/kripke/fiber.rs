@@ -221,7 +221,9 @@ struct Candidate<'a> {
     event_columns: event_rows::EventColumns,
     coverage_seen: Vec<bool>,
     ordered: bool,
-    alternate_projections: &'a [Vec<usize>],
+    relations: Vec<projections::RelationWorld>,
+    rank_sql: Option<String>,
+    covered_count_sql: Option<String>,
 }
 
 impl Candidate<'_> {
@@ -249,27 +251,34 @@ impl Candidate<'_> {
                 if base {
                     exact &= visible_matches;
                 }
-                for (eligible, columns) in surviving[1..].iter_mut().zip(self.alternate_projections) {
-                    if !*eligible {
-                        continue;
+                if let Some(count_sql) = &self.covered_count_sql {
+                    let value = single_cell(&reference).ok_or_else(|| anyhow::anyhow!("covered-slice decision requires one cell"))?;
+                    let count = query(conn, count_sql).await?;
+                    let mut paths = self.exact_projection.decision_paths(&actual, value);
+                    if let (Some(reported), Some(physical)) = (scalar(&actual), scalar(&count)) {
+                        if reported == physical { paths.insert(projections::Projection::EventCountDecision); }
                     }
-                    anyhow::ensure!(
-                        !columns.is_empty() && columns.iter().all(|&i| i < reference.columns.len()),
-                        "write answer projection is outside the verification relation"
-                    );
-                    let selected = TypedRelation {
-                        columns: columns
-                            .iter()
-                            .map(|&i| reference.columns[i].clone())
-                            .collect(),
-                        rows: reference
-                            .rows
-                            .iter()
-                            .map(|row| columns.iter().map(|&i| row[i].clone()).collect())
-                            .collect(),
-                    };
-                    *eligible = (!base || visible_matches)
-                        && physically_equal(&actual, &selected, self.ordered);
+                    exact = self.exact_projection.retain(paths) && (!base || visible_matches);
+                } else if !matches!(self.turn.bound, Some(SharpBoundSpec::Point { .. })) {
+                    if base && !visible_matches { surviving.fill(false); return Ok(()); }
+                    if self.ordered && base {
+                        self.rank_sql = portia_sql::reference_order_rank_sql(self.reference, &reference.columns, portia_sql::SqlDialectKind::Sqlite)?;
+                    }
+                    let mut expected = reference;
+                    let ranks = if let Some(sql) = &self.rank_sql {
+                        let mut ranked = query(conn, sql).await?;
+                        ranked.columns.pop();
+                        let ranks = ranked.rows.iter_mut().map(|r| r.pop().as_ref().and_then(integer)
+                            .ok_or_else(|| anyhow::anyhow!("invalid reference dense rank"))).collect::<anyhow::Result<Vec<_>>>()?;
+                        anyhow::ensure!(ranks.is_sorted() && physically_equal(&ranked, &expected, false), "ranked reference differs");
+                        expected = ranked;
+                        ranks
+                    } else { Vec::new() };
+                    let actual = if equivalent_empty_receipt_totals(self.turn, &actual, &expected) {
+                        TypedRelation { rows: expected.rows.clone(), ..actual }
+                    } else { actual };
+                    self.relations.push(projections::RelationWorld { actual, expected, ranks });
+                    exact = true;
                 }
             }
             ReadObligation::SharpBound => {
@@ -494,6 +503,33 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     reference: &str,
     output_shape: (bool, &[Vec<usize>]),
 ) -> Check {
+    let check_cursor = |key_lookup: Option<&str>| {
+        check_cursor(db, turn, ledger, result, recorded, reference, output_shape, key_lookup)
+    };
+    let direct = check_cursor(None);
+    if !matches!(direct, Err(F::ResultMismatch)) || turn.read_obligation != ReadObligation::ExactRelation { return direct; }
+    let receipt = ledger.current_cursor().ok_or(F::MissingTableRead)?;
+    let prior = ledger.unmutated_reads_before(receipt.step_idx);
+    for sql in super::super::evidence::key_substitutions(db, &prior, receipt.sql)? {
+        match check_cursor(Some(&sql)) {
+            Err(F::ResultMismatch) => {}
+            other => return other,
+        }
+    }
+    direct
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_cursor(
+    db: &SqlxMultiDbBackend,
+    turn: &CausalTurn,
+    ledger: &SessionEpistemicLedger<'_>,
+    result: (&ResultPayload, ResultRowSource),
+    recorded: bool,
+    reference: &str,
+    output_shape: (bool, &[Vec<usize>]),
+    key_lookup: Option<&str>,
+) -> Check {
     let (ordered, alternate_projections) = output_shape;
     let receipt = ledger.current_cursor().ok_or(F::MissingTableRead)?;
     let (payload, source) = result;
@@ -588,7 +624,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
     let mut candidate = Candidate {
         turn,
         reference: &reference,
-        sql: rebound.as_deref().unwrap_or(receipt.sql),
+        sql: key_lookup.or(rebound.as_deref()).unwrap_or(receipt.sql),
         visible: &receipt.page,
         event_fields,
         event_columns: if matches!(&turn.read_obligation, ReadObligation::Threshold {
@@ -601,7 +637,9 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         scalar_projections: witnesses.iter().map(|_| Default::default()).collect(),
         coverage_seen,
         ordered,
-        alternate_projections,
+        relations: Vec::new(),
+        rank_sql: None,
+        covered_count_sql: ledger.covered_slice_directive_at.and_then(|_| covered_slice::count_reference(&reference)),
         subset_projections: witnesses
             .iter()
             .map(|w| match w {
@@ -620,7 +658,7 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
             .collect(),
         prior,
     };
-    let alternatives = witnesses.len() + alternate_projections.len() + 1;
+    let alternatives = witnesses.len() + 1;
     let mut surviving = vec![true; alternatives];
     let pool = sqlite_pool(db)?;
     db.block_on(async {
@@ -640,6 +678,30 @@ pub(in crate::procedural_sql::oracle::grading) fn check(
         transaction.rollback().await?;
         anyhow::Ok(())
     })?;
+    if let Some(first) = candidate.relations.first() {
+        let width = first.actual.columns.len();
+        let mut key = vec![false; width];
+        // Resolve physical keys from SQLite metadata, including aliased output names.
+        let all: Vec<_> = (0..first.expected.columns.len()).collect();
+        if width > all.len() || alternate_projections.iter().any(|p| p.len() < width) {
+            let reference_tables = read_tables(db, [reference.as_ref()]).map_err(F::Evaluation)?;
+            for table in read_tables(db, [receipt.sql]).map_err(F::Evaluation)?.intersection(&reference_tables) {
+                let schema = db.discover_table_schema(table)?;
+                for (i, origin) in portia_sql::projected_origins(db, receipt.sql, table).map_err(|e| F::Evaluation(e.to_string()))?.into_iter().enumerate() {
+                    key[i] |= origin.is_some_and(|name| schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name) && c.is_primary_key()));
+                }
+            }
+        }
+        let mut extra = None;
+        for required in std::iter::once(&all).chain(alternate_projections) {
+            if let Some(mapping) = projections::relation_mapping(&candidate.relations, required, &key) {
+                let perfect = (0..width).all(|i| mapping.contains(&i) || key[i]);
+                if perfect { return Ok(OracleCheck::default()); }
+                extra = Some(OracleCheck::default().downgrade_unless(false, crate::procedural_sql::ClearanceCode::ExtraProjection));
+            }
+        }
+        return extra.ok_or(F::ResultMismatch);
+    }
     surviving[0] &= candidate.exact_projection.unambiguous();
     for (i, witness) in witnesses.iter().enumerate() {
         surviving[i + 1] &= candidate.scalar_projections[i].unambiguous();

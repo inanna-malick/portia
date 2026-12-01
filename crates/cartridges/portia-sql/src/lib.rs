@@ -53,7 +53,7 @@ pub use engine::{
     dump_all_tables, inspect_row_provenance,
     inspect_row_provenance_with_handles, list_sqlite_user_tables,
     parse_normalized_probe_command_typed_for_dialect, parse_read_or_probe_tables,
-    parse_single_write_target_table, probe_mutation, projected_origins, reference_order_ranks,
+    parse_single_write_target_table, probe_mutation, projected_origins, reference_order_rank_sql, reference_order_ranks,
     verify_shadow_equivalence, with_context_columns, CandidateObservation, CandidateRemovalEffect,
     ColumnRef, EngineError, NormalizedProbeCommand, QualifiedTableRef, RowProvenanceReport,
     SqlAstError, SqlObjectNameError, SqlRow, SqlScalar, SqlWriteOp,

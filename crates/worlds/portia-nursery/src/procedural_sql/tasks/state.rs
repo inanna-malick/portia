@@ -132,7 +132,7 @@ impl WriteAnswerObligation {
             (ArcTemplate::GovernedRemediation, StoryBeat::Complication) => {
                 Self::ReturnVerifiedRelation {
                     ordered: false,
-                    alternate_projections: vec![vec![1, 2], vec![0, 2]],
+                    alternate_projections: vec![vec![0, 1, 2], vec![1, 2], vec![0, 2]],
                 }
             }
             _ => Self::Acknowledgement,
