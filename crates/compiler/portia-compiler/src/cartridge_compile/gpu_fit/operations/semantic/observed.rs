@@ -72,13 +72,27 @@ fn readout(
 }
 
 /// The ridge solve acts only on the row space of the scoped fit activations.
-fn fit_reader_span<'a>(rows: impl Iterator<Item = (EvidenceFold, &'a [f64])>) -> Result<Vec<Vec<f64>>> {
-    let fit = rows.filter(|(fold, _)| *fold == EvidenceFold::Fit).map(|(_, r)| r.to_vec()).collect::<Vec<_>>();
+fn fit_reader_span<'a>(
+    rows: impl Iterator<Item = (EvidenceFold, &'a [f64])>,
+) -> Result<Vec<Vec<f64>>> {
+    let fit = rows
+        .filter(|(fold, _)| *fold == EvidenceFold::Fit)
+        .map(|(_, r)| r.to_vec())
+        .collect::<Vec<_>>();
     let inputs = crate::numerics::StateMatrix::from_rows("semantic reader fit inputs", &fit)?;
     let subspace = crate::numerics::OrthonormalSubspace::from_row_space_svd(
-        "semantic reader fit inputs", &inputs, f64::EPSILON, inputs.hidden_dim())?;
-    ensure!(subspace.rank() > 0, "zero-rank semantic reader at its physical receiver");
-    Ok((0..subspace.rank()).map(|i| subspace.basis_col(i).to_vec()).collect())
+        "semantic reader fit inputs",
+        &inputs,
+        f64::EPSILON,
+        inputs.hidden_dim(),
+    )?;
+    ensure!(
+        subspace.rank() > 0,
+        "zero-rank semantic reader at its physical receiver"
+    );
+    Ok((0..subspace.rank())
+        .map(|i| subspace.basis_col(i).to_vec())
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,9 +170,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
             }
             PinCapturePort::SpanClose => (),
             PinCapturePort::Latch(i) | PinCapturePort::Discharge(i) | PinCapturePort::Read(i)
-                if i == slot_id =>
-            {
-            }
+                if i == slot_id => {}
             _ => continue,
         }
         for row in rows {
@@ -262,18 +274,31 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
         Array::read(tensor.tensor(&k.inputs["twin_ids"])?)?.integers()? == expected_ids,
         "semantic tensor ordinal groups different physical arms"
     );
-    let width = x.first().context("semantic receiver has no physical twin inputs")?.len();
+    let width = x
+        .first()
+        .context("semantic receiver has no physical twin inputs")?
+        .len();
     let name = &k.inputs["frame"];
     if let Some(registered) = &control.reader_frame {
-        ensure!(registered == name, "slot-local reader frame differs from its registered operand");
-        let frame = capture.get(registered).context("slot-local reader frame is absent from the authenticated capture")?;
-        ensure!(!frame.is_empty() && frame.iter().all(|row| row.len() == width),
-            "captured reader frame does not fit its measured recurrent input");
+        ensure!(
+            registered == name,
+            "slot-local reader frame differs from its registered operand"
+        );
+        let frame = capture
+            .get(registered)
+            .context("slot-local reader frame is absent from the authenticated capture")?;
+        ensure!(
+            !frame.is_empty() && frame.iter().all(|row| row.len() == width),
+            "captured reader frame does not fit its measured recurrent input"
+        );
     } else if capture.contains_key(name) {
         anyhow::bail!("slot-local reader frame {name} lacks its semantic registration");
     } else {
-        let span = fit_reader_span(x.iter().zip(&matched_histories)
-            .map(|(row, &i)| (archive.histories[i].fold, row.as_slice())))?;
+        let span = fit_reader_span(
+            x.iter()
+                .zip(&matched_histories)
+                .map(|(row, &i)| (archive.histories[i].fold, row.as_slice())),
+        )?;
         matrices.insert(name.clone(), span);
     }
     let r = readout(
@@ -287,18 +312,21 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
     Ok((matrices, matched_histories))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{fit_reader_span, EvidenceFold};
 
     #[test]
     fn local_reader_span_keeps_independent_fit_features_and_excludes_guard_only_direction() {
-        let span = fit_reader_span([
-            (EvidenceFold::Fit, [1., 0., 0.].as_slice()),
-            (EvidenceFold::Guard, [0., 0., 12.].as_slice()),
-            (EvidenceFold::Fit, [0., 1., 0.].as_slice()),
-        ].into_iter()).unwrap();
+        let span = fit_reader_span(
+            [
+                (EvidenceFold::Fit, [1., 0., 0.].as_slice()),
+                (EvidenceFold::Guard, [0., 0., 12.].as_slice()),
+                (EvidenceFold::Fit, [0., 1., 0.].as_slice()),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
         assert_eq!(span.len(), 2);
         for axis in 0..3 {
             let energy: f64 = span.iter().map(|v| v[axis] * v[axis]).sum();
