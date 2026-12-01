@@ -1,12 +1,12 @@
 //! Drive normal sealed publication from the four-leaf fit and frozen physical traversal.
 use super::{
-    source::{numerical, prepare, Observations},
+    source::{numerical, prepare, Kind, Observations},
     BANK,
 };
 use crate::{
     cartridge_compile::{
         category_v2::{realize_native_groups, NativeRealization},
-        gpu_fit::{publish_fit, FitRequest, PreparedFit},
+        gpu_fit::{publish_fit, EvidenceFold, FitRequest, PreparedFit},
     },
     ir::{regalloc::RegisterAllocationPlan, Circuit},
     lowering::{
@@ -152,8 +152,18 @@ pub(super) fn exercise(
         release.physical_executable_sha256()?
     );
     assert_eq!(receipt.plan_sha256, archive.plan_sha256);
-    assert_eq!(receipt.worlds().fit.len(), 12);
-    assert_eq!(receipt.worlds().guard.len(), 12);
+    let expected_worlds = |fold| {
+        stock
+            .rows
+            .iter()
+            .filter(|row| row.fold == fold && row.kind == Kind::Failed)
+            .map(|row| row.world_id.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let worlds = receipt.worlds();
+    assert_eq!(worlds.fit, expected_worlds(EvidenceFold::Fit));
+    assert_eq!(worlds.guard, expected_worlds(EvidenceFold::Guard));
+    assert_eq!((worlds.fit.len(), worlds.guard.len()), (12, 12));
     assert_eq!(
         receipt.interference.as_ref().unwrap().allocation_sha256,
         archive.allocation_sha256
@@ -196,12 +206,7 @@ pub(super) fn exercise(
             .unwrap();
         assert_eq!(seal.deployed_inputs_sha256, stage.deployed_inputs_sha256);
         let original = native
-            .manifest
-            .bisimulation_receipt
-            .as_ref()
-            .unwrap()
-            .headwind_audits
-            .iter()
+            .headwind_sources()
             .find(|a| a.target == target)
             .unwrap();
         assert_eq!(seal.native_executable_sha256, original.executable_sha256);
@@ -249,14 +254,19 @@ pub(super) fn exercise(
         );
         Ok(())
     };
-    let mut false_metric = native.clone();
-    false_metric
-        .manifest
-        .bisimulation_receipt
-        .as_mut()
-        .unwrap()
-        .headwind_audits[0]
-        .min_guard_differential_push += 0.75;
+    let change_audits = |edit: &dyn Fn(&mut [portia_arch::wire::HeadwindAudit])| {
+        let mut altered = native.clone();
+        edit(
+            &mut altered
+                .manifest
+                .bisimulation_receipt
+                .as_mut()
+                .unwrap()
+                .headwind_audits,
+        );
+        altered
+    };
+    let false_metric = change_audits(&|a| a[0].min_guard_differential_push += 0.75);
     reject(
         "invented-guard",
         prep()?.1,
@@ -264,37 +274,19 @@ pub(super) fn exercise(
         &response,
         frozen,
     )?;
-    let mut repeated = native.clone();
-    let a = &mut repeated
-        .manifest
-        .bisimulation_receipt
-        .as_mut()
-        .unwrap()
-        .headwind_audits;
-    a[0].target = a[1].target.clone();
+    let repeated = change_audits(&|a| a[0].target = a[1].target);
     reject("repeated-interval", prep()?.1, &repeated, &response, frozen)?;
-    let mut swapped = native.clone();
-    let a = &mut swapped
-        .manifest
-        .bisimulation_receipt
-        .as_mut()
-        .unwrap()
-        .headwind_audits;
-    let k = a[0].target.clone();
-    a[0].target = a[1].target.clone();
-    a[1].target = k;
+    let swapped = change_audits(&|a| {
+        let (first, rest) = a.split_at_mut(1);
+        std::mem::swap(&mut first[0].target, &mut rest[0].target);
+    });
     reject("swapped-intervals", prep()?.1, &swapped, &response, frozen)?;
-    let mut wrong_bank = native.clone();
-    wrong_bank
-        .manifest
-        .bisimulation_receipt
-        .as_mut()
-        .unwrap()
-        .headwind_audits[0]
-        .target = HeadwindTarget::Conditional {
-        mount: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
-        slot_lo: PhysicalSlotIndex::new(entries[0].slot_lo),
-    };
+    let wrong_bank = change_audits(&|a| {
+        a[0].target = HeadwindTarget::Conditional {
+            mount: MountPolicy::DynamicBank(CartridgeBank::OrientTrunk),
+            slot_lo: PhysicalSlotIndex::new(entries[0].slot_lo),
+        }
+    });
     reject("wrong-bank", prep()?.1, &wrong_bank, &response, frozen)?;
     let mut missing = prep()?.1;
     for s in &mut missing.stage_replay.as_mut().unwrap().stages {
