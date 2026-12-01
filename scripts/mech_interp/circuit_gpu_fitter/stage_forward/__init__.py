@@ -25,7 +25,7 @@ def _read_request(path):
     req = Field(parse_json(raw, path))
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
                   "installed_substrate_sha256", "stage_index", "pass", "mounted_groups", "executable_sha256",
-                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint", "bank_routing_plan", "deflation_bases"})
+                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint", "bank_routing_plan", "deflation_bases", "logit_contrasts"})
     req.get("schema_version").one_of({"portia-stage-forward-v1"})
     for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
         sha256(req.get(name))
@@ -77,18 +77,30 @@ def _read_request(path):
     read_deflation_bases(req)
     count = len(req.get("histories").value)
     names = set()
-    for field in req.get("inputs").items():
-        members(field, {"tensor", "layer", "hook", "history_indices"})
+    def register_output(field):
         name = identifier(field.get("tensor"))
         if name in names or name == "__metadata__":
-            field.fail("invalid or duplicate receiver tensor")
+            field.fail("invalid or duplicate stage tensor")
         names.add(name)
+        if not [i.uint(count - 1) for i in field.get("history_indices").items()]:
+            field.fail("stage output has no cursor histories")
+
+    for field in req.get("inputs").items():
+        members(field, {"tensor", "layer", "hook", "history_indices"})
+        register_output(field)
         field.get("layer").uint()
         field.get("hook").one_of(HOOKS)
-        if not [i.uint(count - 1) for i in field.get("history_indices").items()]:
-            field.fail("receiver has no cursor histories")
+    for field in req.get("logit_contrasts", []).items():
+        members(field, {"tensor", "promote", "suppress", "history_indices"})
+        register_output(field)
+        tokens = set()
+        for side in ("promote", "suppress"):
+            ids = [tid.uint(2**32 - 1) for tid in field.get(side).items()]
+            if not ids or len(set(ids)) != len(ids) or tokens.intersection(ids):
+                field.fail("logit contrast requires two nonempty, distinct, disjoint token lists")
+            tokens.update(ids)
     if not names:
-        req.fail("no receiver inputs")
+        req.fail("no stage outputs")
     return hashlib.sha256(raw).hexdigest(), req.obj()
 
 
@@ -172,7 +184,8 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
         histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"],
                                            request["histories"], bases=bases,
-                                           family=request["checkpoint"]["compatibility"]["canonical_model_family"])
+                                           family=request["checkpoint"]["compatibility"]["canonical_model_family"],
+                                           logit_contrasts=request.get("logit_contrasts", []))
         installed = _fingerprint(checkpoint_path, readback, native_path)
         _check_installation(installed, request, checkpoint_path)
     encoded = save(rows)
