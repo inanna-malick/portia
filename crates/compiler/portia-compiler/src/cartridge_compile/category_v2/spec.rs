@@ -537,9 +537,13 @@ pub(super) fn bind_sidecar_if_present<D>(
     spec: &CategoryCompileOptions,
     plan: &LoweredCircuitPlan<D>,
 ) -> Result<Option<BoundCapture>> {
+    bind_capture_bindings(input_json,spec,&plan.sidecar_bindings)
+}
+
+pub(super) fn bind_capture_bindings(input_json:&Path,spec:&CategoryCompileOptions,bindings:&[SidecarBindingReceipt])->Result<Option<BoundCapture>> {
     let Some(ref sc_rel) = spec.activations_safetensors else {
         anyhow::ensure!(
-            plan.sidecar_bindings.is_empty()
+            bindings.is_empty()
                 && spec.activations_safetensors_sha256.is_none()
                 && spec.activations_logical_sha256.is_none(),
             "orphaned sidecar binding or digest without `activations_safetensors`"
@@ -557,7 +561,7 @@ pub(super) fn bind_sidecar_if_present<D>(
     }
     let base = input_json.parent().unwrap_or_else(|| Path::new("."));
     let sc_path = base.join(sc_rel);
-    let binding = match plan.sidecar_bindings.as_slice() {
+    let binding = match bindings {
         [] => None,
         [binding] => {
             let path = base.join(&binding.sidecar_rel_path);

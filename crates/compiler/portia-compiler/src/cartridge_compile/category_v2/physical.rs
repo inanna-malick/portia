@@ -1,4 +1,6 @@
 //! Bind named, checksummed activation tensors to the actual circuit before physical lowering.
+mod calibration;
+pub use calibration::bind_stage_calibration;
 use super::native_replace::hydrate_native_blocks_and_base_inter;
 use super::spec::{
     BoundCapture, NativeRealization, CategoryCompileOptions,
@@ -257,13 +259,7 @@ pub(super) fn emit<D>(
             "physical tensor rows/widths differ for {}",
             leaf.rule
         );
-        if let Some(name) = &ev.target_direction {
-            ensure!(matches!(alloc.wire.organ(), Organ::ResidualRotation {..} | Organ::MarginAssist {..} | Organ::DampHeadwind {..}),
-                "unexpected delegated direction for {}",leaf.rule);
-            let target = matrix(name)?;
-            ensure!(target.nrows()==1 && target.hidden_dim()==d,"physical direction for {} must be a single checkpoint-width row",leaf.rule);
-            registry.bind_target_direction(&alloc.label,layer,target.row(0).to_vec())?;
-        }
+        calibration::bind_direction(&mut registry,alloc,ev,&bound.matrices,d)?;
         let expected_stage = stages.stages.iter()
             .find(|stage| stage.triggers.contains(&(alloc.wire.trigger(), layer)))
             .context("missing physical circuit capture stage")?;

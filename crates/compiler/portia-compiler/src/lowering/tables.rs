@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub(crate) expected_headwind: BTreeMap<(TriggerHandle,LayerIndex),crate::solvers::mlp::headwind::HeadwindEvidence>,
     checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
     measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
     pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
@@ -40,6 +41,25 @@ impl CaptureRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // Stage calibration is transactional. Captured world matrices can be large
+    // and are immutable throughout this operation.
+    pub(crate) fn calibration_operands(&self) -> Self {
+        Self {
+            expected_headwind: self.expected_headwind.clone(),
+            checked_margin_rails: self.checked_margin_rails.clone(),
+            measured_directions: self.measured_directions.clone(),
+            margin_assists: self.margin_assists.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn accept_calibration_operands(&mut self, calibrated: Self) {
+        self.expected_headwind = calibrated.expected_headwind;
+        self.checked_margin_rails = calibrated.checked_margin_rails;
+        self.measured_directions = calibrated.measured_directions;
+        self.margin_assists = calibrated.margin_assists;
     }
 
     /// Bind one direction from the measured activation archive at this allocated leaf.
