@@ -345,6 +345,17 @@ impl CausalTurn {
             .then_some(world.state.projection)
     }
 
+    pub(crate) fn complete_job_cohort(
+        &self,
+        world: &crate::procedural_sql::ProceduralSqlWorld,
+    ) -> Option<crate::procedural_sql::schema::causal::domains::jobs::Jobs> {
+        use crate::procedural_sql::{schema::causal::domains::jobs, DbProjectionOp};
+        if self.beat == StoryBeat::Opening
+            || self.story_projection(world) != Some(DbProjectionOp::Cohort { unfinished_jobs: false })
+        { return None; }
+        Some(jobs::names(world.operational()?))
+    }
+
     /// Older signed billing references carry the subscriber or tier used to group the
     /// answer. The requested credit, or the retained tier and date after disclosure,
     /// can also be returned without this identifying context.

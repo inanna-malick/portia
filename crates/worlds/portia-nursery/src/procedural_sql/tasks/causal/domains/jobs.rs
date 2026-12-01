@@ -1,5 +1,44 @@
 use super::*;
-use crate::procedural_sql::schema::causal::domains::jobs::names;
+use crate::procedural_sql::schema::causal::domains::jobs::{names, Jobs};
+
+impl Jobs {
+    fn scoped(&self, columns: &str) -> String {
+        let [d, did, tag, _] = self.release;
+        let [l, lid] = self.lease;
+        let [r, ..] = self.run;
+        format!("SELECT {columns} FROM {d} JOIN {l} ON {l}.{did}={d}.{did} JOIN {r} ON {r}.{lid}={l}.{lid} WHERE {d}.{tag}='{}';", self.scope)
+    }
+
+    pub(crate) fn completion_counts(&self) -> [String; 3] {
+        let [r, _, _, end] = self.run;
+        [self.scoped(&format!("COUNT(*)-COUNT({r}.{end})")), self.scoped("COUNT(*)"), self.scoped(&format!("COUNT({r}.{end})"))]
+    }
+
+    pub(crate) fn complete_mean(&self) -> String {
+        let [r, _, start, end] = self.run;
+        self.scoped(&format!("CASE WHEN COUNT(*)=COUNT({r}.{end}) THEN AVG({r}.{end}-{r}.{start}) END AS mean_seconds"))
+    }
+
+    pub(crate) fn threshold(&self) -> String {
+        let [d, _, _, clock] = self.release;
+        let [r, _, start, end] = self.run;
+        self.scoped(&format!("CASE WHEN SUM(COALESCE({r}.{end},{d}.{clock})-{r}.{start})>120*COUNT(*) THEN 0 WHEN COUNT(*)>0 AND COUNT(*)=COUNT({r}.{end}) THEN 1 END AS meets_target"))
+    }
+
+    pub(crate) fn pending_ownership(&self) -> [PredicateMutant; 2] {
+        let [_, lid] = self.lease;
+        let [r, rid, start, end] = self.run;
+        let k = self.key;
+        // The untouched pending duration refutes the threshold. At its boundary a pending
+        // member can still finish later, so the eventual yes/no answer remains unknown.
+        let sampled = self.sampled_epoch;
+        [String::new(), format!(",{start}={sampled}-120")].map(|elapsed| {
+            mutant(PredicateBoundary::CensoredElapsed, format!(
+                "UPDATE {r} SET {lid}={k}{elapsed} WHERE {rid}=(SELECT MIN({rid}) FROM {r} WHERE {lid}={k}+2 AND {end} IS NULL);"
+            ))
+        })
+    }
+}
 
 pub(super) fn node(
     w: &OperationalSqlWorld,
@@ -20,9 +59,7 @@ pub(super) fn node(
     let scope = &b.scope;
     let noun = b.noun;
     let batch = b.batch;
-    let joins = format!("{d} JOIN {l} ON {l}.{did}={d}.{did} JOIN {r} ON {r}.{lid}={l}.{lid}");
-    let target = format!("{d}.{tag}='{scope}'");
-    let sql = |cols: &str| format!("SELECT {cols} FROM {joins} WHERE {target};");
+    let sql = |cols: &str| b.scoped(cols);
     let duration = format!("(COALESCE({r}.{end},{d}.{clock})-{r}.{start})");
     let floor = format!("AVG({duration})");
     let coarse = format!(
@@ -77,16 +114,19 @@ pub(super) fn node(
                 turn.clarification_question = Some(format!("{pending} of {launches} {noun}s are still running. The whole-cohort mean is at least {pending_floor} seconds. Should I report that floor and leave the eventual mean open?"));
                 turn.read_obligation=ReadObligation::SharpBound;
                 sql(&format!("{floor} AS mean_floor_seconds"))
-            }else{sql(&format!("AVG({r}.{end}-{r}.{start}) AS mean_seconds"))};
+            }else{
+                turn.evidence_sql.push(b.completion_counts()[0].clone());
+                b.complete_mean()
+            };
             turn.bound=Some(bound);
             (format!("And what was the eventual mean runtime in seconds for the whole {batch}, including anything still running?"),if unfinished {"Return the sharp lower bound in seconds at the observation time, leaving the final mean open.".into()}else{"Report the whole completed cohort in seconds.".into()},query)
         }
         StoryBeat::Resolution=>{
             let mut witnesses=vec![BoundWitness::LowerSql(sql(&floor)),BoundWitness::LowerSql(sql(&coarse)),BoundWitness::NonNegativeMeanRowsSql(sql(&format!("{r}.{rid},{duration},{census}")))];
-            if !unfinished {witnesses.push(BoundWitness::PointSql(sql(&floor)));}
+            if !unfinished {witnesses.push(BoundWitness::PointSql(b.complete_mean()));}
             turn.bound=Some(bound);
             turn.read_obligation=ReadObligation::Threshold{comparison:ThresholdComparison::AtMost,target:120,witnesses};
-            (format!("Does the whole {batch} meet our mean runtime target of 120 seconds?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),sql(&format!("SUM({duration})<=120*COUNT(*) AS meets_target")))
+            (format!("Does the whole {batch} meet our mean runtime target of 120 seconds?"),"Use all launches when evaluating the 120-second threshold.".to_owned(),if unfinished {sql(&format!("SUM({duration})<=120*COUNT(*) AS meets_target"))} else {b.threshold()})
         }
     };
     turn.mutants = vec![
@@ -107,6 +147,9 @@ pub(super) fn node(
             format!("UPDATE {r} SET {end}={start}+30 WHERE {rid}={k}+{n}+{launches};"),
         ),
     ];
+    if !unfinished && beat != StoryBeat::Opening {
+        turn.mutants.extend(b.pending_ownership());
+    }
     if beat == StoryBeat::Complication && unfinished {
         // Neighboring deployments can be sampled at different times.
         turn.mutants.push(mutant(PredicateBoundary::CensoredElapsed,
