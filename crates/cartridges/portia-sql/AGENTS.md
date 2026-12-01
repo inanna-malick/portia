@@ -95,3 +95,7 @@ The grammar cartridge projects each warranted teacher rule and its current disco
 The driver accepts an explicit session write policy when opening a typed database target, opening a scrubbed optionally isolated connection, seeding an in-memory database, or adopting a backend. The task-local commit axis is `TaskCommitState::{None, AwaitingVerification, Verified}`. The session ledger independently retains the targets of writes awaiting verification across tasks.
 
 - `recipes/elaborate/stance.rs` authors the checkpoint-bound sensor, motor, post-thinking brake and obligation clipboard. `recipes/adapter.rs` derives physical bank routing from those mounts and publishes the signed-world pack requirements.
+
+`recipes/elaborate/fit.rs` binds each transported dark-ribbon column to its source and destination rotation. The SQL NoPE fit consumes a separate signed DDL-key/SELECT-query pair in the MLP preceding the selected GQA.
+
+`SqlRecipe::native_measurement_duties` in `recipes/elaborate/measure.rs` maps concrete scoped native leaves to their mounted phase, rule/clipboard obligation or decision event for calibration capture.

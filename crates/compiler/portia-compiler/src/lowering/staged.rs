@@ -44,11 +44,12 @@ pub(crate) type PrebuiltBusMap = BTreeMap<
 
 pub(crate) fn prebuild_bus_codebooks(
     plan: &RegisterAllocationPlan,
+    selected: Option<&BTreeSet<usize>>,
     geom: &ModelGeometryTables,
 ) -> Result<PrebuiltBusMap, V2CompilerError> {
     let mut buses: BTreeMap<EpistemicBusId, (EpistemicBus, BTreeSet<EpistemicAxis>, usize)> =
         BTreeMap::new();
-    for w in &plan.allocated_wires {
+    for w in plan.allocated_wires.iter().filter(|w|selected.is_none_or(|ids|ids.contains(&w.coalesce_group_id))) {
         match w.wire.organ() {
             Organ::EpistemicStamp { bus, axis, .. } => {
                 let entry = buses
@@ -271,7 +272,7 @@ where
         geom.widened_slot_capacity,
         Some(&kv_groups),
     )?;
-    let bus_meta = prebuild_bus_codebooks(&reg_plan, geom)?;
+    let bus_meta = prebuild_bus_codebooks(&reg_plan,None, geom)?;
     let codebooks_only: BTreeMap<EpistemicBusId, PrebuiltBusCodebook> = bus_meta
         .iter()
         .map(|(&id, (_, pre, _, _))| (id, pre.clone()))

@@ -1,7 +1,7 @@
 //! One checkpoint-bound SQL recipe in the shared lowered-plan envelope.
 use super::{SqlRecipe, TurnFramingRecipe};
 use portia_arch::wire::deployment::{BankProtocol,BankRoutingPlan};
-use portia_compiler::cartridge_compile::gpu_fit::FitProgram;
+use super::elaborate::sql_fit_program;
 use portia_core::{CartridgeBank,MountPolicy};
 use std::collections::BTreeSet;
 use portia_compiler::ir::lowered_plan::PlanDomain;
@@ -27,6 +27,12 @@ impl PlanDomain for SqlPlanDomain {
 
     fn validate_topology(&self, topology: &PlanTopologyWitness) -> Result<(), V2CompilerError> {
         let Self::Sql(recipe) = self;
+        if let Some(s)=&recipe.stance {
+            let host=(2..=recipe.target_layer).rev().find(|&l|topology.layer_attention_kinds.get(l)==Some(&portia_core::LayerAttentionKind::GatedDeltaNet));
+            if s.clipboard.as_ref().map(|card|card.layer.get())!=host || host.is_some() && !recipe.orient_router.margin_assists.contains_key(&super::EpistemicRuleTag::R8aWriteTargetRow) {
+                return Err(V2CompilerError::WireIntegrity("SQL obligation clipboard and principal actuator disagree with measured topology".into()));
+            }
+        }
         if recipe.gqa_habit_unblend.as_ref().is_some_and(|plan| plan.enabled)
             && (topology.query_layout == QueryLayout::Plain || topology.passthrough_rotary_dim == 0)
         {
@@ -87,14 +93,10 @@ fn sql_bank_routing(recipe:&SqlRecipe) -> BankRoutingPlan {
     BankRoutingPlan{protocol,steered_banks,declared_base_passthrough_banks}
 }
 
-fn sql_fit_program()->FitProgram{
-    FitProgram{required_packs:["original","logbook","journal","docket"].map(str::to_owned).into(),..Default::default()}
-}
-
 impl LoweredSqlCircuitPlan {
     pub(super) fn new(recipe: SqlRecipe, topology: PlanTopologyWitness) -> Result<Self, V2CompilerError> {
         Self::try_from(LoweredCircuitPlan {
-            fitting: Some(sql_fit_program()),
+            fitting: Some(sql_fit_program(&recipe)?),
             bank_routing: Some(sql_bank_routing(&recipe)),
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
             placement: CircuitPlacementKind::DynamicRuntimeSpan,
@@ -158,7 +160,7 @@ impl TryFrom<LoweredCircuitPlan<SqlPlanDomain>> for LoweredSqlCircuitPlan {
             }
         }
         if let Some(fit)=&plan.fitting {
-            if plan.bank_routing.is_none() || fit.required_packs!=sql_fit_program().required_packs{
+            if plan.bank_routing.is_none() || *fit!=sql_fit_program(recipe)? || recipe.target_layer>=3 && recipe.stance.is_none(){
                 return Err(V2CompilerError::WireIntegrity("SQL fitting requires authenticated calibration packs and bank routing".into()));
             }
         }

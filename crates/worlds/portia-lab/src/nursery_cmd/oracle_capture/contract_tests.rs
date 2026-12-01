@@ -786,5 +786,5 @@ fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle)
     let tokenizer = portia_sql::recipes::load_sql_tokenizer(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
     ).unwrap();
-    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, 1024, None, target, None, style).unwrap()
+    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql::recipes::SqlRecipeHardware{d_model:1024,query_heads:Some(4),key_value_heads:Some(2)}, None, target, None, style).unwrap()
 }

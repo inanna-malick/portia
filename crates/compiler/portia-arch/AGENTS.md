@@ -32,3 +32,5 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 `wire/stage_replay.rs` carries immutable receiver interference reports bound to the final executable and physical allocation. The compiler checks their raw paired matrices and token/bank histories against the resolved circuit before publication.
 
 `wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail. The executable digest binds the installed substrate and each scoped native slot's actual coefficients. Independent stage receipts bind acquisition/fit provenance without feeding later observations back into a precursor identity.
+
+`wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail.

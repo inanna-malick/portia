@@ -223,7 +223,7 @@ pub(super) fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
             ),
         ],
         base_carrier_amp: 9.2,
-        geodesic_arc_deg: [12.0, 24.0, 36.0],
+        geodesic_arc_deg: [3.0, 4.0, 5.0],
         top_vocab_nullspace_k: 96,
     }
 }
