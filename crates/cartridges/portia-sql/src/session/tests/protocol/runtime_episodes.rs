@@ -712,7 +712,8 @@ fn strip_markdown_code_fence_and_wire_obs_preserve_projection_order_and_schema_s
     assert_eq!(strip_markdown_code_fence("  SELECT 1;  "), "SELECT 1;");
 
     let driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE wallets (z_col TEXT NOT NULL, a_col INTEGER PRIMARY KEY);"
+        "CREATE TABLE wallets (z_col TEXT NOT NULL, a_col INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert_eq!(
@@ -750,7 +751,8 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
          CREATE TABLE vaults (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
          CREATE TABLE holds (hold_id INTEGER PRIMARY KEY, vault_id INTEGER NOT NULL REFERENCES vaults(id) ON DELETE RESTRICT);
          INSERT INTO vaults VALUES (1, 500);
-         INSERT INTO holds VALUES (10, 1);"
+         INSERT INTO holds VALUES (10, 1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 

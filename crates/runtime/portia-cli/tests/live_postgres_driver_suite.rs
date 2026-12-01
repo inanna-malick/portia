@@ -44,10 +44,10 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
 
     // 1. `ON DELETE CASCADE` advances BOTH parent & child `table_versions` and marks child
     //    `bgp_flap_events` as touched. Only a read of the submitted target verifies the write.
-    let mut direct_pg = portia_cli::LiveSqlSessionDriver::open_session(
+    let mut direct_pg = portia_cli::LiveSqlSessionDriver::open_connection(
         &pg_url,
         false,
-        portia_sql::DbAccessMode::ReadWrite,
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .expect("open direct LiveSqlSessionDriver on PostgreSQL");
     assert!(direct_pg.execute_turn(portia_core::Mode::Probe, "DESCRIBE bgp_routers, bgp_flap_events;", |_| unreachable!()).ok);

@@ -180,7 +180,10 @@ fn make_seeded_driver(path: &std::path::Path) -> LiveSqlSessionDriver {
             INSERT INTO audit_log (account_id, note) VALUES (101, 'seed');",
         )
         .unwrap();
-    LiveSqlSessionDriver::open(path).unwrap()
+    LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(path.into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap()
 }
 
 proptest! {

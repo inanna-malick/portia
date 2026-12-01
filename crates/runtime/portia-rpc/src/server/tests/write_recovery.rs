@@ -357,7 +357,7 @@ for line in sys.stdin:
         let entry = server.lookup_entry(&SessionId::new(&sid_yolo)).unwrap();
         let guard = entry.session.lock().unwrap();
         assert!(guard.driver.has_unverified_writes());
-        assert!(guard.driver.task_epistemic_phase().unverified_committed_write);
+        assert!(guard.driver.task_epistemic_phase().commit.awaiting_verification());
         let modes = guard.driver.legal_modes().unwrap();
         assert!(!modes.as_slice().contains(&portia_core::Mode::Write));
     }

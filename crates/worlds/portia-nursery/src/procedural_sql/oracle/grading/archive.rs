@@ -723,7 +723,10 @@ mod tests {
 
     #[test]
     fn execution_limited_read_retains_only_its_verified_prefix() {
-        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE numbers(n INTEGER); INSERT INTO numbers VALUES(1),(2),(3);").unwrap();
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE numbers(n INTEGER); INSERT INTO numbers VALUES(1),(2),(3);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         driver.set_execution_budget(portia_sql::SqlExecutionBudget { max_materialized_rows: 1, ..Default::default() });
         let sql = "SELECT n FROM numbers ORDER BY n;";
@@ -738,7 +741,8 @@ mod tests {
     #[test]
     fn archived_repeat_read_authenticates_rows_and_counts_across_psql_renderers() {
         let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
-            "CREATE TABLE events(n INTEGER); INSERT INTO events VALUES(7);"
+            "CREATE TABLE events(n INTEGER); INSERT INTO events VALUES(7);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
         ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         let label = "a_very_long_projected_column_name_from_the_historical_driver";
@@ -770,7 +774,10 @@ mod tests {
     fn removing_only_row_51_invalidates_the_first_50_row_receipt() {
         let setup = "CREATE TABLE nums(n INTEGER PRIMARY KEY); WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<51) INSERT INTO nums SELECT n FROM seq;";
         let sql = "SELECT n FROM nums ORDER BY n;";
-        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(setup).unwrap();
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+            setup,
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         let obs = driver.execute_turn(Mode::Read, sql, |_| unreachable!());
         let wire = format_observation_wire_chunk(&obs).unwrap();
@@ -804,7 +811,10 @@ mod tests {
     }
 
     fn verify_repeat(setup: &str, sql: &str, visible_rows: [usize; 2], repeat_marked: bool) {
-        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(setup).unwrap();
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+            setup,
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         let db = SqlxMultiDbBackend::open_in_memory().unwrap();
         db.execute_raw_setup(setup).unwrap();

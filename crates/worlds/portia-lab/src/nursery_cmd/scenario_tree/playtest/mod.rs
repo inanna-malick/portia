@@ -140,7 +140,10 @@ fn open_rehydrated_driver_and_cycles<'tree>(
         })?;
     }
 
-    let mut driver = LiveSqlSessionDriver::open(sqlite_path)?;
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(sqlite_path.into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )?;
     warm_driver_for_node(&mut driver, node, ancestor_probes)
         .context("playtest ancestor probe replay failed")?;
     let ledger = match inherited_write_ledger {
@@ -540,7 +543,7 @@ pub fn step_playtest_session_with_options<'a>(
                         driver.backend(),
                         &node,
                         &op_policy,
-                        driver.task_epistemic_phase().has_committed_write,
+                        driver.task_epistemic_phase().commit.has_commit(),
                         payload,
                     )?)
                 } else {

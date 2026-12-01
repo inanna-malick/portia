@@ -41,8 +41,7 @@ pub fn has_completed_close_tag_outside_literals(buf: &str, mode: Mode, inside_da
 }
 
 fn is_verbatim_structured_span(text: &str) -> bool {
-    (text.starts_with("<schema>") && text.trim_end_matches('\n').ends_with("</schema>"))
-        || text.starts_with("<|im_start|>assistant\n")
+    text.starts_with("<|im_start|>assistant\n")
         || text == super::POST_THINK_MODE_OPEN_FRAMING
         || text.starts_with("</think>\n<sql>\n")
         || text.starts_with("</think>\n<to_user>\n")

@@ -130,6 +130,7 @@ mod tests {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT);\
              CREATE TABLE events(id INTEGER PRIMARY KEY, acct INTEGER REFERENCES accounts(id));",
+            portia_core::SessionWritePolicy::ConfirmWrites,
         )?;
         driver.mark_all_tables_probed()?;
         let (_, compiled) = driver.prepare_all_legal_mode_grammars()?;

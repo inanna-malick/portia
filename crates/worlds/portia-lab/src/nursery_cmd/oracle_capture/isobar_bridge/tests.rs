@@ -41,7 +41,10 @@ fn replay_at_size(
             .execute_batch("ALTER TABLE inventory ADD COLUMN early_leak INTEGER;")
             .unwrap();
     }
-    let mut driver = LiveSqlSessionDriver::from_backend(backend).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_backend(
+        backend,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let events: Vec<_> = [
         (Mode::Probe, "SHOW TABLES;"),
         (Mode::Probe, "DESCRIBE inventory;"),

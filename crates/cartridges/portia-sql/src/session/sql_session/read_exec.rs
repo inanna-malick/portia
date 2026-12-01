@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1), (2);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let prior = driver.execute_read("prior".into(), "SELECT id FROM items WHERE id = 1;");
@@ -46,7 +47,10 @@ fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification()
 
 #[test]
 fn interrupt_during_error_cleanup_takes_precedence_without_touching_task_state() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(id INTEGER);").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items(id INTEGER);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.task.ask_latch.record_nudge();
     driver.task.last_execution_limit_hit = Some(crate::SqlStreamLimitHit::MaxRows { limit: 1 });
     driver.mark_all_tables_probed().unwrap();

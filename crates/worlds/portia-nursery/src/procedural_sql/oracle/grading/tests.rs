@@ -31,7 +31,10 @@ fn make_room(
 fn catalog_footers_credit_no_identifiers_in_live_or_archived_grading() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
-    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE audit_log(id INTEGER); CREATE TABLE auditXlog(id INTEGER);").unwrap();
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE audit_log(id INTEGER); CREATE TABLE auditXlog(id INTEGER);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let sql = "SHOW TABLES LIKE 'audit_log' OFFSET 2;";
     let obs = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
     assert!(obs.ok && obs.rows.is_empty() && obs.probe_wire_sql().unwrap().contains("LIKE 'audit_log'"));
@@ -58,7 +61,10 @@ fn live_metadata_and_child_replay_disclose_the_same_byte_boundary_page() {
     let sql = "SHOW TABLES;";
     for count in [9, 10] {
         let inserts = "INSERT INTO a_live VALUES (0);".repeat(count);
-        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!("{setup}{inserts}")).unwrap();
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+            &format!("{setup}{inserts}"),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         let page = driver.execute_turn(Mode::Probe, sql, |_| unreachable!());
         assert_eq!(page.rows, vec![vec![serde_json::json!("a_live")]]);
         assert!(page.probe_wire_sql().unwrap().contains(&format!("({count} rows, cols: id)")));
@@ -80,9 +86,12 @@ fn catalog_discloses_only_listed_columns_without_probing_relations() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
     let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
     let long = "unlisted_column".repeat(22);
-    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&format!(
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        &format!(
         "CREATE TABLE supply(supply_id INTEGER PRIMARY KEY, crate_color TEXT, {long} TEXT); CREATE VIEW cargo AS SELECT crate_color AS paint_code FROM supply;"
-    )).unwrap();
+    ),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let sql = "SHOW TABLES;";
     let turn = recorded_db_turn(&mut driver, Mode::Probe, sql);
     let history = [PublicRoomEvidence::Room { request: String::new(), turns: vec![turn] }];
@@ -123,7 +132,10 @@ fn catalog_discloses_only_listed_columns_without_probing_relations() {
 
 #[test]
 fn empty_cursor_preserves_completed_select_in_serialized_trace_only() {
-    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE sample(id INTEGER);").unwrap();
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE sample(id INTEGER);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let sql = "SELECT id FROM sample;";
     assert!(driver.execute_turn(Mode::Read, sql, |_| unreachable!()).ok);
@@ -143,7 +155,10 @@ fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_see
     let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
     node.transition.entering.memory.probed_tables = ["first_table".into(), "second_table".into()].into();
     let setup = format!("CREATE TABLE first_table(first_{} TEXT); CREATE TABLE second_table(hidden_label TEXT, second_{} TEXT);", "x".repeat(18_000), "x".repeat(18_000));
-    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        &setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let db = driver.backend();
     let rescued = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
     assert!(rescued.disclosed_identifiers_lower.contains("hidden_label"));
@@ -165,7 +180,10 @@ fn recorded_probe_blocks_override_entering_memory_until_the_omitted_table_is_see
 fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts() {
     let world = make_world(RelationalTopology::SingleEntity, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 91);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
-    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE alpha(a_id INTEGER); CREATE TABLE beta(b_id INTEGER);").unwrap();
+    let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE alpha(a_id INTEGER); CREATE TABLE beta(b_id INTEGER);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     for (action, reply) in [
         ("SHOW TABLES LIMIT 1;", "SHOW TABLES;"),
         ("SHOW TABLES LIKE 'alpha';", "SHOW TABLES LIKE 'beta';"),
@@ -191,7 +209,10 @@ fn recorded_probe_disclosure_is_bound_to_the_command_except_for_legacy_receipts(
         let ledger = archive::SessionEpistemicLedger::new(&world, &node, &history, driver.backend()).unwrap();
         assert!(ledger.disclosed_identifiers_lower.contains("legacy_visible"));
     }
-    let driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id)); CREATE TABLE colors(paint_code TEXT);").unwrap();
+    let driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id)); CREATE TABLE colors(paint_code TEXT);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let old = "-- table: pairs (17 rows)\nCREATE TABLE pairs (\n  left_id INTEGER NOT NULL,  -- range: 1..2 (2 distinct)\n  right_id INTEGER NOT NULL,\n  PRIMARY KEY (right_id, left_id)\n);";
     let chain = "DESCRIBE pairs; DESCRIBE colors;";
     for (action, body, valid) in [
@@ -1105,7 +1126,8 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     let mut node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::Point));
     let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE moves(id INTEGER PRIMARY KEY, receipt INTEGER, age INTEGER NOT NULL);
-         INSERT INTO moves VALUES (21, NULL, 70), (22,42,80), (23,43,60);"
+         INSERT INTO moves VALUES (21, NULL, 70), (22,42,80), (23,43,60);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let visible = recorded_db_turn(&mut driver, Mode::Read, "SELECT id,receipt FROM moves");

@@ -253,8 +253,8 @@ impl LiveSqlSessionDriver {
         (version, data): (u64, SqliteEpochProbe),
         probed_table_count: usize,
     ) -> crate::EpistemicPhaseState {
-        let mut phase = self.task.epistemic_phase_with_ledger(
-            Some(version), &self.write_ledger, probed_table_count,
+        let mut phase = self.task.epistemic_phase_at_version(
+            version, &self.write_ledger, probed_table_count,
         );
         if data == SqliteEpochProbe::ProbeError {
             phase.prior_read = portia_core::PriorReadState::Unread;
@@ -264,12 +264,12 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub const fn task_writes_committed(&self) -> u64 {
-        self.task.writes_committed
+        self.task.committed_writes.len() as u64
     }
 
     #[must_use]
     pub const fn task_write_executed(&self) -> bool {
-        self.task.writes_committed > 0
+        !self.task.committed_writes.is_empty()
     }
 
     pub(super) fn with_epistemic_cartridge<T>(

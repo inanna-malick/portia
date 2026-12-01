@@ -20,7 +20,8 @@ fn open_incident_fixture_driver() -> LiveSqlSessionDriver {
              (101, 'NRT-04', 4200, 'CLEAR'),
              (102, 'HND-02', 1800, 'CLEAR'),
              (103, 'LAX-11',  900, 'LOCKED');
-         INSERT INTO bgp_mitigations VALUES (1, 103, 'DRAIN_PEER');"
+         INSERT INTO bgp_mitigations VALUES (1, 103, 'DRAIN_PEER');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap()
 }

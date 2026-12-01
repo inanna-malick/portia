@@ -7,6 +7,7 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL, locked INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500, 1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -107,6 +108,7 @@ fn generate_turn_mounts_span_cartridge_lark_grammar_once_per_trunk_phase_in_payl
                 drop_rate_bps INT NOT NULL
              );
              INSERT INTO bgp_incidents VALUES ('inc-01', 'NRT-TOKYO-04', 'ACTIVE', 450);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let schemas = driver.inspect_grammar_trie_schemas().unwrap();

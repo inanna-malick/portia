@@ -49,8 +49,13 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                         PendingWriteObligation::UnresolvedRollback,
                         PendingWriteObligation::PendingOperatorRevise,
                     ] {
-                        for unverified_committed_write in [false, true] {
-                            for has_committed_write in [false, true] {
+                        for commit in [
+                            crate::TaskCommitState::None,
+                            crate::TaskCommitState::AwaitingVerification,
+                            crate::TaskCommitState::Verified,
+                        ] {
+                            let unverified_committed_write = commit.awaiting_verification();
+                            let has_committed_write = commit.has_commit();
                                 for ask_answered_in_task in [false, true] {
                                     for unchanged_repeat_read_exhausted in [false, true] {
                                     for epoch_relations_saturated in [false, true] {
@@ -83,8 +88,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             discovery: task_phase,
                                             write_confirm,
                                             pending_write,
-                                            unverified_committed_write,
-                                            has_committed_write,
+                                            commit,
                                             ask_answered_in_task,
                                             unchanged_repeat_read_exhausted,
                                             epoch_relations_saturated,
@@ -239,7 +243,6 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     }
                                     }
                                 }
-                            }
                         }
                     }
                 }
@@ -247,9 +250,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
         }
     }
 
-    assert_eq!(vetoed_count, 6912);
+    assert_eq!(vetoed_count * 2, visited);
     assert!(observed_mode_counts.keys().all(|len| *len >= 1));
-    assert_eq!(visited, 13824);
+    assert_eq!(visited, 10_368);
 }
 
 #[test]
@@ -365,7 +368,10 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(
         &[b"SELECT ".to_vec(), b" FROM ".to_vec(), b" WHERE ".to_vec()],
         b"<eos>",
@@ -541,8 +547,8 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        tmp.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -661,7 +667,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
 fn veto_after_verified_commit_reports_missing_probed_schema() {
     let tables = [String::from("orders")];
     let mut cart = cart_probed(&tables, &[]);
-    cart.phase.has_committed_write = true;
+    cart.phase.commit = crate::TaskCommitState::Verified;
     cart.phase.write_confirm = WriteConfirmState::OperatorVetoed;
     let error = compile_epistemic_span_grammar(&cart, Mode::Result).unwrap_err();
     assert_eq!(
@@ -697,7 +703,10 @@ fn unique_insert_can_retry_despite_unprobed_fk_and_verified_commit_can_finish_af
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let desc_orders = driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!());
     assert!(desc_orders.ok);

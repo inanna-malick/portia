@@ -5,6 +5,7 @@ use proptest::prelude::*;
 fn warm_synth_user_call_inherits_tool_observation_from_previous_call() {
     let mut env = portia_sql::session::LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE inventory (id INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     let coord = RustFixture::new(ScenarioLanguage::English, RustDomain::BgpNoc, 8, 91);
     let transport = MockRecordingChatTransport::with_replies([

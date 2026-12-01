@@ -619,7 +619,10 @@ mod tests {
             let scratch = tempfile::tempdir().unwrap();
             let path = scratch.path().join("room.sqlite");
             write_node_pre_state_sqlite_file(&tree.world, node, &path).unwrap();
-            let mut driver = LiveSqlSessionDriver::open(&path).unwrap();
+            let mut driver = LiveSqlSessionDriver::open(
+                portia_sql::DbTarget::SqliteFile(path.clone()),
+                portia_core::SessionWritePolicy::ConfirmWrites,
+            ).unwrap();
             let mut operator = RoomClarification::new(&tree, node, driver.backend(), &replay.inherited_history).unwrap();
             operator.causal_turns = replay.observed_steps[..ask].to_vec();
             let cited_turn = operator.causal_turns.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
