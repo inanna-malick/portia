@@ -25,7 +25,7 @@ pub use driver::{
 };
 pub use relay_driver::{drive_single_relay_turn, drive_single_relay_turn_with_style};
 pub use types::{
-    EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, SessionResetPolicy,
+    EpisodeConfig, EpisodeRunOutput, EpisodeStreamEvent, EpisodeYield, SessionResetPolicy, WarmKvSessionState,
     DEFAULT_MAX_TOKENS_PER_TURN,
 };
 

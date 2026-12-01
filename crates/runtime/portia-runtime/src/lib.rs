@@ -29,7 +29,7 @@ pub use episode::{
     EpisodeMachine, EpisodeReplayTape, EpisodeRunOutput, EpisodeSpliceCont, EpisodeStep,
     EpisodeStreamEvent, EpisodeYield, ExecActionDemand, ExecActionReply, RecordedEffectReply,
     ReplayFromSnapshotDemand, ReplayFromSnapshotReply, RunCompletionState, SessionEvent,
-    SessionOutcomeStatus, SessionResetPolicy, SessionRunError, SessionSummaryReceipt,
+    SessionOutcomeStatus, SessionResetPolicy, WarmKvSessionState, SessionRunError, SessionSummaryReceipt,
     SpliceKvSlotDemand, SpliceKvSlotReply, TurnCycleDetector, DEFAULT_MAX_TOKENS_PER_TURN,
 };
 pub use portia_core::{

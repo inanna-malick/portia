@@ -5,7 +5,7 @@ use portia_core::Mode;
 #[test]
 fn user_prompt_envelope_preserves_literal_tags_and_manifest_mode_grammars_resolve_when_unconstrained(
 ) {
-    let mut kv_has_tool_obs = false;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
     )
@@ -108,8 +108,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         &mut worker,
         literal_prompt,
         4,
-        true,
-        &mut kv_has_tool_obs,
+        &mut kv,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )

@@ -52,8 +52,7 @@ for line in sys.stdin:
         &mut worker,
         "Inspect wallet 101.",
         4,
-        true,
-        &mut false,
+        &mut portia_runtime::WarmKvSessionState::default(),
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )

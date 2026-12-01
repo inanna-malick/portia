@@ -97,10 +97,11 @@ fn headless_kv_witness_does_not_survive_a_chat_only_reset_task() {
         ]);
         let mut driver = LiveSqlSessionDriver::from_setup_sql("").unwrap();
         let mut events = Vec::new();
-        let mut witness = false;
+        let mut kv = portia_runtime::WarmKvSessionState::default();
         for (prompt, reset, expected) in
             [("Inspect.", true, true), ("Start over.", true, false), ("Continue.", false, false)]
         {
+            if reset { kv.invalidate(&mut worker).unwrap(); }
             #[cfg(feature = "tui")]
             if use_tui_runner {
                 crate::tui::run_live_worker_turn_sequence_into(
@@ -108,8 +109,7 @@ fn headless_kv_witness_does_not_survive_a_chat_only_reset_task() {
                     &mut worker,
                     prompt,
                     2,
-                    reset,
-                    &mut witness,
+                    &mut kv,
                     None,
                     &mut events,
                     |_| unreachable!(),
@@ -122,15 +122,14 @@ fn headless_kv_witness_does_not_survive_a_chat_only_reset_task() {
                     &mut worker,
                     prompt,
                     2,
-                    reset,
-                    &mut witness,
+                    &mut kv,
                     &mut events,
                     |_| unreachable!(),
                 )
                 .unwrap();
             }
             assert_eq!(events[0].mode, Mode::Probe);
-            assert_eq!(witness, expected, "{prompt}");
+            assert_eq!(kv.has_tool_observation(), expected, "{prompt}");
         }
         assert_eq!(events.last().unwrap().mode, Mode::Ask);
     }
@@ -151,13 +150,12 @@ fn headless_worker_reset_preserves_unverified_writes() {
     );
     assert!(write.ok);
     let mut worker = super::spawn_test_stdio_worker_for_turns(&[]);
-    let result = crate::worker::run_headless_turn_sequence_with_policy_into(
+    let result = crate::worker::run_headless_epistemic_turn_sequence_with_widget_into(
         &mut driver,
         &mut worker,
         "Continue after resetting the worker.",
         1,
-        portia_runtime::SessionResetPolicy::ResetKvPreserveDbSession,
-        &mut false,
+        &mut portia_runtime::WarmKvSessionState::default(),
         &mut Vec::new(),
         |_, _| unreachable!("worker has no scripted turns"),
     );

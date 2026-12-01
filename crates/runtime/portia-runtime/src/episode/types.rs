@@ -43,6 +43,74 @@ impl SessionResetPolicy {
     }
 }
 
+/// Model-context ownership across interactive SQL tasks. Database verification state belongs
+/// to the environment and survives invalidation of a partial model trajectory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WarmKvSessionState {
+    #[default]
+    NeedsReset,
+    Warm {
+        has_tool_observation: bool,
+    },
+}
+
+impl WarmKvSessionState {
+    pub const fn reset_policy(&self) -> SessionResetPolicy {
+        match self {
+            Self::NeedsReset => SessionResetPolicy::ResetKvPreserveDbSession,
+            Self::Warm { .. } => SessionResetPolicy::PreserveWarmSessionKv,
+        }
+    }
+
+    pub const fn has_tool_observation(&self) -> bool {
+        matches!(
+            self,
+            Self::Warm {
+                has_tool_observation: true
+            }
+        )
+    }
+
+    pub const fn is_warm(&self) -> bool {
+        matches!(self, Self::Warm { .. })
+    }
+
+    pub fn invalidate<W: crate::WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+    ) -> crate::Result<()> {
+        *self = Self::NeedsReset;
+        worker.reset_session()
+    }
+
+    /// A closed terminal turn can be the prefix of the next prompt. A suspended Ask remains
+    /// owned by its coroutine. A turn limit, abort or error discards the incomplete prefix.
+    pub fn complete<Obs: crate::EpisodeObservation, W: crate::WorkerTransport + ?Sized>(
+        &mut self,
+        machine: &super::EpisodeMachine<Obs>,
+        worker: &mut W,
+    ) -> crate::Result<()> {
+        if matches!(
+            machine.phase,
+            super::EpisodePhase::Finished {
+                completion: super::RunCompletionState::Clean
+            }
+        ) && machine.events().len() <= machine.max_turns()
+            && machine
+                .events()
+                .last()
+                .is_some_and(|event| !event.continues_with_tool_observation())
+        {
+            *self = Self::Warm {
+                has_tool_observation: machine.kv_has_tool_obs(),
+            };
+            Ok(())
+        } else {
+            self.invalidate(worker)
+        }
+    }
+}
+
 /// Default per-turn token budget across [`EpisodeConfig`] and `portia-lab` live sweeps.
 pub const DEFAULT_MAX_TOKENS_PER_TURN: usize = 2048;
 

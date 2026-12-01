@@ -7,6 +7,7 @@ pub mod inspect;
 pub mod protocol;
 pub mod server;
 pub mod session;
+pub mod session_driver;
 pub mod terminal_format;
 pub mod transport;
 pub mod types;

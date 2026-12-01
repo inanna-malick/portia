@@ -10,7 +10,7 @@ use std::time::Duration;
 
 #[test]
 fn seven_bank_manifest_routes_prefill_segments_and_mode_plan_with_per_mode_fallback() {
-    let mut kv_has_tool_obs = false;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
     )
@@ -107,8 +107,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         &mut worker,
         prompt_with_schema,
         4,
-        true,
-        &mut kv_has_tool_obs,
+        &mut kv,
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
