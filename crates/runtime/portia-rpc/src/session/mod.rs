@@ -140,15 +140,13 @@ impl ManagedSqlSession {
         if let Some(layer) = args.capture_layer {
             worker.set_capture_layer(Some(layer.get()));
         }
-        let resolved_family = worker
-            .provenance
+        let provenance = worker.provenance();
+        let resolved_family = provenance
             .resolved_model_family
             .as_ref()
             .map_or_else(|| worker_model_id.clone(), portia_core::ModelFamily::canonical_id);
         let model_scale = ModelScaleSpec::resolve(&resolved_family,
-            worker
-                .provenance
-                .cartridge_path
+            provenance.cartridge_path
                 .as_deref()
                 .unwrap_or(&cart_label),
         );

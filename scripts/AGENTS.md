@@ -121,3 +121,5 @@ The bounded maintainer fixture builds its own two-layer, 32-wide model and tiny 
 ```bash
 nix-shell --run 'CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 PORTIA_CLI="$PORTIA_CLI" python -m unittest scripts.tests.test_compiled_writer_workbench'
 ```
+
+`worker_common/checkpoint/verified_banks.py` verifies fitted overlays with `portia-cli fingerprint` on the installed snapshot. A diagnostic process can opt into a rapid fit with `PORTIA_ALLOW_WIND_TUNNEL=1`.

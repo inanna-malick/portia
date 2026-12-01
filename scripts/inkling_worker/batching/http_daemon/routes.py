@@ -240,6 +240,8 @@ class _HttpRoutes:
                     status_code=_pkg.HTTPStatus.BAD_REQUEST,
                 )
 
+            # Admission rechecks the handshake binding under the scheduler or device lock.
+            parsed["_expected_bank_release"] = request.headers.get("X-Portia-Bank-Release")
             req_key = (
                 request.headers.get("Idempotency-Key")
                 or request.headers.get("X-Portia-Request-Id")

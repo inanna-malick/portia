@@ -286,7 +286,6 @@ pub struct SharedStdioWorkerHandle {
     owned_kv_slots: BTreeSet<String>,
     default_capture: CaptureRequest,
     slot_closed: bool,
-    pub provenance: RuntimeProvenance,
 }
 
 impl Drop for SharedStdioWorkerHandle {
@@ -297,7 +296,6 @@ impl Drop for SharedStdioWorkerHandle {
 
 impl SharedStdioWorkerHandle {
     pub fn new(inner: Arc<Mutex<StdioQwenWorkerClient>>, kv_slot: impl Into<String>) -> Self {
-        let provenance = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).provenance.clone();
         let initial_slot = kv_slot.into();
         let mut owned_kv_slots = BTreeSet::new();
         owned_kv_slots.insert(initial_slot.clone());
@@ -307,7 +305,6 @@ impl SharedStdioWorkerHandle {
             owned_kv_slots,
             default_capture: CaptureRequest::none(),
             slot_closed: false,
-            provenance,
         }
     }
 
@@ -326,6 +323,9 @@ impl SharedStdioWorkerHandle {
     #[must_use]
     pub fn mounted_cartridge(&self) -> MountedCartridgeState {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mounted_cartridge().clone()
+    }
+    pub fn provenance(&self) -> RuntimeProvenance {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).provenance.clone()
     }
     pub fn is_worker_healthy(&self) -> bool {
         self.inner

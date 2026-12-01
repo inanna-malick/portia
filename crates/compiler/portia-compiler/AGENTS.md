@@ -70,3 +70,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 Physical placement uses the allocator's signed profile and a sealed compilation receipt. `export_safetensors/receipt/placement/` verifies the pinned confirmation and its sibling `registration.json` against the exact installed checkpoint files, candidate, allocation, fold IDs, hook and selected physical probe roles. It recomputes guard effects from stock, installed, sham and ablated measurements, background outcomes, and typed mode, token or cognitive-habit grades. Each registered target must repair a guard and exceed its registered minimum net gain. Dynamic confirmation also binds the installed phase-switched bank replay digest and full bank set.
 
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+
+Loadable checkpoint exports record `installed_substrate` in the export receipt. Staging uses the surgeon’s existing streamed shard hashes and hashes the active tokenizer, config and index.

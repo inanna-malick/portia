@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) fn installed_substrate(
+    staged: &safetensors_surgeon::StagedCheckpointPublication,
+) -> Result<Option<portia_arch::wire::deployment::InstalledSubstrate>> {
+    if staged.stage_dir().join("tokenizer.json").try_exists()? {
+        Ok(Some(portia_arch::wire::deployment::InstalledSubstrate::from_staged(
+            staged.stage_dir(), staged.patch_receipt(),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Export a pure `M -> M + widened_slots` zero-padded identity checkpoint (`zero-widen` control)
 /// without requiring a cartridge manifest, verified and published atomically under `R2-16`.
 pub fn export_zero_widen_checkpoint(
@@ -81,9 +93,7 @@ pub fn export_zero_widen_checkpoint_with_family(
         emitted_banks: Vec::new(),
         source_compatibility,
         patch_receipt: staged.patch_receipt().clone(),
-        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
-            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
-            .transpose()?,
+        installed_substrate: installed_substrate(&staged)?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,
@@ -366,9 +376,7 @@ pub(super) fn export_inkling_3d_cartridge(
         emitted_banks,
         source_compatibility: prov.compatibility_key.as_deref().cloned(),
         patch_receipt: staged.patch_receipt().clone(),
-        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
-            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
-            .transpose()?,
+        installed_substrate: installed_substrate(&staged)?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,

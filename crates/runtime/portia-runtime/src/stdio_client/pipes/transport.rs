@@ -9,7 +9,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).manifest_mode_grammars().get(&mode).cloned()
     }
     fn provenance(&self) -> RuntimeProvenance {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).provenance.clone()
+        SharedStdioWorkerHandle::provenance(self)
     }
 
     fn reset_session(&mut self) -> Result<()> {

@@ -66,6 +66,8 @@ def _sanitize_wire_provenance(engine: Any, raw_prov: dict[str, Any], hello_paylo
     out["actual_model_loaded"] = bool(out["actual_model_loaded"])
     if "effective_tokenizer_sha256" in raw_prov:
         out["effective_tokenizer_sha256"] = raw_prov["effective_tokenizer_sha256"]
+    if raw_prov.get("bank_release") is not None:
+        out["bank_release"] = raw_prov["bank_release"]
     compat = raw_prov.get("compatibility_key")
     if isinstance(compat, dict):
         out["compatibility_key"] = compat
