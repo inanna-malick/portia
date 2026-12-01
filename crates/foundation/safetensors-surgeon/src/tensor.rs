@@ -175,18 +175,39 @@ mod tests {
         let zero = RowFill::Zeros {
             added_rows: NonZeroUsize::MIN,
         };
-        let splice = |counts: &[usize]| TensorEdit::SpliceAxis0Bands {
-            bands: counts.iter().map(|n| (*n, zero.clone())).collect(),
+        let splice = |counts: &[usize], trailing_copy_rows| TensorEdit::SpliceAxis0Bands {
+            bands: counts
+                .iter()
+                .map(|&copy_rows_before| crate::Axis0SpliceBand {
+                    copy_rows_before,
+                    insert: zero.clone(),
+                })
+                .collect(),
+            trailing_copy_rows,
         };
-        for counts in [&[][..], &[2], &[4], &[usize::MAX, 1]] {
-            assert!(validate("qkv", &info, &splice(counts), Path::new("model")).is_err());
+        for (counts, tail) in [
+            (&[][..], 3),
+            (&[2], 0),
+            (&[4], 0),
+            (&[1], 1),
+            (&[2], 2),
+            (&[1], usize::MAX),
+            (&[usize::MAX, 1], 0),
+        ] {
+            assert!(validate("qkv", &info, &splice(counts, tail), Path::new("model")).is_err());
         }
-        let (wide, bytes) = run(&info, &input, &splice(&[1, 1, 1])).unwrap();
+        let (wide, bytes) = run(&info, &input, &splice(&[1, 1, 1], 0)).unwrap();
         assert_eq!(wide.shape, [6, 1]);
         for (old, band) in input.chunks_exact(4).zip(bytes.chunks_exact(8)) {
             assert_eq!(&band[..4], old);
             assert_eq!(&band[4..], &[0; 4]);
         }
+        let (wide, bytes) = run(&info, &input, &splice(&[1, 1], 1)).unwrap();
+        assert_eq!(wide.shape, [5, 1]);
+        assert_eq!(
+            bytes,
+            [&input[..4], &[0; 4], &input[4..8], &[0; 4], &input[8..]].concat()
+        );
     }
 
     #[test]

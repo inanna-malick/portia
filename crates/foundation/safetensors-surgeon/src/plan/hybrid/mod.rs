@@ -2,11 +2,12 @@
 mod layout;
 
 pub(crate) use layout::SourceLayout;
-use layout::{Geometry, LayerType, PREFIXES};
+use layout::PREFIXES;
+pub use layout::{Qwen35GeometryWitness, Qwen35LayerType};
 
 use crate::{
-    load_checkpoint_headers, CheckpointPatchPlan, ColFill, LayerMlpAppendSpec, MlpWidenPlan,
-    MlpWideningScope, OutputStrategy, RowFill, SurgeonError, TensorEdit,
+    load_checkpoint_headers, Axis0SpliceBand, CheckpointPatchPlan, ColFill, LayerMlpAppendSpec,
+    MlpWidenPlan, MlpWideningScope, OutputStrategy, RowFill, SurgeonError, TensorEdit,
 };
 use safetensors::tensor::TensorInfo;
 use std::collections::BTreeMap;
@@ -100,8 +101,7 @@ impl Qwen35HybridWidenPlan {
     /// to the observed layer schedule, tensor shapes, dtypes and optional projections.
     pub fn into_patch_plan(mut self, checkpoint_dir: &Path) -> Result<CheckpointPatchPlan> {
         let headers = load_checkpoint_headers(checkpoint_dir)?;
-        let mut config = crate::read::json(&checkpoint_dir.join("config.json"))?;
-        let g = Geometry::parse(&config)?;
+        let g = Qwen35GeometryWitness::read(checkpoint_dir)?;
         let mut prefixes = PREFIXES
             .into_iter()
             .filter(|p| headers.keys().any(|n| n.starts_with(p)));
@@ -114,17 +114,11 @@ impl Qwen35HybridWidenPlan {
 
         let dk = self.added_linear_key_heads;
         let dkv = self.added_kv_heads;
-        let dv = mul(
-            dk,
-            g.linear_num_value_heads.get() / g.linear_num_key_heads.get(),
-        )?;
-        let dq = mul(
-            dkv,
-            g.num_attention_heads.get() / g.num_key_value_heads.get(),
-        )?;
-        let n = g.num_hidden_layers.get();
-        let h = g.hidden_size.get();
-        let m = g.intermediate_size.get();
+        let dv = mul(dk, g.linear_num_value_heads() / g.linear_num_key_heads())?;
+        let dq = mul(dkv, g.num_attention_heads() / g.num_key_value_heads())?;
+        let n = g.num_hidden_layers();
+        let h = g.hidden_size();
+        let m = g.intermediate_size();
         // Every supported layer has more than one stored weight. Bound traversal by the
         // real header inventory before asking the MLP lowerer to enumerate any layers.
         if n > headers.len() {
@@ -157,7 +151,7 @@ impl Qwen35HybridWidenPlan {
             plan,
         };
         let mut linear_layers = 0;
-        for i in 0..n {
+        for (i, layer_type) in g.layer_types().enumerate() {
             let layer = format!("{prefix}{i}");
             for (name, shape) in [
                 ("gate_proj", [m, h]),
@@ -169,25 +163,25 @@ impl Qwen35HybridWidenPlan {
                     .require(&headers, &format!("{layer}.mlp.{name}.weight"), &shape)?;
             }
             let payload = self.attention_payloads.remove(&i);
-            match (g.layer_type(i), payload) {
-                (LayerType::LinearAttention, Some(Qwen35AttentionPayload::Delta(p))) => {
+            match (layer_type, payload) {
+                (Qwen35LayerType::LinearAttention, Some(Qwen35AttentionPayload::Delta(p))) => {
                     linear_layers += 1;
                     builder.delta(&layer, &g, dk, dv, p)?;
                 }
-                (LayerType::LinearAttention, None) => {
+                (Qwen35LayerType::LinearAttention, None) => {
                     linear_layers += 1;
                     builder.delta(&layer, &g, dk, dv, Default::default())?;
                 }
-                (LayerType::FullAttention, Some(Qwen35AttentionPayload::Gqa(p))) => {
+                (Qwen35LayerType::FullAttention, Some(Qwen35AttentionPayload::Gqa(p))) => {
                     builder.gqa(&layer, &g, dkv, dq, p)?
                 }
-                (LayerType::FullAttention, None) => {
+                (Qwen35LayerType::FullAttention, None) => {
                     builder.gqa(&layer, &g, dkv, dq, Default::default())?
                 }
                 _ => {
                     return Err(invalid(format!(
                         "wrong attention payload type for layer {i}"
-                    )))
+                    )));
                 }
             }
         }
@@ -200,7 +194,6 @@ impl Qwen35HybridWidenPlan {
             ));
         }
         builder.layout.validate_headers(headers.iter())?;
-        builder.layout.update_config(&mut config)?;
         for (name, edit) in builder.plan.edits() {
             crate::tensor::validate(name, &headers[name], edit, checkpoint_dir)?;
         }
@@ -282,16 +275,27 @@ impl Builder<'_> {
         shape.extend_from_slice(trailing);
         self.layout.require(self.headers, &name, &shape)?;
         let mut bands = Vec::with_capacity(3);
+        let mut copied = 0;
         for ((rows, growth), payload) in base.into_iter().zip(added).zip(data) {
+            copied = add(copied, rows)?;
             if let Some(count) = NonZeroUsize::new(growth) {
-                bands.push((rows, row_fill(count, payload)));
+                bands.push(Axis0SpliceBand {
+                    copy_rows_before: copied,
+                    insert: row_fill(count, payload),
+                });
+                copied = 0;
             } else {
                 unused(&name, payload)?;
             }
         }
         if !bands.is_empty() {
-            self.plan
-                .insert_edit(name, TensorEdit::SpliceAxis0Bands { bands })?;
+            self.plan.insert_edit(
+                name,
+                TensorEdit::SpliceAxis0Bands {
+                    bands,
+                    trailing_copy_rows: copied,
+                },
+            )?;
         }
         Ok(())
     }
@@ -299,24 +303,24 @@ impl Builder<'_> {
     fn delta(
         &mut self,
         layer: &str,
-        g: &Geometry,
+        g: &Qwen35GeometryWitness,
         dk: usize,
         dv: usize,
         p: Qwen35DeltaPayload,
     ) -> Result<()> {
         let name = |s| format!("{layer}.linear_attn.{s}");
-        let h = g.hidden_size.get();
-        let v_heads = g.linear_num_value_heads.get();
-        let k = mul(g.linear_num_key_heads.get(), g.linear_key_head_dim.get())?;
-        let v = mul(v_heads, g.linear_value_head_dim.get())?;
-        let k_add = mul(dk, g.linear_key_head_dim.get())?;
-        let v_add = mul(dv, g.linear_value_head_dim.get())?;
+        let h = g.hidden_size();
+        let v_heads = g.linear_num_value_heads();
+        let k = mul(g.linear_num_key_heads(), g.linear_key_head_dim())?;
+        let v = mul(v_heads, g.linear_value_head_dim())?;
+        let k_add = mul(dk, g.linear_key_head_dim())?;
+        let v_add = mul(dv, g.linear_value_head_dim())?;
         let base = [k, k, v];
         let added = [k_add, k_add, v_add];
         self.bands(name("in_proj_qkv.weight"), &[h], base, added, p.qkv)?;
         self.bands(
             name("conv1d.weight"),
-            &[1, g.linear_conv_kernel_dim.get()],
+            &[1, g.linear_conv_kernel_dim()],
             base,
             added,
             p.conv1d,
@@ -335,23 +339,23 @@ impl Builder<'_> {
         self.layout.require(
             self.headers,
             &name("norm.weight"),
-            &[g.linear_value_head_dim.get()],
+            &[g.linear_value_head_dim()],
         )
     }
 
     fn gqa(
         &mut self,
         layer: &str,
-        g: &Geometry,
+        g: &Qwen35GeometryWitness,
         dkv: usize,
         dq: usize,
         p: Qwen35GqaPayload,
     ) -> Result<()> {
         let name = |s| format!("{layer}.self_attn.{s}");
-        let h = g.hidden_size.get();
-        let dim = g.head_dim.get();
-        let q = mul(g.num_attention_heads.get(), dim)?;
-        let kv = mul(g.num_key_value_heads.get(), dim)?;
+        let h = g.hidden_size();
+        let dim = g.head_dim();
+        let q = mul(g.num_attention_heads(), dim)?;
+        let kv = mul(g.num_key_value_heads(), dim)?;
         let q_add = mul(dq, dim)?;
         let kv_add = mul(dkv, dim)?;
         for (proj, count, added, weights, bias) in [
@@ -372,20 +376,20 @@ impl Builder<'_> {
                 weights,
             )?;
             let key = format!("{layer}.self_attn.{proj}.bias");
-            if g.attention_bias {
+            if g.attention_bias() {
                 self.rows(key, &[count], added, bias)?;
             } else {
                 unused(&key, bias)?;
             }
         }
         self.cols(name("o_proj.weight"), [h, q], q_add, p.out_cols)?;
-        if g.attention_bias {
+        if g.attention_bias() {
             self.layout
                 .require(self.headers, &name("o_proj.bias"), &[h])?;
         }
-        for norm in ["q_norm.weight", "k_norm.weight"] {
-            let key = name(norm);
-            if self.headers.contains_key(&key) {
+        let norms = ["q_norm.weight", "k_norm.weight"].map(name);
+        if norms.iter().any(|key| self.headers.contains_key(key)) {
+            for key in norms {
                 self.layout.require(self.headers, &key, &[dim])?;
             }
         }

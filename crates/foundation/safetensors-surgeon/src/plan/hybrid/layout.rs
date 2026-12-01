@@ -5,10 +5,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum LayerType {
+pub enum Qwen35LayerType {
     LinearAttention,
     FullAttention,
 }
@@ -18,7 +19,7 @@ fn four() -> NonZeroUsize {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub(super) struct Geometry {
+struct Geometry {
     pub hidden_size: NonZeroUsize,
     pub intermediate_size: NonZeroUsize,
     pub num_hidden_layers: NonZeroUsize,
@@ -33,20 +34,36 @@ pub(super) struct Geometry {
     pub head_dim: NonZeroUsize,
     #[serde(default)]
     pub attention_bias: bool,
-    layer_types: Option<Vec<LayerType>>,
+    layer_types: Option<Vec<Qwen35LayerType>>,
     #[serde(default = "four")]
     full_attention_interval: NonZeroUsize,
 }
 
-impl Geometry {
-    pub fn parse(config: &Value) -> Result<Self> {
+/// Validated dense text geometry, shared by payload compilers and the checkpoint widener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen35GeometryWitness(Geometry);
+
+impl Qwen35GeometryWitness {
+    /// Read the checkpoint's text geometry and verify any mirrored width or head counts.
+    pub fn read(checkpoint_dir: &Path) -> Result<Self> {
+        Self::from_config(&crate::read::json(&checkpoint_dir.join("config.json"))?)
+    }
+
+    pub(crate) fn from_config(config: &Value) -> Result<Self> {
         let text = config.get("text_config").unwrap_or(config);
-        if let Some(kind) = text.get("model_type") {
+        let root_kind = config.get("model_type");
+        let text_kind = config
+            .get("text_config")
+            .and_then(|nested| nested.get("model_type"));
+        if root_kind.is_none() && text_kind.is_none() {
+            return Err(invalid("missing Qwen3.5 model_type"));
+        }
+        for kind in root_kind.into_iter().chain(text_kind) {
             if !matches!(kind.as_str(), Some("qwen3_5_text" | "qwen3_5")) {
                 return Err(invalid(format!("unsupported Qwen3.5 model_type {kind}")));
             }
         }
-        let g: Self = serde_json::from_value(text.clone())
+        let g = Geometry::deserialize(text)
             .map_err(|e| invalid(format!("invalid Qwen3.5 text geometry: {e}")))?;
         if g.layer_types
             .as_ref()
@@ -67,17 +84,89 @@ impl Geometry {
                 "Qwen3.5 attention head counts must form integer groups",
             ));
         }
-        Ok(g)
+        for (key, value) in [
+            ("hidden_size", g.hidden_size),
+            ("num_hidden_layers", g.num_hidden_layers),
+            ("head_dim", g.head_dim),
+            ("linear_key_head_dim", g.linear_key_head_dim),
+            ("linear_value_head_dim", g.linear_value_head_dim),
+            ("linear_conv_kernel_dim", g.linear_conv_kernel_dim),
+            ("intermediate_size", g.intermediate_size),
+            ("linear_num_key_heads", g.linear_num_key_heads),
+            ("linear_num_value_heads", g.linear_num_value_heads),
+            ("num_key_value_heads", g.num_key_value_heads),
+            ("num_attention_heads", g.num_attention_heads),
+        ] {
+            if config
+                .get(key)
+                .is_some_and(|v| v.as_u64() != Some(value.get() as u64))
+            {
+                return Err(invalid(format!("Qwen3.5 {key} mirrors disagree")));
+            }
+        }
+        Ok(Self(g))
     }
 
-    pub fn layer_type(&self, i: usize) -> LayerType {
-        if let Some(schedule) = &self.layer_types {
-            schedule[i]
-        } else if (i + 1).is_multiple_of(self.full_attention_interval.get()) {
-            LayerType::FullAttention
-        } else {
-            LayerType::LinearAttention
-        }
+    pub fn layer_types(&self) -> impl ExactSizeIterator<Item = Qwen35LayerType> + '_ {
+        (0..self.num_hidden_layers()).map(|i| match &self.0.layer_types {
+            Some(schedule) => schedule[i],
+            None if (i + 1).is_multiple_of(self.0.full_attention_interval.get()) => {
+                Qwen35LayerType::FullAttention
+            }
+            None => Qwen35LayerType::LinearAttention,
+        })
+    }
+
+    pub fn layer_type(&self, index: usize) -> Option<Qwen35LayerType> {
+        self.layer_types().nth(index)
+    }
+
+    pub(super) fn attention_bias(&self) -> bool {
+        self.0.attention_bias
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.0.hidden_size.get()
+    }
+
+    pub fn num_hidden_layers(&self) -> usize {
+        self.0.num_hidden_layers.get()
+    }
+
+    pub fn intermediate_size(&self) -> usize {
+        self.0.intermediate_size.get()
+    }
+
+    pub fn linear_num_key_heads(&self) -> usize {
+        self.0.linear_num_key_heads.get()
+    }
+
+    pub fn linear_num_value_heads(&self) -> usize {
+        self.0.linear_num_value_heads.get()
+    }
+
+    pub fn linear_key_head_dim(&self) -> usize {
+        self.0.linear_key_head_dim.get()
+    }
+
+    pub fn linear_value_head_dim(&self) -> usize {
+        self.0.linear_value_head_dim.get()
+    }
+
+    pub fn linear_conv_kernel_dim(&self) -> usize {
+        self.0.linear_conv_kernel_dim.get()
+    }
+
+    pub fn num_attention_heads(&self) -> usize {
+        self.0.num_attention_heads.get()
+    }
+
+    pub fn num_key_value_heads(&self) -> usize {
+        self.0.num_key_value_heads.get()
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.0.head_dim.get()
     }
 }
 
@@ -86,7 +175,7 @@ pub(super) const PREFIXES: [&str; 2] = ["model.layers.", "model.language_model.l
 /// Bind header-derived lowering to its source geometry, including optional biases.
 #[derive(Clone, Debug)]
 pub(crate) struct SourceLayout {
-    geometry: Geometry,
+    geometry: Qwen35GeometryWitness,
     prefix: &'static str,
     shapes: BTreeMap<String, (Vec<usize>, Dtype)>,
     head_counts: [(&'static str, usize, usize); 4],
@@ -94,7 +183,7 @@ pub(crate) struct SourceLayout {
 
 impl SourceLayout {
     pub(super) fn new(
-        geometry: Geometry,
+        geometry: Qwen35GeometryWitness,
         prefix: &'static str,
         dk: usize,
         dv: usize,
@@ -103,10 +192,10 @@ impl SourceLayout {
     ) -> Result<Self> {
         let g = &geometry;
         let mut head_counts = [
-            ("linear_num_key_heads", g.linear_num_key_heads.get(), dk),
-            ("linear_num_value_heads", g.linear_num_value_heads.get(), dv),
-            ("num_key_value_heads", g.num_key_value_heads.get(), dkv),
-            ("num_attention_heads", g.num_attention_heads.get(), dq),
+            ("linear_num_key_heads", g.linear_num_key_heads(), dk),
+            ("linear_num_value_heads", g.linear_num_value_heads(), dv),
+            ("num_key_value_heads", g.num_key_value_heads(), dkv),
+            ("num_attention_heads", g.num_attention_heads(), dq),
         ];
         for (_, base, value) in &mut head_counts {
             *value = add(*base, *value)?;
@@ -120,20 +209,17 @@ impl SourceLayout {
     }
 
     /// Compare every present mirror before publishing. Nested VLM configs retain their nesting.
-    pub(crate) fn update_config(&self, config: &mut Value) -> Result<()> {
-        if Geometry::parse(config)? != self.geometry {
+    pub(crate) fn update_config(
+        &self,
+        source: Qwen35GeometryWitness,
+        config: &mut Value,
+    ) -> Result<()> {
+        if source != self.geometry {
             return Err(invalid("Qwen3.5 text geometry changed since lowering"));
         }
         let root = config
             .as_object_mut()
             .ok_or_else(|| invalid("expected config object"))?;
-        // The existing MLP lowerer applies the new intermediate_size separately.
-        if root
-            .get("intermediate_size")
-            .is_some_and(|v| v.as_u64() != Some(self.geometry.intermediate_size.get() as u64))
-        {
-            return Err(invalid("Qwen3.5 intermediate_size mirrors disagree"));
-        }
         for (key, old, new) in self.head_counts {
             crate::checkpoint::update_u64_keys(
                 root,
@@ -187,9 +273,11 @@ impl SourceLayout {
             let (layer, field) = suffix
                 .split_once('.')
                 .ok_or_else(|| invalid(format!("malformed layer key {name}")))?;
-            if layer.parse::<usize>().ok().is_none_or(|i| {
-                i >= self.geometry.num_hidden_layers.get() || layer != i.to_string()
-            }) {
+            if layer
+                .parse::<usize>()
+                .ok()
+                .is_none_or(|i| i >= self.geometry.num_hidden_layers() || layer != i.to_string())
+            {
                 return Err(invalid(format!("invalid Qwen3.5 layer index in {name}")));
             }
             if !field.starts_with("linear_attn.")
@@ -203,7 +291,7 @@ impl SourceLayout {
                 _ => {
                     return Err(invalid(format!(
                         "unexpected tensor or changed geometry at {name}"
-                    )))
+                    )));
                 }
             }
         }
