@@ -120,6 +120,19 @@ class _KvSlotLifecycle:
         dst_id = _pkg._normalize_kv_slot_id(dst_slot)
         src = slots.get(src_id)
         old_dst = slots.get(dst_id)
+        if src_id == dst_id and dst_role_bank is None and not reprefill_spans:
+            # A same-slot, unmodified clone is a read-only residency probe. A
+            # locally poisoned tip must miss so the caller can reset and replay.
+            usable = src is not None and src.phase != _pkg._QWEN_PHASE_POISONED
+            return {
+                "status": "kv_slot_cloned",
+                "src_kv_slot": src_id,
+                "dst_kv_slot": dst_id,
+                "existed": usable,
+                "reprefilled": False,
+                "seq_len": len(src.session_token_ids) if usable else 0,
+                "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None)) if usable else None,
+            }
         if src is not None:
             self._assert_slot_not_poisoned(src, src_id)
         if old_dst is not None:
@@ -195,7 +208,6 @@ class _KvSlotLifecycle:
                     "existed": True,
                     "reprefilled": False,
                     "seq_len": len(src.session_token_ids),
-                    "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None)),
                 }
             # Stage all cloned tensors/decoders/matchers BEFORE mutating `old_dst` or `slots[dst_id]` (`R2-19` atomicity):
             cloned_pkv = _pkg._clone_past_key_values(src.past_key_values)

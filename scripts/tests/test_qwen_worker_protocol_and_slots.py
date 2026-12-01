@@ -907,6 +907,13 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertIsNone(q_st.last_logits)
         self.assertEqual(getattr(q_st, "phase", None), "poisoned")
 
+        poisoned_tip = worker_mod.handle_worker_request(
+            eng, {"op": "clone_kv_slot", "src_kv_slot": "q_slot", "dst_kv_slot": "q_slot"}
+        )
+        self.assertFalse(poisoned_tip["existed"])
+        self.assertIsNone(poisoned_tip["prefix_sha256"])
+        self.assertEqual(q_st.phase, "poisoned")
+
         # 2. Follow-up non-reset ops on `"q_slot"` fail closed while `"q_healthy"` remains clean:
         for bad_op in (
             {"op": "sample_token", "kv_slot": "q_slot", "bank": "Base"},
