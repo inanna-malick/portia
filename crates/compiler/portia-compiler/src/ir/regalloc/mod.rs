@@ -70,6 +70,7 @@ impl RegisterAllocationPlan {
         group_ids: &BTreeSet<usize>,
     ) -> Result<String, V2CompilerError> {
         use sha2::{Digest, Sha256};
+        let symbols = crate::ir::IrDocument::from_allocation(self);
         let leaf_index: BTreeMap<&str, usize> = self
             .allocated_wires
             .iter()
@@ -85,8 +86,12 @@ impl RegisterAllocationPlan {
             let priorities: Vec<_> = g
                 .inhibited_by
                 .iter()
-                .map(|r| leaf_index[r.label.as_str()])
-                .collect();
+                .map(|r| {
+                    leaf_index.get(r.label.as_str()).copied().ok_or_else(|| {
+                        V2CompilerError::WireIntegrity("unallocated group inhibitor".into())
+                    })
+                })
+                .collect::<Result<_, _>>()?;
             serde_json::to_writer(
                 &mut hash,
                 &(
@@ -102,15 +107,27 @@ impl RegisterAllocationPlan {
             )
             .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
             for &i in &g.member_wire_indices {
-                let resource = match self.allocated_wires[i].wire.organ() {
+                let leaf = self.allocated_wires.get(i).ok_or_else(|| {
+                    V2CompilerError::WireIntegrity("unallocated member leaf".into())
+                })?;
+                let resource = match leaf.wire.organ() {
                     crate::ir::Organ::SubmergedPointer {
                         window, actuation, ..
-                    } => serde_json::to_value((window, actuation)),
+                    } => {
+                        let mut actuation = actuation.clone();
+                        if let crate::ir::PointerActuation::AttendNaturalKeys { key_span, .. } = &mut actuation {
+                            let id = symbols.published_id(key_span.id()).ok_or_else(|| {
+                                V2CompilerError::WireIntegrity("undeclared physical key span".into())
+                            })?;
+                            *key_span = crate::ir::KeySpanLocus::from_id(id);
+                        }
+                        serde_json::to_value((window, actuation))
+                    }
                     crate::ir::Organ::EpistemicStamp { bus, .. }
                     | crate::ir::Organ::EpistemicRead { bus, .. } => {
                         serde_json::to_value((bus.window(), bus.symbolic_copy_heads()))
                     }
-                    crate::ir::Organ::PinIntent { clipboard } => serde_json::to_value(clipboard),
+                    crate::ir::Organ::PinIntent { clipboard } => serde_json::to_value(symbols.published_clipboard(clipboard.clone())?),
                     crate::ir::Organ::DeltaNetControl {
                         window, actuation, ..
                     } => serde_json::to_value((window, actuation)),

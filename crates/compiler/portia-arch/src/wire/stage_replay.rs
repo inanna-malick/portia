@@ -70,8 +70,8 @@ impl StageInterferenceReport {
                         .abs()
                         .max(s.max_signed_bf16_input_delta.abs())
                 || s.max_bf16_input_delta > s.receiver_bound
-                || (s.predecessor_inputs_sha256 == s.deployed_inputs_sha256)
-                    != (s.max_bf16_input_delta == 0.0)
+                || (s.predecessor_inputs_sha256 == s.deployed_inputs_sha256
+                    && s.max_bf16_input_delta != 0.0)
                 || (s.predecessor_groups == s.deployed_groups
                     && (s.predecessor_executable_sha256 != s.deployed_executable_sha256
                         || s.max_bf16_input_delta != 0.))

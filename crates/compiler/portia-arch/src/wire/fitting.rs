@@ -37,7 +37,7 @@ pub enum FitDisposition {
     Omitted { reason: FitOmission },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompilationReceipt {
     pub mode: CompilationMode,
     pub plan_sha256: String,
@@ -46,13 +46,17 @@ pub struct CompilationReceipt {
     pub response_sha256: String,
     pub coefficients_sha256: String,
     pub executable_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interference: Option<crate::wire::stage_replay::StageInterferenceReport>,
     pub required_packs: BTreeSet<String>,
     pub packs: BTreeMap<String, WorldFolds>,
     pub stages: BTreeMap<String, FitDisposition>,
 }
 
 impl CompilationReceipt {
-    pub const fn mode(&self) -> CompilationMode { self.mode }
+    pub const fn mode(&self) -> CompilationMode {
+        self.mode
+    }
 
     pub fn worlds(&self) -> WorldFolds {
         let mut all = WorldFolds::default();
@@ -65,48 +69,114 @@ impl CompilationReceipt {
 
     pub fn validate(&self) -> Result<(), V2CompilerError> {
         let invalid = |reason: &str| V2CompilerError::InvalidConfig {
-            context: "CompilationReceipt", reason: reason.to_owned(),
+            context: "CompilationReceipt",
+            reason: reason.to_owned(),
         };
-        if [&self.plan_sha256, &self.capture_sha256, &self.request_sha256, &self.response_sha256,
-            &self.coefficients_sha256, &self.executable_sha256].iter().any(|s| !is_valid_sha256_hex(s)) {
-            return Err(invalid("malformed plan, capture, request, response, coefficient or executable digest"));
+        if [
+            &self.plan_sha256,
+            &self.capture_sha256,
+            &self.request_sha256,
+            &self.response_sha256,
+            &self.coefficients_sha256,
+            &self.executable_sha256,
+        ]
+        .iter()
+        .any(|s| !is_valid_sha256_hex(s))
+        {
+            return Err(invalid(
+                "malformed plan, capture, request, response, coefficient or executable digest",
+            ));
         }
-        let all = self.worlds();
-        for (pack, worlds) in &self.packs {
+        if let Some(proof) = &self.interference {
+            proof
+                .verify(&self.executable_sha256, &proof.allocation_sha256)
+                .map_err(|msg| invalid(&msg))?;
+        }
+        Self::validate_coverage(self.mode, &self.required_packs, &self.packs, &self.stages)
+    }
+
+    pub fn validate_coverage(
+        mode: CompilationMode,
+        required_packs: &BTreeSet<String>,
+        packs: &BTreeMap<String, WorldFolds>,
+        stages: &BTreeMap<String, FitDisposition>,
+    ) -> Result<(), V2CompilerError> {
+        let invalid = |reason: &str| V2CompilerError::InvalidConfig {
+            context: "CompilationReceipt",
+            reason: reason.into(),
+        };
+        let mut all = WorldFolds::default();
+        for (pack, worlds) in packs {
+            all.fit.extend(worlds.fit.iter().cloned());
+            all.guard.extend(worlds.guard.iter().cloned());
             if pack.is_empty() || worlds.fit.iter().chain(&worlds.guard).any(String::is_empty) {
                 return Err(invalid("missing pack or physical world identity"));
             }
         }
-        let pure_grammar = self.stages.len() == 1 && matches!(self.stages.values().next(), Some(FitDisposition::GrammarOnly { .. }));
-        if (!pure_grammar && all.fit.is_empty()) || !all.fit.is_disjoint(&all.guard) || self.stages.is_empty() {
-            return Err(invalid("fit requires independently identified, disjoint physical folds and stages"));
+        let pure_grammar = stages.len() == 1
+            && matches!(
+                stages.values().next(),
+                Some(FitDisposition::GrammarOnly { .. })
+            );
+        if (!pure_grammar && all.fit.is_empty())
+            || !all.fit.is_disjoint(&all.guard)
+            || stages.is_empty()
+        {
+            return Err(invalid(
+                "fit requires independently identified, disjoint physical folds and stages",
+            ));
         }
-        let sealed = self.mode() == CompilationMode::ReleaseSealed;
-        if sealed && !pure_grammar && (all.fit.len() < 12 || all.guard.len() < 12 || self.required_packs.is_empty()
-            || self.required_packs.iter().any(|p| self.packs.get(p).is_none_or(|w| w.fit.is_empty() || w.guard.is_empty()))) {
+        let sealed = mode == CompilationMode::ReleaseSealed;
+        if sealed
+            && !pure_grammar
+            && (all.fit.len() < 12
+                || all.guard.len() < 12
+                || required_packs.is_empty()
+                || required_packs.iter().any(|p| {
+                    packs
+                        .get(p)
+                        .is_none_or(|w| w.fit.is_empty() || w.guard.is_empty())
+                }))
+        {
             return Err(invalid("release requires twelve distinct fit and twelve distinct guard worlds and both folds in each declared pack"));
         }
         let mut fitted = false;
-        for (key, outcome) in &self.stages {
-            if key.is_empty() { return Err(invalid("empty stage key")); }
+        for (key, outcome) in stages {
+            if key.is_empty() {
+                return Err(invalid("empty stage key"));
+            }
             match outcome {
                 FitDisposition::GrammarOnly { grammar_sha256 } => {
-                    if !pure_grammar || !is_valid_sha256_hex(grammar_sha256) || !self.packs.is_empty() || !self.required_packs.is_empty() {
+                    if !pure_grammar
+                        || !is_valid_sha256_hex(grammar_sha256)
+                        || !packs.is_empty()
+                        || !required_packs.is_empty()
+                    {
                         return Err(invalid("grammar-only publication requires its authenticated grammar and zero tensor-fit claims"));
                     }
                     fitted = true;
                 }
                 FitDisposition::Fitted { worlds } => {
-                    if worlds.fit.is_empty() || !worlds.fit.is_subset(&all.fit) || !worlds.guard.is_subset(&all.guard) || (sealed && worlds.guard.is_empty()) {
-                        return Err(invalid("stage evidence does not belong to its declared physical folds"));
+                    if worlds.fit.is_empty()
+                        || !worlds.fit.is_subset(&all.fit)
+                        || !worlds.guard.is_subset(&all.guard)
+                        || (sealed && worlds.guard.is_empty())
+                    {
+                        return Err(invalid(
+                            "stage evidence does not belong to its declared physical folds",
+                        ));
                     }
                     fitted = true;
                 }
-                FitDisposition::Omitted { .. } if sealed => return Err(invalid("release cannot omit a declared stage")),
+                FitDisposition::Omitted { .. } if sealed => {
+                    return Err(invalid("release cannot omit a declared stage"))
+                }
                 FitDisposition::Omitted { .. } => {}
             }
         }
-        if !fitted { return Err(invalid("no inhabited stage to publish")); }
+        if !fitted {
+            return Err(invalid("no inhabited stage to publish"));
+        }
         Ok(())
     }
 }

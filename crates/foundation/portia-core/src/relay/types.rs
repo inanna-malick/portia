@@ -17,6 +17,12 @@ pub enum BankResolutionPolicy {
     /// resolve to themselves when present in the mounted set and fall back to [`CartridgeBank::Base`]
     /// when absent; core dynamic banks (`OrientTrunk`, `ModePayload(_)`, `Base`) resolve to themselves.
     ManifestMounted(BTreeSet<CartridgeBank>),
+    /// Exhaustively attested phase routing and installed substrate identity.
+    Released {
+        steered: BTreeSet<CartridgeBank>,
+        base_passthrough: BTreeSet<CartridgeBank>,
+        replay_sha256: String,
+    },
     /// Unpatched base trunk (`--cartridge none`): every requested bank resolves to [`CartridgeBank::Base`].
     UnpatchedBaseTrunk,
 }
@@ -44,8 +50,23 @@ impl BankResolutionPolicy {
         match self {
             Self::AllRequestedMounted => requested,
             Self::ManifestMounted(mounted) => requested.resolve_runtime_bank(mounted),
+            // The verified protocol enumerates every reachable request. An out-of-protocol
+            // request is forwarded verbatim so the worker rejects it before execution.
+            Self::Released { base_passthrough, .. } if base_passthrough.contains(&requested) => CartridgeBank::Base,
+            Self::Released { .. } => requested,
             Self::UnpatchedBaseTrunk => CartridgeBank::Base,
         }
+    }
+
+    /// Bind a prefix digest over ordered (effective bank, token) pairs to this release.
+    /// Historical and stock workers use the original pair digest.
+    pub fn bind_prefix_digest(&self, pairs_sha256: String) -> String {
+        use sha2::{Digest, Sha256};
+        if let Self::Released { replay_sha256, .. } = self {
+            let hash = Sha256::new().chain_update(b"portia.kv_prefix.v1\0")
+                .chain_update(replay_sha256.as_bytes()).chain_update(pairs_sha256.as_bytes()).finalize();
+            format!("{hash:x}")
+        } else { pairs_sha256 }
     }
 
     /// Pair a `requested` [`CartridgeBank`] with its resolved runtime bank under `self`.

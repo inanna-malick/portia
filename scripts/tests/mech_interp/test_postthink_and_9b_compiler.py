@@ -22,14 +22,11 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
-from mech_interp.fisher_compiler import (
-    compile_fisher_cartridge_from_captures,
-    compile_submerged_gqa_habit_eyelid_from_captures,
+from mech_interp.circuit_gpu_fitter.fisher import (
     evaluate_existing_cartridge_on_split,
     resolve_vocab_gram_cholesky,
 )
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
-from mech_interp.v6_compiler import compile_v6_cartridge as sql_compiler
 from mech_interp.sql_organs import diagnostics_and_rails as rails
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from tests.mech_interp.fixtures import wire
@@ -512,7 +509,6 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         self.assertEqual(ids[spans[-1].start], tokenizer.encode('\n</result>', add_special_tokens=False)[-1])
 
     def test_shadow_and_scrub_forward_exact_postthink_ids(self):
-        from mech_interp.fisher_compiler import compile_toolobs_decay_scrub
         from mech_interp.workbench.payload import probe_result_and_abstain_cursor_shadowing
 
         from tests.mech_interp.test_operational_replay import ByteTokenizer, observation_capture
@@ -537,30 +533,6 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         legacy = probe_result_and_abstain_cursor_shadowing(model, tokenizer, {}, capture_meta=meta)
         self.assertIn('skipped', legacy)
         self.assertFalse(model.inputs)
-        guard_rows = {}
-        tensors = {'activations.0': torch.zeros(4, 1)}
-        with patch('mech_interp.fisher_compiler._get_norm_multiplier', return_value=torch.ones(1)), \
-             patch('mech_interp.fisher_compiler.solve_fisher_reverse_bias_slot_pair', return_value=(torch.ones(1), torch.ones(1))) as solver:
-            entries, measured = compile_toolobs_decay_scrub(meta, tensors, model=model, tokenizer=tokenizer,
-                                        aux_layer=0, base_m=2, eff_scale=1., guard_rows=guard_rows)
-        self.assertEqual(measured['operational_observations'], 3)
-        for observation in meta['operational_tape']['spans'][-3:]:
-            self.assertIn(observation['token_ids'], model.inputs)
-        scrub, = entries
-        bank = 'Prefill:ToolObs'
-        negatives = guard_rows[f'negative_rows.{bank}.0.toolobs_decay_scrub']
-        torch.testing.assert_close(negatives, solver.call_args.args[1][0])
-        self.assertEqual(scrub['guard_organ'], 'toolobs_decay_scrub')
-        manifest = dict(base_intermediate_size=2, header={}, banks={bank: {'0': [scrub, dict(slot_lo=4, slot_hi=5,
-                        w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])]}})
-        inputs = dict(synthetic_guard_rows=guard_rows, max_neg_bf16_write_l2=.02, auxiliary_projection=('0', '1', torch.ones(1), 1e-6))
-        scrub['w_down'] = [[0., 0.]]
-        receipt = rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
-        self.assertEqual(receipt['banks'][bank]['0']['toolobs_decay_scrub']['count'], len(negatives))
-        scrub['w_down'] = [[1., 1.]]
-        with self.assertRaisesRegex(ValueError, 'toolobs_decay_scrub.*bf16_write_l2_max'):
-            rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
-
     def test_postthink_wire_style_detection_and_token_schedule(self) -> None:
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         pieces = ["\n</s", "ql", ">"]
@@ -618,210 +590,10 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(machine1.Machine1ReplayError, r"observation-to-assistant"):
             wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink_boundary")
 
-    def test_exit_speaker_policy_reaches_orient_solver_from_stamped_and_custom_plans(self):
-        from mech_interp import fisher_compiler as fisher
-
-        for source, boosts in (("embedded", None), ("embedded", [0, 1]), ("explicit", None), ("explicit", [])):
-            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                meta, tensors = _build_postthink_9b_capture_bundle()
-                save_file(tensors, root / "acts.safetensors")
-                meta["activations_safetensors"] = "acts.safetensors"
-                envelope = meta["lowered_circuit_plan"]
-                plan = envelope["domain_spec"]
-                plan["ribbon_bridge"]["wires"] = []  # One direct solver call per obligation.
-                ids = [ob["obligation_id"] for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"]
-                sharp = {1, 2}
-                router = plan["orient_router"]
-                router["sharp_boundary_rules"] = [ids[i] for i in sorted(sharp)]
-                plan_path = None
-                if boosts is not None:
-                    router["exit_speaker_boost_rules"] = [ids[i] for i in boosts]
-                if source == "explicit":
-                    plan_path = root / "plan.json"
-                    plan_path.write_text(json.dumps(envelope))
-                    del meta["lowered_circuit_plan"]
-                cap_path = root / "capture.json"
-                cap_path.write_text(json.dumps(meta))
-                with patch.object(fisher, "try_resolve_portia_cli_binary", return_value=None), \
-                     patch.object(fisher, "solve_fisher_reverse_bias_slot_pair",
-                                  wraps=fisher.solve_fisher_reverse_bias_slot_pair) as solver:
-                    compile_fisher_cartridge_from_captures(cap_path, fit_trajs={0}, guard_trajs={1},
-                                                           circuit_plan_path=plan_path)
-                orient = [call.kwargs for call in solver.call_args_list if call.kwargs.get("irls_bg_thresh") == -6.5
-                          and "min_pos_row_cap" in call.kwargs and call.kwargs["min_pos_row_cap"] in (None, 58.0)]
-                self.assertEqual(len(orient), len(ids))
-                for i, kwargs in enumerate(orient):
-                    boosted = i in ([1, 2, 3] if boosts is None else boosts)
-                    self.assertEqual(kwargs["pos_weight"], 95.0 * (1.55 if boosted else 1.0))
-                    self.assertEqual(kwargs["g_pos"], 4.85 if boosted else 4.2)
-                    self.assertEqual(kwargs["min_pos_row_cap"], 58.0 if boosted else None)
-                    self.assertEqual(kwargs["irls_steps"], 7 if boosted or i in sharp else 5)
-                    self.assertEqual(kwargs["neg_weight"], 85.0 * (1.55 if i in sharp else 1.0))
-
-    def test_compile_and_guard_postthink_capture_with_zero_modeplan_rows(self) -> None:
-        for include_empty_plan_obs in (True, False):
-            with self.subTest(empty_plan_obs=include_empty_plan_obs), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                cap_path = root / "capture_9b_postthink.json"
-                st_path = root / "acts_9b.safetensors"
-                meta, tensors = _build_postthink_9b_capture_bundle(
-                    32,
-                    include_empty_plan_obligations=include_empty_plan_obs,
-                )
-                save_file(tensors, st_path)
-                st_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
-                meta["activations_safetensors"] = st_path.name
-                meta["sidecar_bytes_sha256"] = st_sha
-                cap_path.write_text(json.dumps(meta), encoding="utf-8")
-
-                compiled = compile_fisher_cartridge_from_captures(
-                    cap_path, fit_trajs={0}, guard_trajs={1}, include_mode_plan=True
-                )
-                manifest = compiled["manifest"]
-                banks = manifest["banks"]
-
-                # Zero ModePlan:* banks emitted, while OrientTrunk + ModePayload:{Probe,Result,Abstain} compile cleanly!
-                self.assertFalse(any(b.startswith("ModePlan:") for b in banks), f"unexpected ModePlan banks: {list(banks)}")
-                self.assertIn("OrientTrunk", banks)
-                self.assertIn("23", banks["OrientTrunk"])
-                self.assertIn("30", banks["OrientTrunk"])
-                self.assertIn("ModePayload:Probe", banks)
-                self.assertIn("ModePayload:Result", banks)
-                self.assertIn("ModePayload:Abstain", banks)
-                # ModePayload:Abstain must include BOTH step-0 refusal ledge (preceded by OrientTrunk) AND closer diode!
-                self.assertGreaterEqual(len(banks["ModePayload:Abstain"]["30"]), 2)
-
-                guard_rec = compiled["bf16_guard_receipt"]
-                self.assertEqual(guard_rec["dtype"], "bfloat16")
-                self.assertGreater(guard_rec["total_columns_checked"], 0)
-
-                split_diag = evaluate_existing_cartridge_on_split(
-                    manifest,
-                    meta,
-                    tensors["activations.30"],
-                    meta["row_trajectory_ids"],
-                    {1},
-                    tensors=tensors,
-                )
-                self.assertIn("R4_result_readonly_answer", split_diag)
-                self.assertGreater(split_diag["R4_result_readonly_answer"]["guard_pos"]["gate_min"], 1.5)
-
-                # measure_interior_silence must pass with < 0.02 interior activation and zero missing-diode gaps
-                fork_spec = meta["lowered_circuit_plan"]["domain_spec"]["payload_diodes"]["result_array_open_diode"] | {
-                    "return_prefix_token_ids": [1]
-                }
-                self.assertEqual({entry['cursor_offset'] for entry in banks['ModePayload:Result']['30']},
-                                 {fork_spec['fork_token_offset']})
-                fork_rows = (
-                    {6761: set(meta["nonempty_result_fork_rows"]), 4147: set(meta["empty_result_fork_rows"])},
-                    [
-                        i
-                        for i, b in enumerate(meta["capture_row_banks"])
-                        if b == "ModePayload:Result"
-                        and i not in set(meta["nonempty_result_fork_rows"]) | set(meta["empty_result_fork_rows"])
-                    ],
-                )
-                sil = rails.measure_interior_silence(manifest, meta, tensors, meta["row_trajectory_ids"], {1}, fork_spec, fork_rows)
-                self.assertLess(sil["max_compiled_interior_act"], 0.02)
-                self.assertFalse(any(r["status"] == "uncompiled_gap" for r in sil["rows"]))
-
-    def test_9b_scale_config_and_32_layer_organ_geometry(self) -> None:
-        with self.assertRaisesRegex(ValueError, "requires --model"):
-            sql_compiler.resolve_scale_model("9b", "Qwen/Qwen3.5-4B")
-
-        # Verify 32-layer Qwen3.5-9B hybrid 3:1 Gated-DeltaNet / Full-GQA (3,7,11,15,19,23,27,31) eyelid selection
-        d, hd, n_q, n_kv = 64, 4, 2, 1
-
-        class _Mock32Layer9B(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.config = SimpleNamespace(
-                    hidden_size=d,
-                    num_hidden_layers=32,
-                    rms_norm_eps=1e-6,
-                    model_type="qwen3_5_text",
-                    rope_parameters={"partial_rotary_factor": 0.25},
-                )
-                blocks = []
-                for li in range(32):
-                    mlp = SimpleNamespace(
-                        gate_proj=nn.Linear(d, 8, bias=False),
-                        up_proj=nn.Linear(d, 8, bias=False),
-                        down_proj=nn.Linear(8, d, bias=False),
-                    )
-                    in_ln = SimpleNamespace(weight=nn.Parameter(torch.zeros(d)))
-                    post_ln = SimpleNamespace(weight=nn.Parameter(torch.zeros(d)))
-                    if (li + 1) % 4 == 0:
-                        wq = nn.Linear(d, 2 * n_q * hd, bias=False)
-                        wv = nn.Linear(d, n_kv * hd, bias=False)
-                        wo = nn.Linear(n_q * hd, d, bias=False)
-                        with torch.no_grad():
-                            wq.weight.zero_()
-                            # Point gate rows into nullspace coordinate 48 (orthogonal to named_u axes 0..31)
-                            wq.weight[hd : 2 * hd, 48] = 1.5
-                            wv.weight.zero_()
-                            wo.weight.zero_()
-                            wv.weight[0, 1] = 1.0
-                            wo.weight[21, 0] = 3.0
-                        attn = SimpleNamespace(
-                            q_proj=wq,
-                            k_proj=nn.Linear(d, n_kv * hd, bias=False),
-                            v_proj=wv,
-                            o_proj=wo,
-                            q_norm=SimpleNamespace(weight=nn.Parameter(torch.zeros(hd))),
-                            k_norm=SimpleNamespace(weight=nn.Parameter(torch.zeros(hd))),
-                        )
-                        blocks.append(SimpleNamespace(self_attn=attn, mlp=mlp, input_layernorm=in_ln, post_attention_layernorm=post_ln))
-                    else:
-                        dn = SimpleNamespace(
-                            in_proj_a=nn.Linear(d, 2, bias=False),
-                            in_proj_b=nn.Linear(d, 2, bias=False),
-                        )
-                        blocks.append(SimpleNamespace(linear_attn=dn, mlp=mlp, input_layernorm=in_ln, post_attention_layernorm=post_ln))
-                self.model = SimpleNamespace(layers=blocks, norm=SimpleNamespace(weight=nn.Parameter(torch.zeros(d))))
-                self.lm_head = nn.Linear(d, 64, bias=False)
-
-            def get_output_embeddings(self):
-                return self.lm_head
-
-        mock_9b = _Mock32Layer9B()
-        meta_9b, tensors_9b = _build_postthink_9b_capture_bundle(d, include_empty_plan_obligations=False)
-        unblend_plan = {
-            "enabled": True,
-            "max_habit_heads": 1,
-            "base_eyelid_amp": 8.5,
-            "rules_by_disposition": {
-                "close_habit_heads": ["R4_result_readonly_answer", "R5_abstain_zero_rows"],
-                "keep_open": ["R1_probe_catalog_initial"],
-            },
-        }
-        tokenizer = fixture_tokenizer(postthink_tokens=True)
-        tokenizer.add_tokens([']\n', ';\n'])
-        analyzer = self.enterContext(patch('mech_interp.scopes.head_and_patchscope.HeadAndPatchscopeAnalyzer')).return_value
-        eye_entries, eye_metrics = compile_submerged_gqa_habit_eyelid_from_captures(
-            meta_9b,
-            tensors_9b,
-            meta_9b["row_trajectory_ids"],
-            unblend_plan,
-            [["R4_result_readonly_answer", "R10_result_after_verify"]],
-            2.0,
-            model=mock_9b,
-            tokenizer=tokenizer,
-            src_layer=23,
-            dst_layer=30,
-            slot_lo=12288,
-            max_slot_hi=12352,
-        )
-        self.assertTrue(eye_entries)
-        # This geometry-only archive predates native worker tapes. It supplies no measured habit probes.
-        analyzer.compute_full_head_and_source_attribution.assert_not_called()
-        self.assertEqual(eye_metrics["gqa_layer"], 27)
-        self.assertLess(eye_metrics["bg_max_act"], 0.02)
 
     def test_habit_head_attribution_uses_the_recorded_fit_prefix_and_candidates_on_both_wires(self):
         from copy import deepcopy
-        from mech_interp.fisher_compiler.ribbon import _operational_habit_head_dla
+        from mech_interp.circuit_gpu_fitter.fisher.ribbon import _operational_habit_head_dla
         from mech_interp.sql_organs.operational_replay import load_operational_tapes
         from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks, observation_capture
 

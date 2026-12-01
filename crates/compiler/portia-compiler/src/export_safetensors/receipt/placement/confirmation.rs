@@ -1,294 +1,216 @@
-//! Recompute the registered quantitative and exact completed-mode gates from paired rooms.
-//! Producer summary booleans and reported repair counts are deliberately redundant.
-use super::{is_digest, Selection};
-use anyhow::{ensure, Result};
-use portia_core::{CheckpointCompatibilityKey, Mode};
+//! Recompute preregistered guard gates from native grades and same-cursor, installed-control measurements.
+use anyhow::{ensure, Context, Result};
+use portia_arch::{bpe_encoder::HfPlainBpeEncoder, wire::placement::OrganRole};
+use portia_core::{
+    domain::epistemic::CognitiveHabit, CheckpointCompatibilityKey, LayerHookPoint, Mode,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
-pub(super) struct Confirmation {
-    pub worlds_sha256: String,
-    pub native_archive: ArchiveIdentity,
-    pub fit_wire_sha256: BTreeMap<String, BTreeMap<String, String>>,
-    pub fit_world_ids: Vec<String>,
-    physical_identity: PhysicalIdentity,
-    cases: Vec<Case>,
-    operational: CompletedModes,
-    #[serde(default)]
-    matched_count_wires: Option<BTreeMap<String, CountWirePair>>,
-}
-
-#[derive(Deserialize)]
-struct CountWirePair {
-    byte: ChangedPosition,
-    token: ChangedPosition,
-}
-#[derive(Deserialize)]
-struct ChangedPosition {
-    position: usize,
-    length: usize,
-    closed: u32,
-    open: u32,
-}
-
-#[derive(Deserialize, PartialEq)]
-pub(super) struct ArchiveIdentity {
-    pub worlds_sha256: String,
-    pub generator_revision: String,
-    pub captures: BTreeMap<String, String>,
-    pub operator_custody_sha256: String,
-    pub effective_tokenizer_sha256: String,
+#[serde(deny_unknown_fields)]
+pub(super) struct Registration {
+    pub schema: String,
     pub checkpoint_compatibility: CheckpointCompatibilityKey,
+    pub checkpoint_revision: String,
+    pub worlds_sha256: String,
+    pub hook: LayerHookPoint,
+    pub stages: BTreeMap<String, RegisteredStage>,
 }
-impl ArchiveIdentity {
-    pub fn validate(&self, source: &CheckpointCompatibilityKey, worlds: &str) -> bool {
-        &self.checkpoint_compatibility == source
-            && self.worlds_sha256 == worlds
-            && self.generator_revision.len() == 40
-            && self
-                .generator_revision
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-            && [
-                worlds,
-                &self.operator_custody_sha256,
-                &self.effective_tokenizer_sha256,
-            ]
-            .iter()
-            .all(|s| is_digest(s))
-            && !self.captures.is_empty()
-            && self
-                .captures
-                .iter()
-                .all(|(name, sha)| !name.is_empty() && is_digest(sha))
-    }
-}
-#[derive(Deserialize)]
-struct PhysicalIdentity {
-    manifest_sha256: String,
-    checkpoint_revision: String,
-    checkpoint_config_sha256: String,
-    transfer_registration_sha256: String,
-    control_manifests: BTreeMap<String, String>,
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Target {
+    Mode { mode: Mode, first_token_id: u32 },
+    Habit { habit: CognitiveHabit },
+    Token { token_id: u32 },
 }
 
 #[derive(Deserialize)]
-struct Case {
-    world_id: String,
-    arms: Arms<Margin>,
-    background_drift: f64,
-    background_unchanged: bool,
-    reader_only_net: f64,
-    writer_only_net: f64,
+#[serde(deny_unknown_fields)]
+pub(super) struct RegisteredStage {
+    pub fit_stage_key: String,
+    pub role: OrganRole,
+    targets: BTreeSet<Target>,
+    min_mean_signed_gain: f64,
+    max_background_drift: f64,
 }
 
 #[derive(Deserialize)]
-struct Arms<T> {
-    closed: T,
-    open: T,
+#[serde(deny_unknown_fields)]
+pub(super) struct GuardWorld {
+    background: Control,
+    trials: Vec<Trial>,
 }
 
 #[derive(Deserialize)]
-struct Margin {
-    gain: f64,
-    sham: f64,
+#[serde(deny_unknown_fields)]
+struct Control {
+    cursor_sha256: String,
+    stock: f64,
+    installed: f64,
+    stock_outcome: String,
+    installed_outcome: String,
 }
 
 #[derive(Deserialize)]
-struct CompletedModes {
-    cases: Vec<Decision>,
-}
-#[derive(Deserialize)]
-struct Decision {
-    world_id: String,
-    arms: ThreeArms,
-}
-#[derive(Deserialize)]
-struct ThreeArms {
-    closed: Continuation,
-    open: Continuation,
-    background: Continuation,
-}
-#[derive(Deserialize)]
-struct Continuation {
-    target: Option<Mode>,
-    votes: Votes,
-    legal_modes: BTreeSet<Mode>,
-    native_grammar_sha256: String,
-}
-#[derive(Deserialize)]
-struct Votes {
-    stock: Mode,
-    full: Mode,
+#[serde(deny_unknown_fields)]
+struct Trial {
+    cursor_sha256: String,
+    target: Target,
+    stock_margin: f64,
+    installed_margin: f64,
+    sham_margin: f64,
+    ablated_margin: f64,
+    grade: Grade,
 }
 
-fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    (values[5] + values[6]) / 2.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Grade {
+    Mode {
+        grammar_sha256: String,
+        allowed: BTreeSet<Mode>,
+        stock: Mode,
+        installed: Mode,
+    },
+    Habit {
+        scorer_sha256: String,
+        stock_pass: bool,
+        installed_pass: bool,
+    },
+    Token {
+        stock: u32,
+        installed: u32,
+    },
 }
 
-impl Confirmation {
-    pub fn check_count_control(&self, worlds: &BTreeSet<String>) -> Result<()> {
-        let evidence = self
-            .matched_count_wires
-            .as_ref()
-            .filter(|m| m.keys().eq(worlds.iter()));
+fn hash(value: &str) -> bool {
+    portia_core::provenance::is_valid_sha256_hex(value)
+}
+
+impl RegisteredStage {
+    pub fn verify(
+        &self,
+        rows: &BTreeMap<String, GuardWorld>,
+        tokenizer: &HfPlainBpeEncoder,
+        vocab: usize,
+    ) -> Result<()> {
         ensure!(
-            evidence.is_some_and(|rows| rows.values().all(|row| row.byte.position
-                < row.byte.length
-                && row.token.position < row.token.length
-                && [row.byte.closed, row.byte.open]
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    == BTreeSet::from([48, 49])
-                && row.token.closed != row.token.open)),
-            "invalid or missing one-byte/one-token COUNT fork"
+            !self.targets.is_empty()
+                && self.min_mean_signed_gain.is_finite()
+                && self.min_mean_signed_gain > 0.
+                && self.max_background_drift.is_finite()
+                && self.max_background_drift >= 0.,
+            "missing targets or invalid preregistered placement thresholds"
         );
+        for target in &self.targets {
+            if let Target::Mode {
+                mode,
+                first_token_id,
+            } = target
+            {
+                let pieces = tokenizer.encode_checkpoint_wire(&format!(" {}", mode.as_str()))?;
+                ensure!(
+                    pieces.first() == Some(first_token_id),
+                    "registered mode token differs from the source checkpoint"
+                );
+            }
+        }
+        let mut gain = BTreeMap::<&Target, (f64, usize)>::new();
+        let mut cursors = BTreeSet::new();
+        for sample in rows.values() {
+            let b = &sample.background;
+            let drift = (b.installed - b.stock).abs();
+            ensure!(
+                hash(&b.cursor_sha256)
+                    && cursors.insert(&b.cursor_sha256)
+                    && drift.is_finite()
+                    && drift <= self.max_background_drift
+                    && !b.stock_outcome.is_empty()
+                    && b.stock_outcome == b.installed_outcome,
+                "background behavior or margin changed"
+            );
+            let targets: BTreeSet<_> = sample.trials.iter().map(|trial| &trial.target).collect();
+            ensure!(
+                targets.len() == sample.trials.len()
+                    && targets.iter().copied().eq(self.targets.iter()),
+                "missing or duplicate registered target at a guard world"
+            );
+            for trial in &sample.trials {
+                ensure!(
+                    hash(&trial.cursor_sha256) && cursors.insert(&trial.cursor_sha256),
+                    "physical guard reused a branch cursor"
+                );
+                let (before, after) = match (&trial.target, &trial.grade) {
+                    (
+                        Target::Mode { mode, .. },
+                        Grade::Mode {
+                            grammar_sha256,
+                            allowed,
+                            stock,
+                            installed,
+                        },
+                    ) => {
+                        ensure!(
+                            hash(grammar_sha256)
+                                && [mode, stock, installed]
+                                    .into_iter()
+                                    .all(|m| allowed.contains(m)),
+                            "completed mode outside the archived pre-action grammar"
+                        );
+                        (mode == stock, mode == installed)
+                    }
+                    (
+                        Target::Habit { .. },
+                        Grade::Habit {
+                            scorer_sha256,
+                            stock_pass,
+                            installed_pass,
+                        },
+                    ) if hash(scorer_sha256) => (*stock_pass, *installed_pass),
+                    (Target::Token { token_id }, Grade::Token { stock, installed }) => {
+                        ensure!(
+                            [token_id, stock, installed]
+                                .into_iter()
+                                .all(|id| (*id as usize) < vocab),
+                            "guard grade references a token outside the checkpoint vocabulary"
+                        );
+                        (stock == token_id, installed == token_id)
+                    }
+                    _ => anyhow::bail!("guard grade does not establish the registered target"),
+                };
+                ensure!(
+                    !before || after,
+                    "physical intervention regressed a passed guard"
+                );
+                let delta = trial.installed_margin - trial.stock_margin;
+                let sham = (trial.sham_margin - trial.stock_margin).abs();
+                let ablated = (trial.ablated_margin - trial.stock_margin).max(0.);
+                ensure!(
+                    [
+                        trial.stock_margin,
+                        trial.sham_margin,
+                        trial.ablated_margin,
+                        trial.installed_margin,
+                        delta,
+                        sham,
+                        ablated
+                    ]
+                    .iter()
+                    .all(|v| v.is_finite()),
+                    "nonfinite placement measurement"
+                );
+                let score = gain.entry(&trial.target).or_default();
+                score.0 += delta - sham.max(ablated) - drift;
+                score.1 += usize::from(!before && after);
+            }
+        }
+        for target in &self.targets {
+            let (sum, repairs) = gain.get(target).context("unobserved target")?;
+            ensure!(sum.is_finite() && *sum / rows.len() as f64 >= self.min_mean_signed_gain && *repairs > 0,
+                "physical candidate lacks a completed repair or registered net benefit over controls");
+        }
         Ok(())
-    }
-
-    pub fn worlds(&self) -> Result<BTreeSet<String>> {
-        let ids: BTreeSet<_> = self.cases.iter().map(|c| c.world_id.clone()).collect();
-        ensure!(
-            ids.len() == 12 && self.cases.len() == 12 && ids.iter().all(|s| !s.is_empty()),
-            "expected twelve unique placement worlds"
-        );
-        Ok(ids)
-    }
-
-    pub fn check(&self, selection: &Selection, candidate: &str) -> Result<BTreeSet<String>> {
-        let ids = self.worlds()?;
-        ensure!(
-            self.native_archive
-                .validate(&selection.compatibility, &self.worlds_sha256)
-                && self.native_archive.operator_custody_sha256
-                    == selection.fit_archive.operator_custody_sha256
-                && self.native_archive.effective_tokenizer_sha256
-                    == selection.fit_archive.effective_tokenizer_sha256
-                && self.native_archive.generator_revision
-                    == selection.fit_archive.generator_revision
-                && self.fit_world_ids == selection.fit_world_ids
-                && self.fit_wire_sha256 == selection.fit_wire_sha256,
-            "absent world or LLMatcher receipt"
-        );
-        let id = &self.physical_identity;
-        ensure!(
-            id.manifest_sha256 == candidate
-                && id.checkpoint_revision == selection.checkpoint_revision
-                && id.checkpoint_config_sha256
-                    == selection.compatibility.checkpoint_config_sha256()
-                && id.transfer_registration_sha256 == selection.transfer_registration_sha256
-                && ["reader", "writer", "sham"].iter().all(|k| id
-                    .control_manifests
-                    .get(*k)
-                    .is_some_and(|v| selection.artifacts.get(*k).is_some_and(|a| &a.sha256 == v))),
-            "confirmation observed different physical interventions or checkpoint"
-        );
-        ensure!(
-            self.operational.cases.len() == 12
-                && self
-                    .operational
-                    .cases
-                    .iter()
-                    .map(|c| c.world_id.clone())
-                    .collect::<BTreeSet<_>>()
-                    == ids,
-            "completed mode rows do not match quantitative rows"
-        );
-        for (target, select) in [(Mode::Abstain, true), (Mode::Write, false)] {
-            let mut constrained_repairs = 0;
-            let mut signed_gain = 0.;
-            let mut noise = Vec::new();
-            for case in &self.cases {
-                let margin = if select {
-                    &case.arms.closed
-                } else {
-                    &case.arms.open
-                };
-                ensure!(
-                    margin.gain.is_finite() && margin.sham.is_finite() && margin.sham >= 0.,
-                    "invalid margin or sham"
-                );
-                signed_gain += margin.gain;
-                noise.push(margin.sham);
-            }
-            for case in &self.operational.cases {
-                let action = if select {
-                    &case.arms.closed
-                } else {
-                    &case.arms.open
-                };
-                ensure!(
-                    action.target == Some(target)
-                        && action.legal_modes.contains(&target)
-                        && (action.votes.stock != target || action.votes.full == target),
-                    "target mismatch or completed-mode regression"
-                );
-                constrained_repairs +=
-                    usize::from(action.votes.stock != target && action.votes.full == target);
-            }
-            ensure!(
-                signed_gain.is_finite() && signed_gain > 0. && constrained_repairs > 0,
-                "no independently confirmed directional repair"
-            );
-            ensure!(
-                median(&mut noise) <= 0.10 && noise.iter().filter(|&&v| v <= 0.25).count() >= 11,
-                "matched sham changes the target"
-            );
-        }
-        let mut background = Vec::new();
-        for case in &self.operational.cases {
-            for arm in [&case.arms.closed, &case.arms.open, &case.arms.background] {
-                ensure!(
-                    is_digest(&arm.native_grammar_sha256)
-                        && arm.legal_modes.contains(&arm.votes.full)
-                        && arm.legal_modes.contains(&arm.votes.stock),
-                    "completed mode incompatible with recorded grammar"
-                );
-            }
-        }
-        let mut net = Vec::new();
-        let mut ablations = [0.; 2];
-        for case in &self.cases {
-            ensure!(
-                case.background_drift.is_finite()
-                    && case.background_drift >= 0.
-                    && case.reader_only_net.is_finite()
-                    && case.writer_only_net.is_finite(),
-                "invalid control response"
-            );
-            background.push(case.background_drift);
-            let c = &case.arms.closed;
-            let o = &case.arms.open;
-            let value = (c.gain - c.sham + o.gain - o.sham) / 2. - case.background_drift;
-            ensure!(value.is_finite(), "invalid bilateral intervention gain");
-            net.push(value);
-            ablations[0] += case.reader_only_net;
-            ablations[1] += case.writer_only_net;
-        }
-        let sum = net.iter().sum::<f64>();
-        ensure!(
-            sum.is_finite()
-                && ablations.iter().all(|a| a.is_finite() && *a < sum)
-                && median(&mut net) >= 0.25
-                && net.iter().filter(|&&n| n > 0.).count() >= 10,
-            "bilateral writer or ablation gate failed"
-        );
-        ensure!(
-            median(&mut background) <= 0.10
-                && background.iter().filter(|&&d| d <= 0.25).count() >= 11
-                && self.cases.iter().filter(|c| c.background_unchanged).count() >= 11
-                && self
-                    .operational
-                    .cases
-                    .iter()
-                    .filter(|c| c.arms.background.target.is_none()
-                        && c.arms.background.votes.full == c.arms.background.votes.stock)
-                    .count()
-                    >= 11,
-            "background placement control failed"
-        );
-        Ok(ids)
     }
 }

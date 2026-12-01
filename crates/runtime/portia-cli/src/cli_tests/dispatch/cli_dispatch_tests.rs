@@ -407,7 +407,10 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
             model_family,
             allow_cartridge_model_mismatch,
             topology,
+            placement_evidence,
+            placement_evidence_sha256,
         } => {
+            assert!(placement_evidence.is_none() && placement_evidence_sha256.is_none());
             assert_eq!(model, Some(PathBuf::from("/tmp/mock-qwen-ckpt")));
             assert_eq!(cartridge, None);
             assert_eq!(dtype, "fp16");

@@ -162,3 +162,28 @@ def read_activation_sidecar(path: Path, expected_sha, *, keep_tensors, native_ke
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError(f"Sidecar changed while reading {path}")
     return tensors, header.get("__metadata__"), raw_hash, tensor_digest
+
+def read_fit_inputs(path: Path, expected_sha: str, requested: set[str]):
+    """Hash one open file and copy only named kernel operands, preserving their physical dtype."""
+    from safetensors.torch import load
+
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        descriptor = Path("/dev/fd") / str(source.fileno())
+        if descriptor.exists():
+            if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha:
+                raise ValueError(f"input safetensors digest mismatch: {path}")
+            with safe_open(descriptor, framework="pt", device="cpu") as reader:
+                names = set(reader.keys())
+                inputs = {name: reader.get_tensor(name).clone() for name in requested & names}
+        else:
+            raw = source.read()
+            if hashlib.sha256(raw).hexdigest() != expected_sha:
+                raise ValueError(f"input safetensors digest mismatch: {path}")
+            tensors = load(raw)
+            names = set(tensors)
+            inputs = {name: tensors[name] for name in requested & names}
+        after = os.fstat(source.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError(f"physical sidecar changed during numerical fit: {path}")
+    return names, inputs
