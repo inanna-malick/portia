@@ -341,7 +341,10 @@ pub(in super::super) fn compile_obligation_records(
                 .as_ref()
                 .or(spec.suppress_unembed.as_ref())
             {
-                Some(s) => p.iter().zip(s).map(|(a, b)| a - b).collect(),
+                Some(s) => {
+                    anyhow::ensure!(p.len() == d && s.len() == d, "promoted and suppressed unembedding rows must match hidden width");
+                    p.iter().zip(s).map(|(a, b)| a - b).collect()
+                }
                 None => p.clone(),
             }
         } else if !ob.target_readout_vector.is_empty() {
@@ -354,6 +357,13 @@ pub(in super::super) fn compile_obligation_records(
                 "readout vector length ({}) != hidden_dim ({d})",
                 unscaled.len()
             );
+        }
+        if !ob.declared_target_dir.is_empty() {
+            let measured = normalize_unit_vec(&unscaled);
+            let declared = normalize_unit_vec(&ob.declared_target_dir);
+            anyhow::ensure!(measured.zip(declared).is_some_and(|(m, c)| {
+                m.len() == c.len() && m.iter().zip(c).all(|(x, y)| (x-y).abs() <= 1e-8)
+            }), "readout conflicts with the direction of declared circuit leaf {}", ob.obligation_id);
         }
         let whiten_lam = ob
             .norm_gram_whiten_lambda

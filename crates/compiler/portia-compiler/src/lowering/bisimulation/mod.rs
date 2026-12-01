@@ -423,6 +423,12 @@ pub fn verify_wire_cartridge_bisimulation(
         max_negative_gate_pre_silu = 0.;
         min_positive_chordal_cosine = 0.;
     }
+    if !margin_assists.is_empty() {
+        let executable_sha256 = cartridge.physical_executable_sha256()?;
+        for audit in &mut margin_assists {
+            audit.executable_sha256.clone_from(&executable_sha256);
+        }
+    }
     let receipt = WireBisimulationReceipt {
         total_leaves_verified: obligations.len(),
         positive_rows_checked,

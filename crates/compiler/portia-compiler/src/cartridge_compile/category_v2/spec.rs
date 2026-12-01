@@ -99,6 +99,8 @@ pub struct CategorySlotObligationSpec {
     pub physical_capture: Option<super::physical::CategoryCircuitEvidence>,
     #[serde(skip)]
     pub protected_stance_rows: Vec<Vec<f64>>,
+    #[serde(skip)]
+    pub declared_target_dir: Vec<f64>,
     pub obligation_id: String,
     pub layer_idx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +159,7 @@ impl Default for CategorySlotObligationSpec {
             contrastive_stance: None,
             physical_capture: None,
             protected_stance_rows: Vec::new(),
+            declared_target_dir: Vec::new(),
             obligation_id: String::new(),
             layer_idx: 0,
             mount: None,
@@ -244,7 +247,8 @@ impl<'de> Deserialize<'de> for PlanInput {
             sidecar_bindings: Option<Vec<SidecarBindingReceipt>>,
         }
 
-        let fields = Fields::deserialize(deserializer)?;
+        // A circuit and its capture-stage references share the same wire symbols.
+        let fields = crate::ir::WireSymbolTable::new().with_scope(|| Fields::deserialize(deserializer))?;
         if let Some(lowered_circuit_plan_v2) = fields.lowered_circuit_plan_v2 {
             for (key, present) in [
                 ("schema_version", fields.schema_version.is_some()),
@@ -450,10 +454,11 @@ pub(super) fn collect_rot_obs(
             {
                 let layer = leaf.host_mlp_layer()?;
                 out.push(CategorySlotObligationSpec {
-                    obligation_id: format!("circuit_rot_l{}_{}", layer.get(), out.len()),
+                    obligation_id: leaf.leaf_name().unwrap_or_default().to_owned(),
                     layer_idx: layer.get(),
                     mount: Some(MountTarget::resolved(span.mount)),
                     target_readout_vector: target_dir.clone(),
+                    declared_target_dir: target_dir.clone(),
                     write_scale: angle.radians(),
                     ..Default::default()
                 });
@@ -731,7 +736,11 @@ pub(super) fn resolve_filtered_obligations(
         let mut declared = Vec::new();
         collect_rot_obs(circuit, &HostSpan::permanent_static(), &mut declared)?;
         let candidates = circuit.capture_plan()?.candidates;
-        for (ob, leaf) in declared.iter_mut().zip(&candidates) {
+        let mut unnamed = std::collections::BTreeSet::new();
+        for (idx, (ob, leaf)) in declared.iter_mut().zip(&candidates).enumerate() {
+            if ob.obligation_id.is_empty() {
+                unnamed.insert(idx);
+            }
             ob.obligation_id.clone_from(&leaf.rule);
         }
         if spec.slot_obligations.is_empty() {
@@ -756,9 +765,8 @@ pub(super) fn resolve_filtered_obligations(
                 let idx = named
                     .or_else(|| {
                         declared.iter().enumerate().position(|(i, leaf)| {
-                            let local = leaf.obligation_id.rsplit('/').next().unwrap_or_default();
                             !seen.contains(&i)
-                                && local == format!("#{i}")
+                                && unnamed.contains(&i)
                                 && leaf.layer_idx == ob.layer_idx
                                 && leaf.mount.as_ref().is_some_and(|m| m.policy() == mount)
                         })
@@ -778,6 +786,7 @@ pub(super) fn resolve_filtered_obligations(
                     ob.obligation_id
                 );
                 ob.write_scale = leaf.write_scale;
+                ob.declared_target_dir.clone_from(&leaf.declared_target_dir);
                 if ob.contrastive_stance.is_none()
                     && ob.target_readout_vector.is_empty()
                     && ob.promote_unembed.is_none()
@@ -814,6 +823,9 @@ pub(super) fn resolve_filtered_obligations(
         }]
     };
     if let Some(sf) = stratum_filter {
+        if plan.circuit.is_some() && obligations.iter().any(|o| o.stratum.as_deref().is_some_and(|s| s != sf)) {
+            bail!("stratum filter {sf:?} would remove a declared circuit leaf");
+        }
         obligations.retain(|o| o.stratum.as_deref().is_none_or(|s| s == sf));
         if obligations.is_empty() {
             bail!("stratum_filter {sf:?} pruned all slot_obligations");

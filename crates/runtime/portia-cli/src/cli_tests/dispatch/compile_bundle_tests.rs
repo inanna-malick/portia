@@ -819,7 +819,10 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
             )
             .with_name("pivot"),
         );
-        spec["circuit"] = serde_json::to_value(first.then(last)).unwrap();
+        let declared = first.then(last);
+        spec["capture_stages"] =
+            serde_json::to_value(declared.capture_plan().unwrap().stages).unwrap();
+        spec["circuit"] = serde_json::to_value(declared).unwrap();
         std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
         run_compile(&output, &flags).unwrap();
         let manifest =
@@ -841,15 +844,44 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     assert!((writes[1] / writes[0] + 1.).abs() < 0.03);
     assert!((writes[2] / writes[0] - 0.5).abs() < 0.03);
     let before = std::fs::read(&output).unwrap();
+    let mut lost_digest = spec.clone();
+    lost_digest["sidecar_bindings"] = json!([]);
+    std::fs::write(&input, serde_json::to_vec(&lost_digest).unwrap()).unwrap();
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+        .contains("expected activation sidecar digest"));
+    let mut wrong_identity = spec.clone();
+    wrong_identity["placement"]["static_mode"] =
+        json!({"static_mode":"zero_widen_identity","widened_slots":2});
+    wrong_identity["slot_obligations"] = json!([]);
+    std::fs::write(&input, serde_json::to_vec(&wrong_identity).unwrap()).unwrap();
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+        .contains("cannot discard a declared circuit"));
+    let mut wrong_checkpoint = spec.clone();
+    wrong_checkpoint["topology"] = json!({
+        "compatibility":{"canonical_model_family":"Qwen/Qwen3-4B-Base",
+            "checkpoint_config_sha256":"a".repeat(64),"tokenizer_sha256":"b".repeat(64),
+            "compute_dtype":portia_core::ComputeDtype::Bfloat16},
+        "rmsnorm_convention":"direct_weight","query_layout":"plain",
+        "layer_attention_kinds":["full_gqa","full_gqa"],"tie_word_embeddings":true,"passthrough_rotary_dim":0
+    });
+    std::fs::write(&input, serde_json::to_vec(&wrong_checkpoint).unwrap()).unwrap();
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+        .contains("checkpoint topology family"));
+    assert_eq!(std::fs::read(&output).unwrap(), before);
     let mut missing_precursor = spec.clone();
-    missing_precursor["slot_obligations"][1]["physical_capture"]["captured_after_layers"] = json!([]);
+    missing_precursor["slot_obligations"][1]["physical_capture"]["captured_after_layers"] =
+        json!([]);
     std::fs::write(&input, serde_json::to_vec(&missing_precursor).unwrap()).unwrap();
-    assert!(run_compile(&output, &flags).is_err(), "downstream site accepted an uncaptured predecessor");
+    assert!(
+        run_compile(&output, &flags).is_err(),
+        "downstream site accepted an uncaptured predecessor"
+    );
     assert_eq!(std::fs::read(&output).unwrap(), before);
     let mut conflicting = spec.clone();
     conflicting["slot_obligations"][1]["target_readout_vector"] = json!(axis(4, 1.));
     std::fs::write(&input, serde_json::to_vec(&conflicting).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err()).contains("single-slot category inputs"));
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+        .contains("single-slot category inputs"));
     assert_eq!(std::fs::read(&output).unwrap(), before);
     for remaining in [1, 0] {
         spec["slot_obligations"]
@@ -862,6 +894,53 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         );
         assert_eq!(std::fs::read(&output).unwrap(), before);
     }
+    let mut mixed_pin = missing_precursor.clone();
+    mixed_pin["model_family"] = json!("Qwen/Qwen3.5-0.8B-Base");
+    let port = |wire: usize| json!({"wire": wire, "tokens": {(format!("t{wire}")): wire}});
+    let clipboard = serde_json::from_value(json!({
+        "layer": 0, "span_close": port(4), "slots": [
+            {"latch": port(0), "discharge": port(1), "read": port(5), "readout": axis(6,0.125)},
+            {"latch": port(2), "discharge": port(3), "read": port(5), "readout": axis(7,-0.25)}
+        ]
+    }))
+    .unwrap();
+    let pin = Circuit::wire(
+        WireLeaf::new(Locus::new().into(), Organ::PinIntent { clipboard }).with_name("pin"),
+    );
+    let rotation = Circuit::wire(
+        WireLeaf::new(
+            Locus::new().into(),
+            Organ::ResidualRotation {
+                layer: LayerIndex::new(0),
+                target_dir: axis(4, 1.),
+                angle: ChordalAngleRad::new(0.03),
+            },
+        )
+        .with_name("reader"),
+    );
+    let declared = pin.and(rotation);
+    mixed_pin["capture_stages"] =
+        serde_json::to_value(declared.capture_plan().unwrap().stages).unwrap();
+    mixed_pin["circuit"] = serde_json::to_value(declared).unwrap();
+    mixed_pin["slot_obligations"][1] = mixed_pin["slot_obligations"][0].clone();
+    mixed_pin["slot_obligations"][1]["obligation_id"] = json!("pin");
+    std::fs::write(&input, serde_json::to_vec(&mixed_pin).unwrap()).unwrap();
+    run_compile(&output, &flags).unwrap();
+    let mixed =
+        WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&output).unwrap())
+            .unwrap();
+    assert_eq!(mixed.pin_intents.len(), 1);
+    assert_eq!(mixed.pin_intents[0].slots.len(), 2);
+    assert_eq!(mixed.permanent_static[&LayerIndex::new(0)].len(), 1);
+    assert_eq!(
+        mixed
+            .bisimulation_receipt
+            .as_ref()
+            .unwrap()
+            .total_leaves_verified,
+        1,
+        "the compile-time MLP receipt cannot certify the unexported clipboard"
+    );
     // The single-slot category backend has the same signed scale contract.
     let mut legacy = json!({
         "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION,
@@ -896,6 +975,31 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
                 .unwrap()[4],
         );
     }
+    let mut conflicting = legacy.clone();
+    conflicting["slot_obligations"] = json!([{"obligation_id":"reader","layer_idx":0,
+        "target_readout_vector":axis(5,1.)}]);
+    std::fs::write(&input, serde_json::to_vec(&conflicting).unwrap()).unwrap();
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+        .contains("direction of declared circuit leaf"));
+    let c1: Circuit = serde_json::from_value(legacy["circuit"].clone()).unwrap();
+    let c2 = Circuit::wire(
+        WireLeaf::new(
+            Locus::new().into(),
+            Organ::ResidualRotation {
+                layer: LayerIndex::new(1),
+                target_dir: axis(5, 1.),
+                angle: ChordalAngleRad::new(0.03),
+            },
+        )
+        .with_name("sibling"),
+    );
+    legacy["circuit"] = serde_json::to_value(c1.and(c2)).unwrap();
+    legacy["domain_spec"] = json!({"domain":"category_discourse","stratum_filter":"first","require_exact_bf16_zero":false});
+    legacy["slot_obligations"] = json!([{"obligation_id":"reader","layer_idx":0,"stratum":"first"},
+        {"obligation_id":"sibling","layer_idx":1,"stratum":"second"}]);
+    std::fs::write(&input, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+        .contains("would remove a declared circuit leaf"));
     assert!(writes[0] > 0. && writes[1] < 0.);
     assert!((writes[1] / writes[0] + 1.).abs() < 0.03);
     assert!((writes[2] / writes[0] - 0.5).abs() < 0.03);

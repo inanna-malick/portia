@@ -2,6 +2,7 @@
 //! [`WireCartridgeManifestJson`] (`LayerIndex`) and site-aware [`WireSiteCartridgeManifestJson`]
 //! (`LoopSiteCoord`, `ADR-03`) with shared schema integrity validation.
 
+mod executable;
 use crate::error::V2CompilerError;
 use crate::qwen_config::QWEN3_VOCAB_SIZE;
 pub use crate::wire::layer::ManifestCoordKey;
@@ -254,6 +255,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         require_slots: bool,
         allow_receipt_without_slots: bool,
     ) -> Result<(), V2CompilerError> {
+        self.verify_physical_executable()?;
         if let Some(receipt) = &self.placement_profile {
             receipt.validate().map_err(V2CompilerError::WireIntegrity)?;
             for leaf in &receipt.leaves {

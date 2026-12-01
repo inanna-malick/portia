@@ -203,6 +203,7 @@ impl MarginAssistCapture {
             }
         }
         let audit = crate::wire::MarginAssistAudit {
+            executable_sha256: String::new(),
             bank: None,
             layer: 0,
             slot_lo,

@@ -54,12 +54,13 @@ pub(super) fn needs_physical(c: &Circuit) -> bool {
         ),
         Circuit::Seq(..) | Circuit::Inhibit { .. } => true,
         Circuit::Parallel(l, r) => needs_physical(l) || needs_physical(r),
-        Circuit::Scoped { inner, .. } | Circuit::Mounted { inner, .. } => needs_physical(inner),
+        Circuit::Scoped { inner, .. } => needs_physical(inner),
+        Circuit::Mounted { span, inner } => span.mode_grammar.is_some() || needs_physical(inner),
     }
 }
 
 pub(super) fn emit(
-    circuit: &Circuit,
+    source: &str,
     plan: &LoweredCircuitPlan,
     options: &CategoryCompileOptions,
     capture: Option<&BoundCapture>,
@@ -70,7 +71,8 @@ pub(super) fn emit(
     ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
         "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
     ensure!(
-        options.sibling_pairs.is_empty()
+        options.write_scale == super::spec::default_write_scale()
+            && options.sibling_pairs.is_empty()
             && options.twin_family_groups.is_empty()
             && !options.use_strict_pre_divergence_cursors
             && options.target_layer.is_none()
@@ -90,6 +92,7 @@ pub(super) fn emit(
             && options.norm_weight.is_empty(),
         "physical circuit cannot apply single-slot category geometry or controls"
     );
+    let circuit = plan.circuit.as_ref().context("missing physical circuit")?;
     let stages = circuit.capture_plan()?;
     ensure!(
         plan.capture_stages.is_empty() || plan.capture_stages == stages.stages,
@@ -126,6 +129,10 @@ pub(super) fn emit(
         "every declared circuit leaf must have one uniquely named physical obligation"
     );
     let bound = capture.context("physical circuit requires a checksummed activation sidecar")?;
+    ensure!(
+        !plan.sidecar_bindings.is_empty() || options.activations_safetensors_sha256.is_some()
+            || options.activations_logical_sha256.is_some(),
+        "physical circuit requires an expected activation sidecar digest");
     let (capacity, placement_kind) = match &plan.placement {
         CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
@@ -141,6 +148,7 @@ pub(super) fn emit(
         ),
         other => bail!("physical circuit cannot be emitted by placement {other:?}"),
     };
+    ensure!(options.widened_slots.is_none_or(|n| n == capacity), "widened_slots conflicts with circuit placement");
     let matrix = |name: &str| -> Result<StateMatrix> {
         let rows = bound
             .matrices
@@ -204,6 +212,11 @@ pub(super) fn emit(
             "physical tensor rows/widths differ for {}",
             leaf.rule
         );
+        let expected_stage = stages.stages.iter()
+            .find(|stage| stage.triggers.contains(&(alloc.wire.trigger(), layer)))
+            .context("missing physical circuit capture stage")?;
+        ensure!(ev.captured_after_layers == expected_stage.upstream_mounted_layers,
+            "captured precursor layers disagree with declared circuit leaf {}", leaf.rule);
         let stage = ev.captured_after_layers.iter().copied();
         let identity = (
             &ev.on_cursor_pre_mlp,
@@ -298,9 +311,8 @@ pub(super) fn emit(
         let mut digest = Sha256::new();
         digest.update(b"portia_category_physical_capture_v1");
         digest.update(bound.receipt.logical_capture_sha256.as_bytes());
-        digest.update(serde_json::to_vec(circuit)?);
-        digest.update(serde_json::to_vec(&options.slot_obligations)?);
-        digest.update(serde_json::to_vec(&options.native_mlp_blocks)?);
+        // The exact authored file preserves named wire aliases across parses.
+        digest.update(Sha256::digest(source.as_bytes()));
         header.capture_sha256 = Some(format!("{:x}", digest.finalize()));
         header
             .checkpoint_revision

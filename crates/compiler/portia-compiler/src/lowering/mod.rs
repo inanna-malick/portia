@@ -293,7 +293,7 @@ pub(crate) fn assemble_compiled_circuit(
         reflex_clamps: reflex_clamps.clone(),
     };
 
-    let manifest = WireCartridgeManifestJson {
+    let mut manifest = WireCartridgeManifestJson {
         header: Some(WireCartridgeHeader {
             model_family: geom.model_id.clone(),
             checkpoint_revision: None,
@@ -314,6 +314,7 @@ pub(crate) fn assemble_compiled_circuit(
         mode_grammars,
         bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
     };
+    manifest.seal_physical_executable()?;
     if any_active_entry {
         manifest.verify_compiled_circuit_integrity()?;
     } else {

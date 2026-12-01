@@ -211,6 +211,7 @@ pub(crate) fn fit_damping(
         return Ok(DampingFit::Conditional {
             counter_push: axis.iter().map(|v| -push * v).collect(),
             audit: HeadwindAudit {
+                executable_sha256: String::new(),
                 layer: native.layer_idx,
                 channels: candidates.iter().take(max_channels).map(|c| c.id).collect(),
                 evidence_sha256: String::new(),
@@ -251,6 +252,7 @@ pub(crate) fn fit_damping(
         expected_base_triplet_sha256: hash,
     };
     let audit = HeadwindAudit {
+        executable_sha256: String::new(),
         layer: native.layer_idx,
         channels: ids,
         evidence_sha256: String::new(),
@@ -610,6 +612,28 @@ mod tests {
         }
         let staged = compile_circuit(&stance, &captures, &geom).unwrap().manifest;
         assert_eq!(staged.permanent_static.len(), 4);
+        let mut altered = staged.clone();
+        let margin = &altered
+            .bisimulation_receipt
+            .as_ref()
+            .unwrap()
+            .margin_assists[0];
+        let entry = altered
+            .permanent_static
+            .get_mut(&LayerIndex::new(margin.layer))
+            .unwrap()
+            .iter_mut()
+            .find(|s| s.slot_lo == margin.slot_lo)
+            .unwrap();
+        for row in &mut entry.w_down {
+            row.fill(0.);
+        }
+        assert!(altered.verify_compiled_circuit_integrity().is_err());
+        let mut counter = staged.clone();
+        for row in &mut counter.permanent_static.get_mut(&layer).unwrap()[0].w_down {
+            row.fill(0.);
+        }
+        assert!(counter.verify_compiled_circuit_integrity().is_err());
         let receipt = staged.bisimulation_receipt.unwrap();
         assert_eq!(receipt.margin_assists.len(), 2);
         assert_eq!(receipt.total_leaves_verified, 4);
