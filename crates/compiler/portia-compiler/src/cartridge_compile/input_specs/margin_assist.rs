@@ -36,6 +36,16 @@ pub fn margin_assist_chain(
     trigger: Locus,
     name: &str,
 ) -> Result<Circuit, V2CompilerError> {
+    microturn_chain(plan, group, trigger, name, true)
+}
+
+/// At a checkpoint without a homogeneous rail, the same measured actuator stages
+/// may steer a residual directly. These leaves carry no proportional-margin claim.
+pub fn adiabatic_rotation_chain(plan: MarginAssistPlan, group: NonZeroU64, trigger: Locus, name: &str) -> Result<Circuit, V2CompilerError> {
+    microturn_chain(plan, group, trigger, name, false)
+}
+
+fn microturn_chain(plan: MarginAssistPlan, group: NonZeroU64, trigger: Locus, name: &str, proportional: bool) -> Result<Circuit, V2CompilerError> {
     plan.validate().map_err(crate::ir::placement::error)?;
     let mut stages = Vec::new();
     for offset in 0..plan.turns {
@@ -47,10 +57,12 @@ pub fn margin_assist_chain(
                 length: plan.turns,
             })
             .map_err(crate::ir::placement::error)?;
-        let placeholder = Organ::MarginAssist {
-            layer: LayerIndex::new(0),
-            target_dir: Vec::new(),
-            angle: ChordalAngleRad::try_new(plan.angle_rad)?,
+        let angle = ChordalAngleRad::try_new(plan.angle_rad)?;
+        let layer = LayerIndex::new(0);
+        let placeholder = if proportional {
+            Organ::MarginAssist { layer, target_dir: Vec::new(), angle }
+        } else {
+            Organ::ResidualRotation { layer, target_dir: Vec::new(), angle }
         };
         let w = WireLeaf::new(trigger.into(), placeholder)
             .with_placement(StagePlacement::ProfileGuided {

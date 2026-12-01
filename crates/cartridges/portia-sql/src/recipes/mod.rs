@@ -84,9 +84,9 @@ impl ModelScaleTier {
         };
         HarvestTargets {
             orient: targets(SQL_ORIENT_MICROTURN_RAD, 4.2, -8.3),
-            payload: targets(0.35, 3.5, -8.5),
-            plan_starter: targets(0.40, 3.8, -8.5),
-            plan_close: targets(0.45, 3.5, -8.5),
+            payload: targets(SQL_ORIENT_MICROTURN_RAD, 3.5, -8.5),
+            plan_starter: targets(SQL_ORIENT_MICROTURN_RAD, 3.8, -8.5),
+            plan_close: targets(SQL_ORIENT_MICROTURN_RAD, 3.5, -8.5),
         }
     }
 
@@ -445,7 +445,7 @@ impl TurnFramingRecipe {
 
 /// Complete Rust-lowered circuit program & solver contract (`SharedEpistemicCore + ScaleTierOverlay`),
 /// validated through `circuit.capture_plan()` and serialized compactly (`< 32 KB` JSON, omitting the
-/// dense `unit_axis` `Circuit` tree on the wire and reconstructing + re-verifying it on deserialize).
+/// derived `Circuit` tree on the wire and reconstructing + re-verifying it on deserialize).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SqlRelayLayers {
     pub next_gqa: Option<usize>,
@@ -479,6 +479,8 @@ pub struct SqlRecipe {
     pub causal_stage_count: usize,
     #[serde(skip_serializing)]
     pub circuit: Circuit,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub stance: Option<SqlStanceRecipe>,
     pub ribbon_bridge: DarkRibbonBridgePlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
@@ -506,6 +508,8 @@ struct SqlRecipeWire {
     relay_layers: Option<SqlRelayLayers>,
     target_layer: usize,
     causal_stage_count: usize,
+    #[serde(default)]
+    stance: Option<SqlStanceRecipe>,
     ribbon_bridge: DarkRibbonBridgePlan,
     #[serde(default)]
     gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
@@ -551,6 +555,7 @@ impl TryFrom<SqlRecipeWire> for SqlRecipe {
             wire.aux_layer,
             wire.target_layer,
             &wire.orient_router.margin_assists,
+            wire.stance.as_ref(),
             relay_layers,
             &wire.ribbon_bridge,
             wire.gqa_habit_unblend.as_ref(),
@@ -579,6 +584,7 @@ impl TryFrom<SqlRecipeWire> for SqlRecipe {
             target_layer: wire.target_layer,
             causal_stage_count: stage_count,
             circuit,
+            stance: wire.stance,
             ribbon_bridge: wire.ribbon_bridge,
             gqa_habit_unblend: wire.gqa_habit_unblend,
             deltanet_observation: wire.deltanet_observation,
@@ -596,7 +602,7 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan,
+    elaborate_sql_scale_circuit_plan, SqlStanceRecipe,
     shared_payload_span_diode_plan,
 };
 #[cfg(test)]
