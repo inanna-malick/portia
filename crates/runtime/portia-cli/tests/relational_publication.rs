@@ -392,6 +392,7 @@ fn add_joined_cursors(
                 pack: "edges".into(),
                 fold,
                 role,
+                intervention: None,
                 spans,
             };
             let id = evidence.physical_histories.tapes.len();
