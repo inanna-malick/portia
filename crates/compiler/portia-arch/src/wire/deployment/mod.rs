@@ -1,4 +1,6 @@
 //! An exhaustive phase-bank routing contract for one installed native checkpoint.
+mod rapid;
+pub use rapid::RapidBankProjection;
 pub mod recurrent;
 mod substrate;
 #[cfg(test)]
@@ -136,6 +138,8 @@ impl BankRoutingPlan {
 pub struct DynamicBankRelease {
     #[serde(flatten)]
     pub routing: BankRoutingPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rapid_projection: Option<RapidBankProjection>,
     pub mode: super::fitting::CompilationMode,
     pub compute_dtype: portia_core::ComputeDtype,
     pub installed_substrate: InstalledSubstrate,
@@ -180,6 +184,9 @@ impl DynamicBankRelease {
                 &self.bank_payloads_sha256,
             ),
         )?;
+        let overlay = if let Some(projection) = &self.rapid_projection {
+            hash_record(b"portia.dynamic_release.rapid_projection.v1", &(overlay, projection))?
+        } else { overlay };
         match (self.recurrent_shutter_sha256()?, &self.native_origin_sha256) {
             (Some(proof), Some(origin)) if portia_core::provenance::is_valid_sha256_hex(origin) => {
                 hash_record(
@@ -204,6 +211,11 @@ impl DynamicBankRelease {
     /// Verify the worker-reported content commitment before admitting a remote mount.
     pub fn verify_commitment(&self) -> Result<(), V2CompilerError> {
         self.routing.validate()?;
+        if let Some(projection) = &self.rapid_projection {
+            if self.mode != super::fitting::CompilationMode::WindTunnelRapid || self.routing != projection.effective_routing()? {
+                return Err(invalid("bank policy differs from its measured Rapid projection"));
+            }
+        }
         self.installed_substrate.validate()?;
         if self
             .installed_substrate
@@ -264,6 +276,13 @@ impl DynamicBankRelease {
             .compilation
             .as_ref()
             .ok_or_else(|| invalid("a dynamic bank release requires its compilation receipt"))?;
+        let sparse = receipt.interference.as_ref().is_some_and(|proof| !proof.omitted_groups.is_empty());
+        if sparse != self.rapid_projection.is_some() {
+            return Err(invalid("sparse bank replay must retain its declared source policy"));
+        }
+        if let Some(projection) = &self.rapid_projection {
+            projection.verify_compilation(receipt)?;
+        }
         match (
             &self.installed_substrate.recurrent_host,
             &receipt.native_origin,
@@ -436,12 +455,23 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         installed_substrate: InstalledSubstrate,
         proof: Option<recurrent::VerifiedShutterReplay>,
     ) -> Result<(), V2CompilerError> {
+        self.bind_projected_bank_release(routing, installed_substrate, proof, None)
+    }
+
+    pub fn bind_projected_bank_release(
+        &mut self,
+        routing: &BankRoutingPlan,
+        installed_substrate: InstalledSubstrate,
+        proof: Option<recurrent::VerifiedShutterReplay>,
+        rapid_projection: Option<RapidBankProjection>,
+    ) -> Result<(), V2CompilerError> {
         let receipt = self
             .compilation
             .as_ref()
             .ok_or_else(|| invalid("bind compilation receipt before bank routing"))?;
         let mut release = DynamicBankRelease {
             routing: routing.clone(),
+            rapid_projection,
             compute_dtype: self
                 .checkpoint_compatibility
                 .as_ref()

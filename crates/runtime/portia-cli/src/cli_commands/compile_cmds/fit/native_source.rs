@@ -227,6 +227,17 @@ fn install(
         "native source must publish its complete independent measured permanent program"
     );
     receipt.validate()?;
+    if let Some(files) = &original.numerical {
+        let transaction = receipt
+            .numerical
+            .as_ref()
+            .context("missing registered original numerical transaction")?;
+        ensure!(
+            transaction.request_sha256 == files.request.sha256
+                && transaction.response_sha256 == files.response.sha256,
+            "recompiled native source consumed different offline request or response bytes"
+        );
+    }
     let mut stages = BTreeMap::new();
     for pin in &manifest.pin_intents {
         let RailInitPolicy::FittedSemantic(proof) = &pin.rail_init else {
@@ -264,6 +275,7 @@ fn install(
             ..Default::default()
         },
     )?;
+    w0.verify_at(&source)?;
     let independent = physical
         .installed_substrate
         .as_ref()
@@ -283,12 +295,9 @@ fn install(
     } else {
         // Each immutable checkpoint is installed once. Racing compilers verify the winning bytes.
         let retained = work.join(format!("native-{installed_sha}"));
-        if !retained.try_exists()? {
-            if let Err(error) = fs::rename(&staged, &retained) {
-                if !retained.try_exists()? {
-                    return Err(error.into());
-                }
-            }
+        match safetensors_surgeon::publish_checkpoint_dir_no_clobber(&staged, &retained) {
+            Ok(()) | Err(safetensors_surgeon::SurgeonError::DestinationAlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
         verify_export(&retained, &physical, independent)?;
         retained.canonicalize()?
@@ -307,4 +316,26 @@ fn install(
         native_origin: Some(Box::new(origin)),
         ..args.clone()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_outputs_cannot_enter_immutable_checkpoint_through_missing_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stock = dir.path().join("checkpoint");
+        fs::create_dir(&stock)?;
+        assert!(protect(&stock.join("absent/branch/output.json"), &stock).is_err());
+        let sibling = dir.path().join("checkpoint-other/output.json");
+        protect(&sibling, &stock)?;
+        #[cfg(unix)]
+        {
+            let through = dir.path().join("published");
+            std::os::unix::fs::symlink(&stock, &through)?;
+            assert!(protect(&through.join("new/fit.json"), &stock).is_err());
+        }
+        Ok(())
+    }
 }

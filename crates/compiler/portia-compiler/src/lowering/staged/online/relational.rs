@@ -218,6 +218,7 @@ impl RelationalProbe {
             &self.predecessors == request.mounted_groups,
             "joint forward requires the exact physical predecessors"
         );
+        request.logit_contrasts.clear();
         request.histories.clone_from(&self.histories);
         request.inputs.clone_from(&self.inputs);
         Ok(())

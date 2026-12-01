@@ -60,7 +60,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
         matches!(
             (&declared.rail_init, declared.layer.get()),
             (RailInitPolicy::DirectNative, 0) | (RailInitPolicy::Token0SwiGlu, 1..)
-        ) && (declared.layer.get() > 0 || !evidence.pin_rails.contains_key(leaf)),
+        ) && (declared.layer.get() > 0 || !evidence.receiver_rails.contains_key(leaf)),
         "{leaf}: native rail initialization does not match its installed layer or capture"
     );
     let mut joined = WorldFolds::default();
@@ -77,7 +77,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
             }
         }
     }
-    ensure!(declared.layer.get() == 0 || evidence.pin_rails.contains_key(leaf),
+    ensure!(declared.layer.get() == 0 || evidence.receiver_rails.contains_key(leaf),
             "{leaf}: fitted transported clipboard lacks its measured installed rail");
     ensure!(
         evidence.stage_replay.is_some(),
@@ -259,7 +259,7 @@ impl Publication<'_> {
                     },
                 );
             }
-            let rail = prepared.pin_rails.get(leaf).cloned();
+            let rail = prepared.receiver_rails.get(leaf).cloned();
             if let Some(w) = &rail {
                 crate::export_safetensors::verify_installed_rail_producer(self.installed, w)?;
                 rail::check(&prepared.source_directory, w)?;

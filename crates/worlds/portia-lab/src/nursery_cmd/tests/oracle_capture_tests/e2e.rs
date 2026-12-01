@@ -1,11 +1,10 @@
 //! Capture the operational nursery through its normal entry point and check its compiler input.
-use portia_sql_types::EpistemicRuleTag;
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
 };
 use crate::nursery_cmd::tests::*;
 use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, TargetReadoutPolicy,
+    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_runtime::{resolve_default_worker_argv, validate_cartridge_request};
 use portia_sql_types::EpistemicRuleTag;
@@ -358,18 +357,12 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         }
     }
 
-    let err = CompileCartridgeInputSpec::read_with_plan_validator(
+    let err = realize_native_leaves(
         &capture_json_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         portia_sql::recipes::validate_sql_plan,
     )
-    .and_then(|capture| {
-        realize_native_leaves(
-            capture,
-            &capture_json_path,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-        )
-    })
     .expect_err("two independent 0.8B worlds are diagnostic");
     assert!(
         err.to_string().contains("targeted diagnostic capture"),

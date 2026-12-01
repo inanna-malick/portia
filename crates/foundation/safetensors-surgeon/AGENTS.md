@@ -65,3 +65,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon"
 ```
 
 `tests/hf_dark_pin.py` exercises the compiler-installed native clipboard against stock tied BF16 Qwen3.5, including disarmed vocabulary logits, two independent register readouts, and 1,000-token hold drift.
+
+The shared CPU fixtures in `tests/hf_dark_pin.py` and `tests/shutter.py` build a tiny nonzero tied checkpoint. Source semantic captures use intrinsic lexical variation and ordinary stock forwards. The companion bank capture replays identical end tokens in active and inactive phases against the installed register. Both Rust compiler and CLI tests use these physical hooks.

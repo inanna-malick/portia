@@ -252,19 +252,19 @@ pub struct NativeFitSource {
 #[serde(deny_unknown_fields)]
 pub struct NativeNumericalFiles {pub request:TensorFile,pub response:TensorFile}
 
-/// A direction measured against the output head and the token identities that define it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MeasuredSqlReadout {
-    pub direction: Option<Vec<f64>>,
-    pub contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
-}
-
 /// Stock preview of one registered phase's token-zero emitter, relative to the capture.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhaseCarrierMeasurement {
     pub preview_checkpoint: PathBuf,
     pub rail: portia_arch::wire::RailConsumerWitness,
+}
+
+/// A direction measured against the output head and the token identities that define it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredSqlReadout {
+    pub direction: Option<Vec<f64>>,
+    pub contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -279,9 +279,9 @@ pub struct FitEvidence {
     pub phase_carriers: BTreeMap<String, PhaseCarrierMeasurement>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_source:Option<NativeFitSource>,
-    /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
+    /// Cold/warm capture of the installed token-zero producer, keyed by the allocated native receiver leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    pub receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
     pub physical_histories: PhysicalFitHistories,
     /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
@@ -382,6 +382,7 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(super) phase_carriers: BTreeMap<String,super::operations::phase::Carrier>,
     pub(super) native_source:Option<NativeFitSource>,
     pub(super) native_origin:Option<Box<crate::wire::fitting::NativeOrigin>>,
     pub request: FitRequest,
@@ -391,7 +392,7 @@ pub struct PreparedFit {
     pub obligations: BTreeMap<String, PipeSlotObligationSpec>,
     pub measured_kernels: Vec<PlannedKernel>,
     pub(super) active_groups: Option<BTreeSet<usize>>,
-    pub(super) pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    pub(super) receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
     pub native_groups:BTreeSet<usize>,
     pub(crate) partial:bool,
@@ -407,5 +408,6 @@ pub struct PreparedFit {
     pub placement_profile: Option<PlacementProfileReceipt>,
     pub allocated: BTreeMap<String, (MountTarget, usize, usize)>,
     pub routing: Option<portia_arch::wire::deployment::BankRoutingPlan>,
+    pub(super) wire_stage_keys: Vec<String>,
     pub capture: crate::cartridge_compile::TensorPipeCaptureResponse,
 }

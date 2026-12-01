@@ -160,15 +160,12 @@ for line in sys.stdin:
         serde_json::to_string_pretty(&bad_input).unwrap(),
     )
     .unwrap();
-    let compile_err = CompileCartridgeInputSpec::read(tmp_in.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                tmp_in.path(),
-                CompileSessionMutability::ReadOnly,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
+    let compile_err = realize_native_leaves(
+        tmp_in.path(),
+        CompileSessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
         .unwrap_err();
     assert!(compile_err
         .to_string()
@@ -244,25 +241,19 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let (cart_a, prov_a) = CompileCartridgeInputSpec::read(in_a.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                in_a.path(),
-                CompileSessionMutability::ReadOnly,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
+    let (cart_a, prov_a) = realize_native_leaves(
+        in_a.path(),
+        CompileSessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
         .unwrap();
-    let (cart_b, prov_b) = CompileCartridgeInputSpec::read(in_b.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                in_b.path(),
-                CompileSessionMutability::ReadOnly,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
+    let (cart_b, prov_b) = realize_native_leaves(
+        in_b.path(),
+        CompileSessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
         .unwrap();
     assert!(prov_a.bisim.bisimulation_holds());
     assert!(prov_b.bisim.bisimulation_holds());

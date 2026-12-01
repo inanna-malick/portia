@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from typing import Any
+import hashlib
+import struct
 import torch
 
 from .. import deflated as _pkg
@@ -63,6 +65,19 @@ def _siblings_reply(
     basis_blob_sha256: str | None = None
     if (basis_out_raw is not None and str(basis_out_raw).strip()) or emit_basis_blob:
         hello_fam = str(((getattr(engine, "runtime_provenance", {}) or {}).get("measured_hello") or {}).get("canonical_model_family", ""))
+        replay_metadata = {
+            "canonical_model_family": hello_fam,
+            "site": str(plan.site_layer),
+            "hook_point": plan.hook_point,
+            "arm": plan.arm,
+            "stem_lo": str(plan.stem_lo),
+            "stem_hi": str(plan.stem_hi),
+            "prompt_tokens_sha256": hashlib.sha256(struct.pack(f"<{len(plan.prompt_ids)}I", *plan.prompt_ids)).hexdigest(),
+            "unit_deflation": str(
+                plan.arm == "deflated" and plan.gamma == 1.0 and
+                not (req.get("whitener_ref") or req.get("whitener_spec"))
+            ).lower(),
+        }
         if basis_out_raw is not None and str(basis_out_raw).strip():
             b_path = _pkg.Path(str(basis_out_raw).strip()).resolve()
             _, basis_sha256 = _pkg.save_deflation_safetensors_with_metadata(
@@ -74,12 +89,8 @@ def _siblings_reply(
                 sigma_sqrt=plan.sigma_sqrt,
                 rank_valid_mask=lanes.rank_valid_mask,
                 retained_mask=plan.keep_mask,
-                metadata={
-                    "canonical_model_family": hello_fam,
-                    "site": str(plan.site_layer),
-                    "hook_point": plan.hook_point,
-                    "arm": plan.arm,
-                },
+                dtype=torch.float64,
+                metadata=replay_metadata,
             )
             basis_out_path = str(b_path)
             if emit_basis_blob and getattr(engine, "blob_store", None) is not None:
@@ -99,12 +110,8 @@ def _siblings_reply(
                     sigma_sqrt=plan.sigma_sqrt,
                     rank_valid_mask=lanes.rank_valid_mask,
                     retained_mask=plan.keep_mask,
-                    metadata={
-                        "canonical_model_family": hello_fam,
-                        "site": str(plan.site_layer),
-                        "hook_point": plan.hook_point,
-                        "arm": plan.arm,
-                    },
+                    dtype=torch.float64,
+                    metadata=replay_metadata,
                 )
                 basis_blob_sha256, _ = blob_store.put_bytes(tmp_b.read_bytes())
 

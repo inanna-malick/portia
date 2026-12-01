@@ -29,29 +29,7 @@ pub(in crate::export_safetensors) fn physical(
         rail: axis,
         wires: vec![],
     };
-    let pulse = phase.bootstrap_slots(&[0.; 32], 32, 1e-5).unwrap();
-    let rows = |v: Vec<f32>, w| {
-        v.chunks_exact(w)
-            .map(|row| row.iter().map(|x| bf16::from_f32(*x).to_f32()).collect())
-            .collect()
-    };
-    let driver = WireSlotEntryJson {
-        slot_lo: 96,
-        slot_hi: 160,
-        w_gate: rows(pulse.gate_rows, 32),
-        w_up: rows(pulse.up_rows, 32),
-        w_down: rows(pulse.down_cols, 64),
-        ..Default::default()
-    };
-    let mut manifest = WireCartridgeManifestJson {
-        model_id: Some("custom/qwen3.5".into()),
-        base_intermediate_size: 96,
-        widened_slots: 64,
-        ..Default::default()
-    };
-    manifest
-        .permanent_static
-        .insert(layer, vec![driver.clone()]);
+    let driver = phase_carrier_entry(&source, 96..160, &phase, 32, 1e-5).unwrap();
     let manifest_file = dir.join("shutter-cart.json");
     let install = |m: &WireCartridgeManifestJson, name: &str| {
         std::fs::write(&manifest_file, serde_json::to_vec(m).unwrap()).unwrap();
@@ -65,15 +43,20 @@ pub(in crate::export_safetensors) fn physical(
         )
         .unwrap()
     };
-    install(&manifest, "active");
+    let preview = dir.join("active");
+    let materialize =
+        || materialize_phase_carrier_preview(&source, &preview, 96..160, &phase, 32, 1e-5, 64);
+    let expected = materialize().unwrap();
+    assert!(materialize().is_err());
+    assert_eq!(InstalledSubstrate::read(&preview).unwrap(), expected);
     let req = prepare_rail_capture(
         &RailCapturePlan {
-            baseline_checkpoint: "base".into(),
+            baseline_checkpoint: "producer".into(),
             producer_checkpoint: "active".into(),
             layer: 1,
             consumer_prefixes: witness.consumer_prefixes.clone(),
-            frame: witness.frame.clone(),
-            producer_slot_lo: 32,
+            frame: phase.clone(),
+            producer_slot_lo: 96,
             probe_count: 32,
             amplitude: 1e-5,
         },
@@ -89,6 +72,24 @@ pub(in crate::export_safetensors) fn physical(
     let on: RailConsumerWitness =
         serde_json::from_reader(std::fs::File::open(dir.join("phase-observed.json")).unwrap())
             .unwrap();
+    verify_phase_carrier(
+        &source,
+        &dir.join("active"),
+        dir,
+        &on,
+        LayerIndex::new(1),
+        96..160,
+    )
+    .unwrap();
+    assert!(verify_phase_carrier(
+        &source,
+        &dir.join("active"),
+        dir,
+        &on,
+        LayerIndex::new(1),
+        97..161
+    )
+    .is_err());
     let load = |w: &RailConsumerWitness| {
         let bytes = std::fs::read(dir.join(&w.capture_file)).unwrap();
         let archive = safetensors::SafeTensors::deserialize(&bytes).unwrap();
@@ -102,7 +103,6 @@ pub(in crate::export_safetensors) fn physical(
     };
     let before = load(witness);
     let after = load(&on);
-    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
     let h = 32;
     let spec = &mut fitted.pin_intents[0];
     let id = spec.slots[0].id;
@@ -110,35 +110,12 @@ pub(in crate::export_safetensors) fn physical(
         .phase_roles
         .insert(active, ShutterRole::WriteRead);
     let RailInitPolicy::FittedSemantic(f) = &mut spec.rail_init else {
-        panic!()
+        unreachable!()
     };
     let fit = f.slots.get_mut(&id).unwrap();
     fit.phase_roles = spec.slots[0].phase_roles.clone();
-    let (_, gamma) = safetensors_surgeon::read_checkpoint_tensor_f64(
-        &source,
-        &["model.layers.1.input_layernorm.weight"],
-    )
-    .unwrap();
-    let gain: Vec<f32> = gamma.iter().map(|v| *v as f32).collect();
-    let reference = witness.frame.rail_reader(&gain).unwrap();
-    let switched = phase.rail_reader(&gain).unwrap();
-    let differential: Vec<_> = switched
-        .iter()
-        .zip(&reference)
-        .map(|(x, y)| x - y)
-        .collect();
-    for j in [0, 2] {
-        let v = &mut fit.controls[j];
-        // Shift the existing signed gate only as far as the largest observed
-        // off-branch competitor requires. Both rails share the same stock norm.
-        let strength = before
-            .chunks_exact(h)
-            .map(|x| (dot(&*v, x) + 3.) / (-dot(&differential, x)))
-            .fold(0., f32::max);
-        for (x, d) in v.iter_mut().zip(&differential) {
-            *x = bf16::from_f32(*x + strength * d).to_f32();
-        }
-    }
+    // These rows are a second measurement after switching the genuine phase
+    // producer. Keep the original coefficients exactly as the source fit emitted.
     let frame = (0..h * h)
         .map(|k| f32::from(k / h == k % h))
         .collect::<Vec<_>>();
@@ -177,11 +154,19 @@ pub(in crate::export_safetensors) fn physical(
         fitted.physical_executable_sha256().unwrap();
     install(&fitted, "shutter-host");
     let actual = dir.join("shutter-host");
-    manifest.permanent_static.clear();
+    let mut manifest = WireCartridgeManifestJson {
+        model_id: Some("custom/qwen3.5".into()),
+        base_intermediate_size: 96,
+        widened_slots: 64,
+        ..Default::default()
+    };
     manifest.banks.insert(
         WireBankKey(active),
         BTreeMap::from([(layer, vec![driver.clone()])]),
     );
+    let dynamic = dir.join("phase-overlay.json");
+    std::fs::write(&dynamic, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    stock.action("capture_overlay", &[dir, &actual, &dynamic]);
     let routes = BankProtocol::QwenPostThinkDirect.reachable_banks();
     let steered = BTreeSet::from([active]);
     let routing = BankRoutingPlan {

@@ -298,16 +298,13 @@ fn compile_end_to_end_imbalanced_episode_holds_diode_bisimulation() {
     let spec = episode_spec(d, 40);
     let in_path = write_spec(tmp.path(), "e2e_imbalanced.json", &spec);
 
-    let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &in_path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("imbalanced wide-schema episode must compile");
+    let (cartridge, prov) = realize_native_leaves(
+        &in_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("imbalanced wide-schema episode must compile");
 
     assert!(prov.bisim.bisimulation_holds());
     assert!(prov.hidden_dim == d);

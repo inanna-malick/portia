@@ -2,6 +2,8 @@
 //! histories. Rust retains the authority to select each group, fit row and mount.
 #[path = "online/relational.rs"]
 pub mod relational;
+#[path = "online/margin.rs"]
+pub mod margin;
 use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
 use crate::cartridge_compile::gpu_fit::{
     EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
@@ -56,6 +58,8 @@ pub struct StageForwardRequest<'a> {
     pub installed_native_checkpoint: Option<InstalledNativeStage>,
     pub histories: Vec<CaptureHistory>,
     pub inputs: Vec<ForwardOperand>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub logit_contrasts: Vec<margin::LogitContrast>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +131,7 @@ impl<'a> StageForwardRequest<'a> {
         }
         let source = &evidence.physical_histories;
         let order = stage.receiver_inputs(alloc);
+        let cursors = stage.receiver_cursors(alloc)?;
         let mut histories = Vec::new();
         let mut lookup = BTreeMap::new();
         let mut inputs = Vec::new();
@@ -147,6 +152,8 @@ impl<'a> StageForwardRequest<'a> {
                     .get(row)
                     .ok_or_else(|| bad("online source references absent tape"))?;
                 origin.verify_effective_banks(&BTreeSet::new())?;
+                let last = origin.spans.last().ok_or_else(|| bad("source history lacks its final cursor"))?;
+                cursors[&key].verify(last.requested_bank)?;
                 if bank_routing_plan.is_some_and(|r| {
                     origin.spans.iter().any(|s| {
                         !r.steered_banks.contains(&s.requested_bank)
@@ -191,6 +198,7 @@ impl<'a> StageForwardRequest<'a> {
             bank_routing_plan,
             installed_native_checkpoint: None,
             histories,
+            logit_contrasts:margin::requests(stage,alloc,&inputs,evidence)?,
             inputs,
         })
     }
@@ -421,8 +429,8 @@ impl StageForwardRequest<'_> {
         }
         let (sidecar, tensors) =
             crate::ir::bind_and_verify_activation_sidecar(&path, Some(&response.sidecar.sha256), None)?;
-        let expected_width=tensors.values().find_map(|m|m.first().map(Vec::len)).unwrap_or(0);
-        if expected_width==0 || self.inputs.len()!=tensors.len() || self.inputs.iter().any(|op| {
+        let expected_width=self.inputs.iter().find_map(|op|tensors.get(&op.tensor)?.first().map(Vec::len)).unwrap_or(0);
+        if expected_width==0 || self.inputs.len()+self.logit_contrasts.len()!=tensors.len() || self.logit_contrasts.iter().any(|op|tensors.get(&op.tensor).is_none_or(|rows|rows.len()!=op.history_indices.len() || rows.iter().any(|r|r.len()!=1 || !r[0].is_finite()))) || self.inputs.iter().any(|op| {
             tensors.get(&op.tensor).is_none_or(|rows| rows.len()!=op.history_indices.len()
                 || rows.iter().any(|r| r.len()!=expected_width || !r.iter().all(|x|x.is_finite())))
         }) {return Err(bad("physical forward returned different receiver matrices or dimensions"));}
@@ -477,6 +485,7 @@ impl StageForwardRequest<'_> {
             })
             .collect();
         let arm = ArchivedStagePass {
+            observed_margins:self.logit_contrasts.iter().map(|p|(p.leaf,p.contrast.clone())).collect(),
             relational: Default::default(),
             executable_sha256: self.executable_sha256.clone(),
             sidecar,

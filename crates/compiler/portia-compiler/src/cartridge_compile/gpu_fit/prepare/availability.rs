@@ -21,6 +21,13 @@ impl FitEvidence {
             {
                 unavailable.insert(wire.coalesce_group_id, FitOmission::DegenerateReadout);
             }
+            if matches!(wire.wire.organ(),crate::ir::Organ::MarginAssist{..}) {
+                let readout=self.measured_sql_readout(wire)?;
+                let registered=self.physical_histories.native_cursors.contains_key(&wire.label) || readout.is_some() || self.receiver_rails.contains_key(&wire.label);
+                if registered && (!self.receiver_rails.contains_key(&wire.label) || !readout.is_some_and(|r|r.contrast.is_some() && r.direction.is_some())) {
+                    unavailable.entry(wire.coalesce_group_id).or_insert(FitOmission::MissingMeasurements);
+                }
+            }
             requirements
                 .entry(wire.label.clone())
                 .or_default()
@@ -74,6 +81,9 @@ impl FitEvidence {
                     } else {
                         local
                     };
+                    if matches!(wire.wire.organ(), crate::ir::Organ::PhaseCarrier{..}) && !self.phase_carriers.contains_key(name) {
+                        unavailable.entry(id).or_insert(FitOmission::MissingMeasurements);
+                    }
                     let labels = self.stages.get(name).map(Vec::as_slice).unwrap_or_default();
                     let tapes = self.physical_histories.rows.get(name);
                     if let Some(tapes) = tapes {
