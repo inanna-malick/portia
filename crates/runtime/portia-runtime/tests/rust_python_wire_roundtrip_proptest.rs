@@ -28,7 +28,7 @@ use portia_core::coords::{
 use portia_core::exo::{
     CaptureSpecManifest, Collar4SpliceWireSpec, D1AnchorKind, D1ExperimentArm, ExoAnchorKind,
     ExoChannel, ExoIsaBranchSpec, ExoRoleEnvelope, ExoSpliceReceipt, FramedWireTokens, KvSlotId,
-    NamedTokenSpan, PatchEvalSpecManifest, PlainBpeTokens, ReplaySuffixSpan, RouteScoreDomain,
+    NamedTokenSpan, PatchEvalSpecManifest, InklingPlainBpeTokens, ReplaySuffixSpan, RouteScoreDomain,
     SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, INKLING_NATURAL_VOCAB_LIMIT,
     INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
 };
@@ -2860,7 +2860,7 @@ struct DomainPrimitivesEnvelope {
     anchor_kind: D1AnchorKind,
     effort: TmlReasoningEffort,
     patchable_tid: ExoPatchableTokenId,
-    plain_tokens: PlainBpeTokens,
+    plain_tokens: InklingPlainBpeTokens,
     framed_tokens: FramedWireTokens,
     route_domain: RouteScoreDomain,
 }
@@ -4123,7 +4123,7 @@ proptest! {
             }
             NegativeWireCase::OutOfBoundsPlainBpeTokens(tokens) => {
                 let wire = serde_json::to_string(&tokens).unwrap();
-                prop_assert!(serde_json::from_str::<PlainBpeTokens>(&wire).is_err());
+                prop_assert!(serde_json::from_str::<InklingPlainBpeTokens>(&wire).is_err());
                 prop_assert!(python_roundtrip_json("plain_bpe_tokens", &wire).is_err());
             }
             NegativeWireCase::InvalidPatchableTokenId(tid) => {

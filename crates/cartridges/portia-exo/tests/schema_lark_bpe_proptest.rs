@@ -477,7 +477,7 @@ fn exhaustive_rg_7_factorial_5040_key_permutations_accept_and_decode() {
 
 #[test]
 fn fold_pins_round_trip_through_mounted_read_grammar_and_parser() {
-    use portia_core::exo::PlainBpeTokens;
+    use portia_core::exo::InklingPlainBpeTokens;
     use portia_exo::{evaluate_fold_program, ContextNode, ContextTree, FileSpanExcerpt, FoldExpr, FoldProgram, FoldStmt};
 
     let verifier = GrammarVerifier::new(
@@ -542,7 +542,7 @@ fn fold_pins_round_trip_through_mounted_read_grammar_and_parser() {
                 },
                 |body| {
                     emitted.push(body.to_owned());
-                    Ok(PlainBpeTokens::empty())
+                    Ok(InklingPlainBpeTokens::empty())
                 },
             )
             .unwrap();

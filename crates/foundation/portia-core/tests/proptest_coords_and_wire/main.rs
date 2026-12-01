@@ -5,7 +5,7 @@
 //! 2. Byte-exact `LayerMap` <-> `SiteMap` serde parity & round-trip across all shipped
 //!    `artifacts/portia_v3_unified_cartridge_{08b,2b,4b}_base.json` manifests (`< 2s`), plus
 //!    fail-closed rejection on `"17@0"`, `"022"`, out-of-range coordinates, and duplicate keys.
-//! 3. `PlainBpeTokens` (`< 199_998`) and `FramedWireTokens` (`validate_framed_wire`) witness security
+//! 3. `InklingPlainBpeTokens` (`< 199_998`) and `FramedWireTokens` (`validate_framed_wire`) witness security
 //!    rejecting `TOK_IMAGE_PLACEHOLDER (200_054)`, `<|unused_*|>`, unframed plain tokens, unclosed frames,
 //!    and hostile `tml_v0` / JSON delimiter strings.
 //! 4. `TurnCoalgebraStep<P>` & `InklingExoIsaProtocol::{begin_turn_coalgebra, finalize_span_output, verify_pen_schedule}`
@@ -19,7 +19,7 @@ use portia_core::coords::{
 use portia_core::exo::{
     validate_framed_wire, ExoChannel, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest,
     ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens,
-    PlainBpeTokens, TmlReasoningEffort, Visit41DeflationWireSpec,
+    InklingPlainBpeTokens, TmlReasoningEffort, Visit41DeflationWireSpec,
     DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE,
     TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER,
     TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,

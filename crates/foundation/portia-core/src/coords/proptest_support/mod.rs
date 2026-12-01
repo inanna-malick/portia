@@ -25,7 +25,7 @@ use super::{
 };
 use crate::exo::{
     D1AnchorKind, D1ExperimentArm, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, ExoSpliceRegime,
-    FramedWireTokens, PlainBpeTokens, RouteScoreDomain, TmlReasoningEffort,
+    FramedWireTokens, InklingPlainBpeTokens, RouteScoreDomain, TmlReasoningEffort,
     INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
 };
 use crate::{
@@ -274,10 +274,10 @@ fn arb_plain_token_u32() -> BoxedStrategy<u32> {
     .boxed()
 }
 
-/// Strategy generating `PlainBpeTokens` strictly `< INKLING_NATURAL_VOCAB_LIMIT (199_998)`.
-pub fn arb_plain_bpe_tokens() -> BoxedStrategy<PlainBpeTokens> {
+/// Strategy generating `InklingPlainBpeTokens` strictly `< INKLING_NATURAL_VOCAB_LIMIT (199_998)`.
+pub fn arb_plain_bpe_tokens() -> BoxedStrategy<InklingPlainBpeTokens> {
     proptest::collection::vec(arb_plain_token_u32(), 0..=12)
-        .prop_map(|toks| PlainBpeTokens::try_new(toks).unwrap_or_else(|_| PlainBpeTokens::empty()))
+        .prop_map(|toks| InklingPlainBpeTokens::try_new(toks).unwrap_or_else(|_| InklingPlainBpeTokens::empty()))
         .boxed()
 }
 

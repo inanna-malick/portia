@@ -9,7 +9,7 @@ use portia_core::coords::{
 };
 use portia_core::exo::{
     decode_strict_json_object, validate_framed_wire, ExoChannel, ExoIsaBranchSpec,
-    ExoSamplingParams, PlainBpeTokens, ReplaySuffixSpan, SnapshotId, TmlReasoningEffort,
+    ExoSamplingParams, InklingPlainBpeTokens, ReplaySuffixSpan, SnapshotId, TmlReasoningEffort,
     INKLING_NATURAL_VOCAB_LIMIT, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_XML,
     TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM,
     TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
@@ -769,7 +769,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         })
         .collect();
     assert!(
-        PlainBpeTokens::try_new(plain_interior).is_ok(),
+        InklingPlainBpeTokens::try_new(plain_interior).is_ok(),
         "every body/header token must be strictly < {INKLING_NATURAL_VOCAB_LIMIT}"
     );
 

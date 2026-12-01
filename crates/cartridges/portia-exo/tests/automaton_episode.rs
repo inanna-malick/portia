@@ -1,7 +1,7 @@
 //! Deterministic episode, replay and HUD regressions for the Exo automaton.
 
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens, PlainBpeTokens, SnapshotId,
+    ExoChannel, ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens, InklingPlainBpeTokens, SnapshotId,
     TmlReasoningEffort, Visit41DeflationWireSpec, INKLING_COLLAR_TOKENS,
 };
 use portia_core::hylo::RoseTree;
@@ -17,8 +17,8 @@ use portia_exo::{
     WorktreePosture,
 };
 
-fn encode_ascii_bytes(raw: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
-    PlainBpeTokens::try_new(raw.bytes().map(u32::from).collect()).map_err(|e| {
+fn encode_ascii_bytes(raw: &str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError> {
+    InklingPlainBpeTokens::try_new(raw.bytes().map(u32::from).collect()).map_err(|e| {
         ModelVisibleToolError::InvalidToolJson {
             detail: e.to_string(),
         }

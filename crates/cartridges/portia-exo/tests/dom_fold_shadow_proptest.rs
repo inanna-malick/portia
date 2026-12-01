@@ -8,7 +8,7 @@
 
 use portia_core::exo::{
     validate_framed_wire, ExoChannel, ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens,
-    PlainBpeTokens, SnapshotId, INKLING_COLLAR_TOKENS, TOK_IMAGE_PLACEHOLDER,
+    InklingPlainBpeTokens, SnapshotId, INKLING_COLLAR_TOKENS, TOK_IMAGE_PLACEHOLDER,
 };
 use portia_core::hylo::RoseTree;
 use portia_core::proptest_support::arb_hostile_tml_string;
@@ -27,9 +27,9 @@ use portia_exo::{
 use proptest::prelude::*;
 use recursion::CollapsibleExt;
 
-fn synthetic_encode_plain(text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
+fn synthetic_encode_plain(text: &str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError> {
     let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
-    PlainBpeTokens::try_new(ids).map_err(|e| ModelVisibleToolError::InvalidFoldScript {
+    InklingPlainBpeTokens::try_new(ids).map_err(|e| ModelVisibleToolError::InvalidFoldScript {
         detail: e.to_string(),
     })
 }
@@ -223,7 +223,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         "<|message_model|><|content_thinking|>{cot_md}<|end_message|><|message_model|>{}{action_json}<|end_message|><|content_model_end_sampling|>",
         channel.token_str()
     );
-    let action_tokens = FramedWireTokens::frame_model_thinking(&PlainBpeTokens::empty(), &cot_bpe)
+    let action_tokens = FramedWireTokens::frame_model_thinking(&InklingPlainBpeTokens::empty(), &cot_bpe)
         .concat_framed(&FramedWireTokens::frame_exo_channel_invoke(
             true,
             channel,

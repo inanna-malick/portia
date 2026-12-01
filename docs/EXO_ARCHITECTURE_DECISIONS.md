@@ -91,8 +91,8 @@ Every subsystem separates **pure mathematical/domain equations** (`0` I/O, `0` `
 ### ADR-11: Algebraic `EpisodeReplayTape` on `IndexedContinuation::resume` (`< 2 ms` Pure-CPU Episode Replay)
 - **Decision:** Every external GPU, container, and operator effect enters `EpisodeStep` strictly as a serializable `Reply` value recorded in `EpisodeReplayTape<Obs, EnvState>`, allowing any live multi-turn `DeepSWE` episode trace to replay deterministically on CPU in `< 2 ms` with zero GPU or Docker I/O.
 
-### ADR-12: Sealed `PlainBpeTokens` (`< 199_998`) vs. `FramedWireTokens` Witness Newtypes
-- **Decision:** `PlainBpeTokens` enforces `all(|&t| t < INKLING_NATURAL_VOCAB_LIMIT)` (`199_998`) at construction, and `FramedWireTokens` is constructible strictly via verified `tml_v0` / `15`-token ISA envelope framers (`frame_exo_channel_invoke`, `frame_exo_role_obs`, `try_from_validated`), preventing control-token spoofing (`200_010` `<|end_message|>` or `200_054` `TOK_IMAGE_PLACEHOLDER`) across `ContextTree`.
+### ADR-12: Sealed `InklingPlainBpeTokens` (`< 199_998`) vs. `FramedWireTokens` Witness Newtypes
+- **Decision:** `InklingPlainBpeTokens` enforces `all(|&t| t < INKLING_NATURAL_VOCAB_LIMIT)` (`199_998`) at construction, and `FramedWireTokens` is constructible strictly via verified `tml_v0` / `15`-token ISA envelope framers (`frame_exo_channel_invoke`, `frame_exo_role_obs`, `try_from_validated`), preventing control-token spoofing (`200_010` `<|end_message|>` or `200_054` `TOK_IMAGE_PLACEHOLDER`) across `ContextTree`.
 
 ### ADR-13: Unified `ExoToolSpec` Trait Binding `13`-Channel `Schema == Declare == Lark == StrictParser`
 - **Decision:** `pub trait ExoToolSpec: Sized` in `portia-exo::schema` binds `const CHANNEL: ExoChannel`, `const DESCRIPTION: &'static str`, `fn args_schema() -> SchemaNode`, and `fn decode_strict(&Map<String, Value>)` across all `13` `ExoChannel` request structs, generating Byte-0 `EXO_TOOL_DECLARE_XML` / `EXO_TOOL_DECLARE_JSON`, Held-Karp $2^N$ `.lark` grammars, and `proptest` generators from one single source of truth.
