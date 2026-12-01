@@ -39,6 +39,7 @@ const fn optional_mode_stratum_class(mode: Option<Mode>) -> usize {
 /// sharing `Some(my_mode)` reverse-bias (`w_gate <= -8.0`) on disjoint sibling sub-cones (solving
 /// non-convex XOR parity mode regions without `SiLU` trough cancellation or double-firing), while
 /// preserving unconditional `-8.0` suppression on all `expected_mode != Some(my_mode)` and background rows.
+#[derive(Default)]
 pub(crate) struct OrientTrunkModeSets {
     by_layer_mode: BTreeMap<(LayerIndex, Mode), BTreeSet<usize>>,
     by_layer_untyped: BTreeMap<LayerIndex, BTreeSet<usize>>,
@@ -47,29 +48,24 @@ pub(crate) struct OrientTrunkModeSets {
 impl OrientTrunkModeSets {
     #[must_use]
     pub(crate) fn from_obligations(obligations: &[PipeSlotObligationSpec]) -> Self {
-        let mut by_layer_mode: BTreeMap<(LayerIndex, Mode), BTreeSet<usize>> = BTreeMap::new();
-        let mut by_layer_untyped: BTreeMap<LayerIndex, BTreeSet<usize>> = BTreeMap::new();
-        for ob in obligations {
-            if ob.mount.policy() == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
-                match ob.expected_mode {
-                    Some(mode) => {
-                        by_layer_mode
-                            .entry((ob.layer, mode))
-                            .or_default()
-                            .extend(ob.positive_prompt_indices.iter().copied());
-                    }
-                    None => {
-                        by_layer_untyped
-                            .entry(ob.layer)
-                            .or_default()
-                            .extend(ob.positive_prompt_indices.iter().copied());
-                    }
-                }
-            }
+        let mut sets = Self::default();
+        for spec in obligations {
+            sets.record_positives(spec, spec.positive_prompt_indices.iter().copied());
         }
-        Self {
-            by_layer_mode,
-            by_layer_untyped,
+        sets
+    }
+
+    pub(crate) fn record_positives(
+        &mut self,
+        spec: &PipeSlotObligationSpec,
+        rows: impl IntoIterator<Item = usize>,
+    ) {
+        if spec.mount.policy() == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk) {
+            match spec.expected_mode {
+                Some(mode) => self.by_layer_mode.entry((spec.layer, mode)).or_default(),
+                None => self.by_layer_untyped.entry(spec.layer).or_default(),
+            }
+            .extend(rows);
         }
     }
 

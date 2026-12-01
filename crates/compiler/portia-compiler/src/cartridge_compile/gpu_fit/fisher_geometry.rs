@@ -6,6 +6,92 @@ use crate::ir::lowered_plan::SidecarRowMatrices;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cartridge_compile::{elaborate::on_cursor::OrientTrunkModeSets, PipeSlotObligationSpec};
+use crate::ir::capture_plan::CapturePlan;
+use crate::lowering::bisimulation::{
+    same_mode_gate_ceiling, RAW_NEGATIVE_GATE_CEILING, SAME_MODE_GATE_FLOOR,
+};
+use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
+
+/// Only positive training cursors re-forwarded with the same predecessor mount may
+/// constrain a sibling. Held-out worlds stay available to the independent Rust audit.
+#[derive(Default)]
+pub(super) struct SameModeFitSupport {
+    by_pass: BTreeMap<usize, OrientTrunkModeSets>,
+    leaf_pass: BTreeMap<String, usize>,
+}
+
+impl SameModeFitSupport {
+    pub(super) fn register(
+        &mut self,
+        schedule: &CapturePlan,
+        group: usize,
+        obligation: &PipeSlotObligationSpec,
+        fit_positive: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        if obligation.mount.policy() == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
+            && obligation.expected_mode.is_some()
+        {
+            let pass = schedule
+                .stages
+                .iter()
+                .find(|s| s.receiver_groups.contains(&group))
+                .context("Fisher scope has no physical receiver pass")?
+                .stage_index;
+            self.by_pass
+                .entry(pass)
+                .or_default()
+                .record_positives(obligation, fit_positive);
+            self.leaf_pass
+                .insert(obligation.obligation_id.clone(), pass);
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(
+        &self,
+        stages: &mut [super::FitStage],
+        obligations: &BTreeMap<String, PipeSlotObligationSpec>,
+        measured: &BTreeMap<LayerIndex, Vec<Vec<f64>>>,
+        tensors: &mut SidecarRowMatrices,
+    ) -> Result<()> {
+        for stage in stages {
+            let Some(ob) = obligations.get(&stage.key) else {
+                continue;
+            };
+            let mut bind = |name: &str, values| {
+                let address = format!("fit.{}.{name}", stage.key);
+                tensors.insert(address.clone(), values);
+                stage.inputs.insert(name.to_owned(), address);
+            };
+            bind(
+                "physical_gate_band",
+                vec![vec![
+                    RAW_NEGATIVE_GATE_CEILING,
+                    SAME_MODE_GATE_FLOOR,
+                    same_mode_gate_ceiling(ob.gate_target),
+                    ob.gate_target,
+                    ob.gate_neg_target,
+                ]],
+            );
+            if let Some(pass) = self.leaf_pass.get(&stage.key) {
+                let indices = self.by_pass[pass].same_mode_sibling_indices(ob);
+                if !indices.is_empty() {
+                    let rows = measured
+                        .get(&ob.layer)
+                        .context("missing same-mode receiver layer")?;
+                    let siblings = indices
+                        .into_iter()
+                        .map(|i| rows.get(i).cloned().context("missing same-mode fit cursor"))
+                        .collect::<Result<_>>()?;
+                    bind("same_mode_fit_siblings", siblings);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn operands(
     key: &str,
     rows: &[EvidenceRow],
@@ -113,6 +199,89 @@ fn pair_gram(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_support_uses_only_matching_pass_mount_mode_layer_and_fit() -> Result<()> {
+        use crate::cartridge_compile::gpu_fit::{FitKernel, FitSelectors, FitStage};
+        use crate::ir::{HostSpan, Locus, Organ};
+        use crate::numerics::sod::ChordalAngleRad;
+        use serde_json::json;
+        let orient = CartridgeBank::OrientTrunk;
+        let leaf = |id: &str, layer, bank| {
+            Locus::new()
+                .drives(Organ::ResidualRotation {
+                    layer: LayerIndex::new(layer),
+                    target_dir: vec![1., 0.],
+                    angle: ChordalAngleRad::new(0.07),
+                })
+                .named(id)
+                .mounted_on(HostSpan::dynamic_bank(bank))
+        };
+        let circuit = leaf("a", 1, orient)
+            .and(leaf("b", 1, orient))
+            .and(leaf("read", 1, orient))
+            .and(leaf("other_bank", 1, CartridgeBank::ThinkingStance))
+            .and(leaf("other_layer", 2, orient))
+            .and(leaf("earlier", 0, orient).then(leaf("after", 1, orient)));
+        let plan = circuit.capture_plan()?;
+        let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, 20)?;
+        let mut support = SameModeFitSupport::default();
+        let mut obligations = BTreeMap::new();
+        let mut stages = Vec::new();
+        let mut measured = BTreeMap::<_, Vec<_>>::new();
+        for (i, w) in allocation.allocated_wires.iter().enumerate() {
+            let layer = LayerIndex::new(w.host_mlp_layer);
+            let rows = measured.entry(layer).or_default();
+            let fit = rows.len();
+            rows.extend([vec![i as f64], vec![-100.]]);
+            let ob: PipeSlotObligationSpec = serde_json::from_value(json!({
+                "obligation_id": w.label, "bank_name": w.wire_bank_key, "layer": layer,
+                "slot_lo": 0, "slot_hi": 2, "positive_prompt_indices":[fit, fit+1],
+                "negative_prompt_indices":[], "v_target":[1.,0.], "theta_rad":0.07,
+                "gate_target":4.2,"gate_neg_target":-8.3,
+                "expected_mode":if w.label=="read" {"Read"} else {"Probe"}
+            }))?;
+            support.register(&plan, w.coalesce_group_id, &ob, [fit])?;
+            obligations.insert(w.label.clone(), ob);
+            stages.push(FitStage {
+                key: w.label.clone(),
+                layer,
+                kernel: FitKernel::FisherDiode {
+                    slots: 2,
+                    angle_rad: 0.07,
+                    target_column: None,
+                },
+                inputs: Default::default(),
+                selectors: FitSelectors::default(),
+                outputs: Default::default(),
+            });
+        }
+        let mut operands = BTreeMap::new();
+        support.bind(&mut stages, &obligations, &measured, &mut operands)?;
+        for (leaf, other) in [("a", "b"), ("b", "a")] {
+            let i = allocation
+                .allocated_wires
+                .iter()
+                .position(|w| w.label == other)
+                .unwrap();
+            assert_eq!(
+                operands[&format!("fit.{leaf}.same_mode_fit_siblings")],
+                [vec![i as f64]]
+            );
+        }
+        assert_eq!(
+            operands
+                .keys()
+                .filter(|s| s.ends_with(".same_mode_fit_siblings"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            operands["fit.read.physical_gate_band"],
+            [vec![-6., -0.15, 4.75, 4.2, -8.3]]
+        );
+        Ok(())
+    }
 
     #[test]
     fn repeated_siblings_split_one_world_vote_and_guard_cannot_enter_gram() {

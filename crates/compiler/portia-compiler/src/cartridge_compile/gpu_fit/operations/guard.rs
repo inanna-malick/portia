@@ -112,3 +112,55 @@ pub(in crate::cartridge_compile::gpu_fit) fn fisher(
     output.insert("guard_max_background_l2".into(), max_background);
     Ok(output)
 }
+
+/// Explain a failed certificate when one physical neuron saw indistinguishable operands
+/// for a learned positive and a registered held-out hard negative. This runs only
+/// after the fit and its independent BF16 audit have failed.
+pub(in crate::cartridge_compile::gpu_fit) fn indistinguishable_guard(
+    prepared: &PreparedFit,
+    obligations: &[PipeSlotObligationSpec],
+) -> Option<String> {
+    use crate::cartridge_compile::elaborate::on_cursor::OrientTrunkModeSets;
+    let modes = OrientTrunkModeSets::from_obligations(obligations);
+    for ob in obligations {
+        let Some(stage) = prepared
+            .request
+            .stages
+            .iter()
+            .find(|s| s.key == ob.obligation_id)
+        else {
+            continue;
+        };
+        let rows = prepared.capture.activations.get(&ob.layer)?;
+        let sources = prepared.operation_rows.get(&ob.obligation_id)?;
+        let bits = |index: usize| -> Option<Vec<u16>> {
+            Some(
+                rows.get(index)?
+                    .iter()
+                    .map(|&x| half::bf16::from_f64(x).to_bits())
+                    .collect(),
+            )
+        };
+        let positives: BTreeMap<_, _> = stage
+            .selectors
+            .fit_positive
+            .iter()
+            .zip(&ob.positive_prompt_indices)
+            .filter_map(|(&ordinal, &row)| Some((bits(row)?, sources.get(ordinal)?)))
+            .collect();
+        let hard = modes.resolve_bisim_neg_indices(ob);
+        let guard_indices = ob
+            .negative_prompt_indices
+            .get(stage.selectors.fit_negative.len()..)?;
+        for (&ordinal, &index) in stage.selectors.guard_negative.iter().zip(guard_indices) {
+            if !hard.contains(&index) {
+                continue;
+            }
+            if let Some(pos) = positives.get(&bits(index)?) {
+                let neg = sources.get(ordinal)?;
+                return Some(format!("{} layer {} received identical BF16 pre-MLP inputs for fit positive world {} row {} and guard negative world {} row {}", ob.obligation_id, ob.layer, pos.world_id, pos.row, neg.world_id, neg.row));
+            }
+        }
+    }
+    None
+}

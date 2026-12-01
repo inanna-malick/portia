@@ -187,9 +187,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         .context("tensor fitting requires the declared circuit")?;
     let (physical, profile) =
         circuit.physical_for_compile(source.placement, source.widened_slots, None)?;
+    let schedule = physical.capture_plan()?;
     if !plan.capture_stages.is_empty() {
         ensure!(
-            physical.capture_plan()?.stages == plan.capture_stages,
+            schedule.stages == plan.capture_stages,
             "capture schedule differs from resolved circuit"
         );
     }
@@ -213,6 +214,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     let mut stages = Vec::new();
     let mut allocated = BTreeMap::new();
     let mut supplemental = SidecarRowMatrices::new();
+    let mut contrasts = super::fisher_geometry::SameModeFitSupport::default();
     let mut verification = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
     let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
     let mut obligations = BTreeMap::new();
@@ -731,6 +733,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 ob.gate_target = original.gate_target;
                 ob.gate_neg_target = original.gate_neg_target;
             }
+            contrasts.register(&schedule, wire.coalesce_group_id, &ob,
+                selected.fit_positive.iter().map(|&i| base + i))?;
             obligations.insert(key.clone(), ob);
             supplemental.insert(inputs["activations"].clone(), pres);
             supplemental.insert(inputs["residuals"].clone(), residuals);
@@ -787,6 +791,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             outputs,
         });
     }
+    contrasts.bind(&mut stages, &obligations, &verification, &mut supplemental)?;
     ensure!(
         source.evidence.stages.keys().chain(source.evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
         "capture includes supervision for an absent circuit leaf"
