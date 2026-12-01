@@ -1,5 +1,6 @@
 //! Replay the exact lowering and independently execute the emitted coefficients in BF16.
 mod native;
+mod headwind;
 mod shutters;
 mod routing;
 use super::prepare::digest;
@@ -197,6 +198,7 @@ pub struct FittedCandidate {
     pub manifest: WireCartridgeManifestJson,
     pub measurements: BTreeMap<String, BTreeMap<String, f64>>,
     numerical: Option<VerifiedNumericalFit>,
+    interference: Option<crate::lowering::StageInterferenceReport>,
     verified_sha256: String,
 }
 
@@ -226,7 +228,8 @@ pub fn realize_fitted_coefficients(
     let request=&prepared.request;
     let identity=&request.checkpoint.compatibility;
     let mut manifest = if let Some(native)=native {
-        ensure!(native.installed && native.source_sha256==request.source_sha256 &&
+        native.verify_installed()?;
+        ensure!(native.source_sha256==request.source_sha256 &&
             native.realized_groups==prepared.native_groups && !prepared.native_groups.is_empty(),
             "native fit is for a different capture or allocation");
         native.manifest.clone()
@@ -246,8 +249,9 @@ pub fn realize_fitted_coefficients(
     super::operations::phase::install(prepared,installed,&mut manifest)?;
     let Some((request_file,response_file))=files else {
         ensure!(request.stages.is_empty() && (native.is_some() || !prepared.phase_carriers.is_empty()),"missing numerical fit artifacts");
+        let interference = headwind::certify(prepared, native, installed, &mut manifest)?;
         manifest.seal_physical_executable()?;
-        return Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None});
+        return Ok(FittedCandidate{interference,verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None});
     };
     ensure!(!request.stages.is_empty(),"native-only realization does not consume numerical artifacts");
     let request_bytes = std::fs::read(request_file)?;
@@ -426,6 +430,7 @@ pub fn realize_fitted_coefficients(
             if !results.is_empty(){measurements.insert(stage.key.clone(),results);}
         }
     }
+    let interference = headwind::certify(prepared, native, installed, &mut manifest)?;
     if !obligations.is_empty() {
         let obligations = obligations.into_values().collect::<Vec<_>>();
         let fitted = crate::lowering::bisimulation::verify_with_companions(
@@ -436,12 +441,16 @@ pub fn realize_fitted_coefficients(
         })?;
         manifest.bisimulation_receipt=Some(join_observations(manifest.bisimulation_receipt.take(),fitted)?);
     }
+    if prepared.partial && native.is_some_and(|n| n.headwind_sources().any(|a| matches!(a.target, crate::wire::HeadwindTarget::Conditional { .. }))) {
+        manifest.bisimulation_receipt = None;
+    }
     manifest.seal_physical_executable()?;
     let verified_sha256 = FittedCandidate::transaction_digest(request, &manifest, Some(&numerical))?;
     Ok(FittedCandidate {
         manifest,
         measurements,
         verified_sha256,
+        interference,
         numerical: Some(VerifiedNumericalFit {
             receipt: numerical,
             request: request_file.to_owned(),
@@ -484,14 +493,16 @@ pub(in crate::cartridge_compile) fn join_observations(native:Option<crate::wire:
 
 pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, staged:Option<&crate::lowering::StageInterferenceReport>, output:&Path)->Result<WireCartridgeManifestJson>{
     ensure!(!prepared.partial,"cannot publish a partial executable");
-    let FittedCandidate{mut manifest, measurements,numerical,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
+    let FittedCandidate{mut manifest, measurements,numerical,interference,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
     let inputs = numerical.as_ref().map(VerifiedNumericalFit::inputs);
     prepared.check_output(output, installed, inputs.as_ref().map_or(&[], |paths| paths.as_slice()))?;
     let request=&prepared.request;
     let identity=&request.checkpoint.compatibility;
     let executable_sha256 = manifest.physical_executable_sha256()?;
-    let interference = prepared
-        .stage_replay
+    let interference = if let Some(verified) = interference {
+        Some(verified)
+    } else {
+        prepared.stage_replay
         .as_ref()
         .map(|archive| {
             archive.measure(
@@ -503,7 +514,8 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
                 identity.checkpoint_config_sha256(),
             )
         })
-        .transpose()?;
+        .transpose()?
+    };
     if let Some(observed) = staged {
         ensure!(interference.as_ref() == Some(observed),
             "published coefficients or archived interference differ from the frozen stage traversal");
