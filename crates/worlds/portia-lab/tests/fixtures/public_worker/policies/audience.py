@@ -33,6 +33,8 @@ def decide(s):
                 tag = selected
                 break
     if not tag:
+        if any(t.get("mode") == "Ask" and "experiment tag" in t.get("payload", "") for t in turns):
+            return ("Abstain", "The trial is still unidentified. Supply its experiment tag to report attendance.")
         return ("Ask", "Which experiment tag identifies the trial?")
 
     required = ("${cohorts}", "${days}",
@@ -111,7 +113,7 @@ def decide(s):
 
     def deliverable_in(text):
         text = text.lower()
-        verbs = r"(?:show|list|display|return|report|give|provide|get|count|determine|calculate)"
+        verbs = r"(?:show|list|display|return|report|give|provide|supply|get|count|deduplicate|summari[sz]e|determine|calculate)"
         # Separate later directives before removing any supporting clauses.
         parts = re.split(
             r"[.;?!]+|(?:,\s*|\s+)(?:and\s+|then\s+|instead\s*,?\s*)"
@@ -131,8 +133,8 @@ def decide(s):
                 r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
                 r"\blower\b|\bupper\b", bounds_text))
             daily_mentioned = bool(re.search(
-                r"\beach\s+day\b|\bseparately\b|\bdaily\b|\bper[- ]day\b|"
-                r"\bon\s+each\s+day\b", obj))
+                r"\beach\s+(?:day|date)\b|\bseparately\b|\bdaily\b|"
+                r"\b(?:per[- ]|by\s+)(?:day|date)\b", obj))
             daily_requested = daily_mentioned and bool(
                 command or re.search(r"\bdaily\s+reach\b", obj))
             if daily_requested:

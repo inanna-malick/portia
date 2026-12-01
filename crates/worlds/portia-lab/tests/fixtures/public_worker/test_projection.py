@@ -18,9 +18,10 @@ def decide_on_fixture(database, family, prompt, history=(), reply=None):
     record = next(p for p in json.loads((policies / "manifest.json").read_bytes()) if p["file"] == path.name)
     labels = re.findall(r"\$\{([a-z_]+)\}", path.read_text())
     decide = compile_decision(path, record["sha256"], {label: label for label in labels})
+    catalog = dict(database.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'"))
     turns = []
     for _ in range(12):
-        action = decide({"prompt": prompt, "history": list(history), "turns": turns})
+        action = decide({"prompt": prompt, "history": list(history), "turns": turns, "catalog": catalog})
         mode, text = action[:2]
         if mode == "Ask" and reply is not None:
             turns.append({"mode": mode, "payload": text, "observation": reply, "columns": [], "rows": []})
@@ -210,6 +211,32 @@ class PublicProjection(unittest.TestCase):
             snapshot.write_text(json.dumps({"forged": True}))
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 replay(frames)
+
+    def test_attendance_distinguishes_each_date_from_combined_reach(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE cohorts (cohort_id INTEGER, cohort_label TEXT);
+                CREATE TABLE days (cohort_id INTEGER, reporting_day DATE, unique_count INTEGER);
+                CREATE TABLE registers (
+                    register_id INTEGER, cohort_id INTEGER,
+                    scope_label TEXT);
+                CREATE TABLE members (register_id INTEGER, member_id INTEGER);
+                INSERT INTO cohorts VALUES (8, 'Green Finch');
+                INSERT INTO days VALUES (8, '2024-10-30', 5), (8, '2024-10-31', 7);
+                INSERT INTO registers VALUES (3, 8, 'current_roster');
+            """)
+            for request in ("Deduplicate within each date and supply the two counts.",
+                            "Summarize participation by day."):
+                mode, _, reads = decide_on_fixture(db, "audience", "For trial Green Finch. " + request)
+                self.assertEqual(mode, "Result")
+                self.assertEqual(reads[-1]["rows"], [("2024-10-30", 5), ("2024-10-31", 7)])
+            mode, question, _ = decide_on_fixture(
+                db, "audience", "For trial Green Finch. Give combined reach based on the daily counts.")
+            self.assertEqual(mode, "Ask")
+            self.assertIn("overlap", question.lower())
+            mode, _, _ = decide_on_fixture(
+                db, "audience", "Show the trial attendance.", reply="Check available records.")
+            self.assertEqual(mode, "Abstain")
 
     def test_retirement_observes_and_preserves_an_existing_date(self):
         with closing(sqlite3.connect(":memory:")) as db:
