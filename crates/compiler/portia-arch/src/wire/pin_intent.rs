@@ -38,6 +38,9 @@ pub enum PinReadout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittedPinSlot {
+    /// Nonempty phase roles require separately switched physical upstream slots.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub phase_roles:BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     pub stage_key: String,
     pub controls: [Vec<f32>; 4],
     pub control_sha256: String,
@@ -119,6 +122,7 @@ pub struct PinIntentSpec {
 
 #[derive(Serialize)]
 pub(crate) struct PinWeights<'a> {
+    phase_roles:&'a BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     controls: &'a [Vec<f32>; 4],
     readout: &'a [f32],
 }
@@ -149,6 +153,7 @@ impl PinIntentSpec {
                         (
                             id,
                             PinWeights {
+                                phase_roles:&v.phase_roles,
                                 controls: &v.controls,
                                 readout: &v.readout,
                             },

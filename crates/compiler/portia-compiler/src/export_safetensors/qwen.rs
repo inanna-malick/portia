@@ -11,6 +11,27 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     copy_unmodified_shards: bool,
     options: &ExportSafetensorsOptions,
 ) -> Result<ExportSafetensorsReceipt> {
+    export_qwen_input(checkpoint_dir,ExportInput::Manifest(cartridge_json),out_dir,include_banks,copy_unmodified_shards,options)
+}
+
+enum ExportInput<'a>{
+    Manifest(&'a Path),
+    CheckedPin{manifest:&'a WireCartridgeManifestJson, evidence_dir:&'a Path},
+}
+impl ExportInput<'_>{
+    fn signed_file(&self)->Result<&Path>{match self{Self::Manifest(p)=>Ok(p),Self::CheckedPin{..}=>bail!("this export requires a published manifest")}}
+    fn evidence_dir(&self)->Result<&Path>{match self{Self::Manifest(p)=>p.parent().context("missing manifest parent"),Self::CheckedPin{evidence_dir,..}=>Ok(evidence_dir)}}
+}
+
+/// Kept inside the compiler. Its only caller reconstructs and verifies each
+/// native fit before it can construct a staged target.
+pub(crate) fn export_checked_pin_rows(source:&Path,manifest:&WireCartridgeManifestJson,evidence_dir:&Path,output:&Path)->Result<()>{
+    let options=ExportSafetensorsOptions{static_only:true,launch_options:WorkerLaunchOptions{model_family:manifest.model_id.clone(),..Default::default()},..Default::default()};
+    export_qwen_input(source,ExportInput::CheckedPin{manifest,evidence_dir},output,&[],false,&options)?;
+    Ok(())
+}
+
+fn export_qwen_input(checkpoint_dir:&Path,input:ExportInput<'_>,out_dir:&Path,include_banks:&[String],copy_unmodified_shards:bool,options:&ExportSafetensorsOptions)->Result<ExportSafetensorsReceipt>{
     let hf = inspect_hf_config(checkpoint_dir)?;
     let is_inkling_ckpt = hf.model_type.as_deref().is_some_and(is_inkling2_model_type);
 
@@ -18,7 +39,14 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         manifest_projected_dense_edits,
         manifest_declares_zero_widen_identity,
         pre_inspected_native,
-    } = inspect_manifest_edits(checkpoint_dir, cartridge_json, options, is_inkling_ckpt)?;
+    } = match &input {
+        ExportInput::Manifest(path)=>inspect_manifest_edits(checkpoint_dir,path,options,is_inkling_ckpt)?,
+        ExportInput::CheckedPin{manifest,..}=>{
+            ensure!(!is_inkling_ckpt && !manifest.pin_intents.is_empty() && manifest.vocab_patches.is_empty() && manifest.softcapped_swiglu.is_none(),"unsupported private native projection");
+            let InspectedCartridge::UnpatchedBase{provenance}=inspect_cartridge(&checkpoint_dir.to_string_lossy(),None,&options.launch_options)? else {bail!("expected immutable unpatched source")};
+            ManifestEdits{manifest_projected_dense_edits:Vec::new(),manifest_declares_zero_widen_identity:false,pre_inspected_native:Some((provenance,(*manifest).clone()))}
+        }
+    };
 
     let resolved_projected_dense_edits: Vec<ProjectedDenseEditSpec> =
         if !options.projected_dense_edits.is_empty() {
@@ -33,7 +61,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            Some(cartridge_json),
+            Some(input.signed_file()?),
             &options.launch_options,
         )
         .context(
@@ -79,7 +107,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     } else {
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            Some(cartridge_json),
+            Some(input.signed_file()?),
             &options.launch_options,
         )
         .context(
@@ -92,7 +120,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             InspectedCartridge::Site { .. } => {
                 bail!(
                     "recurrent loop-visit WireSiteCartridgeManifestJson in {} cannot export onto a 2D feed-forward checkpoint",
-                    cartridge_json.display()
+                    input.signed_file()?.display()
                 )
             }
             InspectedCartridge::Layer {
@@ -103,6 +131,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     };
 
     validate_checkpoint_identity(&cart, &hf)?;
+    let native_pin_digest=(!cart.pin_intents.is_empty()).then(||cart.physical_executable_sha256()).transpose()?;
     let placement_custody = receipt::checked_placement_custody(
         &cart, checkpoint_dir, &prov, include_banks, options,
     )?;
@@ -379,7 +408,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         if cart.pin_intents.iter().any(|s|matches!(s.rail_init,portia_arch::wire::RailInitPolicy::CapturedToken0SwiGlu(_)|portia_arch::wire::RailInitPolicy::FittedSemantic(_))) {
             ensure!(cart.vocab_patches.is_empty() && resolved_projected_dense_edits.is_empty(),"transport witness requires a separately staged upstream checkpoint");
         }
-        (plan,clipboard_slots) = pin_intent::lower(checkpoint_dir,cartridge_json.parent().context("missing cartridge parent")?, &cart.pin_intents, plan)?;
+        (plan,clipboard_slots) = pin_intent::lower(checkpoint_dir,input.evidence_dir()?, &cart.pin_intents, plan)?;
     }
 
     for proj in &resolved_projected_dense_edits {
@@ -615,6 +644,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         exported_widened_slots,
         &emitted_banks,
     )?;
+    if let Some(sha)=native_pin_digest {
+        pin_intent::install_recurrent_marker(staged.stage_dir(),&cart.pin_intents,&clipboard_slots,&sha)?;
+    }
     let mut export_receipt = ExportSafetensorsReceipt {
         clipboard_slots,
         placement_custody,
