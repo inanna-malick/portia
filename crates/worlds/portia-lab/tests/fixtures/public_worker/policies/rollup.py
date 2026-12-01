@@ -66,8 +66,8 @@ def decide(s):
     facts = records(discovery[-1])
     outcomes = [r["value"] for r in facts if r["kind"] == "outcome"]
     sources = [r["value"] for r in facts if r["kind"] == "source"]
-    excluded = [r["value"] for r in facts if r["kind"] == "resolution"
-                and r["value"] is not None and has(r"void|cancel|withdraw|retract|invalid", r["value"])]
+    retained = [r["value"] for r in facts if r["kind"] == "resolution" and r["value"] is not None
+                and not has(r"void|cancel|withdraw|retract|invalid", r["value"])]
     confirmed = [v for v in outcomes if has(r"confirm|deliver|success", v)
                  and not has(r"unconfirm|undeliver|not|fail|retry|pending|cancel|void", v)]
     tests = [v for v in sources if has(r"test|synthetic|load.?generat|sandbox|simulat", v)]
@@ -91,8 +91,10 @@ def decide(s):
             "WHERE a.${event_id}=d.${event_id} AND a.${outcome} IN (" + values(confirmed) + "))")
     if withdrawn:
         base += " AND d." + ident(withdrawn) + " IS NULL"
-    if excluded:
-        base += " AND (d." + ident(exception) + " IS NULL OR d." + ident(exception) + " NOT IN (" + values(excluded) + "))"
+    if exception:
+        reason = "d." + ident(exception)
+        base += (" AND (" + reason + " IS NULL OR " + reason + " IN (" + values(retained) + "))"
+                 if retained else " AND " + reason + " IS NULL")
     means = ("SELECT r.${route_label} AS route,AVG(d.${elapsed_minutes}) AS mean_minutes"
              + joins + "WHERE " + base + " GROUP BY r.${route_id},r.${route_label} ORDER BY mean_minutes DESC,route")
     if not history:
