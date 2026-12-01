@@ -177,11 +177,26 @@ fn link_with(
     hard_link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<ShardDisposition, SurgeonError> {
     match strategy {
-        OutputStrategy::HardlinkUnmodifiedShards => {
+        OutputStrategy::ShareUnmodifiedShards => {
             let canonical = fs::canonicalize(source).map_err(|e| io_error(source, e))?;
             match hard_link(&canonical, dest) {
                 Ok(()) => return Ok(ShardDisposition::UnmodifiedHardlinked),
-                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                    // Cross-device references survive the staging-directory rename. Only a
+                    // content-addressed immutable input may back an installed checkpoint.
+                    let digest = hash_file(&canonical)?;
+                    if canonical.file_name().and_then(|name| name.to_str()) != Some(&digest) {
+                        return Err(SurgeonError::OpenFdVerificationFailed {
+                            path: canonical,
+                            detail: "cross-filesystem sharing requires a SHA-256-named source blob; stage alongside the source or request a portable copy".into(),
+                        });
+                    }
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&canonical, dest).map_err(|e| io_error(dest, e))?;
+                    #[cfg(windows)]
+                    std::os::windows::fs::symlink_file(&canonical, dest).map_err(|e| io_error(dest, e))?;
+                    return Ok(ShardDisposition::UnmodifiedReferenced);
+                }
                 Err(e) => return Err(io_error(dest, e)),
             }
         }
@@ -646,26 +661,34 @@ mod tests {
     }
 
     #[test]
-    fn cross_device_fallback() {
+    fn cross_device_sharing_requires_a_digest_addressed_blob() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
+        let source = dir.path().join(format!("{:x}", Sha256::digest(b"payload")));
         let dest = dir.path().join("dest");
         fs::write(&source, b"payload").unwrap();
+        let mutable_name = dir.path().join("mutable");
+        fs::write(&mutable_name, b"payload").unwrap();
+        assert!(link_with(
+            &mutable_name, &dest, OutputStrategy::ShareUnmodifiedShards,
+            |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+        ).is_err());
+        assert!(!dest.exists());
         assert_eq!(
             link_with(
                 &source,
                 &dest,
-                OutputStrategy::HardlinkUnmodifiedShards,
+                OutputStrategy::ShareUnmodifiedShards,
                 |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices))
             )
             .unwrap(),
-            ShardDisposition::UnmodifiedCopied
+            ShardDisposition::UnmodifiedReferenced
         );
+        assert_eq!(fs::read_link(&dest).unwrap(), fs::canonicalize(&source).unwrap());
         assert_eq!(fs::read(dest).unwrap(), b"payload");
         assert!(link_with(
             &source,
             &dir.path().join("denied"),
-            OutputStrategy::HardlinkUnmodifiedShards,
+            OutputStrategy::ShareUnmodifiedShards,
             |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied))
         )
         .is_err());

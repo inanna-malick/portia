@@ -324,7 +324,7 @@ mod tests {
                 down_cols: vec![5.0, 6.0],
             }],
             layer_scope: MlpWideningScope::UniformAllLayers,
-            output_strategy: OutputStrategy::HardlinkUnmodifiedShards,
+            output_strategy: OutputStrategy::ShareUnmodifiedShards,
         }
     }
 
@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(result.expected_shapes.len(), 9);
         assert_eq!(
             result.output_strategy,
-            OutputStrategy::HardlinkUnmodifiedShards
+            OutputStrategy::ShareUnmodifiedShards
         );
         assert_eq!(
             result.config_intermediate_size,

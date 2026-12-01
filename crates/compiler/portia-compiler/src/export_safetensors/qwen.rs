@@ -192,7 +192,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
 
     let mut emitted_banks: Vec<String> = Vec::new();

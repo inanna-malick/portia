@@ -1148,7 +1148,7 @@ fn sharded_tml_raw_nvfp4_and_mxfp8_widen_plan_matches_forward_oracle() {
     let mut widen = InklingMoEWidenPlan::new(d);
     widen.expected_moe_intermediate_size = Some(moe_inter);
     widen.added_experts = k_append;
-    widen.output_strategy = OutputStrategy::HardlinkUnmodifiedShards;
+    widen.output_strategy = OutputStrategy::ShareUnmodifiedShards;
     widen
         .target_layers
         .push(InklingLayerExpertSpec::single_slot(

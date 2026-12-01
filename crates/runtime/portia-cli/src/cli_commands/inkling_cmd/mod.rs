@@ -428,7 +428,7 @@ pub fn run_inkling_patch_alcoves(
     alcove_plan.output_strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
 
     let patch_plan = alcove_plan
