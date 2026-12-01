@@ -8,7 +8,7 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-from .writer import ARMS, MODES, digest
+from .physical import ARMS, MODES, digest
 
 
 def canonical(value):
@@ -134,7 +134,7 @@ def load_archive(args, name, worlds_path, worlds):
     git = revision(cohort["generator_revision"])
     if receipt["checkpoint_revision"] != args.checkpoint.name:
         raise ValueError("operator receipt identifies another checkpoint revision")
-    from .writer_fit import native
+    from .physical import native
 
     key = native(
         args.portia_cli,

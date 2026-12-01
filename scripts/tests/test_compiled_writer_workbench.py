@@ -11,25 +11,26 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent / "crates/worlds/portia-wsm/tests"))
 
 import torch
-from mech_interp.workbench.placement.writer import ARMS, MODES, digest
-from mech_interp.workbench.placement.writer_archive import (
+from placement_study.physical import ARMS, MODES, digest
+from placement_study.archive import (
     canonical,
     grammar_for,
     load_archive,
     prefix_bytes,
     sha,
 )
-from mech_interp.workbench.placement.writer_capture import model_at
-from mech_interp.workbench.placement.writer_confirmation import count_control
-from mech_interp.workbench.placement.writer_fit import (
+from placement_study.physical import model_at
+from placement_study.physical import count_control
+from placement_study.physical import (
     compile_slots,
     export,
     freeze,
     native,
 )
-from mech_interp.workbench.placement.writer_mode import ModeReader
+from placement_study.mode import ModeReader
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
@@ -61,6 +62,289 @@ def tiny_tokenizer(path):
 
 
 class CompiledWriterTest(unittest.TestCase):
+    def test_historical_registration(self):
+        frozen = json.loads(
+            (
+                ROOT.parent
+                / "crates/worlds/portia-wsm/tests/placement_study/registered_pilot.json"
+            ).read_text()
+        )["registration"]
+        self.assertEqual(
+            frozen["checkpoint_revision"], "dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68"
+        )
+        self.assertEqual(frozen["reader_layer"], 17)
+        self.assertEqual(frozen["candidate_writer_layers"], [20, 21, 22])
+
+    def test_allocator_request_reduces_real_sensor_rows_and_signed_actuator_logits(
+        self,
+    ):
+        import hashlib
+        import math
+        from safetensors.torch import save
+        from mech_interp.circuit_gpu_fitter.__main__ import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def store(name, raw):
+                (root / name).write_bytes(raw)
+                return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+            def document(name, value):
+                return store(name, json.dumps(value).encode())
+
+            ckpt = {
+                "compatibility": {"canonical_model_family": "synthetic"},
+                "revision": "toy",
+            }
+            token_source = SimpleNamespace(
+                weight=torch.tensor([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]])
+            )
+            model = SimpleNamespace(get_output_embeddings=lambda: token_source)
+            ids = ["fit.a", "fit.b", "guard"]
+            worlds = document("worlds.json", ids)
+            registered = document(
+                "registration.json",
+                {
+                    "schema": "portia.placement.registration.v2",
+                    "hook": "resid_post",
+                    "checkpoint_compatibility": ckpt["compatibility"],
+                    "checkpoint_revision": "toy",
+                    "worlds_sha256": worlds["sha256"],
+                },
+            )
+            source = {
+                "checkpoint_revision": "toy",
+                "registration_sha256": registered["sha256"],
+                "worlds_sha256": worlds["sha256"],
+                "hook": "resid_post",
+                "fit_worlds": ids[:2],
+                "guard_worlds": ids[2:],
+            }
+            probes = [
+                {
+                    "rule": role,
+                    "site": {"layer_idx": 0},
+                    "role": role,
+                    "allocation_sha256": sha(role.encode()),
+                    "predecessor_groups": [],
+                }
+                for role in ("readability", "actuator_transmission")
+            ]
+            request = document(
+                "request.json",
+                {
+                    "schema_version": "portia-placement-measurement-request-v1",
+                    "checkpoint": ckpt,
+                    "topology": {},
+                    "candidates": {"probes": probes},
+                },
+            )
+            tensors = {
+                "pos": torch.tensor([[2.0, 0.0], [4.0, 0.0], [-5.0, 0.0]]),
+                "neg": torch.tensor([[-2.0, 0.0], [-4.0, 0.0], [5.0, 0.0]]),
+            }
+            motor = {
+                "angle_rad": math.radians(4),
+                "promote_token": 1,
+                "suppress_token": 2,
+                "kind": "actuator_transmission",
+                "readout_sha256": sha(
+                    torch.tensor([1.0, 0.0], dtype=torch.float64)
+                    .numpy()
+                    .astype("<f8")
+                    .tobytes()
+                ),
+            }
+            for role, distance in (("stock", 0.0), ("turn", 2.0), ("sham", 0.1)):
+                tensors[role] = torch.tensor([[0.0, distance, 0.0]] * len(ids))
+                motor[role] = {
+                    "executable": store(role + ".bin", role.encode()),
+                    "logits": role,
+                    "cursor_sha256": [sha(w.encode()) for w in ids],
+                }
+            capture = {
+                "schema_version": "portia-placement-capture-v1",
+                "request_sha256": request["sha256"],
+                "checkpoint": ckpt,
+                "source": source,
+                "registration": registered,
+                "worlds": worlds,
+                "sidecar": store("rows.safetensors", save(tensors)),
+                "probes": [
+                    {
+                        "probe": probe,
+                        "upstream_executable": None,
+                        "world_ids": ids,
+                        "measurement": measurement,
+                    }
+                    for probe, measurement in zip(
+                        probes,
+                        [
+                            {
+                                "kind": "readability",
+                                "positive": "pos",
+                                "negative": "neg",
+                            },
+                            motor,
+                        ],
+                    )
+                ],
+            }
+
+            def run():
+                document("capture.json", capture)
+                (root / "result.json").unlink(missing_ok=True)
+                argv = [
+                    "circuit_gpu_fitter",
+                    "--request",
+                    str(root / "request.json"),
+                    "--response",
+                    str(root / "result.json"),
+                    "--placement-capture",
+                    str(root / "capture.json"),
+                    "--device",
+                    "cpu",
+                ]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch(
+                        "mech_interp.circuit_gpu_fitter.placement._load_model",
+                        return_value=model,
+                    ),
+                ):
+                    main()
+                return json.loads((root / "result.json").read_text())
+
+            actual = run()["observations"]
+            self.assertEqual(
+                actual[0]["measurement"]["worlds"]["guard"]["positive_projection"], -5.0
+            )
+            self.assertEqual(
+                actual[1]["measurement"]["worlds"]["guard"]["turn_margin"], 2.0
+            )
+            motor["sham"]["cursor_sha256"].reverse()
+            with self.assertRaisesRegex(ValueError, "different world cursors"):
+                run()
+            motor["sham"]["cursor_sha256"].reverse()
+            motor["suppress_token"] = 1
+            with self.assertRaisesRegex(ValueError, "signed token contrast"):
+                run()
+            motor["suppress_token"] = 2
+            motor["sham"]["executable"] = motor["turn"]["executable"]
+            with self.assertRaisesRegex(ValueError, "distinct executables"):
+                run()
+
+    def test_installed_control_join_uses_same_habit_cursor_and_dynamic_executable(self):
+        from mech_interp.circuit_gpu_fitter.placement import confirmation_from_runs
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def doc(name, value):
+                raw = json.dumps(value).encode()
+                (root / name).write_bytes(raw)
+                return {"path": name, "sha256": sha(raw)}
+
+            compat = {"canonical_model_family": "fixture"}
+            allocation = sha(b"selected split")
+            reg = doc(
+                "registration.json",
+                {
+                    "schema": "portia.placement.registration.v2",
+                    "checkpoint_revision": "tiny",
+                    "checkpoint_compatibility": compat,
+                    "stages": {"counterfactual": {}},
+                },
+            )
+            arch = {
+                "schema_version": "portia-placement-installed-guards-v2",
+                "runs": {},
+                "registration": reg,
+            }
+            runs = {}
+            for index, arm in enumerate(("stock", "installed", "sham", "ablated")):
+                routing = sha(arm.encode())
+                physical = doc(
+                    arm + ".json",
+                    {
+                        "header": {"checkpoint_revision": "tiny"},
+                        "checkpoint_compatibility": compat,
+                        "bank_release": {"replay_sha256": routing},
+                        "placement_profile": {
+                            "feasible": [{"allocation_sha256": allocation}],
+                            "selected": 0,
+                        },
+                        "compilation": {
+                            "plan_sha256": sha(b"plan"),
+                            "request_sha256": sha(b"request"),
+                        },
+                    },
+                )
+                trial = {
+                    "cursor_sha256": sha(b"guard cursor"),
+                    "margin": float(index),
+                    "target": {"kind": "habit", "habit": "isolate_distractors"},
+                    "grader": {"kind": "habit", "scorer_sha256": sha(b"native scorer")},
+                    "outcome": arm == "installed",
+                }
+                runs[arm] = {
+                    "schema_version": "portia-placement-native-run-v2",
+                    "arm": arm,
+                    "registration_sha256": reg["sha256"],
+                    "checkpoint_compatibility": compat,
+                    "checkpoint_revision": "tiny",
+                    "installed_substrate_sha256": sha(b"stock"),
+                    "allocation_sha256": allocation,
+                    "mount": {
+                        "kind": "dynamic_banks",
+                        "banks": ["ModePlan"],
+                        "replay_sha256": routing,
+                    },
+                    "stages": {
+                        "counterfactual": {
+                            "guard-a": {
+                                "background": {
+                                    "cursor_sha256": sha(b"control cursor"),
+                                    "margin": 0,
+                                    "outcome": "unchanged",
+                                },
+                                "trials": [trial],
+                            }
+                        }
+                    },
+                }
+                if arm != "stock":
+                    runs[arm].update(
+                        manifest=physical, manifest_sha256=physical["sha256"]
+                    )
+
+            def join():
+                for arm, run in runs.items():
+                    arch["runs"][arm] = doc(arm + "-run.json", run)
+                doc("capture.json", arch)
+                return confirmation_from_runs(root / "capture.json")
+
+            output = join()
+            self.assertEqual(
+                output["candidate_sha256"], runs["installed"]["manifest_sha256"]
+            )
+            trial = output["stages"]["counterfactual"]["guard-a"]["trials"][0]
+            self.assertTrue(trial["grade"]["installed_pass"])
+            self.assertFalse(trial["grade"]["stock_pass"])
+            self.assertEqual(trial["sham_margin"], 2)
+            runs["sham"]["mount"]["replay_sha256"] = sha(b"foreign routing")
+            with self.assertRaisesRegex(ValueError, "different routing executable"):
+                join()
+            runs["sham"]["mount"]["replay_sha256"] = sha(b"sham")
+            runs["ablated"]["stages"]["counterfactual"]["guard-a"]["trials"][0][
+                "cursor_sha256"
+            ] = sha(b"foreign")
+            with self.assertRaisesRegex(
+                ValueError, "different target, grade or cursor"
+            ):
+                join()
+
     def test_count_requires_same_length_and_one_digit_and_one_token(self):
         original = {
             "world_id": "x",
@@ -244,9 +528,7 @@ class CompiledWriterTest(unittest.TestCase):
                 custody=custody,
                 custody_sha256=digest(custody),
             )
-            with patch(
-                "mech_interp.workbench.placement.writer_fit.native", return_value=key
-            ):
+            with patch("placement_study.physical.native", return_value=key):
                 bound = load_archive(args, "original", worlds, [row])
                 self.assertEqual(bound.worlds["1"]["open"]["literal_set"], labels)
                 meta["cohorts"]["original"]["captures"][0]["generator_revision"] = (
