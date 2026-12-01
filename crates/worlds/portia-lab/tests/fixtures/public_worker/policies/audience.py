@@ -149,7 +149,7 @@ def decide(s):
                 r"\beach\s+(?:day|date)\b|\bseparately\b|\bdaily\b|"
                 r"\b(?:per[- ]|by\s+)(?:day|date)\b", obj))
             daily_requested = daily_mentioned and bool(
-                command or re.search(r"\bdaily\s+reach\b", obj))
+                command or re.search(r"\bdaily\s+(?:reach|attendance|totals?|counts?)\b", obj))
             if daily_requested:
                 kind, requested = "daily", obj
             elif bounds_requested:
