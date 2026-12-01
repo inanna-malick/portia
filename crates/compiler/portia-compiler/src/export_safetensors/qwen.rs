@@ -560,6 +560,8 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_dir, &plan)
         .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed")?;
 
+    pin_intent::verify_signals(staged.stage_dir(), &cart.pin_intents)
+        .context("verifying staged PinIntent control signals")?;
     if is_tied_ckpt {
         verify_tied_vocab_tensors_equal(staged.stage_dir())
             .context("post-stage tied vocabulary/head equality check failed")?;

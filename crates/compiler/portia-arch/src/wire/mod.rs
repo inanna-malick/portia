@@ -9,7 +9,7 @@ pub mod placement;
 pub use portia_core::wire_layer as layer;
 pub mod manifest;
 mod pin_intent;
-pub use pin_intent::{PinIntentSlot, PinIntentSpec};
+pub use pin_intent::{PinIntentPort, PinIntentSlot, PinIntentSpec};
 pub mod receipt;
 
 pub use self::layer::{

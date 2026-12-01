@@ -130,12 +130,6 @@ pub(crate) fn assemble_compiled_circuit(
         }
         headwind_audits.extend(art.headwind_audit);
         native_slot_replacements.extend(art.native_replacement);
-        if let Some(pin) = art.pin_intent {
-            // Recurrent latching is exercised on the exported checkpoint, outside the MLP audit.
-            pin_intents.push(pin);
-            continue;
-        }
-        total_leaves_verified += art.member_labels.len();
         for (mode_key, grammar) in art.mode_grammar_entries {
             if let Some(prev) = mode_grammars.get(&mode_key) {
                 if prev != &grammar {
@@ -150,6 +144,12 @@ pub(crate) fn assemble_compiled_circuit(
             }
             mode_grammars.insert(mode_key, grammar);
         }
+        if let Some(pin) = art.pin_intent {
+            // Recurrent latching is exercised on the exported checkpoint, outside the MLP audit.
+            pin_intents.push(pin);
+            continue;
+        }
+        total_leaves_verified += art.member_labels.len();
         deltanet_controls.extend(art.deltanet_audits);
         reflex_clamps.extend(art.reflex_audits);
         for (bid, lk) in art.bus_post_bf16_wv_leaks {

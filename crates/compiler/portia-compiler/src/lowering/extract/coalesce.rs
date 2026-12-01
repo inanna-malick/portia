@@ -209,6 +209,11 @@ pub(crate) fn compile_coalesced_group(
                     "PinIntent requires a static checkpoint".into(),
                 ));
             }
+            if !group.inhibited_by.is_empty() {
+                return Err(V2CompilerError::WireIntegrity(
+                    "PinIntent has no physical Locus inhibitor; use a discharge or span-close signal".into(),
+                ));
+            }
             clipboard.validate(d)?;
             pin_intent = Some(clipboard.clone());
         }

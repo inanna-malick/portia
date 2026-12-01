@@ -118,11 +118,12 @@ RAM_WRITE_BACKGROUND = ((13, 14, 15), (16, 17, 18))
 
 
 @torch.inference_mode()
-def prepare_ram(folder):
+def prepare_ram(folder, layer_types=None):
     torch.manual_seed(8721)
+    layer_types = layer_types or ["linear_attention", "full_attention"]
     config = Qwen3_5TextConfig(
         vocab_size=32, hidden_size=32, intermediate_size=32,
-        num_hidden_layers=2, layer_types=["linear_attention", "full_attention"],
+        num_hidden_layers=len(layer_types), layer_types=layer_types,
         num_attention_heads=2, num_key_value_heads=1, head_dim=16,
         linear_num_key_heads=1, linear_num_value_heads=2,
         linear_key_head_dim=8, linear_value_head_dim=8,
@@ -215,12 +216,13 @@ def verify_ram(folder):
 
 @torch.inference_mode()
 def prepare_pin(folder):
-    prepare_ram(folder)
+    prepare_ram(folder, ["linear_attention", "linear_attention", "full_attention"])
     base = folder / "base"
     model = reload(base, torch.bfloat16)
     embed = model.get_input_embeddings().weight
     # Keep unit residual input ports after the block's RMSNorm.
-    commands = [(0, 2), (1,), (3,), (4,), (5,), (), (0, 2, 4), (0,), (2,)]
+    embed[:, :6].zero_()
+    commands = [(0, 2), (1,), (3,), (4,), (5,), (), (4,), (0,), (2,)]
     for tok, ports in enumerate(commands):
         embed[tok].zero_()
         for port in ports:
@@ -231,6 +233,10 @@ def prepare_pin(folder):
     cfg["_name_or_path"] = "custom/qwen3.5"
     (base / "config.json").write_text(json.dumps(cfg))
     (base / "tokenizer_config.json").write_text("{}")
+    from tokenizers import Tokenizer, models
+    pieces = ["open_both", "done_a", "done_b", "close", "read", "hold", "cancel", "open_a", "open_b"]
+    pieces.extend(f"ordinary_{i}" for i in range(len(pieces), embed.shape[0]))
+    Tokenizer(models.BPE({piece: i for i, piece in enumerate(pieces)}, [])).save(str(base / "tokenizer.json"))
 
 
 @torch.inference_mode()
@@ -262,7 +268,13 @@ def verify_pin(folder):
     assert drift < 1e-4 and leak < 1e-3, (drift, leak)
     got = run(sequence + [4]).hidden_states[1][0, -1, 8:10].float()
     torch.testing.assert_close(got, torch.tensor([0., -.25]), atol=.004, rtol=.01)
-    print(f"PinIntent: independent latches, discharge, close, and 1000 holds; drift={drift:g} disarmed leak={leak:g}", flush=True)
+    # A small off-command K is normalized by the native kernel and can overwrite RAM.
+    # Run the broken host directly to measure the failure excluded by export validation.
+    model.get_input_embeddings().weight[5, 0] = 0.01
+    contaminated = state(run([0] + [5] * 1000))
+    contaminated_drift = (contaminated - active).abs().max().item()
+    assert contaminated_drift > 0.1
+    print(f"PinIntent 1000 holds: drift={drift:g} disarmed leak={leak:g} contaminated drift={contaminated_drift:g}", flush=True)
 
 
 @torch.inference_mode()
