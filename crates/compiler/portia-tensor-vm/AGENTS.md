@@ -5,7 +5,7 @@ tables consumed by `ReferenceTensorVm` and the Python `TorchTensorVm`.
 The in-weight backend lowers native head payloads through safetensors-surgeon. The crate remains independent of weight solvers and the lab CLI.
 
 - `src/lib.rs`: public configuration, manifest types, and `TensorVmError`.
-- `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` decodes tokenizer
+- `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` uses the validated effective checkpoint tokenizer (including the sibling decoder) to decode tokenizer
   JSON and builds example vocabularies; `compile.rs` maps bytes to micro-ops and emission rows.
 - `src/alu/`: `mod.rs` owns shared lane state, stack RAM, and dispatch;
   `base1000.rs` owns fixed-point operations and formatting. `arith_guards.rs`, `arithmetic.rs`, and
