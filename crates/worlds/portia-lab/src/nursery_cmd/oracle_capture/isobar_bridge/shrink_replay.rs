@@ -132,17 +132,15 @@ pub(super) fn same_model_failure(original: &ObservationArm, replayed: &Observati
 
 /// Bind rewritten display text to the same causal turn. SQL probes, result payloads and
 /// world changes stay with the reconstructed SQLite world.
-pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode, removed_probes: &[String]) -> bool {
-    let mut original_steps = source.reference_steps.iter().filter(|step|
-        step.mode != Mode::Probe || !removed_probes.contains(&step.payload));
+pub(super) fn retain_displayed_surfaces(source: &ScenarioBranchNode, node: &mut ScenarioBranchNode, original_steps: &[portia_nursery::procedural_sql::ReferenceTurnStep]) -> bool {
     if node.coord != source.coord
         || node.task_kind != source.task_kind
-        || node.reference_steps.len() != original_steps.clone().count()
+        || node.reference_steps.len() != original_steps.len()
     {
         return false;
     }
     node.user_prompt.clone_from(&source.user_prompt);
-    for (original, replay) in original_steps.by_ref().zip(&mut node.reference_steps) {
+    for (original, replay) in original_steps.iter().zip(&mut node.reference_steps) {
         if original.mode != replay.mode || original.harvest_role != replay.harvest_role {
             return false;
         }
@@ -195,15 +193,21 @@ impl ReplayWorker<'_> {
             SqliteSize::of(&world)
         })? else { return Ok(None); };
         let tables = world.all_table_names();
-        let removed_probes: Vec<_> = source.world.all_table_names().into_iter()
-            .filter(|table| !tables.contains(table))
-            .map(|table| format!("DESCRIBE {};", portia_nursery::procedural_sql::qi(&table))).collect();
+        let removed_tables: Vec<_> = source.world.all_table_names().into_iter()
+            .filter(|table| !tables.contains(table)).collect();
         let mut tree = try_operational_tree(world, source.channel, source.episode_index)?;
         for displayed in source.lineage_to(original.node_id)? {
             let Some(node) = tree.nodes.get_mut(displayed.node_id()) else {
                 return Ok(None);
             };
-            if !retain_displayed_surfaces(displayed, node, &removed_probes) {
+            let projected;
+            let recorded_steps = if removed_tables.is_empty() {
+                &displayed.reference_steps
+            } else {
+                projected = displayed.project_discovery_after_table_removal(&source.world, &removed_tables);
+                &projected
+            };
+            if !retain_displayed_surfaces(displayed, node, recorded_steps) {
                 return Ok(None);
             }
         }
