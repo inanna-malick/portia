@@ -29,8 +29,9 @@ fn fields<'a, const N: usize>(source: &'a str, template: &str) -> Option<[&'a st
 
 // Bind only an exact authoring form. Every alternative is a complete operator request.
 macro_rules! forms {
-    ($source:expr, [$($original:literal),+], [$($field:ident),*], [$($body:literal),+ $(,)?]) => {
+    ($source:expr, [$($original:literal),+], [$($field:ident),*], [$($body:literal),+ $(,)?] $(, $ipc:expr, [$($directive:literal),+ $(,)?])?) => {
         if let Some([$($field),*]) = [$($original),+].iter().find_map(|p| super::fields($source, p)) {
+            $(if $ipc { return Some(vec![$source.to_owned(), $(format!($directive)),+]); })?
             return Some(vec![$source.to_owned(), $(format!($body)),+]);
         }
     };
@@ -50,12 +51,13 @@ pub(super) fn variants(
         return Ok(None);
     };
     let source = node.user_prompt.as_str();
+    let ipc = node.session.channel.is_subagent();
     if matches!(
         world.causal_state().map(|s| s.projection),
         Some(DbProjectionOp::Transfer { .. })
     ) {
         custody::transfer(world, node)?;
-        return transfer::catalog(source)
+        return transfer::catalog(source, ipc)
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("unknown public transfer request {source:?}"));
     }
@@ -64,8 +66,8 @@ pub(super) fn variants(
             bail!("calibration commission outside training partition");
         }
         custody::calibration(world, node)?;
-        return calibration::forms(source)
-            .or_else(|| directory::rename(source))
+        return calibration::forms(source, ipc)
+            .or_else(|| directory::rename(source, ipc))
             .or_else(|| directory::greeting(node.language(), source))
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("unknown public calibration request {source:?}"));
