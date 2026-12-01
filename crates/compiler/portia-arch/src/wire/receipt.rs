@@ -273,6 +273,12 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
                     == audit.channels.len()
+                && audit.guard_twin_count > 0
+                && audit.guard_background_count > 0
+                && audit.evidence_sha256.len() == 64
+                && audit.evidence_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                && audit.min_guard_differential_push.is_finite()
+                && audit.min_guard_differential_push > 0.
                 && audit.twin_count > 0
                 && audit.background_count > 0
                 && audit.differential_push.is_finite()

@@ -160,6 +160,7 @@ pub(crate) fn compile_coalesced_group(
     }
     let mut native_replacement = None;
     let mut headwind_audit = None;
+    let mut headwind_guard = None;
     let mut pin_intent = None;
     let mut margin_assist = None;
     let mut margin_entry = None;
@@ -234,6 +235,10 @@ pub(crate) fn compile_coalesced_group(
                         "DampHeadwind needs the native SwiGLU weights at its capture hook".into(),
                     )
                 })?;
+            let evidence = registry.headwind.get(&(group.trigger.raw_id(),host_layer)).ok_or_else(||
+                V2CompilerError::WireIntegrity("DampHeadwind requires a world-bound calibration and held-out capture".into()))?;
+            evidence.verify_fit(&cap.on_cursor_pre_mlp, &passed.on_cursor_pre_mlp, &cap.off_cursor_pre_mlp, wrong_minus_right)?;
+            headwind_guard=Some((evidence,wrong_minus_right));
             let fit = fit_damping(
                 native,
                 &cap.on_cursor_pre_mlp,
@@ -243,7 +248,7 @@ pub(crate) fn compile_coalesced_group(
                 usize::from(*max_channels),
                 *epsilon_bg,
             )?;
-            let (audit, brake) = match fit {
+            let (mut audit, brake) = match fit {
                 DampingFit::Native { replacement, audit }
                     if group.mount_policy == portia_core::MountPolicy::PermanentStatic
                         && group.inhibited_by.is_empty() =>
@@ -265,6 +270,9 @@ pub(crate) fn compile_coalesced_group(
                     audit,
                 } => (audit, Some(counter_push)),
             };
+            if let Some(edit)=&native_replacement {
+                crate::solvers::mlp::headwind::verify_guard(evidence,wrong_minus_right,&mut audit, |x|Ok(crate::solvers::mlp::headwind::native_delta(native,edit,x)))?;
+            }
             if let Some(brake) = brake {
                 // A conditional counter-brake uses a real spare pair above all statically allocated
                 // slots at this layer. Native projections consume zero widened slots.
@@ -521,8 +529,8 @@ pub(crate) fn compile_coalesced_group(
     let entry =
         WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
 
-    if let Some(audit) = headwind_audit.as_mut() {
-        audit.max_background_l2 = max_neg_leak_l2;
+    if let (Some(audit),Some((evidence,axis))) = (headwind_audit.as_mut(),headwind_guard) {
+        crate::solvers::mlp::headwind::verify_guard(evidence,axis,audit,|x|entry.eval_delta_h(x))?;
         if !max_neg_leak_l2.is_finite() || max_neg_leak_l2 > audit.epsilon_bg {
             return Err(V2CompilerError::WireIntegrity(format!(
                 "conditional DampHeadwind leakage {max_neg_leak_l2} exceeds {}",
