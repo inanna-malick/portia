@@ -382,9 +382,13 @@ impl LiveSqlSessionDriver {
     }
 
     /// Restore the session obligations paired with this newly opened database snapshot.
-    pub fn restore_write_ledger(&mut self, ledger: SessionDbWriteLedger) -> Result<()> {
+    pub fn restore_write_ledger(&mut self, mut ledger: SessionDbWriteLedger) -> Result<()> {
         anyhow::ensure!(self.write_ledger == SessionDbWriteLedger::default(),
             "cannot overwrite a live write ledger");
+        // Persisted SQL identifiers retain their raw spelling. Restore catalog comparison semantics.
+        for target in &mut ledger.pending_write_verifications {
+            *target = self.dialect_table_name(target.as_str());
+        }
         self.write_ledger = ledger;
         Ok(())
     }
