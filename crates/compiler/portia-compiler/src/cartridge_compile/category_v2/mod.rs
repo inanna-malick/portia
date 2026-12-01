@@ -11,7 +11,7 @@ mod native_replace;
 mod physical;
 pub mod stance_capture;
 pub mod topic_fence;
-pub use physical::{realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
+pub use physical::{bind_stage_calibration, realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
 mod scoped;
 mod slot_fit;
 mod spec;

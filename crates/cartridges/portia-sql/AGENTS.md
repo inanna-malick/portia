@@ -98,3 +98,5 @@ The driver accepts an explicit session write policy when opening a typed databas
 - `recipes/elaborate/stance.rs` authors the checkpoint-bound sensor, motor, post-thinking brake and obligation clipboard. `recipes/adapter.rs` derives physical bank routing from those mounts and publishes the signed-world pack requirements.
 
 `recipes/elaborate/fit.rs` binds each transported dark-ribbon column to its source and destination rotation. The SQL NoPE fit consumes a separate signed DDL-key/SELECT-query pair in the MLP preceding the selected GQA.
+
+`SqlRecipe::native_measurement_duties` in `recipes/elaborate/measure.rs` maps concrete scoped native leaves to their mounted phase, rule/clipboard obligation or decision event for calibration capture.
