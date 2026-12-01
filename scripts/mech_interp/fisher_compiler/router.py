@@ -38,8 +38,12 @@ def physical_orient_fit_rows(meta, world_ids, fit_worlds):
 
 
 @torch.no_grad()
-def project_auxiliary_rows(entries, activations, residuals, gamma, epsilon, *, weight_dtype=torch.float32):
-    """Fisher's additive auxiliary-write estimate, not a recurrent transcript replay."""
+def project_auxiliary_rows(entries, activations, residuals, gamma, epsilon, *, weight_dtype=torch.float32, transport=None):
+    """Estimate downstream post-norm activations from source-bank writes."""
+    if transport is not None:
+        from ..v6_compiler.propagator import propagate_aux_entries_with_transport
+        return propagate_aux_entries_with_transport(residuals, activations, entries, transport, gamma,
+                                                    rms_norm_eps=epsilon, weight_dtype=weight_dtype)
     gate, up, down = (torch.cat([torch.as_tensor(entry[key], dtype=weight_dtype).float() for entry in entries], dim=axis)
                       for key, axis in [('w_gate', 0), ('w_up', 0), ('w_down', 1)])
     chunks = []
@@ -198,17 +202,21 @@ class _SolveGeometry:
             self.coupled_eyelid_vec = None
             self.coupled_eyelid_rules = set()
 
+        if self.auxiliary_transport is not None and self.l15_entries and self.R_all is None:
+            raise ValueError("S1 transport requires captured target residuals")
         self.X_all_eff = self.X_all
         self.X_eyelid_only = self.X_all
         if self.l15_entries and self.aux_layer >= 0 and f"activations.{self.aux_layer}" in self.tensors and self.R_all is not None:
             with _pkg.torch.no_grad():
                 X_aux_src = self.tensors[f"activations.{self.aux_layer}"]
                 projection = (X_aux_src, self.R_all, self.gamma_l22_cpu, self.rms_norm_eps)
-                self.X_all_eff = project_auxiliary_rows(self.l15_entries, *projection)
+                if self.auxiliary_transport is not None and (self.auxiliary_transport.src_layer, self.auxiliary_transport.dst_layer) != (self.aux_layer, self.layer):
+                    raise ValueError("S1 transport layer pair differs from the frozen Fisher plan")
+                self.X_all_eff = project_auxiliary_rows(self.l15_entries, *projection, transport=self.auxiliary_transport)
 
                 eye_slice = self.l15_entries[n_ribbon_l15:]
                 if eye_slice:
-                    self.X_eyelid_only = project_auxiliary_rows(eye_slice, *projection)
+                    self.X_eyelid_only = project_auxiliary_rows(eye_slice, *projection, transport=self.auxiliary_transport)
 
         self.eff_fit, self.traj_means_eff_fit, X_bg_eff_fit = (
             _pkg.build_orient_stage_tables(self.meta, self.X_all_eff, self.traj_ids, self.fit_trajs, episode_ids=self.ep_ids)

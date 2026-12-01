@@ -591,6 +591,7 @@ def compile_fisher_cartridge_from_captures(
     max_neg_bf16_write_l2: Optional[float] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
     retain_guard_inputs: bool = False,
+    auxiliary_transport=None,
     oracle_fit: OracleFitPolicy = OracleFitPolicy(),
 ) -> Dict[str, Any]:
     fit = _FisherCompilation()
@@ -630,6 +631,7 @@ def compile_fisher_cartridge_from_captures(
     fit.oracle_fit = oracle_fit
     fit.max_neg_bf16_write_l2 = max_neg_bf16_write_l2
     fit.probe_token_ids = probe_token_ids
+    fit.auxiliary_transport = auxiliary_transport
     fit.prepare()
     fit.solve_orient()
     fit.solve_ledges()

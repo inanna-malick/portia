@@ -65,6 +65,7 @@ class RelationalBridgeReceipt:
     copy_heads: tuple[int, ...]
     key_entries: tuple[dict[str, Any], ...]
     query_entries: tuple[dict[str, Any], ...]
+    q_gate_leak_max: float
     wv_leak_max: float
     forb_leak_max: float
     off_cursor_act_max: float

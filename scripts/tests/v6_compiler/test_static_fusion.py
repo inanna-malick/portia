@@ -14,7 +14,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from mech_interp.v6_compiler.static_fusion import fuse_banks_into_static_manifest
+from mech_interp.v6_compiler.static_fusion import fuse_banks_into_static_manifest, fusion_capture_indices
 from mech_interp.v6_compiler.types import StaticFusionReceipt
 from worker_common.banks import validate_mlp_bundle_tensors
 
@@ -128,6 +128,21 @@ def _build_contaminated_layer_fixture(
 
 
 class StaticFusionTests(unittest.TestCase):
+    def test_capture_sampler_preserves_rare_and_over_budget_active_rows(self):
+        labels = ['OrientTrunk'] * 640 + ['Base'] * 641
+        slot = dict(w_gate=[[1.]], w_up=[[1.]], w_down=[[1.]])
+        manifest = dict(banks={'OrientTrunk': {'2': [slot]}})
+        rows = torch.zeros(len(labels), 1)
+        rows[639] = 1.
+        keep = fusion_capture_indices(manifest, {'activations.2': rows}, labels, device='cpu')
+        self.assertIn(639, keep)
+        self.assertEqual(len(keep), 640)
+        rows[:400] = 1.
+        keep = fusion_capture_indices(manifest, {'activations.2': rows}, labels, device='cpu')
+        self.assertTrue(set(range(400)).issubset(keep))
+        self.assertIn(639, keep)
+        self.assertGreaterEqual(len(set(range(400, 639)).intersection(keep)), 1)
+
     def test_source_slot_overlap_and_absent_off_bank_rows_fail_closed(self):
         read = 'ModePayload:Read'
         weights = dict(slot_lo=8, slot_hi=9, w_gate=[[0.]], w_up=[[0.]], w_down=[[0.]])

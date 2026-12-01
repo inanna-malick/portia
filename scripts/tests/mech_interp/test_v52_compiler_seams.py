@@ -19,7 +19,7 @@ from mech_interp.fisher_compiler import (
 from mech_interp.fisher_compiler.capture import cold_capture_episodes
 from portia_schemas import CaptureMetadata
 from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
-from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, v5_silence
+from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, measure_interior_silence
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
@@ -228,7 +228,7 @@ class CompilerSeams(unittest.TestCase):
             manifest = dict(banks={bank: {'0': [dict(entry, slot_lo=index, slot_hi=index + 1, cursor_offset=offset)
                                                 for index, offset in enumerate(offsets)]}})
             meta = dict(obligations=[obligation], capture_row_banks=[bank] * 3)
-            silence = v5_silence(manifest, meta, {'activations.0': torch.zeros(3, 1)}, [0, 1, 1], {1},
+            silence = measure_interior_silence(manifest, meta, {'activations.0': torch.zeros(3, 1)}, [0, 1, 1], {1},
                                  dict(fork_token_offset=1), None, plan=plan)
             return manifest, silence
         for metadata in (obligation, other):

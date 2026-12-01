@@ -331,6 +331,7 @@ def propagate_aux_entries_with_transport(
     gamma_dst: torch.Tensor,
     *,
     rms_norm_eps: float = 1e-6,
+    weight_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Propagate `aux_entries` writes `dh_src(X_src)` to `dst_layer` post-norm activations `X_dst_eff`."""
     if not isinstance(R_dst, torch.Tensor) or not isinstance(X_src, torch.Tensor) or not isinstance(gamma_dst, torch.Tensor):
@@ -357,9 +358,9 @@ def propagate_aux_entries_with_transport(
     for idx, entry in enumerate(aux_entries):
         if not isinstance(entry, dict) or not all(k in entry for k in ("w_gate", "w_up", "w_down")):
             raise ValueError(f"aux_entries[{idx}] must contain 'w_gate', 'w_up', and 'w_down'")
-        wg = torch.as_tensor(entry["w_gate"], dtype=torch.float32, device=dev)
-        wu = torch.as_tensor(entry["w_up"], dtype=torch.float32, device=dev)
-        wd = torch.as_tensor(entry["w_down"], dtype=torch.float32, device=dev)
+        wg = torch.as_tensor(entry["w_gate"], dtype=weight_dtype, device=dev).float()
+        wu = torch.as_tensor(entry["w_up"], dtype=weight_dtype, device=dev).float()
+        wd = torch.as_tensor(entry["w_down"], dtype=weight_dtype, device=dev).float()
         if wg.ndim != 2 or wu.ndim != 2 or wd.ndim != 2:
             raise ValueError(f"aux_entries[{idx}] weights must be 2D matrices")
         m_e = int(wg.shape[0])

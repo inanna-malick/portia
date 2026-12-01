@@ -22,7 +22,7 @@ from mech_interp.v6_compiler import (
 )
 from mech_interp.v6_compiler.propagator import _build_model_forward_caller
 from mech_interp.sql_organs import diagnostics_and_rails
-from mech_interp.sql_organs import machine2_nope_join_bus as machine2
+from mech_interp.sql_organs import read_rows as machine2
 from mech_interp.sql_organs.operational_replay import ReplaySpan, OperationalTape
 from mech_interp.v6_compiler import compile_v6_cartridge as compiler
 
@@ -163,7 +163,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
                     evaluate_and_prune_organ_slices=ablation, harvest_and_compile_full_select_relational_bridge=('0', [], [], metric, None),
                     compile_machine1_cgs2_and_cardinality_organ=('0', [], [], [], dict(mem_heads=[])),
                     _sync_manifest_guard_header={}, recapture_machine1_grazing={}, _guard_binding_receipt=dict(by_entry={'cold':observed, 'warm':observed}),
-                    compute_ribbon_crossfire_and_tail_margins={}, v5_silence={}, v5_shadow={}, render_v5_card=None,
+                    compute_ribbon_crossfire_and_tail_margins={}, measure_interior_silence={}, measure_payload_shadow={}, render_payload_diagnostics=None,
                     assess_rails=dict(status='passed', failures=[])).items():
                 stack.enter_context(patch.object(compiler, name, return_value=value))
             with self.assertRaisesRegex(RuntimeError, 'Gate-1 failed'):

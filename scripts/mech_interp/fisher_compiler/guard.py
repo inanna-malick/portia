@@ -673,7 +673,7 @@ class _SolveManifest:
 
         return {
             "manifest": manifest,
-            **({'guard_inputs': dict(guard_inputs, auxiliary_projection=(str(self.aux_layer), str(self.layer),
+            **({'guard_inputs': dict(guard_inputs, auxiliary_transport=self.auxiliary_transport, auxiliary_projection=(str(self.aux_layer), str(self.layer),
                                       self.gamma_l22_cpu, self.rms_norm_eps))} if retain_guard_inputs else {}),
             "bf16_guard_receipt": bf16_guard_receipt,
             "sidecar_bytes_sha256": self.opened_sidecar_sha,
