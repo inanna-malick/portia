@@ -168,7 +168,7 @@ class PackageBoundaryTests(unittest.TestCase):
             'inkling_worker/batching/step_batcher': 7,
             'inkling_worker/engine': 6,
             'mech_interp/branch_tree_xray': 7,
-            'mech_interp/fisher_compiler': 8,
+            'mech_interp/circuit_gpu_fitter/fisher': 8,
             'mech_interp/scopes/latent_scope': 5,
             'mech_interp/scopes/deltanet_state_scope': 5,
             'mech_interp/wire_friction': 8,
@@ -221,13 +221,13 @@ class PackageBoundaryTests(unittest.TestCase):
             loader.assert_called_once()
             self.assertEqual(loader.call_args.args, (checkpoint,))
 
-    def test_fisher_solver_uses_package_capture_loader(self):
-        from mech_interp import fisher_compiler
+    def test_fitter_loads_the_rust_request_before_any_tensor_io(self):
+        from mech_interp.circuit_gpu_fitter import worker
 
-        path = Path(__file__)
-        with patch.object(fisher_compiler, 'load_capture_bundle', side_effect=Intercepted) as loader:
+        path = Path(__file__).resolve()
+        with patch.object(worker.FitRequest, 'open', side_effect=Intercepted) as loader:
             with self.assertRaises(Intercepted):
-                fisher_compiler.compile_fisher_cartridge_from_captures(path)
+                worker.fit_request(path, path.parent / 'response.json')
             loader.assert_called_once_with(path)
 
     def test_branch_forward_uses_package_bank_mounter(self):
@@ -267,10 +267,10 @@ class PackageBoundaryTests(unittest.TestCase):
         import portia_mech_interp_workbench as entrypoint
         from mech_interp import workbench
 
-        argv = ['wb', 'compile', '--captures', 'input', '--conic-cartridge', 'baseline',
-                '--out-cartridge', 'out', '--out-dir', 'plots']
+        argv = ['wb', 'xray', '--captures', 'input', '--baseline-cartridge', 'baseline',
+                '--cartridge', 'candidate', '--out-dir', 'plots']
         for name, caller in [('portia_mech_interp_workbench', workbench), ('mech_interp.workbench', entrypoint)]:
-            with self.subTest(name=name), patch.object(sys, 'argv', argv), patch(name + '.cmd_compile_and_xray') as cmd:
+            with self.subTest(name=name), patch.object(sys, 'argv', argv), patch(name + '.cmd_xray') as cmd:
                 caller.main()
                 cmd.assert_called_once()
                 self.assertEqual(cmd.call_args.args[0].captures, 'input')

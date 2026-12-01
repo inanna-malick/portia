@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""
-`scripts/portia_mech_interp_workbench.py` — Live `weight-space-lab` Mechanistic Interpretability,
-Visual `.png` X-Ray Suite, & Python Fisher `G_pair` Cartridge Compiler for Portia (`wt-sqlx-multi-db`).
-
-Subcommands:
-  1. `xray`    — Reconstruct exact ChatML wire prefixes from a `--trace-jsonl` file (or live prompt),
-                 run Google DeepMind `AtP*` (`attribution_patching.py`), Google Research `Patchscopes`
-                 + `TransformerLens` `DLA` (`latent_scope.py`), `288`-head `Gated-DeltaNet` + `GQA`
-                 source-token attribution (`head_and_patchscope.py`), and `DeltaNet` carryover scope
-                 (`deltanet_state_scope.py`), saving high-DPI `.png` figures + JSON telemetry.
-  2. `compile` — Compile a `WireCartridgeManifestJson` in Python (~1s) from `captures_*.json` using
-                 `weight-space-lab`'s Fisher Within-Rule + Trajectory-Midpoint (`G_pair`) solver,
-                 plus optional held-out trajectory `guard` cross-validation & `.png` margin plots.
-"""
+"""Mechanistic interpretability plots from captured states, traces and compiled cartridges."""
 from __future__ import annotations
 
 import argparse
@@ -42,7 +29,6 @@ from mech_interp import (
     LatentScorer,
     Subspace,
     attribute_upstream_to_neuron_receptor,
-    compile_fisher_cartridge_from_captures,
     compute_atp_star,
     compute_whitened_recurrence_matrix,
     evaluate_existing_cartridge_on_split,
@@ -58,8 +44,8 @@ from mech_interp import (
     segment_capture_trajectories,
 )
 from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
-from mech_interp.fisher_compiler import OracleFitPolicy
-from mech_interp.fisher_compiler.capture import require_compilable_capture, resolve_lowered_circuit_plan
+from portia_schemas import CartridgeManifestHeader
+from portia_schemas._json import Field, read_json_object
 from mech_interp.model_hooks import (
     _get_layers,
     _get_norm_multiplier,
@@ -89,193 +75,64 @@ from .trace import (
 )
 
 
-def cmd_compile_and_xray(args: argparse.Namespace) -> None:
-    oracle_fit = OracleFitPolicy.from_args(args)
+def _xray_worlds(meta, trajectories, selected):
+    """Recover the capture producer's split by joining evidence row indices to physical trajectories."""
+    recorded = {}
+    for rows in Field(meta).get("fit_evidence", {}).get("stages", {}).obj().values():
+        for row in Field(rows).items():
+            index = row.get("row").uint(len(trajectories) - 1)
+            disposition = row.get("fold").one_of({"fit", "guard"})
+            trajectory = trajectories[index]
+            if recorded.setdefault(trajectory, disposition) != disposition:
+                raise ValueError(f"trajectory {trajectory} has conflicting recorded folds")
+    if selected:
+        chosen = set(selected)
+        if chosen - set(trajectories) or any(recorded.get(i) == "fit" for i in chosen):
+            raise ValueError("requested diagnostic trajectories are absent or recorded as fit")
+        return chosen, "operator_selected"
+    guard = {i for i, fold in recorded.items() if fold == "guard"}
+    if not guard:
+        raise ValueError("no recorded guard trajectories; supply --guard-world for an explicit diagnostic selection")
+    return guard, "producer_guard"
+
+
+def cmd_xray(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
     meta, tensors = load_capture_bundle(args.captures)
-    require_compilable_capture(meta)
-    layer = int(meta["obligations"][0]["layer"])
+    layer = int(next(ob["layer"] for ob in meta["obligations"] if ob["bank_name"] == "OrientTrunk"))
     X_all = tensors[f"activations.{layer}"]
-    traj_ids = segment_capture_trajectories(meta, X_all.shape[0])
-    worlds = set(traj_ids)
-    n_trajs = len(worlds)
-    fit_split = {world for world in worlds if world % 2 == 0}
-    guard_split = worlds - fit_split
-    print(f"[mech-interp] Segmented {X_all.shape[0]} rows into {n_trajs} trajectories (fit={len(fit_split)}, guard={len(guard_split)})")
-
-    model, tokenizer, _ = load_qwen_for_mech_interp(args.model, device="cuda" if torch.cuda.is_available() else "cpu")
-
-    plan_path_opt = args.circuit_plan or None
-    capture_bundle = (meta, tensors)
-    if plan_path_opt:
-        selected = resolve_lowered_circuit_plan(Path(args.captures), meta, plan_path_opt)
-        meta = dict(meta, lowered_circuit_plan=selected)
-
-    # 1. Cross-validated comparison: Conic vs Single-Cone Fisher vs v3 (Sub-Cone + Paired-Stems + L15->L22 Coaxial)
-    conic_dict = json.loads(Path(args.conic_cartridge).read_text(encoding="utf-8"))
-    conic_guard = evaluate_existing_cartridge_on_split(
-        conic_dict, meta, X_all, traj_ids, guard_split, tensors=tensors, model=model
-    )
-
-    fisher_k1_cv = compile_fisher_cartridge_from_captures(
-        args.captures,
-        oracle_fit=oracle_fit,
-        circuit_plan_path=plan_path_opt,
-        prefer_fresh_rust_plan=plan_path_opt is None,
-        preloaded_bundle=capture_bundle,
-        enable_coaxial_l15_bridge=False,
-        enable_subcone_splitting=False,
-        include_mode_plan=args.include_mode_plan,
-        pair_weight=0.0,
-        fit_trajs=fit_split,
-        guard_trajs=guard_split,
-    )
-    fisher_v3_cv = compile_fisher_cartridge_from_captures(
-        args.captures,
-        oracle_fit=oracle_fit,
-        circuit_plan_path=plan_path_opt,
-        prefer_fresh_rust_plan=plan_path_opt is None,
-        preloaded_bundle=capture_bundle,
-        model=None if args.fast_cv else model,
-        tokenizer=None if args.fast_cv else tokenizer,
-        router_only=args.fast_cv,
-        enable_subcone_splitting=True,
-        include_mode_plan=args.include_mode_plan,
-        pair_weight=args.pair_weight,
-        orient_beta=args.orient_beta,
-        payload_beta=args.payload_beta,
-        fit_trajs=fit_split,
-        guard_trajs=guard_split,
-        train_domain_indices=[0, 2, 4, 6],
-    )
-
-    cv_label = ("Router-only Fisher CV (no auxiliary bridge)" if args.fast_cv else
-                "Fisher CV with auxiliary bridge" if fisher_v3_cv["bridge_fitted"] else
-                "Fisher CV (auxiliary bridge unavailable)")
-    print(f"[mech-interp] {cv_label}")
-    fig1 = render_fisher_vs_conic_diagnostics_figure(
-        conic_guard,
-        fisher_k1_cv["diagnostics"],
-        fisher_v3_cv["diagnostics"],
-        out_dir / "fig1_fisher_vs_conic_guard_margins.png",
-        cv_label=cv_label,
-    )
-    print(f"[mech-interp] Wrote {fig1}")
-
-    # 2. Full-data wsp_lab v3 (Sub-Cone + 8 CalibrationTrain Paired Stems + L15->L22 Coaxial) cartridge!
-    full_fisher_path = Path(args.out_cartridge)
-    full_res = compile_fisher_cartridge_from_captures(
-        args.captures,
-        oracle_fit=oracle_fit,
-        out_cartridge_path=full_fisher_path,
-        circuit_plan_path=plan_path_opt,
-        prefer_fresh_rust_plan=plan_path_opt is None,
-        preloaded_bundle=capture_bundle,
-        model=model,
-        tokenizer=tokenizer,
-        enable_coaxial_l15_bridge=True,
-        enable_subcone_splitting=True,
-        include_mode_plan=args.include_mode_plan,
-        pair_weight=args.pair_weight,
-        orient_beta=args.orient_beta,
-        payload_beta=args.payload_beta,
-    )
-    print(
-        f"[mech-interp] Compiled wsp_lab v3 cartridge -> {full_fisher_path} "
-        f"(orient_slots_used={full_res['orient_slots_used']}, stage_pairs={full_res['n_stage_pairs_whitened']}, "
-        f"l15_bridge={full_res['coaxial_l15_metrics']}, banks={sorted(full_res['manifest']['banks'].keys())})"
-    )
-
-    summary = {
-        **({"oracle_fit_support": {"cv": fisher_v3_cv["oracle_fit_support"], "full": full_res["oracle_fit_support"]}}
-           if "oracle_fit_support" in fisher_v3_cv else {}),
-        "n_trajectories": n_trajs,
-        "orient_slots_used": full_res["orient_slots_used"],
-        "n_stage_pairs_whitened": full_res["n_stage_pairs_whitened"],
-        "coaxial_l15_metrics": full_res["coaxial_l15_metrics"],
-        "guard_cv": {"label": cv_label, "router_only": args.fast_cv,
-                     "bridge_fitted": fisher_v3_cv["bridge_fitted"]},
-        "guard_r8a_write": {
-            "conic": conic_guard.get("R8a_write_target_row"),
-            "fisher_k1": fisher_k1_cv["diagnostics"].get("R8a_write_target_row"),
-            "fisher_v3": fisher_v3_cv["diagnostics"].get("R8a_write_target_row"),
-        },
-    }
-    # 3. Gate-1 Multi-Scale X-Ray Cards (`fig5`, `fig6`, `fig7` — never substitute in-sample `full_res` as CV!)
-    cv_eval_manifest = fisher_v3_cv["manifest"]
-    crossfire_diag = compute_ribbon_crossfire_and_tail_margins(
-        cv_eval_manifest,
-        meta,
-        tensors,
-        traj_ids,
-        guard_split,
-        model=model,
-    )
-    crossfire_diag["manifest_provenance"] = (
-        "cv_fold_router_only" if args.fast_cv else "cv_fold_full"
-    )
-    if args.fast_cv:
-        silence_diag = {
-            "rows": [],
-            "kv_parity_ceiling": 0.02,
-            "max_compiled_interior_act": 0.0,
-            "skipped_fast_cv": True,
-            "manifest_provenance": "skipped_fast_cv",
-            "title_tag": "[SKIPPED UNDER --fast-cv — NOT FITTED IN CV]",
-        }
-        in_sample_silence_diag = compute_payload_and_plan_cursor_silence(
-            full_res["manifest"],
-            meta,
-            tensors,
-            traj_ids,
-            guard_split,
-        )
-        in_sample_silence_diag["manifest_provenance"] = "in_sample_full_fit_not_cv"
-        in_sample_silence_diag["title_tag"] = "[IN-SAMPLE FULL FIT — NOT CV]"
-    else:
-        silence_diag = compute_payload_and_plan_cursor_silence(
-            cv_eval_manifest,
-            meta,
-            tensors,
-            traj_ids,
-            guard_split,
-        )
-        silence_diag["manifest_provenance"] = "cv_fold_full"
-        in_sample_silence_diag = None
-    shadowing_diag = {'skipped': 'ModePayload banks omitted under --fast-cv.'} if args.fast_cv else probe_result_and_abstain_cursor_shadowing(
-        model,
-        tokenizer,
-        cv_eval_manifest,
-        target_layer=layer,
-        capture_meta=meta,
-    )
-    repeated_dn_gqa = run_repeated_turn_deltanet_and_gqa_xray(
-        model,
-        tokenizer,
-        full_res["manifest"],
-        out_dir,
-        target_layer=layer,
-    )
-    fig5 = render_ribbon_crossfire_and_post_router_gqa_card(
-        crossfire_diag,
-        repeated_dn_gqa,
-        out_dir / "fig5_ribbon_crossfire_and_post_router_gqa.png",
-    )
-    fig6 = render_payload_cursor_shadowing_and_silence_card(
-        silence_diag,
-        shadowing_diag,
-        out_dir / "fig6_payload_cursor_shadowing_and_interior_silence.png",
-    )
-    print(f"[mech-interp] Wrote {fig5}, {fig6}, and {repeated_dn_gqa['figure']}")
-    summary["ribbon_crossfire"] = crossfire_diag
-    summary["payload_cursor_silence"] = silence_diag
-    if in_sample_silence_diag is not None:
-        summary["payload_cursor_silence_in_sample_full_fit_not_cv"] = in_sample_silence_diag
-    summary["cursor_shadowing_probe"] = shadowing_diag
-    summary["repeated_turn_deltanet_vs_gqa"] = repeated_dn_gqa
-
+    traj_ids = segment_capture_trajectories(meta, len(X_all))
+    guard_split, selection = _xray_worlds(meta, traj_ids, args.guard_world)
+    arms = {}
+    for label, path in (("Baseline", args.baseline_cartridge), ("Comparison", args.comparison_cartridge), ("Candidate",args.cartridge)):
+        if path:
+            manifest = read_json_object(path)
+            CartridgeManifestHeader.from_dict(manifest)
+            receipt = manifest.get("compilation")
+            if receipt and receipt["capture_sha256"] != meta.get("_opened_capture_bytes_sha256") and selection == "producer_guard":
+                raise ValueError(f"{label} was fitted on different capture bytes; select explicit diagnostic trajectories")
+            arms[label] = manifest
+    model_id = args.model or meta.get("model_family")
+    if not model_id:
+        raise ValueError("capture lacks its checkpoint family; supply --model")
+    model, tokenizer, _ = load_qwen_for_mech_interp(model_id, device="cuda" if torch.cuda.is_available() else "cpu")
+    diagnostics = {label:evaluate_existing_cartridge_on_split(manifest, meta, X_all, traj_ids, guard_split,
+                                                               tensors=tensors, model=model)
+                   for label,manifest in arms.items()}
+    candidate = arms["Candidate"]
+    render_fisher_vs_conic_diagnostics_figure(diagnostics.get("Baseline"),diagnostics.get("Comparison"),
+                                              diagnostics["Candidate"],out_dir / "fig1_guard_margins.png",
+                                              cv_label="Candidate",baseline_label="Baseline",comparison_label="Comparison")
+    crossfire = compute_ribbon_crossfire_and_tail_margins(candidate, meta, tensors, traj_ids, guard_split, model=model)
+    silence = compute_payload_and_plan_cursor_silence(candidate, meta, tensors, traj_ids, guard_split)
+    shadow = probe_result_and_abstain_cursor_shadowing(model, tokenizer, candidate, target_layer=layer, capture_meta=meta)
+    repeated = run_repeated_turn_deltanet_and_gqa_xray(model, tokenizer, candidate, out_dir, target_layer=layer)
+    render_ribbon_crossfire_and_post_router_gqa_card(crossfire, repeated, out_dir / "fig5_ribbon_crossfire_and_post_router_gqa.png")
+    render_payload_cursor_shadowing_and_silence_card(silence, shadow, out_dir / "fig6_payload_cursor_shadowing_and_interior_silence.png")
+    summary = dict(trajectories=len(set(traj_ids)), selection=selection, selected_trajectories=sorted(guard_split),
+                   diagnostics=diagnostics, ribbon_crossfire=crossfire, payload_cursor_silence=silence,
+                   cursor_shadowing_probe=shadow, repeated_turn_deltanet_vs_gqa=repeated)
     if args.trace_jsonl:
         turns = reconstruct_turn_prefixes_from_trace_jsonl(args.trace_jsonl)
         write_turn_idx = next(
@@ -295,8 +152,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         else:
             history = turns[write_turn_idx]["replay_spans"]
             grids = {}
-            arms = [("Base W_0", None), ("Rust Conic", conic_dict), ("Fisher", full_res["manifest"])]
-            for arm, manifest in arms:
+            for arm, manifest in [("Base W_0", None), *arms.items()]:
                 with CartridgeBankMounter(model, manifest) as mounter:
                     grids[arm] = compute_layer_by_token_patchscope_grid(
                         model, tokenizer, history, MODE_TOKEN_IDS_QWEN35["Write"],
@@ -308,7 +164,7 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
         if len(turns) > write_turn_idx and write_turn_idx >= 1:
             summary["dormant_slots_top12"] = find_dormant_slots(model, fit_states=X_all[:512], layer_idx=layer, count=12)
             aux_l_opt = None
-            for lk in full_res["manifest"]["banks"].get("OrientTrunk", {}):
+            for lk in candidate["banks"].get("OrientTrunk", {}):
                 if int(lk) < layer:
                     aux_l_opt = int(lk)
                     break
@@ -331,14 +187,6 @@ def cmd_wire_friction(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["placement-writer"]:
-        from .placement.writer import main as placement_writer
-        placement_writer(sys.argv[2:])
-        return
-    if sys.argv[1:2] == ["placement-pilot"]:
-        from .placement import main as placement_pilot
-        placement_pilot(sys.argv[2:])
-        return
     if len(sys.argv) >= 2 and sys.argv[1] == "wire-friction":
         from mech_interp.wire_friction import build_wire_friction_argparser
         wf_args = build_wire_friction_argparser().parse_args(sys.argv[2:])
@@ -625,20 +473,14 @@ def main() -> None:
         run_branch_xray_cli(parsed_bx)
         return
 
-    argv = sys.argv[2:] if (len(sys.argv) >= 2 and sys.argv[1] == "compile") else sys.argv[1:]
-    p = argparse.ArgumentParser(description="Portia weight-space-lab Mech-Interp & Fisher Compiler Workbench")
-    OracleFitPolicy.add_arguments(p)
-    p.add_argument("--captures", required=True, help="Path to captures_*.json")
-    p.add_argument("--circuit-plan", default="", help="Optional Rust LoweredSqlCircuitPlan JSON path (decoupled from portia-cli binary)")
-    p.add_argument("--conic-cartridge", required=True, help="Existing Rust Clarabel cartridge JSON for comparison")
-    p.add_argument("--out-cartridge", required=True, help="Output path for Python Fisher+G_pair cartridge JSON")
-    p.add_argument("--trace-jsonl", default="", help="Optional portia-cli --trace-jsonl file for live GPU X-rays")
-    p.add_argument("--model", default="Qwen/Qwen3.5-0.8B-Base")
-    p.add_argument("--out-dir", required=True, help="Directory for .png visualizations & xray_summary.json")
-    p.add_argument("--pair-weight", type=float, default=350.0)
-    p.add_argument("--orient-beta", type=float, default=None)
-    p.add_argument("--payload-beta", type=float, default=None)
-    p.add_argument("--include-mode-plan", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--fast-cv", action="store_true", help="Run router-only guard CV without the L15-to-L22 (auxiliary-to-target) bridge. The full-data compilation still includes the bridge.")
-    args = p.parse_args(argv)
-    cmd_compile_and_xray(args)
+    parser = argparse.ArgumentParser(description="Render diagnostics from captured states and compiled cartridges")
+    parser.add_argument("command", choices=("xray",))
+    parser.add_argument("--captures", required=True, help="Recorded SQL capture JSON")
+    parser.add_argument("--cartridge", required=True, help="Compiled candidate manifest")
+    parser.add_argument("--baseline-cartridge", help="Optional compiled baseline manifest")
+    parser.add_argument("--comparison-cartridge", help="Optional second compiled control")
+    parser.add_argument("--guard-world", type=int, action="append", help="Explicit diagnostic trajectory ID")
+    parser.add_argument("--trace-jsonl", help="Recorded turn prefixes for the trace X-rays")
+    parser.add_argument("--model", help="Checkpoint for the measured capture")
+    parser.add_argument("--out-dir", required=True, help="Directory for figures and xray_summary.json")
+    cmd_xray(parser.parse_args())

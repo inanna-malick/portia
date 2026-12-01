@@ -1,0 +1,149 @@
+"""Exercise the Rust-issued request through the same numerical worker used by CUDA."""
+
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+from safetensors.torch import load_file, save_file
+
+from mech_interp.circuit_gpu_fitter.worker import fit_request
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def selectors(pos, neg=(), bg=(), gp=(), gn=(), gb=()):
+    return {
+        f"{fold}_{role}": list(indices)
+        for fold, parts in (("fit", (pos, neg, bg)), ("guard", (gp, gn, gb)))
+        for role, indices in zip(("positive", "negative", "background"), parts, strict=True)
+    }
+
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.capture = self.root / "input.safetensors"
+        self.infile = self.root / "request.json"
+        self.outfile = self.root / "response.json"
+        self.rows = torch.tensor(
+            [[3.0, 0.0], [4.0, 1.0], [-3.0, 1.0], [0.0, -3.0], [2.0, 1.0], [-2.0, 2.0], [0.0, -1.0]]
+        )
+        self.fisher = dict(
+            key="rule.1",
+            layer=3,
+            kernel=dict(kind="fisher_diode", slots=2, write_scale=0.3),
+            selectors=selectors([0, 1], [2], [3], [4], [5], [6]),
+            inputs=dict(activations="x", residuals="r", target="contrast"),
+            outputs={role: "stage.1." + role for role in ("gate", "up", "down")},
+        )
+        self.base = dict(
+            schema_version="portia-circuit-fit-request-v1",
+            compilation_mode="release_sealed",
+            plan_sha256="3" * 64,
+            checkpoint=dict(
+                revision="cpu",
+                compatibility=dict(
+                    canonical_model_family="fixture",
+                    checkpoint_config_sha256="4" * 64,
+                    tokenizer_sha256="5" * 64,
+                    compute_dtype="bfloat16",
+                ),
+            ),
+            stages=[self.fisher],
+        )
+
+    def write(self, data=None, extra=None):
+        if data is None:
+            data = dict(x=self.rows, r=self.rows.clone() * 2, contrast=torch.tensor([0.0, 1.0]))
+        save_file(data, self.capture)
+        self.base["capture"] = dict(
+            path=str(self.capture), sha256=digest(self.capture), logical_sha256="1" * 64
+        )
+        if extra is not None:
+            supplement = self.root / "extra.safetensors"
+            save_file(extra, supplement)
+            self.base["supplemental"] = dict(path=str(supplement), sha256=digest(supplement))
+        self.infile.write_text(json.dumps(self.base))
+
+    def fit(self):
+        response = fit_request(self.infile, self.outfile, device="cpu")
+        self.assertEqual(response, json.loads(self.outfile.read_bytes()))
+        self.assertEqual(response["request_sha256"], digest(self.infile))
+        archive = self.root / response["coefficients"]["path"]
+        self.assertEqual(digest(archive), response["coefficients"]["sha256"])
+        return response["measurements"], load_file(archive)
+
+    def test_guard_mutation_changes_metrics_and_preserves_coefficients(self):
+        self.write()
+        initial, weights = self.fit()
+        self.assertEqual(set(weights), set(self.fisher["outputs"].values()))
+        for w in weights.values():
+            self.assertEqual(w.shape, (2, 2))
+        self.rows[4:] *= 4
+        self.write()
+        changed, second = self.fit()
+        self.assertNotEqual(
+            initial["rule.1"]["guard_negative_bf16_max_write_l2"],
+            changed["rule.1"]["guard_negative_bf16_max_write_l2"],
+        )
+        for name in weights:
+            torch.testing.assert_close(weights[name], second[name], atol=0, rtol=0)
+        self.assertEqual(
+            initial["rule.1"]["fit_negative_bf16_max_write_l2"],
+            changed["rule.1"]["fit_negative_bf16_max_write_l2"],
+        )
+
+    def test_request_overlap_forward_refs_stale_bytes_and_missing_positive_fail_atomically(self):
+        self.write()
+        self.fit()
+        committed = self.outfile.read_bytes()
+        for role, problem in (
+            ("selectors", selectors([0], gp=[0])),
+            ("selectors", selectors([])),
+            ("inputs", dict(self.fisher["inputs"], target="future")),
+        ):
+            with self.subTest(problem=problem):
+                original = self.fisher[role]
+                self.fisher[role] = problem
+                self.write()
+                with self.assertRaises(ValueError):
+                    self.fit()
+                self.fisher[role] = original
+        self.write()
+        self.capture.write_bytes(self.capture.read_bytes() + b"x")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.fit()
+        self.assertEqual(self.outfile.read_bytes(), committed)
+
+    def test_dark_control_measures_all_four_bf16_ports_and_rejects_pair_leakage(self):
+        outcomes = torch.tensor([[1, 1, -1, 1], [-1, 0, 1, 1], [1, -1, 1, 1], [-1, 0, -1, 1.0]]).repeat(2, 1)
+        frame = torch.eye(4)
+        stage = dict(
+            key="native.7",
+            layer=7,
+            kernel=dict(kind="semantic_dark_control", ridge=0.0001, margin=1.25),
+            inputs=dict(activations="act", targets="signs", twin_ids="ids", frame="frame"),
+            outputs=dict(controls="port.readers"),
+            selectors=selectors([0, 2], [1, 3], gp=[4, 6], gn=[5, 7]),
+        )
+        self.base["stages"] = [stage]
+        data = dict(act=outcomes.clone(), signs=outcomes)
+        extra = dict(ids=torch.tensor([0, 0, 1, 1, 2, 2, 3, 3]), frame=frame)
+        self.write(data, extra)
+        metrics, weights = self.fit()
+        self.assertEqual(weights["port.readers"].shape, (4, 4))
+        for fold in ("fit", "guard"):
+            self.assertGreaterEqual(metrics["native.7"][fold + "_read_signed_min_bf16"], 1.0)
+            self.assertGreaterEqual(metrics["native.7"][fold + "_write_signed_min_bf16"], 1.0)
+            self.assertGreater(metrics["native.7"][fold + "_rail_min_bf16"], 0.0)
+            self.assertLess(metrics["native.7"][fold + "_latch_max_abs_error_bf16"], 0.01)
+        extra["ids"][4:6] = 0
+        self.write(data, extra)
+        with self.assertRaisesRegex(ValueError, "shared semantic twin"):
+            self.fit()

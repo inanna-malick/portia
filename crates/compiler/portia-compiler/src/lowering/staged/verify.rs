@@ -1,0 +1,246 @@
+//! Verify retained fitter evidence at publication against the actual candidate and physical plan.
+use super::replay;
+use super::{StageInterferenceReport, StageReplay};
+use crate::error::V2CompilerError;
+use crate::ir::regalloc::{allocate_neural_registers, RegisterAllocationPlan};
+use crate::ir::{CaptureStageSpec, Circuit, Organ};
+use crate::lowering::tables::CaptureRegistry;
+use crate::wire::WireCartridgeManifestJson;
+use portia_core::{LayerIndex, MountPolicy, WireBankKey};
+use std::collections::BTreeSet;
+
+/// Both tensors and replay observations are hydrated from the bound immutable capture sidecars.
+pub struct CapturedStageInputs<'a> {
+    pub predecessor: (&'a CaptureRegistry, &'a StageReplay),
+    /// Required whenever deployment mounts a different set of physically visible edits.
+    pub deployed: Option<(&'a CaptureRegistry, &'a StageReplay)>,
+}
+
+fn invalid(reason: impl Into<String>) -> V2CompilerError {
+    V2CompilerError::WireIntegrity(reason.into())
+}
+
+fn projected_executable(
+    manifest: &WireCartridgeManifestJson,
+    allocation: &RegisterAllocationPlan,
+    groups: &BTreeSet<usize>,
+) -> Result<Option<String>, V2CompilerError> {
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let mut projection = WireCartridgeManifestJson {
+        base_intermediate_size: manifest.base_intermediate_size,
+        widened_slots: manifest.widened_slots,
+        ..Default::default()
+    };
+    for &id in groups {
+        let g = allocation
+            .coalesced_groups
+            .get(id)
+            .ok_or_else(|| invalid("unknown projected group"))?;
+        let layer = LayerIndex::new(g.host_mlp_layer);
+        let first = &allocation.allocated_wires[g.member_wire_indices[0]].wire;
+        let source = match g.mount_policy {
+            MountPolicy::PermanentStatic => manifest.permanent_static.get(&layer),
+            MountPolicy::DynamicBank(b) => manifest
+                .banks
+                .get(&WireBankKey(b))
+                .and_then(|ls| ls.get(&layer)),
+        };
+        let mut lo = g.rel_slot_lo;
+        let mut hi = g.rel_slot_hi;
+        match first.organ() {
+            Organ::PinIntent { clipboard } => {
+                if !manifest.pin_intents.contains(clipboard) {
+                    return Err(invalid("allocated clipboard is absent from the executable"));
+                }
+                projection.pin_intents.push(clipboard.clone());
+            }
+            Organ::DampHeadwind { .. } => {
+                let native = manifest
+                    .native_slot_replacements
+                    .iter()
+                    .filter(|s| s.layer_index == g.host_mlp_layer)
+                    .collect::<Vec<_>>();
+                match native.as_slice() {
+                    [edit] if g.mount_policy == MountPolicy::PermanentStatic => {
+                        projection.native_slot_replacements.push((*edit).clone())
+                    }
+                    [] if lo == hi => {
+                        // Conditional brake is the unique spare pair after all allocated MLP rows.
+                        lo = allocation
+                            .coalesced_groups
+                            .iter()
+                            .filter(|o| o.host_mlp_layer == g.host_mlp_layer)
+                            .map(|o| o.rel_slot_hi)
+                            .max()
+                            .unwrap_or(0);
+                        hi = lo
+                            .checked_add(2)
+                            .ok_or_else(|| invalid("brake slot overflow"))?;
+                    }
+                    [] => (),
+                    _ => return Err(invalid("ambiguous native damping allocation")),
+                }
+            }
+            _ => (),
+        }
+        if lo < hi {
+            let start = lo
+                .checked_add(manifest.base_intermediate_size)
+                .ok_or_else(|| invalid("stage slot overflow"))?;
+            let end = hi
+                .checked_add(manifest.base_intermediate_size)
+                .ok_or_else(|| invalid("stage slot overflow"))?;
+            let mut matches = source
+                .into_iter()
+                .flatten()
+                .filter(|e| e.slot_lo == start && e.slot_hi == end);
+            let entry = matches
+                .next()
+                .ok_or_else(|| invalid("missing allocated group in executable"))?;
+            if matches.next().is_some() {
+                return Err(invalid("ambiguous group slot range"));
+            }
+            let dest = match g.mount_policy {
+                MountPolicy::PermanentStatic => &mut projection.permanent_static,
+                MountPolicy::DynamicBank(b) => projection.banks.entry(WireBankKey(b)).or_default(),
+            };
+            dest.entry(layer).or_default().push(entry.clone());
+        }
+        for &i in &g.member_wire_indices {
+            if let Some(b) = &allocation.allocated_wires[i].span.mode_grammar {
+                if manifest.mode_grammars.get(&b.mode) != Some(&b.grammar) {
+                    return Err(invalid("capture grammar disagrees with resolved plan"));
+                }
+                projection.mode_grammars.insert(b.mode, b.grammar.clone());
+            }
+        }
+    }
+    Ok(Some(projection.physical_executable_sha256()?))
+}
+
+/// Re-derive the schedule and projected group bytes, then replay both measured arms against the
+/// published summary. The input circuit must already be physically placed on the given allocation.
+pub(super) fn measure_stage_interference<F>(
+    circuit: &Circuit,
+    allocation: &RegisterAllocationPlan,
+    manifest: &WireCartridgeManifestJson,
+    count: usize,
+    mut measure: F,
+) -> Result<StageInterferenceReport, V2CompilerError>
+where
+    F: FnMut(
+        &CaptureStageSpec,
+        &[CaptureStageSpec],
+        &str,
+    ) -> Result<super::StageInterferenceReceipt, V2CompilerError>,
+{
+    let derived = allocate_neural_registers(circuit, manifest.widened_slots)?;
+    if derived != *allocation {
+        return Err(invalid("capture allocation differs from resolved circuit"));
+    }
+    let plan = circuit.capture_plan()?;
+    let allocation_sha256 = allocation.physical_sha256()?;
+    let exe = manifest.physical_executable_sha256()?;
+    if plan.requires_binding || count != plan.stages.len() {
+        return Err(invalid(
+            "incomplete staged replay evidence for the actual circuit",
+        ));
+    }
+    let all = (0..allocation.coalesced_groups.len()).collect();
+    if projected_executable(manifest, allocation, &all)?.as_deref() != Some(&exe) {
+        return Err(invalid(
+            "deployed executable contains edits outside the resolved allocation",
+        ));
+    }
+    let stages = plan
+        .stages
+        .iter()
+        .map(|stage| measure(stage, &plan.stages, &allocation_sha256))
+        .collect::<Result<_, _>>()?;
+    let report = StageInterferenceReport {
+        executable_sha256: exe,
+        allocation_sha256,
+        stages,
+    };
+    report
+        .verify(&report.executable_sha256, &report.allocation_sha256)
+        .map_err(invalid)?;
+    Ok(report)
+}
+
+pub(super) fn measure_stage(
+    stage: &CaptureStageSpec,
+    stages: &[CaptureStageSpec],
+    allocation: &RegisterAllocationPlan,
+    manifest: &WireCartridgeManifestJson,
+    allocation_sha256: &str,
+    obs: &CapturedStageInputs<'_>,
+) -> Result<super::StageInterferenceReceipt, V2CompilerError> {
+    let (source, tape) = obs.predecessor;
+    let mut original = tape.clone();
+    let isolated_sha = projected_executable(manifest, allocation, &stage.predecessor_groups)?;
+    original.verify(isolated_sha.as_deref(), stage, source, stages, allocation)?;
+    let groups = original.deployed_groups(stage, allocation);
+    let mut deployed;
+    let (physical, replay) = match (groups == stage.predecessor_groups, obs.deployed) {
+        (true, None) => (source, &original),
+        (false, Some((rows, replay))) => {
+            deployed = replay.clone();
+            let sha = projected_executable(manifest, allocation, &groups)?;
+            deployed.verify(sha.as_deref(), stage, rows, stages, allocation)?;
+            (rows, &deployed)
+        }
+        _ => {
+            return Err(invalid(
+                "wrong counterfactual replay for physical mount schedule",
+            ))
+        }
+    };
+    let bound = stage
+        .receiver_groups
+        .iter()
+        .flat_map(|&id| &allocation.coalesced_groups[id].member_wire_indices)
+        .map(|&i| f64::from(allocation.allocated_wires[i].wire.receiver_input_bound))
+        .fold(f64::INFINITY, f64::min);
+    replay::compare(
+        stage,
+        (source, &original),
+        (physical, replay),
+        bound,
+        groups,
+        allocation_sha256,
+    )
+}
+
+pub fn verify_stage_interference(
+    circuit: &Circuit,
+    allocation: &RegisterAllocationPlan,
+    manifest: &WireCartridgeManifestJson,
+    evidence: &[CapturedStageInputs<'_>],
+    report: &StageInterferenceReport,
+) -> Result<(), V2CompilerError> {
+    let measured = measure_stage_interference(
+        circuit,
+        allocation,
+        manifest,
+        evidence.len(),
+        |stage, all, sha| {
+            measure_stage(
+                stage,
+                all,
+                allocation,
+                manifest,
+                sha,
+                &evidence[stage.stage_index],
+            )
+        },
+    )?;
+    if measured != *report {
+        return Err(invalid(
+            "stage receipt differs from measured rows or schedule",
+        ));
+    }
+    Ok(())
+}

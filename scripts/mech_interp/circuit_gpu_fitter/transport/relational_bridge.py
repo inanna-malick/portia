@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 from mech_interp.model_hooks import _get_layers, apply_exact_rmsnorm, inspect_hf_norm_spec
 
-from .types import RelationalBridgeReceipt, RelationalMatchPair
+from .types import RelationalBridgeReceipt, RelationalMatchPair, SwiGLUCoefficients
 
 
 def _check_tensor(t: Any, ndim: int, d: int, name: str, *, min_rows: int = 0) -> torch.Tensor:
@@ -25,21 +25,21 @@ def _check_tensor(t: Any, ndim: int, d: int, name: str, *, min_rows: int = 0) ->
         raise ValueError(f"{name} invalid shape {got} (expected ndim={ndim}, width={d}, min_rows={min_rows})")
     if t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
         raise ValueError(f"{name} contains non-finite values")
-    return t.detach().to(device="cpu", dtype=torch.float64)
+    return t.detach().to(dtype=torch.float64)
 
 
 def _eval_norm_f32(norm_mod: nn.Module | None, x: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
     if norm_mod is None:
         return x
     if isinstance(norm_mod, nn.LayerNorm):
-        w = norm_mod.weight.detach().float().cpu() if getattr(norm_mod, "weight", None) is not None else None
-        b = norm_mod.bias.detach().float().cpu() if getattr(norm_mod, "bias", None) is not None else None
+        w = norm_mod.weight.detach().float() if getattr(norm_mod, "weight", None) is not None else None
+        b = norm_mod.bias.detach().float() if getattr(norm_mod, "bias", None) is not None else None
         return F.layer_norm(x, (int(x.shape[-1]),), weight=w, bias=b, eps=float(norm_mod.eps))
     if "RMSNorm" in type(norm_mod).__name__ or hasattr(norm_mod, "_portia_rmsnorm_convention"):
         return apply_exact_rmsnorm(x, scale, eps=eps)
     params = list(norm_mod.parameters())
     dev, dt = (params[0].device, params[0].dtype) if params else (torch.device("cpu"), torch.float32)
-    return norm_mod(x.to(device=dev, dtype=dt)).detach().float().cpu()
+    return norm_mod(x.to(device=dev, dtype=dt)).detach().float()
 
 
 def _head_norm_tangent(module, pre_norm, scale, epsilon):
@@ -224,22 +224,17 @@ def _row_space_basis(mat: torch.Tensor | None) -> tuple[torch.Tensor, float]:
     return Vh[:r], s0
 
 
-def _pack_entries(slot_lo: int, wg: torch.Tensor, W_up: torch.Tensor, U_mat: torch.Tensor) -> tuple[dict[str, Any], ...]:
-    wg_f = wg.float()
-    return tuple(
-        {
-            "slot_lo": int(slot_lo + 2 * c),
-            "slot_hi": int(slot_lo + 2 * c + 2),
-            "w_gate": torch.stack([wg_f, wg_f], dim=0).tolist(),
-            "w_up": torch.stack([W_up[c].float(), W_up[c].float()], dim=0).tolist(),
-            "w_down": torch.stack([(0.5 * U_mat[:, c]).float(), (0.5 * U_mat[:, c]).float()], dim=1).tolist(),
-        }
-        for c in range(int(W_up.shape[0]))
+def _coefficients(gate: torch.Tensor, up: torch.Tensor, writes: torch.Tensor) -> SwiGLUCoefficients:
+    channels = 2 * up.shape[0]
+    return SwiGLUCoefficients(
+        gate.float().expand(channels, -1),
+        up.float().repeat_interleave(2, dim=0),
+        (0.5 * writes.T.float()).repeat_interleave(2, dim=0),
     )
 
 
 @torch.no_grad()
-def compile_rank_r_nope_relational_bridge(
+def fit_relational_bridge(
     model: nn.Module,
     gqa_layer: int,
     edge_pairs: Sequence[RelationalMatchPair],
@@ -249,8 +244,7 @@ def compile_rank_r_nope_relational_bridge(
     *,
     v_forb_basis: torch.Tensor | None = None,
     rank_r: int = 6,
-    slot_lo_key: int = 0,
-    slot_lo_qry: int = 0,
+    guard_pairs: Sequence[RelationalMatchPair] = (),
 ) -> RelationalBridgeReceipt:
     """Compile a rank-`r` input-dependent `NoPE[rot_d:hd]` `Q <-> K` bridge at `upstream_layer = gqa_layer - 1`."""
     layers = _get_layers(model)
@@ -258,9 +252,6 @@ def compile_rank_r_nope_relational_bridge(
         raise ValueError(f"gqa_layer={gqa_layer!r} out of range [1, {len(layers)})")
     if isinstance(rank_r, bool) or not isinstance(rank_r, int) or rank_r < 1:
         raise ValueError(f"rank_r={rank_r!r} must be >= 1")
-    for s_name, s_val in (("slot_lo_key", slot_lo_key), ("slot_lo_qry", slot_lo_qry)):
-        if isinstance(s_val, bool) or not isinstance(s_val, int) or s_val < 0:
-            raise ValueError(f"{s_name}={s_val!r} must be >= 0")
     if not edge_pairs:
         raise ValueError("edge_pairs must be non-empty")
 
@@ -269,12 +260,12 @@ def compile_rank_r_nope_relational_bridge(
     if attn is None:
         raise ValueError(f"layers[{gqa_layer}] missing self_attn")
 
-    wq = attn.q_proj.weight.detach().to(device="cpu", dtype=torch.float64)
-    wk = attn.k_proj.weight.detach().to(device="cpu", dtype=torch.float64)
-    wv = attn.v_proj.weight.detach().to(device="cpu", dtype=torch.float64)
-    wo = attn.o_proj.weight.detach().to(device="cpu", dtype=torch.float64)
-    bq = attn.q_proj.bias.detach().float().cpu() if getattr(attn.q_proj, "bias", None) is not None else None
-    bk = attn.k_proj.bias.detach().float().cpu() if getattr(attn.k_proj, "bias", None) is not None else None
+    wq = attn.q_proj.weight.detach().to(dtype=torch.float64)
+    wk = attn.k_proj.weight.detach().to(dtype=torch.float64)
+    wv = attn.v_proj.weight.detach().to(dtype=torch.float64)
+    wo = attn.o_proj.weight.detach().to(dtype=torch.float64)
+    bq = attn.q_proj.bias.detach().float() if getattr(attn.q_proj, "bias", None) is not None else None
+    bk = attn.k_proj.bias.detach().float() if getattr(attn.k_proj, "bias", None) is not None else None
 
     d = int(wq.shape[1])
     if int(wk.shape[1]) != d or int(wv.shape[1]) != d or int(wo.shape[0]) != d or int(wk.shape[0]) != int(wv.shape[0]):
@@ -323,7 +314,7 @@ def compile_rank_r_nope_relational_bridge(
     _, gamma_in_f32, in_eps = inspect_hf_norm_spec(in_norm_mod, d, dev, model=model)
     _, q_norm_f32, q_eps = inspect_hf_norm_spec(q_norm_mod, hd, dev, model=model)
     _, k_norm_f32, k_eps = inspect_hf_norm_spec(k_norm_mod, hd, dev, model=model)
-    gamma_in_f32, q_norm_f32, k_norm_f32 = gamma_in_f32.float().cpu(), q_norm_f32.float().cpu(), k_norm_f32.float().cpu()
+    gamma_in_f32, q_norm_f32, k_norm_f32 = gamma_in_f32.float(), q_norm_f32.float(), k_norm_f32.float()
     gamma_in, q_norm_d, k_norm_d = gamma_in_f32.double(), q_norm_f32.double(), k_norm_f32.double()
 
     X_ddl_u = F.normalize(X_ddl_pos, dim=-1, eps=1e-12)
@@ -358,6 +349,8 @@ def compile_rank_r_nope_relational_bridge(
     if null_dim < 2:
         raise ValueError(f"Nullspace dimension {null_dim} < 2 after [W_V * gamma_in; W_Q_gate * gamma_in; v_forb_basis] submersion")
     eff_r = min(int(rank_r), len(edge_pairs), int(pass_d), null_dim // 2)
+    if eff_r < rank_r:
+        raise ValueError(f"physical rank {eff_r} cannot satisfy planned rank {rank_r}")
 
     inv_hc = 1.0 / math.sqrt(float(len(copy_heads)))
     q_subs, k_subs = [], []
@@ -448,18 +441,18 @@ def compile_rank_r_nope_relational_bridge(
     def _dh(Xf: torch.Tensor, wg_d: torch.Tensor, W_u: torch.Tensor, U_d: torch.Tensor) -> torch.Tensor:
         return torch.zeros((0, d), dtype=torch.float32) if int(Xf.shape[0]) == 0 else (F.silu(Xf @ wg_d.float()).unsqueeze(1) * (Xf @ W_u.float().T)) @ U_d.float().T
 
-    def _margin(ak: float, aq: float) -> float:
-        rq = X_qry_pos.float() + (_dh(X_qry_pos.float(), wg_qry, W_up_q0 * aq, U_qry) if aq > 0.0 else 0.0)
-        rk = X_ddl_pos.float() + (_dh(X_ddl_pos.float(), wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0)
+    def _margin(ak: float, aq: float, keys=X_ddl_pos, queries=X_qry_pos, decoys=decoys_l) -> float:
+        rq = queries.float() + (_dh(queries.float(), wg_qry, W_up_q0 * aq, U_qry) if aq > 0.0 else 0.0)
+        rk = keys.float() + (_dh(keys.float(), wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0)
         qn_all, kp_all = _nope(rq, True), _nope(rk, False)
         tot = 0.0
-        for i, dec_m in enumerate(decoys_l):
+        for i, dec_m in enumerate(decoys):
             xd_f = dec_m.float()
             kd_all = _nope(xd_f + (_dh(xd_f, wg_key, W_up_k0 * ak, U_key) if ak > 0.0 else 0.0), False)
             p_dot = sum(float((qn_all[i, h] * kp_all[i, h // grp]).sum().item()) for h in copy_heads)
             d_dots = sum((kd_all[:, h // grp, :] * qn_all[i, h].unsqueeze(0)).sum(dim=-1) for h in copy_heads)
             tot += (p_dot - float(d_dots.mean().item())) / float(len(copy_heads))
-        return tot / float(len(edge_pairs))
+        return tot / float(len(decoys))
 
     def _bleed(X_od: torch.Tensor, wg_d: torch.Tensor, W_u: torch.Tensor, U_d: torch.Tensor) -> float:
         if int(X_od.shape[0]) == 0:
@@ -484,18 +477,15 @@ def compile_rank_r_nope_relational_bridge(
     W_up_key, W_up_qry = W_up_k0 * best_amps[0], W_up_q0 * best_amps[1]
     margin_after = _margin(best_amps[0], best_amps[1])
     off_cursor_act_max = max(_bleed(X_off_key, wg_key, W_up_key, U_key), _bleed(X_off_qry, wg_qry, W_up_qry, U_qry))
-    key_entries = _pack_entries(slot_lo_key, wg_key, W_up_key, U_key)
-    query_entries = _pack_entries(slot_lo_qry, wg_qry, W_up_qry, U_qry)
+    key = _coefficients( wg_key, W_up_key, U_key)
+    query = _coefficients( wg_qry, W_up_qry, U_qry)
 
     wv_leak_max, gate_leak_max, forb_leak_max = 0.0, 0.0, 0.0
-    for ent in (*key_entries, *query_entries):
-        wd_m = torch.tensor(ent["w_down"], dtype=torch.float32).double()
-        for ci in range(int(wd_m.shape[1])):
-            col = wd_m[:, ci]
-            wv_leak_max = max(wv_leak_max, float((wv_scaled @ col).norm().item()))
-            gate_leak_max = max(gate_leak_max, float((gate_scaled @ col).norm().item()))
-            if v_forb_d is not None and v_forb_d.numel() > 0:
-                forb_leak_max = max(forb_leak_max, float((v_forb_d @ col).norm().item()))
+    for col in torch.cat((key.down, query.down)).double():
+        wv_leak_max = max(wv_leak_max, float((wv_scaled @ col).norm().item()))
+        gate_leak_max = max(gate_leak_max, float((gate_scaled @ col).norm().item()))
+        if v_forb_d is not None and v_forb_d.numel() > 0:
+            forb_leak_max = max(forb_leak_max, float((v_forb_d @ col).norm().item()))
 
     if not max(wv_leak_max, gate_leak_max, forb_leak_max) < 1e-5:
         raise ValueError(f"Nullspace leak bound violated: wv={wv_leak_max:.3e}, q_gate={gate_leak_max:.3e}, forb={forb_leak_max:.3e}")
@@ -504,13 +494,21 @@ def compile_rank_r_nope_relational_bridge(
     if not (margin_after > margin_before):
         raise ValueError(f"Relational margin failed to improve: before={margin_before:.4f}, after={margin_after:.4f}")
 
+    guard_margins = None
+    if guard_pairs:
+        guard_inputs = (torch.stack([p.x_ddl_pos for p in guard_pairs]),
+                        torch.stack([p.x_qry_pos for p in guard_pairs]),
+                        [p.x_ddl_decoys for p in guard_pairs])
+        guard_margins = (_margin(0., 0., *guard_inputs), _margin(*best_amps, *guard_inputs))
+
     return RelationalBridgeReceipt(
         upstream_layer=int(upstream_layer),
         gqa_layer=int(gqa_layer),
         rank_r=int(eff_r),
         copy_heads=copy_heads,
-        key_entries=key_entries,
-        query_entries=query_entries,
+        guard_margins=guard_margins,
+        key=key,
+        query=query,
         wv_leak_max=float(wv_leak_max),
         q_gate_leak_max=float(gate_leak_max),
         forb_leak_max=float(forb_leak_max),
