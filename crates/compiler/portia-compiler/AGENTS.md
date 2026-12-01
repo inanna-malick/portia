@@ -107,3 +107,5 @@ The staged forward planner in `lowering/staged/online/relational.rs` binds both 
 `cartridge_compile/gpu_fit/operations/phase.rs` verifies the declared phase carrier against the installed register, measured producer checkpoint and exact SwiGLU range. Publication joins the per-world fit and guard cursors with stock shutter replay at that register, bank and coefficient digest.
 
 For staged Rapid publication, `gpu_fit/publish/routing.rs` joins the original allocated bank groups and scoped numerical stage keys to the independently replayed omission ledger. Only whole omitted steered banks receive a diagnostic Base route.
+
+A registered homogeneous margin uses the same physical forward for its final vocabulary contrast and selected pre-MLP pivot. `lowering/staged/online/margin.rs` binds the raw scalars to their source histories. `solvers/mlp/margin/observed.rs` fits the local margin and commitment using fit worlds, then checks the signed logits, installed rail and release cursors on both folds. Counterfactual passes retain the fitted readouts.

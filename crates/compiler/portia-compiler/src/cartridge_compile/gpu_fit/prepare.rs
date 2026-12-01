@@ -299,7 +299,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .as_deref()
             .unwrap_or(&wire.label)
             .to_string();
-        let key=if program.required_stages.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
+        let key=if program.required_stages.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
         wire_stage_keys.push(key.clone());
         ensure!(
             !outcomes.contains_key(&key),
@@ -365,6 +365,14 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             } else {
                 let archive=source.evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
                 let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&stage_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
+                if matches!(wire.wire.organ(),Organ::MarginAssist{..}) {
+                    if let Some(rail)=source.evidence.receiver_rails.get(&wire.label) {
+                        let spec=source.evidence.measured_sql_readout(wire)?.and_then(|r|r.contrast.as_ref()).context("margin has no signed installed vocabulary contrast")?;
+                        let expected=crate::lowering::online::margin::NativeContrast::from_readout(spec)?;
+                        ensure!(staged.observed_margin.as_ref()==Some(&expected) && staged.margin.as_ref().and_then(|m|m.homogeneous_rail.as_deref())==Some(rail),
+                            "{key}: raw staged logit contrast or installed rail differs from registered margin");
+                    }
+                }
                 let mut registered=Vec::new();
                 for row in rows {
                     let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
