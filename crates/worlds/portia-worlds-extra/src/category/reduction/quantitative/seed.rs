@@ -88,7 +88,13 @@ impl QuantitativeSeed {
     }
 
     pub(super) fn operands(&self) -> (Operands, Option<i64>) {
-        // These primitive choices are shared across counterfactual arms. Only the debit scales.
+        // Keep the intervention role exogenous to all four challenge axes. The same
+        // family recurs every four roots, so paired blocks exchange credit/debit roles.
+        let mut cohort = self.root.clone();
+        cohort.root_index &= !4;
+        let cohort_credit = ChoiceTape::new(cohort)
+            .choose_bool(ShrinkStage::FixedSemantic, "quantity/magnitude_is_credit");
+        let scale_credit = cohort_credit ^ (self.root.root_index & 4 != 0);
         let mut tape = ChoiceTape::new(self.root.clone());
         let mut draw = |name, lo, hi| tape.choose_range(ShrinkStage::FixedSemantic, name, lo, hi);
         let divisor = draw("quantity/lot_count", 2, 5);
@@ -100,7 +106,12 @@ impl QuantitativeSeed {
             debit = divisor * draw("quantity/lot_debit", 5, 12);
         }
         if self.extreme {
-            debit *= draw("quantity/magnitude", 10_000, 95_000);
+            let factor = draw("quantity/magnitude", 10_000, 95_000);
+            if scale_credit {
+                credit *= factor;
+            } else {
+                debit *= factor;
+            }
         }
         let n = Operands {
             opening: if matches!(

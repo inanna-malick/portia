@@ -118,8 +118,9 @@ fn every_partition_domain_language_framing_dag_family_cell_is_inhabited_and_exac
                                 QuantitativeTwinFamily::MagnitudeFlinch => {
                                     let (a, _) = left.operands();
                                     let (b, _) = right.operands();
-                                    assert!((100_000..=10_000_000).contains(&b.debit));
-                                    assert!(a.debit < 100);
+                                    assert_ne!(a.credit == b.credit, a.debit == b.debit);
+                                    assert!(b.credit.max(b.debit) >= 100_000);
+                                    assert!(a.credit.max(a.debit) < 150);
                                     assert_ne!(lhs.exact_result, rhs.exact_result);
                                 }
                                 QuantitativeTwinFamily::ClauseOrderAndSign => {
@@ -139,6 +140,30 @@ fn every_partition_domain_language_framing_dag_family_cell_is_inhabited_and_exac
         }
     }
     assert_eq!(cells, 2304);
+}
+
+#[test]
+fn magnitude_intervention_produces_both_signed_extremes_in_each_domain_dag_and_language() {
+    for partition in [CategoryPartition::CalibrationFit, CategoryPartition::InternalDev] {
+        for &domain in Domain::inventory(partition).unwrap() {
+            for dag in ComputationDag::ALL {
+                for language in Language::ALL {
+                    let mut seed = example(partition, domain, language, dag, Framing::Report);
+                    seed.extreme = true;
+                    let mut signs = Vec::new();
+                    for index in [0, 4] {
+                        seed.root.root_index = index;
+                        let (n, _) = seed.operands();
+                        let answer = seed.evidence().unwrap().exact_result.num;
+                        assert_eq!(answer > 0, n.credit > n.debit);
+                        assert!(answer.abs() >= 20_000);
+                        signs.push(answer.signum());
+                    }
+                    assert_ne!(signs[0], signs[1], "{seed:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
