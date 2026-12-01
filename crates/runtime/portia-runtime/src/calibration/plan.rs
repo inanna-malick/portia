@@ -6,7 +6,7 @@ use super::types::{CalibrationPlanMode, CapturedPlanStepRow};
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use portia_core::coords::LayerMap;
-use portia_core::bpe::{heal_delimiter_crossing, TOKEN_NEWLINE};
+use portia_core::bpe::{heal_delimiter_crossing, QwenThinkingTokens, TOKEN_NEWLINE};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PenOwner};
 
@@ -116,6 +116,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             })
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
+            let tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
             let mut consumed_text = String::new();
             let mut remaining_post_plan_framing = post_plan.clone();
             let mut terminated_with_newline = false;
@@ -139,44 +140,29 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 };
                 let delim_split = heal_delimiter_crossing(&sampled.token_piece, "\n", &post_plan)?;
 
-                // Natural `\n` / `\n\n` emitted directly at cursor (empty head before `\n`):
-                if let Some(ref split) = delim_split {
-                    if split.head_before_delimiter.is_empty() {
-                        let (consume_tid, consumed_piece) = if split.healed_double_newline
-                            && split.consumed_framing_prefix_bytes == 0 {
-                            (TOKEN_NEWLINE, "\n")
-                        } else {
-                            (sampled.token_id, sampled.token_piece.as_str())
-                        };
-                        let comp = select_competitor_token_id(
-                            &cur_top,
-                            sampled.token_id,
-                            TOKEN_NEWLINE,
-                        );
-                        plan_rows.push(CapturedPlanStepRow {
-                            step_index: step_i,
-                            is_close_boundary: true,
-                            sampled_token_id: sampled.token_id,
-                            target_token_id: TOKEN_NEWLINE,
-                            competitor_token_id: comp,
-                            top_token_ids: cur_top,
-                            token_piece: "\n".to_string(),
-                            preceding_layers: prev_layers,
-                        });
-                        let out = worker.consume_token(
-                            plan_res,
-                            PenOwner::PayloadPen,
-                            consume_tid,
-                            capture,
-                        )?;
-                        prev_layers = out.captured_layers;
-                        prev_top_ids = out.top_token_ids;
-                        remaining_post_plan_framing = split.remaining_framing_to_prefill.clone();
-                        span1_tids.push(consume_tid);
-                        consumed_text.push_str(consumed_piece);
-                        terminated_with_newline = true;
-                        break;
-                    }
+                // Whitespace-only head at a natural plan close, including a fused space and newline.
+                if let Some(split) = delim_split.as_ref().filter(|split| split.head_before_delimiter.trim().is_empty()) {
+                    let (consume_id, consumed_piece) =
+                        split.plan_token_to_consume(tokens, sampled.token_id, &sampled.token_piece)?;
+                    let comp = select_competitor_token_id(&cur_top, sampled.token_id, consume_id);
+                    plan_rows.push(CapturedPlanStepRow {
+                        step_index: step_i,
+                        is_close_boundary: true,
+                        sampled_token_id: sampled.token_id,
+                        target_token_id: consume_id,
+                        competitor_token_id: comp,
+                        top_token_ids: cur_top,
+                        token_piece: consumed_piece.to_string(),
+                        preceding_layers: prev_layers,
+                    });
+                    let out = worker.consume_token(plan_res, PenOwner::PayloadPen, consume_id, capture)?;
+                    prev_layers = out.captured_layers;
+                    prev_top_ids = out.top_token_ids;
+                    remaining_post_plan_framing = split.remaining_framing_to_prefill.clone();
+                    span1_tids.push(consume_id);
+                    consumed_text.push_str(consumed_piece);
+                    terminated_with_newline = true;
+                    break;
                 }
 
                 // Counterfactual ramble after a complete sentence (`>= 14` chars ending `.`/`。`/`!`/`?`):
@@ -210,32 +196,25 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
 
                 // Fused non-empty head + `\n` (`"text.\n"`): cursor before `"text."` was mid-sentence!
                 if let Some(split) = delim_split {
-                    consumed_text.push_str(&sampled.token_piece);
-                    let comp = select_competitor_token_id(
-                        &cur_top,
-                        sampled.token_id,
-                        sampled.token_id,
-                    );
+                    let (consume_id, consumed_piece) =
+                        split.plan_token_to_consume(tokens, sampled.token_id, &sampled.token_piece)?;
+                    consumed_text.push_str(consumed_piece);
+                    let comp = select_competitor_token_id(&cur_top, sampled.token_id, consume_id);
                     plan_rows.push(CapturedPlanStepRow {
                         step_index: step_i,
                         is_close_boundary: false,
                         sampled_token_id: sampled.token_id,
-                        target_token_id: sampled.token_id,
+                        target_token_id: consume_id,
                         competitor_token_id: comp,
                         top_token_ids: cur_top,
-                        token_piece: sampled.token_piece,
+                        token_piece: consumed_piece.to_owned(),
                         preceding_layers: prev_layers,
                     });
-                    let out = worker.consume_token(
-                        plan_res,
-                        PenOwner::PayloadPen,
-                        sampled.token_id,
-                        capture,
-                    )?;
+                    let out = worker.consume_token(plan_res, PenOwner::PayloadPen, consume_id, capture)?;
                     prev_layers = out.captured_layers;
                     prev_top_ids = out.top_token_ids;
                     remaining_post_plan_framing = split.remaining_framing_to_prefill;
-                    span1_tids.push(sampled.token_id);
+                    span1_tids.push(consume_id);
                     terminated_with_newline = true;
                     break;
                 }

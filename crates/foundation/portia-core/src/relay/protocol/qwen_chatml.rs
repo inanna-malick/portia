@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 pub struct QwenTurnGrammarSpec {
     legal_modes: LegalModeSet,
     payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-    #[serde(default, skip_serializing_if = "QwenTurnWireStyle::is_pre_think")]
-    wire_style: QwenTurnWireStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wire_style: Option<QwenTurnWireStyle>,
 }
 
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ struct QwenTurnGrammarWire {
     #[serde(deserialize_with = "read_payload_grammars")]
     payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     #[serde(default)]
-    wire_style: QwenTurnWireStyle,
+    wire_style: Option<QwenTurnWireStyle>,
 }
 
 fn read_payload_grammars<'de, D: serde::Deserializer<'de>>(
@@ -102,19 +102,21 @@ impl QwenTurnGrammarSpec {
         Ok(Self {
             legal_modes,
             payload_grammars,
-            wire_style: QwenTurnWireStyle::PreThinkWithPlan,
+            wire_style: None,
         })
     }
 
     #[must_use]
     pub const fn with_wire_style(mut self, wire_style: QwenTurnWireStyle) -> Self {
-        self.wire_style = wire_style;
+        self.wire_style = Some(wire_style);
         self
     }
 
     #[must_use]
-    pub const fn wire_style(&self) -> QwenTurnWireStyle {
-        self.wire_style
+    pub fn wire_style(&self, family: Option<&crate::ModelFamily>) -> QwenTurnWireStyle {
+        self.wire_style.unwrap_or_else(|| {
+            family.map_or_else(QwenTurnWireStyle::default, crate::ModelFamily::default_qwen_wire_style)
+        })
     }
 
     pub fn legal_mode_set(&self) -> &LegalModeSet {
@@ -130,7 +132,9 @@ impl TryFrom<QwenTurnGrammarWire> for QwenTurnGrammarSpec {
     type Error = TurnGrammarError;
 
     fn try_from(wire: QwenTurnGrammarWire) -> Result<Self, Self::Error> {
-        Ok(Self::try_new(wire.legal_modes, wire.payload_grammars)?.with_wire_style(wire.wire_style))
+        let mut spec = Self::try_new(wire.legal_modes, wire.payload_grammars)?;
+        spec.wire_style = wire.wire_style;
+        Ok(spec)
     }
 }
 
@@ -314,7 +318,9 @@ impl WireProtocol for QwenChatMlProtocol {
         family: Option<&crate::ModelFamily>,
     ) -> TurnCoalgebraStep<Self> {
         let mut relay = RelayMachine::for_qwen_turn(
-            bank_resolution, spec.wire_style, crate::bpe::QwenThinkingTokens::for_family(family),
+            bank_resolution,
+            spec.wire_style(family),
+            crate::bpe::QwenThinkingTokens::for_family(family),
         );
         relay.state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
         build_harness_prefill_step(relay, spec.clone())
