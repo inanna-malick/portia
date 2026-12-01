@@ -1756,16 +1756,7 @@ fn build_miniature_byte_level_bpe_tokenizer_json() -> String {
     tok.with_pre_tokenizer(Some(ByteLevelPreTokenizer::new(false, true, false)));
     tok.with_decoder(Some(ByteLevelDecoder::new(false, false, true)));
     tok.add_special_tokens(&[AddedToken::from("<|end_message|>", true)]);
-    let raw = tok.to_string(false).expect("tok json");
-    let mut val: serde_json::Value = serde_json::from_str(&raw).expect("parse");
-    if let Some(arr) = val["added_tokens"].as_array_mut() {
-        for item in arr {
-            if item["content"].as_str() == Some("<|end_message|>") {
-                item["id"] = serde_json::json!(200_010u32);
-            }
-        }
-    }
-    serde_json::to_string_pretty(&val).expect("pretty")
+    tok.to_string(false).expect("tok json")
 }
 
 #[tokio::test]
@@ -1792,6 +1783,7 @@ async fn hf_plain_bpe_encoder_maintains_exact_worker_kv_fold_and_rewind_parity()
         resolve_tokenizer_json_in_cache_root(&cache_root, "thinkingmachines/Inkling-2-Mini")
             .expect("resolve");
     let hf_enc = Arc::new(HfPlainBpeEncoder::from_file(&resolved).expect("hf_enc"));
+    assert!(hf_enc.encode_plain("<|end_message|>").unwrap().len() > 1);
     assert!(
         hf_enc
             .encode_plain("Thinking effort level return function")
