@@ -172,12 +172,19 @@ fn expr_visitor_catches_hallucinated_columns_inside_distinct_from_tuple_extract_
     for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
         validate_completed_sql_against_schemas_for_dialect(
             dialect,
-            "SELECT \"id\" FROM events UNION ALL TABLE events;",
+            "SELECT \"id\", created_at FROM events UNION ALL TABLE events;",
             &schemas,
         )
         .unwrap_or_else(|e| {
             panic!("unexpected error for `UNION ALL TABLE events` on {dialect}: {e}")
         });
+        let error = validate_completed_sql_against_schemas_for_dialect(
+            dialect,
+            "SELECT \"id\" FROM events UNION ALL TABLE events;",
+            &schemas,
+        )
+        .expect_err("TABLE expands both disclosed columns in a compound query");
+        assert!(error.contains("arity mismatch"), "{dialect}: {error}");
     }
 
     for dialect in SqlDialectKind::ALL {

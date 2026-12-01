@@ -241,11 +241,22 @@ fn explicit_cte_output_columns_bind_and_continue_after_a_correlated_aggregate() 
         "SELECT credit FROM alternatives WHERE tier='Express';",
     ] {
         let sql = format!("{prefix} {tail}");
-        assert!(
-            verifier.verify_string_greedy(&sql).unwrap().is_accepted(),
-            "{sql}"
-        );
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert!(verdict.is_accepted(), "{sql}: {verdict:?}");
         crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+    }
+    for (inner, valid) in [
+        ("SELECT class_id FROM tariffs WHERE day<=facts.units", true),
+        ("SELECT class_id FROM tariffs JOIN classes ON tariffs.class_id=classes.class_id WHERE tariffs.day<=facts.units", false),
+    ] {
+        let sql = format!("SELECT facts.units FROM facts WHERE facts.class_id IN ({inner});");
+        let verdict = verifier.verify_string_greedy(&sql).unwrap();
+        assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
+        assert_eq!(
+            crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+            valid,
+            "{sql}",
+        );
     }
 }
 

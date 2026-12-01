@@ -254,42 +254,38 @@ pub(super) fn emit_homonym_qualified_join_rules(
     };
 
     let open_aliases = analytical_aliases && !unique_columns.is_empty();
-    if bounded && open_aliases {
-        // Arbitrary alias spellings go to the existing binder. The physical
-        // table names have a separate native path tied to the FROM frame.
-        let typed = !matches!(partition, SelectExprColumnPartition::AllUntyped);
-        for (rule, exists, column) in [
-            (&mut join_typing.num_col_ref_rhs, qual_rules.has_qual_num, "num_column_name"),
-            (&mut join_typing.non_num_col_ref_rhs, qual_rules.has_qual_non_num || !typed, "non_num_column_name"),
-            (&mut join_typing.text_col_ref_rhs, qual_rules.has_qual_text || !typed, "text_column_name"),
-            (&mut join_typing.bool_col_ref_rhs, qual_rules.has_qual_bool, "bool_column_name"),
-        ] {
-            if exists {
-                let column = if typed { column } else { "column_name" };
-                let alternative = format!("qualifier_dot {column}");
-                *rule = Some(match rule.take() {
-                    Some(previous) => format!("{previous} | {alternative}"),
-                    None => alternative,
-                });
-            }
-        }
-    } else if open_aliases {
-        // Physical table names already have table-specific column rules. An
-        // arbitrary correlation name is resolved by the final scope binder.
-        out.push_str("JN_ALIAS_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT\njn_alias_prefix: JN_ALIAS_IDENT \".\"\n");
-        for (rule, column) in [
-            (&mut join_typing.num_col_ref_rhs, "num_column_name"),
-            (&mut join_typing.non_num_col_ref_rhs, "non_num_column_name"),
-            (&mut join_typing.text_col_ref_rhs, "text_column_name"),
-            (&mut join_typing.bool_col_ref_rhs, "bool_column_name"),
-        ] {
-            if let Some(rule) = rule {
-                let column = if matches!(partition, SelectExprColumnPartition::AllUntyped) {
-                    "column_name"
-                } else {
-                    column
-                };
-                let _ = write!(rule, " | jn_alias_prefix {column}");
+    if open_aliases {
+        let prefix = if bounded {
+            "qualifier_dot"
+        } else {
+            out.push_str("JN_ALIAS_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT\njn_alias_prefix: JN_ALIAS_IDENT \".\"\n");
+            "jn_alias_prefix"
+        };
+        // Alias-qualified names use the catalog-wide type partition. A
+        // specific table can have a text column whose bare spelling also
+        // occurs as a number, leaving no global text terminal for that name.
+        let columns = match partition {
+            SelectExprColumnPartition::AllUntyped => [None, Some("column_name"), Some("column_name"), None],
+            SelectExprColumnPartition::Typed { num_term_def, non_num_term_def, text_term_def, bool_term_def } => [
+                num_term_def.as_ref().map(|_| "num_column_name"),
+                non_num_term_def.as_ref().map(|_| "non_num_column_name"),
+                text_term_def.as_ref().map(|_| "text_column_name"),
+                bool_term_def.as_ref().map(|_| "bool_column_name"),
+            ],
+        };
+        let rules = [
+            &mut join_typing.num_col_ref_rhs,
+            &mut join_typing.non_num_col_ref_rhs,
+            &mut join_typing.text_col_ref_rhs,
+            &mut join_typing.bool_col_ref_rhs,
+        ];
+        for (rule, column) in rules.into_iter().zip(columns) {
+            if let Some(column) = column {
+                if let Some(body) = rule {
+                    let _ = write!(body, " | {prefix} {column}");
+                } else if bounded {
+                    *rule = Some(format!("{prefix} {column}"));
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
 //! An inner SELECT may refer to a visible physical relation in its own FROM or
 //! a correlated outer SELECT. The source witness and expression symbols share
 //! a concrete identity until the inner FROM completes.
-use super::super::keywords_and_idents::compile_schema_ident_terminal;
+use super::super::{keywords_and_idents::compile_schema_ident_terminal, numeric_exprs::column_homonym_key};
 use super::{CompiledReadRelationSpec, SqlDialectKind};
 use crate::schema::TableSchema;
 use std::collections::BTreeMap;
@@ -35,6 +35,24 @@ pub(super) fn emit(
             sources.push((mask, format!("pn_from_{mask}")));
         }
     }
+    // Keep the declaring relations for each spelling. Lookup in an inner
+    // SELECT resolves one local owner before considering any outer owner.
+    let mut owners = BTreeMap::<&str, u8>::new();
+    let mut spellings = BTreeMap::<&str, u8>::new();
+    for (i, relation) in relations.iter().enumerate() {
+        for key in &relation.col_keys {
+            *owners.entry(key).or_default() |= 1 << i;
+        }
+        for col in &schemas[relation.schema_idx].columns {
+            *spellings.entry(col.name.trim()).or_default() |= 1 << i;
+        }
+    }
+    let shadowed: Vec<_> = spellings.into_iter()
+        .filter_map(|(name, exact)| {
+            let mask = *owners.get(column_homonym_key(name, dialect).as_str())?;
+            (mask.count_ones() > 1).then_some((name, exact, mask))
+        })
+        .collect();
     for outer in 0..limit {
         let mut scalar = Vec::new();
         let mut exists = Vec::new();
@@ -56,6 +74,7 @@ pub(super) fn emit(
                 cte.push(format!("( nested_field_{visible} | nested_scalar_item_{visible} OUTPUT_ALIAS ) {tail}"));
             }
         }
+        append_shadowed_projections(out, &mut scalar, outer, &sources, &shadowed, dialect);
         if !cte.is_empty() {
             let _ = writeln!(out, "nested_cte: K_SELECT SELECT_MODIFIER? ( {} )", cte.join(" | "));
         }
@@ -70,6 +89,45 @@ pub(super) fn emit(
                 "nested_exists_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
                 exists.join(" | ")
             );
+        }
+    }
+}
+
+// The ordinary visibility rules already cover unique bare and qualified
+// columns. Add only the bare names that the visible union considers ambiguous
+// and the inner FROM resolves. Share a production when several names have the
+// same source witnesses, retaining the full visible frame for their predicate.
+fn append_shadowed_projections(
+    out: &mut String,
+    scalar: &mut Vec<String>,
+    outer: u8,
+    sources: &[(u8, String)],
+    columns: &[(&str, u8, u8)],
+    dialect: SqlDialectKind,
+) {
+    let mut groups = BTreeMap::<BTreeMap<u8, Vec<&str>>, Vec<&str>>::new();
+    for &(name, exact, owners) in columns {
+        let mut frames = BTreeMap::new();
+        for (inner, source) in sources {
+            if inner & exact != 0
+                && (inner & owners).count_ones() == 1
+                && outer & owners & !inner != 0
+            {
+                frames.entry(outer | inner).or_insert_with(Vec::new).push(source.as_str());
+            }
+        }
+        if !frames.is_empty() {
+            groups.entry(frames).or_default().push(name);
+        }
+    }
+    for (i, (frames, names)) in groups.into_iter().enumerate() {
+        let term = format!("NESTED_LOCAL_{outer}_{i}");
+        if let Some(def) = compile_schema_ident_terminal(names, &term, dialect) {
+            let _ = writeln!(out, "{def}");
+            let tails: Vec<_> = frames.into_iter()
+                .map(|(visible, sources)| format!("( {} ) nested_tail_{visible}", sources.join(" | ")))
+                .collect();
+            scalar.push(format!("{term} col_alias_opt K_FROM ( {} )", tails.join(" | ")));
         }
     }
 }
