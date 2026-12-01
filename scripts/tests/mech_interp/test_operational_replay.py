@@ -165,6 +165,8 @@ class OperationalReplayTests(unittest.TestCase):
         self.assertEqual((english['positive_rows_checked'], english['localized_negative_openers_checked']), (1, 0))
         self.assertEqual(english['interior_act_max'], 0.)
         slots['starter_token_id'] = 760
+        with self.assertRaisesRegex(ValueError, 'missing its recorded capture row token'):
+            measure()
         meta['capture_row_token_ids'] = [1, 1, 760, 2]
         self.assertEqual(measure()['positive_rows_checked'], 1)
         meta['capture_row_token_ids'][2] = 100
