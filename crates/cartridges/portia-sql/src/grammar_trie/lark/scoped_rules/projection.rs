@@ -43,9 +43,25 @@ struct Ladders<'a> {
     /// Calling a parametrized rule with a new relation requires two operations:
     /// clear the old relation and install the new one without changing the column.
     binders: BTreeMap<(&'a str, u16), usize>,
+    setters: BTreeMap<(String, String, bool), usize>,
 }
 
 impl<'a> Ladders<'a> {
+    /// A changed parameter may not target a recursive Lark placeholder;
+    /// the upstream shortcut optimizer only forwards identity parameters.
+    /// A private second symbol is called only from its own entry rule.
+    fn call(&mut self, target: String, argument: String, inherited: bool) -> String {
+        let next = self.setters.len();
+        let id = self
+            .setters
+            .entry((target, argument, inherited))
+            .or_insert(next);
+        if inherited {
+            format!("projection_set_{id}::_")
+        } else {
+            format!("projection_set_{id}")
+        }
+    }
     fn body(&mut self, body: &str, source: Option<Stage<'_>>) -> Option<String> {
         let mut output = String::with_capacity(body.len());
         let mut consumed = 0;
@@ -68,13 +84,19 @@ impl<'a> Ladders<'a> {
             let replacement = if let Some(target) = target {
                 let family = target.family;
                 match (source, parameter) {
-                    (None, None) => {
-                        format!("projection_{family}::{}", u32::from(target.position) << 16)
-                    }
+                    (None, None) => self.call(
+                        format!("projection_{family}"),
+                        (u32::from(target.position) << 16).to_string(),
+                        false,
+                    ),
                     (Some(current), None | Some("_"))
                         if current.position.checked_add(1) == Some(target.position) =>
                     {
-                        format!("projection_{family}::incr({POSITION})")
+                        self.call(
+                            format!("projection_{family}"),
+                            format!("incr({POSITION})"),
+                            true,
+                        )
                     }
                     (Some(current), Some("_")) if target.position == current.position => {
                         format!("projection_{family}::_")
@@ -86,7 +108,8 @@ impl<'a> Ladders<'a> {
                         };
                         let next = self.binders.len();
                         let id = self.binders.entry((family, scope)).or_insert(next);
-                        format!("projection_bind_{id}::bit_and({POSITION_MASK})")
+                        let target = format!("projection_bind_{id}");
+                        self.call(target, format!("bit_and({POSITION_MASK})"), true)
                     }
                     _ => {
                         supported = false;
@@ -94,7 +117,7 @@ impl<'a> Ladders<'a> {
                     }
                 }
             } else if source.is_some() && parameter == Some("_") {
-                format!("{word}::bit_and({})", u16::MAX)
+                self.call(word.to_owned(), format!("bit_and({})", u16::MAX), true)
             } else if source.is_some()
                 && word == "_"
                 && after_word.trim_start().starts_with(',')
@@ -135,6 +158,7 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
     let mut ladders = Ladders {
         stages,
         binders: BTreeMap::new(),
+        setters: BTreeMap::new(),
     };
     let mut groups: BTreeMap<&str, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
     let mut out = String::with_capacity(grammar.len());
@@ -155,12 +179,20 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
                 return grammar;
             };
             if let Some(s) = current {
-                groups
-                    .entry(s.family)
-                    .or_default()
-                    .entry(rhs)
-                    .or_default()
-                    .push(s.position.into());
+                let alternatives = groups.entry(s.family).or_default();
+                let position = usize::from(s.position);
+                // The capped projection ends with the same FROM rule at every column.
+                // At earlier columns it follows a comma continuation as the final
+                // top-level arm. A single trailing symbol is outside every EBNF group.
+                if let Some((continuation, exit)) = rhs.rsplit_once(" | ").filter(|(_, exit)| {
+                    !exit.is_empty() && exit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }) {
+                    for arm in [continuation, exit] {
+                        alternatives.entry(arm.to_owned()).or_default().push(position);
+                    }
+                } else {
+                    alternatives.entry(rhs).or_default().push(position);
+                }
             } else {
                 let _ = writeln!(out, "{name}{params}: {rhs}");
             }
@@ -172,6 +204,7 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
         let _ = write!(out, "projection_{family}::_: ");
         for (index, (rhs, mut positions)) in productions.into_iter().enumerate() {
             positions.sort_unstable();
+            positions.dedup();
             let guard = condition_on(POSITION, &positions);
             if index > 0 {
                 out.push_str(" | ");
@@ -180,8 +213,24 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
         }
         out.push('\n');
     }
-    for ((family, scope), id) in ladders.binders {
-        let _ = writeln!(out, "projection_bind_{id}::_: projection_{family}::bit_or({scope}) %if le(_, 0xffffffffffffffff)");
+    for ((family, scope), id) in std::mem::take(&mut ladders.binders) {
+        let call = ladders.call(
+            format!("projection_{family}"),
+            format!("bit_or({scope})"),
+            true,
+        );
+        let _ = writeln!(
+            out,
+            "projection_bind_{id}::_: {call} %if le(_, 0xffffffffffffffff)"
+        );
+    }
+    for ((target, arg, inherited), id) in ladders.setters {
+        let (param, guard) = if inherited {
+            ("::_", " %if le(_, 0xffffffffffffffff)")
+        } else {
+            ("", "")
+        };
+        let _ = writeln!(out, "projection_set_{id}{param}: projection_apply_{id}::{arg}{guard}\nprojection_apply_{id}::_: {target}::_ %if le(_, 0xffffffffffffffff)");
     }
     out
 }

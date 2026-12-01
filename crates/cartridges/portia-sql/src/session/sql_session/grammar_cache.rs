@@ -7,7 +7,7 @@ use crate::{
 use anyhow::Result;
 use portia_core::{GrammarCartridgeSpec, Mode};
 use sha2::{Digest, Sha256};
-use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// Four recent turn states, with at most one successful specialization per legal mode.
 const MAX_TURNS: usize = 4;
@@ -35,7 +35,18 @@ struct TurnKey {
 #[derive(Default)]
 pub(super) struct SessionGrammarCache {
     disclosed: Option<(Vec<TableSchema>, [u8; 32])>,
-    turns: VecDeque<(TurnKey, BTreeMap<Mode, GrammarCartridgeSpec>)>,
+    turns: VecDeque<CachedTurn>,
+}
+
+struct CachedTurn {
+    key: TurnKey,
+    read: Option<CachedRead>,
+    specs: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+struct CachedRead {
+    scope: crate::grammar_trie::EpochReadScope,
+    grammar: GrammarCartridgeSpec,
 }
 
 impl SessionGrammarCache {
@@ -86,35 +97,66 @@ impl SessionGrammarCache {
             pending: pending_write_targets.to_vec(),
             rejected: rejected_epoch_writes.to_vec(),
         };
-        let index = if let Some(index) = self.turns.iter().position(|(k, _)| *k == key) {
+        let index = if let Some(index) = self.turns.iter().position(|turn| turn.key == key) {
             index
         } else {
             if self.turns.len() == MAX_TURNS {
                 self.turns.pop_back();
             }
-            self.turns.push_front((key, BTreeMap::new()));
+            self.turns.push_front(CachedTurn {
+                key,
+                read: None,
+                specs: BTreeMap::new(),
+            });
             0
         };
         self.turns.make_contiguous()[..=index].rotate_right(1);
         Ok(TurnGrammars {
             cart,
-            specs: &mut self.turns[0].1,
+            turns: &mut self.turns,
         })
     }
 }
 
 pub(super) struct TurnGrammars<'cache, 'state> {
     cart: &'state EpistemicSqlGrammarCartridge<'state>,
-    specs: &'cache mut BTreeMap<Mode, GrammarCartridgeSpec>,
+    turns: &'cache mut VecDeque<CachedTurn>,
 }
 
 impl TurnGrammars<'_, '_> {
     pub(super) fn spec(&mut self, mode: Mode) -> Result<GrammarCartridgeSpec> {
-        let spec = match self.specs.entry(mode) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(compile_epistemic_span_grammar(self.cart, mode)?),
-        };
-        Ok(spec.clone())
+        if mode == Mode::Read {
+            if let Some(read) = &self.turns[0].read {
+                return Ok(read.grammar.clone());
+            }
+            // Consent and saturation still apply to the active turn when the
+            // catalog and its effective grammar restrictions match a prior turn.
+            let scope = self.cart.read_grammar_scope()?;
+            let key = &self.turns[0].key;
+            let previous = self
+                .turns
+                .iter()
+                .skip(1)
+                .filter(|turn| turn.key.dialect == key.dialect && turn.key.catalog == key.catalog)
+                .filter_map(|turn| turn.read.as_ref())
+                .find(|read| read.scope == scope);
+            let grammar = previous.map_or_else(
+                || self.cart.compile_scoped_read(&scope),
+                |read| read.grammar.clone(),
+            );
+            self.turns[0].read = Some(CachedRead {
+                scope,
+                grammar: grammar.clone(),
+            });
+            return Ok(grammar);
+        }
+        let grammars = &mut self.turns[0].specs;
+        if let Some(spec) = grammars.get(&mode) {
+            return Ok(spec.clone());
+        }
+        let grammar = compile_epistemic_span_grammar(self.cart, mode)?;
+        grammars.insert(mode, grammar.clone());
+        Ok(grammar)
     }
 }
 
@@ -175,6 +217,21 @@ mod tests {
             assert_eq!(&cache.at(cart)?.spec(Mode::Read)?, before);
             Ok(())
         })??;
+        let read =
+            driver.execute_turn(Mode::Read, "SELECT name FROM accounts;", |_| unreachable!());
+        assert!(read.ok);
+        let after_scalar = driver.payload_grammar_spec(Mode::Read)?;
+        let (
+            GrammarCartridgeSpec::LarkGrammar(first),
+            GrammarCartridgeSpec::LarkGrammar(after_scalar),
+        ) = (&before, &after_scalar)
+        else {
+            panic!("expected Lark");
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(first, after_scalar),
+            "a scalar read leaves the SELECT wildcard fence unchanged"
+        );
         let read = driver.execute_turn(Mode::Read, "SELECT * FROM accounts;", |_| unreachable!());
         assert!(read.ok);
         let after = driver.payload_grammar_spec(Mode::Read)?;

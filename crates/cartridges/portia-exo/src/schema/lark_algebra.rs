@@ -69,8 +69,8 @@ pub struct UnorderedJsonObjectLark {
 
 impl UnorderedJsonObjectLark {
     #[must_use]
-    pub fn to_grammar_cartridge_spec(&self) -> GrammarCartridgeSpec {
-        GrammarCartridgeSpec::lark(self.lark_source.clone())
+    pub fn into_grammar_cartridge_spec(self) -> GrammarCartridgeSpec {
+        GrammarCartridgeSpec::lark(self.lark_source)
     }
 }
 
@@ -155,8 +155,8 @@ pub struct FoldFluentLark {
 
 impl FoldFluentLark {
     #[must_use]
-    pub fn to_grammar_cartridge_spec(&self) -> GrammarCartridgeSpec {
-        GrammarCartridgeSpec::lark(self.lark_source.clone())
+    pub fn into_grammar_cartridge_spec(self) -> GrammarCartridgeSpec {
+        GrammarCartridgeSpec::lark(self.lark_source)
     }
 }
 

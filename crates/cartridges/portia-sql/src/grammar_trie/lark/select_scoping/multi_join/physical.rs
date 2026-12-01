@@ -6,40 +6,70 @@ mod projection;
 
 use super::super::{
     expr_family::emit_full_scoped_select_exprs,
-    mealy_heads::{emit_from_tails_ord_and_core, emit_single_head_mealy_select},
+    mealy_heads::{emit_capped_projection, emit_from_tails_ord_and_core},
     AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, PhysicalScope,
-    ScopedColumnTyping,
+    ScopedColumnTyping, MAX_SCOPED_QUALIFIER_RELATIONS,
 };
 use crate::{schema::TableSchema, SqlDialectKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+// Native Lark parameters reserve one bit per relation for physical qualifiers
+// and one per relation for self-FK aliases. USING keys occupy the remaining bits.
+const USING_OFFSET: usize = 2 * MAX_SCOPED_QUALIFIER_RELATIONS;
+const MAX_USING_KEYS: usize = u64::BITS as usize - USING_OFFSET;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct TableIdx(u8);
+
+impl TableIdx {
+    fn new(index: usize) -> Self {
+        assert!(
+            index < MAX_SCOPED_QUALIFIER_RELATIONS,
+            "physical JOIN table index {index} out of range"
+        );
+        Self(index as u8)
+    }
+
+    fn mask(self) -> u8 {
+        1 << self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Frame {
     pub tables: u8,
-    self_table: u8,
-    pub merged: u32,
+    self_table: Option<TableIdx>,
+    pub merged: u64,
 }
 
 impl Frame {
     fn count(self) -> u32 {
-        self.tables.count_ones() + u32::from(self.self_table != 0)
+        self.tables.count_ones() + u32::from(self.self_table.is_some())
+    }
+
+    fn self_mask(self) -> u8 {
+        self.self_table.map_or(0, TableIdx::mask)
+    }
+
+    fn visible_tables(self) -> u8 {
+        self.tables & !self.self_mask()
     }
 
     pub(super) fn suffix(self) -> String {
-        format!("{}_{}_{}", self.tables, self.merged, self.self_table)
+        format!("{}_{}_{}", self.tables, self.merged, self.self_mask())
     }
 }
 
 struct UsingEdge<'a> {
     endpoints: u8,
-    keys: u32,
+    keys: u64,
     clause: &'a str,
 }
 
 pub(super) struct Sources<'a> {
     pub frames: BTreeMap<Frame, Vec<String>>,
-    pub keys: BTreeMap<&'a str, u32>,
+    pub keys: BTreeMap<&'a str, u64>,
 }
 
 impl<'a> Sources<'a> {
@@ -50,28 +80,40 @@ impl<'a> Sources<'a> {
         dialect: SqlDialectKind,
     ) -> Self {
         let mut keys = BTreeMap::new();
-        fn register<'a>(keys: &mut BTreeMap<&'a str, u32>, cols: &'a BTreeSet<String>) -> u32 {
-            cols.iter().fold(0, |set, col| {
-                let bit = 1_u32 << keys.len();
-                set | *keys.entry(col.as_str()).or_insert(bit)
-            })
-        }
+        // Discovery currently contributes at most eight two-key groups plus
+        // two all-schema keys. If that grows beyond the native word, omit only
+        // the entire unrepresentable USING clause. Never publish a partial key
+        // set or spend slots on an omitted group.
         let mut edges = Vec::new();
-        for pair in pairs {
-            edges.push(UsingEdge {
-                endpoints: (1 << pair.i) | (1 << pair.j),
-                keys: register(&mut keys, &pair.col_keys),
-                clause: &pair.using_clause,
+        let mut register = |endpoints, cols: &'a BTreeSet<String>, clause: &'a str| {
+            let new_keys = cols
+                .iter()
+                .filter(|col| !keys.contains_key(col.as_str()))
+                .count();
+            if new_keys > MAX_USING_KEYS - keys.len() {
+                return;
+            }
+            let bits = cols.iter().fold(0, |set, col| {
+                let index = keys.len();
+                set | *keys.entry(col.as_str()).or_insert_with(|| 1_u64 << index)
             });
+            edges.push(UsingEdge {
+                endpoints,
+                keys: bits,
+                clause,
+            });
+        };
+        for pair in pairs {
+            register(
+                (1 << pair.i) | (1 << pair.j),
+                &pair.col_keys,
+                &pair.using_clause,
+            );
         }
         if let Some(AllSchemasUsing::TypedShared(all)) = shared {
-            edges.push(UsingEdge {
-                endpoints: (1 << relations.len()) - 1,
-                keys: register(&mut keys, &all.col_keys),
-                clause: &all.using_clause,
-            });
+            register((1 << relations.len()) - 1, &all.col_keys, &all.using_clause);
         }
-        let memberships: Vec<u32> = relations
+        let memberships: Vec<u64> = relations
             .iter()
             .map(|relation| {
                 keys.iter().fold(0, |mask, (name, bit)| {
@@ -85,19 +127,20 @@ impl<'a> Sources<'a> {
             .collect();
         let mut frames = BTreeMap::new();
         for (idx, rel) in relations.iter().enumerate() {
+            let table = TableIdx::new(idx);
             frames.insert(
                 Frame {
-                    tables: 1 << idx,
+                    tables: table.mask(),
                     merged: 0,
-                    self_table: 0,
+                    self_table: None,
                 },
                 vec![rel.tbl_term_name.clone()],
             );
             if rel.has_self_fk {
                 let frame = Frame {
-                    tables: 1 << idx,
+                    tables: table.mask(),
                     merged: 0,
-                    self_table: 1 << idx,
+                    self_table: Some(table),
                 };
                 let (a, b) = self_aliases(dialect);
                 let t = &rel.tbl_term_name;
@@ -118,16 +161,16 @@ impl<'a> Sources<'a> {
                 .filter(|f| f.count() == count)
                 .collect();
             for prev in prefixes {
-                let mut seen = 0_u32;
-                let mut ambiguous = 0_u32;
+                let mut seen = 0_u64;
+                let mut ambiguous = 0_u64;
                 for (idx, &columns) in memberships.iter().enumerate() {
                     if prev.tables & (1 << idx) != 0 {
                         ambiguous |= seen & columns;
                         seen |= columns;
                     }
                 }
-                if prev.self_table != 0 {
-                    ambiguous |= memberships[prev.self_table.trailing_zeros() as usize];
+                if let Some(table) = prev.self_table {
+                    ambiguous |= memberships[usize::from(table.0)];
                 }
                 ambiguous &= !prev.merged;
                 for (idx, relation) in relations.iter().enumerate() {
@@ -181,7 +224,7 @@ impl<'a> Sources<'a> {
         for (frame, branches) in &self.frames {
             let symbol = format!("pn_src_{}", frame.suffix());
             let _ = writeln!(out, "{symbol}: {}", branches.join(" | "));
-            if frame.self_table != 0 || frame.tables.count_ones() < 2 {
+            if frame.self_table.is_some() || frame.tables.count_ones() < 2 {
                 continue;
             }
             if !relations.iter().any(|r| r.allowed_single)
@@ -218,121 +261,186 @@ impl Sources<'_> {
     ) {
         self.emit(out, relations);
         let operands = projection::operands(self, schemas, relations, terminals, dialect);
-        if relations.len() <= 2 {
-            let scopes: Vec<_> = self
-                .frames
-                .keys()
-                .copied()
-                .filter(|f| f.count() >= 2)
-                .map(|frame| {
-                    let field = |slot: usize| {
-                        let arms: Vec<_> = operands
-                            .iter()
-                            .filter(|op| op.visible_in(frame))
-                            .filter_map(|op| op.column(slot))
-                            .collect();
-                        (!arms.is_empty()).then(|| arms.join(" | "))
-                    };
-                    let typing = ScopedColumnTyping {
-                        dialect,
-                        physical_scope: (frame.tables != frame.self_table)
-                            .then_some(PhysicalScope::Visible(frame.tables & !frame.self_table)),
-                        num_col_ref_rhs: field(0),
-                        non_num_col_ref_rhs: field(1),
-                        text_col_ref_rhs: field(2),
-                        bool_col_ref_rhs: field(3),
-                    };
-                    (frame, typing)
-                })
-                .collect();
-            self.emit_two_relation_heads(out, &scopes, relations, dialect, analytical);
-        } else {
-            let scopes: Vec<_> = self
-                .frames
-                .keys()
-                .copied()
-                .filter(|f| f.count() >= 2)
-                .collect();
-            emit_post(out, &scopes, &operands, dialect);
-            projection::emit(out, self, &operands, relations, dialect);
+        let shared_post = relations.len() > 2;
+        let frames: Vec<_> = self
+            .frames
+            .keys()
+            .copied()
+            .filter(|f| f.count() >= 2)
+            .collect();
+        if shared_post {
+            emit_post(out, &frames, &operands, dialect);
         }
+        let scopes: Vec<_> = frames
+            .into_iter()
+            .map(|frame| {
+                let field = |kind: usize| {
+                    let arms: Vec<_> = operands
+                        .iter()
+                        .filter(|op| op.visible_in(frame))
+                        .filter_map(|op| op.column(kind))
+                        .collect();
+                    (!arms.is_empty()).then(|| arms.join(" | "))
+                };
+                let typing = ScopedColumnTyping {
+                    dialect,
+                    physical_scope: (frame.visible_tables() != 0)
+                        .then_some(PhysicalScope::Visible(frame.visible_tables())),
+                    num_col_ref_rhs: field(0),
+                    non_num_col_ref_rhs: field(1),
+                    text_col_ref_rhs: field(2),
+                    bool_col_ref_rhs: field(3),
+                };
+                let generic = if shared_post {
+                    projection::generic_column(&operands, frame)
+                } else {
+                    None
+                };
+                (frame, typing, generic)
+            })
+            .collect();
+        self.emit_heads(out, &scopes, relations, dialect, analytical, shared_post);
     }
 
-    fn emit_two_relation_heads(
+    fn emit_heads(
         &self,
         out: &mut String,
-        scopes: &[(Frame, ScopedColumnTyping)],
+        scopes: &[(Frame, ScopedColumnTyping, Option<String>)],
         relations: &[CompiledReadRelationSpec],
         dialect: SqlDialectKind,
         analytical: bool,
+        shared_post: bool,
     ) {
+        let mut starts = projection::first::Starts::default();
         let mut ordered = Vec::new();
         let mut core = Vec::new();
-        for (frame, typing) in scopes {
+        let mut cte = Vec::new();
+        for (frame, typing, generic) in scopes {
+            let begin = out.len();
             let suffix = frame.suffix();
             let prefix = format!("pn_{suffix}_");
             let scalar = format!("{prefix}sc_");
             let mut tables: Vec<_> = relations
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| frame.tables & !frame.self_table & (1 << i) != 0)
+                .filter(|(i, _)| frame.visible_tables() & (1 << i) != 0)
                 .map(|(_, r)| r.tbl_term_name.as_str())
                 .collect();
-            if frame.self_table != 0 {
+            if frame.self_table.is_some() {
                 let (a, b) = self_aliases(dialect);
                 tables.extend([a, b]);
             }
             let wildcard = format!(r#"( {} ) "." "*""#, tables.join(" | "));
-            emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
-            let _ = writeln!(out, "pn_pred_{suffix}: {scalar}expr");
+            if shared_post {
+                projection::fields(out, &prefix, &scalar, typing, &wildcard, generic.as_deref());
+            } else {
+                emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
+            }
+            if !shared_post {
+                let _ = writeln!(out, "pn_pred_{suffix}: {scalar}expr");
+            }
             if !frame.eligible(relations) {
                 continue;
             }
-            emit_from_tails_ord_and_core(
-                out,
-                &prefix,
-                Some(&format!("pn_src_{suffix}")),
-                &format!("{scalar}expr"),
-                &format!("{scalar}proj_expr"),
-                &format!("{prefix}having_expr"),
-                &format!("{prefix}agg_having_expr"),
-                &format!("{scalar}ordering_term"),
-                &format!("{prefix}agg_ordering_term"),
-                &format!("{prefix}ordering_term"),
-                false,
-            );
-            if analytical {
-                let calc = format!("{prefix}group_calc");
-                super::super::analytical::emit_grouped_calculation(
+            if shared_post {
+                for ending in ["core", "ord"] {
+                    for kind in ["sc", "agg", "grp"] {
+                        let after = format!("{prefix}after_{kind}_{ending}");
+                        bind_constant(
+                            out,
+                            &after,
+                            &format!("pne_f_{kind}_{ending}"),
+                            frame.requirements(),
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{prefix}f_{kind}_{ending}: K_FROM pn_src_{suffix} {after}"
+                        );
+                    }
+                }
+            } else {
+                emit_from_tails_ord_and_core(
                     out,
-                    &calc,
                     &prefix,
-                    &format!("{prefix}f_grp_core"),
+                    Some(&format!("pn_src_{suffix}")),
+                    &format!("{scalar}expr"),
+                    &format!("{scalar}proj_expr"),
+                    &format!("{prefix}having_expr"),
+                    &format!("{prefix}agg_having_expr"),
+                    &format!("{scalar}ordering_term"),
+                    &format!("{prefix}agg_ordering_term"),
+                    &format!("{prefix}ordering_term"),
+                    false,
                 );
-                core.push(format!("{calc}_stmt"));
-                let _ = writeln!(
-                    out,
-                    "{calc}_ordered: K_SELECT SELECT_MODIFIER? {calc}_proj_1 {prefix}f_grp_ord"
-                );
-                ordered.push(format!("{calc}_ordered"));
             }
+            let grouped_field = analytical.then(|| {
+                let calc = format!("{prefix}group_calc");
+                super::super::analytical::emit_grouped_field(out, &calc, &prefix);
+                format!("{calc}_mark")
+            });
             for (ending, heads) in [("core", &mut core), ("ord", &mut ordered)] {
                 let head = format!("{prefix}{ending}");
-                emit_single_head_mealy_select(
+                let fields = [
+                    format!("{scalar}res_col"),
+                    format!("{prefix}agg_res_col"),
+                    format!("{prefix}res_col"),
+                ];
+                let tails = ["sc", "agg", "grp"].map(|kind| format!("{prefix}f_{kind}_{ending}"));
+                emit_capped_projection(
                     out,
                     &head,
                     &format!("{head}_"),
-                    &format!("{scalar}res_col"),
-                    &format!("{prefix}agg_res_col"),
-                    &format!("{prefix}res_col"),
-                    &format!("{prefix}f_sc_{ending}"),
-                    &format!("{prefix}f_agg_{ending}"),
-                    &format!("{prefix}f_grp_{ending}"),
+                    super::super::MAX_SELECT_PROJECTION_COLS,
+                    fields.each_ref().map(String::as_str),
+                    tails.each_ref().map(String::as_str),
+                    grouped_field.as_deref(),
                 );
                 heads.push(head);
             }
+            if analytical {
+                // Computed CTE fields need an exported name unless the WITH
+                // declaration supplies its own column list. The scalar,
+                // aggregate and mixed states retain their usual GROUP rules.
+                let head = format!("{prefix}cte");
+                let scalar_field = format!("{head}_scalar");
+                let aggregate_field = format!("{head}_aggregate");
+                let any_field = format!("{head}_any");
+                let mut direct =
+                    if typing.num_col_ref_rhs.is_some() || typing.non_num_col_ref_rhs.is_some() {
+                        format!("{scalar}col_ref | ")
+                    } else {
+                        String::new()
+                    };
+                if typing.bool_col_ref_rhs.is_some() {
+                    let _ = write!(direct, "{scalar}bool_col_ref | ");
+                }
+                let _ = writeln!(out, "{scalar_field}: {direct}{scalar}select_value OUTPUT_ALIAS\n{aggregate_field}: {prefix}agg_proj_expr OUTPUT_ALIAS\n{any_field}: {scalar_field} | {aggregate_field}");
+                let group_field = format!("{prefix}group_calc_calc OUTPUT_ALIAS");
+                let tails = ["sc", "agg", "grp"].map(|kind| format!("{prefix}f_{kind}_ord"));
+                emit_capped_projection(
+                    out,
+                    &head,
+                    &format!("{head}_"),
+                    super::super::MAX_SELECT_PROJECTION_COLS,
+                    [&scalar_field, &aggregate_field, &any_field],
+                    tails.each_ref().map(String::as_str),
+                    Some(&group_field),
+                );
+                cte.push(head);
+            }
+            if shared_post {
+                let suspended = starts.include(&prefix, &out[begin..], analytical);
+                out.push_str(&suspended);
+            }
         }
-        for (name, heads) in [("pn_ordered", ordered), ("pn_core", core)] {
+        if shared_post {
+            starts.emit(out);
+            return;
+        }
+        for (name, heads) in [("pn_ordered", ordered), ("pn_core", core), ("pn_cte", cte)] {
+            if heads.is_empty() {
+                continue;
+            }
             let _ = writeln!(out, "{name}: {}", heads.join(" | "));
         }
     }
@@ -348,9 +456,9 @@ impl Frame {
     }
 
     fn requirements(self) -> u64 {
-        u64::from(self.tables & !self.self_table)
-            | (u64::from(self.self_table) << 6)
-            | (u64::from(self.merged) << 12)
+        u64::from(self.visible_tables())
+            | (u64::from(self.self_mask()) << MAX_SCOPED_QUALIFIER_RELATIONS)
+            | (self.merged << USING_OFFSET)
     }
 }
 
@@ -364,7 +472,7 @@ fn bind_constant(out: &mut String, name: &str, target: &str, value: u64) {
     // all edges to a recursively pending shared rule therefore forward '_'.
     let _ = writeln!(
         out,
-        "{name}: {name}_bind::{value}\n{name}_bind::_: {target}::_ %if le(_, 0xffffffffffffffff)"
+        "{name}: {name}_bind::{value:#x}\n{name}_bind::_: {target}::_ %if le(_, 0xffffffffffffffff)"
     );
 }
 
@@ -394,7 +502,7 @@ fn emit_post(
     };
     let visible: BTreeSet<_> = scopes
         .iter()
-        .map(|f| f.tables & !f.self_table)
+        .map(|f| f.visible_tables())
         .filter(|m| *m != 0)
         .collect();
     for kind in ["exists", "scalar"] {
@@ -480,5 +588,145 @@ fn emit_post(
         let id = frame.requirements();
         let suffix = frame.suffix();
         bind_constant(out, &format!("pn_pred_{suffix}"), "pne_sc_expr", id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::epoch_anti_replay::{compile_read_relation_specs, EpochReadScope};
+    use super::*;
+    use crate::schema::{ColumnConstraint, ColumnSchema};
+    use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+    #[test]
+    fn physical_self_table_index_survives_the_first_and_last_catalog_slots() {
+        let schemas: Vec<_> = (0..MAX_SCOPED_QUALIFIER_RELATIONS)
+            .map(|i| TableSchema::new(format!("rel{i}"), vec![]))
+            .collect();
+        let refs: Vec<_> = schemas.iter().collect();
+        let dialect = SqlDialectKind::Sqlite;
+        let (mut relations, _) = compile_read_relation_specs(
+            &mut String::new(),
+            &mut Vec::new(),
+            &refs,
+            dialect,
+            true,
+            &EpochReadScope::default(),
+        );
+        for i in [0, 5] {
+            relations[i].has_self_fk = true;
+        }
+        let sources = Sources::build(&relations, &[], None, dialect);
+        for (i, other) in [(0, 5), (5, 0)] {
+            let self_table = Some(TableIdx::new(i));
+            let self_only = Frame {
+                tables: 1 << i,
+                self_table,
+                merged: 0,
+            };
+            let joined = Frame {
+                tables: (1 << i) | (1 << other),
+                ..self_only
+            };
+            let unaliased = Frame {
+                self_table: None,
+                ..joined
+            };
+            for frame in [self_only, joined, unaliased] {
+                assert!(sources.frames.contains_key(&frame));
+            }
+            assert_eq!(self_only.count(), 2);
+            assert_eq!(joined.count(), 3);
+            assert_eq!(unaliased.count(), 2);
+            assert_eq!(self_only.requirements(), 1 << (i + 6));
+            assert_eq!(joined.requirements(), (1 << (i + 6)) | (1 << other));
+            assert_eq!(unaliased.requirements(), (1 << i) | (1 << other));
+        }
+    }
+
+    #[test]
+    fn physical_using_keys_keep_native_guards_distinct_at_capacity() {
+        // Public discovery cannot reach 32 distinct keys. Inject discovered
+        // pairs at its output boundary and run the actual frame and operand lowerers.
+        let schemas = ["lhs", "rhs"].map(|name| {
+            let columns = (0..54)
+                .map(|i| ColumnSchema::new(format!("k{i}"), "INTEGER", ColumnConstraint::NotNull))
+                .collect();
+            TableSchema::new(name, columns)
+        });
+        let refs = schemas.each_ref();
+        let dialect = SqlDialectKind::Sqlite;
+        let mut terminals = Vec::new();
+        let (relations, _) = compile_read_relation_specs(
+            &mut String::new(),
+            &mut terminals,
+            &refs,
+            dialect,
+            true,
+            &EpochReadScope::default(),
+        );
+        let pair = |indices: &[usize]| {
+            let names: Vec<_> = indices.iter().map(|index| format!("k{index}")).collect();
+            DiscoveredUsingPair {
+                i: 0,
+                j: 1,
+                group_idx: 0,
+                cols: Vec::new(),
+                col_keys: names.iter().cloned().collect(),
+                using_clause: format!(r#""USING ({})""#, names.join(",")),
+            }
+        };
+        let mut pairs: Vec<_> = (0..32).map(|i| pair(&[i])).collect();
+        pairs.push(pair(&[0])); // Known key when the old u32 was already full.
+        pairs.extend((32..51).map(|i| pair(&[i])));
+        pairs.push(pair(&[51, 52])); // Both must fit or neither is registered.
+        pairs.push(pair(&[53])); // Last free key: bit 63 of the native parameter.
+        pairs.push(pair(&[0, 52])); // Must not silently project as only k0.
+        pairs.push(pair(&[0, 53])); // Both known, even at capacity.
+        let sources = Sources::build(&relations, &pairs, None, dialect);
+        assert_eq!(sources.keys.len(), 52);
+        assert!(!sources.keys.contains_key("k51"));
+        assert!(!sources.keys.contains_key("k52"));
+        assert_eq!(sources.keys["k53"] << USING_OFFSET, 1 << 63);
+
+        let operands = projection::operands(&sources, &refs, &relations, &mut terminals, dialect);
+        let arms: Vec<_> = operands.iter().filter_map(|op| op.post_arm(0)).collect();
+        let mut grammar = String::new();
+        sources.emit(&mut grammar, &relations);
+        let mut tails = Vec::new();
+        for frame in sources.frames.keys().filter(|frame| frame.count() == 2) {
+            let suffix = frame.suffix();
+            let _ = writeln!(grammar, "pn_pred_{suffix}: \"1\"");
+            bind_constant(
+                &mut grammar,
+                &format!("after_{suffix}"),
+                "column",
+                frame.requirements(),
+            );
+            tails.push(format!("pn_src_{suffix} \"WHERE\" after_{suffix}"));
+        }
+        let _ = writeln!(grammar, "start: \"SELECT\" \"*\" \"FROM\" ( {} )\njoin_operator: \"JOIN\"\nK_ON: \"ON\"\ncolumn::_: {}\n%ignore / +/", tails.join(" | "), arms.join(" | "));
+        grammar.push_str(&terminals.join("\n"));
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+        let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();
+        for (join, col, accepted) in [
+            ("USING (k0)", "k0", true),
+            ("USING (k32)", "k32", true),
+            ("USING (k32)", "k0", false),
+            ("USING (k53)", "k53", true),
+            ("USING (k53)", "k0", false),
+            ("USING (k0,k53)", "k53", true),
+            ("USING (k51,k52)", "lhs.k51", false),
+            ("USING (k0,k52)", "k0", false),
+            ("ON 1", "k0", false),
+            ("ON 1", "lhs.k52", true),
+        ] {
+            let sql = format!("SELECT * FROM lhs JOIN rhs {join} WHERE {col}");
+            assert_eq!(
+                verifier.verify_string_greedy(&sql).unwrap().is_accepted(),
+                accepted,
+                "{sql}"
+            );
+        }
     }
 }
