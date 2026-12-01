@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Projection {
     Scalar(usize),
+    NumericDecision(usize),
     DecisionLabel { column: usize, vocabulary: usize },
     Claim { column: usize, vocabulary: Option<usize>, lower: Option<usize>, upper: Option<usize> },
     Interval(usize, usize),
@@ -39,7 +40,7 @@ impl Projections {
             Some(0) => false,
             Some(1) => true,
             _ if value == &SqlScalar::Null => {
-                let mut paths = scalar(actual, value);
+                let mut paths = numeric_columns(actual, value, Projection::NumericDecision);
                 if let (Some(prior), [row]) = (&self.paths, actual.rows.as_slice()) {
                     paths.extend(prior.iter().filter(|path| matches!(path, Projection::DecisionLabel { column, .. }
                         if row.get(*column) == Some(&SqlScalar::Null))).cloned());
@@ -49,7 +50,7 @@ impl Projections {
             _ => return BTreeSet::new(),
         };
         self.decision_polarities[usize::from(decision)] = true;
-        let mut paths = scalar(actual, value);
+        let mut paths = numeric_columns(actual, value, Projection::NumericDecision);
         if let [row] = actual.rows.as_slice() {
             const LABELS: [[&str; 2]; 9] = [
                 ["no", "yes"],
@@ -86,12 +87,16 @@ impl Projections {
         let [row] = actual.rows.as_slice() else { return false };
         for decision in self.decision_paths(actual, value) {
             let (column, vocabulary) = match decision {
-                Projection::Scalar(i) => (i, None),
+                Projection::NumericDecision(i) => (i, None),
                 Projection::DecisionLabel { column, vocabulary } => (column, Some(vocabulary)),
                 _ => continue,
             };
             let context: Vec<_> = (0..row.len()).filter(|i| *i != column).collect();
             let mut record = |lower: Option<usize>, upper: Option<usize>| {
+                if lower.zip(upper).is_some_and(|(i, j)| i > j
+                    && endpoint(&actual.columns[i]).is_none() && endpoint(&actual.columns[j]).is_none()) {
+                    return;
+                }
                 if lower.is_none_or(|i| same_number(&row[i], lo) && endpoint(&actual.columns[i]) != Some(Endpoint::Upper))
                     && upper.is_none_or(|i| same_number(&row[i], hi) && endpoint(&actual.columns[i]) != Some(Endpoint::Lower)) {
                     paths.insert(Projection::Claim { column, vocabulary, lower, upper });
@@ -115,9 +120,9 @@ impl Projections {
 
     pub(super) fn unambiguous(&self) -> bool {
         self.paths.as_ref().is_none_or(|paths| {
-            (paths.len() == 1 || paths.len() == 2 && paths.contains(&Projection::Scalar(0)) && paths.contains(&Projection::EventCountDecision))
+            (paths.len() == 1 || paths.len() == 2 && paths.contains(&Projection::NumericDecision(0)) && paths.contains(&Projection::EventCountDecision))
                 && paths.iter().all(|path| {
-                    !matches!(path, Projection::DecisionLabel { .. } | Projection::Claim { vocabulary: Some(_), .. })
+                    !matches!(path, Projection::NumericDecision(_) | Projection::DecisionLabel { .. } | Projection::Claim { .. })
                         || self.decision_polarities == [true; 2]
                 })
         })
@@ -130,13 +135,17 @@ fn same_number(actual: &SqlScalar, wanted: &SqlScalar) -> bool {
 }
 
 pub(super) fn scalar(actual: &TypedRelation, wanted: &SqlScalar) -> BTreeSet<Projection> {
+    numeric_columns(actual, wanted, Projection::Scalar)
+}
+
+fn numeric_columns(actual: &TypedRelation, wanted: &SqlScalar, projection: fn(usize) -> Projection) -> BTreeSet<Projection> {
     let [row] = actual.rows.as_slice() else {
         return BTreeSet::new();
     };
     row.iter()
         .enumerate()
         .filter(|(_, cell)| same_number(cell, wanted))
-        .map(|(i, _)| Projection::Scalar(i))
+        .map(|(i, _)| projection(i))
         .collect()
 }
 
@@ -146,16 +155,44 @@ enum Endpoint {
     Upper,
 }
 
-// Labels are part of a two-row interval encoding. A pair of unlabelled scalar rows
-// has no declared lower/upper role if the query reorders them on a mutant.
+/// SQL identifiers attach endpoint names to a quantity (min_visitors, alcance_max).
+/// Japanese and Chinese often attach the endpoint to its noun without a separator.
+struct EndpointLexicon {
+    lower: &'static [&'static str],
+    upper: &'static [&'static str],
+    unspaced: bool,
+}
+
+const ENDPOINTS: [EndpointLexicon; 8] = [
+    EndpointLexicon { lower: &["lo","floor","low","lower","min","minimum"], upper: &["hi","ceiling","high","upper","max","maximum"], unspaced: false },
+    EndpointLexicon { lower: &["下限","最小值","最小"], upper: &["上限","最大值","最大"], unspaced: true },
+    EndpointLexicon { lower: &["mínimo","mínima","inferior"], upper: &["máximo","máxima","superior"], unspaced: false },
+    EndpointLexicon { lower: &["下限","最小値","最小"], upper: &["上限","最大値","最大"], unspaced: true },
+    EndpointLexicon { lower: &["минимум","нижняя","нижний"], upper: &["максимум","верхняя","верхний"], unspaced: false },
+    EndpointLexicon { lower: &["untergrenze","untere","unterer","minimum"], upper: &["obergrenze","obere","oberer","maximum"], unspaced: false },
+    EndpointLexicon { lower: &["inférieure","inférieur","basse","minimum"], upper: &["supérieure","supérieur","haute","maximum"], unspaced: false },
+    EndpointLexicon { lower: &["bawah","terendah","minimal","minimum"], upper: &["atas","tertinggi","maksimum","maksimal"], unspaced: false },
+];
+
 fn endpoint(label: &str) -> Option<Endpoint> {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "lo" | "floor" | "low" | "lower" | "min" | "minimum" | "lower_bound" | "lower bound" => {
-            Some(Endpoint::Lower)
+    // MAX(x) may certify a lower bound. An unaliased SQL expression cannot name a role.
+    if !label.chars().all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '-')) {
+        return None;
+    }
+    let folded = label.to_lowercase();
+    let mut lower = false;
+    let mut upper = false;
+    for token in folded.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()) {
+        for lexicon in &ENDPOINTS {
+            let names = |list: &[&str]| list.iter().any(|name| *name == token ||
+                lexicon.unspaced && (token.starts_with(name) || token.ends_with(name)));
+            lower |= names(lexicon.lower);
+            upper |= names(lexicon.upper);
         }
-        "hi" | "ceiling" | "high" | "upper" | "max" | "maximum" | "upper_bound" | "upper bound" => {
-            Some(Endpoint::Upper)
-        }
+    }
+    match (lower, upper) {
+        (true, false) => Some(Endpoint::Lower),
+        (false, true) => Some(Endpoint::Upper),
         _ => None,
     }
 }
@@ -174,6 +211,7 @@ pub(super) fn interval(
                 }
                 for (j, b) in row.iter().enumerate() {
                     if i != j
+                        && (i < j || endpoint(&actual.columns[i]).is_some() || endpoint(&actual.columns[j]).is_some())
                         && same_number(b, hi)
                         && endpoint(&actual.columns[j]) != Some(Endpoint::Lower)
                     {
@@ -247,42 +285,96 @@ impl RelationWorld {
     }
 }
 
-/// Search only mappings whose partial tuples survive every world. This avoids
-/// choosing an arbitrary column when the base alone has coincident values.
-pub(super) fn relation_mapping(
-    worlds: &[RelationWorld],
-    required: &[usize],
-    keys: &[bool],
-) -> Option<Vec<usize>> {
-    fn search(
-        worlds: &[RelationWorld],
-        required: &[usize],
-        keys: &[bool],
-        chosen: &mut Vec<usize>,
-    ) -> bool {
-        let world = &worlds[0];
-        let Some(&next) = required.get(chosen.len()) else {
-            return true;
-        };
-        let expected = &world.expected.columns[next];
-        let recognized = world
-            .actual
-            .columns
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(expected));
-        // Prefer retaining context keys as extras when two projections are otherwise equivalent.
+/// SQLite identifies direct physical fields even across renamed CTE outputs. Computed
+/// columns have no SQLite origin and must prove their meaning on every counterfactual.
+#[derive(Default)]
+struct ProjectionColumn {
+    origin: Option<(String, String)>,
+    key: bool,
+}
+
+pub(super) struct OriginCheckedProjection {
+    actual: Vec<ProjectionColumn>,
+    expected: Vec<ProjectionColumn>,
+}
+
+impl OriginCheckedProjection {
+    pub(super) fn inspect(
+        db: &super::SqlxMultiDbBackend, submitted: &str, reference: &str, world: &RelationWorld,
+        minimum_width: usize,
+    ) -> Result<Self, super::F> {
+        let actual_tables = super::read_tables(db, [submitted]).map_err(super::F::Evaluation)?;
+        let expected_tables = super::read_tables(db, [reference]).map_err(super::F::Evaluation)?;
+        let mut result = Self::empty(world);
+        for table in actual_tables.union(&expected_tables) {
+            if actual_tables.contains(table) {
+                let schema = (world.actual.columns.len() > minimum_width && expected_tables.contains(table))
+                    .then(|| db.discover_table_schema(table)).transpose()?;
+                let origins = portia_sql::projected_origins(db, submitted, table).map_err(|e| super::F::Evaluation(e.to_string()))?;
+                for (column, origin) in result.actual.iter_mut().zip(origins) {
+                    if let Some(origin) = origin {
+                        column.key = schema.as_ref().is_some_and(|schema| schema.columns.iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&origin) && c.is_primary_key()));
+                        column.origin = Some((table.clone(), origin));
+                    }
+                }
+            }
+            if expected_tables.contains(table) {
+                let origins = portia_sql::projected_origins(db, reference, table).map_err(|e| super::F::Evaluation(e.to_string()))?;
+                for (column, origin) in result.expected.iter_mut().zip(origins) {
+                    if let Some(origin) = origin { column.origin = Some((table.clone(), origin)); }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn empty(world: &RelationWorld) -> Self {
+        let columns = |n: usize| (0..n).map(|_| ProjectionColumn::default()).collect();
+        Self { actual: columns(world.actual.columns.len()), expected: columns(world.expected.columns.len()) }
+    }
+
+    pub(super) fn only_extra_keys(&self, mapping: &[usize]) -> bool {
+        self.actual.iter().enumerate().all(|(i, col)| mapping.contains(&i) || col.key)
+    }
+
+    /// One injection must respect physical origins, displayed labels, and the full
+    /// tuple bag in every world. Unnamed aliases retain their relative order.
+    pub(super) fn mapping(&self, worlds: &[RelationWorld], required: &[usize]) -> Option<Vec<usize>> {
+        let world = worlds.first()?;
+        if required.len() > self.actual.len() || required.iter().any(|&i| i >= self.expected.len()) {
+            return None;
+        }
+        let named: Vec<_> = required.iter().map(|&j| {
+            let label = &world.expected.columns[j];
+            let mut matching = world.actual.columns.iter().enumerate()
+                .filter(|(_, name)| name.eq_ignore_ascii_case(label));
+            let (i, _) = matching.next()?;
+            (matching.next().is_none() && required.iter().filter(|&&k|
+                world.expected.columns[k].eq_ignore_ascii_case(label)).count() == 1).then_some(i)
+        }).collect();
+        let mut chosen = Vec::new();
+        self.search(worlds, required, &named, 0, &mut chosen).then_some(chosen)
+    }
+
+    fn search(&self, worlds: &[RelationWorld], required: &[usize], named: &[Option<usize>],
+        first_alias: usize, chosen: &mut Vec<usize>) -> bool {
+        let Some(&next) = required.get(chosen.len()) else { return true };
+        // Keep equivalently valued key columns available as context when possible.
         for key in [false, true] {
-            for (i, name) in world.actual.columns.iter().enumerate() {
-                if keys[i] != key
-                    || chosen.contains(&i)
-                    || recognized && !name.eq_ignore_ascii_case(expected)
-                {
+            for (i, actual) in self.actual.iter().enumerate() {
+                if actual.key != key || chosen.contains(&i)
+                    || matches!((&actual.origin, &self.expected[next].origin), (Some(a), Some(b)) if a != b) {
                     continue;
                 }
+                let next_alias = match named[chosen.len()] {
+                    Some(k) if k == i => first_alias,
+                    None if i >= first_alias && !named.contains(&Some(i)) => i + 1,
+                    _ => continue,
+                };
                 chosen.push(i);
                 if worlds.iter().all(|w| w.matches(required, chosen))
-                    && search(worlds, required, keys, chosen)
-                {
+                    && self.search(worlds, required, named, next_alias, chosen) {
                     return true;
                 }
                 chosen.pop();
@@ -290,10 +382,4 @@ pub(super) fn relation_mapping(
         }
         false
     }
-    let world = worlds.first()?;
-    let mut chosen = Vec::new();
-    (required.len() <= world.actual.columns.len()
-        && required.iter().all(|&i| i < world.expected.columns.len())
-        && search(worlds, required, keys, &mut chosen))
-    .then_some(chosen)
 }

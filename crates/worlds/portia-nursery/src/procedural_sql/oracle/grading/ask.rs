@@ -67,23 +67,60 @@ fn numeric_citation(question: &str, cell: &SqlScalar, unit: CitationUnit) -> boo
     let number_char = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | '−' | '\u{00a0}' | '\u{202f}');
     // Strip explicit clock and duration measurements from the scalar scan. This also keeps
     // individual components of 01:40 from being credited as independent facts.
-    for (i, _) in text.match_indices(':') {
-        let hour = text[..i].rsplit(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-        let minute = text[i + 1..].split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-        if hour.is_empty() || minute.is_empty() { continue; }
-        let start = i - hour.len();
-        let end = i + 1 + minute.len();
+    for (i, separator) in text.match_indices(|c: char| c == ':' || c.is_alphabetic()) {
+        let before = text[..i].trim_end();
+        let hour = before.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        if hour.is_empty() { continue; }
+        let start = before.len() - hour.len();
+        let word = if separator == ":" { ":" } else {
+            text[i..].split(|c: char| !c.is_alphabetic()).next().unwrap_or("")
+        };
+        let compact = matches!(word, ":" | "h" | "時" | "点");
+        if !compact && !matches!(word, "hour" | "hours" | "heure" | "heures" | "hora" | "horas"
+            | "stunde" | "stunden" | "jam" | "час" | "часа" | "часов" | "時間" | "小时") { continue; }
+        let mut tail = text[i + word.len()..].trim_start();
+        if !compact {
+            if let Some((link, rest)) = tail.split_once(char::is_whitespace) {
+                if matches!(link, "and" | "et" | "y" | "und" | "dan" | "и") { tail = rest.trim_start(); }
+            }
+        }
+        let minute = tail.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        if minute.is_empty() { continue; }
+        let suffix = &tail[minute.len()..];
+        let unit_text = suffix.trim_start();
+        let unit_word = unit_text.split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+        let minutes_unit = match unit_word {
+            "min" | "mins" | "minute" | "minutes" | "minuto" | "minutos" | "minuten"
+                | "menit" | "мин" | "минут" | "минуты" | "минута" => unit_word.len(),
+            w if w.starts_with("分钟") => "分钟".len(),
+            w if w.starts_with('分') => '分'.len_utf8(),
+            _ => 0,
+        };
+        if !compact && minutes_unit == 0 { continue; }
+        let end = if minutes_unit > 0 { text.len() - unit_text.len() + minutes_unit }
+            else { text.len() - suffix.len() };
         let boundary = |c| Lexemes::is_word_script_char(c) || matches!(c, ':' | '+' | '-' | '−');
         let standalone = !text[..start].ends_with(boundary) && !text[end..].starts_with(boundary)
+            && !text[..start].strip_suffix(['.', ',']).is_some_and(|prefix| prefix.ends_with(|c: char| c.is_ascii_digit()))
             && !text[end..].strip_prefix('.').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-        if unit == CitationUnit::ClockMinutes && standalone && hour.len() <= 2 && minute.len() == 2 {
-            if let (Ok(h), Ok(m)) = (hour.parse::<u16>(), minute.parse::<u16>()) {
-                if h < 24 && m < 60 && expected.contains(&(h * 60 + m).to_string()) { return true; }
+        if standalone && minute.len() <= 2 && (!compact || minute.len() == 2) {
+            if let (Ok(h), Ok(m)) = (hour.parse::<u64>(), minute.parse::<u64>()) {
+                if m < 60 {
+                    let total = h.checked_mul(60).and_then(|n| n.checked_add(m));
+                    let measured = match unit {
+                        CitationUnit::ClockMinutes if h < 24 && hour.len() <= 2 => total,
+                        CitationUnit::Seconds if !compact || minutes_unit > 0 =>
+                            total.and_then(|n| n.checked_mul(60)),
+                        _ => None,
+                    };
+                    if measured.is_some_and(|n| expected.contains(&n.to_string())) { return true; }
+                }
             }
         }
         plain.replace_range(start..end, &" ".repeat(end - start));
     }
     for (i, _) in text.match_indices(char::is_alphabetic) {
+        if !plain.is_char_boundary(i) || plain.as_bytes()[i] == b' ' { continue; }
         let before = text[..i].trim_end();
         if !before.ends_with(|c: char| c.is_ascii_digit()) { continue; }
         let word = text[i..].split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
@@ -351,6 +388,13 @@ mod citation_tests {
             ("Coverage through 01:40; wait until 06:00?", 100, ClockMinutes, true),
             ("Coverage through minute 100?", 100, ClockMinutes, true),
             ("Coverage through 100 minutes?", 100, ClockMinutes, true),
+            ("Couverture jusqu’à 01h40 ?", 100, ClockMinutes, true),
+            ("Coverage through 1 hour and 40 minutes?", 100, ClockMinutes, true),
+            ("Duration of 1 hour 40 minutes?", 6000, Seconds, true),
+            ("Duration of 1 hour 40 minutes?", 2400, Seconds, false),
+            ("Through 01h40?", 40, Scalar, false),
+            ("Through 01h70?", 130, ClockMinutes, false),
+            ("Through 1.01h40?", 100, ClockMinutes, false),
             ("Coverage through 01:40?", 40, Scalar, false),
             ("Coverage through 01:40?", 100, Seconds, false),
             ("Coverage through 01:40:05?", 100, ClockMinutes, false),

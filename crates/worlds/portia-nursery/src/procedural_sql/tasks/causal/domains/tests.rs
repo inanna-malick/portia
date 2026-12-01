@@ -1081,6 +1081,16 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
             },
         );
         assert!(grade.is_pass(), "{grade:?}");
+        let filtered = format!("TOTAL(deployment.{clock}-j.{start}) FILTER (WHERE {selected})");
+        for expression in [
+            format!("{filtered}/CAST(COUNT(*) AS NUMERIC)"),
+            format!("COALESCE(SUM(deployment.{clock}-j.{start}) FILTER (WHERE {selected}),0)/COUNT(*)"),
+            format!("IFNULL({filtered},0)<=120*COUNT(*)"),
+        ] {
+            let sql = format!("SELECT {expression} {source}");
+            let verdict = evaluate_node_submission(&w, &node, NodeSubmission::SingleSql(&sql));
+            assert!(verdict.is_pass(), "{sql}: {verdict:?}");
+        }
         for wrong in [
             format!("SELECT 660 {source} LIMIT 1"),
             format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}"),

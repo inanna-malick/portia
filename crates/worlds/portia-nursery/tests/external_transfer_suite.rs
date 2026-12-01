@@ -67,6 +67,26 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
             if let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle {
                 let original = open_node_pre_state_backend(&tree.world, node)?;
                 let answer = query_sqlite_relation(&original, reference_sql)?;
+                // Echo one answer field while still reading the correct physical row(s).
+                // Deleting a target row by itself cannot distinguish this from a real projection.
+                if matches!(case, ExternalTransferCase::EditA | ExternalTransferCase::EditB) {
+                    let false_projection = match (fixture, node.node_id()) {
+                        (ExternalTransferFixture::Sakila, 0) => {
+                            let portia_sql::SqlScalar::Text(name) = &answer.rows[0][1] else { anyhow::bail!("missing surname") };
+                            Some(reference_sql.replacen("actor.last_name", &format!("'{}' AS last_name", name.replace('\'', "''")), 1))
+                        }
+                        (ExternalTransferFixture::Chinook, 2) => {
+                            let [portia_sql::SqlScalar::Int(id), portia_sql::SqlScalar::Text(name)] = answer.rows[1].as_slice() else { anyhow::bail!("missing adjacent recording") };
+                            Some(reference_sql.replacen(r#""Name""#, &format!("CASE WHEN TrackId={id} THEN '{}' ELSE Name END AS Name", name.replace('\'', "''")), 1))
+                        }
+                        _ => None,
+                    };
+                    if let Some(guess) = false_projection {
+                        ensure!(query_sqlite_relation(&original, &guess)?.rows == answer.rows, "{context}");
+                        let grade = evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(&guess));
+                        ensure!(matches!(grade, NodeEvalVerdict::Failed { failure: OracleFailure::ResultMismatch }), "{context}: {guess}: {grade:?}");
+                    }
+                }
                 let mut distinguishes_constant = false;
                 for mutant in &node.scenario.as_ref().unwrap().mutants {
                     let changed = open_node_pre_state_backend(&tree.world, node)?;
