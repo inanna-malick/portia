@@ -509,13 +509,15 @@ for line in sys.stdin:
         )
         .expect("oracle_capture procedural work units with luna rewriter");
     assert_eq!(eps, 1);
-    assert_eq!(
-        units.len(),
-        2,
-        "both observation branches use the same physical seed"
-    );
-    assert_eq!(units[0].tree.world.seed(), units[1].tree.world.seed());
-    assert_ne!(units[0].tree.tree_id, units[1].tree.tree_id);
+    use portia_nursery::procedural_sql::{DbProjectionOp::Dispatch, DispatchFrontier};
+    let projections: Vec<_> = units.iter().map(|unit| unit.tree.world.operational().unwrap().state.projection).collect();
+    assert_eq!(projections, [
+        Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
+        Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: true },
+        Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false },
+    ]);
+    assert!(units.iter().all(|unit| unit.tree.world.seed() == units[0].tree.world.seed()));
+    assert_eq!(units.iter().map(|unit| &unit.tree.tree_id).collect::<BTreeSet<_>>().len(), units.len());
     assert_eq!(
         nodes,
         units
