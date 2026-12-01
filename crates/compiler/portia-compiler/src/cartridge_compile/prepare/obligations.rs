@@ -169,7 +169,10 @@ pub(crate) fn prepare_compile_inputs(
         }
         obligations.push(ob);
     }
-    let (obligations, placement_profile) = super::super::input_specs::margin_assist::expand(obligations, d)?;
+    let (obligations, placement_profile) = super::super::input_specs::margin_assist::expand(
+        obligations, d, spec.widened_slots.unwrap_or(TOTAL_RESERVED_SLOTS), spec.checkpoint_revision.as_deref(),
+        spec.placement_measurements.as_ref(),
+    )?;
     if obligations.is_empty() {
         bail!("no active obligations remain after active_modes={active_modes:?} filtering");
     }

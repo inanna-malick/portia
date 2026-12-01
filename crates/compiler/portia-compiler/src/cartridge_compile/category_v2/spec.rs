@@ -433,6 +433,15 @@ pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
 }
 
 impl CategoryCompileOptions {
+    /// Physical register budget used by both the probe scheduler and category compiler.
+    pub fn placement_capacity(&self, placement:&crate::ir::CircuitPlacementKind)->anyhow::Result<usize>{
+        use crate::ir::{CircuitPlacementKind,StaticPlacementMode};
+        match placement {
+            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::WidenedMlp { widened_slots } | StaticPlacementMode::ZeroWidenIdentity { widened_slots } } => Ok(*widened_slots),
+            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::NativeSlotReplace | StaticPlacementMode::ProjectedDenseAndVocab } => Ok(0),
+            CircuitPlacementKind::FixedTensorExecutor{..}|CircuitPlacementKind::DynamicRuntimeSpan => self.widened_slots.ok_or_else(||anyhow::anyhow!("a measured placement needs the declared physical slot capacity")),
+        }
+    }
     pub(super) fn twin_groups_at(&self, layer: usize) -> &[TwinFamilyFitGroup] {
         self.twin_family_groups_by_layer.get(&portia_core::LayerIndex::new(layer)).unwrap_or(&self.twin_family_groups)
     }

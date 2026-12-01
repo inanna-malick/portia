@@ -1,0 +1,93 @@
+//! Measured receiver changes on matched causal and deployed token/bank replays.
+use portia_core::provenance::is_valid_sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageInterferenceReceipt {
+    pub stage_index: usize,
+    pub receiver_groups: BTreeSet<usize>,
+    pub predecessor_groups: BTreeSet<usize>,
+    pub deployed_groups: BTreeSet<usize>,
+    pub allocation_sha256: String,
+    pub predecessor_executable_sha256: Option<String>,
+    pub deployed_executable_sha256: Option<String>,
+    pub history_sha256: String,
+    pub predecessor_inputs_sha256: String,
+    pub deployed_inputs_sha256: String,
+    pub min_signed_bf16_input_delta: f64,
+    pub max_signed_bf16_input_delta: f64,
+    pub max_bf16_input_delta: f64,
+    pub receiver_bound: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageInterferenceReport {
+    pub executable_sha256: String,
+    pub allocation_sha256: String,
+    pub stages: Vec<StageInterferenceReceipt>,
+}
+
+impl StageInterferenceReport {
+    /// Verify a pinned report for the executable bytes and allocation being published.
+    pub fn verify(&self, executable_sha256: &str, allocation_sha256: &str) -> Result<(), String> {
+        if self.executable_sha256 != executable_sha256
+            || self.allocation_sha256 != allocation_sha256
+            || !is_valid_sha256_hex(executable_sha256)
+            || !is_valid_sha256_hex(allocation_sha256)
+            || self.stages.is_empty()
+        {
+            return Err("stage report refers to a different executable or allocation".into());
+        }
+        let mut seen = BTreeSet::new();
+        for (index, s) in self.stages.iter().enumerate() {
+            let sha = |ids: &BTreeSet<usize>, digest: &Option<String>| match digest {
+                Some(d) => !ids.is_empty() && is_valid_sha256_hex(d),
+                None => ids.is_empty(),
+            };
+            if s.stage_index != index
+                || s.allocation_sha256 != allocation_sha256
+                || s.receiver_groups.is_empty()
+                || !seen.is_disjoint(&s.receiver_groups)
+                || !s.predecessor_groups.is_subset(&seen)
+                || !s.predecessor_groups.is_subset(&s.deployed_groups)
+                || !sha(&s.predecessor_groups, &s.predecessor_executable_sha256)
+                || !sha(&s.deployed_groups, &s.deployed_executable_sha256)
+                || [
+                    &s.history_sha256,
+                    &s.predecessor_inputs_sha256,
+                    &s.deployed_inputs_sha256,
+                ]
+                .iter()
+                .any(|d| !is_valid_sha256_hex(d))
+                || !s.min_signed_bf16_input_delta.is_finite()
+                || !s.max_signed_bf16_input_delta.is_finite()
+                || s.min_signed_bf16_input_delta > s.max_signed_bf16_input_delta
+                || !s.receiver_bound.is_finite()
+                || s.max_bf16_input_delta
+                    != s.min_signed_bf16_input_delta
+                        .abs()
+                        .max(s.max_signed_bf16_input_delta.abs())
+                || s.max_bf16_input_delta > s.receiver_bound
+                || (s.predecessor_inputs_sha256 == s.deployed_inputs_sha256)
+                    != (s.max_bf16_input_delta == 0.0)
+                || (s.predecessor_groups == s.deployed_groups
+                    && (s.predecessor_executable_sha256 != s.deployed_executable_sha256
+                        || s.max_bf16_input_delta != 0.))
+            {
+                return Err(format!("invalid staged receiver proof at index {index}"));
+            }
+            seen.extend(s.receiver_groups.iter().copied());
+        }
+        if !seen.iter().copied().eq(0..seen.len())
+            || self
+                .stages
+                .iter()
+                .any(|s| !s.deployed_groups.is_subset(&seen))
+        {
+            return Err("stage report references unallocated receiver groups".into());
+        }
+        Ok(())
+    }
+}

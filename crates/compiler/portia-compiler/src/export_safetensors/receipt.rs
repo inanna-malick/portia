@@ -4,7 +4,7 @@
 
 use crate::numerics::OrthonormalSubspace;
 mod placement;
-pub use placement::{PlacementCustody, PlacementExportUse};
+pub use placement::{verify_dynamic_placement, PlacementCustody, PlacementExportUse};
 pub(super) use placement::checked_placement_custody;
 use portia_core::CheckpointCompatibilityKey;
 use safetensors_surgeon::{DenseDeltaSource2D, PatchReceipt};

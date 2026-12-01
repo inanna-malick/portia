@@ -188,6 +188,7 @@ pub(super) fn export_inkling_3d_cartridge(
     hf: &HfMlpConfigSummary,
     prov: &RuntimeProvenance,
 ) -> Result<ExportSafetensorsReceipt> {
+    let placement_custody = receipt::checked_placement_custody(cart, checkpoint_dir, prov, include_banks, options)?;
     if let Some(ref p) = options.placement {
         bail!(
             "QwenExportPlacement ({}) applies to 2D Qwen checkpoints, not 3D Inkling MoE",
@@ -359,7 +360,7 @@ pub(super) fn export_inkling_3d_cartridge(
 
     write_exported_model_provenance(staged.stage_dir(), prov, added_experts, &emitted_banks)?;
     let mut export_receipt = ExportSafetensorsReceipt {
-        placement_custody: None,
+        placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: "inkling_moe_3d".to_string(),
         emitted_banks,

@@ -136,6 +136,8 @@ pub struct CompileCartridgeInputSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_scope: Option<CaptureScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_measurements: Option<crate::wire::placement::PlacementMeasurements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activations_safetensors: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activations_safetensors_sha256: Option<String>,

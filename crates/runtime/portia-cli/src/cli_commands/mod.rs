@@ -251,6 +251,11 @@ pub enum Commands {
         /// Emit the compiler topology witness for this checkpoint.
         #[arg(long, requires = "model", conflicts_with = "cartridge")]
         topology: bool,
+        /// Verify measured placement on the installed dynamic-bank checkpoint.
+        #[arg(long, requires_all = ["model", "cartridge", "placement_evidence_sha256"], conflicts_with_all = ["topology","allow_cartridge_model_mismatch"])]
+        placement_evidence: Option<PathBuf>,
+        #[arg(long, requires = "placement_evidence")]
+        placement_evidence_sha256: Option<String>,
     },
     /// Serve stateful multi-session newline-delimited `JSON-RPC 2.0` over `--stdio` or `--unix-socket <PATH>`.
     #[command(name = "rpc")]

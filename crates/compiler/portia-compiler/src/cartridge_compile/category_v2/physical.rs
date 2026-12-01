@@ -304,8 +304,8 @@ pub(super) fn emit(
         downstream_mlps: blocks.into_iter().map(|(l, b)| (l, b.block)).collect(),
         ..Default::default()
     };
+    registry.selected_placement=profile;
     let mut manifest = compile_circuit(circuit, &registry, &geometry)?.manifest;
-    manifest.placement_profile = profile;
     manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
     if let Some(header) = &mut manifest.header {
         let mut digest = Sha256::new();
