@@ -68,6 +68,7 @@ pub fn bind_stage_calibration(
     stage: &CaptureStageSpec,
     registry: &mut CaptureRegistry,
     installed: &Path,
+    evidence: &crate::cartridge_compile::gpu_fit::FitEvidence,
 ) -> Result<()> {
     let mut state = registry.calibration_operands();
     let rows = allocation
@@ -79,7 +80,7 @@ pub fn bind_stage_calibration(
         bail!("live calibration stage has no allocated receivers");
     }
     let sql_owned;
-    let mut sql_readouts = None;
+    let mut sql_obligations = None;
     let sql_receipts;
     let (options, bindings) = if let Some(category) = category {
         (
@@ -87,10 +88,9 @@ pub fn bind_stage_calibration(
             category.plan.lowered().sidecar_bindings.as_slice(),
         )
     } else {
-        let mut source: CompileCartridgeInputSpec =
+        let source: CompileCartridgeInputSpec =
             serde_json::from_reader(std::fs::File::open(input)?)?;
-        source.hydrate_fit_readouts(input, Some(installed))?;
-        sql_readouts = Some((source.fit_evidence, source.obligations.unwrap_or_default()));
+        sql_obligations = source.obligations;
         #[derive(Deserialize)]
         struct CapturedPlan {
             #[serde(default)]
@@ -152,8 +152,8 @@ pub fn bind_stage_calibration(
             leaf.label
         );
         let declared_axis = declared_target(leaf.wire.organ());
-        if let Some((evidence, obligations)) = &sql_readouts {
-            let _ = PipeSlotObligationSpec::for_allocated_leaf(obligations, leaf)?;
+        if category.is_none() {
+            PipeSlotObligationSpec::for_allocated_leaf(sql_obligations.as_deref().unwrap_or_default(), leaf)?;
             if let Some(direction) = evidence.measured_sql_readout(leaf)? {
                 let row = direction.direction.as_ref().with_context(|| format!("{}: selected degenerate SQL readout", leaf.label))?;
                 state.bind_target_direction(&leaf.label, layer, row.clone())?;
