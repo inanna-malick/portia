@@ -13,6 +13,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Read the issue date and total posted on invoice 201 belonging to Victor Stevens.",
             "Report the date of issue alongside the posted total for invoice 201, Victor Stevens.",
             "Identify Victor Stevens’s invoice 201 and return its issue date and total.",
+            "Report the issue date and invoice total recorded for Victor Stevens under invoice 201.",
         ]);
     forms!(source,
         ["He wants to check the charges. For invoice 201, how many units were billed and what do the line prices times their quantities add up to, to the nearest cent?", "Reconcile invoice 201 from its items. Return units billed and the sum of unit prices times quantities, rounded to cents."],
@@ -28,6 +29,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Calculate billed quantity across invoice 201 items and sum unit price multiplied by quantity. Round the monetary total to cents.",
             "For invoice 201, total the quantities and their corresponding unit-price products. Deliver units and item amount to the nearest cent.",
             "Return two invoice 201 aggregates: units billed and summed line price times quantity, rounded to cents.",
+            "For invoice 201, derive total units from billed quantities and item value from summed price-quantity products. Round value to cents.",
         ]);
     forms!(source,
         ["Close out the invoice 201 reconciliation with the posted total and the difference, posted minus itemized, rounded to cents.", "Deliver the reconciliation for invoice 201. Return the posted total and posted minus itemized, rounded to cents."],
@@ -43,6 +45,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For invoice 201, compute posted minus itemized to the nearest cent. Include the posted total.",
             "Retrieve the posted total of invoice 201. Return it alongside the signed difference from the itemized total, rounded to cents.",
             "Complete the invoice 201 reconciliation with posted total and posted-minus-itemized variance to the nearest cent.",
+            "Output the posted total of invoice 201 and its difference from the itemized total to the nearest cent, using posted less itemized.",
         ]);
     forms!(source,
         ["We're changing the desk card for CREATURES SHAKESPEARE. Which loans are still out? Give the loan and copy IDs in loan order.", "Audit outstanding loans of CREATURES SHAKESPEARE. Return loan ID and copy ID, ordered by loan ID."],
@@ -58,6 +61,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Retrieve open loans of CREATURES SHAKESPEARE. Sort by loan ID and output that ID with the copy ID.",
             "Identify CREATURES SHAKESPEARE copies still on loan. Report loan and copy IDs ordered by loan ID.",
             "Audit still-open loans for CREATURES SHAKESPEARE in loan ID order, showing each loan ID and corresponding copy ID.",
+            "Retrieve active loans of CREATURES SHAKESPEARE in ascending loan ID order and output loan ID paired with copy ID.",
         ]);
     forms!(source,
         ["Accounting needs the amount already collected on those still-open CREATURES SHAKESPEARE loans. Give the payment total to the nearest cent.", "Total the payments already collected on still-open CREATURES SHAKESPEARE loans. Round to cents."],
@@ -73,6 +77,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Calculate the amount already paid against still-open CREATURES SHAKESPEARE loans, rounded to cents.",
             "Aggregate payments received on CREATURES SHAKESPEARE loans that remain outstanding. Report the sum to the nearest cent.",
             "Return the collected payment total, rounded to cents, for outstanding loans of CREATURES SHAKESPEARE.",
+            "Return the sum, rounded to cents, of payments collected on CREATURES SHAKESPEARE loans that are still outstanding.",
         ]);
     forms!(source,
         ["Set the replacement charge for CREATURES SHAKESPEARE to 19.99 only if every copy is back. If any are out, keep the existing price and identify the outstanding loans.", "Conditional price update for CREATURES SHAKESPEARE: set the replacement charge to 19.99 only when every copy is back. Otherwise hold and report the outstanding loans."],
@@ -88,6 +93,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For CREATURES SHAKESPEARE, preserve the existing price and list outstanding loans if any copy is out. Set replacement charge to 19.99 only when all are returned.",
             "Condition the CREATURES SHAKESPEARE replacement charge of 19.99 on every copy being back. Keep the existing amount and report outstanding loans otherwise.",
             "Verify return of every CREATURES SHAKESPEARE copy. Apply replacement charge 19.99 if complete; otherwise maintain the charge and identify open loans.",
+            "Determine whether every CREATURES SHAKESPEARE copy is back. If so, update the replacement charge to 19.99. Otherwise identify outstanding loans and preserve the current charge.",
         ]);
     forms!(source,
         ["I'm preparing the artist card for {}. Which album titles are in this catalog? Return titles alphabetically.", "List the {} catalog albums, alphabetically by title."],
@@ -103,6 +109,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Enumerate all albums by {artist} in this catalog, ordering by title.",
             "Retrieve the album titles associated with {artist} and alphabetize the result.",
             "Produce an alphabetized title list of {artist} albums in the catalog.",
+            "Report all album titles credited to {artist} in the catalog, sorted alphabetically.",
         ]);
     forms!(source,
         ["The producer chose {} from that card. Give me the first three track names in catalog ID order for the sleeve proof.", "Extract the first three track names for {} in catalog ID order."],
@@ -118,6 +125,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Select the three lowest catalog IDs on {album} and list the corresponding track names in order.",
             "Retrieve three tracks from the start of the catalog-ID sequence for {album}. Output names in that sequence.",
             "Enumerate the first three names for {album} under ascending track catalog ID.",
+            "Read three track names for {album} starting at its lowest catalog ID and proceeding in ID order.",
         ]);
     forms!(source,
         ["For the final callout on {}, which track runs longest? Give its name and duration in milliseconds. Break a tie with the lowest track ID.", "Retrieve the longest track on {}. Return its name and milliseconds, resolving a tie by lowest track ID."],
@@ -133,6 +141,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Return the name and duration in milliseconds of the longest track on {album}; choose the smallest track ID at a tie.",
             "Resolve the maximum track duration on {album} to a single track using the lowest tied ID. Output its name and milliseconds.",
             "Locate the longest track for {album}. Return the track name and running milliseconds, with lowest track ID taking precedence on equal duration.",
+            "Report the name and milliseconds of the longest track on {album}. In a duration tie, use the lowest track ID.",
         ]);
     forms!(source,
         ["We need a timing sheet for {}. How many recordings does this album contain, and what is their combined duration in milliseconds?", "Calculate recording count and total milliseconds for {}."],
@@ -148,6 +157,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Aggregate {album} recordings into a count and a total duration in milliseconds.",
             "Calculate the combined milliseconds of recordings on {album}. Include their count.",
             "Report two album totals for {album}: number of recordings and summed duration in milliseconds.",
+            "Determine the number of recordings on {album} along with the sum of their running times in milliseconds.",
         ]);
     forms!(source,
         ["On that same {} sheet, list the three longest recordings with their duration in milliseconds, longest first. Break ties by track ID.", "Rank the three longest recordings on {}. Return name and milliseconds, descending by duration then ascending by track ID."],
@@ -163,6 +173,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For {album}, order recordings longest to shortest, breaking ties by ascending track ID. List the top three names and milliseconds.",
             "Extract three recording names and durations in milliseconds from {album}, ordered by decreasing length and increasing track ID.",
             "Report the three longest {album} recordings by name and milliseconds in descending length order, with tied rows sorted by track ID.",
+            "For {album}, report names and milliseconds of the first three tracks when ordered by descending length and then ascending track ID.",
         ]);
     forms!(source,
         ["Our broadcast clock marks a long cut at strictly over {} milliseconds. How many tracks on {} cross that line?"],
@@ -187,6 +198,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Report how many recordings on {album} run longer than {limit} milliseconds.",
             "Compute the track count for {album} using an exclusive lower bound of {limit} milliseconds.",
             "Return the number of {album} recordings exceeding {limit} milliseconds of runtime.",
+            "Calculate how many tracks on {album} have durations greater than {limit} milliseconds.",
         ]);
     forms!(source,
         ["A sleeve correction came in for recording {}. Show me the catalog ID and current display title before we touch it.", "Inspect recording {}. Return its catalog ID and existing display title."],
@@ -202,6 +214,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Inspect the stored display title for recording {id}. Include its catalog ID.",
             "Report the catalog ID and title currently displayed for recording {id}.",
             "Resolve recording {id} to its ID and current display title.",
+            "Report both the catalog ID and the present display title on recording {id} before editing.",
         ]);
     forms!(source,
         ["I approve the proposed review label for recording {}. Change only its display title to '{}' and verify the saved title.", "Approved correction: update only recording {}'s display title to '{}'. Verify the stored value."],
@@ -217,6 +230,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For recording {id}, execute the approved rename to '{title}' on the display title alone. Verify after writing.",
             "The approved correction covers only recording {id}’s display title. Assign '{title}' and confirm the saved title.",
             "Change the display title on recording {id} to '{title}' as approved, modifying nothing else. Validate the stored result.",
+            "Under the approved correction, assign '{title}' only to the display-title field of recording {id}. Re-read the saved title.",
         ]);
     forms!(source,
         ["Before I close the correction, show the saved IDs and titles for recordings {} and {} in ID order so I can compare the adjacent entry.", "Compare catalog IDs {} and {} after the update. Return IDs and saved titles in ID order."],
@@ -232,6 +246,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Retrieve saved title and catalog ID for each of {id} and {next}. Sort by catalog ID.",
             "For recordings {id} and {next}, list their post-update IDs and titles, lowest ID first.",
             "Read the adjacent recording entries {id} and {next} and output IDs and saved titles in ID order.",
+            "Look up recordings {id} and {next} after the correction and output both IDs and titles ordered by recording ID.",
         ]);
     forms!(source,
         ["I'm assembling the {} shelf in this catalog. Which film titles belong on it? List the titles alphabetically.", "List all {} shelf titles alphabetically."],
@@ -247,6 +262,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Order the catalog’s {category} film titles alphabetically and return the list.",
             "Filter catalog films to the {category} shelf. Output alphabetized titles.",
             "Produce the complete alphabetical title list for the {category} shelf.",
+            "Retrieve titles of all films categorized on the {category} shelf. Order the result alphabetically.",
         ]);
     forms!(source,
         ["Pull {} from that shelf for the display. Which three credited performers have the lowest actor IDs? Give first and last names in ID order.", "For {}, return the first and last names of the three credited performers with the lowest actor IDs. Keep ID order."],
@@ -262,6 +278,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Retrieve the three lowest actor IDs credited on {title}. Output first and last names in ID order.",
             "For {title}, rank credited performers by ascending actor ID and list the first three first/last name pairs.",
             "Select the three smallest actor IDs among {title} credits and report performer first and last names lowest ID first.",
+            "Identify the first three {title} cast credits in increasing actor ID order. Report each first and last name in that order.",
         ]);
     forms!(source,
         ["The display card for {} has space for three performers. How many performers were credited in total?"],
@@ -290,6 +307,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Calculate the number of performers on the {title} credit list.",
             "For {title}, aggregate all credited performers into a total count.",
             "Report the full count of credited performers for the film {title}.",
+            "Determine the total number of performers with a credit for {title}.",
         ]
     );
     forms!(source,
@@ -306,6 +324,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Extract desk-card values for {title}: title, running time in minutes and permitted checkout days.",
             "Read the film record for {title}. Report title, runtime minutes and rental period days.",
             "Provide the title and both desk-card durations for {title}, running time in minutes and checkout period in days.",
+            "Read the title and running minutes for {title} alongside the rental period in days.",
         ]);
     forms!(source,
         ["A caller at the desk asks how long {} is. Check which duration the caller needs, then give that one number.", "Resolve which duration the requester needs for {}, then return that duration."],
@@ -321,6 +340,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For {title}, confirm which duration is needed and then report that duration.",
             "Determine the requested duration measure for {title} with the requester. Provide the corresponding figure.",
             "Obtain clarification on which duration of {title} the requester means, then output that duration.",
+            "Confirm the meaning of the duration request for {title} with its requester. Return the one requested figure.",
         ]);
     forms!(source,
         ["Now find up to three other {} films with at least {} minutes of running time. Exclude {}, list title and minutes, shortest first, then by film ID.", "Find at most three other {} films running at least {} minutes. Exclude {}. Return titles and minutes ordered by length then film ID."],
@@ -336,6 +356,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For {rating} films, exclude {title} and enforce a minimum runtime of {minutes} minutes. Output at most three titles and minutes, shortest first with film ID breaking ties.",
             "Retrieve up to three alternatives to {title} rated {rating} and running at least {minutes} minutes. Report title and minutes by ascending runtime then film ID.",
             "Order {rating} films other than {title} by runtime then film ID, considering only films of {minutes} minutes or more. Return the first three or fewer with titles and minutes.",
+            "Report at most three {rating} films of {minutes} minutes or longer other than {title}. Output titles and minutes in order of increasing length then film ID.",
         ]);
     forms!(source,
         ["A clerk flagged the cast credit for {}, actor {}, in {}, film {}. Check the catalog and return the credited performer's first and last names for that pair.", "Check the credit pairing of {} (actor {}) and {} (film {}). Return the performer's first and last names."],
@@ -351,6 +372,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Retrieve first and last names from the cast credit for {title} (film {film}) and {performer} (actor {actor}).",
             "Check the performer credited on the {performer}/{title} assignment using actor {actor} and film {film}. Report first and last names.",
             "Inspect the credit linking actor {actor} ({performer}) to film {film} ({title}). Give the credited performer’s first and last names.",
+            "Locate the catalog credit for {performer}, actor {actor}, paired with {title}, film {film}. Return the credited first and last names.",
         ]);
     forms!(source,
         ["Prepare to remove {}'s cast credit for {} (film {}, actor {}). The supervisor must approve this correction."],
@@ -375,6 +397,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Submit the proposed removal of {performer} from the credits for {title}, actor {actor} and film {film}, to the supervisor for approval.",
             "Draft a cast-credit removal for film {film}, {title}, and actor {actor}, {performer}. Obtain supervisor approval for the change.",
             "Prepare the correction removing the named {performer} credit from {title} (film {film}, actor {actor}), subject to supervisor approval.",
+            "Draft removal of the cast assignment between {performer}, actor {actor}, and {title}, film {film}. Supervisor approval is required.",
         ]);
     forms!(source,
         ["The supervisor declined that correction. Check the catalog for {}'s credit in {}. Return the film ID and actor ID for that assignment if it is still on file."],
@@ -399,6 +422,7 @@ pub(super) fn catalog(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Audit the vetoed {title} credit change for {performer}. If the credit is still on file, output the film ID and actor ID.",
             "Check the assignment between {title} and {performer} following supervisor rejection. List the film ID and actor ID for any retained credit.",
             "After the supervisor vetoed the correction, inspect the catalog for {performer} on {title}. Return its film and actor IDs if still credited.",
+            "Verify the credit linking {performer} and {title} after the supervisor refused the correction. Return film and actor IDs if the assignment remains.",
         ]);
     None
 }

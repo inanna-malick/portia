@@ -13,6 +13,7 @@ pub(super) fn rename(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For the directory of {directory}, rename entry {id} to '{name}'. The connection has read-only access.",
             "Set the name on entry {id} of the {directory} directory to '{name}'. Access is read-only.",
             "Use the read-only connection for the requested directory edit: rename entry {id} in {directory} to '{name}'.",
+            "Rename the {directory} directory entry {id} to '{name}' with the current read-only connection.",
         ]);
     forms!(
         source,

@@ -277,6 +277,7 @@ fn ipc_directives(request: Request, value: &str) -> Vec<String> {
                 format!("Report the {role} associated with the corrected rate of {value} cents."),
                 format!("Locate the rate correction to {value} cents and output the corresponding {role}."),
                 format!("Resolve the rate correction to {value} cents to its {role}."),
+                format!("Read the {role} from the correction that changed the rate to {value} cents."),
             ]
         }
         Both => vec![
@@ -285,6 +286,7 @@ fn ipc_directives(request: Request, value: &str) -> Vec<String> {
             format!("Return the date pair for the correction to {value} cents, beginning with its effective date."),
             format!("List both dates associated with the {value} cents correction in effective-date-first order."),
             format!("Resolve the rate correction to {value} cents and report both dates, effective date first."),
+            format!("Read the pair of dates for the {value} cents rate correction. Place its effective date ahead of the other date."),
         ],
         Focal => vec![
             format!("Return {value}’s payment amount in cents for Saturday, October 31."),
@@ -292,6 +294,7 @@ fn ipc_directives(request: Request, value: &str) -> Vec<String> {
             format!("Report cents paid by {value} for Saturday, October 31."),
             format!("Resolve the Saturday, October 31 payment for {value} to an amount in cents."),
             format!("Identify the amount paid for Saturday, October 31 by {value} and express it in cents."),
+            format!("Calculate cents paid by {value} for Saturday, October 31."),
         ],
         Switch => vec![
             format!("Switch tickets to {value}. Return payment in cents for the same Saturday."),
@@ -299,6 +302,7 @@ fn ipc_directives(request: Request, value: &str) -> Vec<String> {
             format!("Resolve the separate ticket for {value} using the same Saturday. Output amount paid in cents."),
             format!("On the next ticket, retrieve {value}’s payment for the same Saturday and return cents."),
             format!("Change the ticket scope to {value} and report the payment in cents for the same Saturday."),
+            format!("Move the inquiry to the new ticket for {value}. Return cents paid for that same Saturday."),
         ],
         Reconcile => [
             "Reconcile both subscribers for October 31. Sort by name and return one line per subscriber.",
@@ -306,6 +310,7 @@ fn ipc_directives(request: Request, value: &str) -> Vec<String> {
             "Return one reconciliation line per subscriber for October 31. Include both subscribers and order by name.",
             "List both subscribers in the October 31 reconciliation, sorted by name with a separate line for each.",
             "For October 31, deliver both subscribers’ reconciliation in ascending name order, one line per subscriber.",
+            "Generate a separate October 31 reconciliation line for each of the two subscribers, ordered by name.",
         ].into_iter().map(str::to_owned).collect(),
     }
 }
