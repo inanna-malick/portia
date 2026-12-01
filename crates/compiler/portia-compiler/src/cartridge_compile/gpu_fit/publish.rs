@@ -149,13 +149,43 @@ impl PreparedFit {
     }
 }
 
-pub fn publish_fit(
-    mut prepared: PreparedFit,
-    request_file: &Path,
-    response_file: &Path,
-    installed: Option<&Path>,
-    output: &Path,
-) -> Result<WireCartridgeManifestJson> {
+pub struct FittedCandidate {
+    pub manifest: WireCartridgeManifestJson,
+    pub measurements: BTreeMap<String, BTreeMap<String, f64>>,
+    pub numerical: Option<crate::wire::fitting::NumericalFitTransaction>,
+    source_files: Vec<std::path::PathBuf>,
+}
+
+pub fn realize_fitted_coefficients(
+    prepared: &PreparedFit, files: Option<(&Path,&Path)>, installed: Option<&Path>,
+    native: Option<&crate::cartridge_compile::category_v2::NativeRealization>,
+) -> Result<FittedCandidate> {
+    let mut obligations=prepared.obligations.clone();
+    let request=&prepared.request;
+    let identity=&request.checkpoint.compatibility;
+    let mut manifest = if let Some(native)=native {
+        ensure!(native.installed && native.source_sha256==request.source_sha256 &&
+            native.realized_groups==prepared.native_groups && !prepared.native_groups.is_empty(),
+            "native fit is for a different capture or allocation");
+        native.manifest.clone()
+    } else {
+        ensure!(prepared.native_groups.is_empty(),"missing native coefficients for requested physical groups");
+        WireCartridgeManifestJson::default()
+    };
+    manifest.header=Some(WireCartridgeHeader {
+        model_family: identity.canonical_model_family().to_string(),
+        checkpoint_revision: Some(request.checkpoint.revision.clone()),
+        capture_sha256: Some(request.source_sha256.clone()),
+    });
+    manifest.checkpoint_compatibility=Some(identity.clone());
+    manifest.base_intermediate_size=prepared.base_intermediate_size;
+    manifest.widened_slots=prepared.widened_slots;
+    manifest.placement_profile=prepared.placement_profile.clone();
+    let Some((request_file,response_file))=files else {
+        ensure!(request.stages.is_empty() && native.is_some(),"missing numerical fit artifacts");
+        return Ok(FittedCandidate{manifest,measurements:BTreeMap::new(),numerical:None,source_files:Vec::new()});
+    };
+    ensure!(!request.stages.is_empty(),"native-only realization does not consume numerical artifacts");
     let request_bytes = std::fs::read(request_file)?;
     let incoming: serde_json::Value = serde_json::from_slice(&request_bytes)?;
     ensure!(
@@ -182,11 +212,6 @@ pub fn publish_fit(
         .parent()
         .unwrap_or(Path::new("."))
         .join(&response.coefficients.path);
-    prepared.check_output(
-        output,
-        installed,
-        &[request_file, response_file, &coeff_path],
-    )?;
     let coeff = std::fs::read(&coeff_path)?;
     let coeff_sha = digest(&coeff);
     ensure!(
@@ -194,8 +219,6 @@ pub fn publish_fit(
         "coefficient archive digest mismatch"
     );
     let archive = SafeTensors::deserialize(&coeff)?;
-    let frozen_request = prepared.request.clone();
-    let request = &frozen_request;
     let expected_keys: BTreeSet<_> = request
         .stages
         .iter()
@@ -214,24 +237,21 @@ pub fn publish_fit(
                 .all(|m| !m.is_empty() && m.values().all(|v| v.is_finite())),
         "missing, extra or nonfinite per-stage measurements"
     );
-    let identity = &request.checkpoint.compatibility;
-    let mut manifest = WireCartridgeManifestJson {
-        header: Some(WireCartridgeHeader {
-            model_family: identity.canonical_model_family().to_string(),
-            checkpoint_revision: Some(request.checkpoint.revision.clone()),
-            capture_sha256: Some(request.source_sha256.clone()),
-        }),
-        checkpoint_compatibility: Some(identity.clone()),
-        base_intermediate_size: prepared.base_intermediate_size,
-        widened_slots: prepared.widened_slots,
-        placement_profile: prepared.placement_profile.clone(),
-        ..Default::default()
+    let numerical=crate::wire::fitting::NumericalFitTransaction {
+        request_sha256:response.request_sha256.clone(),response_sha256:digest(&response_bytes),coefficients_sha256:coeff_sha,
     };
     let mut measurements = BTreeMap::new();
     let mut verified_companions = BTreeSet::new();
+    for (layer,entries) in &manifest.permanent_static {
+        for entry in entries{verified_companions.insert((MountPolicy::PermanentStatic,*layer,entry.slot_lo,entry.slot_hi));}
+    }
+    for (bank,layers) in &manifest.banks {
+        for (layer,entries) in layers {for entry in entries {verified_companions.insert((MountPolicy::DynamicBank(bank.0),*layer,entry.slot_lo,entry.slot_hi));}}
+    }
     let wanted = prepared
         .measured_kernels
         .iter()
+        .filter(|k|request.stages.iter().any(|s|s.key==k.key))
         .flat_map(|k| k.inputs.values())
         .collect::<BTreeSet<_>>();
     let orig = if wanted.is_empty() {
@@ -242,7 +262,7 @@ pub fn publish_fit(
     let physical = request.stages.iter().any(|s| {
         matches!(
             s.kernel,
-            FitKernel::LaminarTransport { .. } | FitKernel::NopeRelationalBridge { .. }
+            FitKernel::LaminarTransport { .. } | FitKernel::NopeRelationalBridge { .. } | FitKernel::SemanticDarkControl {..}
         )
     });
     if physical {
@@ -275,12 +295,10 @@ pub fn publish_fit(
                     .iter()
                     .find(|p| p.key == stage.key)
                     .context("relational kernel outside plan")?;
-                super::relational::install(&prepared, op, stage, &archive, &mut manifest)?;
+                super::relational::install(prepared, op, stage, &archive, &mut manifest)?;
                 continue;
             }
-            FitKernel::SemanticDarkControl { .. } => {
-                bail!("semantic controls require their physical compiled clipboard attachment")
-            }
+            FitKernel::SemanticDarkControl { .. } => continue,
             FitKernel::FisherDiode { slots, .. } => {
                 let (mount, lo, hi) = &prepared.allocated[&stage.key];
                 let h = prepared.obligations[&stage.key].v_target.len();
@@ -301,6 +319,12 @@ pub fn publish_fit(
             }
         }
     }
+    if request.stages.iter().any(|s| matches!(s.kernel,FitKernel::SemanticDarkControl{..})) {
+        super::operations::semantic::Publication {
+            prepared,response:&numerical,operands:&orig,coefficients:&archive,
+            installed:installed.context("semantic controls require the measured installed substrate")?,
+        }.install(&mut manifest,&mut measurements)?;
+    }
     for op in &prepared.measured_kernels {
         let Some(stage) = request.stages.iter().find(|s| s.key == op.key) else {
             continue;
@@ -308,12 +332,12 @@ pub fn publish_fit(
         if matches!(stage.kernel, FitKernel::LaminarTransport { .. }) {
             measurements.insert(
                 op.key.clone(),
-                super::transport::verify(op, stage, &orig, &archive, &mut prepared.obligations)?,
+                super::transport::verify(op, stage, &orig, &archive, &mut obligations)?,
             );
         }
         if let FitKernel::NopeRelationalBridge { .. } = stage.kernel {
             let audit = super::relational::verify(
-                &prepared,
+                prepared,
                 op,
                 stage,
                 &orig,
@@ -332,18 +356,40 @@ pub fn publish_fit(
             measurements.insert(op.key.clone(), audit);
         }
     }
-    let obligations = std::mem::take(&mut prepared.obligations)
-        .into_values()
-        .collect::<Vec<_>>();
     if !obligations.is_empty() {
-        manifest.bisimulation_receipt =
-            Some(crate::lowering::bisimulation::verify_with_companions(
-                &manifest,
-                &prepared.capture,
-                &obligations,
-                &verified_companions,
-            )?);
+        let fitted=crate::lowering::bisimulation::verify_with_companions(&manifest,&prepared.capture,&obligations.into_values().collect::<Vec<_>>(),&verified_companions)?;
+        manifest.bisimulation_receipt=Some(join_observations(manifest.bisimulation_receipt.take(),fitted)?);
     }
+    manifest.seal_physical_executable()?;
+    Ok(FittedCandidate{manifest,measurements,numerical:Some(numerical),source_files:vec![request_file.to_owned(),response_file.to_owned(),coeff_path]})
+}
+
+fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fitted:crate::wire::WireBisimulationReceipt) -> Result<crate::wire::WireBisimulationReceipt>{
+    if let Some(n)=native {
+        ensure!(n.bisimulation_holds()&&fitted.bisimulation_holds(),"cannot join failed physical group audits");
+        fitted.total_leaves_verified+=n.total_leaves_verified;
+        fitted.positive_rows_checked+=n.positive_rows_checked;
+        fitted.negative_rows_checked+=n.negative_rows_checked;
+        fitted.min_positive_gate_pre_silu=fitted.min_positive_gate_pre_silu.min(n.min_positive_gate_pre_silu);
+        fitted.max_negative_gate_pre_silu=fitted.max_negative_gate_pre_silu.max(n.max_negative_gate_pre_silu);
+        fitted.max_negative_swiglu_leak_l2=fitted.max_negative_swiglu_leak_l2.max(n.max_negative_swiglu_leak_l2);
+        fitted.min_positive_chordal_cosine=fitted.min_positive_chordal_cosine.min(n.min_positive_chordal_cosine);
+        fitted.leak_ceiling=fitted.leak_ceiling.min(n.leak_ceiling);
+        fitted.post_bf16_forbidden_leak_tan=Option::into_iter(fitted.post_bf16_forbidden_leak_tan).chain(n.post_bf16_forbidden_leak_tan).reduce(f64::max);
+        fitted.post_bf16_forbidden_leak_rad=Option::into_iter(fitted.post_bf16_forbidden_leak_rad).chain(n.post_bf16_forbidden_leak_rad).reduce(f64::max);
+        fitted.mode_decode=crate::wire::ModeDecodeAudit::new(n.mode_decode.checked()+fitted.mode_decode.checked(),n.mode_decode.matches()+fitted.mode_decode.matches())?;
+        fitted.headwind_audits.extend(n.headwind_audits); fitted.margin_assists.extend(n.margin_assists);
+        fitted.epistemic_bridges.extend(n.epistemic_bridges);fitted.deltanet_controls.extend(n.deltanet_controls);fitted.reflex_clamps.extend(n.reflex_clamps);
+    }
+    Ok(fitted)
+}
+
+pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, output:&Path)->Result<WireCartridgeManifestJson>{
+    ensure!(!prepared.partial,"cannot publish a partial executable");
+    let FittedCandidate{mut manifest, measurements,numerical,source_files}=realize_fitted_coefficients(&prepared,files,installed,native)?;
+    prepared.check_output(output,installed,&source_files.iter().map(|f|f.as_path()).collect::<Vec<_>>())?;
+    let request=&prepared.request;
+    let identity=&request.checkpoint.compatibility;
     let executable_sha256 = manifest.physical_executable_sha256()?;
     let interference = prepared
         .stage_replay
@@ -385,11 +431,7 @@ pub fn publish_fit(
         mode: request.compilation_mode,
         plan_sha256: request.plan_sha256.clone(),
         capture_sha256: request.source_sha256.clone(),
-        numerical: Some(crate::wire::fitting::NumericalFitTransaction {
-            request_sha256: response.request_sha256,
-            response_sha256: digest(&response_bytes),
-            coefficients_sha256: coeff_sha,
-        }),
+        numerical,
         executable_sha256,
         interference,
         measurements,
@@ -423,6 +465,7 @@ pub fn publish_fit(
         ),
     }
     manifest.verify_compiled_circuit_integrity()?;
-    write_json(output, &manifest)?;
+    super::operations::semantic::publish_sidecars(&manifest, &prepared.source_directory,output)?;
+    if let Some(native)=native {native.publish_verified(output,&manifest)?;} else {write_json(output,&manifest)?;}
     Ok(manifest)
 }

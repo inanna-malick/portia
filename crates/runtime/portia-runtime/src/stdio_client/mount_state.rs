@@ -109,8 +109,7 @@ impl MountedCartridgeState {
                     .is_none_or(|s| !portia_core::provenance::is_valid_sha256_hex(s))
                 || release.installed_substrate.files.get("config.json")
                     != Some(&hello.config_sha256)
-                || release.installed_substrate.files.get("tokenizer.json")
-                    != Some(&hello.tokenizer_sha256)
+                || release.installed_substrate.worker_tokenizer_sha256 != hello.tokenizer_sha256
                 || release.installed_substrate.base_intermediate_size != hello.intermediate_size
                 || release.compute_dtype != hello.compute_dtype
                 || hello.mounted_banks_sha256.as_ref() != Some(&release.replay_sha256)

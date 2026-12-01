@@ -53,7 +53,7 @@ impl FitKernel {
         match self {
             Self::FisherDiode { .. } => &["activations", "residuals", "target"],
             Self::LaminarTransport { .. } => &["probe_ids", "probe_offsets", "forbidden"],
-            Self::SemanticDarkControl { .. } => &["activations", "targets", "frame", "twin_ids"],
+            Self::SemanticDarkControl { .. } => &["activations", "targets", "frame", "twin_ids", "readout"],
             Self::NopeRelationalBridge { .. } => &[
                 "ddl_residuals",
                 "query_residuals",
@@ -96,6 +96,10 @@ pub struct PlannedKernel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operand", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FitReceiver {
+    Clipboard {
+        leaf: String,
+        slot: portia_arch::ir_id::ClipboardSlotId,
+    },
     Transport {
         leaf: String,
         column: usize,
@@ -113,14 +117,14 @@ pub enum FitReceiver {
 impl FitReceiver {
     pub fn leaf(&self) -> &str {
         match self {
-            Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
+            Self::Clipboard { leaf, .. } | Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
                 leaf
             }
         }
     }
     pub(super) fn leaf_mut(&mut self) -> &mut String {
         match self {
-            Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
+            Self::Clipboard { leaf, .. } | Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
                 leaf
             }
         }
@@ -194,11 +198,14 @@ pub struct FitSiblingPair {
     /// Both normalized gate matrices have one row for this comparison at this index.
     pub gate_row: usize,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
     #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
     pub physical_histories: PhysicalFitHistories,
+    /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paired_midpoints: BTreeMap<String, Vec<FitSiblingPair>>,
@@ -272,6 +279,10 @@ pub struct PreparedFit {
     pub outcomes: BTreeMap<String, FitDisposition>,
     pub obligations: BTreeMap<String, PipeSlotObligationSpec>,
     pub measured_kernels: Vec<PlannedKernel>,
+    pub(super) pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
+    pub native_groups:BTreeSet<usize>,
+    pub(crate) partial:bool,
     pub circuit: crate::ir::Circuit,
     pub allocation: crate::ir::regalloc::RegisterAllocationPlan,
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
