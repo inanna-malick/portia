@@ -14,11 +14,11 @@ use crate::{
 use anyhow::Result;
 use portia_arch::bpe_encoder::HfPlainBpeEncoder;
 use portia_core::{
+    CapturedLayerState, CartridgeBank,
     domain::epistemic::{
         BoundaryGrade, CognitiveHabit, EpistemicCoords, EpistemicEvidence, EpistemicReading,
         Identifiability, Resolvability, Visibility,
     },
-    CapturedLayerState, CartridgeBank,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -228,6 +228,26 @@ pub(super) fn registration(
         registration: output,
         states,
     })
+}
+
+#[test]
+fn registered_guard_digest_requires_observed_coding_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    install_tokenizer(dir.path())?;
+    let sources = registration(dir.path(), dir.path(), "fixture", 0)?;
+    let registration: BTreeMap<CognitiveHabit, StanceFiles> =
+        serde_json::from_slice(&fs::read(sources.registration)?)?;
+    let mut files = registration[&CognitiveHabit::IsolateDistractors].clone();
+    files.fragment_sha256.insert(
+        StanceDomain::Coding,
+        files.fragment_sha256[&StanceDomain::Math].clone(),
+    );
+    let Err(error) = files.open_fragment(&dir.path().join(&files.math), StanceDomain::Math, true)
+    else {
+        anyhow::bail!("accepted a registered coding guard with no source");
+    };
+    assert!(error.to_string().contains("coding guard source"));
+    Ok(())
 }
 
 impl Sources {
