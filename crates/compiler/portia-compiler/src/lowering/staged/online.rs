@@ -334,7 +334,7 @@ fn source_rows(
             leaf.label.as_str()
         };
         if let Organ::PinIntent{clipboard}=leaf.wire.organ() {
-            if evidence.stages.get(name).is_none() {
+            if !evidence.stages.contains_key(name) {
                 for slot in &clipboard.slots {
                     let port=crate::lowering::PinReceiver{group:leaf.coalesce_group_id,port:crate::lowering::PinCapturePort::Read(slot.id),
                         locus:match slot.read {portia_arch::wire::PulseDriver::SemanticTwinDiode{locus}=>locus,_=>continue},layer};
