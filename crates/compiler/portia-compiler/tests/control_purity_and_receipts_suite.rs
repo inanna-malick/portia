@@ -542,14 +542,18 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
 
     // 2. Per-obligation `layer_idx` filtering: Layer 0 pairs carry heavy `e_5` nuisance while
     // Layer 1 pairs vary only along orthogonal `e_7` (`0` `e_5` variance).
+    let mut prom = vec![0.0_f64; d];
+    prom[4] = 1.0;
+    prom[5] = 2.0;
+
     let c0 = Locus::new().drives(Organ::ResidualRotation {
         layer: LayerIndex::new(0),
-        target_dir: unit_vec(d, 4),
+        target_dir: prom.clone(),
         angle: ChordalAngleRad::new(0.25),
     });
     let c1 = Locus::new().drives(Organ::ResidualRotation {
         layer: LayerIndex::new(1),
-        target_dir: unit_vec(d, 4),
+        target_dir: prom.clone(),
         angle: ChordalAngleRad::new(0.25),
     });
     let plan = LoweredCircuitPlan {
@@ -566,10 +570,6 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
         capture_stages: Vec::new(),
         sidecar_bindings: Vec::new(),
     };
-
-    let mut prom = vec![0.0_f64; d];
-    prom[4] = 1.0;
-    prom[5] = 2.0;
 
     let mk_pair = |id: &str, layer_opt: Option<usize>, nuis_axis: usize, nuis_val: f64| -> Value {
         let mut pre_p = vec![0.0_f64; d];

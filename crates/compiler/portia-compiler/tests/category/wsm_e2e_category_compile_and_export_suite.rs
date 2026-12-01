@@ -667,14 +667,19 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         bind_and_verify_activation_sidecar(&sidecar_path, None, None).expect("bind sidecar");
     binding_rcpt.sidecar_rel_path = "category_acts.safetensors".to_string();
 
+    let mut promote = vec![0.0_f64; d];
+    promote[4] = 1.0;
+    promote[5] = 2.0; // `e_5` carries heavy sibling nuisance variance in `fx.sibling_pairs`!
+    let suppress = vec![0.0_f64; d];
+
     let c1 = Locus::new().drives(Organ::ResidualRotation {
         layer: LayerIndex::new(1),
-        target_dir: unit_vec(d, 4),
+        target_dir: promote.clone(),
         angle: ChordalAngleRad::new(0.26),
     });
     let c2 = Locus::new().drives(Organ::ResidualRotation {
         layer: LayerIndex::new(1),
-        target_dir: unit_vec(d, 3),
+        target_dir: promote.clone(),
         angle: ChordalAngleRad::new(0.24),
     });
     let plan = LoweredCircuitPlan {
@@ -697,11 +702,6 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
     let abl_dir = tmp.path().join("widened_ablations");
     let active_out = tmp.path().join("widened_active.json");
     let spec_path = tmp.path().join("widened_sidecar_spec.json");
-
-    let mut promote = vec![0.0_f64; d];
-    promote[4] = 1.0;
-    promote[5] = 2.0; // `e_5` carries heavy sibling nuisance variance in `fx.sibling_pairs`!
-    let suppress = vec![0.0_f64; d];
 
     let spec_val = json!({
         "lowered_circuit_plan_v2": plan,
@@ -881,7 +881,7 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
             },
             circuit: Some(Locus::new().drives(Organ::ResidualRotation {
                 layer: LayerIndex::new(1),
-                target_dir: unit_vec(d, 4),
+                target_dir: prom_34.clone(),
                 angle: ChordalAngleRad::new(0.25),
             })),
             capture_stages: Vec::new(),
