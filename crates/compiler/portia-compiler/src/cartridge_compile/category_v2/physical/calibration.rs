@@ -1,7 +1,7 @@
 //! Calibration operands shared by offline realization and live staged capture.
 use super::super::{CategorySlotObligationSpec, CategoryV2CompileInputSpec};
 use super::*;
-use crate::cartridge_compile::CompileCartridgeInputSpec;
+use crate::cartridge_compile::{CompileCartridgeInputSpec, PipeSlotObligationSpec};
 use crate::ir::lowered_plan::{SidecarBindingReceipt, SidecarRowMatrices};
 use crate::ir::{regalloc::AllocatedWireLeaf, CaptureStageSpec};
 
@@ -79,6 +79,7 @@ pub fn bind_stage_calibration(
         bail!("live calibration stage has no allocated receivers");
     }
     let sql_owned;
+    let mut sql_readouts = None;
     let sql_receipts;
     let (options, bindings) = if let Some(category) = category {
         (
@@ -86,8 +87,10 @@ pub fn bind_stage_calibration(
             category.plan.lowered().sidecar_bindings.as_slice(),
         )
     } else {
-        let source: CompileCartridgeInputSpec =
+        let mut source: CompileCartridgeInputSpec =
             serde_json::from_reader(std::fs::File::open(input)?)?;
+        source.hydrate_fit_readouts(input, Some(installed))?;
+        sql_readouts = Some((source.fit_evidence, source.obligations.unwrap_or_default()));
         #[derive(Deserialize)]
         struct CapturedPlan {
             #[serde(default)]
@@ -149,6 +152,13 @@ pub fn bind_stage_calibration(
             leaf.label
         );
         let declared_axis = declared_target(leaf.wire.organ());
+        if let Some((evidence, obligations)) = &sql_readouts {
+            let _ = PipeSlotObligationSpec::for_allocated_leaf(obligations, leaf)?;
+            if let Some(direction) = evidence.measured_sql_readout(leaf)? {
+                let row = direction.direction.as_ref().with_context(|| format!("{}: selected degenerate SQL readout", leaf.label))?;
+                state.bind_target_direction(&leaf.label, layer, row.clone())?;
+            }
+        }
         let Some(ob) = declared.get(leaf.label.as_str()) else {
             ensure!(
                 !matches!(leaf.wire.organ(), Organ::MarginAssist { .. }),

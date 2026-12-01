@@ -15,7 +15,7 @@ use crate::numerics::{
 };
 use crate::solvers::deltanet::scrub::RetentionSchedule;
 use crate::wire::layer::LayerMap;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use portia_core::{LayerIndex, Mode, RmsNormWeightConvention, TokenId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -455,7 +455,7 @@ impl CompilerWeightGeometrySpec {
         suppress_indices: &[usize],
         suppress_weight: f64,
         convention: RmsNormWeightConvention,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Option<Vec<f64>>> {
         if promote_indices.is_empty() {
             bail!("token contrast requires at least 1 promoted row");
         }
@@ -515,8 +515,8 @@ impl CompilerWeightGeometrySpec {
                 .collect()
         };
 
-        normalize_unit_vec(&v_dir)
-            .ok_or_else(|| anyhow::anyhow!("degenerate readout contrast vector"))
+        ensure!(crate::numerics::l2_norm(&v_dir).is_finite(), "non-finite readout contrast");
+        Ok(normalize_unit_vec(&v_dir))
     }
 
     /// Derive a unit-normalized readout vector for an explicit [`TokenReadoutContrastSpec`].
@@ -533,6 +533,19 @@ impl CompilerWeightGeometrySpec {
         contrast: &TokenReadoutContrastSpec,
         convention: RmsNormWeightConvention,
     ) -> Result<Vec<f64>> {
+        self.optional_token_readout(contrast, convention)?.context("degenerate readout contrast vector")
+    }
+
+    /// A finite contrast with no resolvable norm has no physical direction.
+    pub fn try_token_readout(&self, contrast: &TokenReadoutContrastSpec) -> Result<Option<Vec<f64>>> {
+        self.optional_token_readout(contrast, self.rmsnorm_convention)
+    }
+
+    fn optional_token_readout(
+        &self,
+        contrast: &TokenReadoutContrastSpec,
+        convention: RmsNormWeightConvention,
+    ) -> Result<Option<Vec<f64>>> {
         if contrast.promote_token_ids.is_empty() {
             bail!("token contrast needs a promoted token");
         }
@@ -590,6 +603,15 @@ impl CompilerWeightGeometrySpec {
         &self,
         convention: RmsNormWeightConvention,
     ) -> Result<BTreeMap<Mode, Vec<f64>>> {
+        self.optional_mode_readouts(convention)?.into_iter().map(|(mode, direction)| {
+            Ok((mode, direction.with_context(|| format!("degenerate mode readout target for {mode:?}"))?))
+        }).collect()
+    }
+
+    pub(crate) fn optional_mode_readouts(
+        &self,
+        convention: RmsNormWeightConvention,
+    ) -> Result<BTreeMap<Mode, Option<Vec<f64>>>> {
         let d = self.norm_weight.len();
         if d == 0 {
             bail!("CompilerWeightGeometrySpec norm_weight is empty");
@@ -618,10 +640,9 @@ impl CompilerWeightGeometrySpec {
             ];
             for key in candidates {
                 if let Some(vec) = self.named_token_unembeddings.get(&key) {
-                    if vec.len() == d {
-                        ordered_modes.push((mode, vec.clone()));
-                        break;
-                    }
+                    ensure!(vec.len() == d, "{mode:?} unembedding dimension mismatch");
+                    ordered_modes.push((mode, vec.clone()));
+                    break;
                 }
             }
         }
@@ -634,17 +655,12 @@ impl CompilerWeightGeometrySpec {
         let mut out = BTreeMap::new();
         for (idx, &(mode, _)) in ordered_modes.iter().enumerate() {
             let others: Vec<usize> = (0..n_m).filter(|&j| j != idx).collect();
-            let mut unit_v =
-                self.compile_contrast_from_rows(&rows, &[idx], &others, 1.0, convention)?;
-            if let Some(ref q_sql) = sql_basis {
-                let proj = q_sql.project_out(&unit_v);
-                unit_v = normalize_unit_vec(&proj).ok_or_else(|| {
-                    anyhow::anyhow!("degenerate mode readout target for {mode:?}")
-                })?;
-                debug_assert!(self
-                    .protected_sql_embeddings
-                    .iter()
-                    .all(|r| dot_f64(&unit_v, r).abs() < 1e-8));
+            let mut unit_v = self.compile_contrast_from_rows(&rows, &[idx], &others, 1.0, convention)?;
+            if let (Some(q_sql), Some(v)) = (&sql_basis, &unit_v) {
+                let proj = q_sql.project_out(v);
+                ensure!(crate::numerics::l2_norm(&proj).is_finite(), "non-finite projected mode direction");
+                unit_v = normalize_unit_vec(&proj);
+                debug_assert!(unit_v.as_ref().is_none_or(|u| self.protected_sql_embeddings.iter().all(|r| dot_f64(u, r).abs() < 1e-8)));
             }
             out.insert(mode, unit_v);
         }
