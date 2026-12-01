@@ -242,3 +242,45 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
     tree.branch_factor = tree.branch_factor.max(tree.nodes.iter().filter(|n| n.parent_node_id().is_none()).count());
     Ok(())
 }
+
+#[test]
+fn both_missing_contract_endpoints_are_attained_by_admissible_saturday_enrollments() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use portia_sql::SqlScalar;
+    let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 77,
+        CausalWorldState { projection: DbProjectionOp::Billing { retained_history: false },
+            operational_rows: 160u16.try_into()?, disturbances: Default::default() })?;
+    world.verify_witnesses()?;
+    let tree = tree::operational_tree(world, InteractionChannel::HumanColleague, 0);
+    let model = tree.world.operational().unwrap();
+    let b = names(model);
+    let base = &tree.nodes[2];
+    let completed = node(model, true, StoryBeat::Resolution, base.coord, &base.session, &base.transition.entering);
+    let NodeOracleSpec::ReadQuery { reference_sql: realized, .. } = completed.oracle else { unreachable!() };
+    let mut values = Vec::new();
+    for tier in [b.key, b.key + 1] {
+        let db = tree.world.open_in_memory()?;
+        let term = b.term[0];
+        db.execute_raw_setup(&format!("INSERT INTO {term} VALUES ({},{tier},'2026-01-01','2026-11-04');", b.key))?;
+        let outcome = query_sqlite_relation(&db, &realized)?;
+        let [row] = outcome.rows.as_slice() else { anyhow::bail!("expected a single contracted tier"); };
+        let [_, SqlScalar::Int(cents)] = row.as_slice() else { anyhow::bail!("expected credit in cents"); };
+        values.push(*cents);
+    }
+    values.sort_unstable();
+    let bound = tree.nodes.iter().find(|n| n.scenario.as_ref().is_some_and(|t|
+        t.calibration_exercise == Some(CalibrationExercise::ReconcileHistoricalCredit)
+            && t.read_obligation == ReadObligation::SharpBound)).context("missing credit interval")?;
+    ensure!(values[0] < values[1]);
+    assert_eq!(bound.scenario.as_ref().unwrap().bound, Some(SharpBoundSpec::ClosedInterval {
+        lo: values[0].into(), hi: values[1].into(), law: AlgebraicBoundLaw::RecordedHistory }));
+    for n in tree.nodes.iter().filter(|n| n.scenario.as_ref().is_some_and(|t|
+        t.calibration_exercise == Some(CalibrationExercise::ReconcileHistoricalCredit))) {
+        let replay = replay_lineage_on_live_driver(&tree, n.node_id())?;
+        let grade = evaluate_node_submission(&tree.world, n, NodeSubmission::TurnTrace {
+            steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
+            pre_sqlite_path: None, post_sqlite_path: None });
+        ensure!(grade.is_perfect(), "historical credit node {}: {grade:?}", n.node_id());
+    }
+    Ok(())
+}

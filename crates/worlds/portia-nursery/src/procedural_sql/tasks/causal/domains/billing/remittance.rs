@@ -52,7 +52,7 @@ fn locate(
     } = a;
     let focus = &a.billing.focal;
     let sql = a.candidates();
-    let request=format!("For {focus}, give me the statement number, units and charge in cents for the statement flagged on the payer’s advice for remittance {reference}. I have the advice here if the posting does not identify a single statement.");
+    let request=format!("For {focus}, give me the statement number, units and charge in cents from the posted applications of remittance {reference}. When a remittance covers several of our statements, the payer marks one for reconciliation on the paper advice I hold.");
     let mut turn = CausalTurn::new(
         ArcTemplate::BitemporalBilling,
         StoryBeat::Opening,
