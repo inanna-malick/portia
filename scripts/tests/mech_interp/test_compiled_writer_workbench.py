@@ -578,6 +578,7 @@ def signed_mode_fixture(checkpoint, output, prepare):
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     literals = [" ABSTAIN]", " WRITE]"]
     decoder = ModeReader(tokenizer)
+    relay_literals = literals + [label + "\n" for label in literals]
     ids = [tokenizer.encode(literal, add_special_tokens=False)[0] for literal in literals]
     direction = model.lm_head.weight[ids[0]].float() - model.lm_head.weight[ids[1]].float()
     captures, residuals, results = [], [], []
@@ -594,7 +595,7 @@ def signed_mode_fixture(checkpoint, output, prepare):
             if cohort == 0:
                 logits = forward.logits[0, -1].float()
                 labels = [
-                    decoder.complete(model, forward.past_key_values, logits, literals, alternative)["mode"]
+                    decoder.complete(model, forward.past_key_values, logits, relay_literals, alternative)["mode"]
                     for alternative in (False, True)
                 ]
                 results.append({"labels": labels, "abstain_minus_write": (logits[ids[0]] - logits[ids[1]]).item()})
