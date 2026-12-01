@@ -118,6 +118,21 @@ fn exercise(tokenizer: &TokenizerHarness) {
     let mut token_leak = right.clone();
     token_leak[0].token_ids.pop();
     assert!(verify(&token_leak).is_err());
+    let digest = |span: &EpisodeWireSpan| {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        span.hash_consumed_tokens(&mut hash).unwrap();
+        hash.finalize()
+    };
+    let mut private_change = left[target].clone();
+    let EpisodeSpanKind::ToolObservation { event_id, .. } = &mut private_change.kind else { unreachable!() };
+    *event_id = "private-event-from-another-replay".into();
+    private_change.captured_layers.insert(portia_core::LayerIndex(7), portia_core::CapturedLayerState {
+        pre_mlp: vec![10.0], residual: None,
+    });
+    assert_eq!(digest(&private_change), digest(&left[target]));
+    assert_ne!(digest(&left[target]), digest(&right[target]));
+    assert_ne!(digest(&bank_leak[1]), digest(&right[1]));
     let mut late = left.clone();
     late.extend_from_slice(&right[target..]);
     assert!(verify(&late).is_err());
