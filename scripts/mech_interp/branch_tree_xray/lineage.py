@@ -7,6 +7,8 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
+from portia_schemas.nursery_report import sql_socket_envelopes
+
 
 MISSING_FAILURE_PROMPT_TOKENS_MSG = (
     "failure record lacks captured prompt_token_ids; refusing to synthesize a fake prompt-only forward pass"
@@ -226,13 +228,15 @@ def _normalize_access_label(raw_access: Optional[str]) -> Optional[str]:
     raise ValueError(f"Invalid SQL session access mode {raw_access!r}")
 
 
-def _format_sql_session_socket_envelope(socket: Dict[str, Any]) -> str:
+def _sql_socket_bytes(socket: Dict[str, Any]) -> tuple[str, str]:
     dialect_raw = str(socket.get("dialect") or "sqlite3").strip().lower()
     dialect = "sqlite3" if dialect_raw in ("sqlite", "sqlite3") else dialect_raw
     access = _normalize_access_label(socket.get("access_mode") or socket.get("access")) or "read-write"
     caller_raw = str(socket.get("caller") or socket.get("channel") or "human_colleague").strip().lower()
-    caller = "subagent IPC" if "subagent" in caller_raw or caller_raw == "ipc" else "colleague session"
-    return f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (schema undisclosed).<|im_end|>\n"
+    callers = {"subagent_ipc": "subagent IPC", "subagent-ipc": "subagent IPC", "subagent ipc": "subagent IPC",
+               "subagent": "subagent IPC", "ipc": "subagent IPC", "human_colleague": "colleague session",
+               "human-colleague": "colleague session", "colleague": "colleague session", "colleague session": "colleague session"}
+    return sql_socket_envelopes(dialect, access, callers.get(caller_raw, caller_raw))
 
 
 def _format_task_user_envelope(user_prompt: str, access_transition: Optional[str]) -> str:
@@ -385,15 +389,24 @@ def reconstruct_node_lineage_spans(
     spans: List[BranchWireSpan] = []
     disclosed_access: Optional[str] = None
     first_socket = chain[0].get("sql_socket") or target_node.get("sql_socket") or episode.get("sql_socket")
+    root = chain[0]
+    socket_span = next((span for record in (root, *root.get("turns", ()), episode)
+                        for span in record.get("spans", ())
+                        if isinstance(span.get("kind"), dict) and "EnvironmentSocket" in span["kind"]), None)
+    if socket_span is not None:
+        fields = socket_span["kind"]["EnvironmentSocket"]
+        recorded = fields["socket"]
+        text = socket_span["text"]
+        if (fields.get("turn_index") != 0 or socket_span.get("pen") != "HarnessPen"
+                or socket_span.get("requested_bank") != "Base" or socket_span.get("resolved_bank") != "Base"
+                or text not in _sql_socket_bytes(recorded)
+                or (first_socket is not None and text not in _sql_socket_bytes(first_socket))):
+            raise ValueError("recorded environment socket conflicts with SQL session metadata")
+        first_socket = recorded
+        spans.append(_pkg.BranchWireSpan("Base", "Base", text, "env_socket", tuple(socket_span["token_ids"])))
+    elif isinstance(first_socket, dict):
+        spans.append(_pkg.BranchWireSpan("Base", "Base", _sql_socket_bytes(first_socket)[0], "env_socket"))
     if isinstance(first_socket, dict):
-        spans.append(
-            _pkg.BranchWireSpan(
-                "Base",
-                "Base",
-                _format_sql_session_socket_envelope(first_socket),
-                "env_socket",
-            )
-        )
         disclosed_access = _normalize_access_label(
             first_socket.get("access_mode") or first_socket.get("access")
         ) or "read-write"

@@ -705,10 +705,21 @@ class TestBranchTreeXray(unittest.TestCase):
         self.assertEqual(rec_ro["wire_style"], "post_think_direct")
         self.assertEqual(
             rec_ro["spans"][0],
-            ("Base", "Base", "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n", "env_socket", None),
+            ("Base", "Base", "<|im_start|>system\nenv: sqlite3, read-write, colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n", "env_socket", None),
         )
         self.assertIn("env: access changed to read-only.\nUpdate qty to 20 on that item.", rec_ro["full_wire_text"])
         self.assertTrue(rec_ro["full_wire_text"].endswith("</think>\n\n[MODE:"))
+
+        for notice in ["schema undisclosed", "<sql> tool connected, schema undisclosed"]:
+            raw = f"<|im_start|>system\nenv: sqlite3, read-write, colleague session ({notice}).<|im_end|>\n"
+            ep["nodes"][0]["spans"] = [dict(
+                kind={"EnvironmentSocket": dict(turn_index=0, socket=dict(
+                    dialect="sqlite", caller="human_colleague", access="read_write"))},
+                pen="HarnessPen", requested_bank="Base", resolved_bank="Base", text=raw, token_ids=list(raw.encode()),
+            )]
+            archived = reconstruct_node_lineage_spans(ep, 1, stop_before_turn=0)
+            self.assertEqual(archived["spans"][0], ("Base", "Base", raw, "env_socket", tuple(raw.encode())))
+        del ep["nodes"][0]["spans"]
 
         rec_rw = reconstruct_node_lineage_spans(ep, 2, stop_before_turn=0)
         self.assertNotIn("env: access changed to", rec_rw["full_wire_text"])

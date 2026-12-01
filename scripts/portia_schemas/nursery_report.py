@@ -8,6 +8,17 @@ from typing import Literal
 from ._json import Field, read_json
 
 
+def sql_socket_envelopes(dialect: str, access: str, caller: str) -> tuple[str, str]:
+    """Current emission and historical bytes for one physical SQL connection."""
+    if dialect not in ("sqlite3", "postgres", "mysql") or access not in ("read-only", "read-write") or caller not in (
+        "colleague session", "subagent IPC"
+    ):
+        raise ValueError("invalid physical SQL socket")
+    prefix = f"<|im_start|>system\nenv: {dialect}, {access}, {caller} "
+    return (prefix + "(<sql> tool connected, schema undisclosed).<|im_end|>\n",
+            prefix + "(schema undisclosed).<|im_end|>\n")
+
+
 _MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _CLEARANCE_CODES = frozenset("""
     extra_projection recovered_sql_error custom_defaults missing_verification missing_ideal_read
