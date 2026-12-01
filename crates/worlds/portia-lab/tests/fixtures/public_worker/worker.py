@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from wire import PAYLOAD, PublicSession, canonical, digest, store
+from wire import PAYLOAD, PublicSession, canonical, digest, evidence_key, store
 
 
 # The test worker serializes the bytes it actually displayed. The matched
@@ -112,6 +112,8 @@ def main():
                             raise ValueError("public decision receipt mismatch")
                         action = record["action"]
                         memo = record.get("memo")
+                        if record["policy_action_sha256"] != digest([action, memo]):
+                            raise ValueError("public decision bookkeeping digest mismatch")
                     else:
                         if key in controls and not session.negative_steps:
                             session.negative_steps = list(controls[key])
@@ -127,6 +129,7 @@ def main():
                         if action[0] in ("Read", "Write"):
                             action = [action[0], action[1].rstrip().removesuffix(";") + ";"]
                         record = {"input_sha256": key, "decision_sha256": digest(action), "action": action}
+                        record["policy_action_sha256"] = digest([action, memo])
                         if memo is not None:
                             record["memo"] = memo
                         tmp = path.with_suffix(f".{os.getpid()}.tmp")
@@ -165,6 +168,7 @@ def main():
                 if span.phase == "PayloadBody":
                     mode, payload = session.choice
                     receipt = {"wire_prefix_sha256": session.prefix_hash.hexdigest(),
+                                  "public_evidence_sha256": evidence_key(session.history, session.prompt, session.turns[:-1]),
                                   "effective_tokenizer_sha256": checkpoint.sha256,
                                   "effective_vocab_size": checkpoint.width, "mode": mode,
                                   "grammar_sha256": span.grammar_digest, "span": span.text,
