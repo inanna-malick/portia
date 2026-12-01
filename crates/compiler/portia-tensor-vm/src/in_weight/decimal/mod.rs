@@ -2,12 +2,14 @@
 //! denominators are computed from token positions. Quotient stages compare and
 //! subtract decimal multiples of the divisor inside the native SwiGLUs.
 use super::{zeros, TensorVmError};
+mod carry;
 mod integer;
 mod long_division;
 mod physical;
+mod ports;
 pub use integer::lower_integer_arithmetic;
 pub use long_division::{lower_digit_serial_division, DivisionRegisters};
-use physical::{scaled, Circuit, Signal};
+use physical::{scaled, Circuit};
 
 use safetensors_surgeon::{
     OutputStrategy, Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GeometryWitness,
@@ -127,12 +129,22 @@ fn check_digit_emissions(lexer: &crate::CompiledLexerTables) -> Result<(), Tenso
     Ok(())
 }
 
-/// Physical arithmetic targets have different resource requirements. The
-/// streaming divider reserves one native carry register per quotient position.
+/// Calibrated operand precision of the fixed-width FP32 binary ALU.
+#[derive(Debug, Clone, Copy)]
+pub enum IntegerOperandWidth {
+    OneDigit,
+    TwoDigits,
+}
+
+/// Calibrated FP32 integer microkernels, each bounded by its token-history window.
 #[derive(Debug, Clone, Copy)]
 pub enum DecimalProgram {
-    IntegerAlu { operand_digits: usize },
-    DigitSerialDivision { dividend_digits: usize },
+    /// Two unsigned input operands of one or two digit tokens, signed results.
+    IntegerAlu { operand_digits: IntegerOperandWidth },
+    /// Finite dividend window, one nonzero digit divisor, exact integral results.
+    DigitSerialDivision {
+        dividend_digits: std::num::NonZeroUsize,
+    },
 }
 
 pub enum DecimalDeployment {
@@ -141,7 +153,7 @@ pub enum DecimalDeployment {
 }
 
 impl crate::TensorVmBundle {
-    /// Publish a stock HF checkpoint for a calibrated residual bus. Recompile
+    /// Publish an FP32 stock HF checkpoint with a physically witnessed calibrated residual bus. Recompile
     /// the source checkpoint's lexical tables to verify its token IDs before
     /// binding the ports and publishing the streaming surgeon plan.
     pub fn export_qwen35_decimal(
@@ -186,6 +198,8 @@ impl crate::TensorVmBundle {
         Qwen35HybridWidenPlan::zero_widen_identity(0, 0, 0, OutputStrategy::CopyUnmodifiedShards)
             .into_patch_plan(source)?;
         let geometry = Qwen35GeometryWitness::read(source)?;
+        check_digit_emissions(&lexer)?;
+        ports::verify_source(source, &geometry, ports, &lexer)?;
         let (plan, receipt) = match program {
             DecimalProgram::IntegerAlu { operand_digits } => (
                 lower_integer_arithmetic(&geometry, ports, operand_digits, &lexer)?,

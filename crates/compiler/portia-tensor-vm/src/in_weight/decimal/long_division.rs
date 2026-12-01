@@ -1,11 +1,8 @@
-//! Unsigned decimal long division with a *sampled-digit* feedback edge. Each
-//! stage owns one native DeltaNet register. Its encoded remainder is committed
-//! when the corresponding quotient token is consumed, then read in later
-//! decode steps. The next stage performs (10 * remainder + digit) / divisor.
+//! Sampled-digit long division with a reusable two-lane remainder and a sticky invalid-prefix bit.
 use super::*;
 
 impl Circuit {
-    fn next_linear_layer(&mut self) -> Result<usize, TensorVmError> {
+    pub(super) fn next_linear_layer(&mut self) -> Result<usize, TensorVmError> {
         loop {
             self.next_layer();
             let layer = self.layers.len() - 1;
@@ -21,23 +18,21 @@ impl Circuit {
         }
     }
 
-    fn store_remainder(
+    fn invalid_prefix_latch(
         &mut self,
         write: usize,
-        values: &[usize],
-        receipt: &mut Vec<usize>,
+        marker: usize,
     ) -> Result<(usize, usize), TensorVmError> {
         let layer = self.next_linear_layer()?;
-        let result = self.wire();
         let present = self.wire();
         let h = self.g.hidden_size();
         let v = self.g.linear_value_head_dim();
         let k = self.g.linear_key_head_dim();
         let group = self.g.linear_num_value_heads() / self.g.linear_num_key_heads();
         let added = 3 * group * v;
-        if present >= h || values.len() >= v {
+        if present >= h || v < 2 {
             return Err(TensorVmError::InvalidConfig(
-                "insufficient RAM for quotient remainder".into(),
+                "insufficient native lanes for the invalid-prefix latch".into(),
             ));
         }
         let mut q = zeros(3 * k, h)?;
@@ -53,17 +48,14 @@ impl Circuit {
         beta[write] = 24.0 / self.ports.unit;
         let mut z = zeros(added, h)?;
         let mut out = zeros(h, added)?;
-        let gain = self.class_readout_gain();
-        for (index, &wire) in values.iter().enumerate() {
-            value[index * h + wire] = 1.0 / self.ports.unit;
-            value[values.len() * h + wire] = 1.0 / self.ports.unit;
-            z[index * h + self.ports.constant] = 1.0 / self.ports.constant_level;
-            out[result * added + index] = index as f32 * gain * self.ports.unit;
-            out[present * added + index] = gain * self.ports.unit;
-        }
-        for i in 0..=values.len() {
-            cv[i * taps + taps - 1] = 1.0;
-        }
+        // Duplicate a single latched bit into value and ballast. A zero
+        // marker on an equals token resets the previous expression's latch.
+        value[marker] = 1.0 / self.ports.unit;
+        value[h + marker] = 1.0 / self.ports.unit;
+        z[self.ports.constant] = 1.0 / self.ports.constant_level;
+        out[present * added] = self.class_readout_gain() * self.ports.unit;
+        cv[taps - 1] = 1.0;
+        cv[2 * taps - 1] = 1.0;
         self.plan.attention_payloads.insert(
             layer,
             Qwen35AttentionPayload::Delta(Qwen35DeltaPayload {
@@ -76,14 +68,17 @@ impl Circuit {
                 ..Default::default()
             }),
         );
-        receipt.push(layer);
-        Ok((result, present))
+        Ok((present, layer))
     }
 }
 
-/// Native remainder register layers, in quotient-digit order.
+/// Physical locations of the carry and permanent invalid-prefix registers.
 pub struct DivisionRegisters {
-    pub layers: Vec<usize>,
+    pub remainder_layer: usize,
+    pub invalid_prefix_layer: usize,
+    /// Multiply the difference of the two signed native cache lanes by this
+    /// gain to decode the unnormalized integer sum before reduction modulo 99.
+    pub cache_sum_gain: f32,
 }
 
 /// Decimal digits arrive on the lexical bus. The divisor is a single digit.
@@ -92,16 +87,17 @@ pub struct DivisionRegisters {
 pub fn lower_digit_serial_division(
     geometry: &Qwen35GeometryWitness,
     ports: DecimalPorts,
-    max_digits: usize,
+    max_digits: std::num::NonZeroUsize,
     lexer: &crate::CompiledLexerTables,
 ) -> Result<(Qwen35HybridWidenPlan, DivisionRegisters), TensorVmError> {
     check_ports(geometry, ports)?;
+    let max_digits = max_digits.get();
     let max_offset = max_digits
         .checked_mul(2)
-        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(5))
         .ok_or_else(|| TensorVmError::InvalidConfig("division history width overflows".into()))?;
     let available = (geometry.hidden_size() - ports.workspace_start) / SYMBOLS;
-    if max_digits == 0 || max_offset > available {
+    if max_offset > available {
         return Err(TensorVmError::InvalidConfig(format!(
             "division needs {max_offset} token positions, {available} available"
         )));
@@ -123,7 +119,6 @@ pub fn lower_digit_serial_division(
     let cursors = max_digits + 2;
     c.delay_line(max_offset)?;
 
-    let mut regs = DivisionRegisters { layers: Vec::new() };
     let active = c.wire();
     let divisor = c.wire();
     let multiple_digits = c.wire();
@@ -134,64 +129,69 @@ pub fn lower_digit_serial_division(
     let residues: Vec<_> = (0..10).map(|_| c.wire()).collect();
     for (cursor, &tick) in timing.iter().enumerate() {
         for len in 1..=max_digits {
-            let rhs = cursor + 1;
-            let last = cursor + 3;
-            let first = last + len - 1;
-            let mut match_layout = c.token(cursor, EQUALS);
-            match_layout.extend(c.token(cursor + 2, DIV));
-            if cursor > 0 {
-                match_layout.extend(c.token(cursor - 1, SPACE));
-                for position in 0..cursor - 1 {
-                    match_layout.extend(c.is_digit(position));
+            for gap in 0..=1 {
+                let rhs = cursor + 1;
+                let last = cursor + 3 + gap;
+                let first = last + len - 1;
+                let mut match_layout = c.token(cursor, EQUALS);
+                match_layout.extend(c.token(cursor + 2 + gap, DIV));
+                if gap == 1 {
+                    match_layout.extend(c.token(cursor + 2, SPACE));
                 }
-                match_layout.extend(c.bias(-(cursor as f32)));
-            }
-            match_layout.extend(c.is_digit(rhs));
-            match_layout.extend(scaled(c.token(rhs, 0), -1.0));
-            for index in last..=first {
-                match_layout.extend(c.is_digit(index));
-            }
-            match_layout.extend(scaled(c.prior_token_in_expression(first + 1), -1.0));
-            if len > 1 {
-                match_layout.extend(scaled(c.token(first, 0), -1.0));
-            }
-            match_layout.extend(c.bias(-((len + 3) as f32) + 0.5));
-            let mut observed = c.output(active, 2.0);
-            observed.extend(c.output(tick, 2.0));
-            if len > 1 {
-                observed.extend(c.output(multiple_digits, 2.0));
-            }
-            for &length in &lengths[..len] {
-                observed.extend(c.output(length, 2.0));
-            }
-            c.relu(match_layout.clone(), c.bias(1.0), observed);
-            c.relu(
-                match_layout.clone(),
-                c.number(rhs, 1),
-                c.output(divisor, 2.0),
-            );
-            for (j, &wire) in lhs.iter().take(len).enumerate() {
+                if cursor > 0 {
+                    match_layout.extend(c.token(cursor - 1, SPACE));
+                    for position in 0..cursor - 1 {
+                        match_layout.extend(c.is_digit(position));
+                    }
+                    match_layout.extend(c.bias(-(cursor as f32)));
+                }
+                match_layout.extend(c.is_digit(rhs));
+                match_layout.extend(scaled(c.token(rhs, 0), -1.0));
+                for index in last..=first {
+                    match_layout.extend(c.is_digit(index));
+                }
+                match_layout.extend(scaled(c.prior_token_in_expression(first + 1), -1.0));
+                if len > 1 {
+                    match_layout.extend(scaled(c.token(first, 0), -1.0));
+                }
+                match_layout.extend(c.bias(-((len + 3 + gap) as f32) + 0.5));
+                let mut observed = c.output(active, 2.0);
+                observed.extend(c.output(tick, 2.0));
+                if len > 1 {
+                    observed.extend(c.output(multiple_digits, 2.0));
+                }
+                for &length in &lengths[..len] {
+                    observed.extend(c.output(length, 2.0));
+                }
+                c.relu(match_layout.clone(), c.bias(1.0), observed);
                 c.relu(
                     match_layout.clone(),
-                    c.number(first - j, 1),
-                    c.output(wire, 2.0),
+                    c.number(rhs, 1),
+                    c.output(divisor, 2.0),
                 );
-            }
-            for d in 1..=9 {
-                c.relu(
-                    match_layout.clone(),
-                    c.token(rhs, d),
-                    c.output(divisor_class[d], 2.0),
-                );
-                // Divisibility is checked before emitting any claim. Reduce
-                // the place coefficients modulo d; no full-width FP32 integer.
-                let mut sum = Vec::new();
-                let mut coefficient = 1 % d;
-                for j in 0..len {
-                    sum.extend(scaled(c.number(last + j, 1), coefficient as f32));
-                    coefficient = (10 * coefficient) % d;
+                for (j, &wire) in lhs.iter().take(len).enumerate() {
+                    c.relu(
+                        match_layout.clone(),
+                        c.number(first - j, 1),
+                        c.output(wire, 2.0),
+                    );
                 }
-                c.relu(match_layout.clone(), sum, c.output(residues[d], 2.0));
+                for d in 1..=9 {
+                    c.relu(
+                        match_layout.clone(),
+                        c.token(rhs, d),
+                        c.output(divisor_class[d], 2.0),
+                    );
+                    // Divisibility is checked before emitting any claim. Reduce
+                    // the place coefficients modulo d; no full-width FP32 integer.
+                    let mut sum = Vec::new();
+                    let mut coefficient = 1 % d;
+                    for j in 0..len {
+                        sum.extend(scaled(c.number(last + j, 1), coefficient as f32));
+                        coefficient = (10 * coefficient) % d;
+                    }
+                    c.relu(match_layout.clone(), sum, c.output(residues[d], 2.0));
+                }
             }
         }
     }
@@ -258,47 +258,95 @@ pub fn lower_digit_serial_division(
         c.output(initial, 1.0),
     );
     c.next_layer();
+    // Accumulate x - qD *after* the sampled q reaches the model. Alternate
+    // decimal place coefficients to exploit 10^2 == 1 (mod 99).
+    let sampled = c.wire();
+    let sums = [c.wire(), c.wire()];
+    let parity = [c.wire(), c.wire()];
+    for i in 0..max_digits {
+        let mut live_sample = c.term(timing[i + 2], 1.0);
+        live_sample.extend(c.term(live[i], 1.0));
+        live_sample.extend(c.term(integral, 1.0));
+        live_sample.extend(c.is_digit(0));
+        live_sample.extend(c.bias(-3.5));
+        let mut flags = c.output(sampled, 2.0);
+        flags.extend(c.output(parity[i % 2], 2.0));
+        c.relu(live_sample.clone(), c.bias(1.0), flags);
+        let mut delta = c.term(aligned[i], 1.0);
+        delta.extend(c.term(product, -1.0));
+        if i == 0 {
+            delta.extend(c.term(initial, 10.0));
+        }
+        let mut destinations = c.output(sums[i % 2], 2.0);
+        destinations.extend(c.output(sums[1 - i % 2], 20.0));
+        c.relu(live_sample, delta, destinations);
+    }
+    let (sums, remainder_layer) = carry::accumulate(&mut c, timing[0], sampled, sums)?;
+    let signed = c.wire();
+    for i in 0..2 {
+        c.relu(
+            c.term(parity[i], 1.0),
+            c.term(sums[i], 1.0),
+            c.output(signed, 1.0),
+        );
+    }
+    c.next_layer();
+    // For a valid prefix followed by any digit, the exact candidate before
+    // reduction is in [-81,89]. Intermediate parity sums can be farther
+    // away by at most 99 * 8 per completed pair of previous carries.
+    let remainder = c.wire();
+    c.relu(
+        c.term(sampled, 1.0),
+        c.term(signed, 1.0),
+        c.output(remainder, 1.0),
+    );
+    for m in 0..=(8 * max_digits.div_ceil(2) + 1) {
+        let mut below = c.term(signed, -1.0);
+        below.extend(c.bias(-(99.0 * m as f32) - 1.0));
+        c.step(below, c.term(sampled, 1.0), c.output(remainder, 99.0));
+    }
+    let mut wraps = c.term(signed, 1.0);
+    wraps.extend(c.bias(-99.0));
+    c.step(wraps, c.term(sampled, 1.0), c.output(remainder, -99.0));
+    c.next_layer();
+    // Since D <= 9, [0,D) is disjoint from a negative candidate modulo 99.
+    // Latch an incorrect sampled digit before a later prefix could alias it.
+    let invalid = c.wire();
+    let mut outside = c.term(remainder, 1.0);
+    outside.extend(c.term(divisor, -1.0));
+    c.step(outside, c.term(sampled, 1.0), c.output(invalid, 1.0));
+    c.next_layer();
+    let key = c.wire();
+    let marker = c.wire();
+    let mut reject = c.term(invalid, 1.0);
+    reject.extend(c.bias(-0.5));
+    let mut write = c.output(key, 2.0);
+    write.extend(c.output(marker, 2.0));
+    c.relu(reject, c.bias(1.0), write);
+    c.relu(c.term(timing[0], 1.0), c.bias(1.0), c.output(key, 1.0));
+    let (poisoned, invalid_prefix_layer) = c.invalid_prefix_latch(key, marker)?;
     let numerator = c.wire();
     let emit = c.wire();
-    let mut previous = initial;
-    let mut previous_valid = active;
     let mut space = c.term(integral, 1.0);
     space.extend(c.term(timing[0], 1.0));
     space.extend(c.bias(-1.5));
     c.relu(space, c.bias(1.0), c.output(ports.readout.space, 2.0));
     for i in 0..max_digits {
-        let mut tmp = c.term(previous, 10.0);
+        let mut tmp = c.term(if i == 0 { initial } else { remainder }, 10.0);
         tmp.extend(c.term(aligned[i], 1.0));
         let mut ready = c.term(timing[i + 1], 1.0);
         ready.extend(c.term(live[i], 1.0));
         ready.extend(c.term(integral, 1.0));
-        ready.extend(c.term(previous_valid, 1.0));
-        ready.extend(c.bias(-3.5));
-        c.relu(ready.clone(), tmp.clone(), c.output(numerator, 2.0));
+        ready.extend(c.term(poisoned, -1.0));
+        ready.extend(c.bias(-2.5));
+        c.relu(ready.clone(), tmp, c.output(numerator, 2.0));
         c.relu(ready, c.bias(1.0), c.output(emit, 2.0));
-        if i + 1 == max_digits {
-            break;
-        }
-        let mut remaining = tmp;
-        remaining.extend(c.term(product, -1.0));
-        let mut valid_digit = c.is_digit(0);
-        valid_digit.extend(c.term(previous_valid, 1.0));
-        valid_digit.extend(c.term(timing[i + 2], 1.0));
-        valid_digit.extend(c.bias(-2.5));
-        let key = c.wire();
-        c.relu(valid_digit, c.bias(1.0), c.output(key, 2.0));
-        let values: Vec<_> = (0..9).map(|_| c.wire()).collect();
-        for (r, &wire) in values.iter().enumerate() {
-            // R < D. Out-of-range sampled digits produce an empty register.
-            let larger: Signal = divisor_class
-                .iter()
-                .skip(r + 1)
-                .flat_map(|&w| c.term(w, 1.0))
-                .collect();
-            c.equals_integer(remaining.clone(), r, larger, c.output(wire, 1.0));
-        }
-        (previous, previous_valid) = c.store_remainder(key, &values, &mut regs.layers)?;
     }
+    let regs = DivisionRegisters {
+        remainder_layer,
+        invalid_prefix_layer,
+        cache_sum_gain: (1.0 + (-carry::BETA_LOGIT).exp()) / carry::INPUT_GAIN,
+    };
     let digit = c.quotient_digit(numerator, divisor, 1.0)?;
     c.next_layer();
     c.relu(
