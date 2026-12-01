@@ -70,6 +70,24 @@ impl Matrix {
             cols: info.shape[1],
         })
     }
+    fn receiver_rows(path: &Path, prefixes: usize, vocab: usize, hidden: usize) -> Result<Self> {
+        let (base, header) = read_safetensors_header(path)?;
+        let mut info = header
+            .info("consumer")
+            .context("missing native receiver")?
+            .clone();
+        ensure!(
+            info.shape == [prefixes, vocab, hidden],
+            "native receiver cursor extent mismatch"
+        );
+        info.shape = vec![
+            prefixes
+                .checked_mul(vocab)
+                .context("receiver extent overflow")?,
+            hidden,
+        ];
+        Self::open(path, base, &info)
+    }
     fn row_slice(&mut self, r: usize, c: usize, out: &mut [u8]) -> Result<()> {
         ensure!(
             out.len().is_multiple_of(2)
@@ -208,6 +226,7 @@ fn check_readout(
             || cfg.get("tie_word_embeddings").is_none() && config["tie_word_embeddings"] == true,
         "dark frame requires a witnessed tied word table"
     );
+    crate::numerics::checkpoint::io::verify_tied_vocab_tensors_equal(source)?;
     let (_, gamma) = read_checkpoint_tensor_f64(
         source,
         &[
@@ -235,16 +254,26 @@ fn check_readout(
             }
         }
     }
+    let (_, meta) = read_safetensors_header(capture)?;
+    let tags = meta
+        .metadata()
+        .as_ref()
+        .context("missing physical guard metadata")?;
+    let tokens: Vec<u32> = serde_json::from_str(
+        tags.get("guard_input_ids")
+            .context("missing registered guard input cursors")?,
+    )?;
+    ensure!(
+        tokens == RailConsumerWitness::guard_tokens(vocab)?,
+        "guard input IDs differ from the registered checkpoint grid"
+    );
     let rows = w
         .consumer_prefixes
         .len()
-        .checked_mul(vocab)
+        .checked_mul(tokens.len())
         .context("guard cursor extent overflow")?;
-    let (_, meta) = read_safetensors_header(capture)?;
-    let expected_digest = meta
-        .metadata()
-        .as_ref()
-        .and_then(|m| m.get("ordered_guard_sha256"))
+    let expected_digest = tags
+        .get("ordered_guard_sha256")
         .context("missing ordered guard cursor digest")?;
     let mut guards = Sha256::new();
     guards.update(b"portia.rail.guard.bf16.v1");
@@ -257,18 +286,23 @@ fn check_readout(
             && after.cols == word.rows,
         "require matched disarmed full-vocabulary guard logits"
     );
+    let mut consumer = Matrix::receiver_rows(capture, w.consumer_prefixes.len(), vocab, word.cols)?;
+    let mut hidden = vec![0; word.cols * 2];
     let mut a = vec![0; before.cols * 2];
     let mut b = vec![0; before.cols * 2];
     let mut range = (f32::INFINITY, f32::NEG_INFINITY);
     for r in 0..before.rows {
         before.row_slice(r, 0, &mut a)?;
         after.row_slice(r, 0, &mut b)?;
-        let prefix = &w.consumer_prefixes[r / vocab];
+        let prefix = &w.consumer_prefixes[r / tokens.len()];
         guards.update((prefix.len() as u64).to_le_bytes());
         for token in prefix {
             guards.update(token.to_le_bytes());
         }
-        guards.update(u32::try_from(r % vocab)?.to_le_bytes());
+        guards.update(tokens[r % tokens.len()].to_le_bytes());
+        let cursor = (r / tokens.len()) * vocab + tokens[r % tokens.len()] as usize;
+        consumer.row_slice(cursor, 0, &mut hidden)?;
+        guards.update(&hidden);
         guards.update(&a);
         guards.update(&b);
         for (x, y) in numbers(&a).zip(numbers(&b)) {

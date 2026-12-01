@@ -545,7 +545,6 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
     let work = tempfile::tempdir().expect("create harvest tempdir");
     let spec_json = work.path().join("harvested_category_v2_spec.json");
     let sidecar_st = work.path().join("harvested_activations.safetensors");
-    let compiled_cart = work.path().join("compiled_from_harvest_cartridge.json");
 
     let harvest_out = Command::new(portia_lab_bin())
         .env("PORTIA_DEVICE", "cpu")
@@ -643,32 +642,23 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
         "harvest output/metadata must explicitly retain 0-pass roots: {combined_meta}"
     );
 
-    // Round-trip compile into a `WireCartridgeManifestJson` bundle (via `compile_category_v2_bundle`,
-    // plus `portia-cli compile` subprocess when sibling binary is present in target dir):
-    let bundle_out = compile_category_v2_bundle(&spec_json, true, &compiled_cart)
-        .expect("compile_category_v2_bundle must compile harvested spec + sidecar");
-    assert!(compiled_cart.is_file());
-    assert!(bundle_out.widened_slots > 0 || bundle_out.native_replaced_slots > 0);
-    let parsed_cart = WireCartridgeManifestJson::from_json_str(
-        &fs::read_to_string(&compiled_cart).expect("read compiled_cart"),
-    )
-    .expect("compiled cartridge must parse as WireCartridgeManifestJson");
-    parsed_cart
-        .verify_schema_integrity()
-        .expect("compiled cartridge schema integrity");
+    let candidate = realize_native_category(&spec_json, TargetReadoutPolicy::ProductionCheckpointOnly,
+        Some(&fx.plain_copied_chat_ckpt)).unwrap();
+    assert!(candidate.widened_slots > 0 || candidate.native_replaced_slots > 0);
+    candidate.manifest.verify_schema_integrity().unwrap();
 
     if let Some(bin_dir) = Path::new(portia_lab_bin()).parent() {
         let cli_bin = bin_dir.join("portia-cli");
         if cli_bin.is_file() {
-            let cli_cart = work.path().join("cli_compiled_cartridge.json");
+            let request = work.path().join("fit-request.json");
             let cli_res = Command::new(&cli_bin)
                 .args([
                     "compile",
                     "--input-json",
                     spec_json.to_str().expect("utf-8"),
-                    "--allow-synthetic-fixture-targets",
+                    "--compilation-mode", "wind-tunnel-rapid", "--fit-device", "cpu", "--emit-fit-request",
                     "--out-json",
-                    cli_cart.to_str().expect("utf-8"),
+                    request.to_str().expect("utf-8"),
                 ])
                 .output()
                 .expect("run portia-cli compile on harvested spec");
@@ -678,7 +668,10 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
                 String::from_utf8_lossy(&cli_res.stdout),
                 String::from_utf8_lossy(&cli_res.stderr),
             );
-            assert!(cli_cart.is_file());
+            let measured: portia_compiler::cartridge_compile::gpu_fit::FitRequest =
+                serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
+            assert_eq!(measured.capture.sha256, raw_sha);
+            assert!(!measured.stages.is_empty());
         }
     }
 }

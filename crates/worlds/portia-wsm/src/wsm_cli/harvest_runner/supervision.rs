@@ -13,7 +13,6 @@ pub enum HarvestSupervisionMode {
     TargetLookalike,
     MagnitudeFlinch,
     SignedIntermediate,
-    ClauseOrder,
     IsolateDistractor,
     UnitScale,
 }
@@ -26,17 +25,16 @@ impl HarvestSupervisionMode {
             Self::TargetLookalike => "target_lookalike",
             Self::MagnitudeFlinch => "trust_verified_magnitude",
             Self::SignedIntermediate => "trust_verified_signed_intermediate",
-            Self::ClauseOrder => "clause_order",
             Self::IsolateDistractor => "isolate_distractors",
             Self::UnitScale => "unit_scale",
         }
     }
 
-    fn pack(self) -> &'static str {
-        match self {
-            Self::MagnitudeFlinch | Self::SignedIntermediate => "trust_verified_outliers",
-            Self::StochasticRescue | Self::TargetLookalike => "category_rescue",
-            _ => self.obligation(),
+    fn stage_name(self, offset: u8) -> String {
+        if offset == 0 {
+            self.obligation().into()
+        } else {
+            format!("{}_turn_{}", self.obligation(), 1 + offset)
         }
     }
 
@@ -54,8 +52,8 @@ impl HarvestSupervisionMode {
         }
     }
 
-    pub(super) fn from_boundary(edge: &QuantitativeBoundaryReceipt) -> Self {
-        match edge.flipped_axis {
+    pub(super) fn from_boundary(edge: &QuantitativeBoundaryReceipt) -> Option<Self> {
+        Some(match edge.flipped_axis {
             QuantitativeTwinFamily::MagnitudeFlinch => Self::MagnitudeFlinch,
             QuantitativeTwinFamily::ClauseOrderAndSign
                 if edge.fail.evidence.witness.first_balance < 0
@@ -63,10 +61,10 @@ impl HarvestSupervisionMode {
             {
                 Self::SignedIntermediate
             }
-            QuantitativeTwinFamily::ClauseOrderAndSign => Self::ClauseOrder,
+            QuantitativeTwinFamily::ClauseOrderAndSign => return None,
             QuantitativeTwinFamily::RelevantDistractor => Self::IsolateDistractor,
             QuantitativeTwinFamily::UnitScale => Self::UnitScale,
-        }
+        })
     }
 }
 
@@ -78,10 +76,47 @@ pub enum HarvestFitWitness {
     LabelPermutation,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarvestPack {
+    Category(CategoryDomainKind),
+    Quantitative(QuantitativeTwinFamily),
+}
+
+impl HarvestPack {
+    pub(super) fn of(pair: &TwinPair) -> Self {
+        use portia_worlds_extra::category::{ReductionTwinKind, TwinMorphism};
+        match &pair.morphism {
+            TwinMorphism::Reduction(ReductionTwinKind::Quantitative { family, .. }) => {
+                Self::Quantitative(*family)
+            }
+            _ => Self::Category(pair.root_id.domain),
+        }
+    }
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Category(CategoryDomainKind::Discourse) => "category_discourse",
+            Self::Category(CategoryDomainKind::Reduction) => "category_reduction",
+            Self::Quantitative(f) => f.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarvestFitRow {
+    pub pack: HarvestPack,
     pub root: LatentRootId,
     pub witness: HarvestFitWitness,
+}
+
+impl HarvestFitRow {
+    fn world_id(&self) -> String {
+        let r = &self.root;
+        format!(
+            "{}/{}/{}/{}",
+            r.partition, r.domain, r.root_seed, r.root_index
+        )
+    }
 }
 
 /// Index i addresses row i of both obligation-scoped safetensors matrices. Repeated
@@ -99,18 +134,39 @@ pub struct HarvestSupervision {
 pub(super) struct GateActivation {
     pub pre_mlp: Vec<f64>,
     pub residual: Vec<f64>,
+    pub stock_prefix: Option<Vec<u32>>,
 }
 impl GateActivation {
     pub fn captured(state: &portia_core::CapturedLayerState) -> Option<Self> {
-        Some(Self { pre_mlp: state.pre_mlp.clone(), residual: state.residual.clone()? })
+        Some(Self {
+            pre_mlp: state.pre_mlp.clone(),
+            residual: state.residual.clone()?,
+            stock_prefix: None,
+        })
     }
-    pub fn read(mats: &portia_compiler::ir::lowered_plan::SidecarRowMatrices, prefix: &str, layer: usize, row: usize) -> Option<Self> {
+    pub fn read(
+        mats: &portia_compiler::ir::lowered_plan::SidecarRowMatrices,
+        prefix: &str,
+        layer: usize,
+        row: usize,
+    ) -> Option<Self> {
         Some(Self {
             pre_mlp: mats.get(&format!("{prefix}.{layer}"))?.get(row)?.clone(),
-            residual: mats.get(&format!("{prefix}_residual.{layer}"))?.get(row)?.clone(),
+            residual: mats
+                .get(&format!("{prefix}_residual.{layer}"))?
+                .get(row)?
+                .clone(),
+            stock_prefix: None,
         })
     }
 }
+
+#[derive(Default)]
+pub(super) struct GateHistoryPair {
+    pub on: Option<Vec<u32>>,
+    pub off: Option<Vec<u32>>,
+}
+
 #[derive(Default)]
 pub(super) struct GateRows {
     pub on: Vec<Vec<f64>>,
@@ -118,22 +174,38 @@ pub(super) struct GateRows {
     pub on_residuals: Vec<Vec<f64>>,
     pub off_residuals: Vec<Vec<f64>>,
     pub provenance: Vec<HarvestFitRow>,
+    pub histories: Vec<GateHistoryPair>,
 }
 
 impl GateRows {
+    pub fn append(&mut self, mut other: Self) {
+        self.on.append(&mut other.on);
+        self.off.append(&mut other.off);
+        self.on_residuals.append(&mut other.on_residuals);
+        self.off_residuals.append(&mut other.off_residuals);
+        self.provenance.append(&mut other.provenance);
+        self.histories.append(&mut other.histories);
+    }
+
     pub fn push(
         &mut self,
         on: GateActivation,
         off: GateActivation,
         root: &LatentRootId,
+        pack: HarvestPack,
         witness: HarvestFitWitness,
     ) {
+        self.histories.push(GateHistoryPair {
+            on: on.stock_prefix,
+            off: off.stock_prefix,
+        });
         self.on.push(on.pre_mlp);
         self.off.push(off.pre_mlp);
         self.on_residuals.push(on.residual);
         self.off_residuals.push(off.residual);
         self.provenance.push(HarvestFitRow {
             root: root.clone(),
+            pack,
             witness,
         });
     }
@@ -143,7 +215,8 @@ impl GateRows {
             !self.on.is_empty()
                 && self.on.len() == self.off.len()
                 && self.on.len() == self.provenance.len()
-                && self.on_residuals.len() == self.on.len() && self.off_residuals.len() == self.off.len(),
+                && self.on_residuals.len() == self.on.len()
+                && self.off_residuals.len() == self.off.len(),
             "empty or unpaired supervision for {}",
             mode.obligation()
         );
@@ -154,11 +227,30 @@ impl GateRows {
             -1.0
         };
         let mut samples_per_root = BTreeMap::new();
-        for row in &self.provenance {
+        for row in self
+            .provenance
+            .iter()
+            .filter(|r| r.root.partition.is_allowed_for_fit())
+        {
             *samples_per_root.entry(&row.root).or_insert(0usize) += 1;
         }
-        ensure!(self.on.iter().chain(&self.off).all(|x| x.len() == d && x.iter().all(|v| v.is_finite())), "invalid gate features for {}", mode.obligation());
-        for ((on, off), row) in self.on_residuals.iter().zip(&self.off_residuals).zip(&self.provenance) {
+        ensure!(
+            self.on
+                .iter()
+                .chain(&self.off)
+                .all(|x| x.len() == d && x.iter().all(|v| v.is_finite())),
+            "invalid gate features for {}",
+            mode.obligation()
+        );
+        for ((on, off), row) in self
+            .on_residuals
+            .iter()
+            .zip(&self.off_residuals)
+            .zip(&self.provenance)
+        {
+            if !row.root.partition.is_allowed_for_fit() {
+                continue;
+            }
             let weight = sign / samples_per_root[&row.root] as f64;
             ensure!(
                 on.len() == d && off.len() == d,
@@ -191,20 +283,154 @@ impl GateRows {
     }
 }
 
-pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
-    use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, EvidenceFold, EvidenceRole, EvidenceRow};
-    let stages = groups.iter().map(|(&mode, group)| {
-        let pack = mode.pack();
-        let rows = group.provenance.iter().enumerate().flat_map(|(row, provenance)| {
-            let r = &provenance.root;
-            let world_id = format!("{}/{}/{}/{}", r.partition, r.domain, r.root_seed, r.root_index);
-            [EvidenceRole::Positive, EvidenceRole::Negative].map(|role| EvidenceRow {
-                world_id: world_id.clone(), pack: pack.into(), fold: EvidenceFold::Fit, role, row,
+#[derive(Default)]
+pub(super) struct PairedPostMeans {
+    pub positive: Vec<Vec<f64>>,
+    pub negative: Vec<Vec<f64>>,
+    pub pairs: Vec<portia_compiler::cartridge_compile::gpu_fit::FitSiblingPair>,
+}
+
+/// Bind the post-decision observations to the exact pre-decision pair selected for this gate.
+pub(super) fn paired_post_means(
+    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
+    siblings: &[SiblingPairObservation],
+    layer: usize,
+) -> Result<BTreeMap<HarvestSupervisionMode, PairedPostMeans>> {
+    use portia_compiler::cartridge_compile::gpu_fit::FitSiblingPair;
+    use portia_core::relay::protocol::LayerHookPoint;
+    let by_id: BTreeMap<_, _> = siblings.iter().map(|p| (&p.pair_id, p)).collect();
+    ensure!(
+        by_id.len() == siblings.len(),
+        "duplicate physical sibling IDs"
+    );
+    let mut output = BTreeMap::new();
+    for (&mode, group) in groups {
+        let mut measured = PairedPostMeans::default();
+        for (gate_row, row) in group.provenance.iter().enumerate() {
+            if !row.root.partition.is_allowed_for_fit() {
+                continue;
+            }
+            let HarvestFitWitness::Sibling { pair_id } = &row.witness else {
+                continue;
+            };
+            let sibling = by_id
+                .get(pair_id)
+                .context("gate row references missing physical sibling")?;
+            let Some(means) = &sibling.post_means else {
+                continue;
+            };
+            let gate = sibling
+                .pre_decision()
+                .context("paired suffix means have no fit cursor")?;
+            ensure!(
+                sibling.layer_idx == Some(layer)
+                    && sibling.hook_point == Some(LayerHookPoint::PreMlpNormalized)
+                    && gate.positive == group.on[gate_row]
+                    && gate.negative == group.off[gate_row],
+                "paired suffixes disagree with measured gate cursor"
+            );
+            measured.pairs.push(FitSiblingPair {
+                pair_id: pair_id.clone(),
+                world_id: row.world_id(),
+                gate_row,
+            });
+            measured.positive.push(means.positive.clone());
+            measured.negative.push(means.negative.clone());
+        }
+        if !measured.pairs.is_empty() {
+            output.insert(mode, measured);
+        }
+    }
+    Ok(output)
+}
+
+pub(super) fn attach_histories(
+    evidence: &mut portia_compiler::cartridge_compile::gpu_fit::FitEvidence,
+    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
+    background: &super::super::harvest_support::CapturedBf16Background,
+    hosts: HarvestHosts,
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, PhysicalFitHistories};
+    use portia_compiler::lowering::{CaptureBankSpan, CaptureHistory};
+    let mut stages = BTreeMap::new();
+    for (mode, group) in groups {
+        let rows = evidence
+            .stages
+            .get(mode.obligation())
+            .context("missing root stage evidence")?;
+        let histories = rows
+            .iter()
+            .map(|r| {
+                let ids = match r.role {
+                    EvidenceRole::Positive => group.histories[r.row].on.as_ref(),
+                    EvidenceRole::Negative => group.histories[r.row].off.as_ref(),
+                    EvidenceRole::Background => background.cursor_tokens.get(r.row),
+                };
+                ids.map(|ids| CaptureHistory {
+                    world_id: r.world_id.clone(),
+                    pack: r.pack.clone(),
+                    fold: r.fold,
+                    role: r.role,
+                    spans: vec![CaptureBankSpan {
+                        bank: CartridgeBank::Base,
+                        token_ids: ids.clone(),
+                    }],
+                })
             })
-        }).collect();
-        (mode.obligation().into(), rows)
-    }).collect();
-    FitEvidence { stages, ..Default::default() }
+            .collect::<Vec<_>>();
+        stages.insert(mode.stage_name(0), histories.clone());
+        if let Some((_, n)) = hosts.sequence {
+            let logical_rows = rows.clone();
+            for i in 1..n {
+                let name = mode.stage_name(i);
+                // Later entries describe *what to replay*. Their gate rows are measured
+                // only after mounting the specified predecessors at the selected site.
+                evidence.stages.insert(name.clone(), logical_rows.clone());
+                stages.insert(name, histories.clone());
+            }
+        }
+    }
+    evidence.physical_histories = PhysicalFitHistories::from_stages(stages);
+    Ok(())
+}
+
+pub(super) fn fit_evidence(
+    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
+) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
+    use portia_compiler::cartridge_compile::gpu_fit::{
+        EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence,
+    };
+    let stages = groups
+        .iter()
+        .map(|(&mode, group)| {
+            let rows = group
+                .provenance
+                .iter()
+                .enumerate()
+                .flat_map(|(row, provenance)| {
+                    let pack = provenance.pack.slug();
+                    let world_id = provenance.world_id();
+                    let fold = if provenance.root.partition.is_allowed_for_fit() {
+                        EvidenceFold::Fit
+                    } else {
+                        EvidenceFold::Guard
+                    };
+                    [EvidenceRole::Positive, EvidenceRole::Negative].map(|role| EvidenceRow {
+                        world_id: world_id.clone(),
+                        pack: pack.into(),
+                        fold,
+                        role,
+                        row,
+                    })
+                })
+                .collect();
+            (mode.obligation().into(), rows)
+        })
+        .collect();
+    FitEvidence {
+        stages,
+        ..FitEvidence::default()
+    }
 }
 
 /// A one-site category diagnostic or the consecutive actuators of a quantitative assist.
@@ -217,32 +443,74 @@ pub(super) struct HarvestHosts {
 pub(super) const MOTOR_ANGLE: f64 = 4.0_f64.to_radians();
 
 impl HarvestHosts {
-    pub fn new(source: WsmWorldSource, layers: usize, inspect: usize, turns: Option<u8>) -> Result<Self> {
-        use portia_core::{RecurrentLoopTopology, VisitStepIndex};
+    pub fn new(
+        source: WsmWorldSource,
+        layers: usize,
+        inspect: usize,
+        turns: Option<u8>,
+    ) -> Result<Self> {
         use portia_compiler::ir::StageBand;
-        ensure!(inspect < layers, "inspect layer {inspect} exceeds {layers}-layer checkpoint");
+        use portia_core::{RecurrentLoopTopology, VisitStepIndex};
+        ensure!(
+            inspect < layers,
+            "inspect layer {inspect} exceeds {layers}-layer checkpoint"
+        );
         let count = turns.or((source == WsmWorldSource::Quantitative).then_some(2));
-        let sequence = count.map(|n| -> Result<_> {
-            ensure!((2..=4).contains(&n), "WSM motor sequence requires 2..=4 turns");
-            let last = inspect.checked_add(usize::from(n) - 1).context("motor band overflow")?;
-            let t = RecurrentLoopTopology::feed_forward(layers);
-            let band = StageBand::new(t, VisitStepIndex::new(inspect), VisitStepIndex::new(last))
-                .map_err(anyhow::Error::msg)?;
-            Ok((band, n))
-        }).transpose()?;
+        let sequence = count
+            .map(|n| -> Result<_> {
+                ensure!(
+                    (2..=4).contains(&n),
+                    "WSM motor sequence requires 2..=4 turns"
+                );
+                let last = inspect
+                    .checked_add(usize::from(n) - 1)
+                    .context("motor band overflow")?;
+                let t = RecurrentLoopTopology::feed_forward(layers);
+                let band =
+                    StageBand::new(t, VisitStepIndex::new(inspect), VisitStepIndex::new(last))
+                        .map_err(anyhow::Error::msg)?;
+                Ok((band, n))
+            })
+            .transpose()?;
         Ok(Self { inspect, sequence })
     }
 }
 
-pub(super) fn fit_program(source: WsmWorldSource, equation: bool) -> portia_compiler::cartridge_compile::gpu_fit::FitProgram {
+pub(super) fn fit_program(
+    source: WsmWorldSource,
+    hosts: HarvestHosts,
+    equation: bool,
+) -> portia_compiler::cartridge_compile::gpu_fit::FitProgram {
+    let required_packs = match source {
+        WsmWorldSource::Quantitative => QuantitativeTwinFamily::ALL
+            .into_iter()
+            .map(|family| family.as_str().to_string())
+            .collect(),
+        WsmWorldSource::Category => [CategoryDomainKind::Discourse, CategoryDomainKind::Reduction]
+            .map(|d| HarvestPack::Category(d).slug().to_string())
+            .into(),
+    };
     use HarvestSupervisionMode::*;
-    let mut modes = vec![StochasticRescue];
+    let mut required = Vec::new();
     if source == WsmWorldSource::Quantitative {
-        modes.extend([MagnitudeFlinch, SignedIntermediate, ClauseOrder, IsolateDistractor, UnitScale]);
+        required.extend([
+            MagnitudeFlinch,
+            SignedIntermediate,
+            IsolateDistractor,
+            UnitScale,
+        ]);
     }
-    if equation { modes.push(EquationStyle); }
+    if equation {
+        required.push(EquationStyle);
+    }
+    let count = hosts.sequence.map_or(1, |(_, n)| n);
+    let required_stages = required
+        .into_iter()
+        .flat_map(|m| (0..count).map(move |i| m.stage_name(i)))
+        .collect();
     portia_compiler::cartridge_compile::gpu_fit::FitProgram {
-        required_packs: modes.into_iter().map(|mode| mode.pack().to_string()).collect(),
+        required_packs,
+        required_stages,
         ..Default::default()
     }
 }
@@ -266,33 +534,53 @@ pub(super) fn declare_subcones(
         let name = mode.obligation();
         let direction = group.readout(mode, d)?;
         let angle = ChordalAngleRad::try_new(MOTOR_ANGLE)?;
-        let group_id = std::num::NonZeroU64::new(1 + leaves.len() as u64).unwrap();
-        let locus = Locus::deterministic_wire(group_id);
+        let scope = portia_arch::ir_id::IrScope::recipe(&format!(
+            "portia.wsm.harvest.{}",
+            mode.obligation()
+        ));
+        let symbol = std::num::NonZeroU64::MIN;
+        let group_id = portia_arch::ir_id::ConsecutiveGroupId::recipe(scope, symbol);
+        let locus = Locus::in_scope(scope, symbol);
         let count = hosts.sequence.map_or(1, |(_, n)| n);
         let mut turns = Vec::with_capacity(usize::from(count));
         for offset in 0..count {
-            let stage_name = if offset == 0 { name.into() } else { format!("{name}_turn_{}", offset + 1) };
-            let mut wire = portia_compiler::ir::WireLeaf::new(locus.into(), Organ::ResidualRotation {
-                layer: LayerIndex::new(hosts.inspect + usize::from(offset)),
-                target_dir: direction.clone(),
-                angle,
-            }).with_name(stage_name);
+            let stage_name = mode.stage_name(offset);
+            let mut wire = portia_compiler::ir::WireLeaf::new(
+                locus.into(),
+                Organ::ResidualRotation {
+                    layer: LayerIndex::new(hosts.inspect + usize::from(offset)),
+                    target_dir: direction.clone(),
+                    angle,
+                },
+            )
+            .with_name(stage_name);
             if let Some((band, length)) = hosts.sequence {
-                let constraint = band.in_sequence(portia_arch::wire::placement::ConsecutiveStep {
-                    group: group_id, offset, length,
-                }).map_err(anyhow::Error::msg)?;
+                let constraint = band
+                    .in_sequence(portia_arch::wire::placement::ConsecutiveStep {
+                        group: group_id,
+                        offset,
+                        length,
+                    })
+                    .map_err(anyhow::Error::msg)?;
                 wire = wire.with_placement(portia_compiler::ir::StagePlacement::ProfileGuided {
-                    role: portia_compiler::ir::OrganRole::ActuatorTransmission, constraint,
+                    role: portia_compiler::ir::OrganRole::ActuatorTransmission,
+                    constraint,
                 });
             }
             turns.push(Circuit::wire(wire));
         }
-        leaves.push(turns.into_iter().reduce(Circuit::then).context("empty motor sequence")?);
-        let sibling_pair_ids = group
+        leaves.push(
+            turns
+                .into_iter()
+                .reduce(Circuit::then)
+                .context("empty motor sequence")?,
+        );
+        let sibling_rows = group
             .provenance
             .iter()
-            .filter_map(|row| match &row.witness {
-                HarvestFitWitness::Sibling { pair_id } => Some(pair_id.clone()),
+            .enumerate()
+            .filter_map(|(index, row)| match &row.witness {
+                HarvestFitWitness::Sibling { pair_id } => Some((pair_id.clone(), index)),
                 _ => None,
             })
             .collect();
@@ -301,7 +589,7 @@ pub(super) fn declare_subcones(
             layer_idx: hosts.inspect,
             mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
             stratum: Some(name.into()),
-            gate_rows: GateRowSource::ScopedSidecar { sibling_pair_ids },
+            gate_rows: GateRowSource::ScopedSidecar { sibling_rows },
             target_readout_vector: direction,
             write_scale: angle.radians(),
             require_exact_bf16_zero: Some(exact_bf16_zero),

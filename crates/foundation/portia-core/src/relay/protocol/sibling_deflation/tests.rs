@@ -92,11 +92,79 @@ fn qwen_deflation_wire_roundtrip_and_zero_gamma_arm_gate() {
     };
     if let DeflatedSiblingsWireRequest::Qwen(ref qreq) = wire {
         reply.validate_against(qreq).unwrap();
+        for lane in 0..reply.qwen_siblings.len() {
+            let mut forged = reply.clone();
+            forged.qwen_siblings[lane].is_unperturbed_reference = lane != 0;
+            assert!(forged.validate_against(qreq).is_err());
+        }
     }
     let wire_reply = DeflatedSiblingsWireReply::Qwen(reply);
     let reply_json = serde_json::to_string(&wire_reply).unwrap();
     let reply_back: DeflatedSiblingsWireReply = serde_json::from_str(&reply_json).unwrap();
     assert_eq!(reply_back, wire_reply);
+}
+
+#[test]
+fn supplied_sibling_cursors_require_the_emitted_lcp_suffix_and_sidecar_order() {
+    use serde_json::{json, Value};
+    let mut req = sample_qwen_request(QwenDeflationArm::Random, 0.0);
+    req.k_siblings = 3;
+    req.include_unperturbed_reference = false;
+    let prompt = req.qwen_turn.prompt_token_ids.len();
+    let mut reply = json!({
+        "qwen_siblings": [
+            {"lane_index":0,"emitted_token_ids":[5,6],"stop_reason":{"kind":"stop_delimiter"}},
+            {"lane_index":1,"emitted_token_ids":[5,6],"stop_reason":{"kind":"length_cap_censored"}},
+            {"lane_index":2,"emitted_token_ids":[5,6,7],"stop_reason":{"kind":"length_cap_censored"}}
+        ],
+        "pairwise_cursors": [{"lane_a":0,"lane_b":1,"verdict":"identical_no_divergence"}]
+    });
+    for a in 0..2 {
+        let stop = reply["qwen_siblings"][a]["stop_reason"].clone();
+        reply["pairwise_cursors"].as_array_mut().unwrap().push(json!({
+            "lane_a":a,"lane_b":2,"verdict":"strict_prefix","k_div":2,
+            "pre_divergence_cursor":{
+                "k_div":2,"cursor_source":{"source":"after_consumed_emitted_token","emitted_index":1},
+                "shared_emitted_prefix_tokens":[5,6]
+            },
+            "post_divergence_span":{"lane_index":a,"start_emitted_offset":2,"token_ids":[],"stop_reason":stop},
+            "post_divergence_span_b":{"lane_index":2,"start_emitted_offset":2,"token_ids":[7],
+                "absolute_positions":[prompt + 2],"stop_reason":{"kind":"length_cap_censored"},
+                "sidecar_row_range":[a,a+1]}
+        }));
+    }
+    let check = |wire: Value| serde_json::from_value::<QwenDeflatedSiblingsReply>(wire)
+        .unwrap().validate_against(&req);
+    check(reply.clone()).unwrap();
+    let mut forged_reference = reply.clone();
+    forged_reference["qwen_siblings"][0]["is_unperturbed_reference"] = json!(true);
+    assert!(check(forged_reference).is_err());
+    for (pointer, forged) in [
+        ("/qwen_siblings/0/lane_index", json!(1)),
+        ("/pairwise_cursors/0/verdict", json!("diverged")),
+        ("/pairwise_cursors/1/k_div", json!(0)),
+        ("/pairwise_cursors/1/lane_b", json!(1)),
+        ("/pairwise_cursors/1/pre_divergence_cursor/cursor_source/emitted_index", json!(0)),
+        ("/pairwise_cursors/1/pre_divergence_cursor/shared_emitted_prefix_tokens", json!([5,9])),
+        ("/pairwise_cursors/1/post_divergence_span_b/token_ids", json!([8])),
+        ("/pairwise_cursors/1/post_divergence_span_b/lane_index", json!(0)),
+        ("/pairwise_cursors/1/post_divergence_span_b/start_emitted_offset", json!(1)),
+        ("/pairwise_cursors/1/post_divergence_span_b/absolute_positions", json!([prompt+1])),
+        ("/pairwise_cursors/1/post_divergence_span_b/stop_reason", json!({"kind":"stop_delimiter"})),
+        ("/pairwise_cursors/2/post_divergence_span_b/sidecar_row_range", json!([0,1])),
+    ] {
+        let mut bad = reply.clone();
+        *bad.pointer_mut(pointer).unwrap() = forged;
+        assert!(check(bad).is_err(), "accepted forged {pointer}");
+    }
+    let mut empty_mean = reply.clone();
+    empty_mean["pairwise_cursors"][1]["post_divergence_span"]["mean_feature_by_layer"] = json!({"18":[0.5]});
+    assert!(check(empty_mean).is_err());
+    let mut partial = reply.clone();
+    partial["pairwise_cursors"].as_array_mut().unwrap().pop();
+    assert!(check(partial).is_err());
+    reply["pairwise_cursors"] = json!([]);
+    check(reply).unwrap();
 }
 
 #[test]

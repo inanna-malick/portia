@@ -31,8 +31,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         .evidence
         .decisions
         .iter()
-        .filter_map(|d| d.stance_trial(habit))
-        .filter_map(|(c, g)| (c.world % 2 == 1 || matches!(g, BoundaryGrade::Fail(_))).then_some(c))
+        .filter_map(|d| d.stance_candidate(habit))
         .collect();
     let worker = harvest
         .worker

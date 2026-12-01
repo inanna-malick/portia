@@ -89,7 +89,15 @@ fn main() -> Result<()> {
             allow_cartridge_model_mismatch,
         ),
         Commands::VerifySchedule { schedule_json } => verify_schedule_subcommand(&schedule_json),
+        Commands::Fingerprint { stage_forward_checkpoint: Some(source), stage_forward_manifest, stage_forward_native_checkpoint, .. } => {
+            let fingerprint=portia_compiler::export_safetensors::verify_stage_forward(&source,stage_forward_manifest.as_deref(),stage_forward_native_checkpoint.as_deref())?;
+            println!("{}",serde_json::to_string(&fingerprint)?);
+            Ok(())
+        }
         Commands::Fingerprint {
+            stage_forward_checkpoint: None,
+            stage_forward_manifest: _,
+            stage_forward_native_checkpoint: _,
             model,
             cartridge,
             dtype,

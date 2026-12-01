@@ -71,6 +71,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
     typing: &ScopedColumnTyping,
 ) {
     super::super::scalar_args::emit_aggregate_args(out, p, scalar, typing.dialect);
+    let inner_query = typing.nested_query("subquery_stmt", "scalar");
     let count_inner_nt = format!("{scalar}expr");
     let mut dialect_aggregates = super::super::scalar_args::dialect_aggregates(
         typing.dialect, &count_inner_nt, &format!("{scalar}arg1_text"),
@@ -113,7 +114,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
             "{p}agg_case_result: {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED )?\n",
             "{p}agg_arg\t: ADD_OP? {p}agg_arg_atom ( ARITH_OP {p}agg_arg_atom )*\n",
             "{p}agg_arg_atom\t: literal_value | {p}agg_atom | {scalar}query_scalar | \"(\" {p}agg_arg \")\" | CAST_OPEN {p}d1_agg_arg K_AS type_name \")\"\n",
-            "{p}agg_having_cmp\t: K_NOT? {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED | BETWEEN_OP {p}agg_arg K_AND {p}agg_arg | IN_OP ( subquery_stmt | {p}agg_arg ( \",\" {p}agg_arg )* ) \")\" )?\n",
+            "{p}agg_having_cmp\t: K_NOT? {p}agg_arg ( cmp_op {p}agg_arg | IS_PRED | BETWEEN_OP {p}agg_arg K_AND {p}agg_arg | IN_OP ( {inner_query} | {p}agg_arg ( \",\" {p}agg_arg )* ) \")\" )?\n",
             "{p}agg_having_and\t: {p}agg_having_cmp ( K_AND {p}agg_having_cmp {p}agg_ha_t2 )?\n",
             "{p}agg_ha_t2\t: ( K_AND {p}agg_having_cmp ( K_AND {p}agg_having_cmp )? )?\n",
             "{p}agg_having_expr\t: {p}agg_having_and ( K_OR {p}agg_having_and ( K_OR {p}agg_having_and )? )?\n",
@@ -123,7 +124,7 @@ pub(in crate::grammar_trie::lark) fn emit_agg_expr_rules(
         p = p,
         scalar = scalar,
         cnt_nt = count_inner_nt,
-        dialect_aggregates = dialect_aggregates, agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
+        inner_query = inner_query, dialect_aggregates = dialect_aggregates, agg_nt = agg_inner_nt, wrapper = wrapper, precision = precision,
     );
 }
 
@@ -308,6 +309,8 @@ pub(in crate::grammar_trie::lark) fn emit_expr_family(
     } else {
         ("subquery_stmt", "exists_subquery_stmt")
     };
+    let scalar_query = typing.nested_query(scalar_query, "scalar");
+    let exists_query = typing.nested_query(exists_query, "exists");
     let _ = writeln!(out, "{p}query_scalar : \"(\" ( {scalar_query} ) \")\"\n{p}query_atom : {p}query_scalar | EXISTS_OPEN ( {exists_query} ) \")\"");
     let max_and = if correlated { 15 } else { 6 };
     for index in 1..max_and {
@@ -391,11 +394,12 @@ pub(in crate::grammar_trie::lark) fn emit_expr_family(
             concat!(
                 "{p}bool_col_ref : {b}\n",
                 "{p}bool_rhs : K_TRUE | K_FALSE | K_NULL | {p}bool_col_ref | \"(\" {p}bool_rhs \")\" | CAST_OPEN {p}arg1_value K_AS \"BOOLEAN\"i \")\"\n",
-                "{p}bool_cmp_tail : ( \"=\" | \"!=\" | \"<>\" ) {p}bool_rhs | IS_PRED | IN_OP ( subquery_stmt | {p}bool_rhs ( \",\" {p}bool_rhs )* ) \")\"\n",
+                "{p}bool_cmp_tail : ( \"=\" | \"!=\" | \"<>\" ) {p}bool_rhs | IS_PRED | IN_OP ( {scalar_query} | {p}bool_rhs ( \",\" {p}bool_rhs )* ) \")\"\n",
                 "{p}bool_cmp_expr : {p}bool_col_ref {p}bool_cmp_tail? | ( K_TRUE | K_FALSE ) ( \"=\" | \"!=\" | \"<>\" ) {p}bool_col_ref"
             ),
             p = p,
             b = b,
+            scalar_query = scalar_query,
         );
     }
 

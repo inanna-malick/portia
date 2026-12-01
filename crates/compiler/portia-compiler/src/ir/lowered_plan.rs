@@ -67,11 +67,28 @@ pub enum CircuitDomainSpec {
 
 /// Optional circuit and topology constraints supplied by a domain adapter.
 pub trait PlanDomain {
+    fn required_stratum(&self) -> Option<&str> { None }
+    fn requires_exact_bf16_zero(&self) -> bool { false }
     fn embedded_circuit(&self) -> Option<&Circuit> { None }
     fn validate_topology(&self, _topology: &PlanTopologyWitness) -> Result<(), V2CompilerError> { Ok(()) }
 }
 
-impl PlanDomain for CircuitDomainSpec {}
+impl PlanDomain for CircuitDomainSpec {
+    fn required_stratum(&self) -> Option<&str> {
+        match self {
+            Self::CategoryDiscourse { stratum_filter, .. }
+            | Self::CategoryReduction { stratum_filter, .. } => stratum_filter.as_deref(),
+            Self::Custom { .. } => None,
+        }
+    }
+    fn requires_exact_bf16_zero(&self) -> bool {
+        match self {
+            Self::CategoryDiscourse { require_exact_bf16_zero, .. }
+            | Self::CategoryReduction { require_exact_bf16_zero, .. } => *require_exact_bf16_zero,
+            Self::Custom { .. } => false,
+        }
+    }
+}
 
 /// Topology capability snapshot validated at lowering time (`Qwen3` vs `Qwen3.5`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

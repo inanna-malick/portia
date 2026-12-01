@@ -592,18 +592,44 @@ def replay_tape(model, mounter, manifest, tape, *, stop=None, observe=None):
     end = len(tape.ids) if stop is None else stop
     if not 0 < end <= len(tape.ids):
         raise ValueError(f'{tape.fixture}: invalid replay stop {end}')
-    past, active = None, None
-    device = next(model.parameters()).device
-    for span in tape.spans:
-        active = _mount_bank_grad_safe(mounter, manifest, span.bank, active)
-        upto = min(span.stop, end)
-        tokens = torch.tensor([tape.ids[span.start:upto]], dtype=torch.long, device=device)
-        out = model(input_ids=tokens, past_key_values=past, use_cache=True, logits_to_keep=1)
-        past = out.past_key_values
-        if past is None:
-            raise ValueError(f'{tape.fixture}: checkpoint returned no recurrent cache on {span.bank}')
+    def selected_spans():
+        for span in tape.spans:
+            upto = min(span.stop, end)
+            yield span, span.bank, tape.ids[span.start:upto]
+            if upto == end:
+                return
+        raise ValueError(f'{tape.fixture}: replay truncated before token {end}')
+
+    active = None
+
+    def mount(bank):
+        nonlocal active
+        active = _mount_bank_grad_safe(mounter, manifest, bank, active)
+        return active
+
+    def observed(span, _bank, _tokens, output):
         if observe is not None:
-            observe(span, out)
-        if upto == end:
-            return out
-    raise ValueError(f'{tape.fixture}: replay truncated before token {end}')
+            observe(span, output)
+
+    return replay_token_spans(model, selected_spans(), mount, observed)
+
+
+@torch.no_grad()
+def replay_token_spans(model, spans, mount, observed):
+    """Run consecutive token spans with one KV cache, after mounting each bank."""
+    past = None
+    output = None
+    device = next(model.parameters()).device
+    for label, bank, ids in spans:
+        if not len(ids):
+            raise ValueError("cannot replay an empty token span")
+        actual_bank = mount(bank)
+        tokens = torch.tensor([ids], dtype=torch.long, device=device)
+        output = model(input_ids=tokens, past_key_values=past, use_cache=True, logits_to_keep=1)
+        past = output.past_key_values
+        if past is None:
+            raise ValueError(f"checkpoint returned no recurrent cache on {actual_bank}")
+        observed(label, actual_bank, tokens, output)
+    if output is None:
+        raise ValueError("cannot replay an empty history")
+    return output

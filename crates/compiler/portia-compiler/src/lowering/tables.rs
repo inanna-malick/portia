@@ -22,15 +22,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
-    pub(crate) expected_headwind: BTreeMap<(TriggerHandle,LayerIndex),crate::solvers::mlp::headwind::HeadwindEvidence>,
-    checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
-    measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
+    pub(crate) expected_headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindEvidence>,
+    pub(crate) measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
+    pub(crate) checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
     pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
         BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     /// Allocation already chosen by an upstream domain adapter, verified against the compiled physical groups.
     pub selected_placement: Option<crate::ir::PlacementProfileReceipt>,
+    pin_receivers: BTreeMap<super::PinReceiver, crate::numerics::StateMatrix>,
     negative_native_residuals: BTreeMap<(TriggerHandle, LayerIndex), crate::numerics::StateMatrix>,
     fibers: BTreeMap<(TriggerHandle, LayerIndex), RuleCaptureData>,
     layers_by_trigger: BTreeMap<TriggerHandle, BTreeSet<usize>>,
@@ -159,6 +160,15 @@ impl CaptureRegistry {
         };
         self.insert(axis.into(), capture.layer, data);
         self
+    }
+
+    pub fn bind_pin_receiver(&mut self, receiver: super::PinReceiver, rows: crate::numerics::StateMatrix) -> &mut Self {
+        self.pin_receivers.insert(receiver, rows);
+        self
+    }
+
+    pub fn pin_receiver(&self, receiver: super::PinReceiver) -> Result<&crate::numerics::StateMatrix, V2CompilerError> {
+        self.pin_receivers.get(&receiver).ok_or_else(|| V2CompilerError::WireIntegrity(format!("missing native {:?} capture at layer {} for {}", receiver.port, receiver.layer, receiver.locus)))
     }
 
     /// Raw residual stream captured at the same negative cursors as the normalized MLP inputs.

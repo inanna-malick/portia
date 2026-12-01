@@ -61,7 +61,7 @@ def _fisher(stage, data):
         "irls_steps",
     }
     k = stage.kernel
-    members(k, {"kind", "slots"}, {"write_scale", "angle_rad"} | tunables)
+    members(k, {"kind", "slots"}, {"write_scale", "angle_rad", "target_column"} | tunables)
     sizes = k.obj().keys() & {"write_scale", "angle_rad"}
     if len(sizes) != 1:
         k.fail("fisher_diode requires exactly one of write_scale or angle_rad")
@@ -80,7 +80,13 @@ def _fisher(stage, data):
             k.get(name).fail("expected a nonnegative weight")
     x = _matrix(data["activations"], "activations")
     residual = _matrix(data["residuals"], "residuals", x.shape[1])
-    target = data["target"].flatten().float()
+    target = data["target"]
+    if "target_column" in k.obj():
+        column = k.get("target_column").uint()
+        if target.ndim != 2 or column >= target.shape[1]:
+            k.fail("transport carrier column is outside the measured basis")
+        target = target[:, column]
+    target = target.flatten().float()
     if residual.shape != x.shape or target.numel() != x.shape[1] or target.norm() == 0:
         raise ValueError("misaligned residuals or empty physical target direction")
     selected = stage.selectors
@@ -208,6 +214,20 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             model, stage.layer, dst, [p.tolist() for p in fit], data["forbidden"], **options
         )
         metrics = {"max_forb_leak": result.max_forb_leak}
+        def stencil(observation, prefix):
+            names = ("probe_basis", "plus_means", "minus_means", "source_norms")
+            return {
+                prefix + name: getattr(observation, name)
+                for name in names
+                if prefix + name in stage.outputs
+            }
+
+        out = {
+            "basis": result.b_dark,
+            "transported": result.transported_b_dark,
+            "singular_gains": torch.tensor(result.singular_gains),
+            **stencil(result, ""),
+        }
         if stage.selectors.guard_positive:
             guard = _indices_by_sequence(probes, stage.selectors.guard_positive)
             check = fit_laminar_transport_basis(
@@ -223,11 +243,13 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             metrics["guard_max_prediction_error_l2"] = (
                 (check.transported_b_dark - result.transported_b_dark).norm(dim=0).max().item()
             )
-        return {
-            "basis": result.b_dark,
-            "transported": result.transported_b_dark,
-            "singular_gains": torch.tensor(result.singular_gains),
-        }, metrics
+            if "guard_transport" in stage.outputs:
+                out.update(
+                    guard_transport=check.transported_b_dark,
+                    guard_gains=torch.tensor(check.singular_gains),
+                    **stencil(check, "guard_"),
+                )
+        return out, metrics
     if kind == "nope_relational_bridge":
         from .transport.relational_bridge import fit_relational_bridge
         from .transport.types import RelationalMatchPair
@@ -244,13 +266,23 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
                 "background",
                 "forbidden",
             },
+            {"ddl_residuals", "query_residuals", "decoy_residuals"},
         )
-        members(stage.kernel, {"kind", "rank"})
+        members(stage.kernel, {"kind", "rank"}, {"gqa_layer", "copy_heads"})
         ddl, query = data["ddl_positive"], data["query_positive"]
         decoys = _csr(data["decoys"], data["decoy_offsets"])
         if ddl.ndim != 2 or ddl.shape != query.shape or len(decoys) != ddl.shape[0]:
             raise ValueError("misaligned physical relational positives and decoy groups")
-        pairs = [RelationalMatchPair(d, q, de) for d, q, de in zip(ddl, query, decoys)]
+        if "gqa_layer" in stage.kernel.obj():
+            if not {"ddl_residuals","query_residuals","decoy_residuals"} <= data.keys():
+                raise ValueError("native relational placement needs observed pre-attention residuals distinct from the upstream MLP hook")
+            rk, rq = data["ddl_residuals"], data["query_residuals"]
+            if rk.shape != ddl.shape or rq.shape != query.shape or data["decoy_residuals"].shape != data["decoys"].shape:
+                raise ValueError("misaligned physical gate inputs and GQA residuals")
+            rd = _csr(data["decoy_residuals"],data["decoy_offsets"])
+            pairs=[RelationalMatchPair(d,q,de,kr,qr,dr) for d,q,de,kr,qr,dr in zip(ddl,query,decoys,rk,rq,rd)]
+        else:
+            pairs = [RelationalMatchPair(d, q, de) for d, q, de in zip(ddl, query, decoys)]
         positive = _indices_by_sequence(pairs, stage.selectors.fit_positive)
         held = (
             _indices_by_sequence(pairs, stage.selectors.guard_positive)
@@ -261,7 +293,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
         sel = stage.selectors
         result = fit_relational_bridge(
             model,
-            stage.layer,
+            stage.kernel.get("gqa_layer", stage.layer).uint(),
             positive,
             _indices(ddl_off, sel.fit_negative),
             _indices(query_off, sel.fit_negative),
@@ -269,6 +301,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             v_forb_basis=data["forbidden"],
             rank_r=stage.kernel.get("rank").uint(),
             guard_pairs=held,
+            requested_heads=tuple(v.uint() for v in stage.kernel.get("copy_heads").items()) if "copy_heads" in stage.kernel.obj() else None,
         )
         out = {
             f"{side}_{role}": getattr(getattr(result, side), role)

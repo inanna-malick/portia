@@ -43,6 +43,7 @@ fn basis_vec(d: usize, idx: usize, val: f64) -> Vec<f64> {
 
 fn stage_replay(
     stage: &portia_compiler::ir::CaptureStageSpec,
+    allocation: &portia_compiler::ir::regalloc::RegisterAllocationPlan,
     manifest: Option<&WireCartridgeManifestJson>,
     registry: &mut CaptureRegistry,
     tokens: &[(CartridgeBank, u32)],
@@ -68,7 +69,7 @@ fn stage_replay(
     StageReplay {
         executable_sha256: manifest.map(|p| p.physical_executable_sha256().unwrap()),
         histories: stage
-            .input_shapes(registry)
+            .input_shapes(registry, allocation)
             .unwrap()
             .into_iter()
             .map(|(input, n)| InputHistories {
@@ -777,7 +778,7 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
         } else {
             r_acc.bind_locus_slice(l2, LayerIndex::new(22), mk(122, &[LayerIndex::new(10)]));
         }
-        Ok(stage_replay(stage,partial,r_acc,&[(CartridgeBank::Base,1)]))
+        Ok(stage_replay(stage,request.allocation,partial,r_acc,&[(CartridgeBank::Base,1)]))
     })
     .unwrap();
     assert_eq!(observed_stages, vec![(0, LayerIndex::new(10), false), (1, LayerIndex::new(22), true)]);
@@ -1243,7 +1244,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                         ),
                     );
                 }
-                let mut receipt = stage_replay(stage, manifest, registry, &[(bank, 11)]);
+                let mut receipt = stage_replay(stage, request.allocation, manifest, registry, &[(bank, 11)]);
                 if forge && pass == StagePass::Deployed {
                     receipt.executable_sha256 = Some("0".repeat(64));
                 }
@@ -1269,79 +1270,21 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         // Reopen a serialized fitter result with one hash-bound sidecar per pass. The producer
         // gets array positions from the allocation; the archive contains no process-local handles.
         use portia_compiler::lowering::{
-            ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, ReceiverInput,
+            ArchivedStage, ArchivedStagePass, ReceiverInput,
             StageEvidenceArchive,
         };
-        use portia_compiler::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
         let tmp = tempfile::tempdir().unwrap();
         let schedule = circuit.capture_plan().unwrap();
         let mut tapes = Vec::new();
-        let mut encode = |stage: &portia_compiler::ir::CaptureStageSpec,
-                          p: bool,
-                          r: &CaptureRegistry,
-                          t: &StageReplay| {
-            let mut tensors = BTreeMap::new();
-            let mut inputs = Vec::new();
-            for (idx, key) in stage.receiver_inputs(&alloc).into_iter().enumerate() {
-                let mat = match key {
-                    ReceiverInput::On(t, l) => &r.resolve(t, l).unwrap().on_cursor_pre_mlp,
-                    ReceiverInput::Residual(t, l) => &r.resolve(t, l).unwrap().pos_residuals,
-                    ReceiverInput::Off(t, l) => &r.resolve(t, l).unwrap().off_cursor_pre_mlp,
-                    ReceiverInput::OffResidual(t, l) => r.off_residuals(t, l).unwrap(),
-                    _ => unreachable!(),
-                };
-                let name = format!("receiver.{idx}");
-                tensors.insert(
-                    name.clone(),
-                    (0..mat.nrows())
-                        .map(|n| mat.row(n).to_vec())
-                        .collect::<Vec<_>>(),
-                );
-                let history = t.histories.iter().find(|h| h.input == key).unwrap();
-                let rows = history
-                    .rows
-                    .iter()
-                    .map(|h| {
-                        if let Some(i) = tapes.iter().position(|t| t == h) {
-                            i
-                        } else {
-                            let id = tapes.len();
-                            tapes.push(h.clone());
-                            id
-                        }
-                    })
-                    .collect();
-                inputs.push(ArchivedReceiverRows {
-                    tensor: name,
-                    history_indices: rows,
-                    polarities: Vec::new(),
-                });
-            }
-            let file = tmp
-                .path()
-                .join(format!("stage-{}-{p}.safetensors", stage.stage_index));
-            write_f64_row_matrices_sidecar(
-                &file,
-                &tensors
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.as_slice()))
-                    .collect(),
-            )
-            .unwrap();
-            let (binding, _) =
-                portia_compiler::ir::bind_and_verify_activation_sidecar(&file, None, None).unwrap();
-            ArchivedStagePass {
-                executable_sha256: t.executable_sha256.clone(),
-                sidecar: binding,
-                inputs,
-            }
+        let mut encode = |stage: &portia_compiler::ir::CaptureStageSpec, r: &CaptureRegistry, t: &StageReplay| {
+            ArchivedStagePass::record(stage, &alloc, r, t, &mut tapes, tmp.path()).unwrap()
         };
         let mut archive_stages = Vec::new();
         for (stage, obs) in schedule.stages.iter().zip(&evidence) {
             archive_stages.push(ArchivedStage {
                 receiver_groups: stage.receiver_groups.clone(),
-                predecessor: encode(stage, false, obs.predecessor.0, obs.predecessor.1),
-                deployed: obs.deployed.map(|(r, t)| encode(stage, true, r, t)),
+                predecessor: encode(stage, obs.predecessor.0, obs.predecessor.1),
+                deployed: obs.deployed.map(|(r, t)| encode(stage, r, t)),
             });
         }
         let plan_sha = "a".repeat(64);
@@ -1369,6 +1312,15 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
             *report
         );
         let read_fit = |a: &StageEvidenceArchive| a.predecessor_fit_rows(&circuit, &alloc, id["orient_exit"], tmp.path(), &plan_sha, &checkpoint_sha);
+        let root_group = *schedule.stages[0].receiver_groups.first().unwrap();
+        let mut prefix = reopened.clone();
+        prefix.stages.truncate(1);
+        prefix.predecessor_fit_rows(&circuit, &alloc, root_group, tmp.path(), &plan_sha, &checkpoint_sha).unwrap();
+        assert!(read_fit(&prefix).is_err());
+        assert!(prefix.measure(&circuit,&alloc,&out.manifest,tmp.path(),&plan_sha,&checkpoint_sha).is_err());
+        let subset=portia_compiler::lowering::project_stage_manifest(&out.manifest,&alloc,&std::collections::BTreeSet::from([id["reader"]])).unwrap().unwrap();
+        let captured=&report.stages.iter().find(|s| s.receiver_groups.contains(&id["orient_exit"])).unwrap().predecessor_executable_sha256;
+        assert_eq!(captured.as_deref(),Some(subset.physical_executable_sha256().unwrap().as_str()));
         let paired = read_fit(&reopened).unwrap();
         assert_eq!((paired.on[0].world_id.as_str(), paired.on[0].pack.as_str()), ("world-0", "synthetic"));
         assert_ne!(paired.on[0].history_index, paired.off[0].history_index);
@@ -1526,7 +1478,7 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
                 (true, 3, StagePass::Deployed) => vec![(pre, 9), (route, 2)], // mismatched paired history
                 _ => vec![(pre, 1), (route, 2)],
             };
-            Ok(stage_replay(stage, manifest, r, &tape))
+            Ok(stage_replay(stage, request.allocation, manifest, r, &tape))
         })
     };
     let out = run(0).unwrap();
@@ -1575,6 +1527,8 @@ fn detached_capture_references_bind_canonical_plan_and_fragment_instantiation_is
             reader,
             writer,
             LoweredCircuitPlan {
+                fitting: None,
+                bank_routing: None,
                 schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
                 placement: CircuitPlacementKind::DynamicRuntimeSpan,
                 topology: None,

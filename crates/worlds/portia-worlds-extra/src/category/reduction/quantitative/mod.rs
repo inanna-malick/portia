@@ -165,6 +165,14 @@ pub enum QuantitativeTwinFamily {
     UnitScale,
 }
 impl QuantitativeTwinFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MagnitudeFlinch => "magnitude_flinch",
+            Self::ClauseOrderAndSign => "clause_order_and_sign",
+            Self::RelevantDistractor => "relevant_distractor",
+            Self::UnitScale => "unit_scale",
+        }
+    }
     pub const ALL: [Self; 4] = [
         Self::MagnitudeFlinch,
         Self::ClauseOrderAndSign,

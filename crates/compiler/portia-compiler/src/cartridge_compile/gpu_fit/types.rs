@@ -53,7 +53,7 @@ impl FitKernel {
         match self {
             Self::FisherDiode { .. } => &["activations", "residuals", "target"],
             Self::LaminarTransport { .. } => &["probe_ids", "probe_offsets", "forbidden"],
-            Self::SemanticDarkControl { .. } => &["activations", "targets", "frame", "twin_ids"],
+            Self::SemanticDarkControl { .. } => &["activations", "targets", "frame", "twin_ids", "readout"],
             Self::NopeRelationalBridge { .. } => &[
                 "ddl_residuals",
                 "query_residuals",
@@ -96,6 +96,10 @@ pub struct PlannedKernel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operand", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FitReceiver {
+    Clipboard {
+        leaf: String,
+        slot: portia_arch::ir_id::ClipboardSlotId,
+    },
     Transport {
         leaf: String,
         column: usize,
@@ -113,14 +117,14 @@ pub enum FitReceiver {
 impl FitReceiver {
     pub fn leaf(&self) -> &str {
         match self {
-            Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
+            Self::Clipboard { leaf, .. } | Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
                 leaf
             }
         }
     }
     pub(super) fn leaf_mut(&mut self) -> &mut String {
         match self {
-            Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
+            Self::Clipboard { leaf, .. } | Self::Transport { leaf, .. } | Self::Key { leaf, .. } | Self::Query { leaf, .. } => {
                 leaf
             }
         }
@@ -130,6 +134,9 @@ impl FitReceiver {
 /// Domain authoring metadata belongs to the serialized lowered circuit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitProgram {
+    /// Predeclared semantic duties remain visible even when a capture finds no target direction.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_stages: BTreeSet<String>,
     #[serde(default)]
     pub required_packs: BTreeSet<String>,
     #[serde(default)]
@@ -160,9 +167,51 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+/// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PhysicalFitHistories {
+    /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
+    pub tapes: Vec<crate::lowering::CaptureHistory>,
+    pub rows: BTreeMap<String,Vec<Option<usize>>>,
+}
+
+impl PhysicalFitHistories {
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() }
+
+    pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
+        let mut interned=BTreeMap::new();
+        let mut out=Self::default();
+        for (key,rows) in stages {
+            out.rows.insert(key, rows.into_iter().map(|maybe| maybe.map(|row| {
+                *interned.entry(row.clone()).or_insert_with(|| { let i=out.tapes.len(); out.tapes.push(row); i })
+            })).collect());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FitSiblingPair {
+    pub pair_id: String,
+    pub world_id: String,
+    /// Both normalized gate matrices have one row for this comparison at this index.
+    pub gate_row: usize,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
+    pub physical_histories: PhysicalFitHistories,
+    /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paired_midpoints: BTreeMap<String, Vec<FitSiblingPair>>,
     pub stages: BTreeMap<String, Vec<EvidenceRow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
@@ -233,6 +282,10 @@ pub struct PreparedFit {
     pub outcomes: BTreeMap<String, FitDisposition>,
     pub obligations: BTreeMap<String, PipeSlotObligationSpec>,
     pub measured_kernels: Vec<PlannedKernel>,
+    pub(super) pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
+    pub native_groups:BTreeSet<usize>,
+    pub(crate) partial:bool,
     pub circuit: crate::ir::Circuit,
     pub allocation: crate::ir::regalloc::RegisterAllocationPlan,
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,

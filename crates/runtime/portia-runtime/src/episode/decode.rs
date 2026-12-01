@@ -33,7 +33,7 @@ impl ThinkingSampling {
         if !temperature.is_finite() || temperature < 0.0 {
             return Err("temperature must be finite and nonnegative");
         }
-        if !(top_p > 0.0 && top_p <= 1.0) || !(0.0..=1.0).contains(&min_p) {
+        if !(top_p > 0.0 && top_p <= 1.0 && (0.0..=1.0).contains(&min_p)) {
             return Err("top_p must be in (0, 1] and min_p must be in [0, 1]");
         }
         Ok(Self { temperature, top_p, min_p })

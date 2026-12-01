@@ -110,7 +110,11 @@ pub(super) fn lower(
     for (layer, slots) in grouped {
         let policy = &slots[0].0.rail_init;
         ensure!(
-            slots.iter().all(|(s, _)| &s.rail_init == policy),
+            slots.iter().all(|(s, _)| match (policy,&s.rail_init) {
+                (RailInitPolicy::FittedSemantic(a),RailInitPolicy::FittedSemantic(b)) =>
+                    a.installed_substrate_sha256==b.installed_substrate_sha256 && a.rail==b.rail,
+                _=>&s.rail_init == policy,
+            }),
             "inconsistent rail custody on shared receiver"
         );
         let receiver = match policy {
@@ -167,9 +171,12 @@ pub(super) fn lower(
             g.layer_type(layer) == Some(Qwen35LayerType::LinearAttention),
             "native register requires a DeltaNet consumer at layer {layer}"
         );
-        let controls = if let RailInitPolicy::FittedSemantic(f) = policy {
+        let controls = if matches!(policy, RailInitPolicy::FittedSemantic(_)) {
             let mut cards = Vec::with_capacity(slots.len());
-            for (_, slot) in &slots {
+            for (spec, slot) in &slots {
+                let RailInitPolicy::FittedSemantic(f) = &spec.rail_init else {
+                    anyhow::bail!("mixed register source on native receiver")
+                };
                 let fit = &f.slots[&slot.id];
                 let [write, latch, read, rail] = &fit.controls;
                 receiver.verify_positive_rail(rail)?;
@@ -213,8 +220,8 @@ pub(super) fn lower(
         );
         let gains: Vec<_> = gains.into_iter().map(|x| x as f32).collect();
         let mut weights = RamHeadWeights::new(&g, heads)?;
-        for (head, ((_, slot), card)) in slots.iter().zip(&controls).enumerate() {
-            let direction = match (&slot.readout, policy) {
+        for (head, ((spec, slot), card)) in slots.iter().zip(&controls).enumerate() {
+            let direction = match (&slot.readout, &spec.rail_init) {
                 (PinReadout::PhysicalVector { direction }, _) => direction,
                 (PinReadout::CapturedLocus { .. }, RailInitPolicy::FittedSemantic(f)) => {
                     &f.slots[&slot.id].readout

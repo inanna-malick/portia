@@ -247,7 +247,8 @@ def fit_laminar_transport_basis(
 
     n_total = len(sequences)
     src_norms = torch.zeros((n_total,), dtype=torch.float64)
-    diff_sum = torch.zeros((d, r), dtype=torch.float64)
+    plus_sum = torch.zeros((d, r), dtype=torch.float64)
+    minus_sum = torch.zeros_like(plus_sum)
     was_training = model.training
     handles: list[Any] = []
     try:
@@ -286,7 +287,8 @@ def fit_laminar_transport_basis(
                 if not dst_pre_box or dst_pre_box[-1].shape != (2 * c_step * b_sub, d):
                     raise ValueError(f"Perturbed destination hook shape mismatch at layer {dst_layer}")
                 r_reshaped = dst_pre_box[-1].reshape(2, c_step, b_sub, d)
-                diff_sum[:, j_lo:j_hi] += (r_reshaped[0] - r_reshaped[1]).sum(dim=1).T
+                plus_sum[:, j_lo:j_hi] += r_reshaped[0].sum(dim=1).T
+                minus_sum[:, j_lo:j_hi] += r_reshaped[1].sum(dim=1).T
     finally:
         active_delta[0] = None
         for handle in handles:
@@ -294,7 +296,9 @@ def fit_laminar_transport_basis(
         if was_training:
             model.train()
 
-    j_cand = diff_sum / (float(n_total) * 2.0 * eps_eff)
+    plus_mean = plus_sum / n_total
+    minus_mean = minus_sum / n_total
+    j_cand = (plus_mean - minus_mean) / (2.0 * eps_eff)
     if not torch.isfinite(j_cand).all():
         raise ValueError("Non-finite Jacobian entries encountered during transport probing")
 
@@ -321,6 +325,10 @@ def fit_laminar_transport_basis(
     cos_vec = torch.where(denoms > 1e-12, (dots / denoms.clamp_min(1e-12)).clamp(-1.0, 1.0), torch.zeros_like(dots))
 
     return TransportBasisReceipt(
+        probe_basis=q_cand.contiguous(),
+        plus_means=plus_mean,
+        minus_means=minus_mean,
+        source_norms=src_norms,
         src_layer=int(src_layer),
         dst_layer=int(dst_layer),
         b_dark=b_dark,

@@ -1,5 +1,7 @@
 //! Schema-bound SELECTs with lexical table aliases and up to three CTE definitions.
 
+mod named;
+
 use std::fmt::Write as _;
 
 use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
@@ -17,7 +19,7 @@ fn emit_marked_projection(out: &mut String, prefix: &str, ordinary: &str, marker
     let _ = writeln!(out, "{prefix}_{MAX_SELECT_PROJECTION_COLS}: {marker}");
 }
 
-fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &str, from: &str) {
+pub(super) fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &str, from: &str) {
     let _ = writeln!(out, "{prefix}_value: {family}sc_proj_expr arg_arith_op {family}agg_proj_expr | {family}agg_proj_expr arg_arith_op {family}sc_proj_expr");
     let _ = writeln!(out, "{prefix}_calc: {prefix}_value | NUM_FUNC1_OPEN {prefix}_value \")\" | ROUND_OPEN {prefix}_value ( \",\" {family}sc_arg0_num )? \")\" | CAST_OPEN {prefix}_value K_AS type_name \")\"");
     let _ = writeln!(out, "{prefix}_mark: {prefix}_calc col_alias_opt\n{prefix}_any: {prefix}_mark | {family}res_col\n{prefix}_stmt: K_SELECT SELECT_MODIFIER? {prefix}_proj_1 {from}");
@@ -99,6 +101,7 @@ fn emit_aliased_physical_join(
                     let any = source("column_name");
                     ScopedColumnTyping {
                         dialect,
+                        physical_scope: None,
                         num_col_ref_rhs: None,
                         non_num_col_ref_rhs: Some(any.clone()),
                         text_col_ref_rhs: Some(any),
@@ -112,6 +115,7 @@ fn emit_aliased_physical_join(
                     bool_term_def,
                 } => ScopedColumnTyping {
                     dialect,
+                    physical_scope: None,
                     num_col_ref_rhs: num_term_def.as_ref().map(|_| source("num_column_name")),
                     non_num_col_ref_rhs: non_num_term_def
                         .as_ref()
@@ -193,9 +197,11 @@ pub(super) fn emit_analytical_select(
     has_catalog_columns: bool,
     join_columns: Option<&std::collections::BTreeSet<&str>>,
     integrated_join_head: bool,
+    scoped_catalog: bool,
 ) {
     let open_typing = |column: &str| ScopedColumnTyping {
         dialect,
+        physical_scope: None,
         num_col_ref_rhs: None,
         non_num_col_ref_rhs: Some(column.into()),
         text_col_ref_rhs: Some(column.into()),
@@ -210,6 +216,7 @@ pub(super) fn emit_analytical_select(
                 let col = |term: &str| format!("qualifier_dot? {term}");
                 ScopedColumnTyping {
                     dialect,
+                    physical_scope: None,
                     num_col_ref_rhs: num_term_def.as_ref().map(|_| col("num_column_name")),
                     non_num_col_ref_rhs: non_num_term_def.as_ref().map(|_| col("non_num_column_name")),
                     text_col_ref_rhs: text_term_def.as_ref().map(|_| col("text_column_name")),
@@ -231,6 +238,9 @@ pub(super) fn emit_analytical_select(
     emit_scoped_expr_family(out, "output_", &order_typing, true, true);
     emit_scoped_expr_family(out, "output_sc_", &order_typing, true, false);
     let distinct_joins = join_columns.is_some_and(|columns| !columns.is_empty()) && relations.len() <= u64::BITS as usize;
+    // A catalog-scoped JOIN and an aliased JOIN can share the token SELECT.
+    // Their projections must keep their own FROM continuation until it is resolved.
+    let integrated_join_head = integrated_join_head && !scoped_catalog;
     if has_catalog_columns {
         out.push_str(concat!(
             "group_clause: K_GROUP K_BY physical_group_key ( \",\" physical_group_key )* ( K_HAVING physical_expr )?\n",
@@ -241,7 +251,10 @@ pub(super) fn emit_analytical_select(
         ));
         let alias_joins = emit_aliased_physical_join(out, partition, dialect, relations, distinct_joins, integrated_join_head);
         emit_grouped_calculation(out, "group_calc", "physical_", "K_FROM anal_base_rel ( K_WHERE physical_sc_expr )? group_clause anal_base_end");
-        let joined = if join_columns.is_some() {
+        let joined = if scoped_catalog && distinct_joins {
+            emit_grouped_calculation(out, "join_group_calc", "jn_", "aj_from_grp");
+            " | join_group_calc_stmt"
+        } else if !scoped_catalog && join_columns.is_some() {
             // The unaliased JOIN family requires qualification for column homonyms,
             // throughout the calculation, ON predicate, grouping and sort keys.
             // This family also occurs inside compound arms. Its end may take the
@@ -261,7 +274,8 @@ pub(super) fn emit_analytical_select(
         emit_marked_projection(out, "alias_agg_proj", "physical_agg_proj_expr", "alias_agg_mark", "physical_agg_res_col");
     }
     let projection = if has_catalog_columns { " | catalog_projection_stmt" } else { "" };
-    let _ = writeln!(out, "anal_non_core: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent{projection}");
+    let alias = if scoped_catalog { " | catalog_named_alias_stmt" } else { "" };
+    let _ = writeln!(out, "anal_non_core: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent{projection}{alias}");
     // INSERT…SELECT mounts the analytical entry directly, without the root JOIN head.
     let dml_join = if has_catalog_columns && distinct_joins && integrated_join_head { " | aj_stmt" } else { "" };
     let _ = writeln!(out, "analytical_select: anal_standalone | anal_non_core | anal_compound{dml_join}");
@@ -282,7 +296,6 @@ pub(super) fn emit_analytical_select(
         "CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
         "anal_cte_cols: \"(\" any_name ( \",\" any_name )* \")\"\n",
         "anal_first_cte: CTE_NAME anal_first_cte_body\n",
-        "anal_first_cte_body: ( CTE_AS_OPEN anal_first_stmt | anal_cte_cols CTE_AS_OPEN anal_named_stmt ) \")\"\n",
         "anal_cte: CTE_NAME anal_cte_body\n",
         "anal_cte_body: ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
         "anal_col: any_name | qualifier_dot any_name\n",
@@ -297,6 +310,8 @@ pub(super) fn emit_analytical_select(
         "output_name: any_name | qualifier_dot column_name\n",
         "physical_order_key: output_ord_expr SORT_DIR?\n",
     ));
+    let physical_first = if scoped_catalog { " | nested_cte" } else { "" };
+    let _ = writeln!(out, "anal_first_cte_body: ( CTE_AS_OPEN ( anal_first_stmt{physical_first} ) | anal_cte_cols CTE_AS_OPEN anal_named_stmt ) \")\"");
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT SELECT_MODIFIER?\n",
@@ -336,6 +351,9 @@ pub(super) fn emit_analytical_select(
     );
     let wildcard_seen = relations.iter().any(|rel| rel.unscoped_wildcard_seen);
     let mut with_bodies = vec!["anal_first_cte ( \",\" anal_cte ){0,2} anal_body_stmt".to_owned()];
+    if scoped_catalog {
+        named::emit(out, relations, &mut with_bodies);
+    }
     if wildcard_seen {
         let mut seen_names = Vec::new();
         let case = if dialect == SqlDialectKind::MySql { "-u" } else { "i-u" };

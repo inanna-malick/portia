@@ -238,7 +238,14 @@ pub enum Commands {
     /// Compute the authoritative `CheckpointCompatibilityKey` JSON fingerprint for a local model snapshot or inspect a 2D/`17@2` cartridge manifest.
     #[command(name = "fingerprint")]
     Fingerprint {
-        #[arg(long, required_unless_present = "cartridge")]
+        /// Verify the physical source checkpoint and exact projected stage mount after installing it on a tensor worker.
+        #[arg(long, conflicts_with_all=["model","cartridge","model_family","placement_evidence","allow_cartridge_model_mismatch"])]
+        stage_forward_checkpoint: Option<PathBuf>,
+        #[arg(long,requires="stage_forward_checkpoint")]
+        stage_forward_manifest: Option<PathBuf>,
+        #[arg(long,requires="stage_forward_manifest")]
+        stage_forward_native_checkpoint: Option<PathBuf>,
+        #[arg(long, required_unless_present_any = ["cartridge","stage_forward_checkpoint"])]
         model: Option<PathBuf>,
         #[arg(long)]
         cartridge: Option<PathBuf>,

@@ -376,6 +376,23 @@ where
     schema_ident_terminal(idents, terminal_name, dialect, false)
 }
 
+/// An open correlation name cannot act as a second route to a disclosed
+/// physical table. PostgreSQL folds all unquoted case variants, including
+/// mixed-case spellings outside our canonical table-name grammar.
+pub(super) fn open_qualifier_terminal(schemas: &[&crate::schema::TableSchema], dialect: SqlDialectKind) -> String {
+    let mut rule = String::from("OPEN_QUALIFIER_IDENT: (IDENTIFIER | QUOTED_IDENT) & ~SCHEMA_TABLE_IDENT");
+    if dialect == SqlDialectKind::Postgres {
+        let names: Vec<_> = schemas.iter().map(|schema| schema.table_name.as_str())
+            .filter(|name| is_simple_ascii_sql_ident(name) && !name.bytes().any(|b| b.is_ascii_uppercase()))
+            .map(escape_lark_regex_literal)
+            .collect();
+        if !names.is_empty() {
+            rule.push_str(&format!(" & ~/(?i-u:{})/", names.join("|")));
+        }
+    }
+    rule
+}
+
 fn schema_ident_terminal<'a>(
     idents: impl IntoIterator<Item = &'a str>, terminal_name: &str, dialect: SqlDialectKind,
     probe: bool,

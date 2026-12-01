@@ -1,0 +1,445 @@
+//! Rust-planned physical forward requests. The tensor worker observes named hooks and complete
+//! histories. Rust retains the authority to select each group, fit row and mount.
+use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
+use crate::cartridge_compile::gpu_fit::{
+    EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
+};
+use crate::error::V2CompilerError;
+use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ, TriggerHandle};
+use crate::wire::WireCartridgeManifestJson;
+use portia_core::LayerIndex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageForwardHook {
+    PreMlpNormalized,
+    ResidualAfterAttention,
+    RecurrentInputAfterLayerNorm,
+    ResidPre,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardOperand {
+    pub tensor: String,
+    pub layer: LayerIndex,
+    pub hook: StageForwardHook,
+    pub history_indices: Vec<usize>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledNativeStage {
+    pub path: PathBuf,
+    pub installed_substrate_sha256: String,
+    pub executable_sha256: String,
+}
+#[derive(Debug, Serialize)]
+pub struct StageForwardRequest<'a> {
+    pub schema_version: &'static str,
+    pub plan_sha256: &'a str,
+    pub checkpoint_config_sha256: &'a str,
+    pub checkpoint: &'a FitCheckpoint,
+    pub installed_substrate_sha256: &'a str,
+    pub allocation_sha256: String,
+    pub stage_index: usize,
+    pub pass: StagePass,
+    pub mounted_groups: &'a BTreeSet<usize>,
+    pub executable_sha256: Option<String>,
+    pub manifest: Option<&'a WireCartridgeManifestJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_native_checkpoint: Option<InstalledNativeStage>,
+    pub histories: Vec<CaptureHistory>,
+    pub inputs: Vec<ForwardOperand>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageForwardResponse {
+    pub schema_version: String,
+    pub request_sha256: String,
+    pub installed_substrate_sha256: String,
+    pub executable_sha256: Option<String>,
+    pub histories: Vec<CaptureHistory>,
+    pub sidecar: TensorFile,
+}
+
+fn bad(s: impl Into<String>) -> V2CompilerError {
+    V2CompilerError::WireIntegrity(s.into())
+}
+
+impl ReceiverInput {
+    fn forward_site(self) -> (LayerIndex, StageForwardHook) {
+        use StageForwardHook as H;
+        match self {
+            Self::On(_, l) | Self::Off(_, l) | Self::HeadwindGuard(_, l, _) => {
+                (l, H::PreMlpNormalized)
+            }
+            Self::Residual(_, l) | Self::OffResidual(_, l) => (l, H::ResidualAfterAttention),
+            Self::NaturalKey(_, l) | Self::BackgroundKey(_, l) => (l, H::ResidPre),
+            Self::Pin(p) => (
+                p.layer,
+                match p.hook() {
+                    PinCaptureHook::ResidualAfterAttention => H::ResidualAfterAttention,
+                    PinCaptureHook::RecurrentInputAfterLayerNorm => H::RecurrentInputAfterLayerNorm,
+                },
+            ),
+        }
+    }
+}
+
+impl<'a> StageForwardRequest<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        plan_sha256: &'a str,
+        checkpoint: &'a FitCheckpoint,
+        installed_substrate_sha256: &'a str,
+        alloc: &RegisterAllocationPlan,
+        stage: &CaptureStageSpec,
+        pass: StagePass,
+        mounted_groups: &'a BTreeSet<usize>,
+        manifest: Option<&'a WireCartridgeManifestJson>,
+        evidence: &FitEvidence,
+    ) -> Result<Self, V2CompilerError> {
+        if manifest.is_some() == mounted_groups.is_empty() {
+            return Err(bad(
+                "projected stage mount does not match its registered groups",
+            ));
+        }
+        let source = &evidence.physical_histories;
+        let explicit = source.receiver_rows.get(&stage.stage_index);
+        let order = stage.receiver_inputs(alloc);
+        if explicit.is_some_and(|m| m.keys().any(|i| *i >= order.len())) {
+            return Err(bad("unallocated online receiver override"));
+        }
+        let mut histories = Vec::new();
+        let mut lookup = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for (i, key) in order.into_iter().enumerate() {
+            let rows = match explicit.and_then(|x| x.get(&i)) {
+                Some(indices) => indices.clone(),
+                None => source_rows(key, stage, alloc, evidence)?,
+            };
+            if rows.is_empty() {
+                return Err(bad(format!(
+                    "stage {} lacks measured physical histories for {key:?}",
+                    stage.stage_index
+                )));
+            }
+            let mut ids = Vec::new();
+            for row in rows {
+                let origin = source
+                    .tapes
+                    .get(row)
+                    .ok_or_else(|| bad("online source references absent tape"))?;
+                let local = *lookup.entry(row).or_insert_with(|| {
+                    let x = histories.len();
+                    histories.push(origin.clone());
+                    x
+                });
+                ids.push(local);
+            }
+            let (layer, hook) = key.forward_site();
+            inputs.push(ForwardOperand {
+                tensor: format!("receiver.{i}"),
+                layer,
+                hook,
+                history_indices: ids,
+            });
+        }
+        Ok(Self {
+            schema_version: "portia-stage-forward-v1",
+            plan_sha256,
+            checkpoint_config_sha256: checkpoint.compatibility.checkpoint_config_sha256(),
+            checkpoint,
+            installed_substrate_sha256,
+            allocation_sha256: alloc.physical_sha256()?,
+            stage_index: stage.stage_index,
+            pass,
+            mounted_groups,
+            executable_sha256: manifest
+                .map(|m| m.physical_executable_sha256())
+                .transpose()?,
+            manifest,
+            installed_native_checkpoint: None,
+            histories,
+            inputs,
+        })
+    }
+}
+
+fn source_rows(
+    key: ReceiverInput,
+    stage: &CaptureStageSpec,
+    allocation: &RegisterAllocationPlan,
+    evidence: &FitEvidence,
+) -> Result<Vec<usize>, V2CompilerError> {
+    use EvidenceRole as R;
+    use ReceiverInput as K;
+    let (trigger, layer) = match key {
+        K::On(t, l)
+        | K::Residual(t, l)
+        | K::Off(t, l)
+        | K::OffResidual(t, l)
+        | K::HeadwindGuard(t, l, _) => (t, l),
+        K::Pin(_) | K::NaturalKey(..) | K::BackgroundKey(..) => {
+            return Err(bad(format!(
+                "physical port {key:?} requires registered source-cursor histories"
+            )))
+        }
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for leaf in &allocation.allocated_wires {
+        let owning = stage.receiver_groups.contains(&leaf.coalesce_group_id);
+        let used_inhibitor = stage.receiver_groups.iter().any(|g| {
+            allocation.coalesced_groups[*g]
+                .inhibited_by
+                .iter()
+                .any(|r| r.label == leaf.label)
+        });
+        if layer.get() != leaf.host_mlp_layer || (!owning && !used_inhibitor) {
+            continue;
+        }
+        let passed = matches!(leaf.wire.organ(),Organ::DampHeadwind{passed_twin,..} if TriggerHandle::from(*passed_twin)==trigger);
+        if !passed && leaf.wire.trigger() != trigger {
+            continue;
+        }
+        let name = leaf.wire.leaf_name.as_deref().unwrap_or(&leaf.label);
+        let Some(labels) = evidence.stages.get(name) else {
+            continue;
+        };
+        let tapes = evidence
+            .physical_histories
+            .rows
+            .get(name)
+            .ok_or_else(|| bad(format!("{name}: no complete physical histories")))?;
+        if labels.len() != tapes.len() {
+            return Err(bad(format!(
+                "{name}: physical histories do not cover evidence rows"
+            )));
+        }
+        let headwind = matches!(leaf.wire.organ(), Organ::DampHeadwind { .. });
+        for (label, &index) in labels.iter().zip(tapes) {
+            let wanted = match key {
+                K::HeadwindGuard(_, _, kind) => {
+                    label.fold == EvidenceFold::Guard
+                        && label.role
+                            == match kind {
+                                HeadwindGuard::Failed => R::Positive,
+                                HeadwindGuard::Passed => R::Negative,
+                                HeadwindGuard::Background => R::Background,
+                            }
+                }
+                K::On(..) | K::Residual(..) if headwind => {
+                    label.fold == EvidenceFold::Fit
+                        && label.role == if passed { R::Negative } else { R::Positive }
+                }
+                K::Off(..) | K::OffResidual(..) if headwind => {
+                    label.fold == EvidenceFold::Fit && label.role == R::Background
+                }
+                K::On(..) | K::Residual(..) => {
+                    label.role == R::Positive
+                        || matches!(trigger, TriggerHandle::Axis(_)) && label.role == R::Negative
+                }
+                K::Off(..) | K::OffResidual(..) => {
+                    label.role == R::Background
+                        || matches!(trigger, TriggerHandle::Locus(_)) && label.role == R::Negative
+                }
+                _ => false,
+            };
+            if !wanted {
+                continue;
+            }
+            let id = index.ok_or_else(|| {
+                bad(format!(
+                    "{name}: row {} requires a physically unreplayable intervention",
+                    label.row
+                ))
+            })?;
+            let origin = evidence
+                .physical_histories
+                .tapes
+                .get(id)
+                .ok_or_else(|| bad("unregistered physical history"))?;
+            if (&origin.world_id, &origin.pack, origin.fold, origin.role)
+                != (&label.world_id, &label.pack, label.fold, label.role)
+            {
+                return Err(bad(
+                    "fit supervision disagrees with physical replay history",
+                ));
+            }
+            if seen.insert(id) {
+                out.push(id)
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl StageForwardRequest<'_> {
+    /// Import the independently fingerprinted readback. A domain binder can add fixed measured
+    /// readouts but cannot substitute any worker-observed matrix or cursor history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept(
+        &self,
+        response: StageForwardResponse,
+        request_sha256: &str,
+        directory: &std::path::Path,
+        stages: &[CaptureStageSpec],
+        allocation: &RegisterAllocationPlan,
+        bind: &mut dyn FnMut(&mut crate::lowering::CaptureRegistry) -> Result<(), V2CompilerError>,
+    ) -> Result<(crate::lowering::CaptureRegistry, super::StageReplay), V2CompilerError> {
+        use super::{ArchivedReceiverRows, ArchivedStagePass};
+        use crate::ir::bind_and_verify_activation_sidecar;
+        use crate::solvers::swiglu::polarity::CursorPolarity;
+        let stage = stages
+            .get(self.stage_index)
+            .ok_or_else(|| bad("unknown stage forward receiver"))?;
+        let installed = self
+            .installed_native_checkpoint
+            .as_ref()
+            .map(|c| c.installed_substrate_sha256.as_str())
+            .unwrap_or(self.installed_substrate_sha256);
+        if response.schema_version != "portia-stage-forward-result-v1"
+            || response.request_sha256 != request_sha256
+            || response.installed_substrate_sha256 != installed
+            || response.executable_sha256 != self.executable_sha256
+            || response.histories != self.histories
+        {
+            return Err(bad("stage forward used a different request, physical checkpoint, mounted executable or token/bank history"));
+        }
+        if !response
+            .sidecar
+            .path
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_)))
+        {
+            return Err(bad("invalid stage forward sidecar path"));
+        }
+        let directory = directory.canonicalize().map_err(|e| bad(e.to_string()))?;
+        let path = directory
+            .join(&response.sidecar.path)
+            .canonicalize()
+            .map_err(|e| bad(e.to_string()))?;
+        if !path.starts_with(directory) {
+            return Err(bad(
+                "stage forward sidecar escaped its worker output directory",
+            ));
+        }
+        let (sidecar, tensors) =
+            bind_and_verify_activation_sidecar(&path, Some(&response.sidecar.sha256), None)?;
+        let canonical = stage.receiver_inputs(allocation);
+        if self.inputs.len() != canonical.len() {
+            return Err(bad("stage request omits a receiver"));
+        }
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(canonical)
+            .map(|(op, key)| {
+                let polarities = if matches!(key, ReceiverInput::On(TriggerHandle::Axis(_), _)) {
+                    op.history_indices
+                        .iter()
+                        .map(|&i| match self.histories[i].role {
+                            EvidenceRole::Positive => CursorPolarity::PlusOne,
+                            EvidenceRole::Negative => CursorPolarity::MinusOne,
+                            EvidenceRole::Background => CursorPolarity::ZeroNeutral,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                ArchivedReceiverRows {
+                    tensor: op.tensor.clone(),
+                    history_indices: op.history_indices.clone(),
+                    polarities,
+                    headwind: None,
+                }
+            })
+            .collect();
+        let arm = ArchivedStagePass {
+            executable_sha256: self.executable_sha256.clone(),
+            sidecar,
+            inputs,
+            margin_calibration: Default::default(),
+        };
+        let (registry, mut replay) =
+            arm.registry_from_tensors(stage, allocation, &self.histories, tensors, Some(bind))?;
+        replay.verify(
+            self.executable_sha256.as_deref(),
+            stage,
+            &registry,
+            stages,
+            allocation,
+        )?;
+        Ok((registry, replay))
+    }
+}
+
+impl super::StageReplay {
+    pub fn visible_groups(
+        &self,
+        stage: &CaptureStageSpec,
+        allocation: &RegisterAllocationPlan,
+    ) -> BTreeSet<usize> {
+        self.deployed_groups(stage, allocation)
+    }
+}
+
+/// Resolved layout before the first live tensor pass. No unmeasured coefficients enter this step.
+pub struct OnlineLayout {
+    pub circuit: crate::ir::Circuit,
+    pub allocation: RegisterAllocationPlan,
+    pub evidence: FitEvidence,
+    pub checkpoint: FitCheckpoint,
+    pub plan_sha256: String,
+    pub widened_slots: usize,
+    pub base_intermediate_size: usize,
+}
+impl OnlineLayout {
+    pub fn for_plan<D: crate::ir::lowered_plan::PlanDomain + Serialize>(
+        plan: &crate::ir::LoweredCircuitPlan<D>,
+        evidence: &FitEvidence,
+        revision: &str,
+        base: usize,
+        capacity: usize,
+        placement: Option<&crate::wire::placement::PlacementMeasurements>,
+    ) -> Result<Option<Self>, V2CompilerError> {
+        use sha2::{Digest, Sha256};
+        if evidence.physical_histories.is_empty() || evidence.stage_replay.is_some() {
+            return Ok(None);
+        }
+        plan.validate_v2().map_err(|e| bad(e.to_string()))?;
+        let topo = plan
+            .topology
+            .as_ref()
+            .ok_or_else(|| bad("physical forward requires checkpoint topology"))?;
+        let authored = plan
+            .circuit
+            .as_ref()
+            .or_else(|| plan.domain_spec.embedded_circuit())
+            .ok_or_else(|| bad("physical forward requires the declared circuit"))?;
+        let (circuit, profile) = authored.physical_for_compile(placement, capacity, None)?;
+        let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, capacity)?;
+        if let Some(p) = profile {
+            crate::ir::placement::verify_selected_allocation(&p, &allocation)?;
+        }
+        let checkpoint = FitCheckpoint {
+            compatibility: topo.compatibility.clone(),
+            revision: revision.into(),
+        };
+        Ok(Some(Self {
+            circuit: circuit.into_owned(),
+            allocation,
+            evidence: evidence.clone(),
+            checkpoint,
+            plan_sha256: format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(plan).map_err(|e| bad(e.to_string()))?)
+            ),
+            base_intermediate_size: base,
+            widened_slots: capacity,
+        }))
+    }
+}

@@ -29,7 +29,9 @@ impl HarvestCapture<'_> {
         &self,
         worker: &mut StdioQwenWorkerClient,
         roots: usize,
+        partition: CategoryPartition,
     ) -> Result<HarvestRows> {
+        ensure!(partition.permits_primary_fit_or_dev_render(), "sealed roots cannot enter harvest");
         let Self {
             ref prompt_style,
             inspect_layer,
@@ -53,14 +55,14 @@ impl HarvestCapture<'_> {
         let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
         let mut root_records: Vec<WsmHarvestRootRecord> = Vec::with_capacity(roots);
         let mut zero_pass_roots: Vec<WsmHarvestRootRecord> = Vec::new();
-        let mut twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<GateActivation>)> =
+        let mut twin_fallback_candidates: Vec<TwinPair> =
             Vec::with_capacity(roots);
 
         for root_idx in 0..roots {
-            let (domain, pair, pick_right, world, world_id, user_prompt_text) = match world_source {
+            let (domain, pair, world, world_id, user_prompt_text) = match world_source {
                 WsmWorldSource::Quantitative => {
                     let root_id = LatentRootId::new(
-                        CategoryPartition::CalibrationFit,
+                        partition,
                         CategoryDomainKind::Reduction,
                         seed,
                         root_idx as u64,
@@ -69,7 +71,7 @@ impl HarvestCapture<'_> {
                         .context("generating CalibrationFit quantitative twin for harvest")?;
                     let world = pair.right.clone();
                     let world_id = format!("{}:right", pair.pair_id);
-                    (CategoryDomainKind::Reduction, pair, true, world, world_id, rendered.right.user_prompt)
+                    (CategoryDomainKind::Reduction, pair, world, world_id, rendered.right.user_prompt)
                 }
                 WsmWorldSource::Category => {
                     let domain = if root_idx.is_multiple_of(2) {
@@ -79,7 +81,7 @@ impl HarvestCapture<'_> {
                     };
                     let step = root_idx / 2;
                     let root_id = LatentRootId::new(
-                        CategoryPartition::CalibrationFit,
+                        partition,
                         domain,
                         seed,
                         root_idx as u64,
@@ -116,7 +118,6 @@ impl HarvestCapture<'_> {
                     (
                         domain,
                         pair,
-                        pick_right,
                         world,
                         world_id,
                         rendered.user_prompt,
@@ -154,7 +155,7 @@ impl HarvestCapture<'_> {
                 }
             };
 
-            let world_sc_path = sidecar_dir.join(format!("root_{root_idx:04}.safetensors"));
+            let world_sc_path = sidecar_dir.join(format!("{partition}_root_{root_idx:04}.safetensors"));
             let max_new_tokens = 128usize;
             let req = QwenDeflatedSiblingsRequest {
                 qwen_turn: QwenSiblingTurnSpec {
@@ -229,7 +230,7 @@ impl HarvestCapture<'_> {
                 );
                 let v =
                     grader.grade_world(&world, &obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall);
-                if lane.stop_reason.is_censored() || v.termination != portia_worlds_extra::category::TerminationVerdict::CleanStop
+                if lane.emitted_token_ids.is_empty() || lane.stop_reason.is_censored() || v.termination != portia_worlds_extra::category::TerminationVerdict::CleanStop
                     || matches!(
                         v.scoreability,
                         Scoreability::CensoredAtCap | Scoreability::UnscoredOpenRoute
@@ -261,6 +262,13 @@ impl HarvestCapture<'_> {
             }
 
             let skip_root_pos = protect_stock_pass_stems && ref_passed;
+            let stock_prefix = |index: usize, offset: usize| -> Option<Vec<u32>> {
+                let lane = &reply.qwen_siblings[index];
+                if !(use_unperturbed_ref && lane.is_unperturbed_reference) { return None; }
+                let mut ids = prompt_token_ids.clone();
+                ids.extend_from_slice(lane.emitted_token_ids.get(..offset)?);
+                Some(ids)
+            };
             let mut world_pairs = Vec::new();
             if !skip_root_pos && !reply.pairwise_cursors.is_empty() {
                 let mut non_ident_ord = 0usize;
@@ -342,7 +350,9 @@ impl HarvestCapture<'_> {
                             negative: gate_off.pre_mlp,
                         }),
                         post_means,
-                    }, gate_on.residual, gate_off.residual));
+                    }, gate_on.residual, gate_off.residual, supervision::GateHistoryPair {
+                        on:stock_prefix(pos_idx,k_div), off:stock_prefix(neg_idx,k_div)
+                    }));
                 }
             } else if !skip_root_pos {
                 for a_i in 0..lanes {
@@ -383,7 +393,9 @@ impl HarvestCapture<'_> {
                                 negative: gate_off.pre_mlp,
                             }),
                             post_means: None,
-                        }, gate_on.residual, gate_off.residual));
+                        }, gate_on.residual, gate_off.residual, supervision::GateHistoryPair {
+                        on:stock_prefix(pos_idx,k_div), off:stock_prefix(neg_idx,k_div)
+                    }));
                     }
                 }
             }
@@ -391,7 +403,7 @@ impl HarvestCapture<'_> {
             let n_wp = world_pairs.len();
             if n_wp > 0 {
                 let w_inv = 1.0 / (n_wp as f64);
-                for (mode, mut wp, on_residual, off_residual) in world_pairs {
+                for (mode, mut wp, on_residual, off_residual, histories) in world_pairs {
                     wp.world_weight = w_inv;
                     if let Some(rows) = wp.pre_decision() {
                         let distinct = if exact_bf16_zero {
@@ -401,10 +413,22 @@ impl HarvestCapture<'_> {
                         };
                         if distinct {
                             groups.entry(mode).or_default().push(
-                                GateActivation { pre_mlp: rows.positive.clone(), residual: on_residual },
-                                GateActivation { pre_mlp: rows.negative.clone(), residual: off_residual },
-                                &pair.root_id, HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
+                                GateActivation { pre_mlp: rows.positive.clone(), residual: on_residual, stock_prefix: histories.on },
+                                GateActivation { pre_mlp: rows.negative.clone(), residual: off_residual, stock_prefix: histories.off },
+                                &pair.root_id, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
                         }
+                    }
+                    if partition == CategoryPartition::InternalDev {
+                        if let SiblingCapture::PreDecision(c) = wp.capture {
+                            wp.capture = SiblingCapture::DevGuard {
+                                offset: Some(c.offset),
+                                observations: portia_compiler::discovery::sibling_cov::GuardSideObservation::Both {
+                                    positive: c.positive,
+                                    negative: c.negative,
+                                },
+                            };
+                        }
+                        wp.post_means = None;
                     }
                     sibling_pairs.push(wp);
                 }
@@ -424,7 +448,7 @@ impl HarvestCapture<'_> {
                 zero_pass_roots.push(root_rec.clone());
             }
             root_records.push(root_rec);
-            twin_fallback_candidates.push((root_idx, pair, pick_right, target_pe_opt));
+            twin_fallback_candidates.push(pair);
         }
         Ok(HarvestRows {
             groups,

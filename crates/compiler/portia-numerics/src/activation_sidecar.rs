@@ -205,6 +205,8 @@ pub fn read_activation_sidecar(
 /// Borrow rectangular rows in checkpoint geometry or in an ordered collection of capture shards.
 #[derive(Clone, Copy)]
 pub enum SidecarRows<'a> {
+    Matrix(&'a crate::StateMatrix),
+    Single(&'a [f64]),
     Geometry(&'a [Vec<f64>]),
     Capture(&'a CaptureRows),
     Selected {
@@ -216,6 +218,8 @@ pub enum SidecarRows<'a> {
 impl SidecarRows<'_> {
     fn len(self) -> usize {
         match self {
+            Self::Matrix(matrix) => matrix.nrows(),
+            Self::Single(_) => 1,
             Self::Geometry(rows) => rows.len(),
             Self::Capture(rows) => rows.len(),
             Self::Selected { indices, .. } => indices.len(),
@@ -226,6 +230,8 @@ impl SidecarRows<'_> {
 impl<'a> SidecarRows<'a> {
     fn row(self, index: usize) -> Result<CaptureRow<'a>, V2CompilerError> {
         match self {
+            Self::Matrix(matrix) => Ok(CaptureRow::from(matrix.row(index))),
+            Self::Single(row) => Ok(CaptureRow::from(row)),
             Self::Geometry(rows) => Ok(CaptureRow::from(rows[index].as_slice())),
             Self::Capture(rows) => rows.row(index),
             Self::Selected { rows, indices } => rows.row(indices[index]),

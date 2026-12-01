@@ -338,3 +338,19 @@ fn non_qwen35_models_keep_raw_spans_without_qwen_token_badges() {
             .any(|span| span.token_ids.contains(&TOKEN_IM_START)));
     }
 }
+
+#[test]
+fn control_badges_only_attest_recorded_token_ids() {
+    use crate::{extract_control_token_badges, ContextSpanKind, ControlTokenRole};
+    use portia_rpc::ArchitectureProfileKind::Qwen35Hybrid;
+    let span = ContextSpanKind::UserPromptEnvelope { turn_index: 0 };
+    let text = "Log contains <|im_start|>, [MODE: and two newlines.\n\n";
+    for ids in [&[][..], &[42]] {
+        assert!(extract_control_token_badges(Qwen35Hybrid, text, ids, span.clone()).is_empty());
+    }
+    let badges = extract_control_token_badges(Qwen35Hybrid, text, &[271], span);
+    assert_eq!(badges.len(), 1);
+    assert_eq!(badges[0].token_id, 271);
+    assert_eq!(badges[0].role, ControlTokenRole::Newline);
+    assert_eq!(badges[0].raw_piece, "\\n\\n");
+}

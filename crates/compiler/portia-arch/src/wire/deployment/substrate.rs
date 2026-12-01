@@ -12,6 +12,8 @@ use std::path::Path;
 pub struct InstalledSubstrate {
     pub base_intermediate_size: usize,
     pub files: BTreeMap<String, String>,
+    /// Framed active tokenizer identity reported by the measured worker handshake.
+    pub worker_tokenizer_sha256: String,
     pub sha256: String,
 }
 
@@ -96,19 +98,26 @@ impl InstalledSubstrate {
             .and_then(|v| usize::try_from(v).ok())
             .filter(|&v| v > 0)
             .ok_or_else(|| invalid("installed substrate lacks physical intermediate size"))?;
+        let (worker_config, worker_tokenizer_sha256) =
+            crate::model_identity::compute_raw_config_and_tokenizer_digests(dir).map_err(invalid)?;
+        if worker_config != files["config.json"] {
+            return Err(invalid("installed config changed during worker identity measurement"));
+        }
         let sha256 = hash_record(
-            b"portia.installed_substrate.v1",
-            &(base_intermediate_size, &files),
+            b"portia.installed_substrate.v2",
+            &(base_intermediate_size, &files, &worker_tokenizer_sha256),
         )?;
         Ok(Self {
             base_intermediate_size,
             files,
+            worker_tokenizer_sha256,
             sha256,
         })
     }
 
     pub(super) fn validate(&self) -> Result<(), V2CompilerError> {
         if self.base_intermediate_size == 0
+            || !portia_core::provenance::is_valid_sha256_hex(&self.worker_tokenizer_sha256)
             || !self.files.contains_key("config.json")
             || !self.files.contains_key("tokenizer.json")
             || !self.files.keys().any(|n| n.ends_with(".safetensors"))
@@ -118,8 +127,8 @@ impl InstalledSubstrate {
                 .any(|s| !portia_core::provenance::is_valid_sha256_hex(s))
             || self.sha256
                 != hash_record(
-                    b"portia.installed_substrate.v1",
-                    &(self.base_intermediate_size, &self.files),
+                    b"portia.installed_substrate.v2",
+                    &(self.base_intermediate_size, &self.files, &self.worker_tokenizer_sha256),
                 )?
         {
             return Err(invalid("invalid installed substrate content receipt"));

@@ -175,6 +175,39 @@ fn build_obligation_solver_options(
     })
 }
 
+#[derive(Default)]
+struct ScopedGateRows {
+    fit_on: Vec<Vec<f64>>,
+    fit_off: Vec<Vec<f64>>,
+    guard_on: Vec<Vec<f64>>,
+    guard_off: Vec<Vec<f64>>,
+}
+
+impl ScopedGateRows {
+    fn from_evidence(
+        key: &str,
+        evidence: &crate::cartridge_compile::gpu_fit::FitEvidence,
+        on: &[Vec<f64>],
+        off: &[Vec<f64>],
+    ) -> Result<Self> {
+        use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+        let mut rows = Self::default();
+        let evidence = evidence.stages.get(key).with_context(|| format!("missing physical fold labels for {key}"))?;
+        for r in evidence {
+            let source = match (r.fold, r.role) {
+                (EvidenceFold::Fit, EvidenceRole::Positive) => (on, &mut rows.fit_on),
+                (EvidenceFold::Fit, EvidenceRole::Negative) => (off, &mut rows.fit_off),
+                (EvidenceFold::Guard, EvidenceRole::Positive) => (on, &mut rows.guard_on),
+                (EvidenceFold::Guard, EvidenceRole::Negative) => (off, &mut rows.guard_off),
+                (_, EvidenceRole::Background) => continue,
+            };
+            source.1.push(source.0.get(r.row).context("unbound scoped gate row")?.clone());
+        }
+        anyhow::ensure!(!rows.fit_on.is_empty() && !rows.fit_off.is_empty(), "{key}: empty fit fold");
+        Ok(rows)
+    }
+}
+
 pub(in super::super) fn compile_obligation_records(
     spec: &CategoryCompileOptions,
     geom: &HydratedTopLevelGeometry,
@@ -191,7 +224,7 @@ pub(in super::super) fn compile_obligation_records(
         use super::super::spec::GateRowSource;
         let (scoped, selected) = match &ob.gate_rows {
             GateRowSource::Inherited => (None, None),
-            GateRowSource::ScopedSidecar { sibling_pair_ids } => {
+            GateRowSource::ScopedSidecar { sibling_rows } => {
                 anyhow::ensure!(ob.positive_activations.is_empty() && ob.negative_activations.is_empty(),
                     "obligation {} declares both inline and scoped gate rows", ob.obligation_id);
                 let rows = |suffix| sc_mats.and_then(|m| m.get(&format!("{}.{suffix}", ob.obligation_id)))
@@ -199,20 +232,16 @@ pub(in super::super) fn compile_obligation_records(
                 let on = rows("positive_activations")?;
                 let off = rows("negative_activations")?;
                 anyhow::ensure!(!on.is_empty() && on.len() == off.len(), "unpaired scoped rows in {}", ob.obligation_id);
-                (Some((on, off)), Some(sibling_pair_ids))
+                (Some(ScopedGateRows::from_evidence(&ob.obligation_id, &spec.fit_evidence, on, off)?), Some(sibling_rows))
             }
         };
         let ob_pairs: Vec<SiblingPairObservation> = spec
             .sibling_pairs
             .iter()
-            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l) && selected.is_none_or(|ids| ids.contains(&p.pair_id)))
+            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l) && selected.is_none_or(|ids| ids.contains_key(&p.pair_id)))
             .cloned()
             .collect();
-        if let Some(ids) = selected {
-            let actual: std::collections::BTreeSet<_> = ob_pairs.iter().map(|p| p.pair_id.clone()).collect();
-            anyhow::ensure!(&actual == ids && actual.len() == ob_pairs.len(),
-                "invalid scoped sibling IDs for {}", ob.obligation_id);
-        } else if !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
+        if selected.is_none() && !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
             bail!(
                 "sibling_pairs supplied ({} total), but 0 match obligation `{}` at layer_idx={l}",
                 spec.sibling_pairs.len(),
@@ -249,7 +278,11 @@ pub(in super::super) fn compile_obligation_records(
             geom.base_guard_neg_rows.clone()
         };
         ob_dev_neg_rows.extend(ob.protected_stance_rows.iter().cloned());
-        for sp in &ob_pairs {
+        if let Some(rows) = &scoped {
+            ob_guard_rows.extend(rows.guard_on.iter().cloned());
+            ob_dev_neg_rows.extend(rows.guard_off.iter().cloned());
+        }
+        for sp in ob_pairs.iter().filter(|_| scoped.is_none()) {
             if let SiblingCapture::DevGuard { observations, .. } = &sp.capture {
                 let (positive, negative) = observations.rows();
                 ob_guard_rows.extend(positive.cloned());
@@ -285,7 +318,7 @@ pub(in super::super) fn compile_obligation_records(
             None
         };
 
-        let pos_r = if let Some((on, _)) = scoped { on.clone() } else if !ob.positive_activations.is_empty() {
+        let pos_r = if let Some(rows) = &scoped { rows.fit_on.clone() } else if !ob.positive_activations.is_empty() {
             ob.positive_activations.clone()
         } else if let Some((ref pc, _)) = pre_div {
             (0..pc.nrows()).map(|i| pc.row(i).to_vec()).collect()
@@ -328,7 +361,7 @@ pub(in super::super) fn compile_obligation_records(
         if spec.pos0_is_off_state {
             off_r.extend(p0_r.iter().cloned());
         }
-        if let Some((_, off)) = scoped { off_r.extend(off.iter().cloned()); } else if !ob.negative_activations.is_empty() {
+        if let Some(rows) = &scoped { off_r.extend(rows.fit_off.iter().cloned()); } else if !ob.negative_activations.is_empty() {
             off_r.extend(ob.negative_activations.iter().cloned());
         } else if let Some((_, ref nc)) = pre_div {
             off_r.extend((0..nc.nrows()).map(|i| nc.row(i).to_vec()));

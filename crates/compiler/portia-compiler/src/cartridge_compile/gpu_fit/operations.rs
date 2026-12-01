@@ -1,4 +1,5 @@
 //! Numerical operations with outputs consumed by several *existing* circuit receivers.
+pub(super) mod semantic;
 use super::*;
 use crate::ir::{regalloc::RegisterAllocationPlan, Organ};
 use crate::wire::fitting::{CompilationMode, FitDisposition, FitOmission, WorldFolds};
@@ -52,11 +53,12 @@ pub(super) fn stage(
             k.key
         );
         super::prepare::selectors(&mut sel, row.fold, row.role).push(row.row);
-        match row.fold {
-            EvidenceFold::Fit => &mut worlds.fit,
-            EvidenceFold::Guard => &mut worlds.guard,
+        if row.role != EvidenceRole::Background {
+            match row.fold {
+                EvidenceFold::Fit => &mut worlds.fit,
+                EvidenceFold::Guard => &mut worlds.guard,
+            }.insert(row.world_id.clone());
         }
-        .insert(row.world_id.clone());
     }
     let mut sources = BTreeSet::new();
     let mut destinations = BTreeSet::new();
@@ -89,6 +91,17 @@ pub(super) fn stage(
         );
         let span = wire.rel_slot_hi - wire.rel_slot_lo;
         match (&k.kernel, receiver, wire.wire.organ()) {
+            (FitKernel::SemanticDarkControl { ridge, margin }, FitReceiver::Clipboard { slot, .. }, Organ::PinIntent { clipboard }) => {
+                let canonical = crate::ir::IrDocument::from_allocation(allocation).published_clipboard(clipboard.clone())?;
+                ensure!(
+                    k.receivers.len() == 1 && ridge.is_finite() && *ridge > 0. && margin.is_finite() && *margin >= 1.
+                    && k.layer == clipboard.layer && wire.span.mount == portia_core::MountPolicy::PermanentStatic
+                    && wire.inhibited_by.is_empty() && canonical.slots.iter().any(|s| s.id == *slot)
+                    && clipboard.ports().all(|p| matches!(p, portia_arch::wire::PulseDriver::SemanticTwinDiode {..}))
+                    && clipboard.slots.iter().all(|s| matches!(s.readout, portia_arch::wire::PinReadout::CapturedLocus {..})),
+                    "{}: semantic control requires a declared slot on a static native clipboard", k.key
+                );
+            }
             (
                 FitKernel::LaminarTransport {
                     dst_layer,
