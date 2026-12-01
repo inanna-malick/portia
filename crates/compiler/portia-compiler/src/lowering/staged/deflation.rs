@@ -40,7 +40,7 @@ pub struct DeflationBasis {
 }
 
 impl DeflationBasis {
-    pub fn filename(digest: &str) -> Result<String> {
+    fn filename(digest: &str) -> Result<String> {
         ensure!(
             portia_core::exo::is_valid_lowercase_sha256_hex(digest),
             "invalid deflation basis SHA-256"
