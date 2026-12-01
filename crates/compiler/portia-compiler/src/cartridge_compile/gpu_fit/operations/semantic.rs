@@ -246,9 +246,9 @@ impl Publication<'_> {
                 slots.insert(
                     *slot,
                     FittedPinSlot {
+                        phase_roles: published.slots[ix].phase_roles.clone(),
                         stage_key: op.key.clone(),
                         controls: [c.write, c.latch, c.read, c.rail],
-                        phase_roles: clipboard.slots[ix].phase_roles.clone(),
                         control_sha256: check.control_sha256,
                         frame_sha256: super::super::prepare::digest(
                             &f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),

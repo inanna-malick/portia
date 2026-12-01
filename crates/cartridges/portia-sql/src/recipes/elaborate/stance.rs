@@ -66,7 +66,7 @@ fn clipboard_slot(id: u64) -> PinIntentSlot {
     ]);
     // The last payload cursor precedes the token that detaches the payload.
     // Its semantic close pulse clears the slot while the shutter can still write.
-    phase_roles.extend(Mode::ALL.map(|mode| (CartridgeBank::ModePayload(mode), ShutterRole::WriteOnly)));
+    phase_roles.extend(Mode::ALL.map(|mode| (CartridgeBank::ModePayload(mode), ShutterRole::ClearOnly)));
     PinIntentSlot {
         phase_roles,
         id: portia_arch::ir_id::ClipboardSlotId::sql_recipe(NonZeroU64::new(id).unwrap()),

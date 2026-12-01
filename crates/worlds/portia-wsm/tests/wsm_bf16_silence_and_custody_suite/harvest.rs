@@ -156,17 +156,21 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         assert!(p.world_id.starts_with("calibration_fit/"));
         assert!(evidence.iter().any(|r| r.row == p.gate_row && r.world_id == p.world_id && r.fold == EvidenceFold::Fit));
     }
-    parsed_spec.validate_scoped_siblings(&spec_path).unwrap();
+    let scoped_gates = parsed_spec.validate_scoped_siblings(&spec_path).unwrap();
     let options = &parsed_spec.options;
     let fit_source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
         plan: parsed_spec.plan.lowered(), input: &spec_path, checkpoint_revision: options.checkpoint_revision.as_deref().unwrap(),
         evidence: &options.fit_evidence, base_intermediate_size: SYNTH_M, widened_slots: 2 * options.slot_obligations.len(),
         placement: None, obligations: &[],
-        scoped_hosts: options.slot_obligations.iter().map(|o| (o.obligation_id.as_str(), o.layer_idx)).collect(),
+        scoped_gates,
     };
     let prepared = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
         &fit_source, portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, tmp.path()
     ).unwrap();
+    let sealed = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
+        &fit_source, portia_arch::wire::fitting::CompilationMode::ReleaseSealed, tmp.path());
+    assert!(format!("{:#}", sealed.err().expect("stock-unreplayable interventions cannot seal a release"))
+        .contains("lacks the physical intervention history"));
     let stage = prepared.request.stages.iter().find(|s| s.key == "stochastic_rescue").unwrap();
     let supplement = read_activation_sidecar(&prepared.request.supplemental.as_ref().unwrap().path).unwrap();
     let gram = &supplement[&stage.inputs["pair_gram"]];

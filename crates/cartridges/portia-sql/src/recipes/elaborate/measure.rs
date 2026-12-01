@@ -45,10 +45,18 @@ pub enum SqlMeasurementDuty {
     GqaHabitRelease,
 }
 
+/// Checkpoint-independent leaf identity for joining SQL receipts to the allocated circuit.
+pub struct SqlMeasurementLeaf {
+    pub scoped: String,
+    pub name: String,
+    pub mount: MountPolicy,
+    pub duty: Option<SqlMeasurementDuty>,
+}
+
 impl SqlRecipe {
     /// Exact allocated names, before or after placement. Each row must retain its
     /// physical prompt, bank, cursor, world and calibration fold independently.
-    pub fn native_measurement_duties(&self) -> BTreeMap<String, (MountPolicy, SqlMeasurementDuty)> {
+    pub fn native_measurement_duties(&self) -> Vec<SqlMeasurementLeaf> {
         use SqlMeasurementDuty as D;
         let mut declared: BTreeMap<String, D> = BTreeMap::from([
             (
@@ -118,20 +126,23 @@ impl SqlRecipe {
                 }
             }
         }
-        let mut duties = BTreeMap::new();
+        let mut duties = Vec::new();
         fn collect(
             c: &Circuit,
             path: &str,
             mount: MountPolicy,
             declared: &BTreeMap<String, D>,
-            duties: &mut BTreeMap<String, (MountPolicy, D)>,
+            duties: &mut Vec<SqlMeasurementLeaf>,
         ) {
             match c {
                 Circuit::Wire(w) => {
                     if let Some(name) = w.leaf_name() {
-                        if let Some(d) = declared.get(name) {
-                            duties.insert(format!("{path}{name}"), (mount, d.clone()));
-                        }
+                        duties.push(SqlMeasurementLeaf {
+                            scoped: format!("{path}{name}"),
+                            name: name.to_owned(),
+                            mount,
+                            duty: declared.get(name).cloned(),
+                        });
                     }
                 }
                 Circuit::Mounted { span, inner } => {

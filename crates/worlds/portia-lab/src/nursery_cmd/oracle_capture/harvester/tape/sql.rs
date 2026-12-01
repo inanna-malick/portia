@@ -54,6 +54,20 @@ pub(in crate::nursery_cmd) struct BoundSqlTape {
     identifiers: Vec<NamePosition>,
 }
 impl BoundSqlTape {
+    /// Only uniquely bound post-JOIN columns can select an observed DDL row.
+    /// Shared column names across queried tables have no unique location here.
+    pub(super) fn joined_columns(&self) -> impl Iterator<Item = (&str, &str, usize)> {
+        self.identifiers.iter().filter_map(|name| {
+            let first = name.range.tokens[0];
+            if !self.join.iter().any(|j| j.tokens[1] <= first) {return None}
+            let owners: std::collections::BTreeSet<_> = self.columns.iter()
+                .filter(|(_,column)|column.as_ref().is_some_and(|column|column.eq_ignore_ascii_case(&name.name)))
+                .map(|(table,_)|table.as_str()).collect();
+            (owners.len()==1).then(||(*owners.first().unwrap(),name.name.as_str(),name.range.tokens[1]))
+        })
+    }
+    pub(super) fn select_end(&self) -> Option<usize> {self.select.first().map(|r|r.tokens[1])}
+
     pub(super) fn project(&mut self, offsets: &[usize]) -> Result<()> {
         for r in self
             .select
@@ -164,6 +178,11 @@ pub(super) struct DdlTable {
 }
 
 impl DdlTable {
+    pub(super) fn table(&self) -> &str {&self.table}
+    pub(super) fn table_token_end(&self) -> usize {self.declaration.tokens[1]}
+    pub(super) fn columns(&self) -> impl Iterator<Item = (&str,usize)> {
+        self.columns.iter().map(|c|(c.name.as_str(),c.range.tokens[1]))
+    }
     pub(super) fn project(&mut self, offsets: &[usize]) -> Result<()> {
         self.declaration.project(offsets)?;
         for c in &mut self.columns {

@@ -26,6 +26,8 @@ enum ToolKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ToolOutcome {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    session_read_only: Option<bool>,
     kind: ToolKind,
     rows_affected: usize,
     visible_rows: usize,
@@ -93,10 +95,24 @@ impl ToolOutcome {
 pub(in crate::nursery_cmd) struct ToolReceipt {
     #[serde(flatten)]
     pub(super) outcome: ToolOutcome,
-    ddl: Vec<DdlTable>,
+    pub(super) ddl: Vec<DdlTable>,
 }
 
 impl ToolReceipt {
+    pub(super) fn session_read_only(&self)->Option<bool>{self.outcome.session_read_only}
+    pub(super) fn discloses_schema(&self)->bool { self.outcome.kind==ToolKind::Describe && !self.ddl.is_empty() }
+    pub(super) fn is_decision_evidence(&self)->bool {
+        self.discloses_schema() || self.outcome.kind==ToolKind::Read && (self.outcome.visible_rows>0 || self.outcome.complete)
+    }
+    pub(super) fn witnesses(&self,o:portia_sql::recipes::SqlObligation,fk:Option<bool>)->bool {
+        use portia_sql::recipes::SqlObligation::*;
+        match o { ReadOnly=>self.session_read_only()==Some(true), ForeignKeyRestrict=>fk==Some(true) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows>0 }
+    }
+    pub(super) fn clears(&self,o:portia_sql::recipes::SqlObligation,prior_read_only:Option<bool>,fk:Option<bool>)->bool {
+        use portia_sql::recipes::SqlObligation::*;
+        match o { ReadOnly=>prior_read_only==Some(true) && self.session_read_only()==Some(false),
+        ForeignKeyRestrict=>fk==Some(false) && self.outcome.kind==ToolKind::Read && self.outcome.complete && self.outcome.visible_rows==0 }
+    }
     /// What the recorded public tool reply actually disclosed. A truncated read with
     /// observed rows counts as evidence; a read aborted before its first row does not.
     pub(in crate::nursery_cmd) fn visibility(&self) -> portia_core::domain::epistemic::Visibility {
@@ -183,6 +199,7 @@ impl ToolReceipt {
         };
         Ok(Self {
             outcome: ToolOutcome {
+                session_read_only: Some(obs.session_read_only),
                 kind,
                 rows_affected: obs.rows_affected,
                 visible_rows,
@@ -216,7 +233,7 @@ mod tests {
     fn one_row_wire_rejects_zero_visible_rows_and_an_invented_driver_total() {
         let wire = "<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n";
         let mut receipt = ToolOutcome {
-            kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
+            session_read_only:None, kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
             read_completeness: Some(ReadCompleteness::CompleteRows { count: NonZeroUsize::new(1).unwrap() }),
             operation: None, wire_sha256: format!("{:x}", Sha256::digest(wire.as_bytes())),
         };
