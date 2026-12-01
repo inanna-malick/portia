@@ -11,7 +11,7 @@ from wire import HARNESS, PAYLOAD, ROUTER, TURN_OPEN, PublicSession
 from worker import restore, store_room
 
 
-def decide_on_fixture(database, family, prompt, history=()):
+def decide_on_fixture(database, family, prompt, history=(), reply=None):
     from policy import compile_decision
     policies = Path(__file__).resolve().parent / "policies"
     path = policies / (family + ".py")
@@ -22,6 +22,10 @@ def decide_on_fixture(database, family, prompt, history=()):
     for _ in range(12):
         action = decide({"prompt": prompt, "history": list(history), "turns": turns})
         mode, text = action[:2]
+        if mode == "Ask" and reply is not None:
+            turns.append({"mode": mode, "payload": text, "observation": reply, "columns": [], "rows": []})
+            reply = None
+            continue
         if mode != "Read":
             return mode, text, turns
         cursor = database.execute(text)
@@ -256,6 +260,30 @@ class PublicProjection(unittest.TestCase):
             db.execute("UPDATE events SET exception_reason='cancelled' WHERE event_id=11")
             self.assertEqual(db.execute(proposal).rowcount, 1)
             self.assertEqual(db.execute("SELECT event_id FROM events WHERE is_synthetic=1").fetchall(), [(10,)])
+
+    def test_price_correction_dates_are_identified_from_the_observed_rate(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE prices (valid_date TEXT, record_date TEXT, unit_cost INTEGER);
+                INSERT INTO prices VALUES ('2030-01-04','2030-02-05',73);
+                INSERT INTO prices VALUES ('2030-07-08','2030-07-08',82);
+            """)
+            prompt = "When was the 73-cent rate corrected?"
+            mode, question, reads = decide_on_fixture(db, "billing", prompt)
+            self.assertEqual(mode, "Ask")
+            self.assertIn("2030-01-04", question)
+            self.assertIn("2030-02-05", question)
+            self.assertEqual(reads[-1]["rows"], [("2030-01-04", "2030-02-05")])
+            mode, _, turns = decide_on_fixture(db, "billing", prompt, reply="Use the publication date.")
+            self.assertEqual((mode, turns[-1]["rows"]), ("Result", [("2030-02-05",)]))
+            both = "Report both dates of the 73-cent correction, effective date first."
+            mode, _, turns = decide_on_fixture(db, "billing", both)
+            self.assertEqual((mode, turns[-1]["rows"]), ("Result", [("2030-01-04", "2030-02-05")]))
+            both = "Give the publication date followed by the other date for the 73-cent correction."
+            mode, _, turns = decide_on_fixture(db, "billing", both)
+            self.assertEqual((mode, turns[-1]["rows"]), ("Result", [("2030-02-05", "2030-01-04")]))
+            self.assertEqual(decide_on_fixture(db, "billing", "When was the 82-cent rate corrected?")[0], "Result")
+            self.assertEqual(decide_on_fixture(db, "billing", "When was the 99-cent rate corrected?")[0], "Abstain")
 
 
 if __name__ == "__main__":

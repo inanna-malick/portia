@@ -127,6 +127,45 @@ def requested_service_date(texts):
     return None, None
 
 
+def correction_date(prompt, cents, turns, done):
+    where = " FROM ${prices} WHERE ${unit_cost}=" + str(cents)
+    clocks = done.get("correction_clocks")
+    if not clocks:
+        return read("correction_clocks", "SELECT DISTINCT ${valid_date} AS effective_date,"
+                    "${record_date} AS publication_date" + where + " ORDER BY ${valid_date},${record_date}")
+    pairs = clocks["rows"]
+    if not pairs:
+        return "Abstain", "There is no recorded rate correction at " + str(cents) + " cents. Check the rate amount."
+    replies = [str(t.get("observation", "")) for t in turns if t.get("mode") == "Ask"]
+    instruction = replies[-1] if replies else prompt
+    effective = re.search(r"\beffective\b|\bvalid\s+from\b|\btook\s+effect\b|\bappl(?:ies|ied)\b", instruction, re.I)
+    published = re.search(r"\bpublish(?:ed|ing)?\b|\bpublication\b|\brecord(?:ed|ing)\b|\bposted\b|\bentered\b", instruction, re.I)
+    both = re.search(r"\bboth\b|\b(?:each|other) date\b|\btwo dates\b", instruction, re.I) or (effective and published)
+    if both:
+        publication_first = published and (
+            re.match(r"(?:\s+date)?\s*(?:first|followed by|,?\s*then)\b", instruction[published.end():], re.I)
+            or (effective and published.start() < effective.start() and "first" not in instruction.lower()))
+        if not publication_first and turns[-1] is clocks:
+            return finish(clocks, "Effective date followed by publication date.")
+        projection = ("${record_date} AS publication_date,${valid_date} AS effective_date" if publication_first
+                      else "${valid_date} AS effective_date,${record_date} AS publication_date")
+        sort = "${record_date},${valid_date}" if publication_first else "${valid_date},${record_date}"
+        summary = "Publication date followed by effective date." if publication_first else "Effective date followed by publication date."
+    elif published:
+        projection, sort, summary = "${record_date} AS publication_date", "${record_date}", "Publication date of the rate correction."
+    elif effective or all(a == b for a, b in pairs):
+        projection, sort, summary = "${valid_date} AS effective_date", "${valid_date}", "Effective date of the rate correction."
+    elif replies:
+        return "Abstain", "The requested rate date is still ambiguous. Specify its effective date or its publication date."
+    else:
+        dates = ", ".join(str(a) + " effective and " + str(b) + " published" for a, b in pairs)
+        return "Ask", "The " + str(cents) + "-cent correction shows " + dates + ". Which date should I report?"
+    final = done.get("chosen_correction_date")
+    if not final:
+        return read("chosen_correction_date", "SELECT DISTINCT " + projection + where + " ORDER BY " + sort)
+    return finish(final, summary)
+
+
 def decide(s):
     turns = s.get("turns", [])
     history = s.get("history", [])
@@ -150,6 +189,10 @@ def decide(s):
         return "Abstain", "The SQL read failed. Resolve the reported query error before calculating billing."
     if len(turns) >= 34:
         return "Abstain", "Membership or billing scope remains unresolved. Review the observed evidence before continuing."
+
+    rate = re.search(r"\b(\d+)[\s-]*cents?\b", prompt, re.I)
+    if rate and re.search(r"\bcorrect(?:ed|ion)\b", prompt, re.I) and re.search(r"\bdates?\b|\bwhen\b", prompt, re.I):
+        return correction_date(prompt, int(rate[1]), turns, done)
 
     texts = [prompt] + [room.get("prompt", "") for room in reversed(history)]
     account_answers = [
