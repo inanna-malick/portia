@@ -103,7 +103,7 @@ def freeze_plan(source, capture, meta, path):
     return selected
 
 
-def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, plan=None):
+def measure_interior_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, plan=None):
     bank = 'ModePayload:Result'
     others = dict(manifest['banks'])
     result_layers = others.pop(bank, {})
@@ -193,7 +193,7 @@ def v5_silence(manifest, meta, tensors, world_ids, guard, fork, fork_rows, *, pl
 
 
 @torch.no_grad()
-def v5_shadow(model, tokenizer, manifest, fork, abstain, *, tapes):
+def measure_payload_shadow(model, tokenizer, manifest, fork, abstain, *, tapes):
     """Measure stock and mounted logits on the identical held-out native prefixes."""
     wanted = {}
     for tape in tapes:
@@ -279,10 +279,11 @@ def _sync_manifest_guard_header(
                 lmap[lyr] = ents_sorted
     guard_inputs = dict(guard_inputs)
     aux, target, gamma, epsilon = guard_inputs.pop('auxiliary_projection')
+    transport = guard_inputs.pop('auxiliary_transport', None)
     surviving = manifest['banks'].get('OrientTrunk', {}).get(aux, [])
     if surviving:
         estimate = project_auxiliary_rows(surviving, tensors[f'activations.{aux}'], tensors[f'residuals.{target}'],
-                                          gamma, epsilon, weight_dtype=torch.bfloat16)
+                                          gamma, epsilon, weight_dtype=torch.bfloat16, transport=transport)
         guard_inputs['effective_activations_by_bank'] = {'OrientTrunk': {target: estimate}}
     gr = verify_deployed_bf16_bank_guard(manifest["banks"], tensors, model=model, probe_token_ids=probe_ids, **guard_inputs)
     gr['negative_guard_scope'] = 'captured_sidecar_bf16_aux_estimate'
@@ -536,7 +537,7 @@ def assess_rails(manifest, guard, coaxial, silence, machines, *, plan=None, obli
                 **{key: guard[key] for key in ('dtype', 'total_columns_checked', 'unhooked_forward_verified', 'recursive_hook_count_after')})
 
 
-def render_v5_card(silence, shadow, path):
+def render_payload_diagnostics(silence, shadow, path):
     import matplotlib.pyplot as plt
     fig, (left, right) = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
     compiled = [row for row in silence['rows'] if row['status'] == 'compiled']

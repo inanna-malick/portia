@@ -1,4 +1,4 @@
-"""CPU-only SQL v5 calibration, provenance, and deployment contract tests."""
+"""CPU-only SQL calibration, provenance, and deployment contract tests."""
 from contextlib import closing, ExitStack
 import json
 import os
@@ -20,7 +20,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from mech_interp.sql_organs import diagnostics_and_rails as rails
-from mech_interp.sql_organs import compile_sql_cartridge as compiler
+from mech_interp.v6_compiler import compile_v6_cartridge as compiler
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from tests.mech_interp.fixtures import wire
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
@@ -462,7 +462,7 @@ class GateTests(unittest.TestCase):
         obligation = dict(obligation_id='read-close', bank_name=read, layer=0, positive_prompt_indices=[1], negative_prompt_indices=[0])
         meta = dict(obligations=[obligation], capture_row_banks=[read] * 3 + [result] * 8)
         def measure():
-            return rails.v5_silence(manifest, meta, {'activations.0': torch.ones(len(worlds), 1)}, worlds, {1, 3},
+            return rails.measure_interior_silence(manifest, meta, {'activations.0': torch.ones(len(worlds), 1)}, worlds, {1, 3},
                                     dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1),
                                     ({2: {4}, 3: {8}}, [3, 5, 6, 7, 9, 10]))
         with self.assertRaisesRegex(ValueError, 'read-close: no negative guard-world support'):
@@ -625,152 +625,6 @@ class GateTests(unittest.TestCase):
                     self.assertEqual(score()['off_target_act_max'] > .02, checked)
                     gates[own, other] = -8.
 
-    def test_publication_gates_and_optional_legacy_control(self):
-        tokenizer = fixture_tokenizer()
-        spec = dict(promote_token_id=2, suppress_token_ids=[3], fork_token_offset=1, min_span_tokens=4)
-        plan = dict(schema_version='portia-sql-circuit-plan-v1', ribbon_bridge={}, target_layer=1, aux_layer=0,
-                    scale_tier='2b', orient_router=dict(min_guard_margin=1.75), payload_diodes=dict(result_array_open_diode=spec))
-        meta = dict(model_family=compiler.MODELS['2b'], checkpoint_revision='test-rev', lowered_circuit_plan=plan,
-                    _opened_sidecar_bytes_sha256='test-sidecar', _opened_capture_bytes_sha256='test-snapshot',
-                    obligations=[dict(layer=1, bank_name='OrientTrunk', obligation_id='R0')], widened_slots=8,
-                    row_trajectory_ids=[world for world in range(12) for _ in range(4)],
-                    capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] * 6, capture_row_banks=['ModePayload:Result'] * 48,
-                    nonempty_result_pos2_indices=list(range(1, 48, 8)), empty_result_pos2_indices=list(range(5, 48, 8)))
-        tensors = {f'{name}.{layer}': torch.zeros(48, 2) for name in ('activations', 'residuals') for layer in (0, 1)}
-        guard = dict(dtype='bfloat16', total_columns_checked=2, unhooked_forward_verified=True, recursive_hook_count_after=0)
-        for legacy, failure in ((False, 'held-out router gate_min'), (False, 'held-out router bf16_all_columns_gate_min'),
-                                (False, 'missing held-out router positives'), (False, 'interior activation nonfinite'), (False, 'nonfinite bf16 guard metric'),
-                                (True, None), (False, 'nonzero off-target boundary grazing'), (False, 'requires a recurrent cache'),
-                                (False, 'no token covers observation close'), (False, 'observation-to-assistant')):
-            final_rung = {'nonzero off-target boundary grazing': 'v5c', 'requires a recurrent cache': 'v5b',
-                          'observation-to-assistant': 'v5b', 'no token covers observation close': 'v5b'}.get(failure, 'v5a')
-            full = dict(base_intermediate_size=4, banks={'OrientTrunk': {'1': [dict(slot_lo=4, slot_hi=6)]}})
-            interior = float('nan') if failure == 'interior activation nonfinite' else 0
-            bank_max = float('inf') if failure == 'nonfinite bf16 guard metric' else 0
-            guard['banks'] = {'OrientTrunk': {'1': dict(all_rows=dict(bf16_write_l2_max=bank_max))}}
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-                output = Path(directory)
-                capture = output / 'capture.json'
-                capture.write_text('{}')
-                argv = ['compile', '--tag', '2b', '--out-root', directory, '--captures', str(capture), '--only-rungs', final_rung]
-                stack.enter_context(patch.object(sys, 'argv', argv + (['--include-legacy-json-controls'] if legacy else [])))
-                stack.enter_context(patch('transformers.utils.cached_file', return_value=output / 'test-rev/config.json'))
-                from tests.mech_interp.test_operational_replay import ByteTokenizer, captured_forks
-                from mech_interp.sql_organs.operational_replay import load_operational_tapes
-                fixture = captured_forks(False)
-                fixture['oracle_decisions'][0]['world_id'] = 0
-                stack.enter_context(patch.object(compiler, 'load_operational_tapes', return_value=load_operational_tapes(fixture, ByteTokenizer())))
-                published_guard = stack.enter_context(patch.object(compiler, 'verify_published_router'))
-                def stub(name, **kwargs):
-                    return stack.enter_context(patch.object(compiler, name, **kwargs))
-
-                wrapped = dict(schema_version='portia-circuit-plan-v2', sidecar_bytes_sha256='a' * 64,
-                               domain=dict(domain='sql', legacy_sql_plan=plan), sidecar_bindings=[
-                                   dict(sidecar_rel_path='other/acts.st', raw_safetensors_sha256='b' * 64),
-                                   dict(sidecar_rel_path='acts.st', raw_safetensors_sha256='a' * 64)])
-                stub('load_capture_bundle', return_value=(dict(meta, lowered_circuit_plan=wrapped, operational_tape={'schema_version': 2}, oracle_decisions=fixture['oracle_decisions'], sibling_pairs={'records': []},
-                     _opened_sidecar_bytes_sha256='a' * 64, _opened_sidecar_path=str(output / 'acts.st')), tensors))
-                stub('load_qwen_for_mech_interp', return_value=(object(), tokenizer, output))
-                stub('calibration_audit', return_value=(dict(name='abstain', promote_token_id=7), {'abstain': dict(decoded_starter='x')}))
-                stub('evaluate_existing_cartridge_on_split')
-                cv_pairs = dict(status='fit_only', total_pairs=12, used_pairs=6)
-                pos = dict(count=0 if failure == 'missing held-out router positives' else 1,
-                           gate_min=-8.96 if failure == 'held-out router gate_min' else 1.75,
-                           bf16_all_columns_gate_min=1.5 if failure == 'held-out router bf16_all_columns_gate_min' else 1.75)
-                cv_diag = dict(R0=dict(bank='OrientTrunk', guard_pos=pos))
-                fit_core = stub('compile_fisher_cartridge_from_captures', return_value=dict(manifest=full, diagnostics=cv_diag,
-                      sibling_pair_whitening=cv_pairs, guard_inputs={}, bf16_guard_receipt=guard,
-                      coaxial_l15_metrics=dict(aux=dict(bg_max_act=0.01))))
-                if final_rung != 'v5a':
-                    obs, recv, eye, key, read = ([dict(w_gate=[[value]])] for value in range(5))
-                    machine1 = stub('compile_machine1_cgs2_and_cardinality_organ', return_value=('0', obs, recv, eye,
-                         dict(upstream_layer=0, mem_heads=[0], final_gqa_eyelid_active=True)))
-                    machine2 = stub('compile_machine2_nope_relational_join_bus', return_value=('0', key, read,
-                         dict(off_target_boundary_grazing_count=0, off_target_read_act_max=0.0,
-                              guard_contrast={n: dict(on=1, off=1, bf16_min_on_write_l2=1., bf16_max_off_write_l2=0.)
-                                              for n in ('key', 'query')})))
-                    stub('_sync_manifest_guard_header', side_effect=[guard | dict(total_columns_checked=n) for n in (5, 7)])
-                    def recapture(model, tokenizer, manifest, layer, obs_gates, receiver, eyelid, heads, *, tapes, verified_pairs):
-                        self.assertTrue(all(tape.world_id % 2 for tape in tapes))
-                        self.assertIs(obs_gates[0], manifest['banks']['Prefill:ToolObs']['0'][0])
-                        self.assertIs(receiver[0], manifest['banks']['OrientTrunk']['0'][0])
-                        self.assertIs(eyelid[0], manifest['banks']['OrientTrunk']['1'][-1])
-                        self.assertEqual(heads, [0])
-                        if failure in ('no token covers observation close', 'observation-to-assistant'):
-                            from tests.mech_interp.fixtures.wire import _token_schedule, TURN_OPEN_PREFILL
-                            history = '<|im_start|>user\nRead.<|im_end|>\n' + wire.sql_turn('READ', 'Read.', 'SELECT 1') + wire.tool_response('sample')
-                            if failure == 'no token covers observation close':
-                                genuine_offsets = wire.encoded_offsets
-                                tokens, edges = genuine_offsets(tokenizer, wire.tool_response('sample'))
-                                def offsets(tok, text):
-                                    return ((tokens, [(0, 0)] * len(edges)) if text == wire.tool_response('sample')
-                                            else genuine_offsets(tok, text))
-                                with patch('tests.mech_interp.fixtures.wire.encoded_offsets', side_effect=offsets):
-                                    _token_schedule(tokenizer, history, fixture='aquifer_wells/child')
-                            tokenizer.add_tokens(['\n<|im_start|>assistant'])
-                            _token_schedule(tokenizer, history + TURN_OPEN_PREFILL, fixture='aquifer_wells/child')
-                        if failure == 'requires a recurrent cache':
-                            class NoCache(torch.nn.Embedding):
-                                def forward(self, input_ids, **kwargs):
-                                    return SimpleNamespace(logits=super().forward(input_ids))
-                            from tests.mech_interp.fixtures.wire import _cached_replay, _Span
-                            _cached_replay(NoCache(2, 2), SimpleNamespace(mount=lambda bank: None), manifest, [0, 1],
-                                           [_Span('Prefill:ToolObs', 'tool_obs', 0, 2, 0, 0, 2)], fixture='aquifer_wells/zero_read')
-                        has_bus = 'ModePayload:Read' in manifest['banks']
-                        return dict(off_target_boundary_grazing_count=int(has_bus), off_target_act_max=0.,
-                                    witness_retained_fractions=self.passing_fractions(), expected_retention_trials=list(self.passing_fractions()))
-                    replay = stub('recapture_machine1_grazing', side_effect=recapture)
-                stub('render_fisher_vs_conic_diagnostics_figure')
-                stub('compute_ribbon_crossfire_and_tail_margins', return_value={})
-                silence = stub('v5_silence', return_value=dict(max_compiled_interior_act=interior))
-                stub('v5_shadow', return_value=dict(probes=[float('inf'), -float('inf')]))
-                stub('render_v5_card')
-                xray = stub('run_repeated_turn_deltanet_and_gqa_xray')
-                fig5 = stub('render_ribbon_crossfire_and_post_router_gqa_card')
-                if failure is None:
-                    compiler.main()
-                else:
-                    with self.assertRaisesRegex(RuntimeError, failure):
-                        compiler.main()
-                self.assertEqual(fit_core.call_count, 1 if final_rung == 'v5a' else 2)
-                for fit_call in fit_core.call_args_list:
-                    self.assertEqual(fit_call.kwargs['fit_trajs'], set(range(0, 12, 2)))
-                    self.assertEqual(fit_call.kwargs['guard_trajs'], set(range(1, 12, 2)))
-                for guard_call in published_guard.call_args_list:
-                    self.assertIs(guard_call.args[2], full)
-                    self.assertIs(guard_call.kwargs['row_worlds'], meta['row_trajectory_ids'])
-                    self.assertIs(guard_call.kwargs['decisions'], fixture['oracle_decisions'])
-                    self.assertTrue(all(tape.world_id % 2 for tape in guard_call.args[5]))
-                self.assertTrue(published_guard.called)
-                self.assertIs(silence.call_args.args[0], full)
-                self.assertEqual((xray.call_count, fig5.call_count), (int(legacy), int(legacy)))
-                report = json.loads((output / f'gate1_{final_rung}_2b/xray_summary.json').read_text())
-                if failure in ('no token covers observation close', 'observation-to-assistant'):
-                    self.assertEqual(report['rails']['status'], 'failed')
-                    expected = (r'Prefill:ToolObs tool_obs\[5\].*token_id=\d+ offsets=\(\d+, \d+\)' if failure == 'observation-to-assistant'
-                                else r'no token covers observation close at tool_obs\[5\] at character offset \d+')
-                    self.assertRegex(report['rails']['failures'][0], '^v5b: aquifer_wells/child: ' + expected)
-                    self.assertFalse((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').exists())
-                    continue
-                if failure == 'requires a recurrent cache':
-                    self.assertEqual(report['rails'], dict(status='failed', failures=[
-                        'v5b: aquifer_wells/zero_read: Prefill:ToolObs tool_obs tokens [0, 2) requires a recurrent cache']))
-                    self.assertFalse((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').exists())
-                    continue
-                self.assertEqual(report['sibling_pair_whitening'], dict(core_cv=cv_pairs))
-                if final_rung == 'v5c':
-                    self.assertEqual(replay.call_count, 2)
-                    for machine in (machine1, machine2):
-                        self.assertEqual(machine.call_args.kwargs['target_layer'], plan['target_layer'])
-                    self.assertEqual(report['rails']['grazing_by_machine'], dict(machine1=1, machine2=0))
-                    self.assertTrue((output / 'cartridges_v5b/portia_v5b_unified_cartridge_2b_base.json').is_file())
-                self.assertEqual(report['shadowing']['probes'], ['Inf', '-Inf'])
-                self.assertEqual(report['rails']['max_compiled_interior_act'], 'NaN' if interior != 0 else 0)
-                published = output / f'cartridges_{final_rung}/portia_{final_rung}_unified_cartridge_2b_base.json'
-                self.assertEqual(published.exists(), failure is None)
-                if published.exists():
-                    self.assertEqual(json.loads(published.read_text()), published_guard.call_args.args[2])
-
     @staticmethod
     def passing_fractions():
         return {f'world-1/{child}': .25 for child in ('one_read', 'zero_read')}
@@ -871,7 +725,7 @@ class GateTests(unittest.TestCase):
                         self.assertEqual(rails._unwrap_sql_circuit_plan(json.loads(output.read_bytes())), frozen)
 
     def test_cli_reserves_tag_before_writing_or_loading(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(compiler, '_compile_rungs') as compile_rungs:
+        with tempfile.TemporaryDirectory() as directory, patch.object(compiler, '_run_v6_pipeline') as compile_rungs:
             root = Path(directory)
             def run(tag):
                 with patch.object(sys, 'argv', ['compile', '--tag', tag, '--out-root', directory, '--captures', 'unused']):
@@ -888,7 +742,7 @@ class GateTests(unittest.TestCase):
         env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
         env.pop('PORTIA_SCRIPTS', None)
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run([sys.executable, '-m', 'mech_interp.sql_organs.compile_sql_cartridge', '--help'],
+            result = subprocess.run([sys.executable, '-m', 'mech_interp.v6_compiler.compile_v6_cartridge', '--help'],
                                     cwd=directory, env=env, capture_output=True, text=True, check=True)
-        for option in ('--captures', '--only-rungs', '--tag', '--out-root', '--plan-source', '--include-legacy-json-controls'):
+        for option in ('--captures', '--tag', '--out-root', '--plan-source', '--skip-static-fusion'):
             self.assertIn(option, result.stdout)

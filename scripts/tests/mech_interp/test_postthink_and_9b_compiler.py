@@ -28,7 +28,7 @@ from mech_interp.fisher_compiler import (
     resolve_vocab_gram_cholesky,
 )
 from mech_interp.scopes.deltanet_state_scope.recurrence import step_deltanet_recurrence_state
-from mech_interp.sql_organs import compile_sql_cartridge as sql_compiler
+from mech_interp.v6_compiler import compile_v6_cartridge as sql_compiler
 from mech_interp.sql_organs import diagnostics_and_rails as rails
 from mech_interp.sql_organs import machine1_deltanet_eyelid as machine1
 from tests.mech_interp.fixtures import wire
@@ -373,7 +373,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         banks = {result: {'0': [dict(entry, obligation_id='fork', cursor_offset=1)]}}
         for name, offset, expected in [(read, None, 'uncompiled_gap'), (read, 2, 'uncompiled_gap'), (read, 0, None), (write, 0, 'ambiguous_opener')]:
             banks[name] = {'0': [dict(entry, cursor_offset=offset)]}
-            silence = rails.v5_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
+            silence = rails.measure_interior_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
                         dict(promote_token_id=1, suppress_token_ids=[2], fork_token_offset=1), ({1: [4], 2: [5]}, [6]),
                         plan=dict(required_payload_opener_ids=[oid]))
             gaps = {row['id']: row['status'] for row in silence['rows'] if row['status'] != 'compiled'}
@@ -386,7 +386,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             self.assertTrue(any(result_oid in failure and 'remove' in failure and 'before recapture' in failure for failure in failures))
         for entries in ([], [entry], [dict(entry, cursor_offset=None)], [entry, dict(entry, cursor_offset=1)]):
             banks[result] = {'0': entries}
-            silence = rails.v5_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
+            silence = rails.measure_interior_silence(dict(banks=banks), meta, {'activations.0': torch.zeros(7, 1)}, [0] * 7, {0},
                                        dict(fork_token_offset=1), None)
             failures = rails.assess_rails(dict(banks=banks), guard, {'aux': dict(bg_max_act=0.)}, silence, {})['failures']
             self.assertTrue(any(result + '[fork=1]' in failure and 'rebuild the dedicated Result diode' in failure for failure in failures))
@@ -422,7 +422,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             manifest = dict(banks={write: {'0': [dict(entry(0, other, -1.), cursor_offset=offset), entry(1, closer, 1.)]},
                                    abstain: {'0': [entry(0, ledge, 1.)]},
                                    result: {'0': [dict(entry(0, 'fork', 1.), cursor_offset=1)]}})
-            silence = rails.v5_silence(manifest, meta, {'activations.0': torch.zeros(5, 2)}, [0] * 5, {0},
+            silence = rails.measure_interior_silence(manifest, meta, {'activations.0': torch.zeros(5, 2)}, [0] * 5, {0},
                 dict(promote_token_id=1, suppress_token_ids=[2], fork_token_offset=1), ({1: [2], 2: [3]}, [4]), plan=plan)
             missing = {row['id'] for row in silence['rows'] if row['status'] != 'compiled'}
             self.assertTrue({first, absent, ledge, abstain + '[pos=0_MISSING]'} <= missing)
@@ -726,7 +726,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 self.assertIn("R4_result_readonly_answer", split_diag)
                 self.assertGreater(split_diag["R4_result_readonly_answer"]["guard_pos"]["gate_min"], 1.5)
 
-                # v5_silence must pass with < 0.02 interior activation and zero missing-diode gaps
+                # measure_interior_silence must pass with < 0.02 interior activation and zero missing-diode gaps
                 fork_spec = meta["lowered_circuit_plan"]["payload_diodes"]["result_array_open_diode"] | {
                     "return_prefix_token_ids": [1]
                 }
@@ -741,7 +741,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                         and i not in set(meta["nonempty_result_pos2_indices"]) | set(meta["empty_result_pos2_indices"])
                     ],
                 )
-                sil = rails.v5_silence(manifest, meta, tensors, meta["row_trajectory_ids"], {1}, fork_spec, fork_rows)
+                sil = rails.measure_interior_silence(manifest, meta, tensors, meta["row_trajectory_ids"], {1}, fork_spec, fork_rows)
                 self.assertLess(sil["max_compiled_interior_act"], 0.02)
                 self.assertFalse(any(r["status"] == "uncompiled_gap" for r in sil["rows"]))
 

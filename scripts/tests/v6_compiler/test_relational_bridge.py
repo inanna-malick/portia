@@ -225,6 +225,15 @@ def _nope_pair_margins(
 
 
 class RelationalBridgeTests(unittest.TestCase):
+    def test_head_tangent_matches_rmsnorm_directional_derivative(self):
+        from mech_interp.v6_compiler.relational_bridge import _head_norm_tangent
+        rows = torch.tensor([[2., 1., -1.], [-1., 3., 0.]], dtype=torch.float64)
+        scale = torch.tensor([1., .7, 1.2], dtype=torch.float64)
+        norm = _MiniRMSNorm(3, one_plus=False, init_scale=scale)
+        exact = torch.stack([torch.autograd.functional.jacobian(
+            lambda x: scale * x * (x.square().mean() + norm.eps).rsqrt(), row) for row in rows]).mean(0)
+        torch.testing.assert_close(_head_norm_tangent(norm, rows, scale, norm.eps), exact)
+
     def _assert_valid_slot_entries(self, entries: tuple[dict[str, object], ...], expected_lo: int, rank_r: int) -> torch.Tensor:
         self.assertTrue(1 <= len(entries) <= rank_r)
         cursor = expected_lo
@@ -284,6 +293,7 @@ class RelationalBridgeTests(unittest.TestCase):
         self.assertEqual((receipt.upstream_layer, receipt.gqa_layer, receipt.rank_r), (0, GQA_LAYER, 3))
         self.assertTrue(1 <= len(receipt.copy_heads) <= NUM_Q_H and set(receipt.copy_heads).issubset({0, 1}))
         self.assertGreater(receipt.mean_matched_vs_decoy_margin_after, receipt.mean_matched_vs_decoy_margin_before + 1.0)
+        self.assertLess(receipt.q_gate_leak_max, 1e-5)
         self.assertLess(receipt.wv_leak_max, 1e-5)
         self.assertLess(receipt.forb_leak_max, 1e-5)
         self.assertLess(receipt.off_cursor_act_max, 0.02)
@@ -316,6 +326,7 @@ class RelationalBridgeTests(unittest.TestCase):
             v_forb_basis=None, rank_r=3, slot_lo_key=0, slot_lo_qry=12,
         )
         self.assertGreater(receipt.mean_matched_vs_decoy_margin_after, receipt.mean_matched_vs_decoy_margin_before + 1.0)
+        self.assertLess(receipt.q_gate_leak_max, 1e-5)
         self.assertLess(receipt.wv_leak_max, 1e-5)
         self.assertLess(receipt.forb_leak_max, 1e-5)
         self.assertLess(receipt.off_cursor_act_max, 0.02)

@@ -36,7 +36,7 @@ from mech_interp.fisher_compiler import (
 )
 from mech_interp.fisher_compiler.capture import require_compilable_capture
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, load_qwen_for_mech_interp
-from mech_interp.sql_organs.compile_sql_cartridge import (
+from .publication import (
     _SCALE_CONFIGS,
     _report_values,
     _reserve_tag,
@@ -52,15 +52,15 @@ from mech_interp.sql_organs.diagnostics_and_rails import (
     verify_published_router,
     calibration_audit,
     freeze_plan,
-    render_v5_card,
-    v5_shadow,
-    v5_silence,
+    render_payload_diagnostics,
+    measure_payload_shadow,
+    measure_interior_silence,
 )
 from mech_interp.sql_organs.machine1_deltanet_eyelid import (
     compile_machine1_cgs2_and_cardinality_organ,
     recapture_machine1_grazing,
 )
-from mech_interp.sql_organs.machine2_nope_join_bus import _fit_rows, _measure_read_contrast, _read_rows, _select_read_tapes
+from mech_interp.sql_organs.read_rows import _fit_rows, _measure_read_contrast, _read_rows, _select_read_tapes
 from mech_interp.sql_organs.operational_replay import load_operational_tapes, replay_tape
 from mech_interp.sql_organs.wire_templates import resolve_qwen_wire_style, result_contract, result_rows
 from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
@@ -69,7 +69,7 @@ from worker_common.banks import validate_mlp_bundle_tensors
 from .ablation import evaluate_and_prune_organ_slices
 from .propagator import fit_laminar_transport_basis
 from .relational_bridge import _resolve_gqa_geometry, compile_rank_r_nope_relational_bridge
-from .static_fusion import _eval_bf16_mats, fuse_banks_into_static_manifest
+from .static_fusion import _eval_bf16_mats, fuse_banks_into_static_manifest, fusion_capture_indices
 from .types import OrganAblationReport, OrganSliceSpec, RelationalBridgeReceipt, RelationalMatchPair, SupplementalFusionRows
 
 
@@ -194,6 +194,7 @@ def harvest_and_compile_full_select_relational_bridge(
         "copy_heads": list(bridge_rec.copy_heads),
         "laminar_scale_key": round(scale_k, 4),
         "laminar_scale_query": round(scale_q, 4),
+        "q_gate_linear_leakage_max": round(float(bridge_rec.q_gate_leak_max), 7),
         "wv_linear_leakage_max": round(float(bridge_rec.wv_leak_max), 7),
         "forb_leakage_max": round(float(bridge_rec.forb_leak_max), 7),
         "off_target_read_act_max": float(guard_read_activation.abs().max()),
@@ -448,14 +449,8 @@ def fuse_v6_manifest_two_tier(
     """Fuse `{aux_layer, target_layer}` on the full capture corpus and merge supplemental layers cleanly."""
     cap_layers = {k.split(".", 1)[1] for k in tensors if k.startswith("activations.")}
     fuse_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    # Stratified per-bank row cap (`<= 320` rows/bank => `min(m, d) <= 320` in `svd(z_pos)`, `100x` faster IRLS/SVD):
     rb_list = list(row_banks)
-    keep_idx: list[int] = []
-    for b_u in sorted(set(rb_list)):
-        b_rows = [i for i, b in enumerate(rb_list) if b == b_u]
-        stride = max(1, len(b_rows) // 320)
-        keep_idx.extend(b_rows[::stride][:320])
-    keep_idx.sort()
+    keep_idx = fusion_capture_indices(manifest, tensors, rb_list, device=fuse_dev)
     keep_t = torch.tensor(keep_idx, dtype=torch.long)
     row_banks = [rb_list[i] for i in keep_idx]
     tensors = {k: (v[keep_t].to(fuse_dev) if k.startswith("activations.") else v) for k, v in tensors.items()}
@@ -649,6 +644,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
         preloaded_bundle=(meta, tensors), max_target_orient_slots=DYNAMIC_SLOT_CAP - 2, model=model, tokenizer=tokenizer,
         circuit_plan_path=plan_path, prefer_fresh_rust_plan=False, pair_weight=args.pair_weight,
         enable_unblending_clutches=True, enable_toolobs_decay_scrub=True, probe_token_ids=probe_ids,
+        auxiliary_transport=transport_rec,
     )
     core_cv = compile_fisher_cartridge_from_captures(
         args.captures, fit_trajs=fit, guard_trajs=guard, retain_guard_inputs=True, **options
@@ -723,9 +719,9 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     s2_metrics['guard_binding'] = _guard_binding_receipt(model, pruned_manifest, placed_s2, guard_tapes, s2_metrics)
     _render_guard_binding(s2_metrics['guard_binding'], out_gate / 's2_held_out_column_binding.png')
     cf = compute_ribbon_crossfire_and_tail_margins(pruned_manifest, meta, tensors, traj_ids, guard, model=model)
-    sil = v5_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
-    shd = v5_shadow(model, tokenizer, pruned_manifest, fork, abstain, tapes=guard_tapes)
-    render_v5_card(sil, shd, out_gate / "fig6_payload_cursor_shadowing_and_interior_silence.png")
+    sil = measure_interior_silence(pruned_manifest, meta, tensors, traj_ids, guard, fork, fork_rows, plan=plan)
+    shd = measure_payload_shadow(model, tokenizer, pruned_manifest, fork, abstain, tapes=guard_tapes)
+    render_payload_diagnostics(sil, shd, out_gate / "fig6_payload_cursor_shadowing_and_interior_silence.png")
     rails = assess_rails(pruned_manifest, deployed_guard, core_cv["coaxial_l15_metrics"], sil, machines,
                          plan=plan, obligations=meta["obligations"], core_cv=core_cv["diagnostics"])
     verify_published_router(rails, model, pruned_manifest, plan, meta["obligations"], guard_tapes,

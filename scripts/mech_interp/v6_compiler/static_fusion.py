@@ -278,6 +278,41 @@ def _fit_cross_bank_up(
     return wu_d.float()
 
 
+@torch.no_grad()
+def fusion_capture_indices(manifest, tensors, labels, *, device, budget=320):
+    """Retain all on-bank writes and cover the remaining inactive rows across each bank."""
+    keep = []
+    for bank in sorted(set(labels)):
+        rows = [index for index, label in enumerate(labels) if label == bank]
+        if len(rows) <= budget:
+            keep.extend(rows)
+            continue
+        active = torch.zeros(len(rows), dtype=torch.bool, device=device)
+        for layer, entries in manifest['banks'].get(bank, {}).items():
+            x = tensors.get(f'activations.{layer}')
+            if x is None or not entries:
+                continue
+            if x.ndim != 2 or x.shape[0] != len(labels) or not torch.isfinite(x).all():
+                raise ValueError(f'Invalid fusion capture rows for layer {layer}')
+            matrices = [torch.cat([torch.as_tensor(entry[key], dtype=torch.float32, device=device)
+                                   for entry in entries], dim=axis)
+                        for key, axis in [('w_gate', 0), ('w_up', 0), ('w_down', 1)]]
+            gate, up, down = matrices
+            norms = down.norm(dim=0)
+            for start in range(0, len(rows), 1024):
+                chunk = x[rows[start:start + 1024]].to(device=device, dtype=torch.float32)
+                writes = (F.silu(chunk @ gate.T) * (chunk @ up.T)).abs() * norms
+                active[start:start + len(chunk)] |= (writes > _ACTIVE_WRITE_L2_FLOOR).any(dim=1)
+        active_rows, inactive = [], []
+        for row, positive in zip(rows, active.tolist(), strict=True):
+            (active_rows if positive else inactive).append(row)
+        keep.extend(active_rows)
+        # The budget limits background sampling. A larger positive panel survives intact.
+        count = min(len(inactive), max(1, budget - len(active_rows)))
+        keep.extend(inactive[i * len(inactive) // count] for i in range(count))
+    return sorted(keep)
+
+
 def _refit_column(
     x_f32: torch.Tensor, x_d: torch.Tensor, wg_c: torch.Tensor, wu_c: torch.Tensor, wd_c: torch.Tensor,
     i_bank: list[int], i_cross: list[int], per_col_leak_tol: float,

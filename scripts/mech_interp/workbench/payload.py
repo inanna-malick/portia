@@ -278,7 +278,7 @@ def probe_result_and_abstain_cursor_shadowing(
 ) -> Dict[str, Any]:
     """Evaluate held-out, worker-recorded Result selectors and English refusal openings."""
     from ..fisher_compiler.capture import _unwrap_sql_circuit_plan
-    from ..sql_organs.diagnostics_and_rails import v5_shadow
+    from ..sql_organs.diagnostics_and_rails import measure_payload_shadow
     from ..sql_organs.operational_replay import load_operational_tapes
     from ..sql_organs.wire_templates import result_contract
 
@@ -288,7 +288,7 @@ def probe_result_and_abstain_cursor_shadowing(
     fork = result_contract(plan, tokenizer)
     abstain, = [s for s in plan['shared_induction_ledges'] if s['name'] == 'payload_abstain_refusal_step0']
     guard = [t for t in load_operational_tapes(capture_meta, tokenizer) if t.world_id % 2 == 1]
-    report = v5_shadow(model, tokenizer, cartridge_dict or {'banks': {}}, fork, abstain, tapes=guard)
+    report = measure_payload_shadow(model, tokenizer, cartridge_dict or {'banks': {}}, fork, abstain, tapes=guard)
     source = report['sources']['Result/warm']
     tape, = [t for t in guard if t.fixture == source['trajectory'] and t.world_id == source['world']]
     stop = source['stop']
