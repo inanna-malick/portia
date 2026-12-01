@@ -1,6 +1,6 @@
 //! Lower amounts in a domain's native measurement and unitless group counts independently.
 //! Normalize subdivided inputs before adding postings. A distractor never enters the target cone.
-use super::{render, ComputationDag, Operands, QuantitativeSeed, UnitScale};
+use super::{ComputationDag, Operands, QuantitativeSeed, UnitScale};
 use crate::category::reduction::dag::materialize_edges_and_order;
 use crate::category::{
     solve_reduction_certificate, ArithOp, AttributeTag, DagNodeId, EntityAtom, EntityId,
@@ -78,7 +78,7 @@ pub(super) fn build(
     n: &Operands,
     distractor: Option<i64>,
 ) -> ReductionWorldSpec {
-    let labels = render::labels(seed.domain, seed.language);
+    let labels = seed.domain.entity_slugs();
     let entities = labels
         .into_iter()
         .zip([
@@ -100,7 +100,7 @@ pub(super) fn build(
     let mut expr = Expression::default();
     let mut credit = expr.leaf(n.credit, native);
     let mut debit = if seed.scaled {
-        let factor = render::conversion_factor(seed.domain);
+        let factor = seed.domain.conversion_factor();
         let sub = expr.leaf(
             n.debit * factor,
             QuantityUnit::Quantitative {
@@ -186,7 +186,7 @@ pub(super) fn build(
     );
     ReductionWorldSpec {
         spec_id: format!(
-            "quant/{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{}{}{}{}",
+            "quant/{}/{}/{}/{:?}/{:?}/{:?}/{:?}/{:?}/{}{}{}{}",
             seed.root.partition,
             seed.root.root_seed,
             seed.root.root_index,
@@ -194,6 +194,7 @@ pub(super) fn build(
             seed.language,
             seed.dag,
             seed.framing,
+            seed.skin,
             u8::from(seed.extreme),
             u8::from(seed.debit_first),
             u8::from(seed.scaled),

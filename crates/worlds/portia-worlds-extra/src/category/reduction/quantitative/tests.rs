@@ -18,6 +18,7 @@ fn example(
         language,
         dag,
         framing,
+        skin: NarrativeSkin::Ledger,
         extreme: false,
         debit_first: false,
         distractor: false,
@@ -212,17 +213,19 @@ fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() 
     ] {
         for &domain in Domain::inventory(partition).unwrap() {
             for dag in ComputationDag::ALL {
-                let baseline = example(partition, domain, Language::En, dag, Framing::Report);
+                let mut baseline = example(partition, domain, Language::En, dag, Framing::Report);
+                baseline.distractor = true;
                 let (CategoryWorldSpec::Reduction(base), base_prompt) =
                     baseline.instantiate().unwrap()
                 else {
                     unreachable!()
                 };
                 for language in Language::ALL {
-                    for framing in Framing::ALL {
+                    for (framing, skin) in Framing::ALL.into_iter().flat_map(|framing| NarrativeSkin::ALL.map(|skin| (framing, skin))) {
                         let localized = QuantitativeSeed {
                             language,
                             framing,
+                            skin,
                             ..baseline.clone()
                         };
                         let (CategoryWorldSpec::Reduction(world), prompt) =
@@ -230,11 +233,13 @@ fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() 
                         else {
                             unreachable!()
                         };
+                        assert_eq!(world.entities, base.entities);
+                        assert_eq!(QuantitativeSeed::from_tape(&localized.to_tape().unwrap()).unwrap(), localized);
                         assert_eq!(world.certificate, base.certificate);
                         assert_eq!(world.premise_dag, base.premise_dag);
                         assert_eq!(
                             prompt.user_prompt == base_prompt.user_prompt,
-                            language == Language::En && framing == Framing::Report
+                            language == Language::En && framing == Framing::Report && skin == NarrativeSkin::Ledger
                         );
                     }
                 }
