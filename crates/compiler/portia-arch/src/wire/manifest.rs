@@ -97,6 +97,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub softcapped_swiglu: Option<WireSoftcapSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_release: Option<super::deployment::DynamicBankRelease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +123,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             permanent_static: BTreeMap::new(),
             vocab_patches: Vec::new(),
             softcapped_swiglu: None,
+            bank_release: None,
             mode_grammars: BTreeMap::new(),
             bisimulation_receipt: None,
         }
@@ -157,7 +160,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
             provenance_record: layer_manifest.provenance_record.clone(),
-            compilation: layer_manifest.compilation,
+            compilation: layer_manifest.compilation.clone(),
             placement_study: layer_manifest.placement_study,
             placement_profile: layer_manifest.placement_profile.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,
@@ -168,6 +171,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             permanent_static,
             vocab_patches: layer_manifest.vocab_patches.clone(),
             softcapped_swiglu: layer_manifest.softcapped_swiglu,
+            bank_release: layer_manifest.bank_release.clone(),
             mode_grammars: layer_manifest.mode_grammars.clone(),
             bisimulation_receipt: layer_manifest.bisimulation_receipt.clone(),
         }
@@ -255,6 +259,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             permanent_static,
             vocab_patches: self.vocab_patches.clone(),
             softcapped_swiglu: self.softcapped_swiglu,
+            bank_release: self.bank_release.clone(),
             mode_grammars: self.mode_grammars.clone(),
             bisimulation_receipt: self.bisimulation_receipt.clone(),
         })
@@ -274,6 +279,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
 
 
         self.verify_physical_executable()?;
+        self.verify_dynamic_bank_release()?;
         if let Some(receipt) = &self.placement_profile {
             receipt.validate().map_err(V2CompilerError::WireIntegrity)?;
             for leaf in &receipt.leaves {

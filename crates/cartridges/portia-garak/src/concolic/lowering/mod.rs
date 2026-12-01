@@ -297,6 +297,7 @@ pub fn lower_and_compile_garak_v2(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: bisim,
     };

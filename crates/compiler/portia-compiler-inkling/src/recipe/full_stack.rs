@@ -596,6 +596,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         permanent_static: BTreeMap::new(),
         vocab_patches,
         softcapped_swiglu,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
     };

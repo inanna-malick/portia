@@ -348,6 +348,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         permanent_static: BTreeMap::new(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: Some(receipt),
     };

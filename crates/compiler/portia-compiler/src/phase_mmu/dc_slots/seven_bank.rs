@@ -202,6 +202,7 @@ where
         permanent_static: BTreeMap::new(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: None,
     };
