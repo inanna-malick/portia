@@ -197,8 +197,9 @@ fn verify_router_transport(
     let precursor = run.join("stage-1-predecessors");
     let mut request = json_file(&precursor.join("request.json"))?;
     ensure!(
-        request["executable_sha256"].is_string()
-            && request["mounted_groups"]
+        request["mount"]["kind"] == "overlay"
+            && request["mount"]["executable_sha256"].is_string()
+            && request["mount"]["groups"]
                 .as_array()
                 .is_some_and(|g| !g.is_empty()),
         "required earlier edit was not installed"
@@ -223,9 +224,7 @@ fn verify_router_transport(
         .to_string();
     let control = run.join("stock-router-ablation");
     fs::create_dir(&control)?;
-    request["executable_sha256"] = Value::Null;
-    request["manifest"] = Value::Null;
-    request["mounted_groups"] = json!([]);
+    request["mount"] = json!({"kind":"substrate"});
     let req = control.join("request.json");
     fs::write(&req, serde_json::to_vec(&request)?)?;
     let mut cmd =
@@ -260,8 +259,11 @@ fn verify_router_transport(
     let control_rows: Vec<CaptureHistory> = serde_json::from_value(base["histories"].clone())?;
     let fitted_rows: Vec<CaptureHistory> = serde_json::from_value(forward["histories"].clone())?;
     ensure!(
-        base["executable_sha256"].is_null()
-            && !forward["executable_sha256"].is_null()
+        base["mount"]["kind"] == "substrate"
+            && forward["mount"]["kind"] == "overlay"
+            && base["mount"]["installed_substrate_sha256"] == request["installed_substrate_sha256"]
+            && forward["mount"]["installed_substrate_sha256"] == request["installed_substrate_sha256"]
+            && forward["mount"]["executable_sha256"].is_string()
             && control_rows.len() == fitted_rows.len()
             && control_rows
                 .iter()
@@ -277,7 +279,7 @@ fn verify_router_transport(
     fs::write(
         control.join("measured-transport.json"),
         serde_json::to_vec(
-            &json!({"layer":2,"coordinate":30,"stock":stock,"installed":candidate,"predecessor_executable_sha256":forward["executable_sha256"]}),
+            &json!({"layer":2,"coordinate":30,"stock":stock,"installed":candidate,"predecessor_executable_sha256":forward["mount"]["executable_sha256"]}),
         )?,
     )?;
     Ok(())

@@ -1,5 +1,6 @@
 //! Derive row selectors, numerical targets and physical addresses from a single resolved circuit.
 mod availability;
+mod verification;
 use super::*;
 use crate::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TensorPipeCaptureResponse,
@@ -217,8 +218,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     let mut allocated = BTreeMap::new();
     let mut supplemental = SidecarRowMatrices::new();
     let mut contrasts = super::fisher_geometry::SameModeFitSupport::default();
-    let mut verification = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
-    let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
+    let mut verification = verification::VerificationRows::default();
     let mut obligations = BTreeMap::new();
     let mut operation_rows=BTreeMap::new();
     let mut semantic_history_indices=BTreeMap::new();
@@ -501,6 +501,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             continue;
         }
         let mut applied_rows=Vec::new();
+        let mut verification_sources = Vec::new();
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
         if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
@@ -616,6 +617,14 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 }
                     (pre,res)
                 };
+                let origin = if !scoped && physical_rows.is_none() {
+                    let history = registered.flatten().map(|id| source.evidence.physical_histories.tapes
+                        .get(id).context("global receiver history index outside the capture")).transpose()?;
+                    Some((r, history))
+                } else {
+                    None
+                };
+                verification_sources.push(origin);
                 pres.push(pre.clone());
                 residuals.push(res.clone());
                 pres.len() - 1
@@ -710,13 +719,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 supplemental.insert(address.clone(), values);
                 inputs.insert(role.to_owned(), address);
             }
-            let pre = verification.entry(layer).or_default();
-            let res = verification_residuals.entry(layer).or_default();
-            let base = pre.len();
-            pre.extend(pres.iter().cloned());
-            res.extend(residuals.iter().cloned());
+            let verified = pres.iter().zip(&residuals).zip(verification_sources)
+                .map(|((pre, residual), origin)| verification.insert(layer, pre, residual, origin))
+                .collect::<Result<Vec<_>>>()?;
             let indices = |fit: &[usize], guard: &[usize]| {
-                fit.iter().chain(guard).map(|i| base + i).collect()
+                fit.iter().chain(guard).map(|&i| verified[i]).collect()
             };
             let mount = MountTarget::resolved(wire.span.mount);
             let mut ob = PipeSlotObligationSpec {
@@ -748,7 +755,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 ob.gate_neg_target = original.gate_neg_target;
             }
             contrasts.register(&schedule, wire.coalesce_group_id, &ob,
-                selected.fit_positive.iter().map(|&i| base + i))?;
+                selected.fit_positive.iter().map(|&i| verified[i]))?;
             obligations.insert(key.clone(), ob);
             supplemental.insert(inputs["activations"].clone(), pres);
             supplemental.insert(inputs["residuals"].clone(), residuals);
@@ -805,7 +812,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             outputs,
         });
     }
-    contrasts.bind(&mut stages, &obligations, &verification, &mut supplemental)?;
+    contrasts.bind(&mut stages, &obligations, &verification.activations, &mut supplemental)?;
     ensure!(
         source.evidence.stages.keys().chain(source.evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
         "capture includes supervision for an absent circuit leaf"
@@ -927,7 +934,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         allocated,
         routing: plan.bank_routing.clone(),
         wire_stage_keys,
-        capture: TensorPipeCaptureResponse::new(verification)
-            .with_residuals(verification_residuals),
+        capture: TensorPipeCaptureResponse::new(verification.activations)
+            .with_residuals(verification.residuals),
     })
 }

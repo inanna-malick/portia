@@ -156,7 +156,7 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
             assert_eq!(record["cursor"]["trajectory_id"].as_str().unwrap().len(), 64);
             assert!(!record["world"]["pack"].as_str().unwrap().is_empty());
             let id = record["world"]["world_id"].as_u64().unwrap();
-            assert_eq!(record["fold"], if id % 2 == 0 { "fit" } else { "guard" });
+            assert_eq!(record["fold"], if id.is_multiple_of(2) { "fit" } else { "guard" });
             let actual: RejectedThinkingObservation = serde_json::from_value(record["observation"].clone())?;
             assert_eq!(actual.requested_bank, portia_core::CartridgeBank::ThinkingStance);
             assert_eq!(actual.resolved_bank, portia_core::CartridgeBank::Base);

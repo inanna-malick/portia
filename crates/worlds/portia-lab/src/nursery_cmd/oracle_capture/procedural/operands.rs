@@ -121,11 +121,7 @@ pub(super) fn record_native_origins(
         let (world_id, pack) = worlds
             .get(world)
             .context("SQL native origin is outside its captured world")?;
-        let fold = if world % 2 == 0 {
-            EvidenceFold::Fit
-        } else {
-            EvidenceFold::Guard
-        };
+        let fold = super::CalibrationWorldFingerprint::evidence_fold(*world);
         let mut intern = |role, spans| -> Result<usize> {
             let h = CaptureHistory {
                 intervention: None,

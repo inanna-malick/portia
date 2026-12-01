@@ -1,10 +1,10 @@
 //! Joint precursor readback for the key and query sides of a physical relational bridge.
-use super::{CaptureHistory, ForwardOperand, StageForwardHook, StageForwardRequest};
+use super::{CaptureHistory, ForwardOperand, OnlineLayout, StageForwardHook, StageForwardRequest};
 use crate::cartridge_compile::gpu_fit::{
     EvidenceRole, EvidenceRow, FitKernel, FitReceiver, PhysicalFitHistories, PlannedKernel,
 };
 use crate::ir::{
-    lowered_plan::SidecarRowMatrices, regalloc::RegisterAllocationPlan, SidecarBindingReceipt,
+    lowered_plan::SidecarRowMatrices, regalloc::RegisterAllocationPlan, CaptureStageSpec, SidecarBindingReceipt,
 };
 use crate::lowering::StageEvidenceArchive;
 use anyhow::{ensure, Context, Result};
@@ -12,6 +12,99 @@ use portia_core::{CartridgeBank, MountPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+
+/// Plan atomic fit batches on the retained allocation. Both ends of a registered
+/// relational fit must observe the identical installed precursor before either is fitted.
+pub fn atomic_stage_batches(
+    layout: &OnlineLayout,
+    stages: &[CaptureStageSpec],
+    retained: &BTreeSet<usize>,
+) -> Result<Vec<Vec<usize>>> {
+    let probes = layout.program.kernels.iter().map(|op| {
+        RelationalProbe::resolve(op, &layout.allocation, &layout.evidence.physical_histories)
+    });
+    order_batches(stages, retained, probes)
+}
+
+fn order_batches(
+    stages: &[CaptureStageSpec],
+    retained: &BTreeSet<usize>,
+    probes: impl IntoIterator<Item = Result<Option<RelationalProbe>>>,
+) -> Result<Vec<Vec<usize>>> {
+    let mut by_index = BTreeMap::new();
+    let mut group_stage = BTreeMap::new();
+    let mut components = Vec::new();
+    for stage in stages {
+        ensure!(
+            by_index.insert(stage.stage_index, stage).is_none()
+                && !stage.receiver_groups.is_empty(),
+            "duplicate or empty physical capture stage {}",
+            stage.stage_index
+        );
+        for group in &stage.receiver_groups {
+            ensure!(
+                group_stage.insert(*group, stage.stage_index).is_none(),
+                "physical group {group} is assigned to two capture stages"
+            );
+        }
+        components.push(BTreeSet::from([stage.stage_index]));
+    }
+    ensure!(
+        group_stage.keys().eq(retained),
+        "physical stage partition differs from admitted receiver groups"
+    );
+
+    for probe in probes {
+        let Some(probe) = probe? else { continue };
+        if probe.groups.is_disjoint(retained) {
+            continue;
+        }
+        ensure!(
+            probe.groups.is_subset(retained),
+            "incomplete physical relational endpoint pair"
+        );
+        let peers: BTreeSet<_> = probe
+            .groups
+            .iter()
+            .map(|group| group_stage[group])
+            .collect();
+        ensure!(
+            peers
+                .iter()
+                .all(|stage| by_index[stage].predecessor_groups == probe.predecessors),
+            "relational stages have causally different physical ancestors"
+        );
+        let mut joined = peers.clone();
+        components.retain(|part| {
+            if peers.is_disjoint(part) {
+                true
+            } else {
+                joined.extend(part);
+                false
+            }
+        });
+        components.push(joined);
+    }
+    components.sort_by_key(|part| part.first().copied());
+    let mut installed = BTreeSet::new();
+    let mut batches = Vec::new();
+    while !components.is_empty() {
+        let next = components
+            .iter()
+            .position(|batch| {
+                batch
+                    .iter()
+                    .all(|s| by_index[s].predecessor_groups.is_subset(&installed))
+            })
+            .context("joint physical receiver graph has a cycle or a missing predecessor")?;
+        let batch = components.remove(next);
+        for stage in &batch {
+            installed.extend(&by_index[stage].receiver_groups);
+        }
+        batches.push(batch.into_iter().collect());
+    }
+    Ok(batches)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,10 +426,11 @@ impl RelationalProbe {
 
     pub fn select(&self, request: &mut StageForwardRequest<'_>) -> Result<()> {
         ensure!(
-            &self.predecessors == request.mounted_groups,
+            request.mount.has_groups(&self.predecessors),
             "joint forward requires the exact physical predecessors"
         );
         request.logit_contrasts.clear();
+        request.placement.verify(&request.mount, &self.histories)?;
         request.histories.clone_from(&self.histories);
         request.inputs.clone_from(&self.inputs);
         Ok(())
@@ -432,51 +526,40 @@ impl RelationalProbe {
             plan_sha256: String,
             checkpoint_config_sha256: String,
             allocation_sha256: String,
-            installed_substrate_sha256: String,
+            installed_substrate_sha256: super::mount::StageSha256,
             stage_index: usize,
             pass: super::StagePass,
-            mounted_groups: BTreeSet<usize>,
-            executable_sha256: Option<String>,
-            manifest: Option<crate::wire::WireCartridgeManifestJson>,
-            installed_native_checkpoint: Option<super::InstalledNativeStage>,
+            mount: super::StageMount<crate::wire::WireCartridgeManifestJson>,
+            placement: super::StagePlacement<portia_arch::wire::deployment::BankRoutingPlan>,
             inputs: Vec<ForwardOperand>,
             histories: Vec<CaptureHistory>,
         }
         let req: Issued = serde_json::from_slice(&request_bytes)?;
         let rsp: super::StageForwardResponse = serde_json::from_slice(&open("response.json")?)?;
+        req.mount.verify_projection(allocation)?;
+        req.placement.verify(&req.mount, &req.histories)?;
         ensure!(
-            req.schema_version == "portia-stage-forward-v1"
+            req.schema_version == "portia-stage-forward-v2"
                 && req.plan_sha256 == archive.plan_sha256
                 && req.allocation_sha256 == archive.allocation_sha256
                 && req.checkpoint_config_sha256 == archive.checkpoint_config_sha256
                 && req.pass == super::StagePass::Predecessors
                 && req.histories == self.histories
                 && req.inputs == self.inputs
-                && req.executable_sha256 == receipt.executable_sha256
-                && req.mounted_groups == self.predecessors
-                && req.installed_substrate_sha256 == source_sha
-                && req
-                    .manifest
-                    .as_ref()
-                    .map(|m| m.physical_executable_sha256())
-                    .transpose()?
-                    == receipt.executable_sha256
+                && req.mount.executable_sha256() == receipt.executable_sha256.as_deref()
+                && req.mount.has_groups(&self.predecessors)
+                && req.installed_substrate_sha256.as_str() == source_sha
                 && request_dir
                     .file_name()
                     .and_then(|s| s.to_str())
                     .is_some_and(|s| s.starts_with(&format!("joint-{}-", req.stage_index))),
             "joined capture selection changed at replay"
         );
-        let installed = req
-            .installed_native_checkpoint
-            .as_ref()
-            .map_or(source_sha, |n| n.installed_substrate_sha256.as_str());
         ensure!(
-            rsp.schema_version == "portia-stage-forward-result-v1"
+            rsp.schema_version == "portia-stage-forward-result-v2"
                 && rsp.request_sha256 == receipt.request_sha256
                 && rsp.histories == receipt.histories
-                && rsp.installed_substrate_sha256 == installed
-                && rsp.executable_sha256 == receipt.executable_sha256
+                && req.mount.observed(req.installed_substrate_sha256.as_str(), &rsp.mount)
                 && rsp.sidecar.sha256 == binding.raw_safetensors_sha256
                 && rsp.sidecar.path.as_path()
                     == Path::new(path.file_name().context("no joined tensor name")?),
@@ -504,4 +587,70 @@ fn only_bank(banks: &BTreeSet<CartridgeBank>) -> Result<CartridgeBank> {
         "relational channels must name one physical bank per side"
     );
     Ok(*banks.first().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(id: usize, receiver: usize, predecessors: &[usize]) -> CaptureStageSpec {
+        CaptureStageSpec {
+            stage_index: id,
+            receiver_groups: [receiver].into(),
+            predecessor_groups: predecessors.iter().copied().collect(),
+            mount: MountPolicy::PermanentStatic,
+            upstream_mounted_layers: Default::default(),
+            triggers: Default::default(),
+            key_spans: Default::default(),
+            benign_contrasts: Default::default(),
+        }
+    }
+
+    fn relation(groups: &[usize], predecessors: &[usize]) -> Result<Option<RelationalProbe>> {
+        Ok(Some(RelationalProbe {
+            groups: groups.iter().copied().collect(),
+            predecessors: predecessors.iter().copied().collect(),
+            inputs: Vec::new(),
+            histories: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn joined_receiver_batches_wait_for_their_precursor_and_commit_before_their_descendant() {
+        // Stage ordinals are original labels; the sparse retained scope is unordered.
+        let stages = [
+            stage(1, 6, &[3, 4, 5]),
+            stage(2, 3, &[8]),
+            stage(4, 8, &[]),
+            stage(7, 4, &[8]),
+            stage(9, 5, &[8]),
+        ];
+        let retained = [3, 4, 5, 6, 8].into();
+        let joins = [
+            relation(&[3, 4], &[8]),
+            relation(&[4, 5], &[8]),
+            relation(&[40, 41], &[]),
+        ];
+        assert_eq!(
+            order_batches(&stages, &retained, joins).unwrap(),
+            [vec![4], vec![2, 7, 9], vec![1]]
+        );
+    }
+
+    #[test]
+    fn joined_receiver_batches_reject_crossed_precursors_partial_endpoints_and_invalid_partitions()
+    {
+        let stages = [stage(0, 2, &[]), stage(1, 4, &[2])];
+        let retained = [2, 4].into();
+        assert!(order_batches(&stages, &retained, [relation(&[2, 4], &[])]).is_err());
+        assert!(order_batches(&stages, &retained, [relation(&[4, 7], &[2])]).is_err());
+        for malformed in [
+            [stage(0, 2, &[4]), stage(1, 4, &[2])],
+            [stage(0, 2, &[99]), stage(1, 4, &[])],
+            [stage(0, 2, &[]), stage(0, 4, &[])],
+            [stage(0, 2, &[]), stage(1, 2, &[])],
+        ] {
+            assert!(order_batches(&malformed, &retained, []).is_err());
+        }
+    }
 }

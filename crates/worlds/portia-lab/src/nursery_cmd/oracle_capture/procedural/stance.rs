@@ -56,10 +56,10 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
             .get(cursor.node)
             .context("missing SQL stance node")?
             .user_prompt;
-        let split = if cursor.world % 2 == 0 {
-            SiblingObservationSplit::CalibrationFit
-        } else {
-            SiblingObservationSplit::DevGuard
+        use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+        let split = match unit.fold.fold() {
+            EvidenceFold::Fit => SiblingObservationSplit::CalibrationFit,
+            EvidenceFold::Guard => SiblingObservationSplit::DevGuard,
         };
         let retained = collector.observe(unit.fold.root_sha256.clone(), split, raw, |prompt| {
             let mut tree = (**source).clone();
