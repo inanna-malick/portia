@@ -27,18 +27,32 @@ pub fn project_stage_manifest(
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
 ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
+    project_registered_groups(manifest, allocation, groups, |_| Ok(manifest))
+}
+
+/// Project registered physical groups from one published manifest, or from the exact
+/// batch that fitted each group while a stage session is still in progress.
+pub(super) fn project_registered_groups<'a>(
+    header: &WireCartridgeManifestJson,
+    allocation: &RegisterAllocationPlan,
+    groups: &BTreeSet<usize>,
+    source: impl Fn(usize) -> Result<&'a WireCartridgeManifestJson, V2CompilerError>,
+) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
     if groups.is_empty() {
         return Ok(None);
     }
     let symbols = crate::ir::IrDocument::from_allocation(allocation);
     let mut projection = WireCartridgeManifestJson {
-        header: manifest.header.clone(),
-        checkpoint_compatibility: manifest.checkpoint_compatibility.clone(),
-        base_intermediate_size: manifest.base_intermediate_size,
-        widened_slots: manifest.widened_slots,
+        header: header.header.clone(),
+        checkpoint_compatibility: header.checkpoint_compatibility.clone(),
+        base_intermediate_size: header.base_intermediate_size,
+        widened_slots: header.widened_slots,
+        model_id: header.model_id.clone(),
+        placement_profile: header.placement_profile.clone(),
         ..Default::default()
     };
     for &id in groups {
+        let manifest = source(id)?;
         let g = allocation
             .coalesced_groups
             .get(id)
@@ -147,11 +161,13 @@ pub fn project_stage_manifest(
             dest.entry(layer).or_default().push(entry.clone());
         }
         for &i in &g.member_wire_indices {
-            if let Some(b) = &allocation.allocated_wires[i].span.mode_grammar {
+            if let Some(b) = allocation.allocated_wires[i].span.mode_grammar.as_ref().filter(|b| b.grammar.is_constrained()) {
                 if manifest.mode_grammars.get(&b.mode) != Some(&b.grammar) {
                     return Err(invalid("capture grammar disagrees with resolved plan"));
                 }
-                projection.mode_grammars.insert(b.mode, b.grammar.clone());
+                if projection.mode_grammars.insert(b.mode, b.grammar.clone()).is_some_and(|prior| prior != b.grammar) {
+                    return Err(invalid("conflicting grammar bindings in physical stage projection"));
+                }
             }
         }
     }

@@ -471,7 +471,7 @@ fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fit
     Ok(fitted)
 }
 
-pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, output:&Path)->Result<WireCartridgeManifestJson>{
+pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, staged:Option<&crate::lowering::StageInterferenceReport>, output:&Path)->Result<WireCartridgeManifestJson>{
     ensure!(!prepared.partial,"cannot publish a partial executable");
     let FittedCandidate{mut manifest, measurements,numerical,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
     let inputs = numerical.as_ref().map(VerifiedNumericalFit::inputs);
@@ -493,6 +493,10 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
             )
         })
         .transpose()?;
+    if let Some(observed) = staged {
+        ensure!(interference.as_ref() == Some(observed),
+            "published coefficients or archived interference differ from the frozen stage traversal");
+    }
     if let Some(profile) = &manifest.placement_profile {
         for (wire, leaf) in prepared
             .allocation

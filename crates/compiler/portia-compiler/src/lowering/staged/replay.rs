@@ -23,6 +23,7 @@ pub enum StagePass {
 /// backend replays the exact cursor histories captured on the isolated intervention.
 #[derive(Debug)]
 pub struct StageCaptureRequest<'a> {
+    pub resident: &'a super::StageResident,
     pub pass: StagePass,
     pub stage: &'a CaptureStageSpec,
     pub allocation: &'a RegisterAllocationPlan,
@@ -517,6 +518,32 @@ impl StageReplay {
     }
 }
 
+/// The fit consumes the BF16 receiver matrices and readouts from this observation.
+pub(super) fn receiver_inputs_digest(
+    stage: &CaptureStageSpec,
+    allocation: &RegisterAllocationPlan,
+    registry: &CaptureRegistry,
+    replay: &StageReplay,
+) -> Result<String, V2CompilerError> {
+    let mut hash = Sha256::new();
+    let parameters = super::calibration::Calibration::read(stage, allocation, registry)?;
+    serde_json::to_writer(&mut hash, &parameters).map_err(|e| err(e.to_string()))?;
+    for (index, observation) in &registry.observed_margins {
+        serde_json::to_writer(&mut hash, &(index, &observation.contrast, observation.logits.len())).map_err(|e|err(e.to_string()))?;
+        for value in &observation.logits {hash.update(value.to_le_bytes());}
+    }
+    for (index, history) in replay.histories.iter().enumerate() {
+        let matrix = history.input.matrix(registry)?;
+        serde_json::to_writer(&mut hash,&(index,matrix.nrows(),matrix.hidden_dim())).map_err(|e| err(e.to_string()))?;
+        for &value in matrix.as_slice() {
+            let rounded = half::bf16::from_f64(value);
+            if !rounded.is_finite() {return Err(err("non-finite BF16 receiver observation"));}
+            hash.update(rounded.to_bits().to_le_bytes());
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub(super) fn compare(
     stage: &CaptureStageSpec,
     (isolated, reference): (&CaptureRegistry, &StageReplay),
@@ -557,10 +584,6 @@ pub(super) fn compare(
             "physical fit direction, margin readouts or rail changed between interventions",
         ));
     }
-    let mut hashes = [Sha256::new(), Sha256::new()];
-    for hash in &mut hashes {
-        serde_json::to_writer(hash, &parameters).map_err(|e| err(e.to_string()))?;
-    }
     if isolated.observed_margins.keys().ne(physical.observed_margins.keys()) {
         return Err(err("counterfactual omitted a native margin observation"));
     }
@@ -575,23 +598,16 @@ pub(super) fn compare(
         for (&native,&treated) in before.logits.iter().zip(&after.logits) {
             if treated<native.min(0.) {return Err(err("mounted intervention regressed the observed native decision margin"));}
         }
-        for (hash,observation) in hashes.iter_mut().zip([before,after]) {
-            serde_json::to_writer(&mut *hash,&(index,&observation.contrast,observation.logits.len())).map_err(|e|err(e.to_string()))?;
-            for value in &observation.logits {hash.update(value.to_le_bytes());}
-        }
+
     }
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
 
-    for (index, history) in reference.histories.iter().enumerate() {
+    for history in &reference.histories {
         let a = history.input.matrix(isolated)?;
         let b = history.input.matrix(physical)?;
         if a.nrows() != b.nrows() || a.hidden_dim() != b.hidden_dim() {
             return Err(err("counterfactual receiver shape mismatch"));
-        }
-        for h in &mut hashes {
-            serde_json::to_writer(&mut *h, &(index, a.nrows(), a.hidden_dim()))
-                .map_err(|e| err(e.to_string()))?;
         }
         for (&left, &right) in a.as_slice().iter().zip(b.as_slice()) {
             let ab = half::bf16::from_f64(left);
@@ -599,8 +615,6 @@ pub(super) fn compare(
             if !ab.is_finite() || !bb.is_finite() {
                 return Err(err("non-finite BF16 receiver observation"));
             }
-            hashes[0].update(ab.to_bits().to_le_bytes());
-            hashes[1].update(bb.to_bits().to_le_bytes());
             let delta = bb.to_f64() - ab.to_f64();
             min_signed = min_signed.min(delta);
             max_signed = max_signed.max(delta);
@@ -622,7 +636,12 @@ pub(super) fn compare(
         .map_err(|e| err(e.to_string()))?;
         Ok::<_, V2CompilerError>(format!("{:x}", hash.finalize()))
     };
-    let [a, b] = hashes;
+    let predecessor_inputs_sha256 = receiver_inputs_digest(stage, alloc, isolated, reference)?;
+    let deployed_inputs_sha256 = if std::ptr::eq(isolated,physical) {
+        predecessor_inputs_sha256.clone()
+    } else {
+        receiver_inputs_digest(stage, alloc, physical, deployed)?
+    };
     Ok(StageInterferenceReceipt {
         stage_index: stage.stage_index,
         receiver_groups: stage.receiver_groups.clone(),
@@ -633,8 +652,8 @@ pub(super) fn compare(
         deployed_executable_sha256: deployed.executable_sha256.clone(),
         predecessor_history_sha256: history_digest(reference)?,
         deployed_history_sha256: history_digest(deployed)?,
-        predecessor_inputs_sha256: format!("{:x}", a.finalize()),
-        deployed_inputs_sha256: format!("{:x}", b.finalize()),
+        predecessor_inputs_sha256,
+        deployed_inputs_sha256,
         min_signed_bf16_input_delta: min_signed,
         max_signed_bf16_input_delta: max_signed,
         max_bf16_input_delta: max_delta,

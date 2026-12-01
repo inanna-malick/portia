@@ -8,14 +8,15 @@ use portia_compiler::cartridge_compile::{
 };
 use portia_compiler::ir::CaptureStageSpec;
 use portia_compiler::lowering::{
-    online::{InstalledNativeStage, OnlineLayout, StageForwardRequest, StageForwardResponse},
-    project_stage_manifest, ArchivedStage, ArchivedStagePass, CaptureRegistry,
-    StageEvidenceArchive, StagePass, StageReplay,
+    online::{OnlineLayout, StageForwardRequest, StageForwardResponse, StageMount, SubstrateMount},
+    ArchivedStage, ArchivedStagePass, CaptureRegistry, StageCaptureRequest, StageDriver,
+    StageEvidenceArchive, StageObservation, StagePass, StageTraversal,
 };
 use portia_compiler::wire::{fitting::CompilationMode, WireCartridgeManifestJson};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -85,43 +86,42 @@ struct Run<'a> {
     installed: &'a Path,
     work: &'a Path,
     layout: &'a OnlineLayout,
-    original_stages: Vec<CaptureStageSpec>,
-    stages: Vec<CaptureStageSpec>,
-    substrate: String,
+    original_stages: &'a [CaptureStageSpec],
+    stages: &'a [CaptureStageSpec],
+    substrate: &'a SubstrateMount,
 }
 type FittedGroup = (PreparedFit, FittedCandidate);
-struct Captured {
-    replay: StageReplay,
-    registry: CaptureRegistry,
-}
-
 impl Run<'_> {
+    /// A native projection owns its temporary checkpoint until the worker has returned.
+    fn mount<'m>(
+        &self,
+        groups: &BTreeSet<usize>,
+        projected: Option<&'m WireCartridgeManifestJson>,
+        directory: &Path,
+        completed: &[FittedGroup],
+    ) -> Result<(StageMount<&'m WireCartridgeManifestJson>, Option<tempfile::TempDir>)> {
+        let mut installation = None;
+        let mut install = |manifest: &WireCartridgeManifestJson| -> Result<PathBuf> {
+            let tmp = tempfile::tempdir_in(directory)?;
+            let sources = completed.iter().map(|(p, c)| (p, c)).collect::<Vec<_>>();
+            let path = portia_compiler::cartridge_compile::gpu_fit::materialize_pin_precursor(
+                manifest, &sources, self.installed, tmp.path(),
+            )?;
+            installation = Some(tmp);
+            Ok(path)
+        };
+        let mount = StageMount::from_projection(&self.layout.allocation, groups, projected, |manifest| {
+            install(manifest).map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))
+        })?;
+        Ok((mount, installation))
+    }
+
     fn invoke(
         &self,
         request: &mut StageForwardRequest<'_>,
         directory: &Path,
-        completed: &[FittedGroup],
     ) -> Result<(StageForwardResponse, String)> {
-        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(
-            self.input, &request.histories,
-        )?;
-        let _native_tmp;
-        if let Some(projected) = request.manifest.filter(|m| !m.pin_intents.is_empty()) {
-            _native_tmp = tempfile::tempdir_in(directory)?;
-            let sources = completed.iter().map(|(p, c)| (p, c)).collect::<Vec<_>>();
-            let path = portia_compiler::cartridge_compile::gpu_fit::materialize_pin_precursor(
-                projected,
-                &sources,
-                self.installed,
-                _native_tmp.path(),
-            )?;
-            let identity = portia_compiler::wire::deployment::InstalledSubstrate::read(&path)?;
-            request.installed_native_checkpoint = Some(InstalledNativeStage {
-                path,
-                installed_substrate_sha256: identity.sha256,
-                executable_sha256: projected.physical_executable_sha256()?,
-            });
-        }
+        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(self.input, &request.histories)?;
         let req = directory.join("request.json");
         let rsp = directory.join("response.json");
         write_json(&req, request)?;
@@ -160,7 +160,7 @@ impl Run<'_> {
         manifest: Option<&WireCartridgeManifestJson>,
         completed: &[FittedGroup],
         fixed_calibration: Option<&CaptureRegistry>,
-    ) -> Result<Captured> {
+    ) -> Result<StageObservation> {
         let name = match pass {
             StagePass::Predecessors => "predecessors",
             StagePass::Deployed => "deployed",
@@ -169,6 +169,7 @@ impl Run<'_> {
             .work
             .join(format!("stage-{}-{name}", stage.stage_index));
         std::fs::create_dir(&directory)?;
+        let (mount, _installation) = self.mount(groups, manifest, &directory, completed)?;
         let mut request = StageForwardRequest::new(
             &self.layout.plan_sha256,
             &self.layout.checkpoint,
@@ -177,17 +178,16 @@ impl Run<'_> {
             stage,
             &self.original_stages[stage.stage_index],
             pass,
-            groups,
-            manifest,
+            mount,
             &self.layout.evidence,
-            self.layout.bank_routing.as_ref(),
+            self.layout.bank_routing.as_ref().into(),
         )?;
-        let (response, digest) = self.invoke(&mut request, &directory, completed)?;
+        let (response, digest) = self.invoke(&mut request, &directory)?;
         let (registry, replay) = request.accept(
             response,
             &digest,
             &directory,
-            &self.stages,
+            self.stages,
             &self.layout.allocation,
             &mut |registry, histories| {
                 if let Some(precursor)=fixed_calibration {registry.accept_calibration_operands(precursor.calibration_operands());}
@@ -205,7 +205,7 @@ impl Run<'_> {
                 .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))
             },
         )?;
-        Ok(Captured { registry, replay })
+        Ok(StageObservation { registry, replay })
     }
 
     fn prepare(
@@ -242,36 +242,139 @@ fn files(p: &Option<(PathBuf, PathBuf)>) -> Option<(&Path, &Path)> {
     p.as_ref().map(|(a, b)| (a.as_path(), b.as_path()))
 }
 
-fn append_candidate(
-    all: &mut WireCartridgeManifestJson,
-    candidate: WireCartridgeManifestJson,
-) -> Result<()> {
-    ensure!(
-        (all.base_intermediate_size, all.widened_slots)
-            == (candidate.base_intermediate_size, candidate.widened_slots),
-        "stage changed allocated width"
-    );
-    for (bank, layers) in candidate.banks {
-        let dest = all.banks.entry(bank).or_default();
-        for (layer, entries) in layers {
-            dest.entry(layer).or_default().extend(entries)
+struct FileStageDriver<'a> {
+    run: Run<'a>,
+    completed: Vec<FittedGroup>,
+    archive: StageEvidenceArchive,
+}
+
+impl StageDriver for FileStageDriver<'_> {
+    type Error = anyhow::Error;
+
+    fn capture(
+        &mut self,
+        request: &StageCaptureRequest<'_>,
+        projection: Option<&WireCartridgeManifestJson>,
+        calibration: Option<&CaptureRegistry>,
+    ) -> Result<StageObservation> {
+        self.run.forward(
+            request.stage,
+            request.pass,
+            request.mounted_groups,
+            projection,
+            &self.completed,
+            calibration,
+        )
+    }
+
+    fn retain(
+        &mut self,
+        stage: &CaptureStageSpec,
+        pass: StagePass,
+        observation: StageObservation,
+    ) -> Result<()> {
+        let arm = ArchivedStagePass::record(
+            stage,
+            &self.run.layout.allocation,
+            &observation.registry,
+            &observation.replay,
+            &mut self.archive.histories,
+            self.run.work,
+        )?;
+        match pass {
+            StagePass::Predecessors => {
+                let ordinal = self
+                    .run
+                    .stages
+                    .iter()
+                    .position(|s| s.stage_index == stage.stage_index)
+                    .context("unregistered physical stage")?;
+                let captured_before = self.run.stages[..ordinal]
+                    .iter()
+                    .filter(|s| {
+                        self.archive
+                            .stages
+                            .iter()
+                            .any(|a| a.receiver_groups == s.receiver_groups)
+                    })
+                    .count();
+                self.archive.stages.insert(
+                    captured_before,
+                    ArchivedStage {
+                        receiver_groups: stage.receiver_groups.clone(),
+                        predecessor: arm,
+                        deployed: None,
+                    },
+                );
+            }
+            StagePass::Deployed => {
+                let source = self
+                    .archive
+                    .stages
+                    .iter_mut()
+                    .find(|s| s.receiver_groups == stage.receiver_groups)
+                    .context("deployed capture is missing its isolated reference")?;
+                ensure!(
+                    source.deployed.replace(arm).is_none(),
+                    "duplicate deployed capture"
+                );
+            }
         }
+        Ok(())
     }
-    for (layer, entries) in candidate.permanent_static {
-        all.permanent_static
-            .entry(layer)
-            .or_default()
-            .extend(entries)
+
+    fn baseline(&self, stage: &CaptureStageSpec) -> Result<Cow<'_, CaptureRegistry>> {
+        let layout = self.run.layout;
+        let group = stage
+            .receiver_groups
+            .first()
+            .context("empty captured receiver")?;
+        let (observed, _, _) = self.archive.stage_observation(
+            &layout.circuit,
+            &layout.allocation,
+            *group,
+            StagePass::Predecessors,
+            self.run.work,
+            &layout.plan_sha256,
+            layout.checkpoint.compatibility.checkpoint_config_sha256(),
+        )?;
+        Ok(Cow::Owned(observed.registry))
     }
-    all.pin_intents.extend(candidate.pin_intents);
-    all.native_slot_replacements
-        .extend(candidate.native_slot_replacements);
-    for (mode, grammar) in candidate.mode_grammars {
-        if let Some(old) = all.mode_grammars.insert(mode, grammar.clone()) {
-            ensure!(old == grammar, "stage changed an installed grammar")
-        }
+
+    fn fit(
+        &mut self,
+        batch: &[usize],
+        groups: &BTreeSet<usize>,
+        precursor: Option<&WireCartridgeManifestJson>,
+    ) -> Result<WireCartridgeManifestJson> {
+        relational::observe(
+            &self.run,
+            batch,
+            precursor,
+            &self.completed,
+            &mut self.archive,
+        )?;
+        let first = batch.first().context("empty numerical batch")?;
+        let dir = self.run.work.join(format!("fit-{first}"));
+        std::fs::create_dir(&dir)?;
+        let prepared = self.run.prepare(
+            CompilationMode::WindTunnelRapid,
+            &dir,
+            &self.archive,
+            Some(groups),
+        )?;
+        let numerical = self.run.fit_files(&prepared, &dir)?;
+        let native = super::realize_native(self.run.input, &prepared, Some(self.run.installed))?;
+        let fitted = realize_fitted_coefficients(
+            &prepared,
+            files(&numerical),
+            Some(self.run.installed),
+            native.as_ref(),
+        )?;
+        let manifest = fitted.manifest.clone();
+        self.completed.push((prepared, fitted));
+        Ok(manifest)
     }
-    Ok(())
 }
 
 pub(super) fn run(
@@ -288,50 +391,22 @@ pub(super) fn run(
         .as_deref()
         .context("online physical capture requires --installed-checkpoint")?;
     let installed = installed.canonicalize()?;
-    let substrate = portia_compiler::wire::deployment::InstalledSubstrate::read(&installed)?.sha256;
-    ensure!(
-        layout
-            .evidence
-            .installed_substrate_sha256
-            .as_ref()
-            .is_some_and(|expected| expected == &substrate),
-        "installed checkpoint differs from capture"
-    );
+    let substrate = SubstrateMount::read(&installed)?;
     let work = workdir.canonicalize()?;
-    let missing = layout.evidence.uninhabited_groups(
-        &layout.program,
-        &layout.circuit,
-        &layout.allocation,
-        mode,
-    )?;
-    ensure!(
-        mode == CompilationMode::WindTunnelRapid || missing.is_empty(),
-        "release has uninhabited physical groups: {missing:?}"
-    );
-    let retained: BTreeSet<_> = (0..layout.allocation.coalesced_groups.len())
-        .filter(|g| !missing.contains_key(g))
-        .collect();
-    let selection = (!missing.is_empty()).then_some(retained.clone());
+    let traversal = StageTraversal::for_online(&layout, mode, substrate)?;
     let run = Run {
         input,
         category,
         args,
         installed: &installed,
         work: &work,
-        original_stages: layout.circuit.capture_plan()?.stages,
-        stages: layout
-            .circuit
-            .capture_plan_for_groups(selection.as_ref())?
-            .stages,
-        substrate,
+        original_stages: traversal.original_stages(),
+        stages: traversal.stages(),
+        substrate: traversal.resident().installed().context("file stage driver requires a verified resident checkpoint")?,
         layout: &layout,
     };
-    ensure!(
-        !run.stages.is_empty(),
-        "no inhabited physical receiver groups: {missing:?}"
-    );
-    let mut archive = StageEvidenceArchive {
-        retained_groups: selection,
+    let archive = StageEvidenceArchive {
+        retained_groups: traversal.sparse_selection().cloned(),
         plan_sha256: layout.plan_sha256.clone(),
         checkpoint_config_sha256: layout
             .checkpoint
@@ -342,138 +417,25 @@ pub(super) fn run(
         histories: vec![],
         stages: vec![],
     };
-    let mut candidate = WireCartridgeManifestJson {
-        base_intermediate_size: layout.base_intermediate_size,
-        widened_slots: layout.widened_slots,
-        checkpoint_compatibility: Some(layout.checkpoint.compatibility.clone()),
-        ..Default::default()
+    let mut driver = FileStageDriver {
+        run,
+        completed: vec![],
+        archive,
     };
-    let mut completed = Vec::new();
-    let mut references = BTreeMap::new();
-    let by_index: BTreeMap<_, _> = run.stages.iter().map(|s| (s.stage_index, s)).collect();
-    let by_groups: BTreeMap<_, _> = run
-        .stages
-        .iter()
-        .map(|s| (&s.receiver_groups, s.stage_index))
-        .collect();
-    let batches = relational::batches(&layout, &run.stages, &retained)?;
-    for batch in batches {
-        let first = *batch.first().context("empty physical fit batch")?;
-        let predecessors = &by_index[&first].predecessor_groups;
-        let projected = project_stage_manifest(&candidate, &layout.allocation, predecessors)?;
-        let mut groups = BTreeSet::new();
-        for &index in &batch {
-            let stage = by_index[&index];
-            ensure!(
-                stage.predecessor_groups == *predecessors,
-                "joined fit has different physical ancestors"
-            );
-            let captured = run.forward(
-                stage,
-                StagePass::Predecessors,
-                predecessors,
-                projected.as_ref(),
-                &completed,
-                None,
-            )?;
-            let predecessor = ArchivedStagePass::record(
-                stage,
-                &layout.allocation,
-                &captured.registry,
-                &captured.replay,
-                &mut archive.histories,
-                &work,
-            )?;
-            archive.stages.push(ArchivedStage {
-                receiver_groups: stage.receiver_groups.clone(),
-                predecessor,
-                deployed: None,
-            });
-            groups.extend(stage.receiver_groups.iter().copied());
-            references.insert(index,(captured.replay,captured.registry.calibration_operands()));
-        }
-        archive
-            .stages
-            .sort_by_key(|s| by_groups[&s.receiver_groups]);
-        relational::observe(&run, &batch, projected.as_ref(), &completed, &mut archive)?;
-        let dir = work.join(format!("fit-{first}"));
-        std::fs::create_dir(&dir)?;
-        let prepared = run.prepare(
-            CompilationMode::WindTunnelRapid,
-            &dir,
-            &archive,
-            Some(&groups),
-        )?;
-        let numerics = run.fit_files(&prepared, &dir)?;
-        let native = super::realize_native(input, &prepared, Some(&installed))?;
-        let realized = realize_fitted_coefficients(
-            &prepared,
-            files(&numerics),
-            Some(&installed),
-            native.as_ref(),
-        )?;
-        let subset = project_stage_manifest(&realized.manifest, &layout.allocation, &groups)?
-            .context("fitted stage produced empty projection")?;
-        append_candidate(&mut candidate, subset)?;
-        completed.push((prepared, realized));
-    }
-    for (ordinal, stage) in run.stages.iter().enumerate() {
-        let groups = references[&stage.stage_index].0
-            .visible_groups(stage, &layout.allocation)
-            .intersection(&retained)
-            .copied()
-            .collect();
-        if groups != stage.predecessor_groups {
-            let projected = project_stage_manifest(&candidate, &layout.allocation, &groups)?;
-            let measured = run.forward(
-                stage,
-                StagePass::Deployed,
-                &groups,
-                projected.as_ref(),
-                &completed,
-                Some(&references[&stage.stage_index].1),
-            )?;
-            archive.stages[ordinal].deployed = Some(ArchivedStagePass::record(
-                stage,
-                &layout.allocation,
-                &measured.registry,
-                &measured.replay,
-                &mut archive.histories,
-                &work,
-            )?);
-        }
-    }
-    archive.measure(
-        &layout.circuit,
-        &layout.allocation,
-        &candidate,
-        &work,
-        &archive.plan_sha256,
-        &archive.checkpoint_config_sha256,
-    )?;
+    let (_, report) = traversal.execute(&mut driver)?;
+    let FileStageDriver { run, archive, .. } = driver;
     write_json(&work.join("stage-evidence.json"), &archive)?;
     let final_dir = work.join("final");
     std::fs::create_dir(&final_dir)?;
     let prepared = run.prepare(mode, &final_dir, &archive, None)?;
     let numerical = run.fit_files(&prepared, &final_dir)?;
     let native = super::realize_native(input, &prepared, Some(&installed))?;
-    // Rebuilt coefficients must be byte-identical to the installed fits, even for groups with no later reader.
-    let expected = realize_fitted_coefficients(
-        &prepared,
-        files(&numerical),
-        Some(&installed),
-        native.as_ref(),
-    )?;
-    ensure!(
-        expected.manifest.physical_executable_sha256()?
-            == candidate.physical_executable_sha256()?,
-        "final fit coefficients differ from the actual frozen interventions"
-    );
     let manifest = publish_fit(
         args.bind_origin(prepared)?,
         files(&numerical),
         Some(&installed),
         native.as_ref(),
+        Some(&report),
         out,
     )?;
     args.report(&manifest)
