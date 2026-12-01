@@ -1,0 +1,119 @@
+"""Join native room actions to accepted checkpoint spans and publish pending review packets."""
+import hashlib
+import json
+from collections import Counter
+from pathlib import Path
+import sys
+import struct
+
+
+TAGS = {"probe": "sql", "read": "sql", "write": "sql", "ask": "to_user", "abstain": "to_user", "result": "result"}
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def action_span(action):
+    mode = action["mode"]
+    if mode in ("probe", "read", "write"):
+        body = action["sql"]
+        require(body.endswith(";"), f"missing {mode} SQL terminator")
+    elif mode == "result":
+        head = {"return_empty": "empty", "last_read_cursor": "rows"}[action["row_source"]]
+        body = "RETURN " + head + "\nSummary: " + action["payload"]["summary"]
+    else:
+        body = action["question" if mode == "ask" else "reason"]
+    return mode, body + "\n</" + TAGS[mode] + ">"
+
+
+def verify_spans(report, root, channel):
+    from checkpoint import Checkpoint
+    import os
+    checkpoint = Checkpoint(os.environ.get("PORTIA_PUBLIC_TOKENIZER", "Qwen/Qwen3.5-0.8B-Base"))
+    expected = Counter(action_span(t["action"]) for e in report["episodes"] for n in e["nodes"] for t in n["turns"])
+    seen, by_mode = Counter(), Counter()
+    mask_chains = {}
+    tokens = 0
+    for file in sorted((root / channel / "spans").glob("*.jsonl")):
+        for line in file.read_text().splitlines():
+            receipt = json.loads(line)
+            mode, span, ids = receipt["mode"].lower(), receipt["span"], receipt["token_ids"]
+            grammar = root / channel / "grammars" / (receipt["grammar_sha256"] + ".json")
+            require(receipt["accepting"] and sha(grammar) == receipt["grammar_sha256"], "unsealed live matcher")
+            require(receipt["effective_tokenizer_sha256"] == checkpoint.sha256 and
+                    receipt["effective_vocab_size"] == checkpoint.width, "checkpoint identity mismatch")
+            require(ids and checkpoint.decode(ids) == span and
+                    receipt["token_masks_sha256"] != hashlib.sha256(b"").hexdigest(), "incomplete admitted token span")
+            key = (receipt["grammar_sha256"], tuple(ids))
+            if key not in mask_chains:
+                matcher = checkpoint.cache.acquire_matcher(load(grammar))
+                require(matcher is not None, "missing bound payload grammar")
+                chain = hashlib.sha256()
+                for offset, tid in enumerate(ids):
+                    mask = matcher.compute_bitmask()
+                    require(mask[tid // 8] & (1 << (tid % 8)), f"denied {channel} {mode} token {offset}: {tid}")
+                    chain.update(struct.pack("<I", tid))
+                    chain.update(hashlib.sha256(mask).digest())
+                    require(matcher.consume_token(tid) and not matcher.is_error(), matcher.get_error())
+                require(matcher.is_accepting(), f"incomplete replayed {mode} payload")
+                mask_chains[key] = chain.hexdigest()
+            require(mask_chains[key] == receipt["token_masks_sha256"], "live and replayed matcher masks differ")
+            seen[(mode, span)] += 1
+            by_mode[mode] += 1
+            tokens += len(ids)
+    require(expected == seen, f"{channel} missing/excess executed spans: {expected - seen}, {seen - expected}")
+    return {"modes": by_mode, "payload_spans": sum(seen.values()), "tokens": tokens,
+            "effective_tokenizer_sha256": checkpoint.sha256}
+
+
+def publish_review_queue(root):
+    packet = root / "review"
+    packet.mkdir(exist_ok=True)
+    lines = ["# Independent English SQL operator review", ""]
+    for channel in ("colleague", "subagent"):
+        live = root / f"live-{channel}.json"
+        graded = root / f"graded-{channel}.json"
+        native = load(live)
+        conformance = verify_spans(native, root, channel)
+        require(set(conformance["modes"]) == set(TAGS), f"{channel} lacks a required mode: {conformance}")
+        report = load(graded)
+        bank = report["bank_content_sha256"]
+        require(bank == native["bank_content_sha256"], "offline bank identity changed")
+        (root / f"conformance-{channel}.json").write_text(json.dumps(conformance, indent=2) + "\n")
+        lines.extend([f"## {channel}", "", f"Bank content SHA-256 `{bank}`.",
+                      f"Live report SHA-256 `{sha(live)}`. Offline report SHA-256 `{sha(graded)}`.", ""])
+        for episode in report["episodes"]:
+            for room in episode["nodes"]:
+                if room["verdict"] != "needs_review":
+                    continue
+                items = []
+                for review in room.get("spec_reviews", []):
+                    if review["decision"] == "needs_review" and review["basis"].get("before_reply"):
+                        items.append(("ask", review["evidence_digest"], {"evidence": review["evidence"], "basis": review["basis"]}))
+                rubric = room.get("prose_rubric") or {}
+                if rubric.get("pending_bounded_evidence") is not None:
+                    items.append(("bounded_answer", rubric["evidence_digest"], rubric["pending_bounded_evidence"]))
+                require(items, f"unresolved {room['tree_id']}/{room['node_id']} has no native evidence packet")
+                for kind, digest, evidence in items:
+                    filename = f"{channel}-e{episode['episode_index']:02d}-n{room['node_id']}-{kind}.json"
+                    item = {"kind": kind, "bank_content_sha256": bank, "tree_id": room["tree_id"],
+                            "node_id": room["node_id"], "evidence_digest": digest,
+                            "channel": channel, "native_review_input": evidence}
+                    (packet / filename).write_text(json.dumps(item, ensure_ascii=False, indent=2) + "\n")
+                    lines.append(f"- [{room['tree_id']}, node {room['node_id']}, {kind}](review/{filename}) · `{digest}`")
+        lines.append("")
+    (root / "REVIEW_QUEUE.md").write_text("\n".join(lines))
+
+
+if __name__ == "__main__":
+    publish_review_queue(Path(sys.argv[1]))
