@@ -714,7 +714,10 @@ mod tests {
 
     #[test]
     fn read_receipts_use_the_live_psql_wire() {
-        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (7)").unwrap();
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (7)",
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         for (query, expected) in [("SELECT id FROM sample", 1), ("SELECT id FROM sample WHERE id=8", 0)] {
             let read = driver.execute_turn(Mode::Read, query, |_| unreachable!());
