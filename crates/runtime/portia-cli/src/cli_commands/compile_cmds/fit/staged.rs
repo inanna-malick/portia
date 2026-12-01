@@ -441,12 +441,11 @@ pub(super) fn run(
         "final fit coefficients differ from the actual frozen interventions"
     );
     let manifest = publish_fit(
-        prepared,
+        args.bind_origin(prepared)?,
         files(&numerical),
         Some(&installed),
         native.as_ref(),
         out,
     )?;
-    println!("{}", serde_json::to_string(&manifest.compilation)?);
-    Ok(())
+    args.report(&manifest)
 }

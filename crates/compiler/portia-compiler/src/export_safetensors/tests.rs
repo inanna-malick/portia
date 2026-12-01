@@ -624,27 +624,45 @@ fn fixture_with_measured_readouts(dir: &Path) -> portia_arch::wire::PinIntentSpe
     spec
 }
 
-fn stock_pin(action: &str, dir: &Path) {
-    use std::process::Command;
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
-    let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-    assert!(Command::new(python)
-        .arg("-I")
-        .arg(script)
-        .arg(action)
-        .arg(dir)
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .env("HF_HUB_OFFLINE", "1")
-        .status()
-        .unwrap()
-        .success());
+/// A single interpreter per tiny checkpoint fixture. Its inputs and outputs use
+/// the same stock HF loaders, fitter and stream validators as an operator run.
+pub(super) struct StockPin {
+    worker:std::process::Child,
+    input:Option<std::process::ChildStdin>,
+    output:std::io::BufReader<std::process::ChildStdout>,
+}
+impl StockPin {
+    fn start()->Self{
+        use std::process::{Command,Stdio};
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
+        let mut worker=Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(||"python3".into()))
+            .args(["-I","-u"]).arg(script).arg("resident")
+            .env("CUDA_VISIBLE_DEVICES","").env("HF_HUB_OFFLINE","1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let input=worker.stdin.take();
+        let output=std::io::BufReader::new(worker.stdout.take().unwrap());
+        Self{worker,input,output}
+    }
+    pub(super) fn action(&mut self,action:&str,paths:&[&Path]){
+        use std::io::{BufRead,Write};
+        let input=self.input.as_mut().unwrap();
+        serde_json::to_writer(&mut *input,&(action,paths)).unwrap();
+        writeln!(input).unwrap();
+        input.flush().unwrap();
+        let mut result=String::new();
+        self.output.read_line(&mut result).unwrap();
+        assert_eq!(result.trim(),"ok","stock fixture failed at {action}");
+    }
+}
+impl Drop for StockPin{
+    fn drop(&mut self){drop(self.input.take());let _=self.worker.wait();}
 }
 
 #[test]
 fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     let dir = tempfile::tempdir().unwrap();
-    let hf = |op: &str| stock_pin(op, dir.path());
+    let mut stock=StockPin::start();
+    let mut hf=|op:&str| stock.action(op,&[dir.path()]);
     hf("prepare_pin");
     let spec = fixture_with_measured_readouts(dir.path());
     let family = "custom/qwen3.5";
@@ -927,13 +945,20 @@ fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_con
     verify_transport_case("prepare_rail_spectral");
 }
 
+#[test]
+fn physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state() {
+    verify_transport_case("prepare_shutter");
+}
+
 fn verify_transport_case(prepare: &str) {
     use portia_arch::wire::{
         DarkReadoutClaim, OmegaDarkFrame, RailConsumerWitness, RailInitPolicy,
     };
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    stock_pin(prepare, dir);
+    let started=std::time::Instant::now();
+    let mut stock=StockPin::start();
+    stock.action(prepare,&[dir]);
     if prepare=="prepare_rail_spectral" {
         use portia_arch::wire::{CoactiveFrameOperand,RailFramePlan};
         let plan=RailFramePlan{baseline_checkpoint:"base".into(),rank:1,consumer_layers:vec![1],
@@ -942,7 +967,7 @@ fn verify_transport_case(prepare: &str) {
             max_word_projection:1e-5,max_reader_norm:2.,amplitude:1e-5,probe_count:32};
         let req=prepare_rail_frame(&plan,dir).unwrap();
         std::fs::write(dir.join("spectral_request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
-        stock_pin("propose",dir);
+        stock.action("propose",&[dir]);
         let proposal:serde_json::Value=serde_json::from_reader(std::fs::File::open(dir.join("proposal.json")).unwrap()).unwrap();
         assert!(proposal["max_bf16_word_projection"].as_f64().unwrap()<1e-5);
         std::fs::write(dir.join("frame.json"),serde_json::to_vec(&proposal["frame"]).unwrap()).unwrap();
@@ -997,7 +1022,7 @@ fn verify_transport_case(prepare: &str) {
         layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
     },dir).unwrap();
     std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
-    stock_pin("capture_rail", dir);
+    stock.action("capture_rail",&[dir]);
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
     // The downstream MLP applies its own norm after attention. The Delta input
@@ -1064,6 +1089,11 @@ fn verify_transport_case(prepare: &str) {
         assert!(format!("{err:#}").contains("guard"),"{err:#}");
     }
     let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
+    if prepare=="prepare_shutter" {
+        pin_intent::shutter_test::physical(dir,fitted,&original,&options,&mut stock);
+        eprintln!("whole shutter fixture cold elapsed before interpreter exit: {:.3}s",started.elapsed().as_secs_f64());
+        return;
+    }
     export(&fitted,"producer","semantic").unwrap();
     let fingerprint=verify_stage_forward(&dir.join("producer"),Some(&cart),Some(&dir.join("semantic"))).unwrap();
     assert_eq!(fingerprint.executable_sha256.as_deref(),Some(fitted.physical_executable_sha256().unwrap().as_str()));
@@ -1088,5 +1118,5 @@ fn verify_transport_case(prepare: &str) {
     };
     assert_eq!(tensor_digest(&dir.join("semantic")), tensor_digest(&dir.join("pinned")));
 
-    stock_pin("verify_pin", dir);
+    stock.action("verify_pin",&[dir]);
 }

@@ -113,7 +113,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
                        (&row.world_id, &row.pack, row.fold, row.role));
             assert!(!measured.spans.is_empty());
             assert!(measured.spans.iter().all(|s| !s.token_ids.is_empty()));
-            assert!(measured.spans.windows(2).all(|spans| spans[0].bank != spans[1].bank));
+            assert!(measured.spans.windows(2).all(|spans| (spans[0].requested_bank, spans[0].bank) != (spans[1].requested_bank, spans[1].bank)));
         }
     }
     assert!(raw_cap.get("activations").is_none());

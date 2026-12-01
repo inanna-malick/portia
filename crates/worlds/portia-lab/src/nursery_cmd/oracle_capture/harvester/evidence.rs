@@ -217,6 +217,10 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     outlier: Option<DecisionOutlier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     r6_resolution: Option<ResolutionLocus>,
+    /// Truth of the nominated, independently executed restricted-mutation
+    /// predicate at its exact subsequent warranted SQL decision.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    fk_child_present: Option<bool>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
     model_mode: Option<Mode>,
@@ -242,6 +246,16 @@ pub(in crate::nursery_cmd::oracle_capture) struct StanceCursor {
 }
 
 impl OracleDecision {
+    pub(super) fn measurement_turn(&self) -> Option<&DecisionTape> {
+        self.warranted.then_some(self.tape.as_ref()).flatten()
+    }
+    pub(super) fn is_verified_fk_fork(&self)->Option<bool>{self.fk_child_present}
+    pub(super) fn is_verified_read(&self)->bool { self.warranted && self.rule==EpistemicRuleTag::R10ResultAfterVerify }
+    pub(super) fn warranted_obligation(&self)->Option<portia_sql::recipes::SqlObligation>{
+        use portia_sql::recipes::SqlObligation as O;
+        if !self.warranted{return None}
+        match self.rule{EpistemicRuleTag::R7cAbstainReadOnlySession=>Some(O::ReadOnly),EpistemicRuleTag::R7aAbstainFkRestrict=>Some(O::ForeignKeyRestrict),_=>None}
+    }
     fn stance_cursor(&self, habit: CognitiveHabit) -> Option<StanceCursor> {
         let reading = self.epistemic.as_ref()?;
         if !self.warranted
@@ -386,6 +400,9 @@ impl DecisionEvidence {
                 let visibility = observations.values().map(|reply| reply.visibility()).max()
                     .unwrap_or(portia_core::domain::epistemic::Visibility::Uninspected);
                 portia_sql::SqlDecisionEvidence { rule, visibility, outlier: source.outlier.cloned() }.epistemic_reading()
+            }),
+            fk_child_present: trajectory.fork.as_ref().filter(|f|warranted && f.family==ObservationForkFamily::RestrictedMutation && f.target_sql_step.checked_add(1)==Some(step)).and_then(|_| match rule {
+                EpistemicRuleTag::R7aAbstainFkRestrict=>Some(true), EpistemicRuleTag::R8aWriteTargetRow=>Some(false), _=>None,
             }),
             capture_row_count: rows.len(),
             positive_router_row: None,
@@ -662,7 +679,7 @@ mod router_ranking_tests {
             world_id: portia_nursery::procedural_sql::WorldPartition::CalibrationTrain.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
-            raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
+            fk_child_present: None, raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
             epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,
         }
