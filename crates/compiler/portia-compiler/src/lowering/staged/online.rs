@@ -351,7 +351,7 @@ fn source_rows(
             if !wanted {
                 continue;
             }
-            let Some(id) = *index else { return Ok(None) };
+            let Some(id) = index else { return Ok(None) };
             let origin = evidence
                 .physical_histories
                 .tapes
