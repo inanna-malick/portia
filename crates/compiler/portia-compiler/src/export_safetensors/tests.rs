@@ -436,8 +436,10 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
 }
 
 pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
-    use portia_arch::wire::{PinIntentPort, PinIntentSlot, PinIntentSpec};
-    let port = |_event, bindings: &[(&str, u32)]| PinIntentPort {
+    use portia_arch::wire::{
+        PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy,
+    };
+    let port = |_event, bindings: &[(&str, u32)]| PulseDriver::Layer0Lexical {
         tokens: bindings
             .iter()
             .map(|&(piece, id)| (piece.to_owned(), id))
@@ -449,19 +451,20 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
     b[9] = -0.25;
     PinIntentSpec {
         layer: portia_core::LayerIndex::new(0),
+        rail_init: RailInitPolicy::DirectNative,
         span_close: port(4, &[("close", 3), ("cancel", 6)]),
         slots: vec![
             PinIntentSlot {
                 latch: port(0, &[("open_both", 0), ("open_a", 7)]),
                 discharge: port(1, &[("done_a", 1)]),
                 read: port(5, &[("read", 4)]),
-                readout: a,
+                readout: PinReadout::PhysicalVector { direction: a },
             },
             PinIntentSlot {
                 latch: port(2, &[("open_both", 0), ("open_b", 8)]),
                 discharge: port(3, &[("done_b", 2)]),
                 read: port(5, &[("read", 4)]),
-                readout: b,
+                readout: PinReadout::PhysicalVector { direction: b },
             },
         ],
     }
@@ -545,9 +548,11 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     let directions: Vec<Vec<f32>> =
         serde_json::from_slice(&std::fs::read(dir.path().join("readout.json")).unwrap()).unwrap();
     for (slot, direction) in spec.slots.iter_mut().zip(directions) {
-        slot.readout = direction;
+        slot.readout = portia_arch::wire::PinReadout::PhysicalVector { direction };
     }
-    spec.slots[1].read.tokens = BTreeMap::from([("read_b".to_string(), 9)]);
+    spec.slots[1].read = portia_arch::wire::PulseDriver::Layer0Lexical {
+        tokens: BTreeMap::from([("read_b".to_string(), 9)]),
+    };
 
     let family = "custom/qwen3.5";
     let base = dir.path().join("base");
@@ -585,10 +590,9 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     assert!(!refused.exists());
 
     let mut wrong = manifest.clone();
-    wrong.pin_intents[0].slots[0]
-        .latch
-        .tokens
-        .insert("open_both".into(), 15);
+    wrong.pin_intents[0].slots[0].latch = portia_arch::wire::PulseDriver::Layer0Lexical {
+        tokens: BTreeMap::from([("open_both".into(), 15)]),
+    };
     let reject = |cart: &WireCartridgeManifestJson, name: &str, reason: &str| {
         std::fs::write(&path, serde_json::to_vec(cart).unwrap()).unwrap();
         let output = dir.path().join(name);

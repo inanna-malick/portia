@@ -510,9 +510,8 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             }
         }
         for spec in &self.pin_intents {
-            let width = *inferred_d
-                .get_or_insert_with(|| spec.slots.first().map_or(0, |slot| slot.readout.len()));
-            spec.validate(width)?;
+            if inferred_d.is_none(){inferred_d=spec.physical_width();}
+            spec.validate(inferred_d.unwrap_or_default())?;
         }
         let mut seen_vocab_ids = BTreeSet::new();
         for vp in &self.vocab_patches {
