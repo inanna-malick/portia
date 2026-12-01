@@ -8,6 +8,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+from mech_interp.circuit_gpu_fitter.stage_forward import _projected_resolver
 from mech_interp.circuit_gpu_fitter.stage_forward.mount import checked_exported_stage_mount, checked_stage_mount
 from mech_interp.model_hooks import CartridgeBankMounter
 from worker_common.banks import copy_qwen_mlp_slot_entries
@@ -51,6 +52,15 @@ def manifest():
 
 
 class StageMount(unittest.TestCase):
+    def test_empty_projected_bank_routes_to_stock(self):
+        plan = {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
+                "declared_base_passthrough_banks": ["Base", "OrientTrunk"]}
+        cart = {"banks": {"ThinkingStance": {"1": []}, "OrientTrunk": {}}}
+        for routing in (None, plan):
+            resolve = _projected_resolver(cart, routing)
+            self.assertEqual(resolve("ThinkingStance"), "Base")
+            self.assertEqual(resolve("OrientTrunk"), "Base")
+
     def test_every_bank_and_noncontiguous_native_slots_read_back_and_restore(self):
         model = model_at(3)
         cart = manifest()
