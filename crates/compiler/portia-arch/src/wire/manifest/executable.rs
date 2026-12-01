@@ -51,6 +51,68 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         Ok(format!("{:x}", hash.finalize()))
     }
 
+    pub(crate) fn verify_headwind_targets(&self) -> Result<(), V2CompilerError> {
+        use crate::wire::HeadwindTarget;
+        use portia_core::{provenance::is_valid_sha256_hex, MountPolicy, WireBankKey};
+        let Some(receipt) = &self.bisimulation_receipt else { return Ok(()) };
+        let invalid = |msg: &str| V2CompilerError::WireIntegrity(msg.into());
+        let mut native_layers = BTreeSet::new();
+        let mut intervals: BTreeSet<_> = receipt.margin_assists.iter()
+            .map(|a| (a.bank, a.layer, a.slot_lo)).collect();
+        let mut replay_groups = BTreeSet::new();
+        for audit in &receipt.headwind_audits {
+            if audit.channels.iter().any(|&c| c >= self.base_intermediate_size) {
+                return Err(invalid("headwind channel lies outside the native MLP"));
+            }
+            match audit.target {
+                HeadwindTarget::NativeProjection => {
+                    if !native_layers.insert(audit.layer) || !self.native_slot_replacements.iter().any(|edit|
+                        edit.layer_index == audit.layer && edit.slot_indices == audit.channels
+                            && is_valid_sha256_hex(&edit.expected_base_triplet_sha256)) {
+                        return Err(invalid("headwind requires its unique measured native layer replacement"));
+                    }
+                }
+                HeadwindTarget::Conditional { mount, slot_lo } => {
+                    let bank = match mount {
+                        MountPolicy::PermanentStatic => None,
+                        MountPolicy::DynamicBank(bank) => Some(WireBankKey(bank)),
+                    };
+                    let layers = match bank {
+                        None => Some(&self.permanent_static),
+                        Some(key) => self.banks.get(&key),
+                    };
+                    let lo = slot_lo.get();
+                    let hi = lo.checked_add(2).ok_or_else(|| invalid("conditional headwind pair overflows"))?;
+                    let mut matches = layers.into_iter().flatten()
+                        .filter(|(coord, _)| coord.as_layer_index().is_some_and(|l| l.get() == audit.layer))
+                        .flat_map(|(_, entries)| entries.iter())
+                        .filter(|entry| entry.slot_lo == lo && entry.slot_hi == hi);
+                    if matches.next().is_none() || matches.next().is_some() || !intervals.insert((bank, audit.layer, lo)) {
+                        return Err(invalid("conditional headwind requires its own two-slot entry in its measured mount and layer"));
+                    }
+                    if self.compilation.is_some() && audit.replay.is_none() {
+                        return Err(invalid("compiled conditional headwind lacks a deployed stage replay"));
+                    }
+                }
+            }
+            if let Some(replay) = &audit.replay {
+                if !replay_groups.insert(replay.group_id) || [
+                    &replay.native_executable_sha256, &replay.native_evidence_sha256, &replay.deployed_inputs_sha256,
+                ].iter().any(|s| !is_valid_sha256_hex(s)) {
+                    return Err(invalid("invalid conditional headwind replay binding"));
+                }
+                if let Some(compilation) = &self.compilation {
+                    let measured = compilation.interference.as_ref().and_then(|report|
+                        report.stages.iter().find(|s| s.receiver_groups.contains(&replay.group_id)));
+                    if measured.is_none_or(|s| s.deployed_inputs_sha256 != replay.deployed_inputs_sha256) {
+                        return Err(invalid("headwind replay differs from its deployed stage inputs"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Finalize newly measured receipts once; previously certified bytes must still match.
     pub fn seal_physical_executable(&mut self) -> Result<(), V2CompilerError> {
         if !self.has_physical_audit() {

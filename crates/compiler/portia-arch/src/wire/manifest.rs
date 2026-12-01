@@ -279,6 +279,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
 
 
         self.verify_physical_executable()?;
+        self.verify_headwind_targets()?;
         self.verify_dynamic_bank_release()?;
         if let Some(receipt) = &self.placement_profile {
             receipt.validate().map_err(V2CompilerError::WireIntegrity)?;
@@ -485,35 +486,12 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             }
             if receipt.residual_source == super::ResidualSource::PhysicalStanceAudit
                 && (audited.len() != total_slot_entries
-                    || receipt.headwind_audits.iter().any(|a| !a.native_projection)
+                    || receipt.headwind_audits.iter().any(|a| a.target != crate::wire::HeadwindTarget::NativeProjection)
                     || receipt.headwind_audits.len() != self.native_slot_replacements.len())
             {
                 return Err(V2CompilerError::WireIntegrity(
                     "physical stance receipt leaves executable edits unverified".into(),
                 ));
-            }
-            let mut seen_headwind = BTreeSet::new();
-            for audit in &receipt.headwind_audits {
-                if !seen_headwind.insert(audit.layer) {
-                    return Err(V2CompilerError::WireIntegrity(
-                        "duplicate headwind collateral audit on one physical layer".into(),
-                    ));
-                }
-                if audit.native_projection
-                    && !self.native_slot_replacements.iter().any(|native| {
-                        native.layer_index == audit.layer
-                            && native.slot_indices == audit.channels
-                            && native.expected_base_triplet_sha256.len() == 64
-                            && native
-                                .expected_base_triplet_sha256
-                                .bytes()
-                                .all(|b| b.is_ascii_hexdigit())
-                    })
-                {
-                    return Err(V2CompilerError::WireIntegrity(
-                        "headwind receipt lacks its native replacement".into(),
-                    ));
-                }
             }
         }
         super::PinIntentSpec::slots_by_id(&self.pin_intents)?;
