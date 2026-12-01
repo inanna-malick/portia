@@ -11,6 +11,21 @@ mod signed_wire;
 #[test]
 #[ignore = "writes the operator test bank at PORTIA_POSTTHINK_SMOKE_BANK"]
 fn write_two_room_postthink_smoke_bank() -> anyhow::Result<()> {
+    write_postthink_smoke_bank(None)
+}
+
+/// Public SQL histories from the same task family on independent fit and guard seed worlds.
+#[test]
+#[ignore = "writes the operator test bank at PORTIA_POSTTHINK_SMOKE_BANK"]
+fn write_two_dispatch_root_postthink_bank() -> anyhow::Result<()> {
+    write_postthink_smoke_bank(Some(
+        portia_nursery::procedural_sql::ArcTemplate::DispatchWatermark,
+    ))
+}
+
+fn write_postthink_smoke_bank(
+    family: Option<portia_nursery::procedural_sql::ArcTemplate>,
+) -> anyhow::Result<()> {
     use crate::nursery_cmd::{
         build_calibration_scenario_bank, load_scenario_bank_json, save_verified_scenario_bank_json,
         DEFAULT_ORACLE_CAPTURE_SEED,
@@ -22,16 +37,40 @@ fn write_two_room_postthink_smoke_bank() -> anyhow::Result<()> {
         std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
             .context("PORTIA_POSTTHINK_SMOKE_BANK must name the output bank")?,
     );
-    let mut bank =
-        build_calibration_scenario_bank(None, 2, DEFAULT_ORACLE_CAPTURE_SEED, None, 1, false)?;
+    let world_count = family.map_or(2, |_| {
+        portia_nursery::procedural_sql::ArcTemplate::REPORTED.len() + 1
+    });
+    let mut bank = build_calibration_scenario_bank(
+        None,
+        world_count,
+        // Two independent four-table dispatch catalogs fit in one DESCRIBE each.
+        // This seed was selected from catalog cardinality before forwarding any checkpoint.
+        if family.is_some() {
+            7
+        } else {
+            DEFAULT_ORACLE_CAPTURE_SEED
+        },
+        None,
+        1,
+        false,
+    )?;
     // Counterfactual trees of the same procedural world share its seed.
     let mut seeds = BTreeSet::new();
-    bank.trees.retain(|tree| seeds.insert(tree.world.seed()));
+    bank.trees.retain(|tree| {
+        family.is_none_or(|arc| tree.world.operational().story_arc() == arc)
+            && seeds.insert(tree.world.seed())
+    });
     anyhow::ensure!(
         bank.trees.len() == 2,
         "expected two independent calibration worlds"
     );
     for tree in &mut bank.trees {
+        if family.is_some() {
+            anyhow::ensure!(
+                tree.world.table_count() == 4,
+                "expected one four-table DESCRIBE"
+            );
+        }
         let root = tree.nodes.first().context("calibration tree has no root")?;
         anyhow::ensure!(
             root.node_id() == 0 && root.depth() == 0 && root.parent_node_id().is_none(),

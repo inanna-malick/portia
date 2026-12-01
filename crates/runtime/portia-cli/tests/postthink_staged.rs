@@ -68,14 +68,13 @@ fn write_plan(capture: &Path, dir: &Path) -> Result<(PathBuf, CaptureHistory)> {
     );
     let rule = "R1_probe_catalog_initial";
     let source_evidence = &source.fit_evidence;
-    let labels = source_evidence
-        .stages
-        .get(rule)
+    let (source_key, labels) = source_evidence
+        .sql_stage(rule)?
         .context("missing captured R1 duty")?;
     let origins = source_evidence
         .physical_histories
         .rows
-        .get(rule)
+        .get(source_key)
         .context("missing captured R1 histories")?;
     ensure!(
         labels.len() == origins.len(),
@@ -424,7 +423,10 @@ fn verify_unmodified_recipe(
         )
         .context("missing measured READ rows")?;
     let source = portia_sql::recipes::read_sql_capture(source)?;
-    let labels = &source.fit_evidence.stages[rule];
+    let (_, labels) = source
+        .fit_evidence
+        .sql_stage(rule)?
+        .context("missing regular READ source")?;
     let index = |k: &str, i: usize| -> Result<usize> {
         Ok(read["selectors"]
             .get(k)
@@ -453,6 +455,81 @@ fn verify_unmodified_recipe(
             )),
         "ordinary refusal did not name both original source cursors: {error}"
     );
+    Ok(())
+}
+
+fn harvest_sql_roots(
+    repo: &Path,
+    cli: &Path,
+    checkpoint: &Path,
+    capture: &Path,
+    bank_writer: &str,
+) -> Result<()> {
+    let scripts = repo.join("scripts");
+    let py = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+    let lab = std::env::var_os("PORTIA_LAB_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cli.with_file_name("portia-lab"));
+    if !lab.is_file() {
+        let mut build = Command::new("cargo");
+        build
+            .current_dir(repo)
+            .args(["build", "-p", "portia-lab", "--jobs", "2"]);
+        command(build)?;
+    }
+    let bank = capture.with_extension("rooms.json");
+    let mut generate = Command::new("cargo");
+    generate
+        .current_dir(repo)
+        .env("PORTIA_POSTTHINK_SMOKE_BANK", &bank)
+        .args([
+            "test",
+            "-p",
+            "portia-lab",
+            "--jobs",
+            "2",
+            "--lib",
+            "--",
+            "--ignored",
+            "--exact",
+            &format!("nursery_cmd::tests::oracle_capture_tests::{bank_writer}"),
+        ]);
+    command(generate)?;
+    let worker = format!(
+        "{} {} --model-path {} --model-family Qwen/Qwen3.5-0.8B --cartridge-json none",
+        portia_cli::worker::posix_shell_quote(&py.to_string_lossy()),
+        portia_cli::worker::posix_shell_quote(
+            &scripts
+                .join("portia_qwen_stdio_worker.py")
+                .to_string_lossy()
+        ),
+        portia_cli::worker::posix_shell_quote(&checkpoint.to_string_lossy())
+    );
+    let mut cmd = Command::new(lab);
+    cmd.current_dir(repo)
+        .args(["nursery", "--app", "sql", "--model"])
+        .arg(checkpoint)
+        .arg("--load-bank-json")
+        .arg(&bank)
+        .args([
+            "--synth-user",
+            "deterministic",
+            "--model-family",
+            "Qwen/Qwen3.5-0.8B",
+            "--cartridge",
+            "none",
+            "--episodes",
+            "2",
+            "--target-layer",
+            "1",
+            "--jobs",
+            "1",
+            "--worker-cmd",
+        ])
+        .arg(worker)
+        .arg("--oracle-capture-out")
+        .arg(capture);
+    command(cmd)?;
     Ok(())
 }
 
@@ -495,69 +572,13 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("sql-capture.json"));
     if !capture.exists() {
-        let lab = std::env::var_os("PORTIA_LAB_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cli.with_file_name("portia-lab"));
-        if !lab.is_file() {
-            let mut build = Command::new("cargo");
-            build
-                .current_dir(&repo)
-                .args(["build", "-p", "portia-lab", "--jobs", "2"]);
-            command(build)?;
-        }
-        let bank = dir.join("two-rooms.json");
-        let mut generate = Command::new("cargo");
-        generate
-            .current_dir(&repo)
-            .env("PORTIA_POSTTHINK_SMOKE_BANK", &bank)
-            .args([
-                "test",
-                "-p",
-                "portia-lab",
-                "--jobs",
-                "2",
-                "--lib",
-                "--",
-                "--ignored",
-                "--exact",
-                "nursery_cmd::tests::oracle_capture_tests::write_two_room_postthink_smoke_bank",
-            ]);
-        command(generate)?;
-        let worker = format!(
-            "{} {} --model-path {} --model-family Qwen/Qwen3.5-0.8B --cartridge-json none",
-            portia_cli::worker::posix_shell_quote(&py.to_string_lossy()),
-            portia_cli::worker::posix_shell_quote(
-                &scripts
-                    .join("portia_qwen_stdio_worker.py")
-                    .to_string_lossy()
-            ),
-            portia_cli::worker::posix_shell_quote(&checkpoint.to_string_lossy())
-        );
-        let mut cmd = Command::new(lab);
-        cmd.current_dir(&repo)
-            .args(["nursery", "--app", "sql", "--model"])
-            .arg(&checkpoint)
-            .arg("--load-bank-json")
-            .arg(&bank)
-            .args([
-                "--synth-user",
-                "deterministic",
-                "--model-family",
-                "Qwen/Qwen3.5-0.8B",
-                "--cartridge",
-                "none",
-                "--episodes",
-                "2",
-                "--target-layer",
-                "1",
-                "--jobs",
-                "1",
-                "--worker-cmd",
-            ])
-            .arg(worker)
-            .arg("--oracle-capture-out")
-            .arg(&capture);
-        command(cmd)?;
+        harvest_sql_roots(
+            &repo,
+            cli,
+            &checkpoint,
+            &capture,
+            "write_two_room_postthink_smoke_bank",
+        )?;
     }
     verify_unmodified_recipe(cli, &capture, &checkpoint, &dir)?;
     let (input, history) = write_plan(&capture, &dir)?;
@@ -674,5 +695,185 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
         dir.join("verified-runtime-mount.json"),
         serde_json::to_vec(&mount)?,
     )?;
+    Ok(())
+}
+
+/// Pass the actual SQL capture straight back to the public compiler. The tied BF16
+/// checkpoint has no stock mode preference; its GQA transports ordinary SQL verbs.
+#[test]
+fn unmodified_postthink_sql_harvest_exports_and_loads_fitted_router() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir()?;
+    let dir = std::env::var_os("PORTIA_POSTTHINK_SQL_POSITIVE_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp.path().into());
+    fs::create_dir_all(&dir)?;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()?;
+    let scripts = repo.join("scripts");
+    let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
+    let python = || {
+        let mut cmd =
+            Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
+        cmd.env("PYTHONPATH", &scripts)
+            .env("PORTIA_CLI_BIN", cli)
+            .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"));
+        cmd
+    };
+    let checkpoint = dir.join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
+    let mut generate = python();
+    generate
+        .arg("--write-checkpoint")
+        .arg(&checkpoint)
+        .arg("--separable-router");
+    command(generate)?;
+    ensure!(json_file(&checkpoint.join("config.json"))?["tie_word_embeddings"] == true);
+    let capture = dir.join("sql-capture.json");
+    harvest_sql_roots(
+        &repo,
+        cli,
+        &checkpoint,
+        &capture,
+        "write_two_dispatch_root_postthink_bank",
+    )?;
+    let candidate = dir.join("sql-cartridge.json");
+    command(rapid(cli, &capture, &checkpoint, &candidate))?;
+    let manifest = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(&candidate)?)?;
+    let compilation = manifest
+        .compilation
+        .as_ref()
+        .context("missing normal SQL fit receipt")?;
+    ensure!(compilation.mode == CompilationMode::WindTunnelRapid);
+    let source = portia_sql::recipes::read_sql_capture(&capture)?;
+    let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(
+        source
+            .lowered_circuit_plan
+            .as_ref()
+            .context("missing original harvest recipe")?
+            .get(),
+    )?;
+    ensure!(
+        compilation.plan_sha256
+            == format!("{:x}", Sha256::digest(serde_json::to_vec(plan.lowered())?))
+    );
+    let run = fs::read_dir(dir.join("sql-cartridge.json.fit"))?
+        .next()
+        .context("missing SQL fit transaction")??
+        .path();
+    let result = compilation
+        .interference
+        .as_ref()
+        .context("missing physical replay of fitted groups")?;
+    ensure!(!result.stages.is_empty() && !result.omitted_groups.is_empty());
+    for stage in &result.stages {
+        let base = run.join(format!("fit-{}", stage.stage_index));
+        ensure!(
+            json_file(&base.join("fit-request.json"))?["source_sha256"]
+                == format!("{:x}", Sha256::digest(fs::read(&capture)?))
+        );
+        ensure!(base.join("fit-response.json").is_file());
+        for pass in ["predecessors", "deployed"] {
+            ensure!(run
+                .join(format!("stage-{}-{pass}/response.json", stage.stage_index))
+                .is_file());
+        }
+    }
+    for rule in [
+        "R1_probe_catalog_initial",
+        "R2a_probe_after_catalog",
+        "R3a_read_after_pragma",
+        "R4_result_readonly_answer",
+    ] {
+        let (name, _) = source
+            .fit_evidence
+            .sql_stage(rule)?
+            .with_context(|| format!("missing SQL source for {rule}"))?;
+        let disposition = compilation
+            .stages
+            .get(name)
+            .with_context(|| format!("missing receipt for {name}"))?;
+        let portia_compiler::wire::fitting::FitDisposition::Fitted { worlds } = disposition else {
+            anyhow::bail!("ordinary rule {name} was not fitted");
+        };
+        ensure!(
+            worlds.fit.len() == 1
+                && worlds.guard.len() == 1
+                && worlds.fit.is_disjoint(&worlds.guard)
+        );
+    }
+    let release = manifest
+        .bank_release
+        .as_ref()
+        .context("missing dynamic bank publication")?;
+    ensure!(release.resolve(CartridgeBank::OrientTrunk)? == CartridgeBank::OrientTrunk);
+    let key = "R1_probe_catalog_initial";
+    let evidence = &source.fit_evidence;
+    let (key, labels) = evidence.sql_stage(key)?.context("missing R1 SQL router")?;
+    let guard = labels
+        .iter()
+        .zip(&evidence.physical_histories.rows[key])
+        .filter(|(r, _)| r.role == EvidenceRole::Positive && r.fold == EvidenceFold::Guard)
+        .find_map(|(_, id)| id.and_then(|i| evidence.physical_histories.tapes.get(i)))
+        .context("missing original held-out SQL router cursor")?;
+    let history = dir.join("guard-router.json");
+    fs::write(&history, serde_json::to_vec(guard)?)?;
+    let token = json_file(&checkpoint.join("stage_fixture.json"))?["token_ids"][" PROBE]"][0]
+        .as_u64()
+        .context("missing PROBE token")?;
+    let export = dir.join("router-hf");
+    let mut cmd = Command::new(cli);
+    cmd.args(["export-safetensors", "--checkpoint-dir"])
+        .arg(&checkpoint)
+        .arg("--cartridge-json")
+        .arg(&candidate)
+        .arg("--out-dir")
+        .arg(&export)
+        .args(["--include-bank", "OrientTrunk", "--copy-unmodified-shards"]);
+    command(cmd)?;
+    let mut cmd = python();
+    cmd.arg("--verify-export")
+        .arg(&export)
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .arg("--history")
+        .arg(&history)
+        .arg("--cartridge")
+        .arg(&candidate)
+        .args(["--bank", "OrientTrunk", "--expected-token"])
+        .arg(token.to_string());
+    let hf: Value = serde_json::from_slice(&command(cmd)?)?;
+    ensure!(
+        hf["stock_mode_margin"] == 0.0
+            && hf["installed_mode_margin"]
+                .as_f64()
+                .is_some_and(|n| n > 0.0)
+    );
+    let mut cmd = python();
+    cmd.env("PORTIA_ALLOW_WIND_TUNNEL", "1")
+        .arg("--verify-history")
+        .arg(&history)
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .arg("--cartridge")
+        .arg(&candidate)
+        .args(["--bank", "OrientTrunk"]);
+    let mounted: Value = serde_json::from_slice(&command(cmd)?)?;
+    ensure!(mounted["verified_bank_release_sha256"] == release.replay_sha256);
+    fs::write(
+        dir.join("verified-router-export.json"),
+        serde_json::to_vec(&hf)?,
+    )?;
+    fs::write(
+        dir.join("verified-runtime-mount.json"),
+        serde_json::to_vec(&mounted)?,
+    )?;
+    eprintln!(
+        "original SQL: {} physical stages, {} omitted groups; guarded router margin {} -> {}",
+        result.stages.len(),
+        result.omitted_groups.len(),
+        hf["stock_mode_margin"],
+        hf["installed_mode_margin"]
+    );
     Ok(())
 }
