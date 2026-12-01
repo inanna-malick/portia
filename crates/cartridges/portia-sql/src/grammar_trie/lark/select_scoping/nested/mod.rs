@@ -221,5 +221,8 @@ fn emit_values(
     }
     let _ = writeln!(out, "nested_condition_{mask}: {}", conditions.join(" | "));
     let _ = writeln!(out, "{predicate}: K_NOT? nested_condition_{mask} ( BOOL_LOGIC_OP K_NOT? nested_condition_{mask} ){{0,4}}");
-    let _ = writeln!(out, "nested_tail_{mask}: ( K_WHERE {predicate} )? ( K_ORDER K_BY {field} SORT_DIR? )? subq_limit_opt");
+    let order_term = format!("nested_order_term_{mask}");
+    let _ = writeln!(out, "{order_term}: {field} SORT_DIR?");
+    let _ = writeln!(out, "nested_order_{mask}: K_ORDER K_BY {order_term} ( \",\" {order_term} ){{0,4}}");
+    let _ = writeln!(out, "nested_tail_{mask}: ( K_WHERE {predicate} )? nested_order_{mask}? subq_limit_opt");
 }

@@ -190,8 +190,11 @@ fn check_modified_reference_grammar(projection: DbProjectionOp, nodes: &[usize])
                 let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else {
                     anyhow::bail!("missing read grammar")
                 };
-                let grammar =
-                    GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark)))?;
+                let grammar = GrammarVerifier::with_limits(
+                    tokenizer.clone(),
+                    GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark)),
+                    lark_bpe_proptest::worker_parser_limits(),
+                )?;
                 let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
                 ensure!(verdict.is_accepted(), "{verdict:?}: {}", step.payload);
                 reads += 1;
