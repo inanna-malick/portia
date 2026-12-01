@@ -176,6 +176,7 @@ pub(super) fn record_native_origins(
                     .map(|s| intern(EvidenceRole::Negative, s))
                     .collect::<Result<_>>()?,
                 key_off: intern(EvidenceRole::Negative, pair.key_off)?,
+                key_background: intern(EvidenceRole::Background, pair.key_background)?,
                 query_off: intern(EvidenceRole::Negative, pair.query_off)?,
                 background: intern(EvidenceRole::Background, pair.background)?,
             };
@@ -237,7 +238,38 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
             .insert(leaf.scoped.clone(), origins);
     }
     let mut tensors = BTreeMap::new();
+    let protected:Vec<_>=["geometry.vocab_top_k_eigvecs","geometry.protected_sql_embeddings"].iter()
+        .filter_map(|k|geometry.get(*k)).flatten().collect();
     for operation in &program.kernels {
+        if matches!(operation.kernel, FitKernel::NopeRelationalBridge { .. }) {
+            if let Some(edges)=evidence.physical_histories.relational.get(&operation.key) {
+                use portia_compiler::cartridge_compile::gpu_fit::FitReceiver;
+                use portia_compiler::lowering::online::relational::labels;
+                let mut offsets=vec![0i64];
+                let mut rows=Vec::new();
+                let mut key_rows=Vec::new();
+                let mut query_rows=Vec::new();
+                for (i,e) in edges.iter().enumerate() {
+                    offsets.push(offsets.last().copied().unwrap().checked_add(i64::try_from(e.decoys.len())?).context("too many relational decoys")?);
+                    for (role,k,q) in [(EvidenceRole::Positive,e.key,e.query),(EvidenceRole::Negative,e.key_off,e.query_off),(EvidenceRole::Background,e.key_background,e.background)] {
+                        let h=&evidence.physical_histories.tapes[k];
+                        rows.push(labels(role,i,h));
+                        key_rows.push(Some(k));
+                        query_rows.push(Some(q));
+                    }
+                }
+                for r in &operation.receivers {
+                    let origins=match r{FitReceiver::Key{..}=>&key_rows, FitReceiver::Query{..}=>&query_rows,_=>anyhow::bail!("unexpected relational endpoint")};
+                    ensure!(evidence.stages.insert(r.leaf().into(),rows.clone()).is_none(),"conflicting independent relational supervision");
+                    evidence.physical_histories.rows.insert(r.leaf().into(),origins.clone());
+                }
+                evidence.stages.insert(operation.key.clone(),rows);
+                evidence.physical_histories.rows.insert(operation.key.clone(),query_rows);
+                tensors.insert(operation.inputs["decoy_offsets"].clone(),Tensor::integers(offsets));
+                tensors.insert(operation.inputs["forbidden"].clone(),Tensor::rows(&protected,plan.d_model)?);
+            }
+            continue;
+        }
         if !matches!(operation.kernel, FitKernel::LaminarTransport { .. }) {
             continue;
         }
@@ -291,14 +323,6 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
             });
             tapes.push(Some(index));
         }
-        let protected: Vec<_> = [
-            "geometry.vocab_top_k_eigvecs",
-            "geometry.protected_sql_embeddings",
-        ]
-        .iter()
-        .filter_map(|k| geometry.get(*k))
-        .flatten()
-        .collect();
         let inputs = &operation.inputs;
         tensors.insert(inputs["probe_ids"].clone(), Tensor::integers(ids));
         tensors.insert(inputs["probe_offsets"].clone(), Tensor::integers(offsets));

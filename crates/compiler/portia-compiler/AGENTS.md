@@ -95,3 +95,5 @@ A dynamic fit targeting an installed recurrent register pins its stock replay re
 The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its signed native input histories and residual readout. Its `precursor.rs` verifies the source transactions and complete allocated projection before the ordinary Qwen exporter installs a private checkpoint for staged capture.
 
 `gpu_fit/operations/guard.rs` replays co-mounted fitted rows at each held-out cursor. Its one-sided bounds use the worst signed write or OFF leak for each independent world. The order-statistic coverage assumes exchangeable new worlds.
+
+The staged forward planner in `lowering/staged/online/relational.rs` binds both ends of a joint attention fit to the same physical precursor, checkpoint and registered token histories. It checks the staged activation sidecar again during fit preparation.
