@@ -92,6 +92,11 @@ fn qwen_deflation_wire_roundtrip_and_zero_gamma_arm_gate() {
     };
     if let DeflatedSiblingsWireRequest::Qwen(ref qreq) = wire {
         reply.validate_against(qreq).unwrap();
+        for lane in 0..reply.qwen_siblings.len() {
+            let mut forged = reply.clone();
+            forged.qwen_siblings[lane].is_unperturbed_reference = lane != 0;
+            assert!(forged.validate_against(qreq).is_err());
+        }
     }
     let wire_reply = DeflatedSiblingsWireReply::Qwen(reply);
     let reply_json = serde_json::to_string(&wire_reply).unwrap();
@@ -131,6 +136,9 @@ fn supplied_sibling_cursors_require_the_emitted_lcp_suffix_and_sidecar_order() {
     let check = |wire: Value| serde_json::from_value::<QwenDeflatedSiblingsReply>(wire)
         .unwrap().validate_against(&req);
     check(reply.clone()).unwrap();
+    let mut forged_reference = reply.clone();
+    forged_reference["qwen_siblings"][0]["is_unperturbed_reference"] = json!(true);
+    assert!(check(forged_reference).is_err());
     for (pointer, forged) in [
         ("/qwen_siblings/0/lane_index", json!(1)),
         ("/pairwise_cursors/0/verdict", json!("diverged")),
