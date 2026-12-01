@@ -288,6 +288,55 @@ fn multi_operand_physical_projection_qwen_masks() {
 }
 
 #[test]
+fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+
+    let schemas: Vec<_> = ["shipments", "dispatches", "depots"]
+        .into_iter()
+        .map(|table| {
+            TableSchema::new(
+                table,
+                vec![col_pk("id", "INTEGER"), col_nn("weight", "NUMERIC")],
+            )
+        })
+        .collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    );
+    let physical = "FROM shipments JOIN dispatches ON shipments.id=dispatches.id";
+    let aliased = "FROM shipments AS s JOIN dispatches AS d ON s.id=d.id";
+    let suite = GrammarAuditSuite {
+        name: "joined_numeric_literals".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(grammar)),
+        must_accept: vec![
+            format!("SELECT shipments.weight*(.5e+2+dispatches.weight) {physical};"),
+            format!("SELECT s.weight {aliased} WHERE s.weight>=(5e-2) AND d.weight=(5.+s.weight);"),
+            format!("SELECT SUM(s.weight*(1e+2+d.weight)) {aliased};"),
+            format!("SELECT SUM(CASE WHEN shipments.weight>0 THEN shipments.weight ELSE dispatches.weight END*((1e-1+dispatches.weight))) {physical};"),
+            format!("SELECT SUM(dispatches.weight)+((1*SUM(shipments.weight))) {physical};"),
+            format!("SELECT shipments.weight+(dispatches.weight) {physical};"),
+            format!("SELECT shipments.weight+(ABS(dispatches.weight)) {physical};"),
+            format!("SELECT shipments.weight+((dispatches.weight)) {physical};"),
+            format!("SELECT shipments.weight*(-dispatches.weight) {physical};"),
+        ],
+        must_reject: vec![
+            format!("SELECT shipments.weight*(.5e+2+depots.weight) {physical};"),
+            format!("SELECT s.weight {aliased} WHERE d.weight=(5.+shipments.weight);"),
+            format!("SELECT shipments.weight*(1e+) {physical};"),
+            format!("SELECT shipments.weight+((*dispatches.weight)) {physical};"),
+        ],
+        max_step_micros_budget: 200_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&suite);
+}
+
+#[test]
 fn wide_physical_scopes_remain_binder_checked() {
     let schemas: Vec<_> = (0..7)
         .map(|n| TableSchema::new(format!("relation_{n}"), vec![col_pk("id", "INTEGER")]))
