@@ -133,6 +133,8 @@ pub struct RailConsumerWitness {
     pub amplitude: f32,
     pub consumer_prefixes: Vec<Vec<u32>>,
     pub source_files: std::collections::BTreeMap<String, String>,
+    pub baseline_files: std::collections::BTreeMap<String,String>,
+    pub request_sha256:String,
     pub capture_file: String,
     pub capture_sha256: String,
 }
@@ -167,4 +169,74 @@ mod tests {
         assert_eq!((qwen[0],qwen[255]),(0,248_076));
         assert!(qwen.windows(2).all(|w|w[0]<w[1]));
     }
+}
+
+/// Operator selects the physical precursor and context slice. Rust checks them
+/// and issues finite input cursors and the full output domain for the worker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailCapturePlan {
+    pub baseline_checkpoint: std::path::PathBuf,
+    pub producer_checkpoint: std::path::PathBuf,
+    pub layer: usize,
+    pub consumer_prefixes: Vec<Vec<u32>>,
+    pub frame: OmegaDarkFrame,
+    pub producer_slot_lo: usize,
+    pub probe_count: usize,
+    pub amplitude:f32,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RailCaptureRequest {
+    pub schema_version:&'static str,
+    pub baseline:super::deployment::InstalledSubstrate,
+    pub producer:super::deployment::InstalledSubstrate,
+    pub layer:usize,
+    pub effective_vocab:usize,
+    pub physical_vocab:usize,
+    pub hidden_size:usize,
+    pub guard_input_ids:Vec<u32>,
+    pub consumer_prefixes:Vec<Vec<u32>>,
+    pub frame:OmegaDarkFrame,
+    pub producer_slot_lo:usize,
+    pub probe_count:usize,
+    pub amplitude:f32,
+}
+
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum CoactiveFrameOperand {
+    Reader {tensor:String,index:usize,norm_tensor:String},
+    Writer {tensor:String,index:usize},
+}
+
+/// Caller declares the finite circuit and the allowed projection/gain bounds.
+/// Matrix dimensions and all checkpoint filenames are resolved by Rust.
+#[derive(Clone,Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RailFramePlan {
+    pub baseline_checkpoint:std::path::PathBuf,
+    pub rank:usize,
+    pub consumer_layers:Vec<usize>,
+    pub coactive_operands:Vec<CoactiveFrameOperand>,
+    pub max_word_projection:f32,
+    pub max_reader_norm:f32,
+    pub amplitude:f32,
+    pub probe_count:usize,
+}
+#[derive(Clone,Debug,Serialize)]
+pub struct RailFrameRequest{
+    pub schema_version:&'static str,
+    pub baseline:super::deployment::InstalledSubstrate,
+    pub rank:usize,
+    pub hidden_size:usize,
+    pub physical_vocab:usize,
+    pub word_tensor:String,
+    pub final_norm_tensor:String,
+    pub consumer_norm_tensors:Vec<String>,
+    pub coactive_operands:Vec<CoactiveFrameOperand>,
+    pub max_word_projection:f32,
+    pub max_reader_norm:f32,
+    pub amplitude:f32,
+    pub probe_count:usize,
 }

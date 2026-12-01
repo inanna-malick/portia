@@ -462,6 +462,7 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
         span_close: port(4, &[("close", 3), ("cancel", 6)]),
         slots: vec![
             PinIntentSlot {
+                phase_roles:Default::default(),
                 id: fixture_clipboard_slot(1),
                 latch: port(0, &[("open_both", 0), ("open_a", 7)]),
                 discharge: port(1, &[("done_a", 1)]),
@@ -469,6 +470,7 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
                 readout: PinReadout::PhysicalVector { direction: a },
             },
             PinIntentSlot {
+                phase_roles:Default::default(),
                 id: fixture_clipboard_slot(2),
                 latch: port(2, &[("open_both", 0), ("open_b", 8)]),
                 discharge: port(3, &[("done_b", 2)]),
@@ -920,6 +922,11 @@ fn transported_token_zero_rail_rejects_observable_downstream_attention_reader() 
     verify_transport_case("prepare_rail_leaky");
 }
 
+#[test]
+fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_constraints() {
+    verify_transport_case("prepare_rail_spectral");
+}
+
 fn verify_transport_case(prepare: &str) {
     use portia_arch::wire::{
         DarkReadoutClaim, OmegaDarkFrame, RailConsumerWitness, RailInitPolicy,
@@ -927,6 +934,19 @@ fn verify_transport_case(prepare: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     stock_pin(prepare, dir);
+    if prepare=="prepare_rail_spectral" {
+        use portia_arch::wire::{CoactiveFrameOperand,RailFramePlan};
+        let plan=RailFramePlan{baseline_checkpoint:"base".into(),rank:1,consumer_layers:vec![1],
+            coactive_operands:vec![CoactiveFrameOperand::Reader{tensor:"model.layers.0.mlp.gate_proj.weight".into(),index:0,norm_tensor:"model.layers.0.post_attention_layernorm.weight".into()},
+                CoactiveFrameOperand::Writer{tensor:"model.layers.0.mlp.down_proj.weight".into(),index:0}],
+            max_word_projection:1e-5,max_reader_norm:2.,amplitude:1e-5,probe_count:32};
+        let req=prepare_rail_frame(&plan,dir).unwrap();
+        std::fs::write(dir.join("spectral_request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
+        stock_pin("propose",dir);
+        let proposal:serde_json::Value=serde_json::from_reader(std::fs::File::open(dir.join("proposal.json")).unwrap()).unwrap();
+        assert!(proposal["max_bf16_word_projection"].as_f64().unwrap()<1e-5);
+        std::fs::write(dir.join("frame.json"),serde_json::to_vec(&proposal["frame"]).unwrap()).unwrap();
+    }
     let frame: OmegaDarkFrame =
         serde_json::from_slice(&std::fs::read(dir.join("frame.json")).unwrap()).unwrap();
     let stage = frame.bootstrap_slots(&[0.; 32], 32, 1e-5).unwrap();
@@ -972,6 +992,11 @@ fn verify_transport_case(prepare: &str) {
         )
     };
     export(&manifest, "base", "producer").unwrap();
+    let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
+        baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
+        layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
+    },dir).unwrap();
+    std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
     stock_pin("capture_rail", dir);
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
@@ -1040,6 +1065,9 @@ fn verify_transport_case(prepare: &str) {
     }
     let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
     export(&fitted,"producer","semantic").unwrap();
+    let fingerprint=verify_stage_forward(&dir.join("producer"),Some(&cart),Some(&dir.join("semantic"))).unwrap();
+    assert_eq!(fingerprint.executable_sha256.as_deref(),Some(fitted.physical_executable_sha256().unwrap().as_str()));
+    assert!(verify_stage_forward(&dir.join("producer"),Some(&cart),None).is_err());
     let predecessor=fitted.physical_executable_sha256().unwrap();
     let mut descendant=fitted.clone();
     let RailInitPolicy::FittedSemantic(f)=&mut descendant.pin_intents[0].rail_init else {unreachable!()};

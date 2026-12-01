@@ -146,6 +146,12 @@ pub struct CompileArgs {
     /// Enumerate physical probe sites and causal predecessor allocations before fitting.
     #[arg(long, requires="input_json", conflicts_with_all=["emit_circuit_plan","emit_fit_request","fit_response"])]
     pub emit_placement_request: bool,
+    /// Resolve a RailCapturePlan against the original and producer-installed checkpoints.
+    #[arg(long,requires="input_json",conflicts_with_all=["emit_placement_request","emit_circuit_plan","compilation_mode"])]
+    pub emit_rail_capture_request: bool,
+    /// Resolve a RailFramePlan and its coactive physical addresses against the tied checkpoint.
+    #[arg(long,requires="input_json",conflicts_with_all=["emit_rail_capture_request","emit_placement_request","emit_circuit_plan","compilation_mode"])]
+    pub emit_rail_frame_request: bool,
     /// Re-elaborate the current SQL recipe for the captured sites against the original checkpoint.
     #[arg(long, requires_all = ["emit_circuit_plan", "input_json"])]
     pub refresh_sql_recipe: bool,
@@ -158,6 +164,22 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let t0 = std::time::Instant::now();
     let input = args.input_json.as_deref();
     let out_json = Path::new(&args.out_json);
+    if args.emit_rail_capture_request || args.emit_rail_frame_request {
+        let input=input.context("rail request requires a capture plan")?;
+        let base=input.parent().unwrap_or(Path::new("."));
+        let plan=serde_json::from_reader(std::fs::File::open(input)?)?;
+        let request=if args.emit_rail_frame_request {
+            serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_frame(&serde_json::from_value(plan)?,base)?)?
+        } else {
+            serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_capture(&serde_json::from_value(plan)?,base)?)?
+        };
+        let parent=out_json.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let out=tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(out.as_file(),&request)?;
+        out.as_file().sync_all()?;
+        out.persist_noclobber(out_json)?;
+        return Ok(());
+    }
     let model = args.model.as_deref();
     anyhow::ensure!(
         model.is_none() || (args.emit_circuit_plan && input.is_none()),

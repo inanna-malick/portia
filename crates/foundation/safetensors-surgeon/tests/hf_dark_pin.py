@@ -10,7 +10,7 @@ from tokenizers import Tokenizer, models
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 
-def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=False):
+def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=False, spectral=False):
     torch.manual_seed(8721)
     config = Qwen3_5TextConfig(
         vocab_size=96,
@@ -73,6 +73,11 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
                 ):
                     module.weight[:, :2].mul_(1e-5)
 
+        if spectral:
+            # Rotate a low-amplitude, anisotropic two-dimensional word band.
+            a,b=embed[:,0].clone(),embed[:,1].clone()*.25
+            embed[:,0].copy_(.6*a-.8*b)
+            embed[:,1].copy_(.8*a+.6*b)
         if linear_null:
             # Equal nonzero tied-word columns admit an exact opposite-direction
             # linear null; the nonlinear full-vocabulary guard remains mandatory.
@@ -86,7 +91,8 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
             "wires": [],
             "claim": "exact_linear_null" if linear_null else "checked_low_leakage",
         }
-        (root / "frame.json").write_text(json.dumps(frame))
+        if not spectral:
+            (root / "frame.json").write_text(json.dumps(frame))
     else:
         embed.add_(0.025 * torch.randn(1, 32))
     model.model.layers[layer].linear_attn.norm.weight.copy_(
@@ -277,86 +283,32 @@ def verify_pin(root):
     )
 
 
-def capture_rail(root):
-    import hashlib
-    from safetensors.torch import save_file
+def propose(root):
+    import os
+    import subprocess
+    scripts=Path(__file__).resolve().parents[4]/"scripts"
+    subprocess.run([sys.executable,"-m","mech_interp.circuit_gpu_fitter","--request",str(root/"spectral_request.json"),
+        "--response",str(root/"proposal.json"),"--checkpoint",str(root/"base"),"--device","cpu"],
+        env={**os.environ,"PYTHONPATH":str(scripts),"OMP_NUM_THREADS":"1"},check=True)
 
-    base, producer = [load(root / key, torch.bfloat16) for key in ("base", "producer")]
-    directory = root / "producer"
-    names = [
-        n
-        for n in [
-            "config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "generation_config.json",
-            "special_tokens_map.json",
-            "added_tokens.json",
-            "chat_template.jinja",
-            "model.safetensors.index.json",
-        ]
-        if (directory / n).exists()
-    ] + [p.name for p in directory.glob("*.safetensors")]
-    inventory = {
-        k: hashlib.sha256((directory / k).read_bytes()).hexdigest() for k in names
-    }
-    prefixes = [[], [18, 21]]
-    ids = torch.arange(producer.config.vocab_size).reshape(-1, 1)
-    captured = []
-    pre = []
-    original = []
-    staged = []
-    for prefix in prefixes:
-        tokens = torch.cat(
-            (torch.tensor(prefix, dtype=torch.int64).repeat(len(ids), 1), ids), dim=1
-        )
-        for model, rows, logits in [
-            (base, pre, original),
-            (producer, captured, staged),
-        ]:
-            out = model(tokens, output_hidden_states=True, use_cache=False)
-            rows.append(
-                model.model.layers[1]
-                .input_layernorm(out.hidden_states[1][:, -1, :])
-                .contiguous()
-            )
-            logits.append(out.logits[:, -1, :].bfloat16().contiguous())
-    rail = torch.tensor(json.loads((root / "frame.json").read_text())["rail"])
-    gamma = 1.0 + producer.model.layers[1].input_layernorm.weight.float()
-    before = (torch.stack(pre).float() @ (rail / gamma)).abs().amax().item()
-    after = (torch.stack(captured).float() @ (rail / gamma)).amin().item()
-    assert after > 0 and before < 0.25 * after, (before, after)
-    file = root / "consumer.safetensors"
-    plain, altered = torch.cat(original), torch.cat(staged)
-    order = hashlib.sha256(b"portia.rail.guard.bf16.v1")
-    consumer = torch.stack(captured)
-    width = min(256, len(ids))
-    guard_ids = [i * (len(ids) - 1) // (width - 1) for i in range(width)]
-    indices = [i * len(ids) + t for i in range(len(prefixes)) for t in guard_ids]
-    plain, altered = plain[indices], altered[indices]
-    for i, prefix in enumerate(prefixes):
-        for j, token in enumerate(guard_ids):
-            row = i * len(guard_ids) + j
-            order.update(len(prefix).to_bytes(8, "little"))
-            for t in prefix:
-                order.update(t.to_bytes(4, "little"))
-            order.update(token.to_bytes(4, "little"))
-            order.update(consumer[i, token].view(torch.uint8).numpy().tobytes())
-            for matrix in (plain, altered):
-                order.update(matrix[row].view(torch.uint8).numpy().tobytes())
-    meta = {
-        "source_files": json.dumps(inventory),
-        "prefixes": json.dumps(prefixes),
-        "consumer_layer": "1",
-        "ordered_guard_sha256": order.hexdigest(),
-        "guard_input_ids": json.dumps(guard_ids),
-    }
-    tensors = {
-        "consumer": consumer,
-        "base_guard_logits": plain,
-        "producer_guard_logits": altered,
-    }
-    save_file(tensors, file, metadata=meta)
+def capture_rail(root):
+    import os
+    import subprocess
+    from safetensors import safe_open
+    from safetensors.torch import load_file,save_file
+
+    scripts=Path(__file__).resolve().parents[4]/"scripts"
+    subprocess.run([sys.executable,"-m","mech_interp.circuit_gpu_fitter","--request",str(root/"request.json"),
+                    "--response",str(root/"consumer.json"),"--rail-baseline",str(root/"base"),"--checkpoint",str(root/"producer"),"--device","cpu"],
+                   env={**os.environ,"PYTHONPATH":str(scripts),"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1"},check=True)
+    witness=json.loads((root/"consumer.json").read_text())
+    file=root/witness["capture_file"]
+    with safe_open(file,framework="pt") as archive:
+        meta=archive.metadata()
+    tensors=load_file(file)
+    consumer=tensors["consumer"]
+    plain=tensors["base_guard_logits"]
+    altered=tensors["producer_guard_logits"]
     for name, indices in [
         ("short", [0, 1]),
         ("duplicate", [0] * len(plain)),
@@ -376,31 +328,8 @@ def capture_rail(root):
         root / "reverse_inputs.safetensors",
         metadata=meta,
     )
-    witness = {
-        "frame": json.loads((root / "frame.json").read_text()),
-        "producer_slot_lo": 32,
-        "probe_count": 32,
-        "amplitude": 1e-5,
-        "consumer_prefixes": prefixes,
-        "source_files": inventory,
-        "capture_file": file.name,
-        "capture_sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
-    }
-    (root / "consumer.json").write_text(json.dumps(witness))
-    print(
-        json.dumps(
-            {
-                "unminted_rail_max": before,
-                "minted_rail_min": after,
-                "producer_all_vocab_max_logit": (
-                    torch.cat(original).float() - torch.cat(staged).float()
-                )
-                .abs()
-                .amax()
-                .item(),
-            }
-        )
-    )
+    print(json.dumps({"producer_all_vocab_max_logit":(plain.float()-altered.float()).abs().amax().item()}))
+
 
 
 if __name__ == "__main__":
@@ -418,4 +347,6 @@ if __name__ == "__main__":
             ),
             "capture_rail": capture_rail,
             "verify_pin": verify_pin,
+            "propose": propose,
+            "prepare_rail_spectral":lambda root:prepare_pin(root,True,spectral=True),
         }[sys.argv[1]](Path(sys.argv[2]))

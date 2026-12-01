@@ -1,4 +1,5 @@
 //! An exhaustive phase-bank routing contract for one installed native checkpoint.
+pub mod recurrent;
 mod substrate;
 #[cfg(test)]
 mod tests;
