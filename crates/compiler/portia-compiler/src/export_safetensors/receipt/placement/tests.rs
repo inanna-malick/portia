@@ -39,6 +39,7 @@ impl Fixture {
             ..Default::default()
         };
         let mut manifest = WireCartridgeManifestJson {
+            compilation: None,
             placement_study: Some(PlacementIntervention::StaticWriter),
             checkpoint_compatibility: Some(key.clone()),
             header: Some(portia_core::WireCartridgeHeader {

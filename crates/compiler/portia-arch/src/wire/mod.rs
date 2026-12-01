@@ -7,6 +7,7 @@ use crate::wire::audit::reflex::ReflexClampAudit;
 pub mod audit;
 pub mod deployment;
 pub mod placement;
+pub mod fitting;
 pub use portia_core::wire_layer as layer;
 pub mod manifest;
 mod pin_intent;

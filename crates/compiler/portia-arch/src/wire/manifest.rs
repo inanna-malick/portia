@@ -74,6 +74,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_record: Option<ArtifactProvenanceRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compilation: Option<super::fitting::CompilationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_study: Option<super::placement::PlacementIntervention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_profile: Option<super::placement::PlacementProfileReceipt>,
@@ -110,6 +112,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             model_id: None,
             checkpoint_compatibility: None,
             provenance_record: None,
+            compilation: None,
             placement_study: None,
             placement_profile: None,
             base_intermediate_size: 0,
@@ -157,6 +160,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
             provenance_record: layer_manifest.provenance_record.clone(),
+            compilation: layer_manifest.compilation,
             placement_study: layer_manifest.placement_study,
             placement_profile: layer_manifest.placement_profile.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,
@@ -244,6 +248,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             model_id: self.model_id.clone(),
             checkpoint_compatibility: self.checkpoint_compatibility.clone(),
             provenance_record: self.provenance_record.clone(),
+            compilation: self.compilation.clone(),
             placement_study: self.placement_study,
             placement_profile: self.placement_profile.clone(),
             base_intermediate_size: self.base_intermediate_size,
@@ -265,6 +270,14 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         require_slots: bool,
         allow_receipt_without_slots: bool,
     ) -> Result<(), V2CompilerError> {
+        if let Some(receipt) = &self.compilation {
+            receipt.validate()?;
+            if receipt.executable_sha256 != self.physical_executable_sha256()? {
+                return Err(V2CompilerError::InvalidConfig { context: "CompilationReceipt", reason: "fit receipt does not cover these executable coefficients".into() });
+            }
+        }
+
+
         self.verify_physical_executable()?;
         self.verify_dynamic_bank_release()?;
         if let Some(receipt) = &self.placement_profile {
