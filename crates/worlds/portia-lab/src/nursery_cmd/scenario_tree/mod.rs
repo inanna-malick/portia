@@ -299,6 +299,18 @@ impl CompactNodeTranscriptTurn {
     }
 }
 
+/// Physical worker behavior on entry, independent of the historical lineage grade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentKvEntry { Cold, Resident, Replayed }
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentKvCounts {
+    pub cold: usize,
+    pub resident: usize,
+    pub replayed: usize,
+}
+
 /// Lean per-node execution and shadow-SQLite grading receipt (kept compact so `10^3+`-node JSON
 /// reports stay readable while full DDL/diffs live in `retained_failures`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +353,8 @@ pub struct ScenarioNodeReceipt {
     pub lineage: LineageContinuity,
     pub turns_executed: usize,
     pub worker_slot: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_entry: Option<ParentKvEntry>,
     pub elapsed_ms: u64,
     pub turns: Vec<CompactNodeTranscriptTurn>,
 }
@@ -512,6 +526,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub beam_width: Option<usize>,
     pub self_check: bool,
     pub elapsed_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_kv: Option<ParentKvCounts>,
     pub total_episodes: usize,
     pub overall: BucketStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]

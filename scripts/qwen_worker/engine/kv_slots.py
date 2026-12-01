@@ -51,6 +51,9 @@ class _KvSlotLifecycle:
 
     @staticmethod
     def _record_forwarded_tokens(slot: _KvSlotState, ids: list[int], bank_key: str = "Base") -> None:
+        if isinstance(slot, _pkg._KvSlotState):
+            slot.record_tokens(ids, bank_key)
+            return
         slot.session_token_ids.extend(ids)
         if hasattr(slot, "session_token_banks"):
             slot.session_token_banks.extend([bank_key] * len(ids))
@@ -192,6 +195,7 @@ class _KvSlotLifecycle:
                     "existed": True,
                     "reprefilled": False,
                     "seq_len": len(src.session_token_ids),
+                    "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None)),
                 }
             # Stage all cloned tensors/decoders/matchers BEFORE mutating `old_dst` or `slots[dst_id]` (`R2-19` atomicity):
             cloned_pkv = _pkg._clone_past_key_values(src.past_key_values)
@@ -238,6 +242,9 @@ class _KvSlotLifecycle:
                 mux_spec_sha256=getattr(src, "mux_spec_sha256", None),
                 kv_banks_sha256=getattr(src, "kv_banks_sha256", None),
             )
+            if isinstance(src, _pkg._KvSlotState) and len(src.session_token_ids) == len(src.session_token_banks):
+                staged_dst._prefix_hash = src._prefix_hash.copy()
+                staged_dst._hashed_tokens = src._hashed_tokens
             if old_dst is not None:
                 old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
                 old_dst.rope_deltas = None
@@ -299,8 +306,7 @@ class _KvSlotLifecycle:
                     pkv_acc = out.past_key_values
                     logits_acc = out.logits[0, -1, :]
                     last_b = self.active_bank
-                    staged_reprefill.session_token_ids.extend(chunk_ids)
-                    staged_reprefill.session_token_banks.extend([b_key] * len(chunk_ids))
+                    staged_reprefill.record_tokens(chunk_ids, b_key)
                 staged_reprefill.past_key_values = pkv_acc
                 staged_reprefill.last_logits = logits_acc
                 staged_reprefill.last_logits_bank = last_b
