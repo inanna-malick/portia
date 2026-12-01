@@ -109,8 +109,8 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                                 .is_some_and(|l| l.get() == audit.layer)
                         })
                         .flat_map(|(_, entries)| entries.iter())
-                        .filter(|entry| entry.slot_lo == lo && entry.slot_hi == hi);
-                    if matches.next().is_none()
+                        .filter(|entry| entry.slot_lo < hi && lo < entry.slot_hi);
+                    if matches.next().is_none_or(|entry| entry.slot_lo != lo || entry.slot_hi != hi)
                         || matches.next().is_some()
                         || !intervals.insert((bank, audit.layer, lo))
                     {
