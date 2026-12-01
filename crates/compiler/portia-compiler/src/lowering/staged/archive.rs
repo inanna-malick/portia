@@ -24,6 +24,8 @@ type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2Com
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub retained_groups: Option<BTreeSet<usize>>,
     pub plan_sha256: String,
     pub checkpoint_config_sha256: String,
     pub allocation_sha256: String,
@@ -490,7 +492,7 @@ impl StageEvidenceArchive {
                 "fit source allocation differs from resolved circuit",
             ));
         }
-        let plan = circuit.capture_plan()?;
+        let plan = circuit.capture_plan_for_groups(self.retained_groups.as_ref())?;
         if plan.requires_binding
             || self.stages.len() > plan.stages.len()
             || self
@@ -510,7 +512,7 @@ impl StageEvidenceArchive {
             .ok_or_else(|| invalid("unknown fit receiver group"))?;
         let archive = self
             .stages
-            .get(stage.stage_index)
+            .iter().find(|s|s.receiver_groups==stage.receiver_groups)
             .ok_or_else(|| invalid("fit source lacks this receiver's measured predecessor pass"))?;
         if archive.receiver_groups != stage.receiver_groups {
             return Err(invalid("fit source belongs to alternate receivers"));
@@ -656,8 +658,10 @@ impl StageEvidenceArchive {
             allocation,
             manifest,
             self.stages.len(),
+            self.retained_groups.as_ref(),
             |stage, all, sha| {
-                let archive = &self.stages[stage.stage_index];
+                let index=all.iter().position(|s|s.stage_index==stage.stage_index).ok_or_else(||invalid("missing retained stage"))?;
+                let archive = &self.stages[index];
                 if archive.receiver_groups != stage.receiver_groups {
                     return Err(invalid("archive stage refers to alternate receivers"));
                 }

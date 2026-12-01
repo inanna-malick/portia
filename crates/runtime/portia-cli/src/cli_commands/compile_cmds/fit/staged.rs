@@ -115,6 +115,7 @@ impl Run<'_> {
             &self.substrate,
             &self.layout.allocation,
             stage,
+            &self.stages[stage.stage_index],
             pass,
             groups,
             manifest,
@@ -291,6 +292,7 @@ pub(super) fn run(
         "physical capture plan has no receivers"
     );
     let mut archive = StageEvidenceArchive {
+        retained_groups: None,
         plan_sha256: layout.plan_sha256.clone(),
         checkpoint_config_sha256: layout
             .checkpoint
