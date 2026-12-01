@@ -60,7 +60,8 @@ turns = [
     [(27604, " RESULT"), (60, "]"), (1009, "Report job 7.\n"), (2009, '{"rows": [{"job_id": 7, "status": "done"}], "summary": "Verified."}'), (198, "\n</result>")],
     [(5140, " PROBE"), (60, "]"), (1010, "Probe gamma.\n"), (2010, "DESCRIBE jobs;"), (198, "\n</sql>")],
     [(37272, " WRITE"), (60, "]"), (1011, "Yolo update job 9.\n"), (2011, "UPDATE jobs SET status = 'shipped' WHERE id = 9;"), (198, "\n</sql>")],
-    [(27604, " RESULT"), (60, "]"), (1012, "Report job 9.\n"), (2012, '{"rows": [], "summary": "Shipped job 9."}'), (198, "\n</result>")],
+    [(18104, " READ"), (60, "]"), (1013, "Verify job 9.\n"), (2013, "SELECT status FROM jobs WHERE id = 9;"), (198, "\n</sql>")],
+    [(27604, " RESULT"), (60, "]"), (1012, "Report job 9.\n"), (2012, '{"rows": [{"status": "shipped"}], "summary": "Shipped job 9."}'), (198, "\n</result>")],
 ]
 flat_tokens = iter([tok for turn in turns for tok in turn])
 
