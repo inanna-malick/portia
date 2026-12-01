@@ -135,17 +135,17 @@ pub enum CaptureRecipeSelection {
 /// Tokenizer source used to verify emitted recipe readouts. A captured tokenizer
 /// retains exactly the byte snapshot verified against its original publication.
 #[derive(Debug)]
-pub enum SqlPlanTokenizer {
-    Checkpoint(std::path::PathBuf),
-    Captured { path: std::path::PathBuf, tokenizer: Box<tokenizers::Tokenizer> },
+pub struct SqlPlanTokenizer {
+    path: std::path::PathBuf,
+    captured: Option<Box<tokenizers::Tokenizer>>,
 }
 
 impl SqlPlanTokenizer {
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::Checkpoint(path) | Self::Captured { path, .. } => path,
-        }
+    pub fn checkpoint(path: std::path::PathBuf) -> Self {
+        Self { path, captured: None }
     }
+
+    pub fn path(&self) -> &Path { &self.path }
 
     fn verified_capture(input_json: &Path) -> Result<Option<Self>> {
         portia_arch::bpe_encoder::TokenizerBinding::open_optional(input_json)?
@@ -153,14 +153,14 @@ impl SqlPlanTokenizer {
                 let mut tokenizer = tokenizers::Tokenizer::from_bytes(bytes).map_err(anyhow::Error::msg)?;
                 tokenizer.with_padding(None);
                 tokenizer.with_truncation(None).map_err(anyhow::Error::msg)?;
-                Ok(Self::Captured { path, tokenizer: Box::new(tokenizer) })
+                Ok(Self { path, captured: Some(Box::new(tokenizer)) })
             }).transpose()
     }
 
     fn verify(&self, plan: &LoweredSqlCircuitPlan) -> Result<()> {
-        match self {
-            Self::Checkpoint(path) => super::verify_sql_plan_tokenizer(plan, path),
-            Self::Captured { tokenizer, .. } => super::starter_tokens::verify_sql_plan_readouts(plan, tokenizer),
+        match &self.captured {
+            None => super::verify_sql_plan_tokenizer(plan, &self.path),
+            Some(tokenizer) => super::starter_tokens::verify_sql_plan_readouts(plan, tokenizer),
         }
     }
 }
@@ -204,7 +204,7 @@ pub fn sql_circuit_plan_from_capture_json(
     if let Some(plan) = recorded_plan.take_if(|_| selection == CaptureRecipeSelection::Recorded) {
         let verified = match captured_tokenizer {
             Some(bound) => bound,
-            None => SqlPlanTokenizer::Checkpoint(match tokenizer {
+            None => SqlPlanTokenizer::checkpoint(match tokenizer {
                 Some(path) => path.to_owned(),
                 None => checkpoint_dir()?.join("tokenizer.json"),
             }),
@@ -247,10 +247,7 @@ pub fn sql_circuit_plan_from_capture_json(
             super::TurnFramingRecipe::PostThinkDirect {} => portia_core::QwenTurnWireStyle::PostThinkDirect,
         };
     }
-    let effective = match &captured_tokenizer {
-        Some(SqlPlanTokenizer::Captured { tokenizer, .. }) => tokenizer.as_ref(),
-        _ => &checkpoint.tokenizer,
-    };
+    let effective = captured_tokenizer.as_ref().and_then(|source| source.captured.as_deref()).unwrap_or(&checkpoint.tokenizer);
     let mut plan = super::elaborate_sql_scale_circuit_plan(
         effective,
         &checkpoint.topology,
@@ -276,7 +273,7 @@ pub fn sql_circuit_plan_from_capture_json(
         }
     }
     if let Some(file) = sidecar { plan.bind_capture_sidecar(file.receipt)?; }
-    Ok((plan, captured_tokenizer.unwrap_or(SqlPlanTokenizer::Checkpoint(tokenizer_path))))
+    Ok((plan, captured_tokenizer.unwrap_or(SqlPlanTokenizer::checkpoint(tokenizer_path))))
 }
 
 /// Source files whose contents a SQL plan export must preserve.
