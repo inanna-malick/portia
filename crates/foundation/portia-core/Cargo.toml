@@ -12,7 +12,7 @@ proptest-support = ["dep:proptest"]
 portia-sql-types.workspace = true
 proptest = { workspace = true, optional = true }
 thiserror.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 sha2.workspace = true
 recursion.workspace = true

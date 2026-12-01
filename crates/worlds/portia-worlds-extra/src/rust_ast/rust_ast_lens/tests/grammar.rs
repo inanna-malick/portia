@@ -80,8 +80,8 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
         relay.active_span_cartridge(&cartridge),
         SpanCartridge::new(
             CartridgeBank::Base,
-            GrammarCartridgeSpec::LarkGrammar(
-                portia_core::relay::PLAN_BODY_SINGLE_LINE_LARK.to_string()
+            GrammarCartridgeSpec::lark(
+                portia_core::relay::PLAN_BODY_SINGLE_LINE_LARK
             ),
         )
     );

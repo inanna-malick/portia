@@ -106,13 +106,13 @@ pub(super) fn shared_byte_bpe_harness() -> TokenizerHarness {
 
 pub(super) fn verify_lark_suite(
     name: impl Into<String>,
-    lark: String,
+    lark: impl Into<std::sync::Arc<String>>,
     must_accept: Vec<String>,
     must_reject: Vec<String>,
 ) -> SuiteAuditReceipt {
     let suite = GrammarAuditSuite {
         name: name.into(),
-        grammar: GrammarUnderTest::Lark(lark),
+        grammar: GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark.into())),
         must_accept,
         must_reject,
         max_step_micros_budget: 500_000,

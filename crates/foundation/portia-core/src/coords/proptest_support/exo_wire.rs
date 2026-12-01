@@ -62,7 +62,7 @@ fn arb_grammar_cartridge_spec() -> BoxedStrategy<GrammarCartridgeSpec> {
             format!("start: \"{esc}\"")
         }),
     ]
-    .prop_map(GrammarCartridgeSpec::LarkGrammar);
+    .prop_map(GrammarCartridgeSpec::lark);
     let schema = prop_oneof![
         Just(serde_json::json!({
             "type": "object",

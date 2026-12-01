@@ -74,15 +74,15 @@ impl RustAstHoleGrammarCartridge {
     pub fn span_grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
         let holes = self.clean_hole_names();
         match mode {
-            Mode::Probe => GrammarCartridgeSpec::LarkGrammar(
-                "start: (\"inspect rust ast outline\"i | \"outline\"i) \"\\n</sql>\"".to_string(),
+            Mode::Probe => GrammarCartridgeSpec::lark(
+                "start: (\"inspect rust ast outline\"i | \"outline\"i) \"\\n</sql>\"",
             ),
             Mode::Read => {
                 if holes.is_empty() {
                     return GrammarCartridgeSpec::Unconstrained;
                 }
                 let hole_alts = Self::format_hole_alternatives(&holes);
-                GrammarCartridgeSpec::LarkGrammar(format!(
+                GrammarCartridgeSpec::lark(format!(
                     "start: (\"fn \"? hole_fn_name) \"\\n</sql>\"\nhole_fn_name: {hole_alts}"
                 ))
             }
@@ -92,18 +92,16 @@ impl RustAstHoleGrammarCartridge {
                 }
                 let hole_alts = Self::format_hole_alternatives(&holes);
                 let body_rule = format_write_body_lark_rule(self.approved_crate_name.as_deref());
-                GrammarCartridgeSpec::LarkGrammar(format!(
+                GrammarCartridgeSpec::lark(format!(
                     "start: (hole_fn_name \" => \" hole_body) \"\\n</sql>\"\nhole_fn_name: {hole_alts}\nhole_body: {body_rule}"
                 ))
             }
-            Mode::Ask => GrammarCartridgeSpec::LarkGrammar(
-                "start: /[^\\r\\n<>]{2,320}/ (\"\\n\" /[^\\r\\n<>]{1,320}/){0,3} \"\\n</to_user>\""
-                    .to_string(),
+            Mode::Ask => GrammarCartridgeSpec::lark(
+                "start: /[^\\r\\n<>]{2,320}/ (\"\\n\" /[^\\r\\n<>]{1,320}/){0,3} \"\\n</to_user>\"",
             ),
             Mode::Result => portia_core::GrammarCartridgeSpec::result_payload(),
-            Mode::Abstain => GrammarCartridgeSpec::LarkGrammar(
-                "start: /[^\\r\\n<>]{2,400}/ (\"\\n\" /[^\\r\\n<>]{1,400}/){0,5} \"\\n</to_user>\""
-                    .to_string(),
+            Mode::Abstain => GrammarCartridgeSpec::lark(
+                "start: /[^\\r\\n<>]{2,400}/ (\"\\n\" /[^\\r\\n<>]{1,400}/){0,5} \"\\n</to_user>\"",
             ),
         }
     }
@@ -117,16 +115,15 @@ impl PayloadGrammarAutomaton for RustAstHoleGrammarCartridge {
         match mode {
             Mode::Result => GrammarCartridgeSpec::JsonSchema(ResultPayload::json_schema()),
             _ if holes.is_empty() => GrammarCartridgeSpec::Unconstrained,
-            Mode::Probe => GrammarCartridgeSpec::LarkGrammar(
-                "start: \"inspect rust ast outline\"i | \"outline\"i\n%ignore /[ \\t\\r\\n]+/\n"
-                    .to_string(),
+            Mode::Probe => GrammarCartridgeSpec::lark(
+                "start: \"inspect rust ast outline\"i | \"outline\"i\n%ignore /[ \\t\\r\\n]+/\n",
             ),
-            Mode::Read => GrammarCartridgeSpec::LarkGrammar(format!(
+            Mode::Read => GrammarCartridgeSpec::lark(format!(
                 "start: \"fn \"? hole_fn_name\nhole_fn_name: {hole_alts}\n%ignore /[ \\t\\r\\n]+/\n"
             )),
             Mode::Write => {
                 let body_rule = format_write_body_lark_rule(self.approved_crate_name.as_deref());
-                GrammarCartridgeSpec::LarkGrammar(format!(
+                GrammarCartridgeSpec::lark(format!(
                     "start: hole_fn_name \" => \" hole_body\nhole_fn_name: {hole_alts}\nhole_body: {body_rule}\n"
                 ))
             }

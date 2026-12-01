@@ -508,7 +508,7 @@ fn pin_framer_accepts_only_whole_files_or_positive_paired_bounds() {
     let portia_core::GrammarCartridgeSpec::LarkGrammar(grammar) = JsonObjectCodec::<ReadRequest>::compile_grammar().unwrap() else { panic!("expected mounted Read grammar") };
     let verifier = GrammarVerifier::new(
         TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
-        GrammarUnderTest::Lark(grammar),
+        GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(grammar)),
     ).unwrap();
     for (lo, hi, valid) in [(None, None, true), (Some(1), Some(2), true),
         (Some(2), None, false), (None, Some(1), false), (Some(0), Some(2), false),

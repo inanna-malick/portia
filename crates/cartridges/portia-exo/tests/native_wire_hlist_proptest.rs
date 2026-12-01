@@ -38,7 +38,7 @@ fn verifiers<B: ToolsetHList>(profile: ExoWireProfile) -> Verifiers {
                 assert_eq!(branch.payload_grammar, GrammarCartridgeSpec::Unconstrained);
                 return None;
             };
-            let verifier = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(grammar))
+            let verifier = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(grammar)))
                 .unwrap_or_else(|err| panic!("{channel}: {err}"));
             Some((channel, verifier))
         })
@@ -521,7 +521,7 @@ fn branch_produced_fold_hud_handles_delimiters_and_legacy_wrapper() {
     assert!(hud.contains(&format!("\"{brackets}\"]")));
     assert_eq!(
         legacy()[&Fold].grammar(),
-        &GrammarUnderTest::Lark(branch.payload_grammar.to_llguidance_lark().unwrap())
+        &GrammarUnderTest::Lark(branch.payload_grammar.to_llguidance_lark().unwrap().into_owned())
     );
     let script = "\n  ctx.keep_goal().build()\n";
     let req = ExoToolCall::Fold(FoldRequest {

@@ -60,7 +60,7 @@ fn native_grammar_compiles_without_tensor_receipts_and_binds_every_reachable_ban
     let substrate = InstalledSubstrate::read(&checkpoint)?;
     let grammars = BTreeMap::from([(
         Mode::Read,
-        GrammarCartridgeSpec::LarkGrammar("start: \"a\"".into()),
+        GrammarCartridgeSpec::lark("start: \"a\""),
     )]);
     let mut input = json!({
         "lowered_circuit_plan_v2":{
