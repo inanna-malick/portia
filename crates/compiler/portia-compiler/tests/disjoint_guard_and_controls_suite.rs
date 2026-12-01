@@ -12,6 +12,9 @@
 //!    (`"deployable_manifest": false`) whenever any obligation produces `InconclusiveInert` or
 //!    violates held-out `guard_activations`.
 
+#[path = "checkpoint/qwen3_tokenizer.rs"]
+mod qwen3_tokenizer;
+
 use half::bf16;
 use portia_compiler::cartridge_compile::compile_category_v2_bundle;
 use portia_compiler::concolic::label_permuted::{
@@ -171,30 +174,7 @@ fn mini_qwen_ckpt_with_dormant_slots(
     )
     .expect("write config.json");
 
-    std::fs::write(
-        ckpt_dir.join("tokenizer.json"),
-        serde_json::to_vec_pretty(&json!({
-            "version": "1.0",
-            "model": { "vocab": {} },
-            "added_tokens": [
-                { "id": 151643, "content": "<|endoftext|>", "special": true },
-                { "id": 151644, "content": "<|im_start|>", "special": true },
-                { "id": 151645, "content": "<|im_end|>", "special": true },
-                { "id": 151657, "content": "<tool_call>", "special": false },
-                { "id": 151658, "content": "</tool_call>", "special": false },
-                { "id": 151659, "content": "<|fim_prefix|>", "special": true },
-                { "id": 151660, "content": "<|fim_middle|>", "special": true },
-                { "id": 151661, "content": "<|fim_suffix|>", "special": true },
-                { "id": 151662, "content": "<|fim_pad|>", "special": true },
-                { "id": 151663, "content": "<|repo_name|>", "special": true },
-                { "id": 151664, "content": "<|file_sep|>", "special": true },
-                { "id": 151665, "content": "<tool_response>", "special": false },
-                { "id": 151666, "content": "</tool_response>", "special": false }
-            ]
-        }))
-        .expect("serialize tokenizer.json"),
-    )
-    .expect("write tokenizer.json");
+    qwen3_tokenizer::write(&ckpt_dir);
 
     let q_bf16 = |v: f64| bf16::from_f64(v).to_f64();
     let encode_bf16 = |vals: &[f64]| -> Vec<u8> {
