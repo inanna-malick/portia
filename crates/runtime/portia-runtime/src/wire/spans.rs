@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 pub enum EpisodeSpanKind {
     EnvironmentSocket {
         turn_index: usize,
-        socket: portia_core::SqlSessionSocket,
+        socket: portia_sql_types::SqlSessionSocket,
     },
     UserPromptSegment {
         turn_index: usize,
         segment: PrefillSegmentKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        access_change: Option<portia_core::SessionAccessMode>,
+        access_change: Option<portia_sql_types::SessionAccessMode>,
     },
     AssistantRelaySpan {
         turn_index: usize,

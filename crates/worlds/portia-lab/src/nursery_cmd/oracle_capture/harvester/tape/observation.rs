@@ -97,6 +97,19 @@ pub(in crate::nursery_cmd) struct ToolReceipt {
 }
 
 impl ToolReceipt {
+    /// What the recorded public tool reply actually disclosed. A truncated read with
+    /// observed rows counts as evidence; a read aborted before its first row does not.
+    pub(in crate::nursery_cmd) fn visibility(&self) -> portia_core::domain::epistemic::Visibility {
+        use portia_core::domain::epistemic::Visibility;
+        let reply = &self.outcome;
+        match reply.kind {
+            ToolKind::Catalog | ToolKind::Describe => Visibility::StructureDisclosed,
+            ToolKind::Read if !reply.complete && reply.visible_rows == 0 => Visibility::Uninspected,
+            ToolKind::Read | ToolKind::Write | ToolKind::Rollback | ToolKind::Ask | ToolKind::Error =>
+                Visibility::EvidenceObserved,
+        }
+    }
+
     pub(in crate::nursery_cmd) fn from_driver(
         driver: &LiveSqlSessionDriver,
         sql: &str,

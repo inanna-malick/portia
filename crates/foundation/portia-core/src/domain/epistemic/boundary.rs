@@ -64,3 +64,41 @@ pub trait BoundaryShrinkSource {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Diamond;
+
+    impl BoundaryShrinkSource for Diamond {
+        type Seed = u8;
+        type Axis = &'static str;
+        fn lower_covers(&self, seed: &u8) -> Vec<(Self::Axis, u8)> {
+            match seed {
+                8 => vec![("rows", 7), ("facet", 6)],
+                7 => vec![("rows", 5), ("facet", 4)],
+                6 => vec![("rows", 4), ("facet", 3)],
+                5 => vec![("rows", 2)],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn closest_observed_flip_wins_and_a_shared_seed_is_measured_once() {
+        let mut seen = Vec::new();
+        let found = Diamond.mine_boundary(8, |&seed| {
+            seen.push(seed);
+            Ok::<_, ()>(match seed {
+                2 | 3 => BoundaryGrade::Pass(seed * 10),
+                4 => BoundaryGrade::Inapplicable,
+                _ => BoundaryGrade::Fail(seed * 10),
+            })
+        }).unwrap().unwrap();
+        assert_eq!(seen, [8, 7, 6, 5, 4, 3]);
+        assert_eq!((found.fail.seed, found.fail.evidence), (6, 60));
+        assert_eq!((found.pass.seed, found.pass.evidence), (3, 30));
+        assert_eq!(found.flipped_axis, "facet");
+    }
+}

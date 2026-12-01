@@ -14,7 +14,7 @@ use crate::bound_sql::{
 
 use crate::backend::{GuardedWriteError, ReadonlyQueryError};
 
-pub use portia_core::SqlDialectKind;
+pub use portia_sql_types::SqlDialectKind;
 
 /// Validated connection target parsed once at CLI / worker / RPC ingress.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

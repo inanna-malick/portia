@@ -1,4 +1,5 @@
 //! Carry the worker-recorded calibration prefix through the three signed attendance rooms.
+use portia_sql_types::EpistemicRuleTag;
 use super::super::{
     bind_capture_protocols,
     harvester::{evidence::OracleDecision, tape::OperationalTape, OnPolicyOracleHarvester},
@@ -9,7 +10,7 @@ use crate::nursery_cmd::tests::checkpoint_worker::{
 };
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::{EpistemicRuleTag, Mode};
+use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     DbProjectionOp, PublicRoomEvidence, ScenarioBranchTree, StepHarvestRole,
 };

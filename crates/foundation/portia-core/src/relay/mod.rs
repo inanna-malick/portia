@@ -164,8 +164,7 @@ pub use protocol::{
 };
 pub use scanners::{
     has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_wire_chunk,
-    select_projection_head, sql_has_unclosed_quote, validate_terminal_prose_wire_safety,
-    SelectProjectionHead,
+    validate_terminal_prose_wire_safety,
 };
 pub use types::{
     BankMount, BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, PlannedTrunkStep,

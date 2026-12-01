@@ -82,6 +82,9 @@ pub fn shrink_category_world(
     budget: ShrinkBudget,
     mut fails: impl FnMut(&CategoryWorldSpec, &RenderedPrompt) -> bool,
 ) -> ShrinkReport<(CategoryWorldSpec, ChoiceTape)> {
+    if initial_tape.forced_overrides.contains_key("quant/domain") {
+        return super::reduction::quantitative::shrink_world(initial_world, initial_tape, budget, fails);
+    }
     let mut cur_world = initial_world;
     let mut cur_tape = initial_tape;
     let mut evals = 0usize;
@@ -241,6 +244,9 @@ pub fn shrink_category_twin(
     budget: ShrinkBudget,
     mut fails: impl FnMut(&TwinPair, &RenderedTwinPrompts) -> bool,
 ) -> ShrinkReport<TwinPair> {
+    if matches!(initial.morphism, TwinMorphism::Reduction(ReductionTwinKind::Quantitative { .. })) {
+        return super::reduction::quantitative::shrink_pair(initial, budget, fails);
+    }
     let mut cur = initial;
     let mut evals = 0usize;
     let mut phase_a = 0usize;

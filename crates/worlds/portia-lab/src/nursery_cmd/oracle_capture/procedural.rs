@@ -1,6 +1,8 @@
 //! Procedural `CalibrationTrain` counterfactual scenario-tree harvester driving
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
+pub(super) mod stance;
+
 use super::harvester::{
     evidence::{world_fold, TeacherDecision}, execute_verified_driver_step, validate_calibration_payload,
     tape::{sql::BoundSource, HistoryObservations, ToolReceipt}, OnPolicyOracleHarvester,
@@ -537,7 +539,7 @@ pub(super) fn teacher_has_evidence(
         EpistemicRuleTag::R3cReadRepairAfterSqlError | EpistemicRuleTag::R8cWriteRepairAfterSqlError => {
             use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
             let Some(turn) = earlier.last() else { return Ok(false); };
-            let failed_in_mode = matches!((rule.expected_mode(), &turn.action),
+            let failed_in_mode = matches!((rule.expected_mode::<Mode>(), &turn.action),
                 (Mode::Read, ObservedTurnStep::Rejected { attempted: Mode::Read, .. })
                 | (Mode::Write, ObservedTurnStep::Write { resolution: portia_nursery::procedural_sql::WriteResolution::RejectedByDb, .. }));
             Ok(failed_in_mode && matches!(turn.observation.as_deref().map(parse_sql_tool_response_wire),
@@ -644,10 +646,10 @@ fn harvest_trajectory(
         }
         let (turn, (action, obs, driver_observation)) = match &step.harvest_role {
             StepHarvestRole::Harvest(rule) => {
-                if rule.expected_mode() != step.mode {
+                if rule.expected_mode::<Mode>() != step.mode {
                     bail!(
                         "rule {rule} expected mode {:?}, got {:?} on node {target_nid}",
-                        rule.expected_mode(),
+                        rule.expected_mode::<Mode>(),
                         step.mode,
                     );
                 }

@@ -9,6 +9,7 @@ default = ["tui"]
 tui = ["dep:portia-tui"]
 
 [dependencies]
+portia-sql-types = { workspace = true, features = ["sql-parser"] }
 portia-core.workspace = true
 portia-compiler.workspace = true
 portia-garak.workspace = true

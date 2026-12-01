@@ -45,9 +45,9 @@ pub use coords::{
     VisitIndex, VisitStepIndex,
 };
 pub use domain::{
-    EpistemicRuleTag, FirstRowAbortReason, InteractionChannel, PriorReadState, ReadCompleteness,
-    ReadTruncationReason, ResultRowPresence, SessionAccessMode, SessionInterruptReply,
-    SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlDialectKind, SqlSessionSocket,
+    FirstRowAbortReason, PriorReadState, ReadCompleteness,
+    ReadTruncationReason, ResultRowPresence, SessionInterruptReply,
+    SessionPolicyError, SessionResumeAction, SessionWritePolicy,
     WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
 pub use portia_sql_types::{ResultPayload, ResultRowObject, ResultRowSource, ResultWireCommit};
@@ -128,6 +128,15 @@ pub enum Mode {
 pub struct RouterSlotPair {
     pub radial_slot: usize,
     pub tangential_slot: usize,
+}
+
+impl portia_sql_types::SqlRuleModes for Mode {
+    const PROBE: Self = Self::Probe;
+    const READ: Self = Self::Read;
+    const ASK: Self = Self::Ask;
+    const WRITE: Self = Self::Write;
+    const RESULT: Self = Self::Result;
+    const ABSTAIN: Self = Self::Abstain;
 }
 
 impl Mode {

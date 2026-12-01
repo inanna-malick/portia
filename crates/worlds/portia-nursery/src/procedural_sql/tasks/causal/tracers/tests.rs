@@ -1,3 +1,4 @@
+use portia_sql_types::EpistemicRuleTag;
 use super::*;
 use crate::procedural_sql::{DispatchFrontier, ReceiptEvidence, WorldPartition};
 use portia_sql::{DbTarget, SqlQueryBudget, SqlxMultiDbBackend};
@@ -230,7 +231,7 @@ fn swapping_the_private_history_leaves_the_database_and_public_question_fixed() 
         assert_eq!(sqlite_image(&ldb).unwrap(), sqlite_image(&rdb).unwrap());
         if projection == off_db {
             use crate::procedural_sql::{replay_lineage_on_live_driver, StepHarvestRole};
-            use portia_core::{EpistemicRuleTag, Mode};
+            use portia_core::Mode;
             use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
             use portia_sql::SqlScalar::{Int, Null};
             let t = Tracer::from_world(lo.world.operational().unwrap());

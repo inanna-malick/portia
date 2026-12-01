@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+portia-sql-types = { workspace = true, features = ["sql-parser"] }
 portia-core.workspace = true
 portia-runtime.workspace = true
 portia-sql = { workspace = true, default-features = false }

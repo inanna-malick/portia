@@ -84,7 +84,7 @@ impl TwoPaneTuiState {
             user_text: user_prompt.to_string(),
         });
         for (bank, seg_text, token_ids) in segments {
-            let kind = if portia_core::SqlSessionSocket::strip_system_envelope(&seg_text)
+            let kind = if portia_sql_types::SqlSessionSocket::strip_system_envelope(&seg_text)
                 .is_some_and(|(_, rest)| rest.is_empty())
             {
                 ContextSpanKind::EnvironmentSocket { turn_index }
@@ -119,7 +119,7 @@ impl TwoPaneTuiState {
     }
 
     pub fn record_completed_relay_turn(&mut self, turn_index: usize, turn: &CompletedRelayTurn) {
-        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans).is_ok();
+        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).is_ok();
         self.interactions.push(InteractionItem::AssistantTurn {
             turn_index,
             mode: turn.mode,
@@ -194,7 +194,7 @@ impl TwoPaneTuiState {
         turn_index: usize,
         turn: &CompletedRelayTurn,
     ) {
-        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans).is_ok();
+        let single_pen_ok = portia_core::relay::verify_single_pen_schedule(&turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).is_ok();
         let verification = PenScheduleVerification::from_check(single_pen_ok);
         let parsed_result = extract_result_payload(turn);
         if let Some(InteractionItem::AssistantTurn {

@@ -3,7 +3,7 @@
 
 pub(in crate::nursery_cmd) mod checkpoint_worker;
 
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
@@ -216,12 +216,12 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
                     .zip(harvested_payloads)
                 {
                     assert_eq!(rule_a, &rule_b);
-                    payloads.insert((rule_b.expected_mode().as_str(), payload.trim_end_matches('\n').to_owned()));
+                    payloads.insert((rule_b.expected_mode::<Mode>().as_str(), payload.trim_end_matches('\n').to_owned()));
                     let rule_idx = EpistemicRuleTag::ALL
                         .iter()
                         .position(|r| r == rule_a)
                         .expect("known rule");
-                    let verb_dim = if rule_a.expected_mode() == Mode::Write {
+                    let verb_dim = if rule_a.expected_mode::<Mode>() == Mode::Write {
                         classify_dml_verb_dim(payload)
                     } else {
                         76
@@ -231,7 +231,7 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
                     // the oracle takes different admissible actions on each replay.
                     let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
                     rules.insert(rule_idx);
-                    if rule_a.expected_mode() == Mode::Write {
+                    if rule_a.expected_mode::<Mode>() == Mode::Write {
                         *write_dim = verb_dim;
                     }
                 }
@@ -382,6 +382,8 @@ def payload_layer_state(idx):
 fixture_dir = Path(sys.argv[1]).parent
 router_log = fixture_dir / "router-prefixes.log"
 record_routers = router_log.is_file()
+stance_marker_path = fixture_dir / "stance-test-marker"
+stance_marker = stance_marker_path.read_text() if stance_marker_path.exists() else None
 stop_file = fixture_dir / "stop-after-tree"
 stop_parts = Path(stop_file.read_text()) if stop_file.is_file() else None
 
@@ -406,7 +408,7 @@ for raw_line in sys.stdin:
         banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
             f"{bank}:{mode.title()}" for bank in ("ModePlan", "ModePayload") for mode in MODES]
         resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
-                "provenance": {"effective_tokenizer_sha256": exported_sha}}
+                "provenance": {"effective_tokenizer_sha256": exported_sha, "checkpoint_revision": exported_sha}}
         print(json.dumps(resp), flush=True)
         continue
     if op == "effective_tokenizer_chunk":
@@ -464,10 +466,17 @@ for raw_line in sys.stdin:
                     with router_log.open("a", encoding="ascii") as log:
                         print(digest.hex(), file=log)
                 norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
+                assisted = stance_marker and stance_marker in norm_key
+                if assisted:
+                    norm_key = norm_key.replace("\n" + stance_marker, "")
                 rule_indices, cur_write_dim = ([], 76) if tokenizer else ROUTE_MAP[norm_key]
                 if tokenizer:
                     top_ids = [18104]  # A fixed unmasked READ prediction supplies a reproducible routing mismatch.
+                if stance_marker:
+                    top_ids = [5140 if assisted else 200]
                 pre, res = [0.0] * D, [0.0] * D
+                if assisted:
+                    res[79] = 4.0
                 for idx in rule_indices:
                     pre[RULE_DIMS[idx]] = res[RULE_DIMS[idx]] = 6.0
                 pre[25], pre[28], res[24] = 2.0, digest[0] / 2048.0, 8.0

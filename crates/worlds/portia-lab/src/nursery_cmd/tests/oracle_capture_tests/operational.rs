@@ -634,7 +634,8 @@ fn assert_receipt_result_selector(
 
 #[test]
 fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow::Result<()> {
-    use portia_core::{EpistemicRuleTag as Rule, Mode, ResultRowPresence};
+    use portia_sql_types::EpistemicRuleTag as Rule;
+    use portia_core::{Mode, ResultRowPresence};
     use portia_nursery::procedural_sql::{
         execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation,
         CausalWorldState, DbProjectionOp, HoldBasis, NodeOracleSpec, ObservationForkFamily,

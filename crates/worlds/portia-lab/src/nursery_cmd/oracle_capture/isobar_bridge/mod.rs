@@ -1,7 +1,7 @@
 //! Certify the observation that first separates two recorded calibration histories.
 mod physical_size;
 mod shrink_replay;
-pub(in crate::nursery_cmd) use shrink_replay::{shrink_captured_pairs, ShrunkPairWitness};
+pub(in crate::nursery_cmd) use shrink_replay::{shrink_captured_pairs, take_boundary_matrices, ShrunkPairWitness, SqlBoundaryTwin};
 
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, Mode, ObservationWireChunk, RouteTag};

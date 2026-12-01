@@ -1,3 +1,4 @@
+use portia_sql_types::EpistemicRuleTag;
 use crate::{
     build_right_context_window_lines, coalesce_cartridge_epochs_for_scale,
     format_cartridge_bank_badge_for_scale, render_two_pane_tui_frame,
@@ -7,7 +8,7 @@ use crate::{
 use portia_core::bpe::TOKEN_IM_START;
 use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema};
 use portia_core::relay::RelayPhase;
-use portia_core::{CartridgeBank, EpistemicRuleTag, Mode, PenOwner};
+use portia_core::{CartridgeBank, Mode, PenOwner};
 use portia_sql::{TableRowCount, TableSchemaInfo};
 use serde_json::json;
 use unicode_width::UnicodeWidthStr;

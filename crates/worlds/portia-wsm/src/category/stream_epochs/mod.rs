@@ -4,12 +4,14 @@
 use crate::category::IndependentAuthorRenderer;
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::CartridgeBank;
+use portia_worlds_extra::category::reduction::quantitative::{
+    generate_quantitative_twin, MagnitudeProfile, QUANTITATIVE_RENDERER_ID,
+};
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair,
-    generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryPartition, CategoryWorldSpec,
+    CategoryDomainKind, CategoryPartition, CategoryWorldSpec,
     ChoiceTape, DiscourseTwinRecipe, LatentRootId, PrimaryCategoryRenderer, ReductionTwinRecipe,
     RenderedTwinPrompts, TwinOutcomeClass, TwinPair, TwinPairVerdict, WorldRenderer,
-    WordShellMagnitudeProfile, LUNA_WORD_SHELL_RENDERER_ID,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,8 +37,8 @@ pub enum WsmWorldSource {
     /// Default Category I (`Discourse`) & Category II (`Reduction`) twin generators.
     #[default]
     Category,
-    /// Embedded `300`-shell multilingual `Luna` word-problem bank (`CalibrationFit ⊥ InternalDev`).
-    LunaWordShells,
+    /// Coherent quantitative twin worlds (`CalibrationFit ⊥ InternalDev`).
+    Quantitative,
 }
 
 impl WsmWorldSource {
@@ -44,15 +46,33 @@ impl WsmWorldSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Category => "category",
-            Self::LunaWordShells => "luna-word-shells",
+            Self::Quantitative => "quantitative",
         }
+    }
+
+    pub(crate) fn validate_stream(self, config: &EpochStreamConfig) -> Result<()> {
+        if self == Self::Quantitative {
+            ensure!(
+                config.partition != CategoryPartition::InternalFresh,
+                "--world-source quantitative is forbidden on --partition fresh (InternalFresh is sealed)"
+            );
+            ensure!(
+                !config.use_independent_renderer,
+                "--world-source quantitative cannot be combined with --independent-renderer"
+            );
+            ensure!(
+                config.domain != Some(CategoryDomainKind::Discourse),
+                "--world-source quantitative produces reduction worlds only"
+            );
+        }
+        Ok(())
     }
 
     #[must_use]
     pub fn from_cli_slug(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "category" | "default" | "all" => Some(Self::Category),
-            "luna-word-shells" | "luna" | "word-shells" => Some(Self::LunaWordShells),
+            "quantitative" => Some(Self::Quantitative),
             _ => None,
         }
     }
@@ -149,7 +169,7 @@ pub struct EpochManifest {
     #[serde(default)]
     pub renderer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub magnitude_band: Option<WordShellMagnitudeProfile>,
+    pub magnitude_band: Option<MagnitudeProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_selection: Option<CategoryDomainSelection>,
     #[serde(default = "default_adaptive_dev_evidence_tier")]
@@ -288,7 +308,7 @@ struct TwinCacheKey {
     domain: Option<CategoryDomainKind>,
     renderer: &'static str,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
 }
 
 impl TwinPairStreamCache {
@@ -302,9 +322,10 @@ impl TwinPairStreamCache {
             .get_or_generate_with_source(
                 config,
                 WsmWorldSource::Category,
-                WordShellMagnitudeProfile::Mixed,
+                MagnitudeProfile::Mixed,
                 pair_idx,
             )
+            .expect("Category generation covers all partitions")
             .pair
     }
 
@@ -312,9 +333,10 @@ impl TwinPairStreamCache {
         &mut self,
         config: &EpochStreamConfig,
         world_source: WsmWorldSource,
-        magnitude_band: WordShellMagnitudeProfile,
+        magnitude_band: MagnitudeProfile,
         pair_idx: usize,
-    ) -> &StreamTwin {
+    ) -> Result<&StreamTwin> {
+        world_source.validate_stream(config)?;
         let key = TwinCacheKey {
             pair_idx,
             seed: config.seed,
@@ -329,11 +351,11 @@ impl TwinPairStreamCache {
                 let _ = self.pairs.pop_first();
             }
             let pair =
-                generate_stream_twin_pair_with_source(config, world_source, magnitude_band, pair_idx);
+                generate_stream_twin_pair_with_source(config, world_source, magnitude_band, pair_idx)?;
             self.generated_count += 1;
             self.pairs.insert(key, pair);
         }
-        &self.pairs[&key]
+        Ok(&self.pairs[&key])
     }
 
     pub fn world_and_tape_for_side(
@@ -361,7 +383,7 @@ impl TwinPairStreamCache {
 pub struct EpochStreamDriver {
     config: EpochStreamConfig,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     git_sha: Option<String>,
     stream_index_file: File,
     next_epoch_index: usize,
@@ -377,25 +399,16 @@ impl EpochStreamDriver {
         Self::new_with_source(
             config,
             WsmWorldSource::Category,
-            WordShellMagnitudeProfile::Mixed,
+            MagnitudeProfile::Mixed,
         )
     }
 
     pub fn new_with_source(
         config: EpochStreamConfig,
         world_source: WsmWorldSource,
-        magnitude_band: WordShellMagnitudeProfile,
+        magnitude_band: MagnitudeProfile,
     ) -> Result<Self> {
-        if world_source == WsmWorldSource::LunaWordShells {
-            ensure!(
-                config.partition != CategoryPartition::InternalFresh,
-                "--world-source luna-word-shells is forbidden on --partition fresh (InternalFresh is sealed; Luna word shells define CalibrationFit and InternalDev only)"
-            );
-            ensure!(
-                !config.use_independent_renderer,
-                "--world-source luna-word-shells cannot be combined with --independent-renderer"
-            );
-        }
+        world_source.validate_stream(&config)?;
         if config.partition == CategoryPartition::InternalFresh {
             ensure!(
                 config.use_independent_renderer,
@@ -537,7 +550,7 @@ impl EpochStreamDriver {
                 self.world_source,
                 self.magnitude_band,
                 pair_idx,
-            );
+            )?;
             let pair_id = twin.pair.pair_id.clone();
             let domain = twin.pair.root_id.domain;
             let held_constant_digest = hex::encode(twin.pair.held_constant_digest);
@@ -728,17 +741,17 @@ pub fn run_unbounded_category_epoch_stream<E: LiveTwinEpochExecutor>(
     run_unbounded_category_epoch_stream_with_source(
         config,
         WsmWorldSource::Category,
-        WordShellMagnitudeProfile::Mixed,
+        MagnitudeProfile::Mixed,
         executor,
     )
 }
 
-/// Stream lazy generated `TwinPair`s with explicit [`WsmWorldSource`] (`Category` or `LunaWordShells`)
-/// and [`WordShellMagnitudeProfile`] (`Standard`, `GsmHard`, `Mixed`).
+/// Stream lazy generated `TwinPair`s with explicit [`WsmWorldSource`] (`Category` or `Quantitative`)
+/// and [`MagnitudeProfile`] (`Standard`, `GsmHard`, `Mixed`).
 pub fn run_unbounded_category_epoch_stream_with_source<E: LiveTwinEpochExecutor>(
     config: &EpochStreamConfig,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     executor: &mut E,
 ) -> Result<Vec<EpochTransitionRecord>> {
     let mut driver =

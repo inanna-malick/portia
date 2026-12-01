@@ -125,6 +125,7 @@ fn format_unit_var(
     let base_tok = value.format_with_notation(notation);
     let convert = w4b_tape.choose_bool(ShrinkStage::Leaf, "w4b/reduction/unit_var");
     match unit {
+        QuantityUnit::Quantitative { .. } => format!("{base_tok} {}", unit.symbol()),
         QuantityUnit::Dimensionless => base_tok,
         QuantityUnit::Items => {
             if value.num.abs() >= value.den.saturating_mul(10_000) {
@@ -215,6 +216,7 @@ fn format_tick_with_unit(tick: i64, unit: QuantityUnit, convert: bool) -> String
         QuantityUnit::Hours => format!("{tick} hr"),
         QuantityUnit::Minutes => format!("{tick} min"),
         QuantityUnit::Days => format!("{tick} days"),
+        QuantityUnit::Quantitative { .. } => format!("{tick} {}", unit.symbol()),
         QuantityUnit::Dimensionless => tick.to_string(),
         QuantityUnit::Items => format!("{tick} units"),
         QuantityUnit::Meters => format!("{tick} m"),

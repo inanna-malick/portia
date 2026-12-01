@@ -548,6 +548,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "task_id": pkt.task_id,
                     "turns_executed": pkt.turns_executed,
+                    "epistemic": portia_core::domain::epistemic::EpistemicEvidence::epistemic_reading(&pkt.final_epistemic_state),
                     "final_epistemic_state": pkt.final_epistemic_state,
                     "patch_receipt": pkt.patch_receipt,
                     "verifier_receipt": pkt.verifier_receipt,

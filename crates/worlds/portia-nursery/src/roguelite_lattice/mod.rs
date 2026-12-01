@@ -34,5 +34,5 @@ pub use shrinking::cliff_sweep::{
 };
 pub use shrinking::hylo_shrinker::{
     shrink_failure_antichain, smallest_reproducing_causal_pair, FailureOrder, MinimalFailure,
-    StressCase,
+    OperationalShrinkAxis, StressAxis, StressCase,
 };

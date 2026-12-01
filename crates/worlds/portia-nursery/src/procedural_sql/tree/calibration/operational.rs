@@ -487,7 +487,7 @@ mod tests {
                             described.extend(tables);
                         }
                         if let StepHarvestRole::Harvest(rule) = step.harvest_role {
-                            assert_eq!(step.mode, rule.expected_mode());
+                            assert_eq!(step.mode, rule.expected_mode::<Mode>());
                             if rule == Rule::R7dAbstainPolicyHold { policy_folds.insert(fold); }
                             warm[fold] += usize::from(node.parent_node_id().is_some());
                             total[fold] += 1;

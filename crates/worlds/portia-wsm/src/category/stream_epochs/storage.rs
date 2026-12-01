@@ -40,11 +40,21 @@ fn visit_epoch_rows<T: serde::de::DeserializeOwned>(
     Ok(())
 }
 
-pub(super) fn reserve_epoch_writer(epochs_dir: &Path) -> Result<File> {
+pub(super) struct EpochWriterLock(File);
+
+impl Drop for EpochWriterLock {
+    fn drop(&mut self) {
+        // A concurrent worker fork can briefly inherit the open file description.
+        // Release the flock at the end of this writer's critical section.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn reserve_epoch_writer(epochs_dir: &Path) -> Result<EpochWriterLock> {
     let lock = File::open(epochs_dir)?;
     lock.try_lock()
         .with_context(|| format!("epoch directory {} is busy", epochs_dir.display()))?;
-    Ok(lock)
+    Ok(EpochWriterLock(lock))
 }
 
 pub(super) fn list_epoch_dirs(epochs_dir: &Path) -> Result<(usize, Vec<(usize, PathBuf)>)> {
@@ -92,7 +102,7 @@ pub(super) fn scan_existing_epochs(
     epochs_dir: &Path,
     config: &EpochStreamConfig,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
 ) -> Result<ResumeScanState> {
     let _lock = reserve_epoch_writer(epochs_dir)?;
     let (next_epoch_index, epoch_dirs) = list_epoch_dirs(epochs_dir)?;
@@ -150,11 +160,19 @@ pub(super) fn scan_existing_epochs(
                 "resume mismatch on {}: missing or mismatched Category domain_selection (requested {:?})",
                 manifest_path.display(), config.domain_selection()
             ),
-            WsmWorldSource::LunaWordShells => ensure!(
-                prior_manifest.magnitude_band == Some(magnitude_band),
-                "resume mismatch on {}: missing or mismatched Luna magnitude_band (requested {magnitude_band})",
-                manifest_path.display()
-            ),
+            WsmWorldSource::Quantitative => {
+                ensure!(
+                    prior_manifest.renderer_id.as_deref() == Some(expected_renderer_id)
+                        && prior_manifest.seed == Some(config.seed)
+                        && prior_manifest.partition == Some(config.partition),
+                    "quantitative resume requires the recorded renderer_id, seed, and partition"
+                );
+                ensure!(
+                    prior_manifest.magnitude_band == Some(magnitude_band),
+                    "resume mismatch on {}: missing or mismatched quantitative magnitude_band (requested {magnitude_band})",
+                    manifest_path.display()
+                );
+            }
         }
 
         ensure!(

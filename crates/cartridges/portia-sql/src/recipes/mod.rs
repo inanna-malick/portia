@@ -24,6 +24,7 @@ mod adapter;
 mod adapter_tests;
 mod export;
 mod starter_tokens;
+use portia_sql_types::EpistemicRuleTag;
 pub use starter_tokens::verify_sql_plan_tokenizer;
 pub use adapter::SqlPlanDomain;
 pub use export::{
@@ -34,8 +35,8 @@ pub use export::{
 use portia_compiler::error::V2CompilerError;
 use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ, TriggerHandle, WireLeaf};
 use portia_compiler::numerics::sod::ChordalAngleRad;
-use portia_core::EpistemicRuleTag as Rule;
-use portia_core::{CartridgeBank, EpistemicRuleTag, LayerIndex, Mode, NonBaseCartridgeBank, TokenId};
+use portia_sql_types::EpistemicRuleTag as Rule;
+use portia_core::{CartridgeBank, LayerIndex, Mode, NonBaseCartridgeBank, TokenId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

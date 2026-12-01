@@ -181,7 +181,8 @@ fn workspace_normal_dependencies_respect_tiers() {
             worlds.push(name);
         }
     }
-    let closures: [(&[&str], &[&str]); 5] = [
+    let closures: [(&[&str], &[&str]); 6] = [
+        (&["portia-core"], &["sqlparser"]),
         (
             &solver_free,
             &[

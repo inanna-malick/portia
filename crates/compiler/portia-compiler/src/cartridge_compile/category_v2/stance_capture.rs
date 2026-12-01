@@ -100,7 +100,7 @@ impl StanceCollector {
         split: SiblingObservationSplit,
         task: &str,
         observe: impl FnMut(&str) -> Result<(BoundaryGrade<E>, CapturedLayerState)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some((pair, raw, clear)) = StancePair::measure(
             self.domain,
             world,
@@ -129,8 +129,9 @@ impl StanceCollector {
                 .or_default()
                 .push(clear.residual.context("missing scaffolded residual")?);
             self.capture.pairs.push(pair);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn finish(self) -> Result<()> {
