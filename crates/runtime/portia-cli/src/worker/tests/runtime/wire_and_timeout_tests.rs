@@ -21,7 +21,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         "obs-0001", BTreeMap::new(), Some(ObservationOperation::SqlWrite(op)), WriteConfirmState::Ready,
         portia_sql::WriteCommitReceipt {
             op: Some(op), target_table: None, db_version_before: 0, db_version_after: 1,
-            rows_affected: 1, mutated_tables: Default::default(),
+            rows_affected: 1, effect_coverage: Default::default(), mutated_tables: Default::default(),
         },
     );
     let insert_obs = commit(portia_sql::SqlWriteOp::Insert);
@@ -158,10 +158,11 @@ fn explicit_cartridge_validation_and_stdio_worker_rpc_timeout_fail_cleanly() {
 #[cfg(feature = "tui")]
 #[test]
 fn generate_turn_records_multi_token_ids_and_followup_turn_indices_increase_monotonically() {
-    let mut kv_has_tool_obs = false;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
@@ -243,8 +244,7 @@ for line in sys.stdin:
         &mut worker,
         "Inspect wallet 101.",
         4,
-        true,
-        &mut kv_has_tool_obs,
+        &mut kv,
         Some(&mut tui_state),
         &mut events_p1,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
@@ -257,8 +257,7 @@ for line in sys.stdin:
         &mut worker,
         "Who holds wallet 101?",
         4,
-        false,
-        &mut kv_has_tool_obs,
+        &mut kv,
         Some(&mut tui_state),
         &mut events_p2,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),

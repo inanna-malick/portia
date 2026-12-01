@@ -198,6 +198,7 @@ def _sql_v1_plan(
         "width_scale": 1.0,
         "ribbon_bridge": {"wires": wires, "top_vocab_nullspace_k": 2},
         "orient_router": {
+            "exit_speaker_boost_rules": ["R4_result_readonly_answer"],
             "base_orient_beta": 3.0,
             "anti_echo_nullspace": False,
             "centroid_ray_up": True,
@@ -205,13 +206,19 @@ def _sql_v1_plan(
             "mode_prior_betas": {},
             "mode_readout_mixes": {},
         },
-        "sentence_period_diode": {
-            "promote_token_id": 198,
-            "newline_family_token_ids": [198, 271],
-            "manager_subtract_scale": 0.9,
-            "base_amp": 2.0,
+        "turn_framing": {
+            "kind": "pre_think_with_plan",
+            "step_zero_induction_ledges": [],
+            "step_zero_obligation_diodes": [],
+            "sentence_period_diode": {
+                "promote_token_id": 198,
+                "newline_family_token_ids": [198, 271],
+                "manager_subtract_scale": 0.9,
+                "base_amp": 2.0,
+            },
         },
         "payload_diodes": {
+            "close_token_id": 198,
             "base_payload_beta": 1.0,
             "include_closers": False,
         },

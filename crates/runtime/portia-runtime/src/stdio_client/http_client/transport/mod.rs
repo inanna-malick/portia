@@ -4,7 +4,6 @@ use super::http_policy::lock_unpoisoned;
 use super::HttpInklingWorkerClient;
 use crate::error::{Result, RuntimeError, WorkerFatalError};
 use crate::stdio_client::mount_state::RuntimeProvenance;
-use crate::stdio_client::pipes::merge_legacy_capture;
 use crate::stdio_client::protocol::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
     GeneratedQwenDeflatedSiblingsOutcome, GeneratedRawTokensBatchOutcome,
@@ -284,7 +283,6 @@ impl WorkerTransport for HttpInklingWorkerClient {
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
         let eff = self.effective_capture(capture);
-        let fb = eff.layers.first().copied();
         let req = WorkerRequest::Prefill {
             token_batches: Vec::new(),
             bank,
@@ -301,11 +299,10 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 token_ids,
                 captured_layers,
                 captured_sites,
-                captured_pre_mlp,
                 top_token_ids,
             } => Ok(PrefillOutcome {
                 token_ids,
-                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_layers,
                 captured_sites,
                 top_token_ids,
             }),
@@ -437,7 +434,6 @@ impl WorkerTransport for HttpInklingWorkerClient {
         capture: &CaptureRequest,
     ) -> Result<ConsumeTokenOutcome> {
         let eff = self.effective_capture(capture);
-        let fb = eff.layers.first().copied();
         let req = WorkerRequest::ConsumeToken {
             bank,
             pen,
@@ -452,18 +448,16 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 token_ids,
                 captured_layers,
                 captured_sites,
-                captured_pre_mlp,
                 top_token_ids,
             }
             | WorkerResponse::Prefilled {
                 token_ids,
                 captured_layers,
                 captured_sites,
-                captured_pre_mlp,
                 top_token_ids,
             } => Ok(ConsumeTokenOutcome {
                 token_ids,
-                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_layers,
                 captured_sites,
                 top_token_ids,
             }),

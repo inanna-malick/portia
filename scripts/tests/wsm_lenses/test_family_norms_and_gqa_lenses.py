@@ -278,6 +278,19 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
             ("R10_result_after_verify", "Result", verified),
         ]
         n_rows = len(row_banks)
+        decisions = []
+        for (rule, mode, start), end in zip(router_turns, [read, readonly, verified, n_rows]):
+            rec = dict(rule=rule, expected_mode=mode, warranted=True, router_row=start,
+                       positive_router_row=start, capture_row_count=end-start, world_id=0,
+                       entry="cold", episode_index=start, node_id=0, tree_id=f"tree-{start}",
+                       trajectory_id=f"{start:064x}", variant="canonical_primary")
+            if mode == "Result":
+                returned = start == readonly
+                selector_row = readonly_payload[2] if returned else verified_payload[2]
+                rec["result_selector"] = dict(result_payload_row=selector_row, target_token_id=64331 if returned else 8631,
+                                              presence="non_empty" if returned else "empty",
+                                              return_prefix_token_ids=[4, 4], unmasked_top_token_id=None)
+            decisions.append(rec)
         x_mat = rng.normal(0.0, 1.0, size=(n_rows, d)).round(5).tolist()
         r_mat = (rng.normal(0.0, 0.02, size=(n_rows, d))).round(5).tolist()  # tiny residual norm so `rms_norm_eps` matters!
 
@@ -294,50 +307,57 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 "width_scale": 1.0,
                 "ribbon_bridge": {"wires": []},
                 "orient_router": {
+                    "exit_speaker_boost_rules": [],
                     "base_orient_beta": 3.0,
                     "anti_echo_nullspace": use_anti_echo,
                     "centroid_ray_up": True,
                     "mode_prior_betas": {},
                     "mode_readout_mixes": {},
                 },
-                "sentence_period_diode": {
-                    "promote_token_id": 198,
-                    "newline_family_token_ids": [198, 271],
-                    "manager_subtract_scale": 0.9,
-                    "base_amp": 2.0,
-                },
-                "step_zero_induction_ledges": [
-                    {
-                        "name": "ledge_plan_probe",
-                        "bank_name": "ModePlan:Probe",
-                        "preceding_bank_name": "OrientTrunk",
-                        "promote_token_id": 5369,
-                        "suppress_token_ids": [353],
-                        "suppress_weight": 0.8,
-                        "base_amp": 1.5,
-                    }
-                ],
-                "step_zero_obligation_diodes": [
-                    {
-                        "obligation_id": "plan_read_step0_5369",
-                        "promote_starter": " Ins",
-                        "suppress_starters": [" Check"],
-                        "base_amp": 1.8,
-                    }
-                ],
-                "payload_diodes": {
-                    "base_payload_beta": 1.0,
-                    "include_closers": True,
-                    "result_array_open_diode": {
-                        "promote_token_id": 64331,
-                        "suppress_token_ids": [8631],
-                        "suppress_weight": 0.85,
+                "turn_framing": {
+                    "kind": "pre_think_with_plan",
+                    "sentence_period_diode": {
+                        "promote_token_id": 198,
+                        "newline_family_token_ids": [198, 271],
+                        "manager_subtract_scale": 0.9,
                         "base_amp": 2.0,
                     },
+                    "step_zero_induction_ledges": [
+                        {
+                            "name": "ledge_plan_probe",
+                            "bank_name": "ModePlan:Probe",
+                            "preceding_bank_name": "OrientTrunk",
+                            "promote_token_id": 5369,
+                            "suppress_token_ids": [353],
+                            "suppress_weight": 0.8,
+                            "base_amp": 1.5,
+                        }
+                    ],
+                    "step_zero_obligation_diodes": [
+                        {
+                            "obligation_id": "plan_read_step0_5369",
+                            "promote_starter": " Ins",
+                            "suppress_starters": [" Check"],
+                            "base_amp": 1.8,
+                        }
+                    ],
                     "readonly_plan_step0_diode": {
+                        "fork_token_offset": 0, "min_span_tokens": 3,
                         "promote_token_id": 763,
                         "suppress_token_ids": [3301],
                         "suppress_weight": 0.88,
+                        "base_amp": 2.0,
+                    },
+                },
+                "payload_diodes": {
+                    "close_token_id": 198,
+                    "base_payload_beta": 1.0,
+                    "include_closers": True,
+                    "result_array_open_diode": {
+                        "fork_token_offset": 2, "min_span_tokens": 7,
+                        "promote_token_id": 64331,
+                        "suppress_token_ids": [8631],
+                        "suppress_weight": 0.85,
                         "base_amp": 2.0,
                     },
                 },
@@ -351,9 +371,14 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 "activations": {"1": x_mat},
                 "residuals": {"1": r_mat},
                 "row_trajectory_ids": [0] * n_rows,
+                "capture_row_token_ids": [
+                    64331 if i == readonly_payload[2] else 8631 if i == verified_payload[2] else 4
+                    for i in range(n_rows)
+                ],
+                "oracle_decisions": decisions,
                 "capture_row_banks": row_banks,
-                "nonempty_result_pos2_indices": [readonly_payload[2]],
-                "empty_result_pos2_indices": [verified_payload[2]],
+                "nonempty_result_fork_rows": [readonly_payload[2]],
+                "empty_result_fork_rows": [verified_payload[2]],
                 "lowered_circuit_plan": plan,
                 "compiler_weight_geometry": {
                     "norm_weight": norm_w,

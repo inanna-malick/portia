@@ -60,7 +60,19 @@ pub enum PersonaCard {
     SkepticalAuditor,
 }
 
+/// Grammatical address for languages that distinguish a familiar singular and a polite form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressForm { Familiar, Formal }
+
 impl PersonaCard {
+    pub const fn address_form(self) -> AddressForm {
+        match self {
+            Self::DirectEngineer | Self::CasualTeammate | Self::OnCallResponder | Self::MultilingualPeer => AddressForm::Familiar,
+            Self::CarefulSteward | Self::ProductAnalyst | Self::SupportLead | Self::SkepticalAuditor => AddressForm::Formal,
+        }
+    }
+
     pub const ALL: [Self; 8] = [
         Self::DirectEngineer,
         Self::CasualTeammate,

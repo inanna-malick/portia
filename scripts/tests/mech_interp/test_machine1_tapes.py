@@ -52,6 +52,7 @@ def retention_fixture(post=False, worlds=(1,)):
                         tape={'router': dict(span=orient.id, token=1)})
         if mode == 'Result':
             decision['tape']['result_fork'] = dict(span=spans[-2].id, token=1)
+            decision['tape']['payload'] = dict(span=spans[-2].id, tokens=[0, 2])
         result = OperationalTape(decision, tuple(ids), tuple(spans), len(history), observations)
         tapes.append(result)
         return result
@@ -73,7 +74,7 @@ def retention_fixture(post=False, worlds=(1,)):
             signed = [dict(requested_bank=s.bank, text=s.text, token_ids=list(result.ids[s.start:s.stop]))
                       for s in result.spans[:result.history_size]]
             arms.append(dict(world_id=world, trajectory_id=trajectory, router_row=result.decision['router_row'],
-                             target_sql_step=2, history_spans=signed, return_token_id=62, target_token_id=63+outcome))
+                             target_sql_step=2, history_spans=signed, return_prefix_token_ids=[62], target_token_id=63+outcome))
         records.append(dict(family='result_presence', pair_id=f'fork-{world}', original_arms=arms,
                             first_differing_span=len(history) - 1))
     return tapes, records

@@ -75,6 +75,7 @@ pub(in crate::nursery_cmd) struct MeasuredDecision {
     result_selector: Option<ResultSelector>,
     physical_size: SqliteSize,
     history_sha256: String,
+    tool_observations_sha256: String,
     // Row in boundary.{pass,fail}.{activations,residuals}.L for every captured layer L.
     activation_row: usize,
     #[serde(skip)]
@@ -91,7 +92,19 @@ impl ReplayArm {
             None if self.original_result_selector.is_none() => self.replayed_choice.agrees(self.warrant.0),
             None => None,
         };
-        let Some(passed) = agreement else { return Ok(BoundaryGrade::Inapplicable) };
+        let passed = match agreement {
+            Some(true) => true,
+            Some(false) if self.original_failure_reproduced => false,
+            _ => return Ok(BoundaryGrade::Inapplicable),
+        };
+        let mut history = Sha256::new();
+        let mut observations = Sha256::new();
+        for span in &self.history_spans {
+            span.hash_consumed_tokens(&mut history).context("boundary history lacks consumed BPE IDs")?;
+            if matches!(span.kind, EpisodeSpanKind::ToolObservation { .. }) {
+                span.hash_consumed_tokens(&mut observations).context("boundary ToolObs lacks consumed BPE IDs")?;
+            }
+        }
         let measured = MeasuredDecision {
             rule: self.rule,
             warrant: self.warrant,
@@ -99,7 +112,8 @@ impl ReplayArm {
             result_selector: self.replayed_result_selector,
             physical_size: self.size,
             activation_row: 0, layers: self.layers,
-            history_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&self.history_spans)?)),
+            history_sha256: format!("{:x}", history.finalize()),
+            tool_observations_sha256: format!("{:x}", observations.finalize()),
         };
         Ok(if passed { BoundaryGrade::Pass(measured) } else { BoundaryGrade::Fail(measured) })
     }
@@ -264,7 +278,7 @@ impl ReplayWorker<'_> {
                 && tree.channel == self.config.channel
                 && tree.episode_index == original.episode_index
                 && tree.world.seed() == original.seed
-                && tree.world.causal_state().copied() == Some(state),
+                && *tree.world.causal_state() == state,
             "isobar rebuild changed the requested world or channel"
         );
         let Some(node) = tree.nodes.get(original.node_id) else {
@@ -322,12 +336,16 @@ impl ReplayWorker<'_> {
         let mut record = |layer, pre: &portia_compiler::CaptureRows, residual: &portia_compiler::CaptureRows| -> Result<()> {
             ensure!(row < pre.len() && row < residual.len(), "missing measured boundary cursor at layer {layer}, row {row}");
             layers.insert(portia_core::LayerIndex(layer), portia_core::CapturedLayerState {
-                pre_mlp: pre.row(row).to_vec(), residual: Some(residual.row(row).to_vec()),
+                pre_mlp: pre.row(row)?.to_vec(), residual: Some(residual.row(row)?.to_vec()),
             });
             Ok(())
         };
         record(sink.target_layer, &sink.pre_rows, &sink.res_rows)?;
-        if let Some(aux) = sink.aux_layer.filter(|l| *l != sink.target_layer) {
+        // The capture protocol permits a target-only worker. A partially supplied
+        // auxiliary matrix has packed row numbers and cannot identify this cursor.
+        if let Some(aux) = sink.aux_layer.filter(|l| *l != sink.target_layer && !sink.aux_pre_rows.is_empty()) {
+            ensure!(sink.aux_pre_rows.len() == sink.pre_rows.len() && sink.aux_res_rows.len() == sink.res_rows.len(),
+                "partially supplied auxiliary boundary layer {aux} has no reliable row alignment");
             record(aux, &sink.aux_pre_rows, &sink.aux_res_rows)?;
         }
         Ok(Some(ReplayArm {
@@ -393,7 +411,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                 tree.episode_index == arm.episode_index
                     && tree.world.seed() == arm.seed
                     && tree.channel == config.channel
-                    && tree.world.causal_state() == Some(&arm.state)
+                    && tree.world.causal_state() == &arm.state
             });
             let found = matches
                 .next()
@@ -453,7 +471,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                         return Ok(BoundaryGrade::Inapplicable);
                     };
                     replay.decision_grade()
-                })?.filter(|twin| twin.pass.evidence.physical_size != twin.fail.evidence.physical_size);
+                }, |fail: &MeasuredDecision, pass| fail.physical_size != pass.physical_size && fail.tool_observations_sha256 != pass.tool_observations_sha256)?;
             }
             if result.worlds == original {
                 continue;
@@ -478,11 +496,15 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
 
 /// Store only the accepted fail/pass endpoints. Their dedicated matrices stay separate from
 /// raw fit and guard rows, and the parent record supplies the world, task and source trajectory.
-pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) -> BTreeMap<String, Vec<Vec<f64>>> {
+pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) -> Result<BTreeMap<String, Vec<Vec<f64>>>> {
     let mut matrices: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
     let boundaries = pairs.records.iter_mut().flat_map(|r| r.boundaries.iter_mut().flatten());
+    let mut expected_layers = None;
     for (row, twin) in boundaries.enumerate() {
         for (grade, endpoint) in [("pass", &mut twin.pass), ("fail", &mut twin.fail)] {
+            let layers: Vec<_> = endpoint.evidence.layers.keys().copied().collect();
+            ensure!(expected_layers.get_or_insert_with(|| layers.clone()) == &layers,
+                "boundary endpoints have different capture layers at row {row}");
             endpoint.evidence.activation_row = row;
             for (layer, state) in std::mem::take(&mut endpoint.evidence.layers) {
                 matrices.entry(format!("boundary.{grade}.activations.{}", layer.0)).or_default().push(state.pre_mlp);
@@ -492,5 +514,5 @@ pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) 
             }
         }
     }
-    matrices
+    Ok(matrices)
 }

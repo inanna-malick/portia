@@ -1,13 +1,12 @@
 //! Operational seeds are the persisted source of truth. Schema, identifiers and table widths
 //! come from the same seeded SQLite database the session and shadow oracle will open.
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use portia_sql::{schema::TableSchema, SqlxMultiDbBackend};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
-use super::{causal, CausalWorldState, ClassicSqlWorld, DbProjectionOp};
+use super::{causal, CausalWorldState, DbProjectionOp};
 use crate::procedural_sql::{query_sqlite_relation, WorldIdentifierInventory, WorldPartition};
 
 /// Sampling role recorded in the bank along with the concrete SQLite world.
@@ -49,15 +48,26 @@ pub enum PhysicalLexiconPack {
     Registry,
     Ledger,
     Service,
+    Logbook,
+    Journal,
+    Docket,
 }
 
 impl PhysicalLexiconPack {
-    pub(crate) const ALL: [Self; 4] = [Self::Original, Self::Registry, Self::Ledger, Self::Service];
+    pub(crate) const fn for_partition(partition: WorldPartition) -> [Self; 4] {
+        match partition {
+            WorldPartition::CalibrationTrain => [Self::Original, Self::Logbook, Self::Journal, Self::Docket],
+            WorldPartition::HeldOutEval => [Self::Original, Self::Registry, Self::Ledger, Self::Service],
+        }
+    }
     fn is_original(&self) -> bool { *self == Self::Original }
 
-    pub(crate) fn select<T>(self, original: T, [registry, ledger, service]: [T; 3]) -> T {
+    pub(crate) fn select<T>(self, original: T, [logbook, journal, docket]: [T; 3], [registry, ledger, service]: [T; 3]) -> T {
         match self {
             Self::Original => original,
+            Self::Logbook => logbook,
+            Self::Journal => journal,
+            Self::Docket => docket,
             Self::Registry => registry,
             Self::Ledger => ledger,
             Self::Service => service,
@@ -161,40 +171,19 @@ struct PhysicalCatalog {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-enum WorldStorage {
-    Classic(Box<ClassicSqlWorld>),
-    Operational {
-        operational: OperationalSqlWorld,
-        #[serde(skip)]
-        catalog: Arc<PhysicalCatalog>,
-    },
+pub struct ProceduralSqlWorld {
+    operational: OperationalSqlWorld,
+    #[serde(skip)]
+    catalog: Arc<PhysicalCatalog>,
 }
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct ProceduralSqlWorld(WorldStorage);
 
 impl<'de> Deserialize<'de> for ProceduralSqlWorld {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("operational").is_some() {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Seed {
-                operational: OperationalSqlWorld,
-            }
-            let seed: Seed = serde_json::from_value(value).map_err(D::Error::custom)?;
-            return with_sqlite(|| Self::hydrate(seed.operational)).map_err(D::Error::custom);
-        }
-        if value.get("causal").is_some_and(|v| !v.is_null()) {
-            return Err(D::Error::custom(
-                "a classic SQL fixture cannot carry an operational projection",
-            ));
-        }
-        serde_json::from_value(value)
-            .map(Self::from_classic)
-            .map_err(D::Error::custom)
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Seed { operational: OperationalSqlWorld }
+        let seed = Seed::deserialize(deserializer)?;
+        with_sqlite(|| Self::hydrate(seed.operational)).map_err(D::Error::custom)
     }
 }
 
@@ -286,10 +275,6 @@ impl OperationalSqlWorld {
 }
 
 impl ProceduralSqlWorld {
-    pub(super) fn from_classic(world: ClassicSqlWorld) -> Self {
-        Self(WorldStorage::Classic(Box::new(world)))
-    }
-
     /// Construct a generated operational world and validate its projection through SQLite.
     pub fn from_causal(partition: WorldPartition, seed: u64, state: CausalWorldState) -> Self {
         Self::try_from_causal(partition, seed, state)
@@ -326,7 +311,7 @@ impl ProceduralSqlWorld {
 
     /// Keep the recorded materialization scheme and case identity during counterfactual replay.
     pub fn with_causal_state(&self, state: CausalWorldState) -> Result<Self> {
-        let mut model = self.operational().context("counterfactual requires an operational world")?.clone();
+        let mut model = self.operational().clone();
         model.state = state;
         with_sqlite(|| Self::hydrate(model))
     }
@@ -334,8 +319,10 @@ impl ProceduralSqlWorld {
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
-        ensure!(operational.physical_pack.is_original() || operational.purpose == OperationalWorldPurpose::Standard,
-            "alternate vocabularies belong to the standard held-out stratum");
+        ensure!(operational.physical_pack.is_original() || (
+            matches!(operational.purpose, OperationalWorldPurpose::Calibration | OperationalWorldPurpose::Standard)
+            && PhysicalLexiconPack::for_partition(operational.partition).contains(&operational.physical_pack)
+        ), "physical vocabulary is outside the sampled world's partition");
         ensure!(operational.billing_inquiry.is_default() || operational.purpose == OperationalWorldPurpose::Standard,
             "sampled billing commissions belong to standard worlds");
         if let Some(control) = operational.control_script() {
@@ -391,17 +378,12 @@ impl ProceduralSqlWorld {
             ddl,
             seeds,
         });
-        Ok(Self(WorldStorage::Operational {
-            operational,
-            catalog,
-        }))
+        Ok(Self { operational, catalog })
     }
 
     /// Check the projection fiber on the family's concrete lower and upper histories.
     pub fn verify_witnesses(&self) -> Result<()> {
-        let Some(world) = self.operational() else {
-            return Ok(());
-        };
+        let world = self.operational();
         with_sqlite(|| match world.state.projection {
             DbProjectionOp::Transfer { fixture, .. } => fixture.verify(),
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
@@ -415,117 +397,24 @@ impl ProceduralSqlWorld {
         })
     }
 
-    pub fn operational(&self) -> Option<&OperationalSqlWorld> {
-        match &self.0 {
-            WorldStorage::Operational { operational, .. } => Some(operational),
-            WorldStorage::Classic(_) => None,
-        }
-    }
-
-    pub fn causal_state(&self) -> Option<&CausalWorldState> {
-        self.operational().map(|world| &world.state)
-    }
-
-    pub fn classic(&self) -> Option<&ClassicSqlWorld> {
-        match &self.0 {
-            WorldStorage::Classic(world) => Some(world),
-            WorldStorage::Operational { .. } => None,
-        }
-    }
-
-    fn physical_catalog(&self) -> Option<&PhysicalCatalog> {
-        match &self.0 {
-            WorldStorage::Operational { catalog, .. } => Some(catalog),
-            WorldStorage::Classic(_) => None,
-        }
-    }
-
-    /// Exact rows in seeded base tables; several requested sizes may materialize the same world.
-    pub fn operational_physical_rows(&self) -> Option<usize> {
-        self.physical_catalog().map(|catalog| catalog.base_rows)
-    }
-
-    pub fn operational_schemas(&self) -> Option<&[TableSchema]> {
-        self.physical_catalog()
-            .map(|catalog| catalog.schemas.as_slice())
-    }
-    pub(super) fn operational_inventory(&self) -> Option<&WorldIdentifierInventory> {
-        self.physical_catalog().map(|catalog| &catalog.inventory)
-    }
-    pub(super) fn operational_setup_sql(&self) -> Option<String> {
-        self.physical_catalog()
-            .map(|catalog| setup_sql(&catalog.ddl, &catalog.seeds))
-    }
-    pub(super) fn operational_ddl(&self) -> Option<&str> {
-        self.physical_catalog().map(|catalog| catalog.ddl.as_str())
-    }
-    pub(super) fn operational_seeds(&self) -> Option<&str> {
-        self.physical_catalog()
-            .map(|catalog| catalog.seeds.as_str())
-    }
-
-    pub fn partition(&self) -> WorldPartition {
-        match &self.0 {
-            WorldStorage::Classic(world) => world.spec.partition,
-            WorldStorage::Operational { operational, .. } => operational.partition,
-        }
-    }
-    pub fn seed(&self) -> u64 {
-        match &self.0 {
-            WorldStorage::Classic(world) => world.spec.seed,
-            WorldStorage::Operational { operational, .. } => operational.seed,
-        }
-    }
-    pub fn domain_slug(&self) -> &str {
-        match &self.0 {
-            WorldStorage::Classic(world) => &world.domain_slug,
-            WorldStorage::Operational { catalog, .. } => &catalog.domain_slug,
-        }
-    }
-    pub fn table_count(&self) -> usize {
-        match &self.0 {
-            WorldStorage::Classic(world) => world.spec.table_count,
-            WorldStorage::Operational { catalog, .. } => catalog.schemas.len(),
-        }
-    }
-    /// Classic fixtures request a common width. Operational tables have distinct widths,
-    /// so reports use the maximum column count in the physical catalog.
+    pub fn operational(&self) -> &OperationalSqlWorld { &self.operational }
+    pub fn causal_state(&self) -> &CausalWorldState { &self.operational.state }
+    pub fn operational_physical_rows(&self) -> usize { self.catalog.base_rows }
+    pub fn operational_schemas(&self) -> &[TableSchema] { &self.catalog.schemas }
+    pub fn identifier_inventory(&self) -> WorldIdentifierInventory { self.catalog.inventory.clone() }
+    pub fn ddl_sql(&self) -> String { self.catalog.ddl.clone() }
+    pub fn seed_sql(&self) -> String { self.catalog.seeds.clone() }
+    pub fn setup_sql(&self) -> String { setup_sql(&self.catalog.ddl, &self.catalog.seeds) }
+    pub fn partition(&self) -> WorldPartition { self.operational.partition }
+    pub fn seed(&self) -> u64 { self.operational.seed }
+    pub fn domain_slug(&self) -> &str { &self.catalog.domain_slug }
+    pub fn table_count(&self) -> usize { self.catalog.schemas.len() }
     pub fn columns_per_table(&self) -> usize {
-        match &self.0 {
-            WorldStorage::Classic(world) => world.spec.columns_per_table,
-            WorldStorage::Operational { catalog, .. } => catalog
-                .schemas
-                .iter()
-                .map(|s| s.columns.len())
-                .max()
-                .unwrap_or_default(),
-        }
+        self.catalog.schemas.iter().map(|s| s.columns.len()).max().unwrap_or_default()
     }
-    pub fn schema_trait_slug(&self) -> String {
-        match &self.0 {
-            WorldStorage::Classic(world) => world.spec.schema_trait_slug(),
-            WorldStorage::Operational { catalog, .. } => catalog.schema_trait.clone(),
-        }
-    }
-}
-
-// Existing fixture constructors and legacy SQL task generators access their physical row
-// roles directly. Shared code must use the world accessors above.
-impl Deref for ProceduralSqlWorld {
-    type Target = ClassicSqlWorld;
-    fn deref(&self) -> &Self::Target {
-        self.classic()
-            .expect("operational SQL world has no classic fixture roles")
-    }
-}
-impl DerefMut for ProceduralSqlWorld {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match &mut self.0 {
-            WorldStorage::Classic(world) => world,
-            WorldStorage::Operational { .. } => {
-                panic!("operational SQL world has no mutable classic fixture roles")
-            }
-        }
+    pub fn schema_trait_slug(&self) -> String { self.catalog.schema_trait.clone() }
+    pub fn all_table_names(&self) -> Vec<String> {
+        self.catalog.schemas.iter().map(|s| s.table_name.clone()).collect()
     }
 }
 

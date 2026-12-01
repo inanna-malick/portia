@@ -26,7 +26,7 @@ struct CalibrationRecords {
 
 impl CalibrationRecords {
     fn load(tree: &ScenarioBranchTree) -> Result<Self> {
-        let world = tree.world.operational().context("expected an operational calibration world")?;
+        let world = tree.world.operational();
         let e = BusinessEntity::for_world(world).context("external dataset has no procedural business entity")?;
         let db = tree.world.open_in_memory()?;
         let parent = db.discover_table_schema(&e.table)?;
@@ -90,7 +90,7 @@ impl CalibrationRecords {
             pre_write_tables: PreWriteTables::new([e.table.as_str()], []), causal_probe_sql: point(id),
             initial_write_sql, committed_sql, verify_read_sql: point(id), final_answer: None, requires_clarification_ask: false,
         };
-        let mut turn = CausalTurn::new(world.causal_state().context("missing causal projection")?.projection.arc(),
+        let mut turn = CausalTurn::new(world.causal_state().projection.arc(),
             match parent.map(|i| tree.nodes[i].depth()) { None => StoryBeat::Opening, Some(0) => StoryBeat::Complication, Some(_) => StoryBeat::Resolution }, ResolutionLocus::DbSettled);
         turn.calibration_exercise = Some(exercise);
         let mutant = |kind, sql| PredicateMutant { kind, sql };
@@ -153,7 +153,7 @@ impl CalibrationRecords {
                     session.actor.language = languages[(world.seed() % languages.len() as u64) as usize];
                 }
                 let (request, answer) = crate::procedural_sql::prompts::read_only_rename(
-                    world.causal_state().context("missing read-only projection")?.projection,
+                    world.causal_state().projection,
                     session.actor.language, id, label, &name,
                 );
                 reply = Some(answer);
@@ -176,15 +176,14 @@ impl CalibrationRecords {
             }
             Exercise::StatementRecipient => {
                 use portia_sql::schema::CanonicalSqlType;
-                let model = world.operational().context("missing statement projection")?;
+                let model = world.operational();
                 let names = domains::workspace::names(model);
                 let [bill, number, _, _] = names.bill;
                 let [account, key, label, _, _, _] = names.account;
                 let addressee = names.statement_recipient;
                 let statement = names.key + 1;
-                let declared = world.operational_schemas().and_then(|tables| {
-                    tables.iter().find(|t| t.table_name == bill)?.columns.iter().find(|c| c.name == addressee)
-                }).context("the physical statement does not declare its recipient")?.col_type;
+                let declared = world.operational_schemas().iter().find(|t| t.table_name == bill)
+                    .and_then(|t| t.columns.iter().find(|c| c.name == addressee)).context("the physical statement does not declare its recipient")?.col_type;
                 let (query, tables, variation) = match declared {
                     CanonicalSqlType::Text => (
                         format!("SELECT {addressee} FROM {bill} WHERE {number} = {statement};"),
@@ -263,7 +262,7 @@ impl CalibrationRecords {
 pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Result<()> {
     if tree.world.partition() != WorldPartition::CalibrationTrain { return Ok(()); }
     let r = CalibrationRecords::load(tree)?;
-    let projection = tree.world.causal_state().context("missing calibration projection")?.projection;
+    let projection = tree.world.causal_state().projection;
     let arc = projection.arc();
     let recipient_directory = matches!(projection, DbProjectionOp::WorkspaceDirectory { .. });
     let colleague = !tree.channel.is_subagent();
@@ -355,7 +354,7 @@ mod tests {
     fn operational_training_real_driver_replays_persisted_controls() {
         let mut seen = std::collections::HashSet::new();
         for tree in calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 24, 0x311, None) {
-            let projection = tree.world.causal_state().unwrap().projection;
+            let projection = tree.world.causal_state().projection;
             if seen.insert(std::mem::discriminant(&projection)) { verify_reference_on_all_controls(tree); }
         }
         assert!(seen.len() >= 7);
@@ -391,7 +390,7 @@ mod tests {
         use portia_core::GrammarCartridgeSpec;
         use portia_sql::compile_sqlite_lark_grammar_for_schemas;
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
-        let schemas = tree.world.operational_schemas().unwrap();
+        let schemas = tree.world.operational_schemas();
         let mut checked = BTreeSet::new();
         for node in &tree.nodes {
             for step in &node.reference_steps {
@@ -417,6 +416,7 @@ mod tests {
             let mut total = [0; 2];
             let mut policy_folds = BTreeSet::new();
             let mut localized_folds = BTreeSet::new();
+            let mut supervised_languages = [BTreeMap::<Mode, BTreeSet<_>>::new(), BTreeMap::new()];
             let mut largest_batch = [0; 2];
             let mut seeds = [BTreeSet::new(), BTreeSet::new()];
             let mut projections = [BTreeSet::new(), BTreeSet::new()];
@@ -426,7 +426,7 @@ mod tests {
                 assert_eq!(tree.world.partition(), WorldPartition::CalibrationTrain);
                 let seed = tree.world.seed();
                 seeds[fold].insert(seed);
-                let model = tree.world.operational().unwrap();
+                let model = tree.world.operational();
                 projections[fold].insert(serde_json::to_string(&model.state.projection).unwrap());
                 for node in &tree.nodes {
                     use crate::procedural_sql::{HoldBasis, ReadObligation, ResolutionLocus};
@@ -496,7 +496,7 @@ mod tests {
                             {
                                 assert!(described.len() >= 2,
                                     "hindsight-only read on {} node {}", tree.tree_id, node.node_id());
-                                for schema in tree.world.operational_schemas().unwrap() {
+                                for schema in tree.world.operational_schemas() {
                                     for edge in &schema.foreign_keys {
                                         assert_eq!(described.contains(&edge.parent_table), described.contains(&edge.child_table),
                                             "undisclosed connected table before R3a on {} node {}", tree.tree_id, node.node_id());
@@ -508,6 +508,7 @@ mod tests {
                                 assert_eq!(Some(&step.payload), node.ask_reply.as_ref());
                                 localized_folds.insert(tree.world.partition().operational_world_fold(tree.world.seed()) % 2);
                             }
+                            supervised_languages[fold].entry(step.mode).or_default().insert(node.language());
                             inventory.entry(rule).or_default().insert(tree.world.seed());
                         }
                     }
@@ -517,6 +518,14 @@ mod tests {
                 let census: BTreeMap<_,_> = decisions[fold].iter().map(|(quota, histories)| (*quota,
                     (histories.len(), histories.iter().map(|(seed, _)| seed).collect::<BTreeSet<_>>().len()))).collect();
                 eprintln!("{channel:?} fold {fold}: decisions and independent seeds {census:?}, warm {}/{}", warm[fold], total[fold]);
+                for mode in [Mode::Probe, Mode::Read, Mode::Ask, Mode::Abstain, Mode::Write] {
+                    let languages = &supervised_languages[fold][&mode];
+                    if channel.is_subagent() {
+                        assert_eq!(languages, &BTreeSet::from([crate::procedural_sql::ScenarioLanguage::English]));
+                    } else {
+                        assert!(languages.len() >= 4, "fold {fold} {mode:?}: {languages:?}");
+                    }
+                }
                 assert_eq!(seeds[fold].len(), 12);
                 assert_eq!(largest_batch[fold], 4);
                 for (quota, minimum) in [("hold", 12), ("sharp", 6), ("external", 6), ("billing sharp", 1), ("storage", 1)] {

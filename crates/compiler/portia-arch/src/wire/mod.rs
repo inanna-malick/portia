@@ -89,6 +89,8 @@ pub struct HeadwindAudit {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginAssistAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<portia_core::WireBankKey>,
     pub layer: usize,
     pub slot_lo: usize,
     pub microturn_degrees: f64,

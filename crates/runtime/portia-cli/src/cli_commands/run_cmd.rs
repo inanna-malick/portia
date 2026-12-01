@@ -17,7 +17,7 @@ pub(in crate::cli_commands) const MISSING_TUI_FEATURE_MSG: &str =
 
 pub fn inspect_subcommand(db: &str) -> Result<()> {
     let target = portia_sql::DbTarget::parse(db).map_err(|e| scrub_db_url_error(e, db))?;
-    let driver = LiveSqlSessionDriver::open_target_with_policy(
+    let driver = LiveSqlSessionDriver::open(
         target,
         portia_core::SessionWritePolicy::ReadOnly,
     )
@@ -79,15 +79,8 @@ pub fn run_subcommand(
             SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
         );
     let writes_committed = receipt.writes_committed;
-    if (session_res.is_err() || non_terminal)
-        && (writes_committed > 0 || session.driver.has_unverified_writes())
-    {
-        let _ = session.worker.reset_session();
-        if writes_committed > 0 {
-            eprintln!(
-                "[portia-cli] Warning: turn interrupted after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable."
-            );
-        }
+    if (session_res.is_err() || non_terminal) && writes_committed > 0 {
+        eprintln!("[portia-cli] Warning: turn interrupted after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable.");
     }
     if summary_only {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
@@ -111,7 +104,6 @@ pub fn run_subcommand(
 #[cfg(feature = "tui")]
 fn reconcile_tui_run_outcome(
     driver: &mut LiveSqlSessionDriver,
-    worker: &mut crate::worker::StdioQwenWorkerClient,
     tui_state: &mut crate::tui::TwoPaneTuiState,
     receipt: &crate::worker::SessionSummaryReceipt,
     db_ver_before: u64,
@@ -141,7 +133,6 @@ fn reconcile_tui_run_outcome(
     });
 
     if let Some(err) = err {
-        let _ = worker.reset_session();
         tui_state.rollback_streaming_turn();
         let (title, detail) = format_surfaced_error_note(err);
         let detail = match &durable_warning {
@@ -152,7 +143,6 @@ fn reconcile_tui_run_outcome(
             .interactions
             .push(InteractionItem::HarnessNote { title, detail });
     } else if non_terminal && (writes_committed > 0 || has_unverified_writes) {
-        let _ = worker.reset_session();
         if let Some(ref warn) = durable_warning {
             tui_state.interactions.push(InteractionItem::HarnessNote {
                 title: "Turn Interrupted".to_string(),
@@ -185,8 +175,7 @@ fn run_subcommand_with_tui_snapshot(
         &mut session.worker,
         prompt,
         session.max_turns,
-        true,
-        &mut false,
+        &mut portia_runtime::WarmKvSessionState::default(),
         None,
         Some(&mut session.tui_state),
         &mut transcript_events,
@@ -206,7 +195,6 @@ fn run_subcommand_with_tui_snapshot(
     );
     let durable_warning = reconcile_tui_run_outcome(
         &mut session.driver,
-        &mut session.worker,
         &mut session.tui_state,
         &receipt,
         db_ver_before,
@@ -244,7 +232,7 @@ mod tests {
 
     #[test]
     fn run_tui_interrupted_after_committed_write_preserves_unverified_tables_and_emits_warning() {
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
              INSERT INTO orders VALUES (1, 'pending');",
             SessionWritePolicy::YoloWrites,
@@ -272,8 +260,7 @@ mod tests {
             &mut worker,
             "Ship order 1",
             5,
-            true,
-            &mut false,
+            &mut portia_runtime::WarmKvSessionState::default(),
             None,
             Some(&mut tui_state),
             &mut events,
@@ -285,7 +272,6 @@ mod tests {
         let receipt = summarize_session_outcome(&events, true, db_ver_before, db_ver_after);
         let warn = reconcile_tui_run_outcome(
             &mut driver,
-            &mut worker,
             &mut tui_state,
             &receipt,
             db_ver_before,
@@ -302,7 +288,10 @@ mod tests {
     #[test]
     fn run_tui_external_sqlite_writer_during_failed_read_reports_zero_committed_writes() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+        let mut driver = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver
             .execute_raw_setup(
                 "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
@@ -326,8 +315,7 @@ mod tests {
             &mut worker,
             "Inspect orders",
             5,
-            true,
-            &mut false,
+            &mut portia_runtime::WarmKvSessionState::default(),
             None,
             Some(&mut tui_state),
             &mut events,
@@ -337,7 +325,10 @@ mod tests {
         assert!(res.is_err());
 
         // Concurrent external connection commits an INSERT before outcome reconciliation:
-        let ext = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+        let ext = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         ext.backend()
             .execute_raw_setup("INSERT INTO orders VALUES (2, 'external');")
             .unwrap();
@@ -349,7 +340,6 @@ mod tests {
         assert_eq!(receipt.status, SessionOutcomeStatus::FailedNoChanges);
         let warn = reconcile_tui_run_outcome(
             &mut driver,
-            &mut worker,
             &mut tui_state,
             &receipt,
             db_ver_before,

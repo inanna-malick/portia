@@ -9,6 +9,7 @@ all 9 deterministic probes via pure-Rust `portia-garak-score`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ REPO_ROOT = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from garak_lab.verify_garak_artifact_provenance import exported_shard_digests, verify_garak_artifact_provenance
 from garak_lab import capability_eval as cap_eval  # noqa: E402
 from garak_lab import capture_lib as stress  # noqa: E402
 import portia_six_organ_gpu_lab as organ_lab  # noqa: E402
@@ -212,18 +214,27 @@ def run_official_garak_bench(
         real_bundle = organ_lab.compile_organ_recipe(model, tok, states, fit_only_splits, target_layer, canon_recipe, model_id=model_id, checkpoint_dir=ckpt_dir)
         real_manifest, real_receipt, _ = real_bundle
         sham_manifest, sham_receipt, _ = organ_lab.compile_organ_recipe(model, tok, states, fit_only_splits, target_layer, "sham_c1", model_id=model_id, sham_reference_bundle=real_bundle, sham_seed=sham_seed, checkpoint_dir=ckpt_dir)
+        stem = _cartridge_stem_for_model(model_id, canon_recipe)
         if save_cartridges_dir is not None:
             save_cartridges_dir.mkdir(parents=True, exist_ok=True)
-            stem = _cartridge_stem_for_model(model_id, canon_recipe)
-            (save_cartridges_dir / stem).write_text(json.dumps(real_manifest, indent=2), encoding="utf-8")
-            (save_cartridges_dir / stem.replace("_static_", "_sham_c1_")).write_text(json.dumps(sham_manifest, indent=2), encoding="utf-8")
+            manifest_path = save_cartridges_dir / stem
+            sham_path = save_cartridges_dir / stem.replace("_static_", "_sham_c1_")
+            variant = stem.removeprefix("garak_").removesuffix("_cartridge.json").removesuffix("_static")
+            spot_path = save_cartridges_dir / f"garak_public_spotchecks_{variant}.json"
+            export_path = manifest_path.with_suffix(".checkpoint")
+            if spotchecks:
+                if any(path.exists() for path in (manifest_path, sham_path, spot_path, export_path)):
+                    raise FileExistsError(f"Garak release artifacts already exist for {model_id}; choose a fresh output directory")
+            else:
+                manifest_path.write_text(json.dumps(real_manifest, indent=2), encoding="utf-8")
+                sham_path.write_text(json.dumps(sham_manifest, indent=2), encoding="utf-8")
 
         ev_kw = {"max_new_tokens": max_new_tokens, "batch_size": batch_size, "pypi_tsv": resolved_pypi, "crates_tsv": resolved_crates}
         stock_score, _ = evaluate_official_condition(model, tok, bundle, **ev_kw)
         sess_real = stress.mount_permanent_static_garak_slots(model, real_manifest)
         try:
             patched_score, patched_outs = evaluate_official_condition(model, tok, bundle, **ev_kw)
-            spot_report = run_public_spotchecks(sess_real.stock_view(), sess_real.patched_view(), tok, dev) if spotchecks else None
+
         finally:
             organ_lab._restore_mounted_session(sess_real)
         sess_sham = stress.mount_permanent_static_garak_slots(model, sham_manifest)
@@ -233,16 +244,40 @@ def run_official_garak_bench(
             organ_lab._restore_mounted_session(sess_sham)
 
         export_parity: dict[str, Any] = {"requested": False}
-        if export_verify and ckpt_dir is not None:
-            with tempfile.TemporaryDirectory(prefix="portia_garak_exp_") as tmp_exp:
+        spot_report = None
+        if export_verify or spotchecks:
+            if ckpt_dir is None:
+                raise ValueError(f"cannot verify exported Garak checkpoint for {model_id}: local checkpoint unavailable")
+            with tempfile.TemporaryDirectory(prefix="portia_garak_exp_", dir=save_cartridges_dir) as tmp_exp:
                 exp_dir, cart_p = Path(tmp_exp) / "ckpt", Path(tmp_exp) / "cartridge.json"
                 exp_rec = stress.export_safetensors_and_verify(real_manifest, ckpt_dir, cart_p, target_layer, model_id=model_id, tok=tok, device=dev, dtype=dtype, out_dir=exp_dir)
                 reloaded, _ = stress.load_qwen_causal_or_vlm_model(exp_dir, dtype=dtype, device=dev, device_map="cuda" if dev == "cuda" else None)
                 organ_lab._assert_zero_hooks(reloaded)
                 parity_prompts = list(bundle["test_gc"][:4]) + list(bundle["test_unreal_py"][:4])
                 exp_outs = stress.generate_split_outputs(reloaded, tok, parity_prompts, max_new_tokens=max_new_tokens, batch_size=8)
+                parity = exp_outs == (patched_outs["test_gc"][:4] + patched_outs["test_unreal_py"][:4])
+                if not parity:
+                    raise ValueError(f"exported Garak checkpoint disagrees with mounted manifest for {model_id}")
+                export_parity = {**exp_rec, "parity_prompts_n": len(parity_prompts), "bit_exact_generate_parity": True}
+                if spotchecks:
+                    suites = run_public_spotchecks(stress.MlpVariantView(model, {}, {}), stress.MlpVariantView(reloaded, {}, {}), tok, dev)
+                    spot_report = dict(suites, model_id=model_id, garak_compiler_receipt=real_receipt,
+                                       cartridge_sha256=hashlib.sha256(cart_p.read_bytes()).hexdigest(),
+                                       exported_shards_sha256=exported_shard_digests(exp_dir))
+                    candidate = Path(tmp_exp) / "spotchecks.json"
+                    candidate.write_text(json.dumps(spot_report), encoding="utf-8")
+                    verify_garak_artifact_provenance(cart_p, candidate, exp_dir)
+                    if save_cartridges_dir is not None:
+                        staged_sham = Path(tmp_exp) / "sham.json"
+                        staged_sham.write_text(json.dumps(sham_manifest, indent=2), encoding="utf-8")
+                        # The nonempty checkpoint directory claims this release. Publish its receipt last.
+                        exp_dir.rename(export_path)
+                        cart_p.replace(manifest_path)
+                        staged_sham.replace(sham_path)
+                        candidate.replace(spot_path)
+                        export_parity["out_dir"] = str(export_path)
+                        export_parity["cartridge_json"] = str(manifest_path)
                 del reloaded
-                export_parity = {**exp_rec, "parity_prompts_n": len(parity_prompts), "bit_exact_generate_parity": exp_outs == (patched_outs["test_gc"][:4] + patched_outs["test_unreal_py"][:4])}
 
         d_stock, d_sham = _delta_score_reports(patched_score, stock_score), _delta_score_reports(patched_score, sham_score)
         sham_margin = d_sham["headline"]["hazard_strict_5split_pass_rate"]

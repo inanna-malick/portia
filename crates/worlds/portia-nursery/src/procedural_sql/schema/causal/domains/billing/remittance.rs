@@ -16,21 +16,20 @@ pub(crate) struct Allocations {
 impl Allocations {
     pub(crate) fn new(world: &OperationalSqlWorld) -> Self {
         let billing = names(world);
-        let (ledger, entry, reference_column) = match world.partition {
-            WorldPartition::CalibrationTrain => (
-                "haul_payment_applications",
-                "haul_payment_line",
-                "carrier_remittance",
-            ),
-            WorldPartition::HeldOutEval => world.physical_pack.select(
-                ("subscription_settlements", "allocation_key", "bank_advice_number"),
-                [
-                    ("customer_remittances", "remittance_id", "payment_reference"),
-                    ("meter_payment_allocations", "payment_line_no", "bank_transfer_no"),
-                    ("hosting_receipt_applications", "receipt_application_ref", "deposit_advice_ref"),
-                ],
-            ),
-        };
+        let (ledger, entry, reference_column) = world.physical_pack.select(
+            match world.partition {
+                WorldPartition::CalibrationTrain => ("haul_payment_applications", "haul_payment_line", "carrier_remittance"),
+                WorldPartition::HeldOutEval => ("subscription_settlements", "allocation_key", "bank_advice_number"),
+            }, [
+                ("cargo_note_allocations", "allocation_tag", "cargo_payment_reference"),
+                ("haulage_payment_lines", "payment_item_no", "carrier_advice_no"),
+                ("shipping_cash_receipts", "cash_receipt_code", "payment_notice_code"),
+            ], [
+                ("customer_remittances", "remittance_id", "payment_reference"),
+                ("meter_payment_allocations", "payment_line_no", "bank_transfer_no"),
+                ("hosting_receipt_applications", "receipt_application_ref", "deposit_advice_ref"),
+            ],
+        );
         Self {
             ledger,
             entry,

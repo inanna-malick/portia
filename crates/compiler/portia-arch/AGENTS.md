@@ -2,7 +2,7 @@
 
 This crate is shared by compiler and runtime consumers. Never depend on `portia-compiler`, `faer`, or `clarabel` here.
 
-- `src/bpe_encoder.rs`: checkpoint-bound natural-vocabulary encoders, framed-wire encoding and tokenizer artifact selection. Natural tokens exclude registered special IDs, including IDs below the natural vocabulary ceiling. `src/hf_cache.rs` searches cache roots in order and checks every shard of an indexed snapshot before selecting it. RPC and the Python worker must select the same revision; a partial `refs/main` cannot mask a complete fallback. Keep model-visible error policy in the Exo adapter.
+- `src/bpe_encoder.rs`: checkpoint-bound natural-vocabulary encoders, framed-wire encoding and tokenizer artifact selection. Plain encoding returns the core `PlainBpeTokens` witness. Its vocabulary excludes reserved IDs, including holes below the natural ceiling; explicit wire encoding retains delimiter IDs. `src/hf_cache.rs` searches cache roots in order and checks every shard of an indexed snapshot before selecting it. RPC and the Python worker must select the same revision; a partial `refs/main` cannot mask a complete fallback. Keep model-visible error policy in the Exo adapter.
 - `src/model_identity/mod.rs`: family resolution, cartridge sentinels, worker launch options and Python executable selection.
 - `src/model_identity/provenance.rs`: model-type checks, runtime provenance and compatibility errors. Resolved checkpoint and cartridge families use `ModelFamily` and serialize as strings. The launch request and checkpoint path retain their original text.
 - `src/model_identity/shard_hash.rs`: raw config/tokenizer digests and sampled checkpoint identity using `safetensors-surgeon`.
@@ -19,3 +19,4 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 Keep model identity out of task content. Share `portia-core` coordinate maps and provenance wire types rather than introducing a second JSON contract.
 
 - `src/wire/placement.rs` owns checkpoint-bounded visit bands, separate readability and causal measurements, and independently validated placement receipts.
+- Placement measurements can carry checkpoint, hook, target polarity, and disjoint fit/guard world provenance. The compiled manifest records studies selected outside the DP in `placement_study`. A donor observation certifies only its own intervention.

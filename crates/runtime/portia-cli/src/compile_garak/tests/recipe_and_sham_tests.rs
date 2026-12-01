@@ -113,6 +113,7 @@ fn cli_compile_garak_recipe_and_sham_c1_envelopes_roundtrip_on_disk() {
     let spec = GarakRecipeCompileSpec {
         recipe: GarakOrganRecipe::ResidualRotation,
         input: base_input,
+        capture_checkpoint: None,
         checkpoint_dir: None,
         w_u_top_rows: vec![{
             let mut r = vec![0.0; 40];

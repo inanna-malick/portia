@@ -55,6 +55,7 @@ pub use portia_tui::{
     ControlTokenBadge, InteractionItem, LoadedCartridgeBankCard, PenScheduleVerification,
     PortiaTuiApp, PortiaWorkspaceSnapshot, SessionActorHandle, TuiModelScaleSpec, TwoPaneTuiState,
 };
+pub use portia_runtime::WarmKvSessionState;
 pub use worker::{
     build_followup_prompt, build_initial_prompt, emit_session_outcome_stderr,
     format_live_schema_summary, format_user_prompt_envelope, format_observation_wire_chunk,
@@ -69,9 +70,7 @@ pub use worker::{
 };
 #[cfg(feature = "tui")]
 pub use worker::{
-    run_epistemic_env_turn_sequence_streaming_into, run_live_worker_session_into,
     run_live_worker_session_with_tui, run_live_worker_turn_sequence_into,
-    run_live_worker_turn_sequence_streaming_into,
     run_live_worker_turn_sequence_with_widget_cancellable_into,
 };
 

@@ -24,22 +24,35 @@ pub(super) struct SelectBoundScope<'a> {
     pub(super) select_aliases: BTreeSet<String>,
     pub(super) output_columns: Option<BTreeSet<String>>,
     pub(super) output_arity: Option<usize>,
+    /// Bare string literals whose PostgreSQL type can still be set by an INSERT target.
+    pub(super) pg_assignment_literals: BTreeSet<usize>,
+}
+
+pub(super) fn check_alias_arity(names: &[sqlparser::ast::Ident], arity: Option<usize>) -> Result<(), SqlBindError> {
+    if let Some(arity) = arity {
+        if !names.is_empty() && names.len() != arity {
+            return Err(SqlBindError::Schema(format!("Relation declares {} column aliases for {arity} output columns", names.len())));
+        }
+    }
+    Ok(())
 }
 
 fn derived_columns(
     columns: Option<BTreeSet<String>>,
+    arity: Option<usize>,
     mut origins: super::scope_cols::OutputOrigins,
     alias: &Option<TableAlias>,
     dialect: crate::SqlDialectKind,
-) -> BoundRelationCols<'static> {
+) -> Result<BoundRelationCols<'static>, SqlBindError> {
     if let Some(alias) = alias {
+        check_alias_arity(&alias.columns, arity)?;
         for ((name, _), id) in origins.iter_mut().zip(&alias.columns) {
             *name = normalize_column_ident(id, dialect);
         }
     }
-    columns.map_or(BoundRelationCols::OpaqueDerived, |cols| {
-        BoundRelationCols::DerivedCols(cols, origins)
-    })
+    Ok(columns.map_or(BoundRelationCols::OpaqueDerived, |cols| {
+        BoundRelationCols::DerivedCols(cols, origins, arity)
+    }))
 }
 
 impl<'a> QueryBinder<'a> {
@@ -172,16 +185,18 @@ impl<'a> QueryBinder<'a> {
                     self.resolve_alias_and_explicit_cols(alias, Some(resolved_tbl.clone()))?;
                 let scope_key = scope_key_opt.unwrap_or_else(|| resolved_tbl.clone());
 
+                in_scope.check_new_name(&scope_key)?;
                 if name.0.len() == 1 {
                     if let Some(&cte_id) = env.ctes.get(&resolved_tbl) {
                         acc.referenced_cte_ids.insert(cte_id);
                         let rel_cols = derived_columns(
                             explicit_cols
                                 .or_else(|| self.cte_output_cols.get(cte_id).cloned().flatten()),
+                            self.cte_defs[cte_id].output_arity,
                             self.cte_defs[cte_id].output_origins.clone(),
                             alias,
                             dialect,
-                        );
+                        )?;
                         in_scope.relations.push((scope_key, rel_cols));
                         return Ok(());
                     }
@@ -204,11 +219,13 @@ impl<'a> QueryBinder<'a> {
                     };
                     let physical = BoundRelationCols::Physical(sc);
                     let rel_cols = if explicit_cols.is_some() {
-                        derived_columns(explicit_cols, physical.outputs(dialect), alias, dialect)
+                        derived_columns(explicit_cols, Some(sc.columns.len()), physical.outputs(dialect), alias, dialect)?
                     } else {
                         physical
                     };
                     in_scope.relations.push((scope_key, rel_cols));
+                } else {
+                    in_scope.relations.push((scope_key, BoundRelationCols::OpaqueDerived));
                 }
                 Ok(())
             }
@@ -217,17 +234,18 @@ impl<'a> QueryBinder<'a> {
             } => {
                 let (scope_key_opt, explicit_cols) =
                     self.resolve_alias_and_explicit_cols(alias, None)?;
-                let (sub_acc, inferred_cols) = self.bind_query_scoped_with_cols(subquery, env)?;
+                let key = scope_key_opt.unwrap_or_else(anon);
+                in_scope.check_new_name(&key)?;
+                let (sub_acc, (inferred_cols, arity)) = self.bind_query_scoped_with_proj(subquery, env)?;
                 let rel_cols = derived_columns(
                     explicit_cols.or(inferred_cols),
+                    arity,
                     sub_acc.output_origins.clone(),
                     alias,
                     dialect,
-                );
+                )?;
                 acc.merge(sub_acc);
-                in_scope
-                    .relations
-                    .push((scope_key_opt.unwrap_or_else(anon), rel_cols));
+                in_scope.relations.push((key, rel_cols));
                 Ok(())
             }
             TableFactor::NestedJoin {
@@ -277,6 +295,7 @@ impl<'a> QueryBinder<'a> {
         let mut derived_out_cols = Some(BTreeSet::new());
         let mut out_arity = Some(0usize);
         let mut output_origins = Vec::new();
+        let mut pg_assignment_literals = BTreeSet::new();
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
@@ -327,6 +346,7 @@ impl<'a> QueryBinder<'a> {
                                     | Value::DollarQuotedString(_)
                             )
                         ) {
+                        pg_assignment_literals.insert(output_origins.len());
                         super::ExprResultType::Known(crate::schema::CanonicalSqlType::Text)
                     } else {
                         result_type
@@ -368,7 +388,7 @@ impl<'a> QueryBinder<'a> {
                                 cols.insert(normalize_column_ident(last, self.dialect));
                             }
                         }
-                        _ => derived_out_cols = None,
+                        _ => {}
                     }
                 }
                 SelectItem::ExprWithAlias { alias, .. } => {
@@ -479,7 +499,8 @@ impl<'a> QueryBinder<'a> {
         Ok(SelectBoundScope {
             combined_scope,
             select_aliases,
-            output_columns: derived_out_cols.filter(|c| !c.is_empty()),
+            output_columns: derived_out_cols,
+            pg_assignment_literals,
             output_arity: out_arity.filter(|&n| n > 0),
         })
     }

@@ -244,7 +244,7 @@ impl UnifiedRustAstScenarioSession {
                     .map(|h| h.len())
                     .unwrap_or(0);
                 if mode == Mode::Result {
-                    error_message = match portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload) {
+                    error_message = match portia_sql_types::ResultPayload::parse_wire(payload) {
                         Err(err) => Some(err.to_string()),
                         Ok(_) if remaining > 0 => Some(format!(
                             "terminated with Mode::Result while {remaining} todo! holes remain unfilled"

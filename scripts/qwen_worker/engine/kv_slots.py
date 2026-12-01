@@ -169,7 +169,7 @@ class _KvSlotLifecycle:
                 if raw_b is None or not str(raw_b).strip():
                     eff_b = resolved_dst
                 else:
-                    norm_b = _pkg.normalize_bank_key(raw_b)
+                    norm_b = _pkg.canonical_manifest_bank(raw_b)
                     eff_b = (
                         resolved_dst
                         if norm_b.startswith("ExoRole:")
@@ -284,7 +284,7 @@ class _KvSlotLifecycle:
                 else [resolved_src] * old_len
             )
             for old_b, tid in zip(old_banks, src.session_token_ids):
-                norm_b = _pkg.normalize_bank_key(old_b)
+                norm_b = _pkg.canonical_manifest_bank(old_b)
                 eff_b = (
                     resolved_dst
                     if (norm_b.startswith("ExoRole:") or (resolved_src != "Base" and old_b == resolved_src))

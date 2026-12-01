@@ -91,29 +91,46 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
     let drift = 1 + (w.seed.rotate_left(17) % 3) as i64;
     Workspace {
         account: w.physical_pack.select(account, [
+            ["editing_companies", "company_tag", "company_caption", "seats_budgeted", "outdated_target", "disabled_date"],
+            ["broadcast_houses", "house_ref", "production_label", "expected_licenses", "retired_receiver", "archived_date"],
+            ["screen_collectives", "collective_code", "collective_name", "roster_estimate", "superseded_uri", "wound_up_on"],
+        ], [
             ["workspace_directory", "directory_id", "client_handle", "recorded_seat_count", "retired_hook_uri", "deactivated_day"],
             ["tenant_portfolio", "tenant_no", "tenant_handle", "booked_licenses", "former_callback_address", "closed_on"],
             ["organization_spaces", "space_ref", "space_alias", "seat_count_hint", "obsolete_notify_url", "sunset_date"],
         ]),
         seat: w.physical_pack.select(seat, [
+            ["cutting_room_permits", "cut_permit_id", "permit_return_day"],
+            ["broadcast_permissions", "operator_pass", "expired_day"],
+            ["production_badges", "badge_code", "surrendered_at"],
+        ], [
             ["directory_entitlements", "entitlement_id", "released_day"],
             ["tenant_seat_ledger", "seat_line_no", "surrendered_day"],
             ["space_seat_grants", "grant_ref", "rescinded_on"],
         ]),
         hook: w.physical_pack.select(hook, [
+            ["edit_notifications", "listener_tag", "studio_stage", "listening", "retry_streak"],
+            ["broadcast_subscriptions", "uplink_no", "signal_environment", "enabled_signal", "successive_misses"],
+            ["production_feeds", "feed_code", "feed_tier", "receiving_frames", "error_run"],
+        ], [
             ["directory_callbacks", "callback_id", "deployment_stage", "receives_events", "consecutive_errors"],
             ["tenant_webhook_routes", "hook_route_no", "runtime_tier", "subscription_active", "successive_faults"],
             ["space_event_sinks", "sink_ref", "service_stage", "delivery_active", "failed_deliveries"],
         ]),
         bill: w.physical_pack.select(bill, [
+            ["editing_dues", "dues_tag", "arrears_cents", "remitted_date"],
+            ["broadcast_invoices", "royalty_no", "outstanding_fee_cents", "clearance_date"],
+            ["production_arrears", "balance_code", "payable_cents", "reconciliation_day"],
+        ], [
             ["directory_receivables", "receivable_id", "unpaid_amount_cents", "settled_day"],
             ["tenant_billing_ledger", "bill_line_no", "amount_open_cents", "collected_date"],
             ["space_billing_docs", "document_ref", "residual_cents", "payment_day"],
         ]),
-        statement_recipient: match w.partition {
-            WorldPartition::CalibrationTrain => "statement_addressee",
-            WorldPartition::HeldOutEval => w.physical_pack.select("invoice_recipient", ["billing_addressee", "debtor_caption", "recipient_ref"]),
-        },
+        statement_recipient: w.physical_pack.select(
+            match w.partition { WorldPartition::CalibrationTrain => "statement_addressee", WorldPartition::HeldOutEval => "invoice_recipient" },
+            ["editing_payee", "invoice_holder", "billed_collective"],
+            ["billing_addressee", "debtor_caption", "recipient_ref"],
+        ),
         name: super::organization(w, prefix, match w.partition {
             WorldPartition::CalibrationTrain => &["Studio", "Animation", "Pictures", "Edit House"],
             WorldPartition::HeldOutEval => &["Labs", "Research", "Systems", "Engineering"],

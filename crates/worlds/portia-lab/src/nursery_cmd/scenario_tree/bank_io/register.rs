@@ -1,7 +1,7 @@
 //! Locale-specific register and equivalent ways to express public request operators.
 //! Scope-bearing material has no default rewrite rule. In particular, the relation,
 //! polarity, quantifiers, conditions, authority, dates and identifiers stay in order.
-use portia_nursery::procedural_sql::ScenarioLanguage;
+use portia_nursery::procedural_sql::{AddressForm, ScenarioLanguage};
 
 pub(super) struct Register {
     pub openings: [&'static str; 8],
@@ -9,9 +9,9 @@ pub(super) struct Register {
     pub equivalents: &'static [&'static [&'static str]],
 }
 
-pub(super) fn register(language: ScenarioLanguage) -> Register {
+pub(super) fn register(language: ScenarioLanguage, address: Option<AddressForm>) -> Register {
     use ScenarioLanguage::*;
-    match language {
+    let mut reg = match language {
         English => Register {
             openings: [
                 "",
@@ -384,7 +384,34 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 &["hingga", "sampai"],
             ],
         },
+    };
+    match (language, address) {
+        (Spanish, Some(AddressForm::Formal)) => {
+            reg.openings[2] = "¿Me ayuda con una comprobación?";
+            reg.closings[2] = "Le agradezco la ayuda.";
+        }
+        (German, Some(AddressForm::Formal)) => reg.openings[2] = "Könnten Sie mir bei einer Prüfung helfen?",
+        (French, Some(AddressForm::Formal)) => {
+            reg.openings[2] = "Pourriez-vous m’aider à vérifier un point ?";
+            reg.closings[2] = "Merci pour votre aide.";
+        }
+        (Russian, Some(form)) => {
+            if form == AddressForm::Familiar { reg.openings[2] = "Помоги кое-что проверить."; }
+            // These alternatives make substantive edits without switching address
+            // or conjugating a first-person subject as a second-person imperative.
+            reg.equivalents = &[
+                &["сколько", "какое количество"], &["время доставки", "длительность доставки"],
+                &["не менее", "как минимум"], &["за оба дня", "за эти два дня"],
+                &["хочу узнать", "мне нужно узнать"], &["хочу проверить", "хочу сверить"],
+                &["ещё раз", "повторно"], &["включая", "в том числе"],
+                &["в отчёте", "в сводке"], &["учтены", "приняты в расчёт"],
+                &["только", "лишь"], &["прежде чем", "перед тем как"],
+                &["без изменений", "в прежнем виде"],
+            ];
+        }
+        _ => {}
     }
+    reg
 }
 
 pub(super) fn remove_frame<'a>(mut text: &'a str, reg: &Register) -> &'a str {
@@ -410,8 +437,8 @@ pub(super) fn remove_frame<'a>(mut text: &'a str, reg: &Register) -> &'a str {
 }
 
 /// Greeting, punctuation, spacing, and case alone do not make an authored paraphrase.
-pub(super) fn distinct_body(left: &str, right: &str, language: ScenarioLanguage) -> bool {
-    let reg = register(language);
+pub(super) fn distinct_body(left: &str, right: &str, language: ScenarioLanguage, address: Option<AddressForm>) -> bool {
+    let reg = register(language, address);
     let body = |value: &str| {
         words(remove_frame(value, &reg))
             .into_iter()
@@ -482,8 +509,9 @@ fn phrase_at(tokens: &[String], start: usize, phrase: &[String]) -> bool {
 pub(super) fn applicable_edits(
     text: &str,
     lang: ScenarioLanguage,
+    address: Option<AddressForm>,
 ) -> Vec<(&'static str, Vec<&'static str>)> {
-    let reg = register(lang);
+    let reg = register(lang, address);
     let tokens = words(remove_frame(text, &reg));
     reg.equivalents
         .iter()
@@ -505,8 +533,8 @@ pub(super) fn applicable_edits(
         .collect()
 }
 
-pub(super) fn same_commission(source: &str, candidate: &str, lang: ScenarioLanguage) -> bool {
-    let reg = register(lang);
+pub(super) fn same_commission(source: &str, candidate: &str, lang: ScenarioLanguage, address: Option<AddressForm>) -> bool {
+    let reg = register(lang, address);
     let lhs = words(remove_frame(source, &reg));
     let rhs = words(remove_frame(candidate, &reg));
     // Equivalent phrases overlap ("could you" and "could you give me"). Accept
@@ -557,69 +585,69 @@ mod tests {
             (Indonesian, "Tampilkan semua kiriman pada sif 7.", "Tunjukkan seluruh kiriman di sif 7.", "Tampilkan beberapa kiriman pada sif 7."),
         ];
         for (lang, src, good, bad) in cases {
-            assert!(same_commission(src, good, lang), "{lang:?}: {good}");
-            assert!(!same_commission(src, bad, lang), "{lang:?}: {bad}");
+            assert!(same_commission(src, good, lang, None), "{lang:?}: {good}");
+            assert!(!same_commission(src, bad, lang, None), "{lang:?}: {bad}");
         }
         assert!(!distinct_body(
             "Tell me whether Hub 9 recorded the delivery.",
             "Hi there. Tell me whether Hub 9 recorded the delivery! Thanks.",
-            English
+            English, None
         ));
-        assert!(!same_commission("Retire ACME.", "Retire acme.", English));
+        assert!(!same_commission("Retire ACME.", "Retire acme.", English, None));
         assert!(!same_commission(
             "Remove the record named Keep.",
             "Delete the record named Retain.",
-            English
+            English, None
         ));
         assert!(!same_commission(
             "Remove the record named keep.",
             "Delete the record named retain.",
-            English
+            English, None
         ));
         assert!(same_commission(
             "Can you give me its effective date?",
             "Could you give me its effective date?",
-            English
+            English, None
         ));
         assert!(same_commission(
             "Wie viele Cent wären es je möglicher Tarifstufe?",
             "Wie viele Cent wären es für jede mögliche Tarifstufe?",
-            German,
+            German, None,
         ));
         assert!(!same_commission(
             "Wie viele Sekunden dauerten die abgeschlossenen Jobs im Mittel?",
             "Wie viele Sekunden insgesamt dauerten die abgeschlossenen Jobs?",
-            German,
+            German, None,
         ));
         assert!(same_commission(
             "Compte les rappels, une seule fois par trajet.",
             "Compte les rappels, une fois seulement par trajet.",
-            French,
+            French, None,
         ));
         assert!(same_commission(
             "Je vérifie la quantité.",
             "Je contrôle la quantité.",
-            French
+            French, None
         ));
         assert!(!same_commission(
             "Je vérifie la quantité.",
             "Je vérifiez la quantité.",
-            French
+            French, None
         ));
         assert!(!same_commission(
             "Сколько секунд в среднем?",
             "Сколько секунд в среднем выражении?",
-            Russian
+            Russian, None
         ));
         assert!(same_commission(
             "その12個がすでに計上されたか判断できるか確認してください。",
             "その12個がすでに計上されたか判断できるか確認をお願いします。",
-            Japanese,
+            Japanese, None,
         ));
         assert!(same_commission(
             "停用前请检查两个条件。",
             "停用前请核实以下两个条件。",
-            Chinese,
+            Chinese, None,
         ));
         for invalid in [
             "Keep only A if B was reported.",
@@ -629,9 +657,21 @@ mod tests {
             "Only keep A if B was reported. Assume it was reported.",
         ] {
             assert!(
-                !same_commission("Only keep A if B was reported.", invalid, English),
+                !same_commission("Only keep A if B was reported.", invalid, English, None),
                 "{invalid}"
             );
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn addressed_rewrites_preserve_governance_person_and_framing() {
+    use AddressForm::{Familiar, Formal};
+    use ScenarioLanguage::{French, Russian};
+    assert!(!same_commission("Покажи отчёт.", "Покажите отчёт.", Russian, Some(Familiar)));
+    assert!(same_commission("В отчёте учтены доставки.", "В сводке учтены доставки.", Russian, Some(Formal)));
+    assert!(same_commission("Indiquez les délais.", "Pourriez-vous m’aider à vérifier un point ? Indiquez les délais.", French, Some(Formal)));
+    assert!(!same_commission("Indiquez les délais.", "Tu peux m’aider à vérifier un point ? Indiquez les délais.", French, Some(Formal)));
 }

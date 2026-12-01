@@ -12,8 +12,8 @@ compound_operator : COMPOUND_OP
 
 having_expr	: expr
 
-ordering_term	: ord_expr ( K_ASC | K_DESC )?
-sc_ordering_term : sc_ord_expr ( K_ASC | K_DESC )?
+ordering_term	: ord_expr SORT_DIR?
+sc_ordering_term : sc_ord_expr SORT_DIR?
 col_alias_opt	: OUTPUT_ALIAS?
 OUTPUT_ALIAS    : AS_HEAD /[ \n]{1,4}/ ( IDENTIFIER | QUOTED_IDENT )
 
@@ -26,42 +26,49 @@ scalar_subquery : "(" subquery_stmt ")"
 physical_col : column_name | qualifier_dot column_name
 anal_using : K_USING column_name ( "," column_name )* ")"
 anal_inner_atom : physical_col | literal_value | "(" anal_inner_value ")" | STR_FUNC1_OPEN anal_inner_value ")" | LENGTH_OPEN anal_inner_value ")" | temporal_prefix anal_inner_value temporal_end | CAST_OPEN anal_inner_value K_AS type_name ")" | coalesce_open anal_inner_value ( "," anal_inner_value )+ ")"
-anal_inner_value : ( "-" | "+" )? anal_inner_atom ( arg_arith_op anal_inner_atom )*
+anal_inner_value : ADD_OP? anal_inner_atom ( arg_arith_op anal_inner_atom )*
 subq_expr	: subq_and ( K_OR subq_and subq_or_t2 )?
 subq_or_t2	: ( K_OR subq_and ( K_OR subq_and )? )?
 subq_and	: K_NOT? subq_cmp subq_and_t1
 subq_and_t1	: ( K_AND K_NOT? subq_cmp subq_and_t2 )?
 subq_and_t2	: ( K_AND K_NOT? subq_cmp subq_and_t3 )?
 subq_and_t3	: ( K_AND K_NOT? subq_cmp )?
-subq_add	: ( "-" | "+" )? subq_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_atom )*
-subq_flat_cmp	: subq_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_flat_atom )* ( cmp_op subq_flat_atom | IS_PRED )?
+subq_add	: ADD_OP? subq_atom ( VALUE_OP subq_atom )*
+subq_flat_cmp	: subq_flat_atom ( VALUE_OP subq_flat_atom )* ( cmp_op subq_flat_atom | IS_PRED )?
 subq_flat_expr	: K_NOT? subq_flat_cmp subq_flat_t1
-subq_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t2 )?
-subq_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp subq_flat_t3 )?
-subq_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )?
+subq_flat_t1	: ( BOOL_LOGIC_OP K_NOT? subq_flat_cmp subq_flat_t2 )?
+subq_flat_t2	: ( BOOL_LOGIC_OP K_NOT? subq_flat_cmp subq_flat_t3 )?
+subq_flat_t3	: ( BOOL_LOGIC_OP K_NOT? subq_flat_cmp )?
 subq_sc_expr	: subq_sc_and ( K_OR subq_sc_and subq_sc_or_t2 )?
 subq_sc_or_t2	: ( K_OR subq_sc_and ( K_OR subq_sc_and )? )?
 subq_sc_and	: K_NOT? subq_sc_cmp subq_sc_and_t1
 subq_sc_and_t1	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t2 )?
 subq_sc_and_t2	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t3 )?
 subq_sc_and_t3	: ( K_AND K_NOT? subq_sc_cmp )?
-subq_sc_add	: ( "-" | "+" )? subq_sc_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_atom )*
-subq_sc_flat_cmp : subq_sc_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_flat_atom )* ( cmp_op subq_sc_flat_atom | IS_PRED )?
+subq_sc_add	: ADD_OP? subq_sc_atom ( VALUE_OP subq_sc_atom )*
+subq_sc_flat_cmp : subq_sc_flat_atom ( VALUE_OP subq_sc_flat_atom )* ( cmp_op subq_sc_flat_atom | IS_PRED )?
 subq_sc_flat_expr : K_NOT? subq_sc_flat_cmp subq_sc_flat_t1
-subq_sc_flat_t1	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t2 )?
-subq_sc_flat_t2	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp subq_sc_flat_t3 )?
-subq_sc_flat_t3	: ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )?
+subq_sc_flat_t1	: ( BOOL_LOGIC_OP K_NOT? subq_sc_flat_cmp subq_sc_flat_t2 )?
+subq_sc_flat_t2	: ( BOOL_LOGIC_OP K_NOT? subq_sc_flat_cmp subq_sc_flat_t3 )?
+subq_sc_flat_t3	: ( BOOL_LOGIC_OP K_NOT? subq_sc_flat_cmp )?
 
-arg_arith_op : "*" | "/" | "%" | "+" | "-" | "||"
+ADD_OP: "+" | "-"
+PRODUCT_OP: "*" | "/" | "%"
+ARITH_OP: "*" | "/" | "%" | "+" | "-"
+VALUE_OP: "*" | "/" | "%" | "+" | "-" | "||"
+SORT_DIR: K_ASC | K_DESC
+SELECT_MODIFIER: K_DISTINCT | K_ALL
+BOOL_LOGIC_OP: K_AND | K_OR
+arg_arith_op : VALUE_OP
 insert_arg0_atom : literal_value | "(" insert_arg0 ")"
-insert_arg0 : ( "-" | "+" )? insert_arg0_atom ( arg_arith_op insert_arg0_atom )*
+insert_arg0 : ADD_OP? insert_arg0_atom ( arg_arith_op insert_arg0_atom )*
 insert_arg1_atom : literal_value | "(" insert_arg1 ")" | INSERT_FUNC_OPEN insert_arg0 ( "," insert_arg0 )* ")" | CAST_OPEN insert_arg0 K_AS type_name ")"
-insert_arg1 : ( "-" | "+" )? insert_arg1_atom ( arg_arith_op insert_arg1_atom )*
+insert_arg1 : ADD_OP? insert_arg1_atom ( arg_arith_op insert_arg1_atom )*
 insert_func_call : INSERT_FUNC_OPEN insert_arg1 ( "," insert_arg1 )* ")"
 insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_arg1 K_AS type_name ")"
-insert_num_val	: ( "-" | "+" )? insert_num_atom ( ( "*" | "/" | "%" | "+" | "-" ) insert_num_atom )*
+insert_num_val	: ADD_OP? insert_num_atom ( ARITH_OP insert_num_atom )*
 insert_any_atom	: STRING_LITERAL | insert_num_atom
-insert_any_val	: ( "-" | "+" )? insert_any_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) insert_any_atom )*
+insert_any_val	: ADD_OP? insert_any_atom ( VALUE_OP insert_any_atom )*
 insert_pg_bool_val : K_TRUE | K_FALSE | K_NULL | "(" insert_pg_bool_val ")" | CAST_OPEN insert_arg1 K_AS "BOOLEAN"i ")"
 
 table_or_subquery : table_name

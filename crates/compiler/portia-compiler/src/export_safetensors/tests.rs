@@ -536,3 +536,126 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     .is_err());
     assert!(!zero.exists());
 }
+
+#[test]
+fn native_options_preserve_authenticated_replacements_and_host_witnesses_across_placements() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("base");
+    let (d, m) = (4, 6);
+    write_tiny_qwen3_ckpt(&base, d, m, 151_668);
+    let expected_source = compute_native_base_triplet_sha256(
+        1,
+        &[2],
+        d,
+        &[vec![0.5; d]],
+        &[vec![-0.5; d]],
+        &[vec![0.25; d]],
+    )
+    .unwrap();
+    let native = LayerNativeMlpReplaceSpec {
+        layer_index: 1,
+        slot_indices: vec![2],
+        gate_rows: vec![2.; d],
+        up_rows: vec![-1.; d],
+        down_cols: vec![0.; d],
+    };
+    let mut attested = WireNativeMlpReplaceSpecJson::from(&native);
+    attested.expected_base_triplet_sha256 = expected_source;
+    let mut manifest = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3-0.6B-Base".into()),
+        base_intermediate_size: m,
+        native_slot_replacements: vec![attested],
+        ..Default::default()
+    };
+    let file = temp.path().join("native.json");
+    let export =
+        |cart: &WireCartridgeManifestJson, dest: &str, options: &ExportSafetensorsOptions| {
+            std::fs::write(&file, serde_json::to_vec(cart).unwrap()).unwrap();
+            export_cartridge_to_safetensors_dir_with_receipt(
+                &base,
+                &file,
+                &temp.path().join(dest),
+                &[],
+                true,
+                options,
+            )
+        };
+    let active = ExportSafetensorsOptions {
+        placement: Some(QwenExportPlacement::ActiveWiden { widened_slots: 0 }),
+        ..Default::default()
+    };
+    let read_gate = |out: &str| {
+        read_checkpoint_tensor_f64(
+            &temp.path().join(out),
+            &["model.layers.1.mlp.gate_proj.weight"],
+        )
+        .unwrap()
+    };
+    export(&manifest, "native", &active).unwrap();
+    assert_eq!(read_gate("native").1[2 * d..3 * d], [2.; 4]);
+
+    let mut matching = active.clone();
+    matching.native_slot_edits = vec![native.clone()];
+    matching.projected_dense_edits = vec![ProjectedDenseEditSpec {
+        tensor_name: "model.layers.0.mlp.up_proj.weight".into(),
+        rows: m,
+        cols: d,
+        source: DenseDeltaSource2D::MaterializedRowMajor(vec![0.25; m * d]),
+        protected_input_subspace: OrthonormalSubspace::empty(d),
+    }];
+    let out = temp.path().join("with_aux");
+    export(&manifest, "with_aux", &matching).unwrap();
+    let (shape, gate) = read_gate("with_aux");
+    assert_eq!(shape, [m, d]);
+    assert_eq!(gate[2 * d..3 * d], [2.; 4]);
+    let (_, projected) =
+        read_checkpoint_tensor_f64(&out, &["model.layers.0.mlp.up_proj.weight"]).unwrap();
+    assert_eq!(projected, vec![-0.25; m * d]);
+
+    let mut altered = matching.clone();
+    altered.native_slot_edits[0].down_cols[1] = -0.0;
+    let err = export(&manifest, "substitute", &altered).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("differ from the manifest"),
+        "{err:#}"
+    );
+    assert!(!temp.path().join("substitute").exists());
+    let correct = manifest.native_slot_replacements[0]
+        .expected_base_triplet_sha256
+        .clone();
+    manifest.native_slot_replacements[0].expected_base_triplet_sha256 = "f".repeat(64);
+    let err = export(&manifest, "bad_host", &matching).unwrap_err();
+    assert!(format!("{err:#}").contains("B11"), "{err:#}");
+    assert!(!temp.path().join("bad_host").exists());
+
+    manifest.native_slot_replacements[0].expected_base_triplet_sha256 = correct;
+    manifest.widened_slots = 1;
+    manifest.permanent_static.insert(
+        portia_core::LayerIndex::new(1),
+        vec![WireSlotEntryJson {
+            slot_lo: m,
+            slot_hi: m + 1,
+            w_gate: vec![vec![3.; d]],
+            w_up: vec![vec![4.; d]],
+            w_down: vec![vec![5.]; d],
+            ..Default::default()
+        }],
+    );
+    let widened = ExportSafetensorsOptions {
+        native_slot_edits: vec![native],
+        ..Default::default()
+    };
+    export(&manifest, "combined", &widened).unwrap();
+    let (shape, gate) = read_gate("combined");
+    assert_eq!(shape, [m + 1, d]);
+    assert_eq!(gate[2 * d..3 * d], [2.; 4]);
+    assert_eq!(gate[m * d..], [3.; 4]);
+    let (_, down) = read_checkpoint_tensor_f64(
+        &temp.path().join("combined"),
+        &["model.layers.1.mlp.down_proj.weight"],
+    )
+    .unwrap();
+    assert!(down
+        .chunks_exact(m + 1)
+        .all(|row| row[2] == 0. && row[m] == 5. && row[0] == 0.25));
+}

@@ -42,7 +42,7 @@ pub use portia_core::exo::{
     ExoSpliceReceipt, ExoSpliceRegime, ExportedWorkspacePatch, FlightBreakpointPolicy,
     FramedWireTokens, HabitatKlResult, HippocraticPreflightReport, KvSlotId, NamedTokenSpan,
     ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
-    PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin, PlainBpeTokens,
+    PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin, InklingPlainBpeTokens,
     RunResourceProfile, TokenFramingError, Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD,
     DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS,
     INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,

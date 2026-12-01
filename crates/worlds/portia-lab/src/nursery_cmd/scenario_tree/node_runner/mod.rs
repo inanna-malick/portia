@@ -12,8 +12,7 @@ pub(in crate::nursery_cmd) use self::interrupts::{
 };
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::interrupts::{
-    expected_colleague_clarify_answer, localized_fallback_clarify_answer,
-    localized_premature_ask_nudge, ClarifyDecision,
+    localized_premature_ask_nudge,
 };
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
@@ -65,7 +64,6 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     inherited_history: &[PublicRoomEvidence],
     turn_budget: usize, ask_context: review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
-    let world = &tree.world;
     let reset_model_session = effective_wire_history.is_empty();
     let max_tokens_per_turn = if worker.provenance().qwen_turn_wire_style().is_post_think() {
         8192
@@ -93,7 +91,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
     let mut clarification =
-        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history)?;
     let mut events_observed = 0;
     let mut model_abort_err: Option<anyhow::Error> = None;
 
@@ -144,7 +142,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         };
 
         for event in &machine.events()[events_observed..] {
-            clarification.observe(world, node, driver, &event.payload, &event.observation)?;
+            clarification.observe(node, driver, &event.payload, &event.observation)?;
         }
         events_observed = machine.events().len();
         match yielded {
@@ -158,7 +156,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                         driver.backend(),
                         node,
                         &operator,
-                        driver.task_epistemic_phase().has_committed_write,
+                        driver.task_epistemic_phase().commit.has_commit(),
                         &sql,
                     )? } else { portia_core::SessionInterruptReply::VetoWrite };
                     match machine.resume_ask_reply(driver, worker, &reply) {
@@ -253,9 +251,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .as_deref()
         .map(WorkerTransport::bank_resolution_policy)
         .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
-    let wire_style = worker
-        .as_deref()
-        .map(|w| w.provenance().qwen_turn_wire_style())
+    let live_wire_style = worker.as_deref().map(|w| w.provenance().qwen_turn_wire_style());
+    let wire_style = live_wire_style
         .or_else(|| {
             portia_core::ModelFamily::parse_flexible(&cfg.model)
                 .ok()
@@ -288,7 +285,10 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let effective_parent_wire = inherited.wire_history;
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
-    let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path)?;
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(child_sqlite_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )?;
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
     if let Some(ledger) = inherited.write_ledger {
         driver.restore_write_ledger((*ledger).clone())?;
@@ -499,7 +499,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
 
     let mut next_history = inherited_history.clone();
     if completed_with_usable_poststate {
-        next_history.push(PublicRoomEvidence::Room {
+        next_history.push(PublicRoomEvidence {
             request: node.user_prompt.clone(),
             turns: compact_turns
                 .iter()
@@ -517,7 +517,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         depth: node.depth(),
         act: tree.act,
         difficulty_tier: node.difficulty_tier(&tree.world),
-        schema_archetype: tree.world.classic().map(|_| tree.schema_archetype),
+        schema_archetype: None,
         persona: node.persona(),
         modifiers: node.active_modifiers(),
         stance: node.stance,
@@ -538,6 +538,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         lineage: receipt_lineage,
         turns_executed: events.len(),
         worker_slot,
+        wire_style: live_wire_style,
         kv_entry,
         elapsed_ms,
         turns: compact_turns,

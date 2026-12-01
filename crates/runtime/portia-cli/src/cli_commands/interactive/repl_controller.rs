@@ -2,7 +2,7 @@
 
 use crate::cli_commands::{format_human_readable_session_events, LineInputFrontend, ReplCommand};
 use crate::driver::LiveSqlSessionDriver;
-use crate::tui::runtime::run_live_worker_turn_sequence_with_reset_policy_into;
+use crate::tui::runtime::run_live_worker_turn_sequence_with_widget_cancellable_into;
 use crate::tui::{
     detect_terminal_size, export_observation_to_path,
     format_surfaced_error_ansi, format_surfaced_error_note,
@@ -25,8 +25,7 @@ pub fn execute_session_command(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
-    needs_session_reset: &mut bool,
-    kv_has_tool_obs: &mut bool,
+    kv: &mut portia_runtime::WarmKvSessionState,
     max_turns: usize,
     canned_ask_reply: Option<&str>,
     render_mode: SessionRenderMode,
@@ -67,7 +66,7 @@ pub fn execute_session_command(
             Ok(true)
         }
         ReplCommand::Reset => {
-            reset_interactive_sql_session(driver, worker, tui_state, needs_session_reset, kv_has_tool_obs)?;
+            reset_interactive_sql_session(driver, worker, tui_state, kv)?;
             eprintln!("[portia-cli] status=session_reset (model conversation context cleared; database state preserved)");
             emit_snapshot_if_needed(tui_state);
             Ok(true)
@@ -82,8 +81,7 @@ pub fn execute_session_command(
                 driver,
                 worker,
                 tui_state,
-                needs_session_reset,
-                kv_has_tool_obs,
+                kv,
                 max_turns,
                 canned_ask_reply,
                 render_mode,
@@ -142,8 +140,7 @@ fn run_repl_task_prompt(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
-    needs_session_reset: &mut bool,
-    kv_has_tool_obs: &mut bool,
+    kv: &mut portia_runtime::WarmKvSessionState,
     max_turns: usize,
     canned_ask_reply: Option<&str>,
     render_mode: SessionRenderMode,
@@ -152,18 +149,12 @@ fn run_repl_task_prompt(
     let db_ver_before = driver.db_version();
     let mut events = Vec::new();
     let frontend_cell = std::cell::RefCell::new(&mut *input_frontend);
-    let reset_policy = if *needs_session_reset {
-        portia_runtime::SessionResetPolicy::ResetKvPreserveDbSession
-    } else {
-        portia_runtime::SessionResetPolicy::PreserveWarmSessionKv
-    };
-    let res = run_live_worker_turn_sequence_with_reset_policy_into(
+    let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
         driver,
         worker,
         task_prompt,
         max_turns,
-        reset_policy,
-        kv_has_tool_obs,
+        kv,
         None,
         Some(tui_state),
         &mut events,
@@ -196,7 +187,6 @@ fn run_repl_task_prompt(
                 .status
         }
     };
-    *needs_session_reset = false;
     let durable_warning = if res.is_err() && writes_committed > 0 {
         Some(format!(
             "Warning: turn interrupted after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable."
@@ -204,13 +194,10 @@ fn run_repl_task_prompt(
     } else {
         None
     };
+    if !kv.is_warm() && writes_committed == 0 && !has_unverified_writes {
+        driver.clear_session_candidate_rows();
+    }
     if let Err(ref err) = res {
-        let _ = worker.reset_session();
-        *kv_has_tool_obs = false;
-        if writes_committed == 0 && !has_unverified_writes {
-            driver.clear_session_candidate_rows();
-        }
-        *needs_session_reset = true;
         tui_state.rollback_streaming_turn();
         let (title, detail) = format_surfaced_error_note(err);
         let detail = match &durable_warning {
@@ -282,7 +269,7 @@ mod tests {
 
     #[test]
     fn repl_turn_limit_is_visible_and_preserves_the_session() {
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY);",
             SessionWritePolicy::ReadOnly,
         )
@@ -298,8 +285,7 @@ mod tests {
             "none",
             driver.inspect_schema().unwrap(),
         );
-        let mut kv_has_tool_obs = false;
-        let mut needs_reset = true;
+        let mut kv = portia_runtime::WarmKvSessionState::default();
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
         run_repl_task_prompt(
@@ -307,8 +293,7 @@ mod tests {
             &mut driver,
             &mut worker,
             &mut state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             1,
             None,
             SessionRenderMode::SnapshotTui {
@@ -319,7 +304,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!needs_reset);
+        assert!(!kv.is_warm());
         assert!(state.interactions.iter().any(|item| matches!(
             item,
             InteractionItem::HarnessNote { title, detail }
@@ -330,7 +315,7 @@ mod tests {
 
     #[test]
     fn repl_interrupted_turn_after_committed_write_preserves_unverified_tables_and_warns() {
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 500);",
             SessionWritePolicy::YoloWrites,
@@ -356,8 +341,7 @@ mod tests {
                 "UPDATE wallets SET credits = 750 WHERE wallet_id = 101;",
             ),
         ]);
-        let mut kv_has_tool_obs = false;
-        let mut needs_reset = true;
+        let mut kv = portia_runtime::WarmKvSessionState::default();
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
         execute_session_command(
@@ -365,8 +349,7 @@ mod tests {
             &mut driver,
             &mut worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             5,
             None,
             SessionRenderMode::JsonStdout,
@@ -376,8 +359,8 @@ mod tests {
 
         assert_eq!(driver.db_version(), 1);
         assert!(
-            needs_reset,
-            "needs_session_reset must be true so ResetKvPreserveDbSession resets wiped worker KV while preserving SessionDbWriteLedger"
+            !kv.is_warm(),
+            "failed tasks must restart model context and preserve the verification ledger"
         );
         assert!(driver.has_unverified_writes());
         let expected_warn = "Warning: turn interrupted after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable.";
@@ -390,7 +373,7 @@ mod tests {
             tui_state.interactions
         );
 
-        // Next prompt on a fresh worker turn sequence with `needs_reset == false` preserves
+        // Next prompt on a fresh worker turn sequence with fresh model context preserves
         // discovered schema state (`wallets` remains probed so Turn-0 `Mode::Read` is legal without
         // re-probing) and observes the durable committed value `750`:
         let mut followup_worker = spawn_test_stdio_worker_for_turns(&[
@@ -410,8 +393,7 @@ mod tests {
             &mut driver,
             &mut followup_worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -425,8 +407,8 @@ mod tests {
     #[test]
     fn repl_reset_preserves_unverified_write_ledger_and_external_writer_emits_zero_false_warnings() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut driver = LiveSqlSessionDriver::open_with_policy(
-            tmp.path(),
+        let mut driver = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
             SessionWritePolicy::YoloWrites,
         )
         .unwrap();
@@ -444,10 +426,12 @@ mod tests {
         );
 
         // 1. Concurrent external SQLite writer inserts row 2 while Portia's turn fails with 0 Portia writes:
-        let ext_db = crate::driver::LiveSqlSessionDriver::open(tmp.path()).unwrap();
+        let ext_db = crate::driver::LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         let mut fail_worker = spawn_test_stdio_worker_for_turns(&[]);
-        let mut kv_has_tool_obs = false;
-        let mut needs_reset = true;
+        let mut kv = portia_runtime::WarmKvSessionState::default();
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
         ext_db
             .backend()
@@ -459,8 +443,7 @@ mod tests {
             &mut driver,
             &mut fail_worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -492,8 +475,7 @@ mod tests {
             &mut driver,
             &mut write_worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             5,
             None,
             SessionRenderMode::JsonStdout,
@@ -508,8 +490,7 @@ mod tests {
             &mut driver,
             &mut reset_worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             5,
             None,
             SessionRenderMode::JsonStdout,
@@ -530,6 +511,7 @@ mod tests {
     fn repl_interrupted_turn_without_writes_sets_needs_session_reset() {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
         )
         .unwrap();
         let mut tui_state = TwoPaneTuiState::new(
@@ -539,8 +521,7 @@ mod tests {
             driver.inspect_schema().unwrap(),
         );
         let mut worker = spawn_test_stdio_worker_for_turns(&[]);
-        let mut kv_has_tool_obs = false;
-        let mut needs_reset = false;
+        let mut kv = portia_runtime::WarmKvSessionState::Warm { has_tool_observation: false };
         let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
         execute_session_command(
@@ -548,14 +529,13 @@ mod tests {
             &mut driver,
             &mut worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             4,
             None,
             SessionRenderMode::JsonStdout,
             &mut frontend,
         )
         .unwrap();
-        assert!(needs_reset);
+        assert!(!kv.is_warm());
     }
 }

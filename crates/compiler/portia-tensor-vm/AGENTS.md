@@ -15,6 +15,17 @@ The in-weight backend lowers native head payloads through safetensors-surgeon. T
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
 - `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle in `tests/stock_qwen35.rs` measures recurrent state drift and disarmed logits after 1,000 hold tokens.
+- `src/in_weight/ifeval/` minimizes the reachable turn and prompt-latch transitions for
+  comma, ASCII case and postscript requests. The layout and auxiliary tables track assistant word,
+  sentence and postscript counts for premature-stop suppression, including configured minima.
+  The backend lowers the resulting machine to delayed native DeltaNet states, SwiGLU
+  transitions and vocabulary penalties on a physically verified FP32 lexical bus. When cue and
+  header automata admit reset-or-hold writes, an exhaustive reachable-product comparison proves
+  equivalence to three persistent DeltaNet stages. The stock CPU gate covers 1,024 tokens. Other
+  finite tables use one native prefix step per linear layer. The receipt records the strategy,
+  physical dtype and supported sequence length. Unsupported prompt-rule
+  transitions, incompatible residual ports and larger declared contexts fail during export.
+  `tests/stock_ifeval.rs` compares raw-prompt reference masks with stock Hugging Face generation.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
 - `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
   decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`
@@ -29,8 +40,8 @@ the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name
 
 `in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords.
 
-`TensorVmBundle::export_qwen35_decimal` in `src/in_weight/decimal/` binds the current checkpoint vocabulary and a calibrated orthogonal residual port map before writing ordinary Hugging Face weights. The supplied coordinate map assumes the stated unit and constant amplitudes after the input RMSNorm, inert background on intermediate wires, and an unembedding aligned with the digit, space, and sign readouts. The CPU fixtures provide those conditions explicitly.
+`TensorVmBundle::export_qwen35_decimal` in `src/in_weight/decimal/` binds the current checkpoint vocabulary and a calibrated orthogonal residual port map before writing ordinary Hugging Face weights. The shared `in_weight/ports.rs` verifier streams the source FP32 weights to verify all lexical and constant embedding coordinates, the digit/space/sign unembedding and EOS margin, the native residual writers, and the norm scales before publishing. Untied FP32 calibrated checkpoints are the supported target. Unprepared weights and altered source ports fail closed. Set `PORTIA_DECIMAL_DIAGNOSTIC_DIR` in the stock-model tests to record the separate BF16 inference result.
 
 - `DecimalProgram::IntegerAlu` supports compact unsigned decimal input operands of one or two digit tokens, signed subtraction, addition, multiplication and integral quotients. Native GQA query-output sigmoids compare trial digits. SwiGLU slots subtract the corresponding multiple of the divisor at each place.
-- `DecimalProgram::DigitSerialDivision` gives each sampled quotient position a native DeltaNet carry register. A committed digit updates the remainder from the preceding carry, the next dividend digit, and the divisor. Register values use one-hot remainder plus ballast. The CPU oracle covers seven-digit dividends and nonzero single-digit divisors. Both programs require separate positive-leading space and digit output tokens. Host generation retains control on unsupported and nonintegral inputs.
+- `DecimalProgram::DigitSerialDivision` reuses one native parity accumulator and an invalid-prefix latch for all sampled quotient positions. Since 10² is congruent to 1 modulo 99, two signed sums reconstruct the next remainder using 1 and 10 as alternating decimal place coefficients. An invalid sampled digit sets the latch until the next expression. The positional history and lexical gates still scale with the requested input width. The signed lanes share an initialized ballast whose squared norm matches the whole register at stock FP32 precision. The CPU oracle covers seven-digit dividends and nonzero single-digit divisors, including spaced infix operators. Both programs require separate positive-leading space and digit output tokens. Host generation retains control on unsupported and nonintegral inputs.
 - `tests/stock_qwen35.rs` uses the bundled checkpoint tokenizer on raw expressions, compares stock HF generation to the reference VM token sequence, checks disarmed logits, inspects a native division carry, and tests wrong-digit feedback. These fixtures measure synthetic checkpoint correctness. Applying their residual coordinates to a pretrained checkpoint requires a separately witnessed port mapping.

@@ -190,6 +190,10 @@ fn verify_core(core: &str) {
 }
 
 #[cfg(not(test))]
+#[path = "src/grammar_trie/lark/scoped_rules/bounded_layout.rs"]
+mod bounded_layout;
+
+#[cfg(not(test))]
 fn main() {
     use std::{env, fs, path::Path};
     println!("cargo:rerun-if-changed={CORE}");
@@ -197,6 +201,11 @@ fn main() {
     let core = fs::read_to_string(Path::new(&manifest).join(CORE))
         .unwrap_or_else(|err| panic!("cannot read {CORE}: {err}"));
     verify_core(&core);
+    println!("cargo:rerun-if-changed=src/grammar_trie/lark/scoped_rules/bounded_layout.rs");
+    let mut bounded = String::new();
+    bounded_layout::append(&core, "core_lit_", &mut bounded);
+    let out = env::var_os("OUT_DIR").expect("missing Cargo build directory");
+    fs::write(Path::new(&out).join("bounded_read.lark"), bounded).expect("write bounded SQL core");
 }
 
 #[cfg(test)]

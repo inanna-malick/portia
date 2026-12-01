@@ -656,7 +656,7 @@ fn emit_per_table_write_dml_rules(
 
         if analytical {
             // A CTE reference may supply derived names only inside its enclosing WITH.
-            let _ = writeln!(out, "{wp}cte_pred: {wp}cte_term ( ( K_AND | K_OR ) {wp}cte_term )*\n{wp}cte_term: {wp}expr | K_NOT? EXISTS_OPEN anal_body_stmt \")\" | {wp}expr IN_OP anal_body_stmt \")\" | {wp}expr cmp_op \"(\" anal_body_stmt \")\" | \"(\" {wp}cte_pred \")\"");
+            let _ = writeln!(out, "{wp}cte_pred: {wp}cte_term ( BOOL_LOGIC_OP {wp}cte_term )*\n{wp}cte_term: {wp}expr | K_NOT? EXISTS_OPEN anal_body_stmt \")\" | {wp}expr IN_OP anal_body_stmt \")\" | {wp}expr cmp_op \"(\" anal_body_stmt \")\" | \"(\" {wp}cte_pred \")\"");
             let _ = writeln!(
                 out,
                 "cte_delete_t{i}: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}cte_pred"
@@ -996,10 +996,22 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
             "json_open: /(?i-u:json_extract_path_text)/ CALL_LPAREN\njson_key: STRING_LITERAL\n",
         ),
     });
-    out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
-    let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal(dialect));
+    let mut catalog = compile_non_reserved_identifier_terminal(dialect);
+    catalog.push('\n');
     for term_def in terminal_defs {
-        let _ = writeln!(out, "{term_def}");
+        let _ = writeln!(catalog, "{term_def}");
     }
-    GrammarCartridgeSpec::LarkGrammar(super::scoped_rules::share_relation_scopes(&out))
+    // On small read catalogs the lexer already shares every SQL terminal.
+    // Compact larger parser graphs to bound native matcher construction and
+    // Earley frontier size on wide schemas and long projection lists.
+    let source_bytes = out.len() + PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.len() + catalog.len();
+    let compact_parser = mode != Mode::Read || dedup.len() > 2 || source_bytes > 352 * 1024;
+    let lark = if compact_parser {
+        out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
+        out.push_str(&catalog);
+        super::scoped_rules::share_relation_scopes(&out)
+    } else {
+        super::scoped_rules::bounded_read(&out, &catalog)
+    };
+    GrammarCartridgeSpec::LarkGrammar(lark)
 }

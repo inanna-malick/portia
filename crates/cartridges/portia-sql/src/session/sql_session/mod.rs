@@ -22,7 +22,6 @@ use portia_core::{
 };
 use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +55,10 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
     use crate::backend::{collect_bounded_stream, ReadonlyQueryError, SqlQueryBudget};
     use std::task::Poll;
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("SELECT 1;").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "SELECT 1;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let external = Arc::new(AtomicBool::new(false));
     driver.set_cancel_flag(Some(Arc::clone(&external)));
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -158,40 +160,8 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_policy(path, SessionWritePolicy::ConfirmWrites)
-    }
-
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_policy(path, SessionWritePolicy::ReadOnly)
-    }
-
-    pub fn open_with_policy(path: impl AsRef<Path>, policy: SessionWritePolicy) -> Result<Self> {
-        Self::open_target_with_policy(DbTarget::parse(&path.as_ref().to_string_lossy())?, policy)
-    }
-
-    pub fn open_with_mode(
-        path: impl AsRef<Path>,
-        read_only: bool,
-    ) -> Result<Self> {
-        let policy = if read_only {
-            SessionWritePolicy::ReadOnly
-        } else {
-            SessionWritePolicy::ConfirmWrites
-        };
-        Self::open_with_policy(path, policy)
-    }
-
-    pub fn open_target(target: DbTarget, read_only: bool) -> Result<Self> {
-        let policy = if read_only {
-            SessionWritePolicy::ReadOnly
-        } else {
-            SessionWritePolicy::ConfirmWrites
-        };
-        Self::open_target_with_policy(target, policy)
-    }
-
-    pub fn open_target_with_policy(target: DbTarget, policy: SessionWritePolicy) -> Result<Self> {
+    /// Open a typed database target. Bare SQLite paths must name an existing regular file.
+    pub fn open(target: DbTarget, policy: SessionWritePolicy) -> Result<Self> {
         if let DbTarget::SqliteFile(ref p) = target {
             if !p.exists() {
                 bail!("SQLite database file not found: {:?}", p);
@@ -201,45 +171,26 @@ impl LiveSqlSessionDriver {
             }
         }
         let access = db_access_for_policy(policy);
-        Self::from_backend_with_policy(
+        Self::from_backend(
             SqlxMultiDbBackend::open_target_with_access(target, access)?,
             policy,
         )
     }
 
-    pub fn open_session_with_policy(
+    pub fn open_connection(
         raw_db: &str,
         isolate_sqlite_copy: bool,
         policy: SessionWritePolicy,
     ) -> Result<Self> {
         let access = db_access_for_policy(policy);
-        Self::from_backend_with_policy(
+        Self::from_backend(
             SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?,
             policy,
         )
     }
 
-    pub fn open_session(
-        raw_db: &str,
-        isolate_sqlite_copy: bool,
-        access: DbAccessMode,
-    ) -> Result<Self> {
-        let policy = match access {
-            DbAccessMode::ReadOnly => SessionWritePolicy::ReadOnly,
-            DbAccessMode::ReadWrite => SessionWritePolicy::ConfirmWrites,
-        };
-        Self::open_session_with_policy(raw_db, isolate_sqlite_copy, policy)
-    }
-
-    pub fn open_in_memory() -> Result<Self> {
-        Self::open_target_with_policy(DbTarget::SqliteMemory, SessionWritePolicy::ConfirmWrites)
-    }
-
-    pub fn from_setup_sql(setup_sql: &str) -> Result<Self> {
-        Self::from_setup_sql_with_policy(setup_sql, SessionWritePolicy::ConfirmWrites)
-    }
-
-    pub fn from_setup_sql_with_policy(
+    /// Seed a fresh in-memory database before imposing the requested session policy.
+    pub fn from_setup_sql(
         setup_sql: &str,
         policy: SessionWritePolicy,
     ) -> Result<Self> {
@@ -250,19 +201,10 @@ impl LiveSqlSessionDriver {
         if !setup_sql.trim().is_empty() {
             backend.execute_raw_setup(setup_sql)?;
         }
-        Self::from_backend_with_policy(backend, policy)
+        Self::from_backend(backend, policy)
     }
 
-    pub fn from_backend(backend: SqlxMultiDbBackend) -> Result<Self> {
-        let policy = if backend.opened_read_only() {
-            SessionWritePolicy::ReadOnly
-        } else {
-            SessionWritePolicy::ConfirmWrites
-        };
-        Self::from_backend_with_policy(backend, policy)
-    }
-
-    pub fn from_backend_with_policy(
+    pub fn from_backend(
         mut backend: SqlxMultiDbBackend,
         policy: SessionWritePolicy,
     ) -> Result<Self> {

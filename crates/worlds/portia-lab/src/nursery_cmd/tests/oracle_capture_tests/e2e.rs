@@ -27,6 +27,13 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
 
     let cmd =
         write_procedural_oracle_mock_worker_cmd(&temp_dir.path().join("mock_w"), &ckpt_dir, 2, DEFAULT_ORACLE_CAPTURE_SEED);
+    let scaffold = "offline stance fixture";
+    std::fs::write(temp_dir.path().join("mock_w/stance-test-marker"), scaffold).unwrap();
+    let probe = temp_dir.path().join("stance-config.json");
+    std::fs::write(&probe, serde_json::to_vec(&serde_json::json!({
+        "habit":"inspect_before_committing", "scaffold":scaffold,
+        "within_domain_ridge":0.1, "out_json":"stance.json"
+    })).unwrap()).unwrap();
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock stdio worker");
 
     let capture_json_path = temp_dir.path().join("on_policy_captures.json");
@@ -43,6 +50,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     );
 
     let cfg = OracleCaptureHarvestConfig {
+        stance_probe: Some(probe),
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
         checkpoint_dir: Some(ckpt_dir),
         episodes: 2,
@@ -56,6 +64,19 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
         .expect("run_oracle_capture_harvest must succeed over procedural counterfactual trees");
 
+    let text = std::fs::read_to_string(temp_dir.path().join("stance.json")).unwrap();
+    assert!(!text.contains(scaffold));
+    let fragment: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let pairs = fragment["capture"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.iter().all(|pair| pair["domain"] == "sql" && pair["raw"]["verdict"] == "fail" && pair["scaffolded"]["verdict"] == "pass"));
+    let binding = &fragment["sidecar"];
+    let path = temp_dir.path().join(binding["sidecar_rel_path"].as_str().unwrap());
+    let (_, tensors) = portia_compiler::ir::lowered_plan::bind_and_verify_activation_sidecar(
+        &path, binding["raw_safetensors_sha256"].as_str(), binding["logical_capture_sha256"].as_str(),
+    ).unwrap();
+    assert!(tensors["stance.raw_residual.22"].iter().all(|row| row[79] == 0.));
+    assert!(tensors["stance.scaffolded_residual.22"].iter().all(|row| row[79] == 4.));
     assert_eq!(receipt.status, OracleCaptureHarvestStatus::Ok);
     assert_eq!(receipt.target_layer, 22);
     assert_eq!(receipt.base_intermediate_size, 32);

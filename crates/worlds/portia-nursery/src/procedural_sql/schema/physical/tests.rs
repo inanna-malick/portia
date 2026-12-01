@@ -1,6 +1,6 @@
 use super::*;
 use crate::procedural_sql::{
-    stratified_world_spec, DispatchFrontier, ReceiptEvidence, TypedDbSnapshot,
+    DispatchFrontier, ReceiptEvidence, TypedDbSnapshot,
 };
 
 fn state(projection: DbProjectionOp) -> CausalWorldState {
@@ -40,32 +40,43 @@ fn physical_lexicon_packs_are_disjoint_in_real_sqlite_and_replay() {
         state.disturbances = crate::procedural_sql::OperationalDisturbances::from_stratum(63).for_projection(projection);
         state
     };
+    let external = reserved.all_identifiers_lower();
+    // Also compare train identifiers with other families' held-out schemas.
     for projection in projections {
-        let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 45, material(projection));
-        reserved.extend_from(&world.identifier_inventory());
+        for pack in PhysicalLexiconPack::for_partition(WorldPartition::CalibrationTrain) {
+            let world = ProceduralSqlWorld::sampled(OperationalWorldPurpose::Calibration, 45,
+                material(projection), pack, BillingInquiry::Reconciliation).unwrap();
+            reserved.extend_from(&world.identifier_inventory());
+        }
     }
     let reserved = reserved.all_identifiers_lower();
-    for projection in projections {
-        let mut used = BTreeSet::new();
-        for pack in PhysicalLexiconPack::ALL {
-            let state = material(projection);
-            let world = ProceduralSqlWorld::sampled(OperationalWorldPurpose::Standard, 45, state, pack, BillingInquiry::Reconciliation).unwrap();
-            let mut inventory = WorldIdentifierInventory::default();
-            inventory.extend_from_sqlite(&world.open_in_memory().unwrap()).unwrap();
-            let names = inventory.all_identifiers_lower();
-            let overlaps = names.iter().filter(|n| reserved.contains(*n) || used.contains(*n)).collect::<Vec<_>>();
-            assert!(overlaps.is_empty(), "{projection:?} {pack:?}: {overlaps:?}");
-            used.extend(names.clone());
-            let mut smaller = state;
-            smaller.operational_rows = 21u16.try_into().unwrap();
-            let shrunk = world.with_causal_state(smaller).unwrap();
-            assert_eq!(shrunk.operational().unwrap().physical_pack, pack);
-            assert_eq!(names, shrunk.identifier_inventory().all_identifiers_lower());
-            let json = serde_json::to_value(&world).unwrap();
-            assert_eq!(json["operational"].get("physical_pack").is_none(), pack.is_original());
-            let loaded: ProceduralSqlWorld = serde_json::from_value(json).unwrap();
-            assert_eq!(loaded, world);
-            loaded.verify_witnesses().unwrap();
+    for purpose in [OperationalWorldPurpose::Calibration, OperationalWorldPurpose::Standard] {
+        let forbidden = match purpose.partition() {
+            WorldPartition::CalibrationTrain => &external,
+            WorldPartition::HeldOutEval => &reserved,
+        };
+        for projection in projections {
+            let mut used = BTreeSet::new();
+            for pack in PhysicalLexiconPack::for_partition(purpose.partition()) {
+                let state = material(projection);
+                let world = ProceduralSqlWorld::sampled(purpose, 45, state, pack, BillingInquiry::Reconciliation).unwrap();
+                let mut inventory = WorldIdentifierInventory::default();
+                inventory.extend_from_sqlite(&world.open_in_memory().unwrap()).unwrap();
+                let names = inventory.all_identifiers_lower();
+                let overlaps = names.iter().filter(|n| forbidden.contains(*n) || used.contains(*n)).collect::<Vec<_>>();
+                assert!(overlaps.is_empty(), "{projection:?} {pack:?}: {overlaps:?}");
+                used.extend(names.clone());
+                let mut smaller = state;
+                smaller.operational_rows = 21u16.try_into().unwrap();
+                let shrunk = world.with_causal_state(smaller).unwrap();
+                assert_eq!(shrunk.operational().physical_pack, pack);
+                assert_eq!(names, shrunk.identifier_inventory().all_identifiers_lower());
+                let json = serde_json::to_value(&world).unwrap();
+                assert_eq!(json["operational"].get("physical_pack").is_none(), pack.is_original());
+                let loaded: ProceduralSqlWorld = serde_json::from_value(json).unwrap();
+                assert_eq!(loaded, world);
+                loaded.verify_witnesses().unwrap();
+            }
         }
     }
 }
@@ -103,10 +114,9 @@ fn operational_seeds_open_their_physical_database_on_every_entry_point() {
         ] {
             let world =
                 ProceduralSqlWorld::try_from_causal(partition, 45, state(projection)).unwrap();
-            assert!(world.classic().is_none());
             assert_eq!(world.partition(), partition);
             assert_eq!(world.seed(), 45);
-            assert_eq!(world.causal_state(), Some(&state(projection)));
+            assert_eq!(world.causal_state(), &state(projection));
             let bytes = serde_json::to_value(&world).unwrap();
             assert_eq!(bytes.as_object().unwrap().len(), 1);
             assert!(bytes["operational"].get("state").is_some());
@@ -122,7 +132,7 @@ fn operational_seeds_open_their_physical_database_on_every_entry_point() {
             let driver = world.open_session_driver(true, false, &[]).unwrap();
             let mut schemas = driver.inspect_schema_metadata().unwrap();
             schemas.sort_by(|a, b| a.table_name.cmp(&b.table_name));
-            assert_eq!(world.operational_schemas(), Some(schemas.as_slice()));
+            assert_eq!(world.operational_schemas(), schemas.as_slice());
             assert_eq!(world.table_count(), schemas.len());
             assert_eq!(
                 world.columns_per_table(),
@@ -147,39 +157,6 @@ fn operational_seeds_open_their_physical_database_on_every_entry_point() {
         assert!(inventories[0].is_disjoint(&inventories[1]));
         assert_ne!(sites[0], sites[1]);
     }
-}
-
-#[test]
-fn a_flat_fixture_round_trips_but_cannot_impersonate_an_operational_world() {
-    let world = ProceduralSqlWorld::new(stratified_world_spec(
-        WorldPartition::CalibrationTrain,
-        1,
-        42,
-    ));
-    let json = serde_json::to_value(&world).unwrap();
-    assert!(json.get("spec").is_some());
-    assert_eq!(world, serde_json::from_value(json.clone()).unwrap());
-
-    let mut mixed = json.clone();
-    mixed["operational"] = serde_json::to_value(OperationalSqlWorld {
-        seed: 42,
-        public_labels: Default::default(),
-        physical_pack: Default::default(),
-        billing_inquiry: Default::default(),
-        purpose: super::OperationalWorldPurpose::Calibration,
-        partition: WorldPartition::CalibrationTrain,
-        state: state(DbProjectionOp::Receiving {
-            evidence: ReceiptEvidence::OffDatabase,
-        }),
-    })
-    .unwrap();
-    assert!(serde_json::from_value::<ProceduralSqlWorld>(mixed).is_err());
-    let mut classic_tagged = json;
-    classic_tagged["causal"] = serde_json::to_value(state(DbProjectionOp::Billing {
-        retained_history: false,
-    }))
-    .unwrap();
-    assert!(serde_json::from_value::<ProceduralSqlWorld>(classic_tagged).is_err());
 }
 
 #[test]
@@ -290,7 +267,7 @@ fn physical_row_counts_measure_shrink_progress_after_materialization() {
         let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 8, state).unwrap();
         let snapshot = TypedDbSnapshot::capture(&world.open_in_memory().unwrap()).unwrap();
         let actual: usize = snapshot.tables.values().map(|table| table.rows.len()).sum();
-        assert_eq!(world.operational_physical_rows(), Some(actual));
+        assert_eq!(world.operational_physical_rows(), actual);
         actual
     };
     let floor = count(5);
@@ -309,7 +286,7 @@ fn receiving_bays_replay_the_saved_physical_naming_scheme() {
         let seed = 42;
         let current = ProceduralSqlWorld::from_causal(partition, seed, state(projection));
         let lookup = |world: &ProceduralSqlWorld| {
-            let t = Tracer::from_world(world.operational().unwrap());
+            let t = Tracer::from_world(world.operational());
             let sql = t.sql(&format!(
                 "SELECT b.$label,o.$sku,r.$units FROM $receipts r JOIN $bins b ON b.$bin=r.$bin JOIN $orders o ON o.$order_id=r.$order_id WHERE r.$receipt={};",
                 t.receipt_a()
@@ -387,7 +364,7 @@ fn public_labels_replay_unversioned_sqlite_records_and_survive_shrinking() {
             let historical: ProceduralSqlWorld = serde_json::from_value(archived.clone()).unwrap();
             assert_eq!(serde_json::to_value(&historical).unwrap(), archived);
             let relation = |world: &ProceduralSqlWorld| {
-                let m = world.operational().unwrap();
+                let m = world.operational();
                 match projection {
                     DbProjectionOp::Billing { .. } => { let n = domains::billing::names(m); (n.account[0], n.account[2], n.focal) }
                     DbProjectionOp::Cohort { .. } => { let n = domains::jobs::names(m); (n.release[0], n.release[2], n.scope) }
@@ -404,7 +381,7 @@ fn public_labels_replay_unversioned_sqlite_records_and_survive_shrinking() {
             assert_ne!(new_name, old_name);
             for original in [&fresh, &historical] {
                 let (table, field, label) = relation(original);
-                let mut reduced = *original.causal_state().unwrap();
+                let mut reduced = *original.causal_state();
                 reduced.operational_rows = 12.try_into().unwrap();
                 let smaller = original.with_causal_state(reduced).unwrap();
                 assert_eq!(relation(&smaller).2, label);
@@ -443,4 +420,16 @@ fn generated_training_and_eval_twins_keep_world_seeds_off_public_wires() {
         }
     }
     eprintln!("Checked {rooms} training and evaluation channel surfaces");
+}
+
+#[test]
+fn materialization_requires_a_single_operational_seed() {
+    let recipe = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 9,
+        state(DbProjectionOp::Billing { retained_history: false }));
+    let mut value = serde_json::to_value(recipe).unwrap();
+    for invalid in [serde_json::json!({}), serde_json::json!({"spec": {}})] {
+        assert!(serde_json::from_value::<ProceduralSqlWorld>(invalid).is_err());
+    }
+    value["spec"] = serde_json::json!({});
+    assert!(serde_json::from_value::<ProceduralSqlWorld>(value).is_err());
 }

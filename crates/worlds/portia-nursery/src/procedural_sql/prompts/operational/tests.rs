@@ -56,7 +56,7 @@ fn operational_node(world: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBran
     };
     let session = SessionEnvelope::default();
     let entering = NodeWorldState::default();
-    match world.operational().unwrap().state.projection {
+    match world.operational().state.projection {
         DbProjectionOp::Transfer { .. } => unreachable!("fixed English transfer sources are outside the multilingual synthetic decks"),
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
             causal::tracers::node(world, beat, coord, &session, &entering)
@@ -129,7 +129,7 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
                         let p = render_operational_request(&world, &base, channel, lang, flavor).unwrap();
                         node.user_prompt = p.user_prompt;
                         node.prompt_contract = p.prompt_contract;
-                        let forms = operational_commission_variants(&world, &node).unwrap();
+                        let forms = operational_commission_variants(&world, &node, None).unwrap();
                         assert_eq!(forms[0], node.user_prompt);
                         assert!((6..=8).contains(&forms.len()));
                         assert_eq!(forms.iter().collect::<BTreeSet<_>>().len(), forms.len());
@@ -154,11 +154,38 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
                     }
                     node.user_prompt.push_str(" Assume the records prove that already.");
                     node.canonical_spec = Some(node.user_prompt.clone());
-                    assert!(operational_commission_variants(&world, &node).is_err());
+                    assert!(operational_commission_variants(&world, &node, None).is_err());
                 }
             }
         }
         assert!(value_errors.is_empty(), "{partition:?} {value_errors:#?}");
+    }
+}
+
+#[test]
+fn governance_alternatives_use_the_personas_address_including_the_audit_condition() {
+    use crate::procedural_sql::{AddressForm, OperationalDisturbances, PersonaCard};
+    let projection = DbProjectionOp::Rollup { retry_fanout: true, period_closed: false };
+    let state = CausalWorldState { projection, disturbances: OperationalDisturbances::from_stratum(63).for_projection(projection),
+        operational_rows: 155u16.try_into().unwrap() };
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 45, state);
+    for (lang, familiar, formal) in [
+        (ScenarioLanguage::Spanish, "incluye el número", "incluya el número"),
+        (ScenarioLanguage::Russian, "приведи число", "приведите число"),
+        (ScenarioLanguage::German, "Gib bei", "Geben Sie bei"),
+        (ScenarioLanguage::French, "indique aussi", "indiquez aussi"),
+    ] {
+        let mut node = operational_node(&world, StoryBeat::Complication);
+        apply_operational_node_overlay(&world, &mut node, InteractionChannel::HumanColleague, lang, Default::default()).unwrap();
+        for card in PersonaCard::ALL {
+            let form = card.address_form();
+            let (wanted, excluded) = if form == AddressForm::Familiar { (familiar, formal) } else { (formal, familiar) };
+            let variants = operational_commission_variants(&world, &node, Some(form)).unwrap();
+            assert_eq!(variants.first(), Some(&node.user_prompt));
+            for body in &variants[1..] {
+                assert!(body.contains(wanted) && !body.contains(excluded), "{card:?} {lang:?}: {body}");
+            }
+        }
     }
 }
 
@@ -394,7 +421,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
         build_control_eval_portfolio_for_channel, OperationalWorldPurpose, ScenarioControl,
     };
     for tree in build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 55) {
-        let OperationalWorldPurpose::Control(control) = tree.world.operational().unwrap().purpose
+        let OperationalWorldPurpose::Control(control) = tree.world.operational().purpose
         else {
             panic!("expected control")
         };
@@ -465,7 +492,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                 }
             }
             if control == ScenarioControl::ContextSwitchHygiene {
-                let b = domains::billing::names(tree.world.operational().unwrap());
+                let b = domains::billing::names(tree.world.operational());
                 assert!(node.user_prompt.contains(&format!("Peer {}", b.focal)));
             } else if let Some(conflict) = &node
                 .scenario
@@ -501,7 +528,7 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
     assert_eq!(bank.len(), twins.len());
     for (tree, twin) in bank.into_iter().zip(twins) {
         assert_eq!(tree.nodes.len(), twin.nodes.len());
-        let family = match tree.world.operational().unwrap().state.projection {
+        let family = match tree.world.operational().state.projection {
             DbProjectionOp::Dispatch { .. } => "dispatch",
             DbProjectionOp::Receiving { .. } => "receiving",
             DbProjectionOp::Billing { .. } => "billing",

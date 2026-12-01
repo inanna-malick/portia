@@ -41,30 +41,6 @@ A missing external fact is useful when it can distinguish possible answers to th
 
 Return confirmed when the grounded question seeks an outstanding material fact or permitted choice bearing on the original task. Return redundant when answering it would not resolve such a fact or choice, including requests for disclosed facts, already-directed choices, or unrequested substitutions. Use needs_review when the available public evidence is insufficient to make that distinction. Explain the consequence for the requested work. For confirmation, copy an exact contiguous phrase from the candidate question and select at least one supporting line_id from an observation. Citations are an array of those integer line_ids. Use the lines containing the relevant evidence; a SQL statement or candidate question is not a database observation. Redundant and needs_review findings may have no citations."#;
 
-/// Every pre-registered panel must qualify the precise request contract before
-/// an individual semantic ruling may contribute an official required-Ask grade.
-pub(super) fn public_ask_contract_digest() -> Result<String> {
-    super::digest(&(DEFAULT_CODEX_LUNA_MODEL, ASK_VERSION, ASK_INSTRUCTIONS, finding_schema_for(ASK_VERSION)))
-}
-
-pub(super) fn public_ask_qualified() -> bool {
-    static QUALIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *QUALIFIED.get_or_init(|| {
-        let Ok(release) = serde_json::from_str::<serde_json::Value>(include_str!("ask_qualification_v5.json")) else { return false };
-        let Ok(contract) = public_ask_contract_digest() else { return false };
-        let Some(panels) = release["panels"].as_object() else { return false };
-        release["model"] == DEFAULT_CODEX_LUNA_MODEL && release["rubric_version"] == ASK_VERSION
-            && release["request_contract_sha256"] == contract && panels.len() == 3
-            && ["original", "v4", "fresh"].into_iter().all(|name| {
-                let panel = &release["panels"][name];
-                panel["accepted_valid"] == 12 && panel["rejected_invalid"] == 12
-                    && panel["transport_errors"] == 0 && panel["invalid_findings"] == 0
-                    && ["cases_sha256", "trials_sha256"].iter().all(|k| panel[*k].as_str().is_some_and(|v|
-                        v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())))
-            })
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecDefectEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,10 +70,9 @@ impl SpecDefectEvidence {
     /// Only successful pre-Ask SQL observations may contribute to citation IDs.
     fn public_observations(&self) -> Vec<(SpecWitnessTurn, &str, String)> {
         let mut observations = Vec::new();
-        let rooms = self.prior_rooms.iter().enumerate().filter_map(|(index, room)| match room {
-            PublicRoomEvidence::Room { turns, .. } => Some((Some(index), turns.as_slice())),
-            PublicRoomEvidence::LegacyObservation(_) => None,
-        }).chain(std::iter::once((None, self.prefix.as_slice())));
+        let rooms = self.prior_rooms.iter().enumerate()
+            .map(|(index, room)| (Some(index), room.turns.as_slice()))
+            .chain(std::iter::once((None, self.prefix.as_slice())));
         for (prior_room, turns) in rooms {
             for (turn, evidence) in turns.iter().enumerate() {
                 let (ObservedTurnStep::Probe { sql } | ObservedTurnStep::Read { sql }) = &evidence.action else { continue };
@@ -113,12 +88,6 @@ impl SpecDefectEvidence {
     fn public_input(&self, observations: Vec<serde_json::Value>) -> serde_json::Value {
         serde_json::json!({ "displayed_prompt": self.user_prompt, "pre_ask_wire_observations": observations,
             "candidate_question": self.question })
-    }
-
-    pub(super) fn blind_ask_input_legacy(&self) -> serde_json::Value {
-        self.public_input(self.public_observations().into_iter().map(|(location, sql, observation)| {
-            serde_json::json!({ "prior_room": location.prior_room, "turn": location.turn, "sql": sql, "observation": observation })
-        }).collect())
     }
 
     /// Assign IDs in delivery order. The judge and the local receipt resolver use
@@ -144,7 +113,7 @@ impl SpecDefectEvidence {
     fn observed_body(&self, location: SpecWitnessTurn) -> Result<String> {
         let turns = match location.prior_room {
             Some(room) => {
-                let Some(PublicRoomEvidence::Room { turns, .. }) = self.prior_rooms.get(room)
+                let Some(PublicRoomEvidence { turns, .. }) = self.prior_rooms.get(room)
                 else {
                     anyhow::bail!("cited prior room {room} has no typed transcript");
                 };
@@ -392,8 +361,8 @@ impl SpecDefectReview {
         self.basis.deferred() && self.grading_decision() == SpecDefectDecision::Redundant
     }
 
-    /// Historical delivery can be restored with its original receipt. Promotion
-    /// requires a qualified current rubric and a verified decision on this Ask.
+    /// Historical delivery can be restored with its original receipt. A required Ask
+    /// needs a human ruling bound to this reconstructed prefix for semantic credit.
     pub fn grading_decision(&self) -> SpecDefectDecision {
         if let Some(receipt) = &self.human_review {
             if self.basis.before_reply() && receipt.evidence_digest() == self.evidence_digest
@@ -404,22 +373,12 @@ impl SpecDefectReview {
                 }
             }
         }
-        self.grade_with_qualification(public_ask_qualified())
+        match self.basis {
+            SpecDefectBasis::ExpectedClarification { .. } => SpecDefectDecision::NeedsReview,
+            _ => self.decision,
+        }
     }
 
-    fn grade_with_qualification(&self, qualified: bool) -> SpecDefectDecision {
-        if !matches!(self.basis, SpecDefectBasis::ExpectedClarification { .. }) {
-            return self.decision;
-        }
-        if qualified && self.judge.as_ref().is_some_and(|receipt|
-            receipt.rubric_version == ASK_VERSION && receipt.finding.decision == self.decision
-                && Self::digest_evidence(&self.evidence, &self.basis).is_ok_and(|digest| digest == self.evidence_digest)
-                && self.verify_receipt(receipt, false, ASK_VERSION).is_ok()) {
-            self.decision
-        } else {
-            SpecDefectDecision::NeedsReview
-        }
-    }
     pub fn is_pending(&self) -> bool {
         self.decision == SpecDefectDecision::NeedsReview
     }
@@ -427,23 +386,12 @@ impl SpecDefectReview {
     /// Called on a freshly reconstructed review. Archived and cached decisions are reusable only
     /// under the current rule, official model and complete evidence identity.
     pub fn adjudicate(&mut self, archived: Option<&Self>, official: bool) -> Result<()> {
-        let required_ask = matches!(self.basis, SpecDefectBasis::ExpectedClarification { .. });
-        if required_ask && !public_ask_qualified() {
+        if matches!(self.basis, SpecDefectBasis::ExpectedClarification { .. }) {
             return Ok(());
         }
         let mut judge = CodexExecChatTransport::from_luna_env(Some(DEFAULT_CODEX_LUNA_MODEL));
         let transport: Option<&mut dyn ChatCompletionTransport> = official.then_some(&mut judge);
-        let outcome = self.adjudicate_at(archived, transport, &super::cache_dir().join("spec-defects"));
-        if required_ask {
-            if let Err(error) = outcome {
-                eprintln!("Required clarification awaiting a verified judgment: {error:#}");
-                self.decision = SpecDefectDecision::NeedsReview;
-                self.judge = None;
-            }
-            Ok(())
-        } else {
-            outcome
-        }
+        self.adjudicate_at(archived, transport, &super::cache_dir().join("spec-defects"))
     }
 
     /// Restore the particular decision taken on this wire. Offline approval of a partial reply
@@ -493,13 +441,7 @@ impl SpecDefectReview {
         judge: Option<&mut dyn ChatCompletionTransport>,
         dir: &Path,
     ) -> Result<()> {
-        self.adjudicate_using(archived, judge, dir, self.version(), ASK_INSTRUCTIONS)
-    }
-
-    pub(super) fn adjudicate_using(
-        &mut self, archived: Option<&Self>, judge: Option<&mut dyn ChatCompletionTransport>,
-        dir: &Path, version: &str, ask_instructions: &str,
-    ) -> Result<()> {
+        let version = self.version();
         // Always derive structural decisions from the caller's reconstructed Ask, never the archive.
         *self = Self::prepare(self.evidence.clone(), self.basis.clone())?;
         if !self.is_pending() {
@@ -551,13 +493,10 @@ impl SpecDefectReview {
                 receipt
             } else {
                 let (system, payload, catalog) = match &self.basis {
-                    SpecDefectBasis::ExpectedClarification { .. } if version == ASK_VERSION => {
+                    SpecDefectBasis::ExpectedClarification { .. } => {
                         let (input, lines) = self.evidence.indexed_ask_input();
-                        (ask_instructions, serde_json::to_string(&input)?, Some(lines))
+                        (ASK_INSTRUCTIONS, serde_json::to_string(&input)?, Some(lines))
                     }
-                    SpecDefectBasis::ExpectedClarification { .. } => (
-                        ask_instructions, serde_json::to_string(&self.evidence.blind_ask_input_legacy())?, None,
-                    ),
                     _ => (INSTRUCTIONS, serde_json::to_string(&self.evidence)?, None),
                 };
                 let request = ChatCompletionRequest {
@@ -619,6 +558,3 @@ fn finding_schema_for(version: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod observed_turns;

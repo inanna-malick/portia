@@ -1,7 +1,7 @@
 //! Recover the actual inputs to an observed SUM/COUNT or AVG. The projection keeps
 //! the submitted joins, filters and CASE. Each nonzero summand needs a distinct,
 //! authentic member and its certified elapsed floor. Zero is sound for any member.
-use super::{integer, SqlScalar, TypedRelation};
+use super::{integer, SqlScalar, ThresholdComparison, TypedRelation};
 use sqlparser::ast::{
     BinaryOperator, DataType, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
@@ -38,7 +38,7 @@ fn promoted_operand(expr: &Expr) -> &Expr {
     let one = |expr: &Expr| matches!(unwrapped(expr),
         Expr::Value(Value::Number(n, _)) if n.parse::<f64>() == Ok(1.0));
     match unwrapped(expr) {
-        Expr::Cast { expr, data_type: DataType::Real | DataType::Float(_) | DataType::Double | DataType::DoublePrecision, .. } =>
+        Expr::Cast { expr, data_type: DataType::Numeric(_) | DataType::Decimal(_) | DataType::Real | DataType::Float(_) | DataType::Double | DataType::DoublePrecision, .. } =>
             promoted_operand(expr),
         Expr::BinaryOp { left, op: BinaryOperator::Multiply, right } if one(left) => promoted_operand(right),
         Expr::BinaryOp { left, op: BinaryOperator::Multiply, right } if one(right) => promoted_operand(left),
@@ -46,26 +46,38 @@ fn promoted_operand(expr: &Expr) -> &Expr {
     }
 }
 
-fn argument<'a>(expr: &'a Expr, name: &str) -> Option<&'a FunctionArgExpr> {
-    let Expr::Function(f) = unwrapped(expr) else {
-        return None;
-    };
-    let [ident] = f.name.0.as_slice() else {
-        return None;
-    };
-    if !ident.value.eq_ignore_ascii_case(name) || f.over.is_some() || f.filter.is_some() {
+fn call<'a>(expr: &'a Expr, names: &[&str]) -> Option<(&'a [FunctionArg], Option<&'a Expr>)> {
+    let Expr::Function(f) = unwrapped(expr) else { return None };
+    let [ident] = f.name.0.as_slice() else { return None };
+    if !names.iter().any(|name| ident.value.eq_ignore_ascii_case(name)) || f.over.is_some() {
         return None;
     }
-    let FunctionArguments::List(list) = &f.args else {
-        return None;
-    };
+    let FunctionArguments::List(list) = &f.args else { return None };
     if list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty() {
         return None;
     }
-    let [FunctionArg::Unnamed(arg)] = list.args.as_slice() else {
-        return None;
+    Some((&list.args, f.filter.as_deref()))
+}
+
+fn aggregate_input(expr: &Expr, names: &[&str]) -> Option<Expr> {
+    let mut expr = promoted_operand(expr);
+    if let Some(([FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Number(n, _))))], None)) =
+        call(expr, &["coalesce", "ifnull"]) {
+        if n.parse::<i64>().ok()? != 0 { return None; }
+        expr = promoted_operand(value);
+    }
+    let ([FunctionArg::Unnamed(arg)], filter) = call(expr, names)? else { return None };
+    let input = match arg {
+        FunctionArgExpr::Expr(e) => e.clone(),
+        FunctionArgExpr::Wildcard if names == ["count"] => Expr::Value(Value::Number("1".into(), false)),
+        _ => return None,
     };
-    Some(arg)
+    Some(match filter {
+        Some(predicate) => Expr::Case { operand: None, conditions: vec![predicate.clone()],
+            results: vec![input], else_result: None },
+        None => input,
+    })
 }
 
 /// Historical elapsed-mean references divided two SQLite INTEGER aggregates.
@@ -77,8 +89,8 @@ pub(super) fn exact_reference(sql: &str) -> std::borrow::Cow<'_, str> {
     for item in &mut select.projection {
         let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else { continue };
         let Expr::BinaryOp { left, op: BinaryOperator::Divide, right } = expr else { continue };
-        if matches!(argument(left, "sum"), Some(FunctionArgExpr::Expr(_)))
-            && matches!(argument(right, "count"), Some(FunctionArgExpr::Wildcard))
+        if matches!(call(left, &["sum"]), Some(([FunctionArg::Unnamed(FunctionArgExpr::Expr(_))], None)))
+            && matches!(call(right, &["count"]), Some(([FunctionArg::Unnamed(FunctionArgExpr::Wildcard)], None)))
         {
             **left = Expr::Cast {
                 kind: sqlparser::ast::CastKind::Cast,
@@ -126,7 +138,12 @@ fn member_key(source: &Select, candidate: &Select) -> Option<Expr> {
     }
 }
 
-pub(super) fn inputs_sql(submitted: &str, support: &str) -> Option<String> {
+pub(super) struct AggregateInputs {
+    pub sql: String,
+    comparison: Option<(ThresholdComparison, i64)>,
+}
+
+pub(super) fn inputs_sql(submitted: &str, support: &str, question: (ThresholdComparison, i64)) -> Option<AggregateInputs> {
     let mut query = select_query(submitted)?;
     let source = select_query(support)?;
     let (SetExpr::Select(candidate), SetExpr::Select(source)) =
@@ -143,28 +160,30 @@ pub(super) fn inputs_sql(submitted: &str, support: &str) -> Option<String> {
     let [item] = candidate.projection.as_slice() else {
         return None;
     };
-    let expr = unwrapped(projection(item)?);
-    let (contribution, counted) = match expr {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Divide,
-            right,
-        } => {
-            let FunctionArgExpr::Expr(value) = argument(promoted_operand(left), "sum")? else {
-                return None;
-            };
-            let counted = match argument(promoted_operand(right), "count")? {
-                FunctionArgExpr::Wildcard => Expr::Value(Value::Number("1".into(), false)),
-                FunctionArgExpr::Expr(e) => e.clone(),
+    let numerator = |e: &Expr| aggregate_input(e, &["sum", "total"]);
+    let count = |e: &Expr| aggregate_input(e, &["count"]);
+    let (contribution, counted, comparison) = match promoted_operand(projection(item)?) {
+        Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => (numerator(left)?, count(right)?, None),
+        Expr::BinaryOp { left, op, right } => {
+            let comparison = match op {
+                BinaryOperator::LtEq => ThresholdComparison::AtMost,
+                BinaryOperator::Lt => ThresholdComparison::LessThan,
+                BinaryOperator::GtEq => ThresholdComparison::AtLeast,
+                BinaryOperator::Gt => ThresholdComparison::GreaterThan,
                 _ => return None,
             };
-            (value.clone(), counted)
-        }
-        _ => {
-            let FunctionArgExpr::Expr(value) = argument(expr, "avg")? else {
-                return None;
+            let Expr::BinaryOp { left: a, op: BinaryOperator::Multiply, right: b } = unwrapped(right)
+                else { return None };
+            let constant = |e: &Expr| match unwrapped(e) {
+                Expr::Value(Value::Number(n, _)) => n.parse::<i64>().ok(), _ => None,
             };
-            (value.clone(), value.clone())
+            let (target, counted) = if let Some(n) = constant(a) { (n, count(b)?) } else { (constant(b)?, count(a)?) };
+            if (comparison, target) != question { return None; }
+            (numerator(left)?, counted, Some(question))
+        }
+        expr => {
+            let value = aggregate_input(expr, &["avg"])?;
+            (value.clone(), value, None)
         }
     };
     let key = member_key(source, candidate)?;
@@ -176,12 +195,13 @@ pub(super) fn inputs_sql(submitted: &str, support: &str) -> Option<String> {
     query.order_by = None;
     query.limit = None;
     query.offset = None;
-    Some(query.to_string())
+    Some(AggregateInputs { sql: query.to_string(), comparison })
 }
 
 /// Validates the integer witness law using the actual physical membership, without
 /// assuming a particular selection predicate or trusting an arbitrary reported scalar.
 pub(super) fn lower_bound(
+    source: &AggregateInputs,
     members: &TypedRelation,
     inputs: &TypedRelation,
     result: &TypedRelation,
@@ -229,6 +249,10 @@ pub(super) fn lower_bound(
     };
     let [value] = row.as_slice() else { return None };
     let denominator = i128::from(total);
+    if let Some((cmp, target)) = source.comparison {
+        let decision = super::test_threshold(cmp, sum, denominator, target);
+        return (integer(value) == Some(i64::from(decision))).then_some((sum, denominator));
+    }
     match value {
         // Integer SQL division truncates. The weaker number actually seen is the witness.
         SqlScalar::Int(n) if i128::from(*n) == sum / denominator => Some((i128::from(*n), 1)),

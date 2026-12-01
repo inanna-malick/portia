@@ -618,7 +618,7 @@ class _SolveManifest:
                     # The synthetic forward tests hook removal. Stop at the actual opening
                     # cursor so it never fabricates model-generated thinking for a Post run.
                     probe_txt = "<|im_start|>user\nInspect schema.<|im_end|>\n<|im_start|>assistant\n<think>\n"
-                    if not _pkg._is_post_think_capture(self.meta):
+                    if self.turn_framing["kind"] == "pre_think_with_plan":
                         probe_txt += "[MODE:"
                     enc_p = self.tokenizer.encode(probe_txt, add_special_tokens=False)
                     if enc_p:
@@ -673,7 +673,7 @@ class _SolveManifest:
 
         return {
             "manifest": manifest,
-            **({'guard_inputs': dict(guard_inputs, auxiliary_projection=(str(self.aux_layer), str(self.layer),
+            **({'guard_inputs': dict(guard_inputs, auxiliary_transport=self.auxiliary_transport, auxiliary_projection=(str(self.aux_layer), str(self.layer),
                                       self.gamma_l22_cpu, self.rms_norm_eps))} if retain_guard_inputs else {}),
             "bf16_guard_receipt": bf16_guard_receipt,
             "sidecar_bytes_sha256": self.opened_sidecar_sha,

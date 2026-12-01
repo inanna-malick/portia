@@ -3,14 +3,16 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 
+from copy import deepcopy
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
 from portia_schemas.capture_and_plan import (
-    SQL_MODES, capture_sidecar_path, domain_tag, is_post_think_capture as _is_post_think_capture,
+    SQL_MODES, capture_sidecar_path, domain_tag,
     localized_abstain_openers, observed_disagreement, router_token_modes, row_trajectory_ids,
     verify_calibration_worlds,
 )
@@ -138,68 +140,45 @@ def resolve_lowered_circuit_plan(
       4. `portia-cli compile --emit-circuit-plan` fallback.
     Zero fallback DSL definitions live in Python.
     """
-    if circuit_plan_path is not None:
-        loaded_plan = read_json_object(circuit_plan_path)
-        _pkg._reject_explicit_non_sql_v2_domain(loaded_plan)
-        return loaded_plan
-
+    explicit = circuit_plan_path is not None
+    recorded = read_json_object(circuit_plan_path) if explicit else meta.get("lowered_circuit_plan")
     cli_bin = _pkg.try_resolve_portia_cli_binary()
-    if prefer_fresh_rust_plan and cli_bin is not None:
-        with _pkg.tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
-            tmp_out = _pkg.Path(tf.name)
-        try:
-            _pkg.subprocess.run(
-                [
-                    str(cli_bin),
-                    "compile",
-                    "--emit-circuit-plan",
-                    "--input-json",
-                    str(capture_json_path),
-                    "--out-json",
-                    str(tmp_out),
-                ],
-                check=True,
-                stdout=_pkg.subprocess.DEVNULL,
-                stderr=_pkg.subprocess.PIPE,
-            )
-            fresh_plan = read_json_object(tmp_out)
-            _pkg._reject_explicit_non_sql_v2_domain(fresh_plan)
-            return fresh_plan
-        finally:
-            tmp_out.unlink(missing_ok=True)
+    router = None
+    if explicit or (isinstance(recorded, dict) and recorded.get("schema_version") in SUPPORTED_CIRCUIT_PLAN_SCHEMAS):
+        _reject_explicit_non_sql_v2_domain(recorded)
+        if explicit or not prefer_fresh_rust_plan or cli_bin is None:
+            router = _try_peek_sql_circuit_plan(recorded).get("orient_router")
+            if not isinstance(router, dict) or "exit_speaker_boost_rules" in router:
+                return recorded
 
-    embedded = meta.get("lowered_circuit_plan")
-    if isinstance(embedded, dict) and embedded.get("schema_version") in _pkg.SUPPORTED_CIRCUIT_PLAN_SCHEMAS:
-        _pkg._reject_explicit_non_sql_v2_domain(embedded)
-        return embedded
+    if cli_bin is None:
+        reason = ("recorded orient_router is missing exit_speaker_boost_rules" if router is not None
+                  else "capture does not embed a supported lowered_circuit_plan")
+        raise RuntimeError(f"{capture_json_path}: {reason}. Run portia-cli compile --emit-circuit-plan "
+                           "--input-json <capture> --out-json <plan> and supply circuit_plan_path.")
 
-    if cli_bin is not None:
-        with _pkg.tempfile.NamedTemporaryFile(suffix=".plan.json", delete=False) as tf:
-            tmp_out = _pkg.Path(tf.name)
-        try:
-            _pkg.subprocess.run(
-                [
-                    str(cli_bin),
-                    "compile",
-                    "--emit-circuit-plan",
-                    "--input-json",
-                    str(capture_json_path),
-                    "--out-json",
-                    str(tmp_out),
-                ],
-                check=True,
-                stdout=_pkg.subprocess.DEVNULL,
-                stderr=_pkg.subprocess.PIPE,
-            )
-            return read_json_object(tmp_out)
-        finally:
-            tmp_out.unlink(missing_ok=True)
-
-    raise RuntimeError(
-        f"Capture bundle {capture_json_path} does not embed `lowered_circuit_plan` and `portia-cli` "
-        "binary was not found; run `portia-cli compile --emit-circuit-plan --input-json <in> --out-json <plan>` "
-        "in Rust and pass `circuit_plan_path=<plan>`."
+    with _pkg.tempfile.TemporaryDirectory() as tmp:
+        plan_out = Path(tmp) / "plan.json"
+        rust_input = capture_json_path
+        if explicit:
+            rust_input = Path(tmp) / "capture.json"
+            rust_input.write_text(json.dumps({"model_family": meta.get("model_family"),
+                                              "lowered_circuit_plan": recorded}), encoding="utf-8")
+        tokenizer = capture_json_path.parent / "tokenizer.json"
+        flags = ["--tokenizer", str(tokenizer)] if tokenizer.is_file() else []
+        _pkg.subprocess.run([str(cli_bin), "compile", "--emit-circuit-plan", "--input-json",
+                             str(rust_input), "--out-json", str(plan_out), *flags], check=True,
+                            stdout=_pkg.subprocess.DEVNULL)
+        emitted = read_json_object(plan_out)
+    _reject_explicit_non_sql_v2_domain(emitted)
+    if router is None:
+        return emitted
+    # Keep sidecar bindings and explicit selections intact when upgrading a recorded envelope.
+    upgraded = deepcopy(recorded)
+    _try_peek_sql_circuit_plan(upgraded)["orient_router"]["exit_speaker_boost_rules"] = (
+        _try_peek_sql_circuit_plan(emitted)["orient_router"]["exit_speaker_boost_rules"]
     )
+    return upgraded
 
 
 _PAIR_ID_KEYS = ("sibling_pairs.pair_trajectory_ids", "sibling_pairs.world_ids")

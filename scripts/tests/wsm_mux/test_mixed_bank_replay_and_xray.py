@@ -691,6 +691,22 @@ def _sample_sql_eval_report() -> dict[str, Any]:
 
 
 class TestWsmWave2fMixedBankReplay(unittest.TestCase):
+    def test_removing_a_bank_rehashes_resident_kv_on_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            engine, _ = _build_mixed_bank_qwen3_fixture(Path(directory))
+            engine.select_kv_slot("replayed")
+            engine.prefill("OrientTrunk", token_batches=[[TOK_A]], reset_kv=True)
+            engine.consume_token("Base", TOK_B)
+            handle_worker_request(engine, {"op": "reload_cartridge", "cartridge_path": None})
+            engine.refresh_slot_last_logits("Base")
+            replayed = engine._current_slot()
+            digest = replayed.resident_prefix_sha256(engine._mounted_banks_sha256)
+            self.assertIsNotNone(digest)
+            self.assertEqual(replayed.session_token_banks, ["Base", "Base"])
+            engine.select_kv_slot("fresh")
+            engine.prefill("Base", token_batches=[[TOK_A, TOK_B]], reset_kv=True)
+            self.assertEqual(digest, engine._current_slot().resident_prefix_sha256(engine._mounted_banks_sha256))
+
     def test_control_homogeneous_post_reload_takes_single_forward_fast_path(self) -> None:
         """`[control 3a]` Homogeneous `["Base", "Base"]` + `reload_cartridge(same_cartridge)` +
         `consume_token("Base", c)` (and `prefill("Base", reset_kv=False, token_batches=[[c]])`,

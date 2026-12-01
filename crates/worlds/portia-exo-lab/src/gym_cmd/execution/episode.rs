@@ -128,7 +128,7 @@ pub(in crate::gym_cmd) fn is_evicted_subagent_slot_error(
 fn encode_plain_gym(
     bpe_encoder: &dyn PlainBpeEncoder,
     text: &str,
-) -> Result<PlainBpeTokens, GymError> {
+) -> Result<InklingPlainBpeTokens, GymError> {
     bpe_encoder.encode_plain(text).map_err(|err| {
         GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
             detail: err.to_string(),

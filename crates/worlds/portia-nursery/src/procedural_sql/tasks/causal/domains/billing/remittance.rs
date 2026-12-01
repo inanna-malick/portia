@@ -188,8 +188,7 @@ pub(crate) fn append(tree: &mut ScenarioBranchTree) -> Result<()> {
     );
     let amounts = Allocations::new(
         tree.world
-            .operational()
-            .context("missing remittance world")?,
+            .operational(),
     );
     let rows = query_sqlite_relation(&tree.world.open_in_memory()?, &amounts.candidates())?.rows;
     let candidates = rows
@@ -309,7 +308,7 @@ mod tests {
                     if let Some(wider) = followups.insert((seed, arm, entry), signature.clone()) {
                         assert_eq!(wider, signature, "resizing changed a remittance branch");
                     }
-                    let relation = Allocations::new(world.world.operational().unwrap());
+                    let relation = Allocations::new(world.world.operational());
                     assert!(relation.statement(1) > relation.billing.key + i64::from(u16::MAX));
                     assert_eq!(
                         n.reference_steps[step + 1].mode,

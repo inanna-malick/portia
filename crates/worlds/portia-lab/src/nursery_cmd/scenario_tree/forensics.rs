@@ -250,10 +250,6 @@ pub(super) fn extract_reference_sql(node: &ScenarioBranchNode) -> Vec<String> {
             diagnostic_probe_sql,
             ..
         } => vec![diagnostic_probe_sql.clone()],
-        NodeOracleSpec::AmbiguousClusterAsk {
-            diagnostic_probe_sql,
-            ..
-        } => vec![diagnostic_probe_sql.clone()],
         NodeOracleSpec::ChitchatAsk => Vec::new(),
     }
 }

@@ -65,14 +65,14 @@ for line in sys.stdin:
     st = get_slot(sid)
     if "yolo_sandbox_credit" in blob:
         st["script"] = YOLO_SCRIPT
-    has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
+    cap_layers = req.get("capture_layers") or []
     if op in ("reset_session", "begin_task"):
         st["t_idx"] = st["k_idx"] = 0
         resp = {"status": "prefilled", "token_ids": []}
     elif op == "prefill":
         resp = {"status": "prefilled", "token_ids": [21, 22]}
-        if has_cap:
-            resp["captured_pre_mlp"] = [6.0, 8.0]
+        if cap_layers:
+            resp["captured_layers"] = {str(l): {"pre_mlp": [6.0, 8.0]} for l in cap_layers}
     elif op == "sample_token":
         sc = st["script"]
         tid, piece, tids = sc[st["t_idx"]][st["k_idx"]]
@@ -82,8 +82,8 @@ for line in sys.stdin:
         resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
     elif op == "consume_token":
         resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
-        if has_cap:
-            resp["captured_pre_mlp"] = [6.0, 8.0]
+        if cap_layers:
+            resp["captured_layers"] = {str(l): {"pre_mlp": [6.0, 8.0]} for l in cap_layers}
     else:
         resp = {"status": "error", "message": f"unexpected op: {op}"}
     sys.stdout.write(json.dumps(resp) + "\n")

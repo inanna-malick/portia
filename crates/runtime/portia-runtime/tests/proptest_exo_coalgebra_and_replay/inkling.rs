@@ -439,6 +439,7 @@ proptest! {
         let (span_env, span_receipt) = drive_episode_replay(
             initial_step,
             &live_spans,
+            live_receipt.provenance.protocol_family().as_ref(),
             |env, req| env.exec_action(req),
             |_, _| Err(RuntimeError::invalid_transition("unexpected ask")),
         ).expect("offline span replay on Inkling");
@@ -449,7 +450,7 @@ proptest! {
 
 #[test]
 fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() {
-    let body = PlainBpeTokens::try_new(vec![401, 402]).expect("plain");
+    let body = InklingPlainBpeTokens::try_new(vec![401, 402]).expect("plain");
     let boot = FramedWireTokens::frame_role_text(portia_core::ExoRoleEnvelope::User, &body);
     let init_prefill = PrefillDemand {
         requested_bank: CartridgeBank::Base,

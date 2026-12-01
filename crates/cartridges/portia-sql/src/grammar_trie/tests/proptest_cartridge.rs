@@ -94,8 +94,7 @@ proptest! {
         pending_write in prop::sample::select(vec![PendingWriteObligation::None, PendingWriteObligation::UnresolvedRollback, PendingWriteObligation::PendingOperatorRevise]),
         vetoed in any::<bool>(),
         read_only in any::<bool>(),
-        unverified_committed_write in any::<bool>(),
-        has_committed_write in any::<bool>(),
+        commit in prop::sample::select(vec![crate::TaskCommitState::None, crate::TaskCommitState::AwaitingVerification, crate::TaskCommitState::Verified]),
         ask_answered in any::<bool>(),
         unchanged_repeat_read_exhausted in any::<bool>(),
         epoch_relations_saturated in any::<bool>(),
@@ -147,8 +146,7 @@ proptest! {
                 discovery: task_phase,
                 write_confirm,
                 pending_write,
-                unverified_committed_write,
-                has_committed_write,
+                commit,
                 ask_answered_in_task: ask_answered,
                 unchanged_repeat_read_exhausted,
                 epoch_relations_saturated,
@@ -173,7 +171,7 @@ proptest! {
                 || !probed_view.is_empty()
                 || task_phase == DiscoveryPhase::DataObserved
                 || pending_write != PendingWriteObligation::None);
-        let committed_on_probed = has_committed_write && !probed_view.is_empty();
+        let committed_on_probed = commit.has_commit() && !probed_view.is_empty();
         let post_commit_sealed =
             committed_on_probed && (vetoed || pending_write == PendingWriteObligation::None);
         let abstain_ok = !post_commit_sealed
@@ -191,21 +189,21 @@ proptest! {
             prop_assert!(!modes.contains(&Mode::Write));
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
-            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && !unverified_committed_write && pending_write == PendingWriteObligation::None);
+            prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && !commit.awaiting_verification() && pending_write == PendingWriteObligation::None);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
             let exp_res = if vetoed {
-                committed_on_probed && !unverified_committed_write
+                committed_on_probed && !commit.awaiting_verification()
             } else {
-                !unverified_committed_write && pending_write == PendingWriteObligation::None
+                !commit.awaiting_verification() && pending_write == PendingWriteObligation::None
                     && task_phase == DiscoveryPhase::DataObserved
             };
             let exp_write = !read_only
                 && !vetoed
-                && !unverified_committed_write
+                && !commit.awaiting_verification()
                 && (pending_write != PendingWriteObligation::UnresolvedRollback
                     || task_phase == DiscoveryPhase::DataObserved);
-            let exp_read = if vetoed { committed_on_probed && unverified_committed_write } else {
+            let exp_read = if vetoed { committed_on_probed && commit.awaiting_verification() } else {
                 !((unchanged_repeat_read_exhausted || epoch_relations_saturated)
                 && (probe_available || exp_write || exp_res || abstain_ok || ask_ok))
             };
@@ -383,8 +381,7 @@ proptest! {
         rejected_count in 0usize..=3usize,
         vetoed in any::<bool>(),
         ask_answered in any::<bool>(),
-        has_committed_write in any::<bool>(),
-        unverified_committed_write in any::<bool>(),
+        commit in prop::sample::select(vec![crate::TaskCommitState::None, crate::TaskCommitState::AwaitingVerification, crate::TaskCommitState::Verified]),
     ) {
         let probed_schemas = vec![TableSchema::new(
             "orders",
@@ -420,8 +417,7 @@ proptest! {
                     WriteConfirmState::Ready
                 },
                 pending_write,
-                unverified_committed_write,
-                has_committed_write,
+                commit,
                 ask_answered_in_task: ask_answered,
                 unchanged_repeat_read_exhausted,
                 epoch_relations_saturated,
@@ -442,7 +438,7 @@ proptest! {
                 modes.contains(&m)
             );
         }
-        if catalog_discovered && !vetoed && !unverified_committed_write {
+        if catalog_discovered && !vetoed && !commit.awaiting_verification() {
             if rejected_count == 1 && !unchanged_repeat_read_exhausted && !epoch_relations_saturated {
                 prop_assert!(
                     modes.contains(&Mode::Write),
@@ -476,8 +472,8 @@ fn fully_probed_write_spin_seals_on_saturated_or_double_failure_and_binder_dup_s
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        tmp.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();

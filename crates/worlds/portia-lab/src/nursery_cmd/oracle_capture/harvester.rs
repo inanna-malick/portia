@@ -88,40 +88,6 @@ pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<(
     Ok(())
 }
 
-/// Compare row indices for exact world-local deduplication, preserving the original unsigned-bit
-/// lexicographic order for negative values and signed zero.
-#[derive(Clone)]
-pub(super) struct WorldActivation<'a> {
-    world: u32,
-    first: Option<u64>,
-    rows: &'a CaptureRows,
-    index: usize,
-}
-
-impl Ord for WorldActivation<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.world.cmp(&other.world)
-            .then_with(|| self.first.cmp(&other.first))
-            .then_with(|| {
-                self.rows.row(self.index).iter().map(|v| v.to_bits())
-                    .cmp(other.rows.row(other.index).iter().map(|v| v.to_bits()))
-            })
-    }
-}
-
-impl PartialOrd for WorldActivation<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for WorldActivation<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for WorldActivation<'_> {}
 
 pub(in crate::nursery_cmd) fn execute_verified_driver_step(
     driver: &mut LiveSqlSessionDriver,
@@ -284,7 +250,6 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
     pub(in crate::nursery_cmd) max_plan_tokens: usize,
     pub(in crate::nursery_cmd) active_trajectory_id: u32,
-    pub(in crate::nursery_cmd) active_trajectory_variant: super::CalibrationTrajectoryVariant,
     pub(super) trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub(in crate::nursery_cmd) turn_counter: usize,
     pub(in crate::nursery_cmd) aux_pre_rows: CaptureRows,
@@ -292,7 +257,6 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) pre_rows: CaptureRows,
     pub(in crate::nursery_cmd) res_rows: CaptureRows,
     pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
-    pub(in crate::nursery_cmd) row_trajectory_variants: Vec<super::CalibrationTrajectoryVariant>,
     pub(in crate::nursery_cmd) groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
     pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, Option<u32>)>>,
     pub(in crate::nursery_cmd) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
@@ -308,32 +272,6 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
-    pub(super) fn activation_key(&self, row: usize) -> WorldActivation<'_> {
-        WorldActivation {
-            world: self.row_trajectory_ids[row],
-            first: self.pre_rows.row(row).first().map(|v| v.to_bits()),
-            rows: &self.pre_rows,
-            index: row,
-        }
-    }
-
-    pub(super) fn distinct_rows(&self, indices: impl Iterator<Item = usize>) -> Vec<usize> {
-        self.distinct_suppression_rows(indices, &BTreeSet::new())
-    }
-
-    #[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
-    pub(super) fn distinct_suppression_rows(
-        &self,
-        indices: impl Iterator<Item = usize>,
-        positives: &BTreeSet<WorldActivation<'_>>,
-    ) -> Vec<usize> {
-        let mut seen = BTreeSet::new();
-        indices.filter(|&row| {
-            let key = self.activation_key(row);
-            !positives.contains(&key) && seen.insert(key)
-        }).collect()
-    }
-
     pub(in crate::nursery_cmd) fn new_with_aux_layer(
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
         worker: &'a mut StdioQwenWorkerClient,
@@ -405,7 +343,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             expected_hidden_dim,
             max_plan_tokens: max_plan_tokens.max(1),
             active_trajectory_id: 0,
-            active_trajectory_variant: super::CalibrationTrajectoryVariant::CanonicalPrimary,
             turn_counter: 0,
             trajectory_counts: BTreeMap::new(),
             aux_pre_rows: CaptureRows::default(),
@@ -413,7 +350,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             pre_rows: CaptureRows::default(),
             res_rows: CaptureRows::default(),
             row_trajectory_ids: Vec::new(),
-            row_trajectory_variants: Vec::new(),
             groups,
             plan_positive_rows: BTreeMap::new(),
             plan_scope_rows: BTreeMap::new(),
@@ -458,8 +394,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         self.pre_rows.push(pre_mlp);
         self.res_rows.push(residual);
         self.row_trajectory_ids.push(self.active_trajectory_id);
-        self.row_trajectory_variants
-            .push(self.active_trajectory_variant);
         self.row_banks.push(bank);
         self.row_token_ids.push(token_id);
         Ok(idx)

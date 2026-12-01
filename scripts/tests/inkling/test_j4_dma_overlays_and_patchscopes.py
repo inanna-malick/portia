@@ -324,6 +324,14 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
         snap_commit = store.save_snapshot("commit_0", slot, omit_kv=True)
         self.assertTrue(snap_commit.omit_kv)
         self.assertTrue(snap_commit.pinned)
+        slot.compiled_overlay_sha = "compiled-overlay-a"
+        saved_overlay = store.save_snapshot("overlay", slot, omit_kv=True)
+        cloned = store.clone_store().get("overlay")
+        self.assertEqual(cloned.compiled_overlay_sha, saved_overlay.compiled_overlay_sha)
+        self.assertTrue(store.can_restore_in_place(cloned, slot))
+        self.assertFalse(store.can_restore_in_place(snap_commit, slot))
+        slot.compiled_overlay_sha = None
+        self.assertFalse(store.can_restore_in_place(cloned, slot))
         self.assertTrue(all(k is None and v is None for k, v, _ in snap_commit.global_kv_views.values()))
 
         ref_cache_clone = create_inkling_loop_cache(engine.text_config, device=engine.device)

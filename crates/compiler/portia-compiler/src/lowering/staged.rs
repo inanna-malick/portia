@@ -142,6 +142,7 @@ fn build_partial_stage_manifest(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_study: None,
         placement_profile: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
@@ -186,7 +187,7 @@ where
 pub fn compile_circuit_staged_with_profile<F>(
     circuit: &Circuit,
     geom: &ModelGeometryTables,
-    measurements: Option<&crate::wire::placement::PlacementMeasurements>,
+    measurements: Option<&portia_arch::wire::placement::PlacementMeasurements>,
     mut capture_stage: F,
 ) -> Result<CompiledCircuit, V2CompilerError>
 where

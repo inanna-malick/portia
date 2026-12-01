@@ -19,7 +19,7 @@ pub use psql_wire::{
 };
 pub(crate) use sketch_ddl::format_constraint_rollback;
 pub use sketch_ddl::{
-    legacy_catalog_entries, render_show_tables_catalog_sql_paged, witnessed_catalog_entries, witnessed_catalog_page, WitnessedCatalogEntry, MAX_SHOW_TABLES_OFFSET, MAX_SHOW_TABLES_PAGE_ROWS,
+    render_show_tables_catalog_sql_paged, witnessed_catalog_entries, witnessed_catalog_page, WitnessedCatalogEntry, MAX_SHOW_TABLES_OFFSET, MAX_SHOW_TABLES_PAGE_ROWS,
     format_ddl_ident, format_fk_violation_hint, render_describe_table_ddl_sketch,
     render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, witnessed_describe_prefix, DESCRIBE_BODY_BYTES,
 };

@@ -34,13 +34,13 @@ fn bodies(scopes: [String; 2], questions: [String; 3]) -> Vec<String> {
 pub fn operational_commission_variants(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
+    address: Option<crate::procedural_sql::AddressForm>,
 ) -> Result<Vec<String>> {
     if let Some(variants) = super::auxiliary::variants(world, node)? {
         return Ok(variants);
     }
     let model = world
-        .operational()
-        .context("missing operational commission world")?;
+        .operational();
     let beat = node
         .scenario
         .as_ref()
@@ -94,7 +94,7 @@ pub fn operational_commission_variants(
         DbProjectionOp::Rollup { .. }
         | DbProjectionOp::Workspace { .. }
         | DbProjectionOp::WorkspaceDirectory { .. } => {
-            governance::variants(model, beat, l, channel)
+            governance::variants(model, beat, l, channel, address)
         }
         DbProjectionOp::Transfer { .. } => anyhow::bail!("missing external commission"),
     };

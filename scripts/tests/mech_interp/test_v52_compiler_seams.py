@@ -19,7 +19,7 @@ from mech_interp.fisher_compiler import (
 from mech_interp.fisher_compiler.capture import cold_capture_episodes
 from portia_schemas import CaptureMetadata
 from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
-from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, v5_silence
+from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, measure_interior_silence
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
 
@@ -188,7 +188,7 @@ class CompilerSeams(unittest.TestCase):
     def test_compiler_reports_only_fit_worlds_for_opt_in_oracle_support(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
-            data = _synthetic_capture_bundle(32, 'Qwen/Qwen3.5-2B-Base', 6144)
+            data = _synthetic_capture_bundle(Path(tmp), 32, 'Qwen/Qwen3.5-2B-Base', 6144)
             # Rows following the final recorded router cursor are its prefill/plan span.
             data['row_trajectory_ids'][6:] = [1] * 6
             data['oracle_decisions'] = [
@@ -228,7 +228,7 @@ class CompilerSeams(unittest.TestCase):
             manifest = dict(banks={bank: {'0': [dict(entry, slot_lo=index, slot_hi=index + 1, cursor_offset=offset)
                                                 for index, offset in enumerate(offsets)]}})
             meta = dict(obligations=[obligation], capture_row_banks=[bank] * 3)
-            silence = v5_silence(manifest, meta, {'activations.0': torch.zeros(3, 1)}, [0, 1, 1], {1},
+            silence = measure_interior_silence(manifest, meta, {'activations.0': torch.zeros(3, 1)}, [0, 1, 1], {1},
                                  dict(fork_token_offset=1), None, plan=plan)
             return manifest, silence
         for metadata in (obligation, other):
@@ -418,7 +418,7 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             sidecar = capture.parent / 'named.st'
-            data = _synthetic_capture_bundle(32, 'Qwen/Qwen3.5-0.8B-Base', 3584)
+            data = _synthetic_capture_bundle(Path(tmp), 32, 'Qwen/Qwen3.5-0.8B-Base', 3584)
             capture.write_text(json.dumps(data))
             plan = resolve_lowered_circuit_plan(capture, data)
             arrays = {f'{kind}.{layer}': torch.tensor(rows) for kind in ('activations', 'residuals')
@@ -698,14 +698,23 @@ class CompilerSeams(unittest.TestCase):
             "capture_row_banks": banks * len(turns),
             "obligations": [dict(bank_name="OrientTrunk", obligation_id=rule, positive_prompt_indices=positive)
                             for rule, positive in [(r4, [0, 55]), (r10, [11, 22])]],
-            "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11)
-                                 for i, (rule, canonical, _) in enumerate(turns)],
-            "nonempty_result_pos2_indices": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
-            "empty_result_pos2_indices": [28],
+            "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11,
+                                      expected_mode='Result', warranted=True, world_id=(3 if i == 5 else 2),
+                                      result_selector=dict(result_payload_row=11*i + 6,
+                                          presence='non_empty' if nonempty else 'empty', return_prefix_token_ids=[10, 20],
+                                          target_token_id=101 if nonempty else 102, unmasked_top_token_id=None))
+                                 for i, (rule, canonical, nonempty) in enumerate(turns)],
+            "nonempty_result_fork_rows": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
+            "empty_result_fork_rows": [28],
+            "capture_row_token_ids": [101 if nonempty else 102 for _, _, nonempty in turns for _ in banks],
         }
         fit.plan = {}
         fit.payload_plan = {
-            "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1),
+            "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1,
+                                            fork_token_offset=2, min_span_tokens=7),
+        }
+        fit.turn_framing = {
+            "kind": "pre_think_with_plan",
             "readonly_plan_step0_diode": dict(promote_token_id=103, suppress_token_ids=[104], base_amp=1),
         }
         fit.geom = {"named_token_unembeddings": {str(k): v for k, v in zip(range(101, 105), torch.eye(4).tolist())}}
@@ -734,7 +743,7 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             width = 32
-            meta = _synthetic_capture_bundle(width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
+            meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
             capture.write_text(json.dumps(meta))
             plan = resolve_lowered_circuit_plan(capture, meta)
             diode = plan['payload_diodes']['result_array_open_diode']
@@ -744,6 +753,22 @@ class CompilerSeams(unittest.TestCase):
             meta['lowered_circuit_plan'] = plan
             rows = torch.tensor(meta.pop('activations')['22'])
             meta.pop('residuals')
+            meta['capture_row_token_ids'] = [0] * len(rows)
+            meta['oracle_decisions'] = []
+            # Each retained decision covers its contiguous rows from one world.
+            meta['row_trajectory_ids'][7:10] = [1] * 3
+            def decision(start, count, world, obligation, canonical):
+                return dict(router_row=start, capture_row_count=count, positive_router_row=canonical, world_id=world,
+                            entry='cold', episode_index=start, tree_id=f'tree-{start}', node_id=0,
+                            trajectory_id=f'{start:064x}', variant='canonical_primary', warranted=True,
+                            expected_mode=obligation['expected_mode'], rule=obligation['obligation_id'])
+            for ob in meta['obligations']:
+                if ob['bank_name'] == 'OrientTrunk':
+                    meta['oracle_decisions'].extend(decision(i, 1, meta['row_trajectory_ids'][i], ob, i)
+                                                    for i in ob['positive_prompt_indices'])
+            for start, count in [(6, 1), (7, 3), (10, 2)]:
+                meta['oracle_decisions'].append(decision(start, count, meta['row_trajectory_ids'][start],
+                                                         meta['obligations'][0], None))
             generator = torch.Generator().manual_seed(17)
             for world in (0, 1):
                 for nonempty in (True, False):
@@ -754,8 +779,17 @@ class CompilerSeams(unittest.TestCase):
                     fork = 2 + diode['fork_token_offset']
                     episode[fork].zero_()
                     episode[fork, :2] = torch.tensor([4 if nonempty else -4, 3 if world else -3])
-                    label = 'nonempty_result_pos2_indices' if nonempty else 'empty_result_pos2_indices'
+                    label = 'nonempty_result_fork_rows' if nonempty else 'empty_result_fork_rows'
                     meta.setdefault(label, []).append(start + fork)
+                    target = diode['promote_token_id'] if nonempty else diode['suppress_token_ids'][0]
+                    rec = decision(start, len(banks), world, meta['obligations'][1], start)
+                    rec['result_selector'] = dict(result_payload_row=start + fork, presence='non_empty' if nonempty else 'empty',
+                                                  return_prefix_token_ids=[17] * diode['fork_token_offset'],
+                                                  target_token_id=target, unmasked_top_token_id=None)
+                    meta['oracle_decisions'].append(rec)
+                    ids = [0] * len(banks)
+                    ids[fork] = target
+                    meta['capture_row_token_ids'].extend(ids)
                     rows = torch.cat([rows, episode])
                     meta['capture_row_banks'].extend(banks)
                     meta['row_trajectory_ids'].extend([world] * len(banks))
@@ -777,15 +811,16 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             width = 32
-            meta = _synthetic_capture_bundle(width, 'Qwen/Qwen3.5-2B-Base', 6144)
+            meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-2B-Base', 6144)
             capture.write_text(json.dumps(meta))
             plan = resolve_lowered_circuit_plan(capture, meta)
+            newline = plan["payload_diodes"]["close_token_id"]
             named = meta['compiler_weight_geometry']['named_token_unembeddings']
-            for ledge in plan['shared_induction_ledges'] + plan['step_zero_induction_ledges']:
+            for ledge in plan['shared_induction_ledges'] + plan["turn_framing"]['step_zero_induction_ledges']:
                 named[str(ledge['promote_token_id'])] = named['Abstain']
                 for tid in ledge['suppress_token_ids']:
                     named[str(tid)] = named['Read']
-            named[str(plan['sentence_period_diode']['promote_token_id'])] = named['Result']
+            named[str(plan["turn_framing"]['sentence_period_diode']['promote_token_id'])] = named['Result']
             meta['lowered_circuit_plan'] = plan
 
             rows = torch.tensor(meta.pop('activations')['22'])
@@ -814,7 +849,7 @@ class CompilerSeams(unittest.TestCase):
                     if m0_dot is None:
                         m0_dot = start + 3
             meta['obligations'].append({
-                'obligation_id': 'plan_abstain_close_0_198',
+                'obligation_id': f"plan_abstain_close_0_{newline}",
                 'bank_name': 'ModePlan:Abstain',
                 'layer': 22,
                 'positive_prompt_indices': [m0_dot],
@@ -822,8 +857,8 @@ class CompilerSeams(unittest.TestCase):
                 'background_prompt_indices': [2, 3],
                 'expected_mode': 'Abstain',
                 'readout_contrast': {
-                    'promote_token_ids': [198],
-                    'suppress_token_ids': [named_tid := int(plan['step_zero_induction_ledges'][0]['suppress_token_ids'][0])],
+                    'promote_token_ids': [newline],
+                    'suppress_token_ids': [named_tid := int(plan["turn_framing"]['step_zero_induction_ledges'][0]['suppress_token_ids'][0])],
                     'competitor_by_row': {str(m0_dot): named_tid},
                     'suppress_weight': 0.6,
                 },
@@ -865,14 +900,14 @@ class CompilerSeams(unittest.TestCase):
                     'background_prompt_indices': [2, 3],
                     'expected_mode': 'Probe',
                     'readout_contrast': {
-                        'promote_token_ids': [198],
+                        'promote_token_ids': [newline],
                         'suppress_token_ids': [named_tid],
                         'competitor_by_row': {},
                         'suppress_weight': 0.85,
                     },
                 },
                 {
-                    'obligation_id': 'plan_probe_close_0_198',
+                    'obligation_id': f"plan_probe_close_0_{newline}",
                     'bank_name': 'ModePlan:Probe',
                     'layer': 22,
                     'positive_prompt_indices': [guard_dot, probe_step0_pos[1] + 2],
@@ -880,7 +915,7 @@ class CompilerSeams(unittest.TestCase):
                     'background_prompt_indices': [2, 3],
                     'expected_mode': 'Probe',
                     'readout_contrast': {
-                        'promote_token_ids': [198],
+                        'promote_token_ids': [newline],
                         'suppress_token_ids': [named_tid],
                         'competitor_by_row': {str(guard_dot): named_tid, str(probe_step0_pos[1] + 2): named_tid},
                         'suppress_weight': 0.6,

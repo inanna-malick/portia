@@ -16,7 +16,7 @@ from worker_common.banks import (
     _normalize_kv_slot_id,
     cartridge_family,
     compute_mounted_qwen_banks_sha256,
-    normalize_bank_key,
+    canonical_manifest_bank,
     resolve_cartridge_file,
     resolve_fallback_bank_key,
     validate_mlp_bundle_tensors as validate_bundle_tensors,

@@ -69,6 +69,11 @@ pub struct PreparedGarakV2Inputs {
 pub fn prepare_garak_v2_inputs(
     spec: &GarakCompileInputSpec,
 ) -> Result<PreparedGarakV2Inputs, GarakSolverError> {
+    if let Some(binding) = spec.readout.contrast_binding()? {
+        if binding.checkpoint.canonical_model_family() != spec.model_id {
+            return Err(GarakSolverError::ManifestIntegrity("Garak contrast row provenance differs from model_id".into()));
+        }
+    }
     if spec.base_intermediate_size == 0 {
         return Err(GarakSolverError::InvalidSplit {
             name: "base_intermediate_size".into(),

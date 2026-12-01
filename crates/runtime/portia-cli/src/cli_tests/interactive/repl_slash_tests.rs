@@ -25,6 +25,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
@@ -46,8 +47,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
             r#"{"rows": [{"wallet_id": 101, "holder": "Inanna", "credits": 500}], "summary": "Verified."}"#,
         ),
     ]);
-    let mut kv_has_tool_obs = false;
-    let mut needs_reset = true;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
 
     let scripted_stdin = b"tokens\nInspect wallets.\nreset\nquit\n";
     let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&scripted_stdin[..])));
@@ -60,8 +60,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
             &mut driver,
             &mut worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -83,7 +82,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
     );
     assert!(!tui_state.show_inline_token_ids);
     assert!(tui_state.interactions.is_empty());
-    assert!(needs_reset);
+    assert!(!kv.is_warm());
 }
 
 #[test]
@@ -135,6 +134,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
@@ -164,8 +164,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
             r#"{"rows": [], "summary": "Wallet 101 (Inanna) holds 500 credits on 4B-Base."}"#,
         ),
     ]);
-    let mut kv_has_tool_obs = false;
-    let mut needs_reset = true;
+    let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
 
     for slash in ["/help", "/status", "/trace"] {
@@ -174,8 +173,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
             &mut driver,
             &mut worker,
             &mut tui_state,
-            &mut needs_reset,
-            &mut kv_has_tool_obs,
+            &mut kv,
             4,
             None,
             SessionRenderMode::JsonStdout,
@@ -194,8 +192,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         &mut driver,
         &mut worker,
         &mut tui_state,
-        &mut needs_reset,
-        &mut kv_has_tool_obs,
+        &mut kv,
         4,
         None,
         SessionRenderMode::JsonStdout,
@@ -219,8 +216,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         &mut driver,
         &mut worker,
         &mut tui_state,
-        &mut needs_reset,
-        &mut kv_has_tool_obs,
+        &mut kv,
         4,
         None,
         SessionRenderMode::JsonStdout,
@@ -236,8 +232,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
         &mut driver,
         &mut worker,
         &mut tui_state,
-        &mut needs_reset,
-        &mut kv_has_tool_obs,
+        &mut kv,
         4,
         None,
         SessionRenderMode::JsonStdout,

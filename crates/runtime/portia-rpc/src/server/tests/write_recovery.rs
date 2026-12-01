@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn post_approve_failure_and_cancel_preserve_committed_write_receipt_and_unverified_tables() {
+fn post_approve_generation_and_reset_failures_preserve_committed_write_in_next_cold_task() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("durable.sqlite");
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
@@ -13,6 +13,8 @@ fn post_approve_failure_and_cancel_preserve_committed_write_receipt_and_unverifi
         .unwrap();
 
     let resets_log = dir.path().join("resets.log");
+    let cleanup_failure = dir.path().join("fail_reset");
+    let prefill_log = dir.path().join("prefills.jsonl");
     let worker_py = dir.path().join("fail_after_approve_worker.py");
     std::fs::write(
         &worker_py,
@@ -37,15 +39,17 @@ for line in sys.stdin:
     if op == "runtime_metadata":
         resp = {{"status": "runtime_metadata", "provenance": {{"cartridge_mounted": False, "cartridge_sha256": None}}}}
     elif op == "reset_session":
-        pathlib.Path({:?}).open("a").write("reset_session\n")
+        pathlib.Path({resets_log:?}).open("a").write("reset_session\n")
         t_idx = k_idx = 0
         fail_next_sample = False
-        resp = {{"status": "prefilled", "token_ids": []}}
+        resp = ({{"status": "error", "message": "synthetic cleanup failure"}}
+                if pathlib.Path({cleanup_failure:?}).exists() else {{"status": "prefilled", "token_ids": []}})
     elif op == "begin_task":
         t_idx = k_idx = 0
         fail_next_sample = False
         resp = {{"status": "prefilled", "token_ids": []}}
     elif op == "prefill":
+        pathlib.Path({prefill_log:?}).open("a").write(json.dumps([text, req["reset_kv"]]) + "\n")
         if "fail before SQL" in text:
             fail_next_sample = True
         if "<tool_response>\nUPDATE 1 (APPLIED)\n</tool_response>" in text:
@@ -68,7 +72,6 @@ for line in sys.stdin:
         resp = {{"status": "prefilled", "token_ids": []}}
     print(json.dumps(resp), flush=True)
 "#,
-            resets_log.display().to_string()
         ),
     )
     .unwrap();
@@ -119,6 +122,7 @@ for line in sys.stdin:
         .lines()
         .count();
 
+    std::fs::write(&cleanup_failure, "").unwrap();
     let failed_resume = server.dispatch_rpc_request(
         json!(3),
         "session.resume",
@@ -128,6 +132,7 @@ for line in sys.stdin:
         panic!("expected post-approve error, got: {failed_resume:?}");
     };
     assert_eq!(err.code, JSONRPC_DOMAIN_ERROR);
+    assert!(err.message.contains("synthetic cleanup failure"), "{err:?}");
     assert!(err.message.contains("synthetic post-approve generation crash"), "{err:?}");
     assert!(
         err.message.contains("committed write(s)"),
@@ -158,13 +163,33 @@ for line in sys.stdin:
     );
 
     let entry = server.lookup_entry(&SessionId::new("s-1")).unwrap();
-    {
+    let socket = {
         let guard = entry.session.lock().unwrap();
-        assert!(
-            guard.driver.has_unverified_writes(),
-            "committed write must still need verification after a post-approve turn fails"
-        );
-    }
+        assert!(guard.driver.has_unverified_writes());
+        assert_eq!(guard.driver.session_writes_committed(), 1);
+        assert_eq!(guard.ledger.total_context_tokens, 0);
+        guard.driver.session_socket().system_envelope()
+    };
+
+    std::fs::remove_file(cleanup_failure).unwrap();
+    std::fs::write(&prefill_log, "").unwrap();
+    let descendant = server.dispatch_rpc_request(
+        json!(4),
+        "session.prompt",
+        Some(json!({ "session_id": "s-1", "prompt": "fail before SQL" })),
+    );
+    let JsonRpcOutcome::Error(error) = descendant.outcome else {
+        panic!("expected descendant generation failure");
+    };
+    let receipt: portia_runtime::SessionSummaryReceipt =
+        serde_json::from_value(error.data.expect("descendant failure receipt")).unwrap();
+    assert_eq!(receipt.writes_committed, 0);
+    let wire = std::fs::read_to_string(prefill_log).unwrap();
+    let first: serde_json::Value = serde_json::from_str(wire.lines().next().unwrap()).unwrap();
+    assert_eq!(first, json!([socket, true]));
+    let guard = entry.session.lock().unwrap();
+    assert!(guard.driver.has_unverified_writes());
+    assert_eq!(guard.driver.session_writes_committed(), 1);
 }
 
 #[test]
@@ -211,6 +236,7 @@ SCRIPTS = {{
         turn(37272, "WRITE", "Ship order 1.", "UPDATE orders SET status = 'shipped' WHERE order_id = 1;", "</sql>"),
         turn(5574, "ASK", "Ask follow-up before verification.", "Should order 2 stay pending?", "</to_user>"),
     ],
+    "repeated_probe": [turn(5140, "PROBE", "Show tables.", "SHOW TABLES;", "</sql>")] * 2,
     "two_writes": [
         turn(5140, "PROBE", "Show tables.", "SHOW TABLES;", "</sql>"),
         turn(5140, "PROBE", "Describe orders.", "DESCRIBE orders;", "</sql>"),
@@ -357,7 +383,7 @@ for line in sys.stdin:
         let entry = server.lookup_entry(&SessionId::new(&sid_yolo)).unwrap();
         let guard = entry.session.lock().unwrap();
         assert!(guard.driver.has_unverified_writes());
-        assert!(guard.driver.task_epistemic_phase().unverified_committed_write);
+        assert!(guard.driver.task_epistemic_phase().commit.awaiting_verification());
         let modes = guard.driver.legal_modes().unwrap();
         assert!(!modes.as_slice().contains(&portia_core::Mode::Write));
     }
@@ -407,6 +433,64 @@ for line in sys.stdin:
         turn0_grammar.contains("READ"),
         "Turn 0 of Prompt 2 must allow Mode::Read in mounted grammar: {turn0_grammar}"
     );
+
+    // A capped READ ends the warm verified task stream. Even if cleanup fails, the
+    // following task must re-emit the physical socket at byte zero.
+    std::fs::write(&worker_ops_log, "").unwrap();
+    let cleanup_failure = worker_ops_log.with_extension("fail_reset");
+    std::fs::write(&cleanup_failure, "").unwrap();
+    let capped = server.dispatch_rpc_request(
+        json!(23),
+        "session.prompt",
+        Some(json!({ "session_id": sid_yolo, "prompt": "verify_after_cancel", "max_turns": 1 })),
+    );
+    let JsonRpcOutcome::Error(err) = capped.outcome else {
+        panic!("expected turn-cap cleanup failure: {capped:?}");
+    };
+    assert!(err.message.contains("reset failed"), "{err:?}");
+    let failed = err.data.unwrap();
+    assert_eq!(failed["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["writes_committed"], 0);
+    let ops = std::fs::read_to_string(&worker_ops_log).unwrap();
+    assert_eq!(ops.lines().next(), Some("begin_task"));
+    assert_eq!(ops.lines().last(), Some("reset_session"));
+    std::fs::remove_file(&cleanup_failure).unwrap();
+    std::fs::write(&worker_ops_log, "").unwrap();
+    let restarted = server.dispatch_rpc_request(
+        json!(24),
+        "session.prompt",
+        Some(json!({ "session_id": sid_yolo, "prompt": "ext_ask_cancel" })),
+    );
+    assert!(matches!(restarted.outcome, JsonRpcOutcome::Result(_)), "{restarted:?}");
+    let ops = std::fs::read_to_string(&worker_ops_log).unwrap();
+    assert_eq!(ops.lines().next(), Some("reset_session"));
+    let entry = server.lookup_entry(&SessionId::new(&sid_yolo)).unwrap();
+    let guard = entry.session.lock().unwrap();
+    let socket = guard.ledger.spans.first().unwrap();
+    assert_eq!(socket.token_start, 0);
+    assert_eq!(socket.raw_text, guard.driver.session_socket().system_envelope());
+    assert_eq!(guard.driver.session_writes_committed(), 1);
+    drop(guard);
+
+    std::fs::write(&cleanup_failure, "").unwrap();
+    let repeated = server.dispatch_rpc_request(
+        json!(25),
+        "session.prompt",
+        Some(json!({ "session_id": sid_yolo, "prompt": "repeated_probe" })),
+    );
+    let JsonRpcOutcome::Error(err) = repeated.outcome else {
+        panic!("expected repeated probe failure: {repeated:?}");
+    };
+    assert!(err.message.contains("reset failed"), "{err:?}");
+    let receipt: portia_runtime::SessionSummaryReceipt =
+        serde_json::from_value(err.data.unwrap()).unwrap();
+    assert!(matches!(
+        receipt.termination_reason,
+        Some(portia_runtime::SessionRunError::RepeatedTurn {
+            first_turn: 0, repeated_turn: 1, ..
+        })
+    ));
+    std::fs::remove_file(&cleanup_failure).unwrap();
 
     // Once one write has committed, a failure resetting the worker on cancellation must
     // preserve its receipt in error.data, even though the second write never executes.

@@ -39,6 +39,7 @@ def _sample_branch_report(child_lineage: str = "unbroken") -> dict:
     obs_read = '<|im_start|>user\n<tool_response>\n{"row_count":1,"rows":[{"id":1,"qty":10}],"status":"OK"}\n</tool_response><|im_end|>\n'
     obs_ok = '<|im_start|>user\n<tool_response>\n{"status":"OK"}\n</tool_response><|im_end|>\n'
     ep = {
+        "wire_style": "pre_think_with_plan",
         "episode_index": 0,
         "tree_id": "eval_early_game_000_test",
         "nodes": [
@@ -120,6 +121,20 @@ def _archive_frontier(db: Path, archive: Path, *, legacy_outcomes: bool) -> None
 
 
 class TestBranchTreeXray(unittest.TestCase):
+    def test_lineage_framing_requires_phase_banks_or_typed_witness(self):
+        ep = _sample_branch_report()["episodes"][0]
+        ep.pop("wire_style")
+        ep["model_id"] = "Qwen/Qwen3.5-0.8B"
+        with self.assertRaisesRegex(ValueError, "lacks a recorded wire_style"):
+            reconstruct_node_lineage_spans(ep, 0)
+        turn = ep["nodes"][0]["turns"][0]
+        turn["spans"] = [{"kind": {"AssistantCollapsedSpan": {"collapsed_index": 0}},
+                          "token_ids": [17], "requested_bank": "OrientTrunk", "resolved_bank": "Base"}]
+        self.assertEqual(reconstruct_node_lineage_spans(ep, 0)["wire_style"], "pre_think_with_plan")
+        ep["nodes"][0]["wire_style"] = "post_think_direct"
+        with self.assertRaisesRegex(ValueError, "conflicting turn framing"):
+            reconstruct_node_lineage_spans(ep, 0)
+
     def test_exact_four_span_wire_reconstruction_and_shared_prefix(self) -> None:
         rep = _sample_branch_report("unbroken")
         ep = rep["episodes"][0]
@@ -295,12 +310,12 @@ class TestBranchTreeXray(unittest.TestCase):
             folder = Path(td)
             db, ev = folder / "db.sqlite", folder / "eval.json"
             ev.write_text(json.dumps(report))
-            archived = folder / "eval_three_act_220n.json"
+            archived = folder / "unsigned.json"
             archived.write_text(json.dumps(bank))
             (folder / "eval_standard_216n.json").write_text(json.dumps(dict(bank, bank_content_sha256="new")))
             for round_tag, options in [("auto", {"default_bank_dir": folder}), ("explicit", {"bank_json_path": archived})]:
                 index_eval_report_into_db(db, round_tag=round_tag, scale_tag="2b", eval_json_path=ev, **options)
-            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE schema_visibility='archived'"), [{"n": 6}])
+            self.assertEqual(query_frontier_sql(db, "SELECT count(*) n FROM room_runs WHERE schema_visibility='archived'"), [{"n": 3}])
             report["channel"] = "subagent_ipc"
             ev.write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, "channel differs"):
@@ -660,6 +675,7 @@ class TestBranchTreeXray(unittest.TestCase):
         rep["model_id"] = "Qwen/Qwen3.5-0.8B"
         ep = rep["episodes"][0]
         ep["model_id"] = "Qwen/Qwen3.5-0.8B"
+        ep["wire_style"] = "post_think_direct"
         ep["nodes"][0]["sql_socket"] = {
             "dialect": "sqlite3",
             "access_mode": "read_write",

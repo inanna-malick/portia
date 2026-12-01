@@ -5,6 +5,9 @@
 //! `EpistemicStamp`, `EpistemicRead`, `SubmergedPointer` (`KeySpanLocus`), `DeltaNetControl`
 //! (`WriteShield` + `DecayScrub`), `ReflexGateClamp`, and `ResidualRotation`.
 
+#[path = "qwen3_tokenizer.rs"]
+mod qwen3_tokenizer;
+
 use portia_compiler::discovery::gqa_bus::{EpistemicAxis, GqaPointerLayer};
 use portia_compiler::ir::{
     Axis, DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, EpistemicBus, GqaWindow,
@@ -692,30 +695,7 @@ fn qwen3_direct_weight_rectangular_gqa_untied_guard_tool_tokens_and_r2_16_export
     .unwrap();
 
     // `special: false` on tool tokens to ensure verification never assumes `special == true`:
-    std::fs::write(
-        tied_dir.join("tokenizer.json"),
-        serde_json::to_vec(&json!({
-            "version": "1.0",
-            "model": { "vocab": {} },
-            "added_tokens": [
-                { "id": 151643, "content": "<|endoftext|>", "special": true },
-                { "id": 151644, "content": "<|im_start|>", "special": true },
-                { "id": 151645, "content": "<|im_end|>", "special": true },
-                { "id": 151657, "content": "<tool_call>", "special": false },
-                { "id": 151658, "content": "</tool_call>", "special": false },
-                { "id": 151659, "content": "<|fim_prefix|>", "special": true },
-                { "id": 151660, "content": "<|fim_middle|>", "special": true },
-                { "id": 151661, "content": "<|fim_suffix|>", "special": true },
-                { "id": 151662, "content": "<|fim_pad|>", "special": true },
-                { "id": 151663, "content": "<|repo_name|>", "special": true },
-                { "id": 151664, "content": "<|file_sep|>", "special": true },
-                { "id": 151665, "content": "<tool_response>", "special": false },
-                { "id": 151666, "content": "</tool_response>", "special": false }
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    qwen3_tokenizer::write(&tied_dir);
 
     let encode_bf16 = |vals: &[f64]| -> Vec<u8> {
         vals.iter()
@@ -1100,31 +1080,14 @@ fn qwen3_direct_weight_rectangular_gqa_untied_guard_tool_tokens_and_r2_16_export
         tok_collide_dir.join("model.safetensors"),
     )
     .unwrap();
-    std::fs::write(
-        tok_collide_dir.join("tokenizer.json"),
-        serde_json::to_vec(&json!({
-            "version": "1.0",
-            "model": { "vocab": { "<|fim_prefix|>": 42 } },
-            "added_tokens": [
-                { "id": 151643, "content": "<|endoftext|>", "special": true },
-                { "id": 151644, "content": "<|im_start|>", "special": true },
-                { "id": 151645, "content": "<|im_end|>", "special": true },
-                { "id": 151657, "content": "<tool_call>", "special": false },
-                { "id": 151658, "content": "</tool_call>", "special": false },
-                { "id": 151659, "content": "<|fim_prefix|>", "special": true },
-                { "id": 151660, "content": "<|fim_middle|>", "special": true },
-                { "id": 151661, "content": "<|fim_suffix|>", "special": true },
-                { "id": 151662, "content": "<|fim_pad|>", "special": true },
-                { "id": 151663, "content": "<|repo_name|>", "special": true },
-                { "id": 151664, "content": "<|file_sep|>", "special": true },
-                { "id": 151665, "content": "<tool_response>", "special": false },
-                { "id": 151666, "content": "</tool_response>", "special": false }
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(verify_qwen3_tool_and_stop_tokens(&tok_collide_dir, &layout).is_err());
+    let mut collision: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tied_dir.join("tokenizer.json")).unwrap()).unwrap();
+    let base_vocab = collision["model"]["vocab"].as_object_mut().unwrap();
+    let row = base_vocab.remove("base_42").unwrap();
+    base_vocab.insert("<|fim_prefix|>".into(), row);
+    std::fs::write(tok_collide_dir.join("tokenizer.json"), serde_json::to_vec(&collision).unwrap()).unwrap();
+    let error = verify_qwen3_tool_and_stop_tokens(&tok_collide_dir, &layout).unwrap_err();
+    assert!(error.to_string().contains("conflicts with added token bindings"), "{error}");
 
     // `static_only == true` with non-empty `include_banks` & `NativeSlotReplace` with `include_banks` fail closed:
     assert!(export_cartridge_to_safetensors_dir_with_receipt(

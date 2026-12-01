@@ -146,7 +146,7 @@ class _SlotOperations:
         if slot.role_bank and slot.role_bank != "Base":
             return eff_sb.resolve_bank_key(slot.role_bank)
         for b_name in reversed(slot.session_token_banks):
-            norm_b = _pkg.normalize_bank_key(b_name)
+            norm_b = _pkg.canonical_manifest_bank(b_name)
             if norm_b.startswith("ExoRole:"):
                 return eff_sb.resolve_bank_key(norm_b)
         return "Base"
@@ -248,7 +248,7 @@ class _SlotOperations:
                 cloned_banks = [
                     resolved_dst
                     if (
-                        _pkg.normalize_bank_key(old_b).startswith("ExoRole:")
+                        _pkg.canonical_manifest_bank(old_b).startswith("ExoRole:")
                         or (resolved_src != _pkg.BASE_BANK and old_b == resolved_src)
                     )
                     else old_b
@@ -338,7 +338,7 @@ class _SlotOperations:
             for sp in reprefill_spans:
                 raw_b = sp.get("bank", "Base") if isinstance(sp, dict) else getattr(sp, "bank", "Base")
                 raw_tids = sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ())
-                norm_b = _pkg.normalize_bank_key(raw_b)
+                norm_b = _pkg.canonical_manifest_bank(raw_b)
                 eff_b = (
                     resolved_dst
                     if norm_b.startswith("ExoRole:")
@@ -354,7 +354,7 @@ class _SlotOperations:
                 else [resolved_src] * old_len
             )
             for old_b, tid in zip(old_banks, src.session_token_ids):
-                norm_b = _pkg.normalize_bank_key(old_b)
+                norm_b = _pkg.canonical_manifest_bank(old_b)
                 eff_b = (
                     resolved_dst
                     if (norm_b.startswith("ExoRole:") or (resolved_src != "Base" and old_b == resolved_src))

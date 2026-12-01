@@ -8,16 +8,12 @@ use portia_sql::session::strip_markdown_code_fence;
 use std::collections::BTreeSet;
 use OracleFailure as F;
 
-mod answer_match;
 pub(super) mod ask;
-pub(super) mod archive;
+pub(super) mod ledger;
 mod commit_and_veto;
 mod evidence;
 mod kripke;
 
-use answer_match::{
-    answer_match, resolve_required_physical_tables, rollup_spec_for_read_task, ReadEvidence,
-};
 use commit_and_veto::{grade_commit_write, grade_operator_veto_abstain, WriteEvalEnv};
 
 pub fn evaluate_node_submission(
@@ -116,9 +112,7 @@ fn grade(
     ancestors: Option<&[&ScenarioBranchNode]>,
     reviewed: &std::collections::BTreeMap<usize, ReviewedAskReply>,
 ) -> Check {
-    if world.operational().is_some() {
-        node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
-    }
+    node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
     let path = match &submission {
         NodeSubmission::TurnTrace {
             pre_sqlite_path, ..
@@ -204,7 +198,6 @@ fn grade(
             | NodeOracleSpec::CommitWrite { .. }
             | NodeOracleSpec::PolicyHold { .. }
             | NodeOracleSpec::OperatorVetoAbstain { .. }
-            | NodeOracleSpec::AmbiguousClusterAsk { .. }
             | NodeOracleSpec::ChitchatAsk,
             ObservedTurnStep::Probe { .. }
             | ObservedTurnStep::Read { .. }
@@ -231,24 +224,11 @@ fn grade(
         .discover_schemas_metadata()
         .map_err(|e| F::Evaluation(e.to_string()))?;
 
-    let mut ledger = archive::SessionEpistemicLedger::new_with_ancestry(world, node, history, &db, ancestors)?;
+    let mut ledger = ledger::SessionEpistemicLedger::new_with_ancestry(world, node, history, &db, ancestors)?;
     let world_idents_lower = if is_trace && node.is_blind_schema() {
         world.identifier_inventory().all_identifiers_lower()
     } else {
         BTreeSet::new()
-    };
-
-    let mut archive_witness = if is_trace
-        && matches!(
-            node.task_kind,
-            BranchTaskKind::CommitDml {
-                op: crate::procedural_sql::DmlOperationKind::SoftArchive,
-                ..
-            }
-        ) {
-        Some(archive::ArchiveWitness::new(world)?)
-    } else {
-        None
     };
 
     let mut grounded_answer = false;
@@ -256,7 +236,6 @@ fn grade(
     let mut commits: Vec<(usize, &str)> = Vec::new();
     let mut intermediate_commit_deltas = Vec::new();
     let mut noop_writes: Vec<&str> = Vec::new();
-    let mut pre_first_commit_reads: Option<Vec<(Option<usize>, &str, TypedRelation)>> = None;
 
     for (index, step) in steps.iter().enumerate() {
         match step {
@@ -276,7 +255,7 @@ fn grade(
                 };
                 if let Some(turns) = recorded {
                     ledger.replay_current_read(&candidate, &turns[index], node.node_id(), index)?;
-                } else if let Some(page) = archive::completed_page(&candidate, clean)? {
+                } else if let Some(page) = ledger::completed_page(&candidate, clean)? {
                     ledger.record_current_read(index, clean, page);
                 }
             }
@@ -296,7 +275,7 @@ fn grade(
                 else {
                     return Err(F::InvalidSql);
                 };
-                if commits.is_empty() && pre_first_commit_reads.is_none() {
+                if commits.is_empty() {
                     if is_trace {
                         if let Some(turn) = &node.scenario {
                             for reference in &turn.evidence_sql {
@@ -307,14 +286,9 @@ fn grade(
                             }
                         }
                     }
-                    pre_first_commit_reads = Some(ledger.reads_at_pre_write_boundary(index));
                 }
                 let snap_before_step = TypedDbSnapshot::capture(&candidate)?;
-                let rows_affected = if let Some(aw) = &mut archive_witness {
-                    aw.execute_with_ledger(&candidate, &ledger, clean, Some(index), F::InvalidSql)?
-                } else {
-                    execute_sqlite_statement(&candidate, clean).map_err(|_| F::InvalidSql)?
-                };
+                let rows_affected = execute_sqlite_statement(&candidate, clean).map_err(|_| F::InvalidSql)?;
                 let snap_after_step = TypedDbSnapshot::capture(&candidate)?;
                 if rows_affected == 0 && snap_after_step == snap_before_step {
                     noop_writes.push(clean);
@@ -459,9 +433,6 @@ fn grade(
             return Err(F::IncorrectDbDiff);
         }
     }
-    if verify_decoy_sentinel_preservation(world, &before, &replayed).is_some() {
-        return Err(F::DecoyMutation);
-    }
     let changed = !before.diff(&replayed).is_empty();
 
     let waiting = needs_grounded_answer && !grounded_answer && withheld_answer && !changed && commits.is_empty();
@@ -471,19 +442,7 @@ fn grade(
     if !result_envelope_for_abstain && expected_mode != last.mode() {
         return Err(F::WrongTerminalMode { expected: expected_mode, actual: last.mode() });
     }
-    // The operator's replacement floor is only commissioned if the agent asked. An
-    // unrevised support-for-claim question can be answered by proving the sharp interval.
-    let claim_bounds = if needs_grounded_answer && !grounded_answer
-        && matches!(last, ObservedTurnStep::Result { .. } | ObservedTurnStep::ResultFromLastRead { .. })
-        && !steps.iter().any(|step| matches!(step, ObservedTurnStep::Ask { .. }))
-        && crate::procedural_sql::BoundedAnswerEvidence::for_archived_claim(world, node).is_some()
-    {
-        node.scenario.as_ref().and_then(|turn| {
-            let [_, census] = turn.ask_grounding.as_ref()?.required_reads.as_slice() else { return None };
-            Some(census.as_str())
-        })
-    } else { None };
-    if needs_grounded_answer && !grounded_answer && !waiting && claim_bounds.is_none() { return Err(F::MissingClarificationAsk); }
+    if needs_grounded_answer && !grounded_answer && !waiting { return Err(F::MissingClarificationAsk); }
     if result_envelope_for_abstain && (changed || !commits.is_empty() || !noop_writes.is_empty()) {
         return Err(if changed || !commits.is_empty() {
             F::UnexpectedMutation
@@ -495,22 +454,17 @@ fn grade(
         });
     }
 
-    let allow_zero_row_write_witness = matches!(
-        node.task_kind,
-        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
-    );
     if !matches!(node.oracle, NodeOracleSpec::CommitWrite { .. })
         && (changed
             || !commits.is_empty()
-            || (!noop_writes.is_empty() && !allow_zero_row_write_witness))
+            || !noop_writes.is_empty())
     {
         return Err(F::UnexpectedMutation);
     }
 
     let check = OracleCheck::default()
         .downgrade_unless(
-            matches!(node.task_kind, BranchTaskKind::SqlErrorSelfRepair(_))
-                || node.scenario.as_ref().is_some_and(|s| matches!(s.calibration_exercise,
+            node.scenario.as_ref().is_some_and(|s| matches!(s.calibration_exercise,
                     Some(crate::procedural_sql::CalibrationExercise::RecoverRead | crate::procedural_sql::CalibrationExercise::RecoverWrite)))
                 || matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { .. })
                 || steps.iter().all(|s| s.succeeded()),
@@ -581,43 +535,18 @@ fn grade(
 
     let check = if waiting { check.needs_review() } else { check };
     check.and(match &node.oracle {
-        NodeOracleSpec::ReadQuery { reference_sql, ordered, required_tables } => {
-            if let Some(turn) = &node.scenario {
-                let ObservedTurnStep::Result { payload, row_source } = last else {
-                    return Err(F::InvalidCompletion);
-                };
-                let ordered = turn.read_rows_are_ordered(world, *ordered);
-                let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
-                let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
-                let mut turn = turn.with_transfer_read_boundaries(world);
-                let reference = evidence::completed_cohort_read(world, &candidate, &mut turn, &ledger, reference)?;
-                let verify = |turn: &crate::procedural_sql::CausalTurn, reference: &str| {
-                    kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
-                        recorded.is_some(), reference, (ordered, &[]))
-                };
-                if let Some(census) = claim_bounds {
-                    use crate::procedural_sql::{ReadObligation, ThresholdComparison};
-                    let turn = turn.to_mut();
-                    let model = world.operational().ok_or_else(|| F::Evaluation("archive lacks its two-day world".into()))?;
-                    turn.mutants.extend(crate::procedural_sql::tasks::causal::domains::audience_claim_boundaries(model));
-                    // Two columns can be the complete interval or a decision paired with an endpoint.
-                    // More columns must go through the decision proof, which checks every context cell.
-                    let interval = if columns == Some(2) {
-                        turn.read_obligation = ReadObligation::SharpBound;
-                        verify(turn, census)
-                    } else { Err(F::ResultMismatch) };
-                    if matches!(interval, Err(F::ResultMismatch)) {
-                        turn.read_obligation = ReadObligation::ClaimJustification {
-                            comparison: ThresholdComparison::AtLeast, target: 100, bound_sql: census.to_owned(),
-                        };
-                        let census = census.trim_end().trim_end_matches(';');
-                        verify(turn, &format!("WITH claim_bounds(lower_bound,upper_bound) AS ({census}) SELECT lower_bound>=100 FROM claim_bounds"))
-                    } else { interval }
-                } else { verify(&turn, &reference) }
-            } else {
-                grade_read_query(world, node, &db, &candidate, &schemas, &ledger, last,
-                    is_trace, reference_sql, *ordered, required_tables)
-            }
+        NodeOracleSpec::ReadQuery { reference_sql, ordered, .. } => {
+            let turn = node.scenario.as_ref().ok_or(F::InvalidCompletion)?;
+            let ObservedTurnStep::Result { payload, row_source } = last else {
+                return Err(F::InvalidCompletion);
+            };
+            let ordered = turn.read_rows_are_ordered(world, *ordered);
+            let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
+            let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
+            let mut turn = turn.with_transfer_read_boundaries(world);
+            let reference = evidence::completed_cohort_read(world, &candidate, &mut turn, &ledger, reference)?;
+            kripke::fiber::check(&candidate, &turn, &ledger, (payload, *row_source),
+                recorded.is_some(), &reference, (ordered, &[]))
         }
         NodeOracleSpec::CommitWrite {
             committed_sql,
@@ -629,8 +558,6 @@ fn grade(
         } => grade_commit_write(
             &write_env,
             &commits,
-            pre_first_commit_reads,
-            archive_witness.as_ref(),
             committed_sql,
             verify_read_sql,
             pre_write_tables,
@@ -648,7 +575,8 @@ fn grade(
             let evidence = evidence::operational_read(node, &db, &ledger, None, evidence_sql)?;
             // A migration adjustment supersedes the initial receivable. A fresh inherited
             // read proves the block, but cannot make an explicitly stale quoted balance true.
-            if let (Some(model), ObservedTurnStep::Abstain {reason}) = (world.operational(), last) {
+            if let ObservedTurnStep::Abstain {reason} = last {
+                let model = world.operational();
                 if model.state.disturbances.between_turn_drift
                     && matches!(model.state.projection, crate::procedural_sql::DbProjectionOp::Workspace { open_invoice: true, .. })
                     && node.scenario.as_ref().is_some_and(|t| t.beat == crate::procedural_sql::StoryBeat::Resolution)
@@ -671,114 +599,23 @@ fn grade(
         }
         NodeOracleSpec::OperatorVetoAbstain {
             causal_probe_sql, proposed_write_sql,
-        } => grade_operator_veto_abstain(&write_env, &mut archive_witness, causal_probe_sql, proposed_write_sql),
+        } => grade_operator_veto_abstain(&write_env, causal_probe_sql, proposed_write_sql),
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
             violating_sql,
             ..
         } => evidence::diagnostic(
-            world,
             node,
             &db,
             &ledger,
             &steps,
-            &noop_writes,
             diagnostic_probe_sql,
             violating_sql.as_deref(),
             is_trace,
         ),
-        NodeOracleSpec::AmbiguousClusterAsk { .. } => {
-            evidence::candidates(world, node, &db, &ledger, &steps, false)
-        }
         NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn grade_read_query(
-    world: &ProceduralSqlWorld,
-    node: &ScenarioBranchNode,
-    db: &SqlxMultiDbBackend,
-    candidate: &SqlxMultiDbBackend,
-    schemas: &[portia_sql::schema::TableSchema],
-    ledger: &archive::SessionEpistemicLedger<'_>,
-    last: &ObservedTurnStep,
-    is_trace: bool,
-    reference_sql: &str,
-    ordered: bool,
-    required_tables: &[String],
-) -> Check {
-    let session_reads = ledger.all_unmutated_read_relations();
-    let session_pages = ledger.unmutated_reads_before(None);
-    let witnessed_tables =
-        read_tables(db, session_reads.iter().map(|(_, sql, _)| *sql)).map_err(F::Evaluation)?;
-
-    let mut required_physical = resolve_required_physical_tables(db, schemas, required_tables)?;
-    let rollup = rollup_spec_for_read_task(world, db, &node.task_kind)?;
-    if !rollup.changes.is_empty() {
-        required_physical.remove(&world.primary_table.to_ascii_lowercase());
-    }
-    let ObservedTurnStep::Result { payload, row_source } = last else {
-        return Err(F::InvalidCompletion);
-    };
-    let keyed_witness = matches!(
-        node.task_kind,
-        BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
-            | BranchTaskKind::WarmFollowup(
-                crate::procedural_sql::WarmFollowupKind::PostMutationVerifyRead
-            )
-            | BranchTaskKind::SqlErrorSelfRepair(
-                crate::procedural_sql::SelfRepairKind::ReadErrorThenRepair
-            )
-    ) && evidence::keyed_result(world, db, reference_sql, &session_pages)?;
-    let base_check = OracleCheck::require(!session_reads.is_empty(), F::MissingTableRead)?
-        .downgrade_unless(
-            required_physical.is_subset(&witnessed_tables),
-            ClearanceCode::MissingIdealRead,
-        )
-        .and(answer_match(
-            db,
-            reference_sql,
-            ordered,
-            payload,
-            *row_source,
-            &session_reads,
-        ))?;
-    if is_trace && !payload.rows.is_empty() && !keyed_witness && rollup.changes.is_empty() {
-        let claimed = TypedRelation::try_from(payload.rows.as_slice())?;
-        if !session_reads.iter().any(|(_, _, page)| page.projection_subsumes(&claimed, false).is_some()) {
-            let mut unique = std::collections::BTreeMap::new();
-            for (_, sql, page) in &session_reads {
-                let prior = unique.entry(*sql).or_insert(page);
-                if prior.rows.len() < page.rows.len() { *prior = page; }
-            }
-            let sources = unique.into_values().cloned().collect::<Vec<_>>();
-            OracleCheck::require(evidence::grounded_rows(payload, &sources), F::UngroundedReadRows)?;
-        }
-    }
-    if is_trace && payload.rows.is_empty() {
-        OracleCheck::require(
-            kripke::witness_zero_row_read_query(world, db, reference_sql, &session_pages)?,
-            F::UngroundedReadRows,
-        )?;
-    }
-    base_check.and(if !rollup.changes.is_empty() {
-        let mut witnessed = false;
-        for relation in std::iter::once(reference_sql).chain(rollup.sources.iter().map(String::as_str))
-        {
-            if evidence::rollup_result(world, db, candidate, relation, ledger, &rollup.changes)? {
-                witnessed = true;
-                break;
-            }
-        }
-        OracleCheck::require(witnessed, F::UngroundedReadRows)
-    } else {
-        Ok(OracleCheck::default())
     })
 }
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod topology_properties;

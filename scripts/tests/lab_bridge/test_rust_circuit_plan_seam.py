@@ -21,7 +21,20 @@ from scripts.mech_interp.fisher_compiler import (
 )
 
 
+def write_recipe_snapshot(directory, family, width, intermediate_size, layers):
+    directory.mkdir(parents=True, exist_ok=True)
+    section = {"model_type": "qwen3_5_text", "dtype": "bfloat16", "hidden_size": width,
+               "num_hidden_layers": layers, "intermediate_size": intermediate_size,
+               "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(layers)]}
+    (directory / "config.json").write_text(json.dumps({"_name_or_path": family, "model_type": "qwen3_5", "text_config": section}))
+    fixture = Path(__file__).resolve().parents[3] / "crates/cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"
+    (directory / "tokenizer.json").write_bytes(fixture.read_bytes())
+    (directory / "model.safetensors").write_bytes((8).to_bytes(8, "little") + b"{}      ")
+    return json.loads(fixture.read_bytes())["model"]["vocab"]
+
+
 def _synthetic_capture_bundle(
+    directory: Path,
     d_model: int,
     model_family: str,
     base_inter: int,
@@ -29,6 +42,8 @@ def _synthetic_capture_bundle(
     aux_layer: int = 15,
     target_layer: int = 22,
 ) -> dict:
+    vocab = write_recipe_snapshot(directory, model_family, d_model, base_inter, target_layer + 2)
+    newline = vocab["\n"]
     rng = np.random.default_rng(42 + d_model + target_layer)
     # 12 rows: 2 for R1 (Probe), 2 for R4 (Result), 2 for R8a (Write), 2 bg, 4 ModePlan:Read
     x_aux = rng.normal(0.0, 1.0, size=(12, d_model)).round(5).tolist()
@@ -36,7 +51,7 @@ def _synthetic_capture_bundle(
     r_dst = (rng.normal(0.0, 4.0, size=(12, d_model))).round(5).tolist()
     named = {}
     for idx, key in enumerate(
-        ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "220", "353", "561", "1061", "4543", "5369", "8439", "9437"]
+        ["Probe", "Read", "Ask", "Write", "Result", "Abstain", *map(str, vocab.values()), "220", "353", "561", "1061", "4543", "5369", "8439", "9437"]
     ):
         v = [0.0] * d_model
         v[idx % d_model] = 1.0
@@ -88,7 +103,7 @@ def _synthetic_capture_bundle(
             _mk_ob("R4_result_readonly_answer", "OrientTrunk", "Result", base_inter + 2, [2, 3], [0, 1, 4, 5], [6, 7]),
             _mk_ob("R8a_write_target_row", "OrientTrunk", "Write", base_inter + 4, [4, 5], [0, 1, 2, 3], [6, 7]),
             _mk_ob(
-                "plan_read_close_0_198",
+                f"plan_read_close_0_{newline}",
                 "ModePlan:Read",
                 "Read",
                 base_inter,
@@ -96,7 +111,7 @@ def _synthetic_capture_bundle(
                 [8, 11],
                 [],
                 {
-                    "promote_token_ids": [198],
+                    "promote_token_ids": [newline],
                     "suppress_token_ids": [220, 271, 353],
                     "suppress_weight": 0.6,
                 },
@@ -106,6 +121,27 @@ def _synthetic_capture_bundle(
 
 
 class TestRustCircuitPlanSeam(unittest.TestCase):
+    def test_recorded_router_policy_is_upgraded_by_rust_without_mutating_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "capture.json"
+            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            path.write_text(json.dumps(bundle))
+            original = resolve_lowered_circuit_plan(path, bundle)
+            policy = original["orient_router"].pop("exit_speaker_boost_rules")
+            wrapped = {"schema_version": "portia-circuit-plan-v2",
+                       "placement": {"placement_kind": "dynamic_runtime_span"},
+                       "domain_spec": {"domain": "sql", "legacy_sql_plan": original}}
+            bundle["lowered_circuit_plan"] = wrapped
+            path.write_text(json.dumps(bundle))
+            explicit = root / "explicit.json"
+            explicit.write_text(json.dumps(wrapped))
+            for source in (None, explicit):
+                updated = resolve_lowered_circuit_plan(path, bundle, source)
+                self.assertEqual(updated["domain_spec"]["legacy_sql_plan"]["orient_router"]["exit_speaker_boost_rules"],
+                                 policy)
+                self.assertNotIn("exit_speaker_boost_rules", original["orient_router"])
+
     def test_router_decision_starts_episode_without_splitting_preceding_world(self):
         meta = {"obligations": [{"obligation_id": "R1_probe_catalog_initial",
                                  "positive_prompt_indices": [14, 27]}]}
@@ -143,12 +179,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "shared_stem.json"
-            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
             bundle["compiler_weight_geometry"]["target_post_attention_layernorm_weight"] = [0.12] * 32
             # Simulate shared warm stem row 2 (admissible for both Result and Write, so omitted from R8a neg_idx):
             bundle["obligations"][2]["negative_prompt_indices"] = [0, 1, 3]
+            close = bundle["obligations"][-1]["readout_contrast"]["promote_token_ids"][0]
+            closer = f"payload_read_close_0_{close}"
             bundle["obligations"].append({
-                "obligation_id": "payload_read_close_0_151645",
+                "obligation_id": closer,
                 "bank_name": "ModePayload:Read",
                 "expected_mode": "Read",
                 "layer": 22,
@@ -162,7 +200,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 "gate_target": 3.5,
                 "gate_neg_target": -8.5,
                 "readout_contrast": {
-                    "promote_token_ids": [198],
+                    "promote_token_ids": [close],
                     "competitor_by_row": {"9": 220, "11": 8439},
                     "suppress_token_ids": [],
                     "suppress_weight": 0.6,
@@ -193,14 +231,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 res["manifest"], bundle, x_all, bundle["row_trajectory_ids"], {1}, tensors=tensors
             )
             self.assertIn("R8a_write_target_row", split_eval)
-            self.assertIn("payload_read_close_0_151645", split_eval)
+            self.assertIn(closer, split_eval)
             self.assertTrue(np.isfinite(split_eval["R8a_write_target_row"]["guard_pos"]["gate_min"]))
             self.assertTrue(np.isfinite(split_eval["R8a_write_target_row"]["guard_neg"]["gate_max"]))
 
     def test_result_interior_and_overlapping_world_folds_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
-            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
             path.write_text(json.dumps(bundle))
             with self.assertRaisesRegex(ValueError, "Fit and guard worlds overlap"):
                 compile_fisher_cartridge_from_captures(path, fit_trajs={0, 1}, guard_trajs={1})
@@ -214,10 +252,10 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
     def test_guard_capture_mutation_cannot_change_fitted_banks(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.json"
-            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            bundle = _synthetic_capture_bundle(Path(tmp), 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
             path.write_text(json.dumps(bundle))
             plan = resolve_lowered_circuit_plan(path, bundle)
-            plan["step_zero_induction_ledges"] = [{
+            plan["turn_framing"]["step_zero_induction_ledges"] = [{
                 "name": "plan_read_fit_control",
                 "bank_name": "ModePlan:Read",
                 "preceding_bank_name": "OrientTrunk",
@@ -260,8 +298,8 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         user = {"requested_bank": "Base", "resolved_bank": "Base", "token_ids": [1, 2], "pen": "HarnessPen"}
         spans = [
             ("TurnOpenPrefill", "HarnessPen", "OrientTrunk", [3, 4], "[MODE:"),
-            ("PostModePrefill", "HarnessPen", {"ModePlan": "Probe"}, [5], "Plan:"),
-            ("PayloadBody", "PayloadPen", {"ModePayload": "Probe"}, [6], "SHOW TABLES;</"),
+            ("PostModePrefill", "HarnessPen", "ModePlan:Probe", [5], "Plan:"),
+            ("PayloadBody", "PayloadPen", "ModePayload:Probe", [6], "SHOW TABLES;</"),
             ("PayloadBody", "PayloadPen", "Base", [7], "sql>"),
             ("TurnComplete", "HarnessPen", "Base", [8], "end"),
         ]
@@ -358,12 +396,12 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
     def test_rust_emits_sub1b_and_mid2b_plans_consumed_by_python_solver(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            p08 = tdir / "cap_08b.json"
-            p2b = tdir / "cap_2b.json"
-            p4b = tdir / "cap_4b.json"
-            p08.write_text(json.dumps(_synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)))
-            p2b.write_text(json.dumps(_synthetic_capture_bundle(64, "Qwen/Qwen3.5-2B-Base", 6144)))
-            p4b.write_text(json.dumps(_synthetic_capture_bundle(96, "Qwen/Qwen3.5-4B-Base", 9216, aux_layer=23, target_layer=30)))
+            p08 = tdir / "08b" / "capture.json"
+            p2b = tdir / "2b" / "capture.json"
+            p4b = tdir / "4b" / "capture.json"
+            p08.write_text(json.dumps(_synthetic_capture_bundle(p08.parent, 32, "Qwen/Qwen3.5-0.8B-Base", 3584)))
+            p2b.write_text(json.dumps(_synthetic_capture_bundle(p2b.parent, 64, "Qwen/Qwen3.5-2B-Base", 6144)))
+            p4b.write_text(json.dumps(_synthetic_capture_bundle(p4b.parent, 96, "Qwen/Qwen3.5-4B-Base", 9216, aux_layer=23, target_layer=30)))
 
             plan_08 = resolve_lowered_circuit_plan(p08, json.loads(p08.read_text()))
             plan_2b = resolve_lowered_circuit_plan(p2b, json.loads(p2b.read_text()))
@@ -373,14 +411,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertEqual(plan_4b["scale_tier"], "mid4_b")
             self.assertEqual(plan_4b["aux_layer"], 23)
             self.assertEqual(plan_4b["target_layer"], 30)
-            self.assertEqual(len(plan_4b["step_zero_obligation_diodes"]), 0)
+            self.assertEqual(len(plan_4b["turn_framing"]["step_zero_obligation_diodes"]), 0)
             for plan in (plan_08, plan_2b):
-                starter = plan["step_zero_obligation_diodes"][0]
+                starter = plan["turn_framing"]["step_zero_obligation_diodes"][0]
                 self.assertEqual(starter["promote_starter"], " Ins")
                 self.assertEqual(starter["suppress_starters"], [" Check", " I"])
                 self.assertEqual(plan["ribbon_bridge"]["wires"][0]["rule_id"], "R0_chitchat_ask")
-            self.assertAlmostEqual(plan_08["step_zero_obligation_diodes"][0]["base_amp"], 2.15)
-            self.assertAlmostEqual(plan_2b["step_zero_obligation_diodes"][0]["base_amp"], 1.70)
+            self.assertAlmostEqual(plan_08["turn_framing"]["step_zero_obligation_diodes"][0]["base_amp"], 2.15)
+            self.assertAlmostEqual(plan_2b["turn_framing"]["step_zero_obligation_diodes"][0]["base_amp"], 1.70)
             self.assertLess(
                 plan_08["orient_router"]["mode_prior_betas"]["Ask"],
                 plan_2b["orient_router"]["mode_prior_betas"]["Ask"],
@@ -390,36 +428,31 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 plan_08["shared_induction_ledges"][0]["name"],
                 "payload_abstain_refusal_step0",
             )
-            self.assertEqual(len(plan_08["step_zero_induction_ledges"]), 1)
-            self.assertEqual(plan_08["step_zero_induction_ledges"][0]["name"], "plan_abstain_refusal_step0")
-            self.assertEqual(len(plan_2b["step_zero_induction_ledges"]), 1)
-            self.assertEqual(len(plan_4b["step_zero_induction_ledges"]), 0)
-            self.assertIsNotNone(plan_08["payload_diodes"].get("readonly_plan_step0_diode"))
-            self.assertIsNotNone(plan_2b["payload_diodes"].get("readonly_plan_step0_diode"))
-            self.assertIsNotNone(plan_4b["payload_diodes"].get("readonly_plan_step0_diode"))
-            from huggingface_hub import hf_hub_download
+            self.assertEqual(len(plan_08["turn_framing"]["step_zero_induction_ledges"]), 1)
+            self.assertEqual(plan_08["turn_framing"]["step_zero_induction_ledges"][0]["name"], "plan_abstain_refusal_step0")
+            self.assertEqual(len(plan_2b["turn_framing"]["step_zero_induction_ledges"]), 1)
+            self.assertEqual(len(plan_4b["turn_framing"]["step_zero_induction_ledges"]), 0)
+            self.assertIsNotNone(plan_08["turn_framing"].get("readonly_plan_step0_diode"))
+            self.assertIsNotNone(plan_2b["turn_framing"].get("readonly_plan_step0_diode"))
+            self.assertIsNotNone(plan_4b["turn_framing"].get("readonly_plan_step0_diode"))
             from tokenizers import Tokenizer
-
-            tokenizer = Tokenizer.from_file(os.environ.get("QWEN35_TOKENIZER_JSON") or hf_hub_download(
-                "Qwen/Qwen3.5-0.8B-Base", "tokenizer.json",
-            ))
+            tokenizer = Tokenizer.from_file(str(p08.parent / "tokenizer.json"))
             result = plan_08["payload_diodes"]["result_array_open_diode"]
-            plan = plan_08["payload_diodes"]["readonly_plan_step0_diode"]
+            plan = plan_08["turn_framing"]["readonly_plan_step0_diode"]
             self.assertEqual((result["fork_token_offset"], result["min_span_tokens"]), (1, 6))
-            for branch, fork_id in [("rows", 6761), ("empty", 4147)]:
-                body = f"RETURN {branch}\nSummary: Done."
+            for branch, fork_id in [("rows", result["promote_token_id"]), ("empty", result["suppress_token_ids"][0])]:
+                body = f"RETURN {branch}\nSummary: The rows Confirm The Set."
                 for span in (body, f"{body}\n</result>"):
                     ids = tokenizer.encode(span, add_special_tokens=False).ids
                     self.assertEqual(tokenizer.decode(ids[:1]), "RETURN")
                     self.assertEqual(ids[result["fork_token_offset"]], fork_id)
                     self.assertGreaterEqual(len(ids), result["min_span_tokens"])
             self.assertEqual((plan["fork_token_offset"], plan["min_span_tokens"]), (0, 3))
-            for token, expected_id, text in [
-                (result["promote_token_id"], 6761, " rows"),
-                (result["suppress_token_ids"][0], 4147, " empty"),
-                (plan_08["shared_induction_ledges"][0]["promote_token_id"], 760, "The"),
+            for token, text in [
+                (result["promote_token_id"], " rows"),
+                (result["suppress_token_ids"][0], " empty"),
+                (plan_08["shared_induction_ledges"][0]["promote_token_id"], "The"),
             ]:
-                self.assertEqual(token, expected_id)
                 self.assertEqual(tokenizer.decode([token]), text)
                 self.assertEqual(tokenizer.encode(text, add_special_tokens=False).ids, [token])
 
@@ -459,6 +492,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             path = Path(tmp) / "res_leak.json"
             rng = np.random.default_rng(7)
             d = 32
+            vocab = write_recipe_snapshot(Path(tmp), "Qwen/Qwen3.5-0.8B-Base", d, 3584, 24)
             # Build three episodes: non-empty R4, empty R4, and R10 verification.
             # Each episode: 1 OrientTrunk + 4 ModePlan:Result + 8 ModePayload:Result = 13 rows (39 total)
             x = rng.normal(0.0, 1.0, size=(39, d))
@@ -469,7 +503,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             x[20] = 4.0 * after_empty + 0.05 * rng.normal(0.0, 1.0, size=(d,))
             named = {}
             for idx, key in enumerate(
-                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "6761", "3301", "4147", "24624", "32451", "64331", "353"]
+                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", *map(str, vocab.values())]
             ):
                 v = [0.0] * d
                 v[idx % d] = 1.0
@@ -623,6 +657,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             # or misclassify non-empty R4 spans into neg_r10_pos2:
             rng = np.random.default_rng(19)
             d = 32
+            vocab = write_recipe_snapshot(Path(tmp), "Qwen/Qwen3.5-0.8B-Base", d, 3584, 24)
             # 5 episodes × 13 rows = 65 rows:
             # The non-empty R10 shares the non-empty R4 state immediately after the fork.
             x = rng.normal(0.0, 1.0, size=(65, d))
@@ -637,7 +672,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
 
             named = {}
             for idx, key in enumerate(
-                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "6761", "3301", "4147", "24624", "32451", "64331", "353"]
+                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", *map(str, vocab.values())]
             ):
                 v = [0.0] * d
                 v[idx % d] = 1.0

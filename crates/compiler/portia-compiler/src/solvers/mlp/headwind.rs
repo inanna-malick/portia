@@ -33,6 +33,60 @@ struct Channel {
     background: Vec<f64>,
 }
 
+/// Add the calibrated sibling-midpoint covariance to the gate QP. The QP divides
+/// the stacked nuisance-row Gram matrix by row count; preserve both independent
+/// covariance coefficients when combining it with any transported nuisance rows.
+pub(crate) fn conditional_solver_config(
+    config: &crate::solvers::V2SolverConfig,
+    failed: &StateMatrix,
+    passed: &StateMatrix,
+) -> Result<crate::solvers::V2SolverConfig, V2CompilerError> {
+    if !config.gamma_within_cov.is_finite()
+        || config.gamma_within_cov <= 0.0
+        || !config.gamma_nuisance.is_finite()
+        || config.gamma_nuisance < 0.0
+    {
+        return Err(invalid(
+            "conditional headwind damping requires positive twin covariance precision",
+        ));
+    }
+    let count = failed.nrows();
+    let midpoints: Vec<_> = (0..count)
+        .map(|i| {
+            (
+                1.,
+                failed
+                    .row(i)
+                    .iter()
+                    .zip(passed.row(i))
+                    .map(|(f, p)| 0.5 * (f + p))
+                    .collect(),
+            )
+        })
+        .collect();
+    let centered = crate::discovery::sibling_cov::build_weighted_centered_rows(
+        &midpoints,
+        failed.hidden_dim(),
+        count as f64,
+        None,
+    )?;
+    let mut fitted = config.clone();
+    if !fitted.nuisance_cov_rows.is_empty() {
+        let scale = (config.gamma_nuisance / fitted.nuisance_cov_rows.len() as f64).sqrt();
+        for value in fitted.nuisance_cov_rows.iter_mut().flatten() {
+            *value *= scale;
+        }
+    }
+    let scale = config.gamma_within_cov.sqrt();
+    for i in 0..count {
+        fitted
+            .nuisance_cov_rows
+            .push(centered.row(i).iter().map(|v| scale * v).collect());
+    }
+    fitted.gamma_nuisance = fitted.nuisance_cov_rows.len() as f64;
+    Ok(fitted)
+}
+
 pub(crate) fn fit_damping(
     native: &DownstreamSwigluBlock,
     failed: &StateMatrix,
@@ -62,16 +116,25 @@ pub(crate) fn fit_damping(
     let axis = normalize_unit_vec(wrong_minus_right)
         .ok_or_else(|| invalid("unusable false-alarm direction"))?;
     let d = native.hidden_dim;
+    let failed = failed.quantize_bf16();
+    let passed = passed.quantize_bf16();
+    let background = background.quantize_bf16();
+    let deployed = |row: &[f64]| {
+        row.iter()
+            .map(|&x| bf16::from_f64(x).to_f64())
+            .collect::<Vec<_>>()
+    };
     let mut candidates = Vec::new();
     for j in 0..native.intermediate_size {
-        let activation =
-            |x: &[f64]| silu_f64(dot_f64(native.w_gate.row(j), x)) * dot_f64(native.w_up.row(j), x);
+        let gate = deployed(native.w_gate.row(j));
+        let up = deployed(native.w_up.row(j));
+        let activation = |x: &[f64]| silu_f64(dot_f64(&gate, x)) * dot_f64(&up, x);
         let diff = (0..failed.nrows())
             .map(|i| activation(failed.row(i)) - activation(passed.row(i)))
             .sum::<f64>()
             / failed.nrows() as f64;
-        let column = native.w_down_cols.row(j);
-        let alignment = dot_f64(column, &axis);
+        let column = deployed(native.w_down_cols.row(j));
+        let alignment = dot_f64(&column, &axis);
         let push = diff * alignment;
         if !push.is_finite() {
             return Err(invalid("nonfinite native differential attribution"));
@@ -84,10 +147,7 @@ pub(crate) fn fit_damping(
         let projection = column
             .iter()
             .zip(&axis)
-            .map(|(&w, &u)| {
-                let base = bf16::from_f64(w).to_f64();
-                bf16::from_f64(base - alignment * u).to_f64() - base
-            })
+            .map(|(&w, &u)| bf16::from_f64(w - alignment * u).to_f64() - w)
             .collect::<Vec<_>>();
         if !projection.iter().all(|v| v.is_finite()) {
             return Err(invalid("nonfinite deployed projection"));
@@ -265,5 +325,156 @@ mod tests {
         assert_eq!(out.allocated[0].rel_slot_lo, out.allocated[0].rel_slot_hi);
         let busy = fit_damping(&native, &fail, &pass, &fail, &[1., 0., 0., 0.], 2, 0.01).unwrap();
         assert!(matches!(busy,DampingFit::Conditional{ counter_push, .. } if counter_push[0]<0.));
+    }
+    #[test]
+    fn ambiguous_native_channels_compile_to_a_conditional_brake() {
+        let d = 16;
+        let basis = |axis: usize, value: f64| {
+            let mut row = vec![0.; d];
+            row[axis] = value;
+            row
+        };
+        let mat = |rows: &[Vec<f64>]| StateMatrix::from_rows("conditional headwind", rows).unwrap();
+        let fail = mat(&[basis(0, 5.)]);
+        let pass = mat(&[basis(1, 5.)]);
+        let bg = mat(&[basis(2, 5.)]);
+        let residual = mat(&[basis(3, 20.)]);
+        // Both native channels respond just as strongly to benign controls as to failures.
+        let mut shared = basis(0, 1.);
+        shared[2] = 1.;
+        let projections = mat(&[shared.clone(), shared]);
+        let native = DownstreamSwigluBlock::try_new(
+            2,
+            vec![1.; d],
+            projections.clone(),
+            projections,
+            mat(&[basis(4, 1.), basis(4, 1.)]),
+        )
+        .unwrap();
+        let layer = LayerIndex::new(2);
+        let failed = Locus::new();
+        let passed = Locus::new();
+        let program = failed.drives(Organ::DampHeadwind {
+            layer,
+            passed_twin: passed,
+            wrong_minus_right: basis(4, 1.),
+            max_channels: 2,
+            epsilon_bg: 0.01,
+        });
+        let mut captures = CaptureRegistry::new();
+        for (locus, m) in [(failed, &fail), (passed, &pass)] {
+            captures.bind_locus(
+                locus,
+                LocusCapture::new(
+                    layer,
+                    m.clone(),
+                    residual.clone(),
+                    bg.clone(),
+                    Default::default(),
+                ),
+            );
+        }
+        let mut geom = ModelGeometryTables {
+            model_id: "Qwen/Qwen3-0.6B-Base".into(),
+            base_intermediate_size: 2,
+            widened_slot_capacity: 2,
+            ..Default::default()
+        };
+        geom.downstream_mlps.insert(2, native);
+        let out = compile_circuit(&program, &captures, &geom).unwrap();
+        assert!(out.manifest.native_slot_replacements.is_empty());
+        let entry = &out.manifest.permanent_static[&layer][0];
+        assert_eq!((entry.slot_lo, entry.slot_hi), (2, 4));
+        assert!(entry.eval_delta_h(fail.row(0)).unwrap()[4] < -0.5);
+        for benign in [&bg, &pass] {
+            assert!(l2_norm(&entry.eval_delta_h(benign.row(0)).unwrap()) < 0.01);
+        }
+        let audit = &out
+            .manifest
+            .bisimulation_receipt
+            .as_ref()
+            .unwrap()
+            .headwind_audits[0];
+        assert!(!audit.native_projection);
+        assert!(audit.max_background_l2 <= audit.epsilon_bg);
+        // Drive the real staged frontend. The reader sees the released upstream stage.
+        // Both microturns use the same commitment cursor, with observed precursor mounts.
+        use crate::ir::{Circuit, TriggerHandle};
+        use crate::numerics::sod::ChordalAngleRad;
+        use crate::solvers::mlp::margin::MarginAssistCapture;
+        let reader = Locus::new();
+        let reader_layer = LayerIndex::new(3);
+        let angle = ChordalAngleRad::new(4.0_f64.to_radians());
+        let observe = reader.drives(Organ::ResidualRotation {
+            layer: reader_layer,
+            target_dir: basis(5, 1.),
+            angle,
+        });
+        captures.bind_locus(
+            reader,
+            LocusCapture::new(
+                reader_layer,
+                fail.clone(),
+                residual.clone(),
+                bg.clone(),
+                Default::default(),
+            )
+            .after_upstream_layers([layer]),
+        );
+        let pivot = Locus::new();
+        let trigger = TriggerHandle::Locus(pivot);
+        let stages = [LayerIndex::new(4), LayerIndex::new(5)];
+        let handoff =
+            Circuit::adiabatic(trigger, stages.map(|site| (site, basis(6, 1.), angle))).unwrap();
+        let stance = Circuit::stance("read_after_release")
+            .release(program.clone())
+            .read(observe)
+            .handoff(handoff)
+            .unwrap();
+        assert_eq!(stance.capture_plan().unwrap().stages.len(), 4);
+        let mut deficient = basis(0, 1.);
+        deficient[2] = 1.;
+        let mut clear = deficient.clone();
+        clear[1] = 1.5;
+        let pivot_rows = mat(&[deficient, clear]);
+        let pivot_res = mat(&[basis(3, 20.), basis(3, 20.)]);
+        let mut precursors = vec![layer, reader_layer];
+        for site in stages {
+            let captured = LocusCapture::new(
+                site,
+                pivot_rows.clone(),
+                pivot_res.clone(),
+                mat(&[basis(0, 1.)]),
+                Default::default(),
+            );
+            captures.bind_locus(
+                pivot,
+                captured.after_upstream_layers(precursors.iter().copied()),
+            );
+            captures.bind_margin_assist(
+                trigger,
+                site,
+                MarginAssistCapture {
+                    native_margin_readout: basis(1, 1.),
+                    unit_bias_readout: basis(0, 1.),
+                    commitment_readout: basis(2, 1.),
+                    target_margin: 1.,
+                    saturation_deficit: 1.,
+                },
+            );
+            precursors.push(site);
+        }
+        let staged = compile_circuit(&stance, &captures, &geom).unwrap().manifest;
+        assert_eq!(staged.permanent_static.len(), 4);
+        let receipt = staged.bisimulation_receipt.unwrap();
+        assert_eq!(receipt.margin_assists.len(), 2);
+        assert_eq!(receipt.total_leaves_verified, 4);
+        assert!(receipt.bisimulation_holds());
+
+        geom.widened_slot_capacity = 0;
+        assert!(matches!(
+            compile_circuit(&program, &captures, &geom),
+            Err(V2CompilerError::SlotCapacityExhausted { .. })
+        ));
     }
 }

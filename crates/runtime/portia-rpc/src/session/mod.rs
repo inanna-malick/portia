@@ -22,6 +22,7 @@ use crate::types::{
 use anyhow::Result;
 use portia_core::{ModelSourceSpec, SessionWritePolicy};
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
+use portia_runtime::WarmKvSessionState;
 use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
 use serde_json::{json, Value};
 
@@ -36,7 +37,7 @@ pub struct ManagedSqlSession {
     pub state: SessionRunState,
     pub default_max_turns: usize,
     pub task_count: usize,
-    pub needs_session_reset: bool,
+    kv_session: WarmKvSessionState,
     pub cartridge_spec: CartridgeRequestSpec,
 }
 
@@ -185,7 +186,7 @@ impl ManagedSqlSession {
             state: SessionRunState::Idle,
             default_max_turns: max_turns,
             task_count: 0,
-            needs_session_reset: true,
+            kv_session: WarmKvSessionState::default(),
             cartridge_spec,
         };
         Ok((session, receipt))
@@ -245,12 +246,11 @@ impl ManagedSqlSession {
     /// Clear KV/DeltaNet conversation memory while keeping the worker warm, committed DB state,
     /// and [`portia_sql::SessionDbWriteLedger`] verification obligations intact.
     pub fn reset_session_context(&mut self) -> Result<Value> {
-        let _ = std::mem::take(&mut self.state);
-        self.needs_session_reset = true;
+        self.state = SessionRunState::Idle;
         self.clear_kv_tracking();
         self.task_count = 0;
         self.driver.clear_session_candidate_rows();
-        self.worker.reset_session()?;
+        self.kv_session.invalidate(&mut self.worker)?;
 
         Ok(json!({
             "session_id": self.session_id,

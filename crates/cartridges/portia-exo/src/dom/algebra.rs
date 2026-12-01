@@ -14,7 +14,7 @@ use crate::types::{
     WorkspaceRelPath,
 };
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan, SnapshotId,
+    ExoChannel, ExoRoleEnvelope, FramedWireTokens, InklingPlainBpeTokens, ReplaySuffixSpan, SnapshotId,
     TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
@@ -102,7 +102,7 @@ fn apply_turn_thinking_lens(
     working: &mut [ContextNode],
     target_turn: TurnId,
     lens: &ThinkingLensOp,
-    encode_plain: &mut impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    encode_plain: &mut impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<(), ModelVisibleToolError> {
     let Some(rec) = working.iter_mut().find_map(|node| match node {
         ContextNode::TurnRecord(r) if r.turn_id == target_turn => Some(r),
@@ -217,7 +217,7 @@ fn apply_turn_thinking_lens(
             ch.token_str()
         );
         rec.action_tokens =
-            FramedWireTokens::frame_model_thinking(&PlainBpeTokens::empty(), &cot_bpe)
+            FramedWireTokens::frame_model_thinking(&InklingPlainBpeTokens::empty(), &cot_bpe)
                 .concat_framed(&FramedWireTokens::frame_exo_channel_invoke(
                     true,
                     ch,
@@ -417,7 +417,7 @@ fn push_unique_receipts(dst: &mut Vec<String>, incoming: impl IntoIterator<Item 
 fn build_synthetic_fold_section_node(
     title: String,
     markdown_body: String,
-    encode_plain: &mut impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    encode_plain: &mut impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<ContextNode, ModelVisibleToolError> {
     let wire_text = if markdown_body.trim().is_empty() {
         crate::types::normalize_exo_wire_body(&format!("## {title}"))
@@ -452,7 +452,7 @@ pub(crate) fn build_pinned_file_excerpt(
     requested: LineSpanSpec,
     excerpt: FileSpanExcerpt,
     post_node_snapshot: Option<SnapshotId>,
-    mut encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    mut encode_plain: impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<ContextNode, ModelVisibleToolError> {
     crate::schema::lark_algebra::validate_read_pin_path(&requested.path)?;
     let bounds = match (requested.lo, requested.hi) {
@@ -539,7 +539,7 @@ fn pin_framer_accepts_only_whole_files_or_positive_paired_bounds() {
 fn prune_matching_turns_preserving_receipts(
     nodes: Vec<ContextNode>,
     mut should_prune: impl FnMut(TurnId) -> bool,
-    encode_plain: &mut impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    encode_plain: &mut impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<Vec<ContextNode>, ModelVisibleToolError> {
     let mut next_nodes = Vec::with_capacity(nodes.len());
     let mut harvested_receipts: Vec<String> = Vec::new();
@@ -628,7 +628,7 @@ pub fn evaluate_fold_program(
     tree: &ContextTree,
     program: &FoldProgram,
     mut pin_resolver: impl FnMut(&LineSpanSpec) -> Result<FileSpanExcerpt, ModelVisibleToolError>,
-    mut encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    mut encode_plain: impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<ContextTree, ModelVisibleToolError> {
     let flat_nodes: Vec<ContextNode> = tree.collapse_frames(|RoseFrame { label, children }| {
         let mut v = Vec::new();

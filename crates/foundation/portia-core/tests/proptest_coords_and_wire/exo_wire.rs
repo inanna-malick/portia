@@ -1,11 +1,11 @@
 use super::*;
 
-fn encode_mock_plain(s: &str) -> PlainBpeTokens {
+fn encode_mock_plain(s: &str) -> InklingPlainBpeTokens {
     let ids: Vec<u32> = s
         .bytes()
         .map(|b| u32::from(b) + 256)
         .collect();
-    PlainBpeTokens::try_new(ids).expect("bytes + 256 strictly < 199_998")
+    InklingPlainBpeTokens::try_new(ids).expect("bytes + 256 strictly < 199_998")
 }
 
 proptest! {
@@ -35,7 +35,7 @@ proptest! {
         let sys_frame = FramedWireTokens::frame_system_xml(&tool_name, &bpe_a);
         let effort_sys_frame = FramedWireTokens::frame_role_text(ExoRoleEnvelope::System, &bpe_a);
         let user_frame = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &bpe_b);
-        let think_frame = FramedWireTokens::frame_model_thinking(&PlainBpeTokens::empty(), &bpe_a);
+        let think_frame = FramedWireTokens::frame_model_thinking(&InklingPlainBpeTokens::empty(), &bpe_a);
         let call_frame = FramedWireTokens::frame_exo_channel_invoke(true, ExoChannel::Rg, &bpe_b)
             .seal_end_sampling();
         let obs_frame = FramedWireTokens::frame_named_tool_obs(&tool_name, &bpe_a);
@@ -58,11 +58,11 @@ proptest! {
         let rt: FramedWireTokens = serde_json::from_str(&rt_json).expect("de");
         prop_assert_eq!(rt, full_transcript);
 
-        // PlainBpeTokens rejects any reserved/control token >= 199_998.
+        // InklingPlainBpeTokens rejects any reserved/control token >= 199_998.
         let mut poisoned_plain = plain_vec.clone();
         poisoned_plain.push(bad_unused);
-        prop_assert!(PlainBpeTokens::try_new(poisoned_plain).is_err());
-        prop_assert!(PlainBpeTokens::try_new(vec![TOK_END_MESSAGE]).is_err());
+        prop_assert!(InklingPlainBpeTokens::try_new(poisoned_plain).is_err());
+        prop_assert!(InklingPlainBpeTokens::try_new(vec![TOK_END_MESSAGE]).is_err());
 
         // validate_framed_wire rejects unframed leading plain tokens, unclosed frames, 200_054, and unused IDs.
         let mut leading_plain = plain_vec.clone();

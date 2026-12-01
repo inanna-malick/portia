@@ -720,7 +720,8 @@ def _retention_trials(tapes, verified_pairs):
             if not read or not read.decision['warranted'] or read.decision['expected_mode'] != 'Read':
                 raise Machine1ReplayError(f"{record['pair_id']}: Result fork lost its warranted Read")
             branch = tape.cursor('result_fork')
-            if branch < 1 or tuple(tape.ids[branch-1:branch+1]) != (arm['return_token_id'], arm['target_token_id']):
+            if (tuple(tape.ids[tape.body_start:branch]) != tuple(arm['return_prefix_token_ids'])
+                    or tape.ids[branch] != arm['target_token_id']):
                 raise Machine1ReplayError(f"{record['pair_id']}: wrong certified RETURN branch cursor")
             history = tape.spans[:tape.history_size]
             original = arm['history_spans']

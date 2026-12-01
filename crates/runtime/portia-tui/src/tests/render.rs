@@ -178,7 +178,7 @@ pub(super) fn make_obs(
     let operation = ObservationOperation::from_wire_str(op);
     match mode {
         Mode::Probe => {
-            DriverObservation::ok_probe("ev-test", db_version, tv, columns, rows, write_confirm)
+            DriverObservation::ok_probe("ev-test", db_version, tv, columns, rows, write_confirm, "-- (0 tables)".into())
                 .with_operation(operation)
                 .with_rows_affected(rows_affected)
         }
@@ -200,7 +200,7 @@ pub(super) fn make_obs(
             portia_sql::WriteCommitReceipt {
                 op: if let Some(ObservationOperation::SqlWrite(op)) = operation { Some(op) } else { None },
                 target_table: None, db_version_before: db_version, db_version_after: db_version,
-                rows_affected, mutated_tables: Default::default(),
+                rows_affected, effect_coverage: Default::default(), mutated_tables: Default::default(),
             },
         )
         .with_columns_and_rows(columns, rows),

@@ -301,6 +301,9 @@ pub fn export_safetensors_subcommand(
     out_dir: &Path,
     bank_selection: ExportBankSelection,
     copy_unmodified_shards: bool,
+    placement_diagnostic: bool,
+    placement_evidence: Option<PathBuf>,
+    placement_evidence_sha256: Option<String>,
     patch_exo_tokenizer: bool,
     skeleton_safetensors: Option<PathBuf>,
     pad_experts_to_multiple: Option<usize>,
@@ -329,6 +332,12 @@ pub fn export_safetensors_subcommand(
     };
     let include_banks = bank_selection.include_bank_wire_keys();
     let options = export_safetensors::ExportSafetensorsOptions {
+        placement_evidence: match (placement_diagnostic, placement_evidence, placement_evidence_sha256) {
+            (true, None, None) => export_safetensors::PlacementExportUse::Diagnostic,
+            (false, Some(result), Some(expected_sha256)) => export_safetensors::PlacementExportUse::Verify{result,expected_sha256},
+            (false, None, None) => export_safetensors::PlacementExportUse::RequireEvidence,
+            _ => bail!("a release requires an evidence file and its independently recorded digest"),
+        },
         static_only: bank_selection.is_static_only(),
         patch_exo_tokenizer,
         skeleton_safetensors,

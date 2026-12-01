@@ -9,6 +9,48 @@ pub enum OrganRole {
     CausalLeverage,
 }
 
+/// Physical intervention whose evidence can be used for deployment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementIntervention {
+    DonorSwap,
+    StaticWriter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementMeasurementSource {
+    pub intervention: PlacementIntervention,
+    pub checkpoint_revision: String,
+    pub hook: portia_core::LayerHookPoint,
+    pub closed_target: portia_core::Mode,
+    pub open_target: portia_core::Mode,
+    pub closed_token: u32,
+    pub open_token: u32,
+    pub registration_sha256: String,
+    pub worlds_sha256: String,
+    pub fit_worlds: Vec<String>,
+    pub guard_worlds: Vec<String>,
+    pub guard_pass: bool,
+}
+
+impl PlacementMeasurementSource {
+    fn validate(&self) -> Result<(), String> {
+        let worlds = self.fit_worlds.iter().chain(&self.guard_worlds);
+        if self.checkpoint_revision.trim().is_empty()
+            || self.open_target == self.closed_target
+            || self.open_token == self.closed_token
+            || !portia_core::provenance::is_valid_sha256_hex(&self.registration_sha256)
+            || !portia_core::provenance::is_valid_sha256_hex(&self.worlds_sha256)
+            || self.fit_worlds.is_empty() || self.guard_worlds.is_empty()
+            || worlds.clone().any(|id| id.trim().is_empty())
+            || worlds.collect::<std::collections::BTreeSet<_>>().len() != self.fit_worlds.len() + self.guard_worlds.len()
+        {
+            return Err("unbound, overlapping or incomplete placement measurement provenance".into());
+        }
+        Ok(())
+    }
+}
+
 /// Position in a group of consecutive execution steps, counted from a common unknown start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsecutiveStep {
@@ -138,6 +180,8 @@ pub struct PlacedLeaf {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlacementProfileReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PlacementMeasurementSource>,
     pub topology: RecurrentLoopTopology,
     pub leaves: Vec<PlacedLeaf>,
     pub total_score: f64,
@@ -160,6 +204,8 @@ pub fn validate_topology(t: RecurrentLoopTopology) -> Result<(), &'static str> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlacementMeasurements {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PlacementMeasurementSource>,
     pub topology: RecurrentLoopTopology,
     pub curves: std::collections::BTreeMap<String, Vec<StageScore>>,
 }
@@ -167,6 +213,9 @@ pub struct PlacementMeasurements {
 impl PlacementProfileReceipt {
     pub fn validate(&self) -> Result<(), String> {
         validate_topology(self.topology)?;
+        if let Some(observation) = &self.source {
+            observation.validate()?;
+        }
         let mut sequences = std::collections::BTreeMap::new();
         let mut rules = std::collections::BTreeSet::new();
         let mut objective = 0.0;

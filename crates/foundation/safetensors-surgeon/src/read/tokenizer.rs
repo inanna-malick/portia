@@ -191,18 +191,22 @@ fn validate_bindings(doc: &Value) -> Result<(), String> {
         }
     }
 
-    let check_binding = |piece: &str, id: u32| -> Result<(), String> {
-        if added_names.get(piece).is_some_and(|other| *other != id)
-            || added_ids.get(&id).is_some_and(|other| *other != piece)
-        {
-            return Err(format!(
-                "model token {piece:?} at {id} conflicts with added token bindings"
-            ));
-        }
-        Ok(())
-    };
     match vocab {
         Value::Object(vocab) => {
+            // Only the added spellings can conflict. With a bijective model
+            // vocabulary, checking these few direct lookups proves both the
+            // ID and the spelling agree without hashing every model piece.
+            for (&piece, &id) in &added_names {
+                match vocab.get(piece) {
+                    Some(raw) if raw.as_u64() == Some(u64::from(id)) => (),
+                    None if id as usize >= base_size => (),
+                    _ => {
+                        return Err(format!(
+                            "model token {piece:?} conflicts with added token ID {id}"
+                        ))
+                    }
+                }
+            }
             let mut used = vec![false; vocab.len()];
             for (piece, id) in vocab {
                 let id = id
@@ -218,7 +222,6 @@ fn validate_bindings(doc: &Value) -> Result<(), String> {
                 if std::mem::replace(slot, true) {
                     return Err(format!("duplicate model token ID {id}"));
                 }
-                check_binding(piece, id)?;
             }
         }
         Value::Array(vocab) => {
@@ -230,10 +233,14 @@ fn validate_bindings(doc: &Value) -> Result<(), String> {
                 if !names.insert(piece) {
                     return Err(format!("duplicate unigram piece {piece:?}"));
                 }
-                check_binding(
-                    piece,
-                    u32::try_from(id).map_err(|_| "unigram ID exceeds u32".to_owned())?,
-                )?;
+                let id = u32::try_from(id).map_err(|_| "unigram ID exceeds u32".to_owned())?;
+                if added_names.get(piece).is_some_and(|other| *other != id)
+                    || added_ids.get(&id).is_some_and(|other| *other != piece)
+                {
+                    return Err(format!(
+                        "unigram model token {piece:?} at {id} conflicts with added token bindings"
+                    ));
+                }
             }
         }
         _ => return Err("missing model vocabulary".to_owned()),

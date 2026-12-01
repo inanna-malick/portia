@@ -22,7 +22,6 @@ use portia_runtime::wire::{
 use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -105,15 +104,11 @@ impl BranchWireHistory {
                     portia_core::PrefillSegmentKind::ToolObs
                 )
             ) || span.text.contains("<tool_response>");
-            if span.token_ids.is_empty() && !span.text.is_empty() {
-                self.digest = None;
-            }
             if let Some(digest) = self.digest.as_mut() {
-                for token in &span.token_ids {
-                    writeln!(digest, "{}\t{}", span.resolved_bank.wire_key(), token)
-                        .expect("SHA-256 accepts arbitrary bytes");
+                match span.hash_consumed_tokens(digest) {
+                    Some(count) => self.token_count += count,
+                    None => self.digest = None,
                 }
-                self.token_count += span.token_ids.len();
             }
         }
         self.latest = Some(Arc::new(RoomWire {
@@ -294,12 +289,11 @@ pub(super) fn run_self_check_reference_steps(
     inherited_history: &[PublicRoomEvidence],
     ask_context: super::review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
-    let world = &tree.world;
     let mut events = Vec::with_capacity(node.reference_steps.len());
     let mut awaiting_clarification = false;
 
     let mut clarification =
-        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history)?;
     for (idx, step) in node.reference_steps.iter().enumerate() {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
@@ -361,7 +355,7 @@ pub(super) fn run_self_check_reference_steps(
             }
         };
 
-        clarification.observe(world, node, driver, &step.payload, &obs)?;
+        clarification.observe(node, driver, &step.payload, &obs)?;
         events.push(SessionEvent {
             mode: step.mode,
             route: step.mode.route_tag(),
@@ -491,7 +485,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
                 ))
             })
             .collect::<Result<_>>()?;
-        frontier.inherited_history.push(PublicRoomEvidence::Room {
+        frontier.inherited_history.push(PublicRoomEvidence {
             request: anc_node.user_prompt.clone(),
             turns,
         });

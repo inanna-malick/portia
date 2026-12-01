@@ -25,14 +25,18 @@ pub(crate) fn posting_columns(w: &OperationalSqlWorld) -> Option<[&'static str; 
         || !(axes.three_valued_null_exclusion || axes.join_fanout) {
         return None;
     }
-    Some(match w.partition {
+    Some(w.physical_pack.select(match w.partition {
         WorldPartition::CalibrationTrain => ["haul_statement_postings", "posting_line", "reversal_reason"],
-        WorldPartition::HeldOutEval => w.physical_pack.select(["usage_invoice_postings", "posting_key", "posting_exception_reason"], [
-            ["bill_adjustments", "adjustment_id", "void_reason"],
-            ["charge_postings", "entry_no", "reversal_memo"],
-            ["statement_applications", "application_ref", "exception_note"],
-        ]),
-    })
+        WorldPartition::HeldOutEval => ["usage_invoice_postings", "posting_key", "posting_exception_reason"],
+    }, [
+        ["cargo_note_receipts", "receipt_tag", "recall_reason"],
+        ["haulage_bookings", "book_entry_no", "cancellation_note"],
+        ["shipping_adjustments", "adjustment_code", "annulment_reason"],
+    ], [
+        ["bill_adjustments", "adjustment_id", "void_reason"],
+        ["charge_postings", "entry_no", "reversal_memo"],
+        ["statement_applications", "application_ref", "exception_note"],
+    ]))
 }
 pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
     let (key, rows) = dimensions(w);
@@ -90,26 +94,46 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Billing {
     let operating_statement_offset = if remittance { i64::from(u16::MAX) } else { rows };
     Billing {
         account: w.physical_pack.select(account, [
+            ["cargo_principals", "principal_tag", "principal_name"],
+            ["haulage_clients", "haulier_ref", "trading_name"],
+            ["shipping_consignors", "consignee_code", "registered_shipper"],
+        ], [
             ["cloud_customers", "cloud_customer_id", "customer_title"],
             ["metering_accounts", "meter_account_no", "account_caption"],
             ["hosted_organizations", "hosting_org_id", "subscriber_alias"],
         ]),
         plan: w.physical_pack.select(plan, [
+            ["cargo_services", "freight_service_id", "freight_service_name"],
+            ["haulage_tiers", "haulage_tier_no", "tier_description"],
+            ["shipping_schedules", "schedule_code", "schedule_description"],
+        ], [
             ["service_offerings", "offering_id", "offering_title"],
             ["rating_bands", "rate_band_no", "band_caption"],
             ["capacity_packages", "package_ref", "package_label"],
         ]),
         term: w.physical_pack.select(term, [
+            ["cargo_agreements", "covered_from", "covered_until"],
+            ["haulage_subscriptions", "tariff_enrolled_from", "tariff_enrolled_until"],
+            ["shipping_mandates", "coverage_begins", "coverage_ceases"],
+        ], [
             ["customer_entitlements", "entitled_since", "expires_before"],
             ["account_band_periods", "active_since", "active_before"],
             ["package_enrollments", "begins_on", "lapses_on"],
         ]),
         tariff: w.physical_pack.select(tariff, [
+            ["cargo_rate_cards", "honored_from", "lodged_on", "cents_per_crate"],
+            ["haulage_price_books", "valid_service_day", "entered_in_register", "pallet_fee_cents"],
+            ["shipping_rate_notices", "rate_start_day", "announced_day", "charge_per_lot"],
+        ], [
             ["offering_rate_revisions", "applicable_on", "filed_on", "block_price_cents"],
             ["meter_rate_ledger", "accrual_start", "ledger_entry_day", "block_fee_cents"],
             ["capacity_price_versions", "applies_from", "published_on", "unit_charge_cents"],
         ]),
         bill: w.physical_pack.select(bill, [
+            ["cargo_freight_notes", "note_tag", "loaded_on", "issued_at_day", "crates_billed", "freight_charge_cents"],
+            ["haulage_invoices", "haul_doc_no", "carried_day", "haul_bill_day", "pallet_count", "invoiced_amount_cents"],
+            ["shipping_debits", "debit_code", "cargo_service_date", "debit_date", "lot_count", "debit_value_cents"],
+        ], [
             ["customer_usage_bills", "usage_bill_id", "consumption_date", "statement_date", "blocks_consumed", "total_due_cents"],
             ["meter_charge_ledger", "charge_line_no", "metering_date", "invoice_date", "measured_blocks", "debit_cents"],
             ["hosting_statements", "hosting_doc_ref", "provision_day", "dispatched_on", "charged_blocks", "statement_cents"],

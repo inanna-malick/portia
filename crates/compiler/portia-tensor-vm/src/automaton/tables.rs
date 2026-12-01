@@ -358,8 +358,8 @@ pub fn compile_mealy_automaton(
             0
         } else if !piece.iter().any(|&b| is_turn_relevant_byte(b)) {
             plain_turn_cls
-        } else if let Some(key) = t_key.filter(|k| inline_turn_cache.contains_key(k)) {
-            inline_turn_cache[&key]
+        } else if let Some(&cached) = t_key.as_ref().and_then(|key| inline_turn_cache.get(key)) {
+            cached
         } else if let Some(&cached) = piece_turn_cache.get(piece) {
             cached
         } else {
@@ -418,8 +418,8 @@ pub fn compile_mealy_automaton(
 
         // Structural class:
         let s_key = canonicalize_struct_piece(piece);
-        let s_cls = if let Some(key) = s_key.filter(|k| inline_struct_cache.contains_key(k)) {
-            inline_struct_cache[&key]
+        let s_cls = if let Some(&cached) = s_key.as_ref().and_then(|key| inline_struct_cache.get(key)) {
+            cached
         } else {
             let scan: &[u8] = if let Some((ref buf, len)) = s_key {
                 &buf[..len]
@@ -453,8 +453,8 @@ pub fn compile_mealy_automaton(
 
         // JSON class:
         let j_key = canonicalize_json_piece(piece);
-        let j_cls = if let Some(key) = j_key.filter(|k| inline_json_cache.contains_key(k)) {
-            inline_json_cache[&key]
+        let j_cls = if let Some(&cached) = j_key.as_ref().and_then(|key| inline_json_cache.get(key)) {
+            cached
         } else {
             let scan: &[u8] = if let Some((ref buf, len)) = j_key {
                 &buf[..len]
@@ -483,8 +483,8 @@ pub fn compile_mealy_automaton(
 
         // Auxiliary structural class (`PsCount`, `PpsCount`, `Placeholders`, `CapWords`):
         let a_key = canonicalize_aux_piece(piece);
-        let a_cls = if let Some(key) = a_key.filter(|k| inline_aux_cache.contains_key(k)) {
-            inline_aux_cache[&key]
+        let a_cls = if let Some(&cached) = a_key.as_ref().and_then(|key| inline_aux_cache.get(key)) {
+            cached
         } else {
             let scan: &[u8] = if let Some((ref buf, len)) = a_key {
                 &buf[..len]
@@ -569,8 +569,8 @@ pub fn compile_mealy_automaton(
         if enable_ifeval_prompt_latches || enable_bbh_auto_latches {
             // Prompt rule-latch class (stack-cached by canonical `PromptSym` sequence!):
             let pl_key = canonicalize_prompt_syms_inline(piece);
-            let pl_cls = if let Some(key) = pl_key.filter(|k| inline_pl_cache.contains_key(k)) {
-                inline_pl_cache[&key]
+            let pl_cls = if let Some(&cached) = pl_key.as_ref().and_then(|key| inline_pl_cache.get(key)) {
+                cached
             } else {
                 let mut lprof = Vec::with_capacity(num_prompt_latch_states);
                 if let Some((ref sym_buf, sym_len)) = pl_key {

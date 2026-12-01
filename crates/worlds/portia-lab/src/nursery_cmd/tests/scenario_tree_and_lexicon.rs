@@ -90,7 +90,10 @@ fn calibration_train_held_out_eval_and_examples_sqlite_lexicons_are_strictly_dis
     let mut fixture_names: BTreeSet<String> = BTreeSet::new();
     for path in &fixture_paths {
         let eval_drv =
-            LiveSqlSessionDriver::open_read_only(path).expect("open eval fixture read-only");
+            LiveSqlSessionDriver::open(
+                portia_sql::DbTarget::SqliteFile(path.into()),
+                portia_core::SessionWritePolicy::ReadOnly,
+            ).expect("open eval fixture read-only");
         for table in eval_drv.inspect_schema_metadata().expect("eval fixture schema") {
             fixture_names.insert(table.table_name.to_lowercase());
             for col in &table.columns {
@@ -312,7 +315,7 @@ fn operational_scale_bands_change_physical_rows_and_preserve_the_three_turn_refe
         (BiasedScaleBand::DeepDungeon, 351..=475),
     ] {
         let tree = BranchTreeConfig { scale_band: Some(band), ..Default::default() }.materialize();
-        let state = &tree.world.operational().unwrap().state;
+        let state = &tree.world.operational().state;
         assert!(limits.contains(&state.operational_rows.get()));
         let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
             self_check: true, scale_band: Some(band), episodes: 1, ..Default::default()
@@ -337,7 +340,7 @@ fn standard_and_development_worlds_are_disjoint_across_release_seeds() {
         let all_tiers: BTreeSet<_> = at_depth.into_iter().flatten().collect();
         assert_eq!(all_tiers.len(), 4);
         for tree in standard.iter().chain(&development) {
-            assert!(all_seeds.insert(tree.world.operational().unwrap().seed));
+            assert!(all_seeds.insert(tree.world.operational().seed));
             assert_eq!(tree.nodes.len(), 3);
             assert_eq!(tree.lineage_to(2).unwrap().len(), 3);
         }
@@ -360,7 +363,7 @@ fn rolling_canaries_keep_whole_families_and_unique_coordinates_even_on_the_same_
         let mut episodes = BTreeSet::new();
         let mut carried = 0;
         for tree in &rolled.trees {
-            let world = tree.world.operational().unwrap();
+            let world = tree.world.operational();
             assert!(seeds.insert(world.seed) && episodes.insert(tree.episode_index));
             *families.entry(world.story_arc()).or_insert(0) += 1;
             assert_eq!(tree.nodes.len(), 3);

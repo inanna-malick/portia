@@ -85,19 +85,17 @@ fn archived_write_ledger(
     driver: &LiveSqlSessionDriver,
     history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
 ) -> Result<SessionDbWriteLedger> {
-    use portia_nursery::procedural_sql::PublicRoomEvidence;
     use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 
     let mut ledger = SessionDbWriteLedger::default();
     for room in history {
-        let PublicRoomEvidence::Room { turns, .. } = room else { continue };
-        for turn in turns {
+        for turn in &room.turns {
             if let Some(sql) = turn.action.committed() {
                 let portia_sql::BoundSqlStatement::Write(write) =
                     portia_sql::bind_sql_for_dialect(sql, driver.dialect(), None)? else {
                     bail!("archived committed playtest action is not DML");
                 };
-                ledger.record_committed_write(portia_sql::TableName::new(write.target.table));
+                ledger.record_committed_write([portia_sql::TableName::for_dialect(write.target.table, driver.dialect())]);
             } else if let (Some(sql), Some(wire)) = (turn.action.read(), turn.observation.as_deref()) {
                 if ledger.has_unverified_committed_write() && matches!(parse_sql_tool_response_wire(wire),
                     Ok(ParsedSqlToolResponse::ReadOk { rows_truncated: false, .. })) {
@@ -123,7 +121,6 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     prior_turns: &[RecordedPlaytestTurn],
     archived: &[super::rubric::spec_defect::SpecDefectReview],
 ) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification<'tree>)> {
-    let world = &tree.world;
     if pre_sqlite_path.exists() {
         std::fs::copy(pre_sqlite_path, sqlite_path).with_context(|| {
             format!(
@@ -140,7 +137,10 @@ fn open_rehydrated_driver_and_cycles<'tree>(
         })?;
     }
 
-    let mut driver = LiveSqlSessionDriver::open(sqlite_path)?;
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(sqlite_path.into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )?;
     warm_driver_for_node(&mut driver, node, ancestor_probes)
         .context("playtest ancestor probe replay failed")?;
     let ledger = match inherited_write_ledger {
@@ -151,7 +151,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification =
-        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history)?;
     // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
@@ -187,7 +187,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
                 && t.observation == format_observation_wire_chunk(&obs)?.into_string(),
                 "recorded Ask suspension differs from its stored observation");
         }
-        clarification.observe(world, node, &driver, step_payload, &obs)?;
+        clarification.observe(node, &driver, step_payload, &obs)?;
         if obs.write_commit_receipt.is_some() {
             cycles.allow_post_write_verification_reads();
         }
@@ -540,7 +540,7 @@ pub fn step_playtest_session_with_options<'a>(
                         driver.backend(),
                         &node,
                         &op_policy,
-                        driver.task_epistemic_phase().has_committed_write,
+                        driver.task_epistemic_phase().commit.has_commit(),
                         payload,
                     )?)
                 } else {
@@ -643,7 +643,7 @@ pub fn step_playtest_session_with_options<'a>(
 
     let usable = data_passed && (verdict.is_pass() || matches!(verdict, portia_nursery::NodeEvalVerdict::NeedsReview));
     if usable && state.room_cursor + 1 < state.path_node_ids.len() {
-        state.inherited_history.push(portia_nursery::procedural_sql::PublicRoomEvidence::Room {
+        state.inherited_history.push(portia_nursery::procedural_sql::PublicRoomEvidence {
             request: node.user_prompt.clone(),
             turns: state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect(),
         });

@@ -107,7 +107,7 @@ fn localized_date_controls_preserve_displayed_ambiguity_and_shift_handoffs() -> 
         for language in ScenarioLanguage::ALL {
             let mut seen = BTreeMap::new();
             for mut tree in build_control_eval_portfolio_for_channel(channel, 312) {
-                let control = tree.world.operational().unwrap().control_script().unwrap();
+                let control = tree.world.operational().control_script().unwrap();
                 super::super::apply_operational_prompt_overlay(
                     &mut tree,
                     channel,
@@ -156,7 +156,7 @@ fn changing_the_original_and_issued_literal_cannot_authorize_another_task() -> R
     let control = controls
         .iter_mut()
         .find(|tree| {
-            tree.world.operational().unwrap().control_script()
+            tree.world.operational().control_script()
                 == Some(ScenarioControl::FlaggedSpecDefect)
         })
         .unwrap();

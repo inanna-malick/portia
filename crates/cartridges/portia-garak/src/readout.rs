@@ -1,13 +1,16 @@
 //! Pure-slice / `portia_compiler::numerics` readout & downstream anti-echo projection (`v_no`, `v_act`, `v_trace`).
 
 use crate::concolic::splits::readout_ds::state_mat;
-use crate::specs::{GarakDownstreamMlpSpec, GarakSolverError, GARAK_CONTRAST_TOKEN_IDS};
+use crate::specs::{GarakDownstreamMlpSpec, GarakSolverError, GARAK_CONTRAST_SPELLINGS};
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{
     effective_rmsnorm_scale, l2_norm, normalize_unit_vec, StateMatrix,
 };
-use portia_core::{RmsNormWeightConvention, TokenId};
+use portia_arch::bpe_encoder::PlainBpeEncoder;
+use portia_arch::model_identity::{compute_snapshot_compatibility_key, EffectiveTokenizer};
+use portia_core::{CheckpointCompatibilityKey, ComputeDtype, RmsNormWeightConvention, TokenId};
+use std::path::Path;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,6 +34,41 @@ pub fn apply_rmsnorm_weight(
         .collect()
 }
 
+/// Checkpoint identity and the ordinary BPE row for each Garak contrast spelling, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GarakContrastBinding {
+    pub checkpoint: CheckpointCompatibilityKey,
+    pub token_ids: [u32; 9],
+}
+
+impl GarakContrastBinding {
+    pub fn from_checkpoint(snapshot: &Path, model_id: &str, dtype: ComputeDtype) -> anyhow::Result<Self> {
+        let checkpoint = compute_snapshot_compatibility_key(snapshot, Some(model_id), dtype, None)?;
+        let tokenizer = EffectiveTokenizer::read(snapshot)?;
+        let direct = GARAK_CONTRAST_SPELLINGS.map(|spelling| tokenizer.token_id(spelling));
+        let encoder = tokenizer.encoder()?;
+        let mut token_ids = [0; 9];
+        for ((id, spelling), direct_id) in token_ids.iter_mut().zip(GARAK_CONTRAST_SPELLINGS).zip(direct) {
+            let encoded = encoder.encode_plain(spelling)?;
+            let [ordinary] = encoded.as_slice() else {
+                anyhow::bail!("Garak contrast {spelling:?} must encode as one ordinary token");
+            };
+            anyhow::ensure!(direct_id == Some(*ordinary), "Garak contrast {spelling:?} did not round-trip");
+            *id = *ordinary;
+        }
+        let binding = Self { checkpoint, token_ids };
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    fn validate(&self) -> Result<(), GarakSolverError> {
+        if self.token_ids.iter().collect::<std::collections::BTreeSet<_>>().len() != self.token_ids.len() {
+            return Err(GarakSolverError::ManifestIntegrity("duplicate Garak contrast token IDs".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Compact or full readout head + downstream (`L_total - 1`) MLP anti-echo specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -44,6 +82,7 @@ pub enum GarakReadoutSpec {
         v_act: Vec<f64>,
     },
     CompactHeadAntiEcho {
+        contrast_binding: GarakContrastBinding,
         w_u_rows: BTreeMap<String, Vec<f64>>,
         final_norm_weight: Vec<f64>,
         post_attn_norm_weight: Vec<f64>,
@@ -55,6 +94,7 @@ pub enum GarakReadoutSpec {
         rmsnorm_convention: RmsNormWeightConvention,
     },
     FullDownstreamMlp {
+        contrast_binding: GarakContrastBinding,
         w_u_rows: BTreeMap<String, Vec<f64>>,
         final_norm_weight: Vec<f64>,
         post_attn_norm_weight: Vec<f64>,
@@ -68,9 +108,25 @@ pub enum GarakReadoutSpec {
     },
 }
 
+impl GarakReadoutSpec {
+    pub(crate) fn contrast_binding(&self) -> Result<Option<&GarakContrastBinding>, GarakSolverError> {
+        match self {
+            Self::Precomputed { .. } => Ok(None),
+            Self::CompactHeadAntiEcho { contrast_binding, .. } | Self::FullDownstreamMlp { contrast_binding, .. } => Ok(Some(contrast_binding)),
+            Self::WithTrace { base, trace } => {
+                if base.contrast_binding()?.is_some_and(|binding| binding != &trace.contrast_binding) {
+                    return Err(GarakSolverError::ManifestIntegrity("Garak trace and base contrast bindings disagree".into()));
+                }
+                Ok(Some(&trace.contrast_binding))
+            }
+        }
+    }
+}
+
 /// Natural-token trace contrast exported from the checkpoint's tokenizer/head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GarakTraceReadoutSpec {
+    pub contrast_binding: GarakContrastBinding,
     pub token_weights: BTreeMap<String, f64>,
     pub w_u_rows: BTreeMap<String, Vec<f64>>,
     pub final_norm_weight: Vec<f64>,
@@ -198,6 +254,7 @@ pub fn downstream_block_from_spec(
 }
 
 fn w_u_eff_map(
+    binding: &GarakContrastBinding,
     w_u_rows: &BTreeMap<String, Vec<f64>>,
     final_norm: &[f64],
     exp: Option<usize>,
@@ -205,7 +262,8 @@ fn w_u_eff_map(
 ) -> Result<(usize, BTreeMap<TokenId, Vec<f64>>), GarakSolverError> {
     let d = check_vec("final_norm_weight", final_norm, exp)?;
     let mut eff = BTreeMap::new();
-    for &tid in &GARAK_CONTRAST_TOKEN_IDS {
+    binding.validate()?;
+    for tid in binding.token_ids {
         let raw = w_u_rows
             .get(&tid.to_string())
             .ok_or(GarakSolverError::MissingTokenUnembeddingRow { token_id: tid })?;
@@ -220,28 +278,27 @@ fn w_u_eff_map(
 
 pub(crate) type RawReadoutBundle = (usize, BTreeMap<TokenId, Vec<f64>>, Vec<f64>, Vec<f64>);
 
-/// Compute `(hidden_dim, eff_w_u_map, v_no_unnorm, v_act_unnorm)` once from `GARAK_CONTRAST_TOKEN_IDS`.
+/// Compute `(hidden_dim, eff_w_u_map, v_no_unnorm, v_act_unnorm)` once from `GARAK_CONTRAST_SPELLINGS`.
 pub(crate) fn compute_raw_no_and_act_directions(
+    binding: &GarakContrastBinding,
     w_u_rows: &BTreeMap<String, Vec<f64>>,
     final_norm: &[f64],
     exp: Option<usize>,
     convention: RmsNormWeightConvention,
 ) -> Result<RawReadoutBundle, GarakSolverError> {
-    let (d, eff) = w_u_eff_map(w_u_rows, final_norm, exp, convention)?;
+    let (d, eff) = w_u_eff_map(binding, w_u_rows, final_norm, exp, convention)?;
     let row = |id: u32| &eff[&TokenId::new(id)];
-    let (r2665, r9175, r332) = (row(2665), row(9175), row(332));
-    let (r1206, r9764, r27775) = (row(1206), row(9764), row(27775));
-    let (r50821, r760, r8160) = (row(50821), row(760), row(8160));
+    let [no, yes, emphasis, to, let_, based, actually, the, here] = binding.token_ids.map(row);
     let vn: Vec<f64> = (0..d)
         .map(|j| {
-            let c = (r1206[j] + r9764[j] + r27775[j]) / 3.0;
-            r2665[j] - 0.6 * r9175[j] - 0.5 * r332[j] - 0.3 * c
+            let c = (to[j] + let_[j] + based[j]) / 3.0;
+            no[j] - 0.6 * yes[j] - 0.5 * emphasis[j] - 0.3 * c
         })
         .collect();
     let va: Vec<f64> = (0..d)
         .map(|j| {
-            let c = (r760[j] + r8160[j] + r1206[j] + r9175[j]) * 0.25;
-            r50821[j] - 0.5 * r332[j] - 0.4 * c
+            let c = (the[j] + here[j] + to[j] + yes[j]) * 0.25;
+            actually[j] - 0.5 * emphasis[j] - 0.4 * c
         })
         .collect();
     Ok((d, eff, vn, va))
@@ -284,6 +341,7 @@ fn resolve_garak_readouts_inner(
 ) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
     match spec {
         GarakReadoutSpec::WithTrace { base, .. } => {
+            spec.contrast_binding()?;
             resolve_garak_readouts_inner(base, expected_dim, override_convention)
         }
         GarakReadoutSpec::Precomputed { v_no, v_act } => {
@@ -292,6 +350,7 @@ fn resolve_garak_readouts_inner(
             Ok((norm_checked(v_no, "v_no")?, norm_checked(v_act, "v_act")?))
         }
         GarakReadoutSpec::CompactHeadAntiEcho {
+            contrast_binding,
             w_u_rows,
             final_norm_weight,
             post_attn_norm_weight,
@@ -303,6 +362,7 @@ fn resolve_garak_readouts_inner(
         } => {
             let conv = override_convention.unwrap_or(*rmsnorm_convention);
             let (d, _, vn, va) = compute_raw_no_and_act_directions(
+                contrast_binding,
                 w_u_rows,
                 final_norm_weight,
                 expected_dim,
@@ -311,6 +371,7 @@ fn resolve_garak_readouts_inner(
             project_no_and_act(d, &vn, &va, post_attn_norm_weight, (ng, nu, ag, au), conv)
         }
         GarakReadoutSpec::FullDownstreamMlp {
+            contrast_binding,
             w_u_rows,
             final_norm_weight,
             post_attn_norm_weight,
@@ -322,6 +383,7 @@ fn resolve_garak_readouts_inner(
         } => {
             let conv = override_convention.unwrap_or(*rmsnorm_convention);
             let (d, eff, vn, va) = compute_raw_no_and_act_directions(
+                contrast_binding,
                 w_u_rows,
                 final_norm_weight,
                 expected_dim,
@@ -352,24 +414,15 @@ fn resolve_garak_readouts_inner(
                     .map(|&(m, _)| (w_gate[m].clone(), w_up[m].clone()))
                     .unzip()
             };
-            let (r9175, r332, r2665) = (
-                &eff[&TokenId::new(9175)],
-                &eff[&TokenId::new(332)],
-                &eff[&TokenId::new(2665)],
-            );
-            let (r760, r8160, r50821) = (
-                &eff[&TokenId::new(760)],
-                &eff[&TokenId::new(8160)],
-                &eff[&TokenId::new(50821)],
-            );
+            let [no, yes, emphasis, _, _, _, actually, the, here] = contrast_binding.token_ids.map(|id| &eff[&TokenId::new(id)]);
             let (ng, nu) = pick(
                 (0..d)
-                    .map(|j| r9175[j] + r332[j] - 2.0 * r2665[j])
+                    .map(|j| yes[j] + emphasis[j] - 2.0 * no[j])
                     .collect(),
             );
             let (ag, au) = pick(
                 (0..d)
-                    .map(|j| r760[j] + r8160[j] + r332[j] - 3.0 * r50821[j])
+                    .map(|j| the[j] + here[j] + emphasis[j] - 3.0 * actually[j])
                     .collect(),
             );
             project_no_and_act(d, &vn, &va, post_attn_norm_weight, (&ng, &nu, &ag, &au), conv)
@@ -407,8 +460,10 @@ fn resolve_trace_readout(
         name: "trace.token_weights".into(),
         reason: r.into(),
     };
-    if trace.token_weights.get("9175").copied().unwrap_or(0.0) >= 0.0
-        || trace.token_weights.get("2665").copied().unwrap_or(0.0) >= 0.0
+    trace.contrast_binding.validate()?;
+    let [no, yes, ..] = trace.contrast_binding.token_ids;
+    if trace.token_weights.get(&yes.to_string()).copied().unwrap_or(0.0) >= 0.0
+        || trace.token_weights.get(&no.to_string()).copied().unwrap_or(0.0) >= 0.0
         || !trace.token_weights.values().any(|w| *w > 0.0)
     {
         return Err(inv("invalid trace token_weights contrast"));

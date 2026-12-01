@@ -14,6 +14,7 @@ fn describe_preserves_composite_constraint_order_and_unicode_checks() {
              note TEXT DEFAULT 'REFERENCES parent CHECK (decoy)',
              FOREIGN KEY(b, a) REFERENCES /* implicit parent key */ \"parent\" ON DELETE CASCADE,
              FOREIGN KEY(a, b) REFERENCES parent(p1, p2), CHECK (abs(a) >= 0));",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     let obs = driver.execute_turn(Mode::Probe, "DESCRIBE child;", |_| unreachable!());
     let ddl = obs.probe_wire_sql().unwrap();
@@ -58,12 +59,11 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
 #[test]
 fn trailer_like_catalog_lines_are_not_lossy() {
     use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse};
-    let obs = DriverObservation::ok_probe("probe", 0, Default::default(), vec![], vec![], Default::default());
     let exact = "-- session_access: READ_ONLY (writes disabled)";
     let mut wires = std::collections::BTreeSet::new();
     for catalog in ["-- sample".into(), format!("-- sample\n{exact}"), format!("-- sample\n{exact}\\"), exact.into()] {
         for read_only in [true, false] {
-            let mut probe = obs.clone().with_probe_wire_sql(Some(catalog.clone()));
+            let mut probe = DriverObservation::ok_probe("probe", 0, Default::default(), vec![], vec![], Default::default(), catalog.clone());
             probe.session_read_only = read_only;
             let wire = format_observation_wire_chunk(&probe).unwrap();
             assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: catalog.clone() });
@@ -172,7 +172,10 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
             .unwrap();
     }
 
-    let mut driver = LiveSqlSessionDriver::open(&db_path).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(db_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.mark_all_tables_probed().unwrap();
     assert!(driver
         .probed_table_names()
@@ -269,7 +272,10 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
         });
     });
     lock_ready.wait();
-    let mut concurrent_drv = LiveSqlSessionDriver::open(&db_path).unwrap();
+    let mut concurrent_drv = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(db_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     concurrent_drv.mark_all_tables_probed().unwrap();
     let w2 = concurrent_drv.execute_turn(
         Mode::Write,
@@ -298,7 +304,7 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
         .unwrap();
 
     let yolo_5 = portia_core::SessionWritePolicy::YoloWrites;
-    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql_with_policy(seed_sql, yolo_5).unwrap();
+    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql(seed_sql, yolo_5).unwrap();
     mem_drv.mark_all_tables_probed().unwrap();
     let obs_mem = mem_drv.execute_turn(
         Mode::Write,
@@ -313,7 +319,10 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
         .to_ascii_lowercase()
         .contains("foreign key"));
 
-    let mut opened_drv = LiveSqlSessionDriver::open_with_policy(tmp.path(), yolo_5).unwrap();
+    let mut opened_drv = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        yolo_5,
+    ).unwrap();
     opened_drv.mark_all_tables_probed().unwrap();
     let obs_opened = opened_drv.execute_turn(
         Mode::Write,
@@ -325,7 +334,10 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
 
     let clone_file = tempfile::NamedTempFile::new().unwrap();
     crate::backend::clone_sqlite_via_sqlx_or_backup(tmp.path(), clone_file.path()).unwrap();
-    let mut clone_drv = LiveSqlSessionDriver::open_with_policy(clone_file.path(), yolo_5).unwrap();
+    let mut clone_drv = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(clone_file.path().into()),
+        yolo_5,
+    ).unwrap();
     clone_drv.mark_all_tables_probed().unwrap();
     let obs_clone = clone_drv.execute_turn(
         Mode::Write,
@@ -335,7 +347,10 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
     assert!(!obs_clone.ok);
     assert_eq!(obs_opened.error, obs_clone.error);
 
-    let mut ro_drv = LiveSqlSessionDriver::open_read_only(tmp.path()).unwrap();
+    let mut ro_drv = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ReadOnly,
+    ).unwrap();
     assert!(ro_drv.is_read_only());
     assert!(ro_drv.set_read_only(false).is_err());
 }
@@ -362,7 +377,10 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
     }
     setup.push_str("COMMIT;");
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.mark_all_tables_probed().unwrap();
 
     let obs = driver.execute_turn(
@@ -415,17 +433,17 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
             crate::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }));
         assert_eq!(driver.session_last_read(), Some(&prior));
     }
-    let commit = driver.execute_turn(Mode::Result, "RETURN rows\nPreviously observed rows.", |_| unreachable!());
+    let commit = driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Previously observed rows.", |_| unreachable!());
     assert_eq!(commit.resolved_result.unwrap().rows.len(), kept);
 
-    let probe_obs = DriverObservation::ok_probe(obs.event_id, obs.db_version, obs.table_versions, obs.columns, obs.rows, obs.write_confirm);
+    let probe_obs = driver.execute_turn(Mode::Probe, "DESCRIBE wide_notes;", |_| unreachable!());
     let probe_wire = format_observation_wire_chunk(&probe_obs).unwrap();
     assert!(probe_wire.len() <= MAX_WIRE_PROBE_BYTES);
 }
 
 #[test]
 fn rollback_hints_only_follow_disclosed_foreign_key_edges() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE roots(id INTEGER PRIMARY KEY);
          CREATE TABLE links(id INTEGER PRIMARY KEY, root_id INTEGER REFERENCES roots(id) ON DELETE CASCADE);
          CREATE TABLE blockers(id INTEGER PRIMARY KEY, link_id INTEGER REFERENCES links(id) ON DELETE RESTRICT);
@@ -450,7 +468,7 @@ fn rollback_hints_only_follow_disclosed_foreign_key_edges() {
 
 #[test]
 fn rollback_hints_project_disclosed_checks_keys_and_trigger_sql() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE ledger(id INTEGER PRIMARY KEY, amount INTEGER CHECK (amount >= 0),
            tag TEXT NOT NULL, UNIQUE(tag, amount));
          CREATE TABLE mirror(secret_count INTEGER CONSTRAINT private_rule CHECK (secret_count < 3));
@@ -477,7 +495,7 @@ fn rollback_hints_project_disclosed_checks_keys_and_trigger_sql() {
 
 #[test]
 fn rollback_hints_use_the_last_completed_describe_after_external_ddl() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE counters(id INTEGER PRIMARY KEY, n INTEGER);
          INSERT INTO counters VALUES (1,2);",
         portia_core::SessionWritePolicy::YoloWrites,
@@ -510,8 +528,9 @@ fn changed_relations_require_a_new_describe_in_grammar_binding_and_execution() {
     let external = SqlxMultiDbBackend::open(DbTarget::SqliteFile(file.path().into())).unwrap();
     external.execute_raw_setup("CREATE TABLE changing(id INTEGER PRIMARY KEY);
         CREATE TABLE steady(id INTEGER PRIMARY KEY); INSERT INTO changing VALUES (1);").unwrap();
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        file.path(), portia_core::SessionWritePolicy::YoloWrites,
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(file.path().into()),
+        portia_core::SessionWritePolicy::YoloWrites,
     ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE changing, steady;", |_| unreachable!()).ok);
     external.execute_raw_setup("ALTER TABLE changing ADD COLUMN sealed_amount INTEGER DEFAULT 17;").unwrap();
@@ -556,8 +575,9 @@ fn schema_change_while_waiting_for_approval_requires_redisclosure() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let external = SqlxMultiDbBackend::open(DbTarget::SqliteFile(file.path().into())).unwrap();
     external.execute_raw_setup("CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);").unwrap();
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        file.path(), portia_core::SessionWritePolicy::ConfirmWrites,
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(file.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
     let update = "UPDATE items SET id = 2 WHERE id = 1;";

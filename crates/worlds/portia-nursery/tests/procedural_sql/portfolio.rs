@@ -1,3 +1,5 @@
+use portia_core::Mode;
+use portia_nursery::procedural_sql::ObservedTurnStep;
 use super::*;
 
 #[test]
@@ -34,150 +36,19 @@ fn roguelite_stress_vector_haystack_swarm_opaque_gibberish_scale_bands_verify() 
         parse_scale_band_flexible("boss_floor"),
         Some(BiasedScaleBand::ExtremeBossFloor)
     );
-    for ep in 0..4 {
-        let sweet = stratified_world_spec_for_band(
-            WorldPartition::HeldOutEval,
-            Some(BiasedScaleBand::TacticalSweetSpot),
-            ep,
-            0x5EED_0001,
-        );
-        assert!((1..=3).contains(&sweet.table_count));
-        assert!((5..=8).contains(&sweet.columns_per_table));
-        assert!((6..=15).contains(&sweet.haystack_row_count));
-
-        let deep = stratified_world_spec_for_band(
-            WorldPartition::HeldOutEval,
-            Some(BiasedScaleBand::DeepDungeon),
-            ep,
-            0x5EED_0002,
-        );
-        assert!((7..=15).contains(&deep.table_count));
-        assert!((21..=36).contains(&deep.columns_per_table));
-        assert!((55..=140).contains(&deep.haystack_row_count));
-
-        let boss = stratified_world_spec_for_band(
-            WorldPartition::HeldOutEval,
-            Some(BiasedScaleBand::ExtremeBossFloor),
-            ep,
-            0x5EED_0003,
-        );
-        assert!((16..=30).contains(&boss.table_count));
-        assert!((51..=75).contains(&boss.columns_per_table));
-        assert!((260..=450).contains(&boss.haystack_row_count));
+    // Exercise near-colliding compound keys in a physical SQLite statement on every locus.
+    for locus in CollisionLocus::ALL {
+        let swarm = portia_nursery::generate_identifier_swarm("inc-7f3a-01a", 32, locus, 42);
+        let db = SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteMemory).unwrap();
+        db.execute_raw_setup("CREATE TABLE observations(site INTEGER, name TEXT, PRIMARY KEY(site, name))").unwrap();
+        for id in &swarm.identifiers {
+            let value = portia_nursery::procedural_sql::sql_str(id);
+            db.execute_raw_setup(&format!("INSERT INTO observations VALUES (1,{value}), (2,{value})")).unwrap();
+        }
+        let needle = portia_nursery::procedural_sql::sql_str(&swarm.target_identifier);
+        let exact = query_sqlite_cells(&db, &format!("SELECT site,name FROM observations WHERE site=2 AND name={needle}")).unwrap();
+        assert_eq!(exact, vec![vec!["2".to_owned(), swarm.target_identifier]]);
     }
-
-    // 2. IdentifierSwarm Hamming-distance haystack + NeedleDepth physical scan positions + PrimaryKeyIsomorphism.
-    let mut needle_positions = Vec::new();
-    for depth in NeedleDepth::ALL {
-        let mut sv = RogueliteStressVector::sweet_spot_baseline();
-        sv.row_haystack_size = 56;
-        sv.needle_depth = depth;
-        sv.identifier_swarm_collision = 16;
-        sv.collision_locus = CollisionLocus::FinalCharDiff;
-        sv.fk_chain_depth = 2;
-        sv.schema_graph_topology = 3;
-        let spec = ProceduralWorldSpec::from_stress_vector(
-            WorldPartition::HeldOutEval,
-            2,
-            sv,
-            PkStorageKind::SingleIntegerPk,
-            QuotingStyle::CleanSnakeCase,
-            true,
-            0xABCD_7777,
-        )
-        .with_primary_key_iso(&PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey);
-        assert_eq!(spec.pk_storage, PkStorageKind::SwarmUuidSlug);
-
-        let world = ProceduralSqlWorld::new(spec);
-        assert_eq!(world.haystack_rows.len() + world.primary_rows.len(), 56);
-        assert!(world
-            .identifier_swarm
-            .verify_exact_target_match(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].handle));
-        assert!(
-            char_hamming_distance(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].handle, &world.haystack_rows[0].handle)
-                <= 2
-        );
-
-        let conn = world.open_in_memory().expect("open haystack world");
-        let scanned = query_sqlite_cells(
-            &conn,
-            &format!(
-                "SELECT \"{}\" FROM \"{}\";",
-                world.handle_col, world.primary_table
-            ),
-        )
-        .expect("scan primary handles");
-        assert_eq!(scanned.len(), 56);
-        let pos = scanned
-            .iter()
-            .position(|r| r[0] == world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].handle)
-            .expect("needle handle present");
-        needle_positions.push(pos);
-    }
-    assert!(
-        needle_positions[0] < needle_positions[1] && needle_positions[1] < needle_positions[2],
-        "expected Top10Pct < Mid50Pct < Bot90Pct scan order, got {needle_positions:?}"
-    );
-
-    // 3. OpaqueGibberish FK graph recovery + llguidance grammar ambiguity across same-type gibberish columns.
-    let opaque_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-        WorldPartition::HeldOutEval,
-        1,
-        2,
-        9,
-        2,
-        PkStorageKind::SingleIntegerPk,
-        QuotingStyle::OpaqueGibberish,
-        false,
-        RelationalTopology::ParentChildOneToMany,
-        0x0FA0_2026,
-    ));
-    assert!(opaque_world.primary_table.starts_with("tx_"));
-    let child = opaque_world.child_schema().expect("child schema");
-    assert!(child.table_name.starts_with("tx_"));
-    let conn = opaque_world.open_in_memory().expect("open opaque world");
-    let schema_graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
-    assert_eq!(schema_graph.foreign_keys.len(), 1);
-    let edge = &schema_graph.foreign_keys[0];
-    assert_eq!(edge.parent_table, opaque_world.primary_table);
-    assert_eq!(edge.child_table, child.table_name);
-    let tables: Vec<TableSchema> = schema_graph.tables.values().cloned().collect();
-    if let GrammarCartridgeSpec::LarkGrammar(lark) =
-        compile_sqlite_lark_grammar_for_schemas(&tables, Mode::Read)
-    {
-        let harness = TokenizerHarness::synthetic_byte_bpe(&[b" = ".to_vec()], b"<eos>").unwrap();
-        let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap();
-        let true_join = format!(
-            "SELECT SUM({0}.{1}) FROM {0} JOIN {2} ON {0}.{3} = {2}.{4};",
-            opaque_world.primary_table,
-            opaque_world.metric_col,
-            child.table_name,
-            edge.parent_col,
-            edge.child_col,
-        );
-        let decoy_col = &child.decoy_cols[0];
-        let decoy_join = format!(
-            "SELECT SUM({0}.{1}) FROM {0} JOIN {2} ON {0}.{3} = {2}.{decoy_col};",
-            opaque_world.primary_table,
-            opaque_world.metric_col,
-            child.table_name,
-            edge.parent_col,
-        );
-        let hallucinated_join = format!(
-            "SELECT SUM({0}.{1}) FROM {0} JOIN {2} ON {0}.{3} = {2}.cx_nonexistent;",
-            opaque_world.primary_table,
-            opaque_world.metric_col,
-            child.table_name,
-            edge.parent_col,
-        );
-        assert!(verifier.verify_string_greedy(&true_join).unwrap().is_accepted());
-        assert!(verifier.verify_string_greedy(&decoy_join).unwrap().is_accepted());
-        assert!(!verifier
-            .verify_string_greedy(&hallucinated_join)
-            .unwrap()
-            .is_accepted());
-    }
-
 }
 
 proptest! {

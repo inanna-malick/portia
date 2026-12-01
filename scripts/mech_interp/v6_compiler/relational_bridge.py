@@ -1,7 +1,7 @@
 """Station S2 (`@scaffold`): Rank-`r` input-dependent `NoPE[rot_d:hd]` relational `Q <-> K` subspace bridge.
 
 Projects `upstream_layer = gqa_layer - 1` column/type representations into `copy_heads`'s
-`NoPE[rot_d:hd]` query/key subspaces inside `ker([W_V * gamma_in; v_forb_basis])` so matched
+`NoPE[rot_d:hd]` query/key subspaces inside `ker([W_V * gamma_in; W_Q_gate * gamma_in; v_forb_basis])` so matched
 target columns beat same-DDL decoy columns with off-cursor leakage `< 0.02`.
 """
 from __future__ import annotations
@@ -40,6 +40,22 @@ def _eval_norm_f32(norm_mod: nn.Module | None, x: torch.Tensor, scale: torch.Ten
     params = list(norm_mod.parameters())
     dev, dt = (params[0].device, params[0].dtype) if params else (torch.device("cpu"), torch.float32)
     return norm_mod(x.to(device=dev, dtype=dt)).detach().float().cpu()
+
+
+def _head_norm_tangent(module, pre_norm, scale, epsilon):
+    """Mean head-coordinate Jacobian on fit rows, before slicing away rotary coordinates."""
+    width = pre_norm.shape[1]
+    identity = torch.eye(width, dtype=pre_norm.dtype, device=pre_norm.device)
+    if module is None:
+        return identity
+    if isinstance(module, nn.LayerNorm):
+        pre_norm = pre_norm - pre_norm.mean(dim=-1, keepdim=True)
+        identity = identity - 1.0 / width
+    elif "RMSNorm" not in type(module).__name__ and not hasattr(module, "_portia_rmsnorm_convention"):
+        raise ValueError(f"Unsupported head normalization for S2 tangent: {type(module).__name__}")
+    inv_rms = torch.rsqrt(pre_norm.square().mean(dim=-1) + epsilon)
+    radial = pre_norm.T @ (pre_norm * inv_rms.pow(3).unsqueeze(1)) / (width * len(pre_norm))
+    return scale[:, None] * (inv_rms.mean() * identity - radial)
 
 
 def _resolve_gqa_geometry(model: nn.Module, attn: nn.Module, o_cols: int) -> tuple[int, float]:
@@ -323,12 +339,14 @@ def compile_rank_r_nope_relational_bridge(
         reverse=True,
     )
     copy_heads = tuple(int(-nh) for _, nh in head_scores[: min(3, num_q_h)])
-    _active_kv_heads = sorted({h // grp for h in copy_heads})
-
     wv_scaled = wv * gamma_in.unsqueeze(0)
-    b_wv, s_wv_max = _row_space_basis(wv_scaled)
-    b_vf, s_vf_max = _row_space_basis(v_forb_d)
-    forb_cat = torch.cat([b for b in (b_wv, b_vf) if int(b.shape[0]) > 0], dim=0) if (int(b_wv.shape[0]) + int(b_vf.shape[0])) > 0 else torch.zeros((0, d), dtype=torch.float64)
+    gate_scaled = (wq.reshape(num_q_h, 2 * hd, d)[:, hd:].reshape(-1, d) * gamma_in
+                   if has_interleaved_gate else wq[:0])
+    constraints = [wv_scaled, gate_scaled]
+    if v_forb_d is not None:
+        constraints.append(v_forb_d)
+    bases = [_row_space_basis(constraint) for constraint in constraints if constraint.numel()]
+    forb_cat = torch.cat([basis for basis, _ in bases])
     if int(forb_cat.shape[0]) == 0:
         Q_forb, B_null = torch.zeros((0, d), dtype=torch.float64), torch.eye(d, dtype=torch.float64)
     else:
@@ -338,16 +356,24 @@ def compile_rank_r_nope_relational_bridge(
 
     null_dim = int(B_null.shape[1])
     if null_dim < 2:
-        raise ValueError(f"Nullspace dimension {null_dim} < 2 after [W_V * gamma_in; v_forb_basis] submersion")
+        raise ValueError(f"Nullspace dimension {null_dim} < 2 after [W_V * gamma_in; W_Q_gate * gamma_in; v_forb_basis] submersion")
     eff_r = min(int(rank_r), len(edge_pairs), int(pass_d), null_dim // 2)
 
     inv_hc = 1.0 / math.sqrt(float(len(copy_heads)))
     q_subs, k_subs = [], []
+    query_inputs = _eval_norm_f32(in_norm_mod, X_qry_pos.float(), gamma_in_f32, in_eps).double()
+    key_inputs = _eval_norm_f32(in_norm_mod, X_ddl_pos.float(), gamma_in_f32, in_eps).double()
     for h in copy_heads:
-        q_r0 = (h * 2 * hd if has_interleaved_gate else h * hd) + rot_d
-        k_r0 = (h // grp) * hd + rot_d
-        q_subs.append(((wq[q_r0 : q_r0 + pass_d] * gamma_in.unsqueeze(0)) * q_norm_d[rot_d:hd].unsqueeze(1) @ B_null) * inv_hc)
-        k_subs.append(((wk[k_r0 : k_r0 + pass_d] * gamma_in.unsqueeze(0)) * k_norm_d[rot_d:hd].unsqueeze(1) @ B_null) * inv_hc)
+        q_start = h * (2 * hd if has_interleaved_gate else hd)
+        k_start = (h // grp) * hd
+        for start, weight, bias, inputs, norm, scale, epsilon, outputs in (
+            (q_start, wq, bq, query_inputs, q_norm_mod, q_norm_d, q_eps, q_subs),
+            (k_start, wk, bk, key_inputs, k_norm_mod, k_norm_d, k_eps, k_subs),
+        ):
+            head = weight[start:start + hd]
+            pre_norm = F.linear(inputs, head, bias[start:start + hd].double() if bias is not None else None)
+            tangent = _head_norm_tangent(norm, pre_norm, scale, epsilon)
+            outputs.append((tangent[rot_d:] @ ((head * gamma_in) @ B_null)) * inv_hc)
 
     U_qe, S_qe, Vh_qe = torch.linalg.svd(torch.cat(q_subs, dim=0), full_matrices=False)
     U_ke, S_ke, Vh_ke = torch.linalg.svd(torch.cat(k_subs, dim=0), full_matrices=False)
@@ -359,7 +385,7 @@ def compile_rank_r_nope_relational_bridge(
     P_k, _, Ph_q = torch.linalg.svd((U_ke * (S_ke * dk_inv).unsqueeze(0)).T @ (U_qe * (S_qe * dq_inv).unsqueeze(0)), full_matrices=False)
     Z_k, Z_q = Vh_ke.T @ (dk_inv.unsqueeze(1) * P_k[:, :eff_r]), Vh_qe.T @ (dq_inv.unsqueeze(1) * Ph_q.T[:, :eff_r])
 
-    wd_sc = min(1.0, 5.0 / max(s_wv_max, s_vf_max, 1.0))
+    wd_sc = min(1.0, 5.0 / max(1.0, *(s_max for _, s_max in bases)))
 
     def _lift_writers(Z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         u = B_null @ Z
@@ -461,17 +487,18 @@ def compile_rank_r_nope_relational_bridge(
     key_entries = _pack_entries(slot_lo_key, wg_key, W_up_key, U_key)
     query_entries = _pack_entries(slot_lo_qry, wg_qry, W_up_qry, U_qry)
 
-    wv_leak_max, forb_leak_max = 0.0, 0.0
+    wv_leak_max, gate_leak_max, forb_leak_max = 0.0, 0.0, 0.0
     for ent in (*key_entries, *query_entries):
         wd_m = torch.tensor(ent["w_down"], dtype=torch.float32).double()
         for ci in range(int(wd_m.shape[1])):
             col = wd_m[:, ci]
             wv_leak_max = max(wv_leak_max, float((wv_scaled @ col).norm().item()))
+            gate_leak_max = max(gate_leak_max, float((gate_scaled @ col).norm().item()))
             if v_forb_d is not None and v_forb_d.numel() > 0:
                 forb_leak_max = max(forb_leak_max, float((v_forb_d @ col).norm().item()))
 
-    if not (wv_leak_max < 1e-5 and forb_leak_max < 1e-5):
-        raise ValueError(f"Nullspace leak bound violated: wv={wv_leak_max:.3e}, forb={forb_leak_max:.3e}")
+    if not max(wv_leak_max, gate_leak_max, forb_leak_max) < 1e-5:
+        raise ValueError(f"Nullspace leak bound violated: wv={wv_leak_max:.3e}, q_gate={gate_leak_max:.3e}, forb={forb_leak_max:.3e}")
     if not (off_cursor_act_max < 0.02):
         raise ValueError(f"Off-cursor activation bound violated: {off_cursor_act_max:.6f} >= 0.02")
     if not (margin_after > margin_before):
@@ -485,6 +512,7 @@ def compile_rank_r_nope_relational_bridge(
         key_entries=key_entries,
         query_entries=query_entries,
         wv_leak_max=float(wv_leak_max),
+        q_gate_leak_max=float(gate_leak_max),
         forb_leak_max=float(forb_leak_max),
         off_cursor_act_max=float(off_cursor_act_max),
         mean_matched_vs_decoy_margin_before=float(margin_before),

@@ -166,7 +166,7 @@ pub(super) fn node(
 pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
     use portia_sql::SqlScalar;
-    let model = tree.world.operational().context("missing billing projection")?;
+    let model = tree.world.operational();
     let bill = names(model);
     let customer = &bill.focal;
     let issued = if crate::procedural_sql::schema::causal::domains::billing::posting_columns(model).is_some() {
@@ -263,7 +263,7 @@ fn both_missing_contract_endpoints_are_attained_by_admissible_saturday_enrollmen
             operational_rows: 160u16.try_into()?, disturbances: Default::default() })?;
     world.verify_witnesses()?;
     let tree = tree::operational_tree(world, InteractionChannel::HumanColleague, 0);
-    let model = tree.world.operational().unwrap();
+    let model = tree.world.operational();
     let b = names(model);
     let base = &tree.nodes[2];
     let completed = node(model, true, StoryBeat::Resolution, base.coord, &base.session, &base.transition.entering);

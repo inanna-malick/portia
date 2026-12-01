@@ -296,7 +296,7 @@ def reconstruct_payload_bpe_divergence_spans(
     lcp_text = tokenizer.decode(obs_ids[:lcp_len]) if lcp_len > 0 else ""
 
     base_rec = _pkg.reconstruct_node_lineage_spans(episode, node_id, stop_before_turn=chosen_turn_idx)
-    wire_style = str(base_rec.get("wire_style") or "pre_think_with_plan")
+    wire_style = base_rec["wire_style"]
     open_tag, _ = _pkg.MODE_ROUTE_TAGS[canon_mode]
     if wire_style == "post_think_direct":
         # `base_rec["spans"]` ends with `[current:think, mode_fork_cursor]`:

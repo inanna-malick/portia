@@ -6,7 +6,7 @@ mod boundary;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub use boundary::{BoundaryEndpoint, BoundaryGrade, BoundaryShrinkSource, MinimalBoundaryTwin};
+pub use boundary::{BoundaryEndpoint, BoundaryGrade, BoundaryShrinkSource, BoundaryTwinFor, MinimalBoundaryTwin};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

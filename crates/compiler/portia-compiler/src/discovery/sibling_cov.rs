@@ -296,7 +296,7 @@ fn extract_midpoint_pair(
     Ok(Some((pair.world_weight, mid)))
 }
 
-fn build_weighted_centered_rows(
+pub(crate) fn build_weighted_centered_rows(
     weighted_midpoints: &[(f64, Vec<f64>)],
     hidden_dim: usize,
     total_weight: f64,

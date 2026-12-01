@@ -192,9 +192,9 @@ impl SidecarRows<'_> {
 }
 
 impl<'a> SidecarRows<'a> {
-    fn row(self, index: usize) -> CaptureRow<'a> {
+    fn row(self, index: usize) -> Result<CaptureRow<'a>, V2CompilerError> {
         match self {
-            Self::Geometry(rows) => CaptureRow::from(rows[index].as_slice()),
+            Self::Geometry(rows) => Ok(CaptureRow::from(rows[index].as_slice())),
             Self::Capture(rows) => rows.row(index),
             Self::Selected { rows, indices } => rows.row(indices[index]),
         }
@@ -226,7 +226,7 @@ pub fn write_f64_sidecar_views(
     let mut byte_cursor: usize = 0;
 
     for (name, &rows) in matrices {
-        let ncols = if rows.len() > 0 { rows.row(0).len() } else { 0 };
+        let ncols = if rows.len() > 0 { rows.row(0)?.len() } else { 0 };
         if ncols == 0 {
             return Err(wire_err(format!(
                 "cannot write empty matrix `{name}` to {}",
@@ -234,7 +234,7 @@ pub fn write_f64_sidecar_views(
             )));
         }
         for r_idx in 0..rows.len() {
-            let r = rows.row(r_idx);
+            let r = rows.row(r_idx)?;
             if r.len() != ncols {
                 return Err(wire_err(format!(
                     "ragged row {r_idx} in `{name}`: expected {ncols}, got {}",
@@ -289,7 +289,7 @@ pub fn write_f64_sidecar_views(
 
     for &rows in matrices.values() {
         for i in 0..rows.len() {
-            for &v in rows.row(i).iter() {
+            for &v in rows.row(i)?.iter() {
                 writer
                     .write_all(&canonicalize_zero_f64(v).to_le_bytes())
                     .map_err(|e| {

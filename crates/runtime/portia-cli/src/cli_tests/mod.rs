@@ -162,7 +162,7 @@ pub(super) fn make_test_session_event(
             let wc = portia_core::WriteConfirmState::Ready;
             match mode {
                 Mode::Probe => {
-                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), wc)
+                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), wc, "-- (0 tables)".into())
                         .with_rows_affected(rows_affected)
                 }
                 Mode::Read => DriverObservation::ok_read(
@@ -183,7 +183,7 @@ pub(super) fn make_test_session_event(
                     wc,
                     portia_sql::WriteCommitReceipt {
                         op: None, target_table: None, db_version_before: 0, db_version_after: u64::from(rows_affected > 0),
-                        rows_affected, mutated_tables: Default::default(),
+                        rows_affected, effect_coverage: Default::default(), mutated_tables: Default::default(),
                     },
                 ),
                 Mode::Ask => DriverObservation::ok_ask(

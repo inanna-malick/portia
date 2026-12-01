@@ -244,4 +244,4 @@ pub fn verify_provenance_records_compatible(
     )?)
 }
 
-pub use super::inspect::{inspect_cartridge, inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, verify_measured_worker_hello, InspectedCartridge};
+pub use super::inspect::{inspect_cartridge, inspect_runtime_provenance, verify_measured_worker_hello, InspectedCartridge};

@@ -1,5 +1,5 @@
 //! Shared `H = 0` prompt guardrails (`PromptContract`), mid-room colleague clarification specs
-//! (`ColleagueInterruptSpec`), and script-aware lexical/numeric boundary scanning
+//! and script-aware lexical/numeric boundary scanning
 //! (`SqlPromptLexemeScanner`) shared across `portia-nursery` synthesis, `oracle` blind-schema
 //! disclosure checks, and `portia-lab` prompt rewriting.
 
@@ -91,16 +91,6 @@ impl PromptContract {
             && self.forbidden_literals.is_empty()
             && self.target_cardinality == TargetCardinality::default()
     }
-}
-
-/// Colleague's hidden target-record preference on mid-room `Mode::Ask` disambiguation turns
-/// (e.g. naming the distinguishing group/tier `'steward_ops_east'` rather than a hidden PK).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColleagueInterruptSpec {
-    pub distinguisher_col: String,
-    pub preferred_value: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub candidate_distinguishers: Vec<String>,
 }
 
 /// Script-aware lexical & numeric token scanner for multilingual SQL prompts and replies.

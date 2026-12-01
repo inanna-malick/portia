@@ -33,6 +33,15 @@ pub fn verify_wire_cartridge_bisimulation(
         bail!("verify_wire_cartridge_bisimulation requires at least 1 obligation");
     }
     cartridge.verify_schema_integrity()?;
+    if !cartridge.native_slot_replacements.is_empty()
+        || !cartridge.pin_intents.is_empty()
+        || cartridge
+            .bisimulation_receipt
+            .as_ref()
+            .is_some_and(|r| !r.headwind_audits.is_empty())
+    {
+        bail!("slot-only obligations cannot authenticate headwind or recurrent effects; verify with the physical circuit captures");
+    }
     let leak_ceiling = cartridge
         .bisimulation_receipt
         .as_ref()
@@ -188,25 +197,62 @@ pub fn verify_wire_cartridge_bisimulation(
         )?
         .quantize_bf16();
 
-        if let Some(crate::cartridge_compile::input_specs::ExplicitObligationOrgan::MarginAssist { envelope, .. }) = &spec.organ {
-            let axis = normalize_unit_vec(&spec.v_target)
-                .ok_or_else(|| anyhow::anyhow!("empty margin-assist direction for {}",spec.obligation_id))?;
-            let radius = (0..pos_res.nrows()).map(|i| l2_norm(pos_res.row(i))).sum::<f64>() / pos_res.nrows() as f64;
+        if let Some(
+            crate::cartridge_compile::input_specs::ExplicitObligationOrgan::MarginAssist {
+                envelope,
+                ..
+            },
+        ) = &spec.organ
+        {
+            let axis = normalize_unit_vec(&spec.v_target).ok_or_else(|| {
+                anyhow::anyhow!("empty margin-assist direction for {}", spec.obligation_id)
+            })?;
+            let radius = (0..pos_res.nrows())
+                .map(|i| l2_norm(pos_res.row(i)))
+                .sum::<f64>()
+                / pos_res.nrows() as f64;
             let strength = radius * spec.theta_rad.tan();
-            let mut audit = envelope.audit(entry.slot_lo, &pos_pre,&neg_pre,&axis,spec.theta_rad,strength,|row| entry.eval_delta_h(row))?;
+            let mut audit = envelope.audit(
+                entry.slot_lo,
+                &pos_pre,
+                &neg_pre,
+                &axis,
+                spec.theta_rad,
+                strength,
+                |row| entry.eval_delta_h(row),
+            )?;
+            audit.bank = match mount_policy {
+                portia_core::MountPolicy::PermanentStatic => None,
+                portia_core::MountPolicy::DynamicBank(bank) => Some(portia_core::WireBankKey(bank)),
+            };
             audit.layer = layer_idx.get();
             for (co_mounted, _) in &co_mounted_configs {
-                let composed = envelope.audit(entry.slot_lo, &pos_pre,&neg_pre,&axis,spec.theta_rad,strength,|row|{
-                    let mut delta = vec![0.;d];
-                    for e in target_entries.iter().chain(co_mounted.iter()) {
-                        for (v, add) in delta.iter_mut().zip(e.eval_delta_h(row)?) { *v+=add; }
-                    }
-                    Ok(delta)
-                })?;
-                audit.max_relative_pivot_error = audit.max_relative_pivot_error.max(composed.max_relative_pivot_error);
-                audit.max_relative_release = audit.max_relative_release.max(composed.max_relative_release);
+                let composed = envelope.audit(
+                    entry.slot_lo,
+                    &pos_pre,
+                    &neg_pre,
+                    &axis,
+                    spec.theta_rad,
+                    strength,
+                    |row| {
+                        let mut delta = vec![0.; d];
+                        for e in target_entries.iter().chain(co_mounted.iter()) {
+                            for (v, add) in delta.iter_mut().zip(e.eval_delta_h(row)?) {
+                                *v += add;
+                            }
+                        }
+                        Ok(delta)
+                    },
+                )?;
+                audit.max_relative_pivot_error = audit
+                    .max_relative_pivot_error
+                    .max(composed.max_relative_pivot_error);
+                audit.max_relative_release = audit
+                    .max_relative_release
+                    .max(composed.max_relative_release);
             }
-            max_negative_swiglu_leak_l2=max_negative_swiglu_leak_l2.max(strength*audit.max_relative_release);
+            max_negative_swiglu_leak_l2 =
+                max_negative_swiglu_leak_l2.max(strength * audit.max_relative_release);
             positive_rows_checked += pos_pre.nrows();
             negative_rows_checked += neg_pre.nrows();
             margin_assists.push(audit);
@@ -340,8 +386,7 @@ pub fn verify_wire_cartridge_bisimulation(
                 let (min_gate, max_gate, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
                 if max_gate <= RAW_NEGATIVE_GATE_CEILING {
                     max_negative_gate_pre_silu = max_negative_gate_pre_silu.max(max_gate);
-                    max_negative_swiglu_leak_l2 =
-                        max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
+                    max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
                     negative_rows_checked += 1;
                 } else {
                     if min_gate < -0.15 {
@@ -374,9 +419,9 @@ pub fn verify_wire_cartridge_bisimulation(
     let bisim_prev = cartridge.bisimulation_receipt.as_ref();
     let exclusively_stance = margin_assists.len() == obligations.len();
     if exclusively_stance {
-        min_positive_gate_pre_silu=0.;
-        max_negative_gate_pre_silu=0.;
-        min_positive_chordal_cosine=0.;
+        min_positive_gate_pre_silu = 0.;
+        max_negative_gate_pre_silu = 0.;
+        min_positive_chordal_cosine = 0.;
     }
     let receipt = WireBisimulationReceipt {
         total_leaves_verified: obligations.len(),
@@ -388,12 +433,16 @@ pub fn verify_wire_cartridge_bisimulation(
         leak_ceiling,
         min_positive_chordal_cosine,
         mode_decode,
-        residual_source: if exclusively_stance {ResidualSource::PhysicalStanceAudit} else {ResidualSource::ObservedResiduals},
+        residual_source: if exclusively_stance {
+            ResidualSource::PhysicalStanceAudit
+        } else {
+            ResidualSource::ObservedResiduals
+        },
         post_bf16_forbidden_leak_rad: bisim_prev.and_then(|r| r.post_bf16_forbidden_leak_rad),
         post_bf16_forbidden_leak_tan: bisim_prev.and_then(|r| r.post_bf16_forbidden_leak_tan),
         epistemic_bridges: bisim_prev.map_or_else(Vec::new, |r| r.epistemic_bridges.clone()),
         deltanet_controls: bisim_prev.map_or_else(Vec::new, |r| r.deltanet_controls.clone()),
-        headwind_audits: bisim_prev.map_or_else(Vec::new, |r| r.headwind_audits.clone()),
+        headwind_audits: Vec::new(),
         margin_assists,
         reflex_clamps: bisim_prev.map_or_else(Vec::new, |r| r.reflex_clamps.clone()),
     };
@@ -401,7 +450,10 @@ pub fn verify_wire_cartridge_bisimulation(
     let bisimulation_holds = positive_rows_checked > 0
         && negative_rows_checked > 0
         && mode_decode.matches() == mode_decode.checked()
-        && (exclusively_stance || (min_positive_gate_pre_silu > 0.0 && min_positive_chordal_cosine > 0.0 && max_negative_gate_pre_silu <= RAW_NEGATIVE_GATE_CEILING))
+        && (exclusively_stance
+            || (min_positive_gate_pre_silu > 0.0
+                && min_positive_chordal_cosine > 0.0
+                && max_negative_gate_pre_silu <= RAW_NEGATIVE_GATE_CEILING))
         && max_negative_swiglu_leak_l2 < leak_ceiling;
 
     if !bisimulation_holds || !receipt.bisimulation_holds() {

@@ -23,6 +23,10 @@ pub enum ResultPayloadError {
     InvalidJson(String),
     #[error("{0}")]
     UnsafeSummary(&'static str),
+    #[error("expected RETURN rows or RETURN empty followed by a newline")]
+    InvalidCommitHeader,
+    #[error("expected Summary: after RETURN commit header")]
+    MissingSummaryPrefix,
     #[error("expected a flat JSON scalar")]
     NonScalarJsonValue,
     #[error("duplicate result column {column:?}")]
@@ -190,37 +194,18 @@ impl ResultPayload {
     /// or an explicit JSON `{"rows":[...],"summary":"..."}` terminal completion.
     pub fn parse_wire_commit(raw: &str) -> Result<ResultWireCommit, ResultPayloadError> {
         let trimmed = raw.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("RETURN rows") {
-            let summary_raw = rest
-                .strip_prefix('\n')
-                .or_else(|| rest.strip_prefix("\r\n"))
-                .ok_or_else(|| {
-                    ResultPayloadError::InvalidJson(
-                        "expected newline after `RETURN rows`".to_string(),
-                    )
-                })?;
-            let summary_body = summary_raw.strip_prefix("Summary: ").unwrap_or(summary_raw).trim_end();
-            validate_terminal_prose_wire_safety(summary_body)
+        if trimmed.starts_with("RETURN ") {
+            let (head, summary) = trimmed.split_once('\n')
+                .ok_or(ResultPayloadError::InvalidCommitHeader)?;
+            let summary = summary.strip_prefix("Summary: ")
+                .ok_or(ResultPayloadError::MissingSummaryPrefix)?.trim_end();
+            validate_terminal_prose_wire_safety(summary)
                 .map_err(ResultPayloadError::UnsafeSummary)?;
-            return Ok(ResultWireCommit::ReturnRows {
-                summary: summary_body.to_string(),
-            });
-        }
-        if let Some(rest) = trimmed.strip_prefix("RETURN empty") {
-            let summary_raw = rest
-                .strip_prefix('\n')
-                .or_else(|| rest.strip_prefix("\r\n"))
-                .ok_or_else(|| {
-                    ResultPayloadError::InvalidJson(
-                        "expected newline after `RETURN empty`".to_string(),
-                    )
-                })?;
-            let summary_body = summary_raw.strip_prefix("Summary: ").unwrap_or(summary_raw).trim_end();
-            validate_terminal_prose_wire_safety(summary_body)
-                .map_err(ResultPayloadError::UnsafeSummary)?;
-            return Ok(ResultWireCommit::ReturnEmpty {
-                summary: summary_body.to_string(),
-            });
+            return match head.strip_suffix('\r').unwrap_or(head) {
+                "RETURN rows" => Ok(ResultWireCommit::ReturnRows { summary: summary.to_owned() }),
+                "RETURN empty" => Ok(ResultWireCommit::ReturnEmpty { summary: summary.to_owned() }),
+                _ => Err(ResultPayloadError::InvalidCommitHeader),
+            };
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

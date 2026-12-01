@@ -473,6 +473,7 @@ class TurnBoundarySnapshotStore:
                 session_token_ids=tuple(snap.session_token_ids),
                 session_token_banks=tuple(snap.session_token_banks),
                 role_bank=str(snap.role_bank),
+                compiled_overlay_sha=snap.compiled_overlay_sha,
                 visit41_turn_history=tuple(
                     v_cpu
                     for v in snap.visit41_turn_history
@@ -513,11 +514,7 @@ class TurnBoundarySnapshotStore:
             return False
         if hasattr(cache_state, "role_bank") and str(cache_state.role_bank) != str(snap.role_bank):
             return False
-        if (
-            hasattr(cache_state, "compiled_overlay_sha")
-            and snap.compiled_overlay_sha is not None
-            and getattr(cache_state, "compiled_overlay_sha", None) != snap.compiled_overlay_sha
-        ):
+        if getattr(cache_state, "compiled_overlay_sha", None) != snap.compiled_overlay_sha:
             return False
         if hasattr(cache_state, "session_token_ids") and snap.session_token_ids:
             live_ids = getattr(cache_state, "session_token_ids", ())

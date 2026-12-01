@@ -120,6 +120,7 @@ fn garak_f64_and_f32_safetensors_sidecars_match_inline_two_stage_and_sham_c1() {
             readout: GarakReadoutSpec::Precomputed { v_no: v_no.clone(), v_act: v_act.clone() },
             max_bg_rss_leakage: 0.25, candidate_index: Some(0), active_families: None,
         },
+        capture_checkpoint: None,
         checkpoint_dir: None, w_u_top_rows: vec![wu1.clone(), wu2.clone()], downstream_mlp: Some(ds_mlp),
         deltanet_layer: None, emit_sham_c1_json: None, sham_seed: None,
     };
@@ -186,6 +187,7 @@ fn garak_f64_and_f32_safetensors_sidecars_match_inline_two_stage_and_sham_c1() {
             readout: GarakReadoutSpec::Precomputed { v_no, v_act },
             max_bg_rss_leakage: 0.25, candidate_index: Some(0), active_families: None,
         },
+        capture_checkpoint: None,
         checkpoint_dir: None, w_u_top_rows: vec![wu1, wu2], downstream_mlp: None, deltanet_layer: None, emit_sham_c1_json: None, sham_seed: None,
     };
     let out_single_inline = compile_garak_organ_recipe(&single_inline).unwrap();

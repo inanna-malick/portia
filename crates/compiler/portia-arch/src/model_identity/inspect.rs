@@ -239,22 +239,6 @@ pub fn inspect_cartridge(
     })
 }
 
-/// Legacy compatibility shim delegating to [`inspect_cartridge`] while downstream callers migrate
-/// in Wave L-1 (`Sister L1..L4` replace callers with `inspect_cartridge`).
-pub fn inspect_runtime_provenance_and_manifest(
-    model: &str,
-    cartridge: Option<&Path>,
-    options: &super::WorkerLaunchOptions,
-) -> Result<(RuntimeProvenance, Option<WireCartridgeManifestJson>)> {
-    match inspect_cartridge(model, cartridge, options)? {
-        InspectedCartridge::UnpatchedBase { provenance }
-        | InspectedCartridge::Site { provenance, .. } => Ok((provenance, None)),
-        InspectedCartridge::Layer {
-            provenance,
-            manifest,
-        } => Ok((provenance, Some(*manifest))),
-    }
-}
 
 /// Fail-closed `R2-19` verification of a worker's measured loaded-checkpoint witness (`MeasuredWorkerHello`)
 /// against expected `RuntimeProvenance` and (when local on disk) `config.json` + tokenizer digests.

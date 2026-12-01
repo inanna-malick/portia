@@ -44,6 +44,8 @@ pub const fn is_compiled_structural_payload_boundary(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OracleCaptureHarvestConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stance_probe: Option<PathBuf>,
     pub model_family: String,
     #[serde(default)]
     pub cartridge: CartridgeRequestSpec,
@@ -76,6 +78,7 @@ pub struct OracleCaptureHarvestConfig {
 impl Default for OracleCaptureHarvestConfig {
     fn default() -> Self {
         Self {
+            stance_probe: None,
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
             checkpoint_dir: None,

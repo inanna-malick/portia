@@ -42,21 +42,37 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Audience {
         };
     Audience {
         window: w.physical_pack.select(window, [
+            ["theatre_runs", "engagement_num", "production_title"],
+            ["festival_series", "program_ref", "festival_name"],
+            ["concert_residencies", "residency_code", "residency_title"],
+        ], [
             ["pilot_studies", "pilot_id", "pilot_title"],
             ["experiment_periods", "period_no", "period_caption"],
             ["evaluation_rounds", "round_ref", "round_label"],
         ]),
         totals: w.physical_pack.select(totals, [
+            ["theatre_gate_counts", "performance_day", "patrons_counted"],
+            ["festival_daybook", "festival_day", "visits_tallied"],
+            ["concert_house_counts", "concert_day", "spectators_seen"],
+        ], [
             ["pilot_daily_counts", "observed_date", "participants_seen"],
             ["experiment_reach_log", "tally_date", "daily_testers"],
             ["round_attendance", "attendance_date", "headcount_seen"],
         ]),
         register: w.physical_pack.select(register, [
+            ["theatre_subscriber_lists", "subscription_list_id", "eligible_patrons"],
+            ["festival_ticket_pools", "ticket_pool_ref", "admissions_basis"],
+            ["concert_guest_registers", "guest_register_code", "audience_criteria"],
+        ], [
             ["pilot_denominators", "population_id", "eligibility_definition"],
             ["experiment_panels", "panel_ref", "membership_basis"],
             ["round_cohorts", "cohort_id", "inclusion_rule"],
         ]),
         roster: w.physical_pack.select(roster, [
+            ["theatre_subscribers", "subscriber_num"],
+            ["festival_passholders", "passholder_ref"],
+            ["concert_invitees", "invitee_code"],
+        ], [
             ["pilot_enrollees", "participant_id"],
             ["experiment_panelists", "panelist_no"],
             ["round_volunteers", "volunteer_ref"],

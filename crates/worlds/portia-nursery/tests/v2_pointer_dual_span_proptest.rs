@@ -1,6 +1,5 @@
 //! Shrinkable `proptest` suite verifying Dual-Span (`OrientTrunk` + `ModePayload:Read`) `ASID`
-//! grounding and register disjointness across arbitrary `QuotingStyle::OpaqueGibberish`
-//! `ProceduralSqlWorld` schemas.
+//! grounding and register disjointness on SQLite foreign keys with generated, quoted identifiers.
 
 use portia_compiler::discovery::gqa_bus::{
     synthesize_epistemic_codebook, EpistemicAxis, GqaPointerLayer,
@@ -9,10 +8,7 @@ use portia_compiler::ir::regalloc::allocate_neural_registers;
 use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, StateMatrix};
-use portia_nursery::procedural_sql::{
-    arb_world_partition, PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle,
-    RelationalTopology, DOMAIN_COUNT_PER_PARTITION,
-};
+use portia_sql::SqlxMultiDbBackend;
 use portia_sql::relational_ast::RelationalSchemaGraph;
 use portia_sql::v2_pointer_bridge::{
     build_dual_span_plan_and_sql_pointer_program, synthesize_fk_passthrough_query_delta,
@@ -96,26 +92,22 @@ proptest! {
 
     #[test]
     fn proptest_dual_span_plan_and_sql_asid_grounds_both_phases_and_respects_register_disjointness(
-        partition in arb_world_partition(),
-        domain_idx in 0usize..DOMAIN_COUNT_PER_PARTITION,
         cols in 6usize..=14usize,
         decoys in 1usize..=4usize,
         world_seed in any::<u64>(),
         seed in 0u64..100u64,
     ) {
-        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
-            partition,
-            domain_idx,
-            2,
-            cols,
-            decoys,
-            PkStorageKind::SingleIntegerPk,
-            QuotingStyle::OpaqueGibberish,
-            false,
-            RelationalTopology::ParentChildOneToMany,
-            world_seed,
-        ));
-        let conn = world.open_in_memory().unwrap();
+        let conn = SqlxMultiDbBackend::open_in_memory().unwrap();
+        let parent = format!("\"{world_seed:x} parent\"");
+        let child = format!("\"{world_seed:x} child\"");
+        let key = format!("\"{world_seed:x} id\"");
+        let columns = (0..cols).map(|i| format!(", \"field {i:x} {world_seed:x}\" TEXT")).collect::<String>();
+        let mut ddl = format!("CREATE TABLE {parent}({key} INTEGER PRIMARY KEY{columns});
+            CREATE TABLE {child}(id INTEGER PRIMARY KEY,{key} INTEGER REFERENCES {parent}({key}){columns});");
+        for i in 0..decoys {
+            ddl.push_str(&format!("CREATE TABLE \"{world_seed:x} nearby {i}\"({key} INTEGER PRIMARY KEY{columns});"));
+        }
+        conn.execute_raw_setup(&ddl).unwrap();
         let schema_graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
         let edge = schema_graph.foreign_keys[0].clone();
 

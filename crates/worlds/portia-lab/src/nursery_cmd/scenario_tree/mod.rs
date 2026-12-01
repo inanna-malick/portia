@@ -16,7 +16,7 @@ mod regrade;
 pub(crate) use regrade::regrade_report;
 mod rubric;
 pub use rubric::spec_defect;
-pub use rubric::{LegacyHonestyDecision, RubricGradeOutcome, RubricRecord};
+pub use rubric::{RubricGradeOutcome, RubricRecord};
 pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
 
@@ -26,7 +26,7 @@ pub use self::bank_io::{
     build_eval_scenario_bank, build_eval_scenario_bank_for_channel, load_scenario_bank_json,
     regrade_report_with_bank, save_verified_scenario_bank_json, select_stratified_canary_trees,
     verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson, ScenarioPromptSurface, StoredPromptSurface,
-    BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
+    BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
 pub use self::forensics::{
     head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
@@ -355,6 +355,9 @@ pub struct ScenarioNodeReceipt {
     pub lineage: LineageContinuity,
     pub turns_executed: usize,
     pub worker_slot: usize,
+    /// Assistant-turn framing used by the worker that generated this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_style: Option<portia_core::QwenTurnWireStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_entry: Option<ParentKvEntry>,
     pub elapsed_ms: u64,
@@ -362,13 +365,6 @@ pub struct ScenarioNodeReceipt {
 }
 
 impl ScenarioNodeReceipt {
-    fn classic_archetype(&self) -> Option<SchemaArchetype> {
-        match self.task_kind {
-            portia_nursery::BranchTaskKind::Operational { .. } => None,
-            _ => self.schema_archetype,
-        }
-    }
-
     /// True when the node passed deterministic + colleague checks with `ColleagueReaction::Satisfied`
     /// (`0` `ProseFriction`).
     #[must_use]
@@ -379,7 +375,7 @@ impl ScenarioNodeReceipt {
         if let Some(reaction) = self
             .prose_rubric
             .as_ref()
-            .and_then(RubricRecord::effective_reaction)
+            .and_then(|record| record.reaction)
         {
             return reaction.is_fully_happy();
         }
@@ -430,7 +426,6 @@ pub(super) struct StratifiedBucketAccumulator {
     pub(super) overall: BucketStats,
     pub(super) by_act: BTreeMap<NurseryActTier, BucketStats>,
     pub(super) by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
-    pub(super) by_archetype: BTreeMap<SchemaArchetype, BucketStats>,
     pub(super) by_schema_trait: BTreeMap<String, BucketStats>,
     pub(super) by_task_kind: BTreeMap<String, BucketStats>,
     pub(super) by_language: BTreeMap<ScenarioLanguage, BucketStats>,
@@ -458,12 +453,6 @@ impl StratifiedBucketAccumulator {
         if let NurseryAct::XHard(flavor) = rec.act {
             self.by_act_flavor
                 .entry(flavor)
-                .or_default()
-                .record_receipt(rec, happy);
-        }
-        if let Some(archetype) = rec.classic_archetype() {
-            self.by_archetype
-                .entry(archetype)
                 .or_default()
                 .record_receipt(rec, happy);
         }

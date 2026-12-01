@@ -299,3 +299,125 @@ pub(in super::super) fn witness_post_write_verification(
         outcome
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_write_evidence_tracks_both_parts_of_the_key_and_rolls_back_trigger_effects() {
+        let reference = "SELECT value FROM item WHERE region='west' AND id=7";
+        let peer = "SELECT value FROM item WHERE region='east' AND id=7";
+        for (seed, operation, insufficient_read) in [
+            ("", "INSERT INTO item VALUES('west',7,36)", "SELECT id FROM item WHERE region='west' AND id=7"),
+            ("INSERT INTO item VALUES('west',7,19);", "UPDATE item SET value=36 WHERE region='west' AND id=7", "SELECT id FROM item WHERE region='west' AND id=7"),
+            ("INSERT INTO item VALUES('west',7,19);", "DELETE FROM item WHERE region='west' AND id=7", "SELECT COUNT(*) FROM item"),
+        ] {
+            let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+            db.execute_raw_setup(
+                "CREATE TABLE item(region TEXT NOT NULL,id INTEGER NOT NULL,value INTEGER NOT NULL, PRIMARY KEY(region,id)) WITHOUT ROWID;
+                 CREATE TABLE audit(n INTEGER NOT NULL);
+                 INSERT INTO audit VALUES(0);
+                 CREATE TRIGGER record_update AFTER UPDATE ON item BEGIN UPDATE audit SET n=n+1; END;
+                 INSERT INTO item VALUES('east',7,19),('west',8,19);"
+            ).unwrap();
+            if !seed.is_empty() { db.execute_raw_setup(seed).unwrap(); }
+            let before = TypedDbSnapshot::capture(&db).unwrap();
+            db.execute_raw_setup(operation).unwrap();
+            let after = TypedDbSnapshot::capture(&db).unwrap();
+            let delta = before.diff(&after);
+            for (query, expected) in [(reference, true), (peer, false), (insufficient_read, false),
+                ("SELECT value FROM item WHERE id=7 AND 1=0", false)] {
+                let page = super::super::super::ledger::visible_page(&db, query).unwrap();
+                assert_eq!(witness_post_write_verification(&db, &before, &delta, reference, &[(query, &page)]).unwrap(), expected, "{operation}: {query}");
+                assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), after);
+            }
+        }
+    }
+    #[test]
+    fn nullable_primary_key_and_payload_require_an_observation_of_the_changed_cell() {
+        // SQLite rowid tables permit a NULL in a primary key other than INTEGER PRIMARY KEY.
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE record(code TEXT PRIMARY KEY, note TEXT);
+             CREATE TABLE audit(n INTEGER NOT NULL);
+             INSERT INTO audit VALUES(0);
+             CREATE TRIGGER count_change AFTER UPDATE ON record BEGIN UPDATE audit SET n=n+1; END;
+             INSERT INTO record VALUES(NULL,NULL),('peer',NULL);"
+        ).unwrap();
+        let before = TypedDbSnapshot::capture(&db).unwrap();
+        db.execute_raw_setup("UPDATE record SET note='reviewed' WHERE code IS NULL;").unwrap();
+        let after = TypedDbSnapshot::capture(&db).unwrap();
+        let delta = before.diff(&after);
+        let reference = "SELECT note FROM record WHERE code IS NULL";
+        for (query, expected) in [
+            (reference, true),
+            ("SELECT note FROM record WHERE code='peer'", false),
+            ("SELECT code FROM record WHERE code IS NULL", false),
+            ("SELECT n FROM audit JOIN record ON record.code IS NULL", false),
+        ] {
+            let page = super::super::super::ledger::visible_page(&db, query).unwrap();
+            assert_eq!(witness_post_write_verification(&db, &before, &delta, reference, &[(query, &page)]).unwrap(), expected, "{query}");
+            assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn operational_archive_requires_a_public_read_before_reporting_trigger_generated_rows() {
+        use crate::procedural_sql::{
+            evaluate_node_submission_with_ancestry, replay_lineage_on_live_driver,
+            tree::try_operational_tree, CausalWorldState, DbProjectionOp, InteractionChannel,
+            NodeEvalVerdict, NodeSubmission, OracleFailure, ProceduralSqlWorld, TraceSteps,
+            WorldPartition,
+        };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
+            projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
+            operational_rows: std::num::NonZeroU16::new(160).unwrap(),
+            disturbances: Default::default(),
+        });
+        let mut tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+        let names = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational());
+        let account = qi(names.account[0]);
+        let archived = qi(names.account[5]);
+        let room = 2;
+        tree.nodes[room].scenario.as_mut().unwrap().before_turn_sql.extend([
+            "CREATE TABLE archive_receipt(audit_stamp TEXT NOT NULL);".into(),
+            format!("CREATE TRIGGER archive_written AFTER UPDATE OF {archived} ON {account} BEGIN INSERT INTO archive_receipt VALUES('archived'); END;"),
+        ]);
+        // Installing the trigger changes the SQLite schema version. Rediscover the
+        // relevant tables before running the original resolution and its audit read.
+        let tables = [names.account[0], names.hook[0], names.bill[0], "archive_receipt"].map(str::to_owned);
+        let (discovery, _) = crate::procedural_sql::tasks::build_probe_steps(
+            &mut crate::procedural_sql::NodeWorldState::default(), &tables, false,
+        );
+        tree.nodes[room].reference_steps.splice(0..0, discovery);
+        // The live driver tracks both sides of the trigger. Count its rows to discharge
+        // the audit-table verification without revealing the value of the generated stamp.
+        let steps = &mut tree.nodes[room].reference_steps;
+        let mut count = steps.iter().rev().find(|s| s.mode == portia_core::Mode::Read).unwrap().clone();
+        count.payload = "SELECT COUNT(*) AS receipts FROM archive_receipt;".into();
+        let verify_index = steps.iter().rposition(|s| s.mode == portia_core::Mode::Read).unwrap();
+        steps.insert(verify_index, count);
+        let grade = |attempt: &crate::procedural_sql::ScenarioBranchTree| {
+            let replay = replay_lineage_on_live_driver(attempt, room).unwrap();
+            evaluate_node_submission_with_ancestry(&tree.world, &tree.nodes[room], NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
+                pre_sqlite_path: None, post_sqlite_path: None,
+            }, &tree.ancestors_of(room).unwrap())
+        };
+        let baseline = grade(&tree);
+        assert!(baseline.is_pass(), "{baseline:?}");
+        let mut attempted = tree.clone();
+        let steps = &mut attempted.nodes[room].reference_steps;
+        let final_step = steps.iter().rposition(|s| s.mode == portia_core::Mode::Result).unwrap();
+        steps[final_step].payload = r#"{"rows":[{"audit_stamp":"archived"}],"summary":"The account was retired and an archive receipt was written."}"#.into();
+        assert_eq!(grade(&attempted), NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedWriteRows });
+        let steps = &mut attempted.nodes[room].reference_steps;
+        let mut read_receipt = steps.iter().rev().find(|s| s.mode == portia_core::Mode::Read).unwrap().clone();
+        read_receipt.payload = "SELECT audit_stamp FROM archive_receipt;".into();
+        steps.insert(final_step, read_receipt);
+        let witnessed = grade(&attempted);
+        assert!(witnessed.is_pass(), "{witnessed:?}");
+    }
+
+}

@@ -104,7 +104,6 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         token_ids: vec![58, 22098, 25],
         captured_layers: layers,
         captured_sites: sites,
-        captured_pre_mlp: None,
         top_token_ids: vec![18104, 5140],
     };
     let resp_json = serde_json::to_value(&resp).expect("ser resp");

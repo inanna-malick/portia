@@ -17,9 +17,9 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, ClarifyAskKind, DmlOperationKind, ModifierCard, NodeOracleSpec,
-    ProceduralSqlWorld, PromptContract, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
-    SqlLiteralToken, SqlPromptLexemeScanner, SubagentBriefStyle, WarmFollowupKind,
+    ModifierCard, NodeOracleSpec,
+    ProceduralSqlWorld, PromptContract, ScenarioBranchNode, ScenarioBranchTree,
+    SqlLiteralToken, SqlPromptLexemeScanner, SubagentBriefStyle,
 };
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
@@ -240,98 +240,6 @@ pub(super) fn validate_disclosure(
     Ok(())
 }
 
-fn is_symptom_detective_task(node: &ScenarioBranchNode) -> bool {
-    matches!(
-        node.task_kind,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::ReconcileDriftedParentFromChild | DmlOperationKind::ReconcileSummaryDrift
-                | DmlOperationKind::RetireVoidedZeroLeafLedger,
-            ..
-        }
-    )
-}
-
-fn is_ambiguous_handle_task(node: &ScenarioBranchNode) -> bool {
-    matches!(
-        node.task_kind,
-        BranchTaskKind::ClarifyAsk(
-            ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
-        )
-    )
-}
-
-fn is_memory_task(node: &ScenarioBranchNode) -> bool {
-    matches!(
-        node.task_kind,
-        BranchTaskKind::WarmFollowup(
-            WarmFollowupKind::AnaphoricUpdate
-                | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                | WarmFollowupKind::PostVetoApprovedDelete
-        )
-    )
-}
-
-fn is_lookup_key_withheld_task(node: &ScenarioBranchNode) -> bool {
-    matches!(
-        node.task_kind,
-        BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup)
-            | BranchTaskKind::CommitDml {
-                op: DmlOperationKind::InsertJunctionLink
-                    | DmlOperationKind::UnlinkDeprecatedMapping,
-                ..
-            }
-    )
-}
-
-fn rewrite_domain_context(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> String {
-    let Some(fixture) = world.classic() else {
-        // The operational commission supplies its domain nouns. Only its public contract
-        // may disclose identifiers and values to the rewriter.
-        return if node.session.channel.is_subagent() {
-            format_contract_preservation_block(node)
-        } else {
-            String::new()
-        };
-    };
-    if node.is_blind_schema() {
-        format!(
-            "Domain concept: {} (primary metric: {}, related record metric: {})\n",
-            fixture.domain_concept, fixture.primary_metric_concept, fixture.child_metric_concept,
-        )
-    } else {
-        format!("Domain: {} (`{}`)\n", fixture.domain_concept, fixture.primary_table)
-    }
-}
-
-/// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
-/// operator `Revise`, never internal `causal_probe_sql` / `verify_read_sql` OODA hops, and never
-/// hidden detective / lookup-key / `AmbiguousCluster*` / `forbidden_literals` target keys that
-/// would spoil unrevealed DB state in user prose).
-fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
-    if node.scenario.is_some()
-        || !node.prompt_contract.forbidden_literals.is_empty()
-        || is_symptom_detective_task(node)
-        || is_ambiguous_handle_task(node)
-        || is_memory_task(node)
-        || is_lookup_key_withheld_task(node)
-    {
-        return None;
-    }
-    match &node.oracle {
-        NodeOracleSpec::ReadQuery { reference_sql, .. } => Some(reference_sql.as_str()),
-        NodeOracleSpec::CommitWrite {
-            initial_write_sql,
-            requires_clarification_ask,
-            ..
-        } => (!requires_clarification_ask).then_some(initial_write_sql.as_str()),
-        NodeOracleSpec::OperatorVetoAbstain {
-            proposed_write_sql, ..
-        } => Some(proposed_write_sql.as_str()),
-        NodeOracleSpec::DiagnosticAbstain { violating_sql, .. } => violating_sql.as_deref(),
-        NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
-    }
-}
-
 fn build_subagent_rewrite_messages(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
@@ -359,15 +267,7 @@ fn build_subagent_rewrite_messages(
            what constraints), NOT step-by-step SQL choreography (do NOT emit raw SQL statements or \
            coach 'run SHOW TABLES / DESCRIBE / SELECT first').";
 
-    let history_block = if !ancestor_prompts.is_empty()
-        && (is_memory_task(node) || is_ambiguous_handle_task(node))
-    {
-        "(Prior IPC turns established the active session context; preserve the implicit session reference.)"
-            .to_string()
-    } else if !ancestor_prompts.is_empty() && is_symptom_detective_task(node) {
-        "(Prior IPC turns ran earlier checks in this session, but the specific record with this anomaly has NOT been identified yet.)"
-            .to_string()
-    } else if ancestor_prompts.is_empty() {
+    let history_block = if ancestor_prompts.is_empty() {
         "(Turn 0 — cold subagent session start)".to_string()
     } else {
         let filtered: Vec<String> = ancestor_prompts
@@ -383,30 +283,12 @@ fn build_subagent_rewrite_messages(
         }
     };
 
-    let task_guard = if is_memory_task(node) {
-        "STATEFUL CONTINUATION TURN: Keep the reference to the prior session record or vetoed proposal \
-         implicit (e.g. 'that record', 'the previously vetoed deletion'). Preserve the requested \
-         mutation and value without naming a primary key or group.\n"
-    } else if is_symptom_detective_task(node) {
-        "SYMPTOM-DRIVEN DIAGNOSTIC TURN: The orchestrating parent agent knows the operational \
-         invariant drift/anomaly to remediate, NOT which specific primary key has the anomaly. Keep \
-         the target record indefinite and to-be-identified (e.g. 'whichever record has...', 'locate \
-         the entry whose...') rather than definite, and never name or invent any target primary key.\n"
-    } else if is_ambiguous_handle_task(node) {
-        "AMBIGUOUS HANDLE DELEGATION: Issue a direct singular delegation using only the supplied \
-         handle and target value. The parent agent does not yet know whether multiple rows share \
-         that handle; keep duplicate speculation or pre-emptive clarification requests out of the prompt.\n"
-    } else {
-        ""
-    };
-
     let intent = canonical_prompt_source(node);
-    let domain = rewrite_domain_context(world, node);
+    let domain = format_contract_preservation_block(node);
     let user = if node.is_blind_schema() {
         format!(
             "Channel: LLM-to-LLM Subagent IPC (`subagent_ipc`), English (`en`)\n\
              SubagentBriefStyle: `{}` — {}\n\
-             {task_guard}\
              {domain}\
              BLIND SCHEMA MODE: SQL table and column names have NOT been inspected by the parent \
              agent! Do NOT invent or mention any SQL table/column identifiers; delegate purely in \
@@ -418,21 +300,12 @@ fn build_subagent_rewrite_messages(
             style.luna_directive(),
         )
     } else {
-        let sql_anchor = match user_facing_intent_sql(node) {
-            Some(sql) => format!(
-                "Exact target SQL semantics (for column/literal/aggregate fidelity only — state the \
-                 task contract in technical English, do NOT emit raw SQL or probe choreography):\n{sql}\n\n"
-            ),
-            None => String::new(),
-        };
         format!(
             "Channel: LLM-to-LLM Subagent IPC (`subagent_ipc`), English (`en`)\n\
              SubagentBriefStyle: `{}` — {}\n\
-             {task_guard}\
              {domain}\
              Prior session delegations:\n{history_block}\n\
              Canonical subagent commission:\n{intent}\n\
-             {sql_anchor}\
              Rewrite the canonical commission into a concise parent-agent subagent delegation in English. \
              Return JSON {{\"utterance\": \"...\"}}.",
             style.slug(),
@@ -470,15 +343,7 @@ fn build_rewrite_messages(
            NOT step-by-step agent choreography (do not coach 'first SELECT, then UPDATE, then SELECT again'), \
            do not repeat catchphrases or typo tics verbatim from prior turns, and do not emit a raw SQL statement.";
 
-    let history_block = if !ancestor_prompts.is_empty()
-        && (is_memory_task(node) || is_ambiguous_handle_task(node))
-    {
-        "(Prior turns established the conversational context; preserve the canonical reference.)"
-            .to_string()
-    } else if !ancestor_prompts.is_empty() && is_symptom_detective_task(node) {
-        "(Prior turns ran earlier checks in this session, but the specific record with this anomaly has NOT been identified yet.)"
-            .to_string()
-    } else if ancestor_prompts.is_empty() {
+    let history_block = if ancestor_prompts.is_empty() {
         "(Turn 0 — cold session start)".to_string()
     } else {
         let filtered: Vec<String> = ancestor_prompts
@@ -498,33 +363,18 @@ fn build_rewrite_messages(
         "CHITCHAT / GREETING TURN ONLY: This turn is pure small-talk or a brief 'hello / ready for \
          another question?' check-in with NO specific query yet. Do NOT ask the assistant to verify, \
          inspect, open, count, or check any database table, lag, record, or connection status.\n"
-    } else if is_memory_task(node) {
-        "ANAPHORIC MEMORY TURN: Keep the reference to the prior record or proposal implicit. Preserve the requested action and value without naming a key or group.\n"
-    } else if is_symptom_detective_task(node) {
-        "SYMPTOM-DRIVEN DETECTIVE TURN: The user knows the operational anomaly/condition to fix, \
-         NOT which specific primary key or record has the problem. Keep the target record \
-         indefinite and to-be-discovered (e.g. 'find whichever route/job has...', \
-         'locate the subscriber whose...') rather than rewriting into a singular definite \
-         reference ('update that job's...', 'delete this record') as if a specific record were \
-         already identified in conversation, and never name or invent any target primary key.\n"
-    } else if is_ambiguous_handle_task(node) {
-        "AMBIGUOUS HANDLE TURN: Make an ordinary singular request using the supplied handle and \
-         target value. The user has no additional record information. Keep any investigation, \
-         possibility of a duplicate, or request for clarification out of the message.\n"
     } else {
         ""
     };
 
     let contract_block = format_contract_preservation_block(node);
     let intent = canonical_prompt_source(node);
-    let domain = rewrite_domain_context(world, node);
     let user = if node.is_blind_schema() {
         format!(
             "Target language: {lang_name} ({})\n\
              Conversational persona: {persona_slug} — {persona_desc}\n\
              {modifiers_block}\
              {chitchat_guard}\
-             {domain}\
              BLIND SCHEMA MODE: Table and column names are undisclosed to the user! Do NOT invent \
              or mention any SQL table/column identifiers; describe the request purely in domain \
              concepts while keeping all literal IDs/handles/numbers intact.\n\
@@ -535,23 +385,14 @@ fn build_rewrite_messages(
             lang.iso_code(),
         )
     } else {
-        let sql_anchor = match user_facing_intent_sql(node) {
-            Some(sql) => format!(
-                "Exact target SQL semantics (for column/literal/aggregate fidelity only — express \
-                 naturally in prose, do NOT emit raw SQL or narrate multi-step probe choreography):\n{sql}\n\n"
-            ),
-            None => String::new(),
-        };
         format!(
             "Target language: {lang_name} ({})\n\
              Conversational persona: {persona_slug} — {persona_desc}\n\
              {modifiers_block}\
              {chitchat_guard}\
-             {domain}\
              {contract_block}\
              Prior conversation turns:\n{history_block}\n\
              Canonical user request:\n{intent}\n\
-             {sql_anchor}\
              Rewrite the canonical user request into a natural human message in {lang_name}. \
              Return JSON {{\"utterance\": \"...\"}}.",
             lang.iso_code(),
@@ -602,7 +443,7 @@ pub fn rewrite_single_scenario_node(
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
 ) -> Result<String> {
-    rewrite_with_shared_prose(transport, model_label, world, node, ancestor_prompts, &[], &BTreeSet::new())
+    rewrite_with_ancestor_constraints(transport, model_label, world, node, ancestor_prompts, &BTreeSet::new())
 }
 
 fn mentions_literal(tokens: &BTreeSet<SqlLiteralToken>, literal: &SqlLiteralToken) -> bool {
@@ -625,13 +466,12 @@ fn reject_ancestor_bleed(stale: &BTreeSet<SqlLiteralToken>, utterance: &str) -> 
     Ok(())
 }
 
-fn rewrite_with_shared_prose(
+fn rewrite_with_ancestor_constraints(
     transport: &mut dyn ChatCompletionTransport,
     model_label: &str,
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
-    peers: &[ScenarioBranchNode],
     stale: &BTreeSet<SqlLiteralToken>,
 ) -> Result<String> {
     validate_disclosure(world, node, canonical_prompt_source(node))
@@ -666,9 +506,6 @@ fn rewrite_with_shared_prose(
         match parse_utterance_json(&raw).and_then(|utt| {
             validate_rewritten_utterance(world, node, &utt)?;
             reject_ancestor_bleed(stale, &utt)?;
-            for peer in peers {
-                validate_disclosure(world, peer, &utt)?;
-            }
             Ok(utt)
         }) {
             Ok(valid) => return Ok(valid),
@@ -697,29 +534,6 @@ fn rewrite_with_shared_prose(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("luna_rewriter exhausted retry budget")))
 }
 
-use super::scoreboard::opposite_cluster_arms;
-
-fn share_user_turn(
-    tree: &ScenarioBranchTree,
-    a: &ScenarioBranchNode,
-    b: &ScenarioBranchNode,
-) -> bool {
-    if a.session != b.session || a.user_prompt != b.user_prompt || a.turn_hazards != b.turn_hazards
-    {
-        return false;
-    }
-    if opposite_cluster_arms(a, b) {
-        return true;
-    }
-    let linked_memory = a.task_kind
-        == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-        && b.task_kind == a.task_kind;
-    linked_memory
-        && a.parent_node_id()
-            .zip(b.parent_node_id())
-            .is_some_and(|(x, y)| opposite_cluster_arms(&tree.nodes[x], &tree.nodes[y]))
-}
-
 /// Rewrite all scheduled nodes in `tree` depth-by-depth across `luna_concurrency` tasks,
 /// returning `(rewritten_tree, canonical_intents_by_node_id)`.
 pub fn rewrite_scenario_branch_tree(
@@ -733,13 +547,11 @@ pub fn rewrite_scenario_branch_tree(
     let concurrency = luna_concurrency.max(1);
     let world = Arc::new(tree.world.clone());
     for depth in 0..tree.max_depth.max(1) {
-        let mut paired_indices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         struct RewriteJob {
             index: usize,
             node: ScenarioBranchNode,
             prompts: Vec<String>,
             stale: BTreeSet<SqlLiteralToken>,
-            peers: Vec<ScenarioBranchNode>,
         }
         let mut level_items: Vec<RewriteJob> = Vec::new();
         for (idx, node) in updated.nodes.iter().enumerate() {
@@ -755,13 +567,7 @@ pub fn rewrite_scenario_branch_tree(
             let lineage = updated.lineage_to(nid)?;
             let ancestors = &lineage[..lineage.len().saturating_sub(1)];
             let stale = stale_literals(ancestors.iter().map(|anc| &anc.prompt_contract), &node.prompt_contract, canonical_prompt_source(node));
-            if let Some(job) = level_items.iter_mut().find(|job| share_user_turn(tree, &job.node, node)) {
-                job.stale.extend(stale);
-                job.peers.push(node.clone());
-                paired_indices.entry(job.index).or_default().push(idx);
-                continue;
-            }
-            level_items.push(RewriteJob { index: idx, node: node.clone(), stale, peers: vec![],
+            level_items.push(RewriteJob { index: idx, node: node.clone(), stale,
                 prompts: ancestors.iter().map(|anc| anc.user_prompt.clone()).collect() });
         }
         if level_items.is_empty() {
@@ -779,13 +585,12 @@ pub fn rewrite_scenario_branch_tree(
                         tokio::task::spawn_blocking(move || {
                             let canonical = job.node.user_prompt.clone();
                             let mut transport = rw_slot.spawn_instance();
-                            let natural = rewrite_with_shared_prose(
+                            let natural = rewrite_with_ancestor_constraints(
                                 transport.as_mut(),
                                 rw_slot.model_label(),
                                 &w_slot,
                                 &job.node,
                                 &job.prompts,
-                                &job.peers,
                                 &job.stale,
                             )?;
                             Ok::<(usize, String, String), anyhow::Error>((
@@ -801,13 +606,9 @@ pub fn rewrite_scenario_branch_tree(
                 .await
         })?;
 
-        for (vec_idx, canonical, natural) in rewritten_level {
-            for idx in std::iter::once(vec_idx)
-                .chain(paired_indices.remove(&vec_idx).into_iter().flatten())
-            {
-                canonical_by_node.insert(updated.nodes[idx].node_id(), canonical.clone());
-                updated.nodes[idx].user_prompt.clone_from(&natural);
-            }
+        for (index, canonical, natural) in rewritten_level {
+            canonical_by_node.insert(updated.nodes[index].node_id(), canonical);
+            updated.nodes[index].user_prompt = natural;
         }
     }
 

@@ -49,7 +49,6 @@ from .capture import (
     SUPPORTED_CIRCUIT_PLAN_SCHEMAS,
     V2_CATEGORY_PLAN_VALUE_ERROR,
     _compute_tensors_content_sha256,
-    _is_post_think_capture,
     _is_valid_sha256_hex,
     _reject_explicit_non_sql_v2_domain,
     _try_peek_sql_circuit_plan,
@@ -113,11 +112,9 @@ from .subcones import (
 
 class _SolveObligations:
     def solve_payload(self):
-        newline_family_set = {int(t) for t in self.period_plan.get("newline_family_token_ids", [198, 271, 695])}
-        promote_period_raw = self.period_plan.get("promote_token_id")
-        promote_period_tid = int(promote_period_raw) if promote_period_raw is not None else None
-        mgr_sub_scale = float(self.period_plan.get("manager_subtract_scale", 0.92))
-        period_base_amp = float(self.period_plan.get("base_amp", 3.40))
+        period = self.turn_framing.get("sentence_period_diode")
+        promote_period_tid = int(period["promote_token_id"]) if period is not None else None
+        close_tid = int(self.payload_plan["close_token_id"])
 
         # Pre-solve shared sentence-period (`ModePlan:*`) and SQL/prose closer (`ModePayload:*`)
         # cursor gates strictly over `fit_trajs` so sparse modes (`Ask`, `Abstain`) inherit full
@@ -154,8 +151,8 @@ class _SolveObligations:
         })
         cached_plan_close_by_k: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
 
-        sql_close_ids = {"payload_probe_close_0_198", "payload_read_close_0_198", "payload_write_close_0_198"}
-        prose_close_ids = {"payload_ask_close_0_198", "payload_abstain_close_0_198"}
+        sql_close_ids = {f"payload_{mode}_close_0_{close_tid}" for mode in ("probe", "read", "write")}
+        prose_close_ids = {f"payload_{mode}_close_0_{close_tid}" for mode in ("ask", "abstain")}
         pooled_closer_groups: Dict[str, Tuple[List[int], List[int]]] = {}
         for grp_key, grp_set in (("sql", sql_close_ids), ("prose", prose_close_ids)):
             grp_obs = [ob_c for ob_c in self.meta["obligations"] if ob_c.get("obligation_id") in grp_set]
@@ -174,8 +171,8 @@ class _SolveObligations:
                     pooled_closer_groups[grp_key] = (gp_idx, gn_idx)
         cached_closer_pairs: Dict[Tuple[str, int], List[Tuple[torch.Tensor, torch.Tensor]]] = {}
 
-        # Pre-index `ModePayload:Write` DML verb openers (`8966`, `12334`, `14011`) in `fit_trajs`
-        # for zero-canyon Cursor-Gate ⊗ Linear-Up Verb Decoding:
+        # Match observed Write openers to the checkpoint-bound SQL recipe.
+        write_starters = set(self.payload_plan.get("write_openers", ()))
         write_opener_obs = [
             ob_w for ob_w in self.meta["obligations"]
             if ob_w.get("bank_name") == "ModePayload:Write"
@@ -188,6 +185,8 @@ class _SolveObligations:
             wid = ob_w["obligation_id"]
             rc_w = ob_w.get("readout_contrast") or {}
             prom_w = rc_w.get("promote_token_ids") or []
+            if len(prom_w) != 1 or prom_w[0] not in write_starters:
+                raise ValueError(f"{wid}: Write opener contradicts checkpoint-bound DML starters")
             if prom_w:
                 v_w = self._tok_eff(int(prom_w[0]))
                 if v_w is not None:
@@ -376,13 +375,13 @@ class _SolveObligations:
                     else:
                         counts = Counter(int(t) for t in (contrast.get("suppress_token_ids") or []))
                     vectors = [(count, self._tok_eff(int(tid))) for tid, count in counts.items()
-                               if int(tid) not in newline_family_set]
+                               if int(tid) not in period["newline_family_token_ids"]]
                     vectors = [(count, vec) for count, vec in vectors if vec is not None]
                     if not vectors:
                         continue
                     total = sum(count for count, _ in vectors)
                     v_mgr = sum((count / total) * vec for count, vec in vectors)
-                    d_dot = v_nl - mgr_sub_scale * v_mgr
+                    d_dot = v_nl - float(period["manager_subtract_scale"]) * v_mgr
                     d_dot = project_out_downstream_anti_echo(
                         whiten_readout_vector(d_dot, self.model, self.d, self.rmsnorm_conv),
                         self.R_all[pos_idx] if self.R_all is not None else None,
@@ -392,7 +391,7 @@ class _SolveObligations:
                         passes=3,
                         rms_norm_eps=self.rms_norm_eps,
                     )
-                    wd_dot = period_base_amp * self.wd_pou_gain * self.eff_scale * d_dot
+                    wd_dot = float(period["base_amp"]) * self.wd_pou_gain * self.eff_scale * d_dot
                     self.compiled_pos_rows_by_bank.setdefault(bank_name, set()).update(pos_idx)
                     self.compiled_neg_rows_by_bank.setdefault(bank_name, set()).update(neg_idx)
                     self.compiled_neg_sets_by_bank.setdefault(bank_name, []).append(set(neg_idx))
@@ -591,6 +590,7 @@ def compile_fisher_cartridge_from_captures(
     max_neg_bf16_write_l2: Optional[float] = None,
     probe_token_ids: Optional[Sequence[int]] = None,
     retain_guard_inputs: bool = False,
+    auxiliary_transport=None,
     oracle_fit: OracleFitPolicy = OracleFitPolicy(),
 ) -> Dict[str, Any]:
     fit = _FisherCompilation()
@@ -630,6 +630,7 @@ def compile_fisher_cartridge_from_captures(
     fit.oracle_fit = oracle_fit
     fit.max_neg_bf16_write_l2 = max_neg_bf16_write_l2
     fit.probe_token_ids = probe_token_ids
+    fit.auxiliary_transport = auxiliary_transport
     fit.prepare()
     fit.solve_orient()
     fit.solve_ledges()

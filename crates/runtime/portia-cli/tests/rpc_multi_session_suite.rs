@@ -83,7 +83,7 @@ for line in sys.stdin:
             st["script"] = WALLETS_WRITE_TASK
         elif "wallets" in blob:
             st["script"] = WALLETS_ASK_TASK
-    has_cap = bool(req.get("capture_layers")) or (req.get("capture_layer") is not None)
+    cap_layers = req.get("capture_layers") or []
     slot_base = 100 if slot_id == "s-1" else 500
     if op in ("reset_session", "begin_task"):
         st["turn_idx"] = st["tok_idx"] = 0
@@ -96,8 +96,8 @@ for line in sys.stdin:
         batch = [slot_base + 1, slot_base + 2, slot_base + 3]
         st["tids"].extend(batch)
         resp = {"status": "prefilled", "token_ids": batch}
-        if has_cap:
-            resp["captured_pre_mlp"] = [3.0, 4.0]
+        if cap_layers:
+            resp["captured_layers"] = {str(l): {"pre_mlp": [3.0, 4.0]} for l in cap_layers}
     elif op == "sample_token":
         script = st["script"]
         t_i, k_i = st["turn_idx"], st["tok_idx"]
@@ -110,8 +110,8 @@ for line in sys.stdin:
         tid = int(req["token_id"])
         st["tids"].append(tid)
         resp = {"status": "consumed_token", "token_ids": [tid]}
-        if has_cap:
-            resp["captured_pre_mlp"] = [3.0, 4.0]
+        if cap_layers:
+            resp["captured_layers"] = {str(l): {"pre_mlp": [3.0, 4.0]} for l in cap_layers}
     else:
         resp = {"status": "error", "message": f"unexpected op: {op}"}
     sys.stdout.write(json.dumps(resp) + "\n")

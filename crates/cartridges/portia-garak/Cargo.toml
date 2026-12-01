@@ -12,6 +12,7 @@ clap.workspace = true
 csv.workspace = true
 faer.workspace = true
 half.workspace = true
+portia-arch.workspace = true
 portia-core.workspace = true
 portia-compiler.workspace = true
 serde.workspace = true

@@ -190,7 +190,7 @@ fn sentence_end_plan_capture_typed_history_prefill_parity_and_after_select_bound
         .iter()
         .skip(1)
         .all(|(_, kv, _)| !kv.should_reset_kv()));
-    assert!(worker.prefill_log.iter().any(|(b, _, _)| *b
+    assert!(!worker.prefill_log.iter().any(|(b, _, _)| *b
         == CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema)));
     assert!(worker.prefill_log.iter().any(|(b, _, _)| *b
         == CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs)));

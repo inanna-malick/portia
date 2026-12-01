@@ -133,7 +133,7 @@ pub(crate) fn read_d1_anchors_parquet_from_file(
             let role_stance = if raw_role.trim().is_empty() {
                 ExoRoleStance::Implementer
             } else {
-                ExoRoleStance::parse_flexible(&raw_role).ok_or_else(|| {
+                ExoRoleStance::from_label(&raw_role).ok_or_else(|| {
                     bundle_io_err(path, format!("invalid role_stance {raw_role:?}"))
                 })?
             };

@@ -423,8 +423,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
             "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_select_value col_alias_opt\n",
             "jn_res_col\t: \"*\" | {wildcard_qual} | ( jn_proj_expr | jn_sc_window ) col_alias_opt\n",
             "jn_having_expr\t: jn_expr\n",
-            "jn_sc_ordering_term\t: jn_sc_ord_expr ( K_ASC | K_DESC )?\n",
-            "jn_ordering_term\t: jn_ord_expr ( K_ASC | K_DESC )?"
+            "jn_sc_ordering_term\t: jn_sc_ord_expr SORT_DIR?\n",
+            "jn_ordering_term\t: jn_ord_expr SORT_DIR?"
         ),
         join_branches = join_clause_branches.join("\n                  | "),
         jn_constraint = jn_constraint_rhs,

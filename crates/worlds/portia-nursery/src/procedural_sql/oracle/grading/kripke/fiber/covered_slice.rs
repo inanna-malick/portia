@@ -1,6 +1,6 @@
 //! Rebind a cutoff disclosed by the covered-slice directive to its authenticated prior read.
 use super::super::super::{
-    archive::SessionEpistemicLedger, evidence::observed_relation, WireVisiblePage,
+    ledger::SessionEpistemicLedger, evidence::observed_relation, WireVisiblePage,
 };
 use crate::procedural_sql::schema::causal::tracers::{DispatchReportPolicy, Tracer};
 use crate::procedural_sql::{
@@ -30,10 +30,8 @@ pub(in crate::procedural_sql::oracle::grading) fn is_directive(
                 ..
             })
         )
-        && world.operational().is_some_and(|w| {
-            matches!(w.state.projection, DbProjectionOp::Dispatch { .. })
-                && Tracer::from_world(w).dispatch_policy == DispatchReportPolicy::CoveredSlice
-        })
+        && matches!(world.causal_state().projection, DbProjectionOp::Dispatch { .. })
+        && Tracer::from_world(world.operational()).dispatch_policy == DispatchReportPolicy::CoveredSlice
 }
 
 pub(super) fn parsed(sql: &str) -> Option<Box<Query>> {
@@ -141,42 +139,45 @@ pub(super) fn count_reference(sql: &str) -> Option<String> {
     Some(q.to_string())
 }
 
-/// A predecessor cutoff is equivalent only on the integral event clock.
-fn frontier_operand(op: &BinaryOperator, right: &Expr, cutoff: i64) -> bool {
-    let Expr::Value(Value::Number(n, _)) = right else {
-        return false;
+/// Identify the scoped clock and (for BETWEEN) its independent inclusive lower bound.
+fn cutoff_comparison(expr: &Expr, cutoff: i64) -> Option<(&Expr, Option<&Expr>)> {
+    let (clock, limit, inclusive, low) = match expr {
+        Expr::BinaryOp { left, op: BinaryOperator::Lt, right } => (left, right, false, None),
+        Expr::BinaryOp { left, op: BinaryOperator::LtEq, right } => (left, right, true, None),
+        Expr::BinaryOp { left, op: BinaryOperator::Gt, right } => (right, left, false, None),
+        Expr::BinaryOp { left, op: BinaryOperator::GtEq, right } => (right, left, true, None),
+        Expr::Between { expr, negated: false, low, high } => (expr, high, true, Some(low.as_ref())),
+        _ => return None,
     };
-    let Ok(n) = n.parse::<i64>() else {
-        return false;
-    };
-    match op {
-        BinaryOperator::Lt => n == cutoff,
-        BinaryOperator::LtEq => Some(n) == cutoff.checked_sub(1),
-        _ => false,
-    }
+    let Expr::Value(Value::Number(n, _)) = limit.as_ref() else { return None };
+    let expected = if inclusive { cutoff.checked_sub(1)? } else { cutoff };
+    (matches!(clock.as_ref(), Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        && n.parse::<i64>().ok() == Some(expected)).then_some((clock, low))
 }
 
-// Only a strict upper bound applied conjunctively to the real event clock is a
-// frontier operand. Another occurrence of the same integer keeps its literal meaning.
+// Bind only a conjunct on the authenticated event clock. Other occurrences of
+// the same integer, including unrelated bounds, retain their literal meaning.
 fn replace_bound(expr: &mut Expr, clock: &Expr, cutoff: i64, subquery: &Query) -> usize {
     match expr {
         Expr::Nested(inner) => replace_bound(inner, clock, cutoff, subquery),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And,
-            right,
-        } => {
-            replace_bound(left, clock, cutoff, subquery)
-                + replace_bound(right, clock, cutoff, subquery)
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            replace_bound(left, clock, cutoff, subquery) + replace_bound(right, clock, cutoff, subquery)
         }
-        Expr::BinaryOp { left, op, right }
-            if left.as_ref() == clock && frontier_operand(op, right, cutoff) =>
-        {
-            *op = BinaryOperator::Lt;
-            **right = Expr::Subquery(Box::new(subquery.clone()));
+        _ => {
+            let Some((field, low)) = cutoff_comparison(expr, cutoff) else { return 0 };
+            if field != clock { return 0; }
+            let upper = Expr::BinaryOp { left: Box::new(clock.clone()), op: BinaryOperator::Lt,
+                right: Box::new(Expr::Subquery(Box::new(subquery.clone()))) };
+            *expr = match low {
+                None => upper,
+                Some(low) => Expr::BinaryOp {
+                    left: Box::new(Expr::BinaryOp { left: Box::new(clock.clone()),
+                        op: BinaryOperator::GtEq, right: Box::new(low.clone()) }),
+                    op: BinaryOperator::And, right: Box::new(upper),
+                },
+            };
             1
         }
-        _ => 0,
     }
 }
 
@@ -208,16 +209,8 @@ fn bind_clock(
             };
             let mut fields = Vec::new();
             let _ = visit_expressions(predicate, |part| {
-                if let Expr::BinaryOp { left, op, right } = part {
-                    if frontier_operand(op, right, self.cutoff)
-                        && matches!(
-                            left.as_ref(),
-                            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-                        )
-                        && !fields.contains(left)
-                    {
-                        fields.push(left.clone());
-                    }
+                if let Some((clock, _)) = cutoff_comparison(part, self.cutoff) {
+                    if !fields.contains(clock) { fields.push(clock.clone()); }
                 }
                 ControlFlow::<()>::Continue(())
             });
@@ -229,7 +222,7 @@ fn bind_clock(
                 let SetExpr::Select(s) = projected.body.as_mut() else {
                     continue;
                 };
-                s.projection = vec![SelectItem::UnnamedExpr(*field.clone())];
+                s.projection = vec![SelectItem::UnnamedExpr(field.clone())];
                 let origin =
                     portia_sql::projected_origins(self.db, &projected.to_string(), self.table);
                 if matches!(origin.as_deref(), Ok([Some(c)]) if c.eq_ignore_ascii_case(self.column))
@@ -376,6 +369,9 @@ mod tests {
         let positive = rebind(read, cursor, reference, Some(1)).unwrap();
         for nested in [
             "SELECT EXISTS(SELECT 1 FROM events e WHERE e.valid<=99 AND e.recorded<=100)",
+            "SELECT COUNT(*) FROM events WHERE 100>valid AND recorded<=100",
+            "SELECT COUNT(*) FROM events WHERE 99>=valid AND recorded<=100",
+            "SELECT COUNT(*) FROM events WHERE valid BETWEEN 0 AND 99 AND recorded<=100",
             "WITH found AS (SELECT * FROM events WHERE valid<100 AND recorded<=100) SELECT COUNT(*) FROM found",
         ] {
             assert!(rebind(read, nested, reference, Some(1)).is_some(), "{nested}");
@@ -393,6 +389,8 @@ mod tests {
             );
         }
         for wrong in [
+            cursor.replace("e.valid<100", "e.valid BETWEEN 0 AND 100"),
+            cursor.replace("e.valid<100", "e.valid NOT BETWEEN 0 AND 99"),
             cursor.replace("e.valid<100", "e.valid<=100"),
             cursor.replace("e.valid<100", "e.recorded<100"),
             cursor.replace("e.valid<100", "e.valid<125"),

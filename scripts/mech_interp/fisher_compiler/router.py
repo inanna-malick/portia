@@ -1,12 +1,11 @@
 """Prepare trajectory geometry, fit router slots and collect guard diagnostics."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from portia_schemas._json import Field, read_json_object
-from portia_schemas.capture_and_plan import capture_sidecar_path
+from portia_schemas._json import Field
+from portia_schemas.capture_and_plan import capture_sidecar_path, turn_framing
 
 from .. import fisher_compiler as _pkg
 from .capture import cold_capture_episodes, require_compilable_capture
@@ -38,8 +37,12 @@ def physical_orient_fit_rows(meta, world_ids, fit_worlds):
 
 
 @torch.no_grad()
-def project_auxiliary_rows(entries, activations, residuals, gamma, epsilon, *, weight_dtype=torch.float32):
-    """Fisher's additive auxiliary-write estimate, not a recurrent transcript replay."""
+def project_auxiliary_rows(entries, activations, residuals, gamma, epsilon, *, weight_dtype=torch.float32, transport=None):
+    """Estimate downstream post-norm activations from source-bank writes."""
+    if transport is not None:
+        from ..v6_compiler.propagator import propagate_aux_entries_with_transport
+        return propagate_aux_entries_with_transport(residuals, activations, entries, transport, gamma,
+                                                    rms_norm_eps=epsilon, weight_dtype=weight_dtype)
     gate, up, down = (torch.cat([torch.as_tensor(entry[key], dtype=weight_dtype).float() for entry in entries], dim=axis)
                       for key, axis in [('w_gate', 0), ('w_up', 0), ('w_down', 1)])
     chunks = []
@@ -86,7 +89,7 @@ class _SolveGeometry:
                 raise ValueError(f"{obligation['obligation_id']}: ModePayload:Result capture obligations cannot contain weight slots; "
                                  "recapture without this obligation and audit the dedicated Result fork diode")
 
-        self.layer = int(self.plan.get("target_layer") or self.meta["obligations"][0]["layer"])
+        self.layer = int(self.plan["target_layer"])
         self.aux_layer = int(self.plan["aux_layer"]) if self.plan.get("aux_layer") is not None else -1
         self.width_scale = float(self.plan.get("width_scale", 1.0))
 
@@ -97,8 +100,12 @@ class _SolveGeometry:
             for ob in self.meta["obligations"]
         ):
             raise ValueError("Measured margin-assist steps require the Rust circuit compiler and per-site physical pivot/release captures")
-        self.period_plan = self.plan.get("sentence_period_diode") or {}
-        self.payload_plan = self.plan.get("payload_diodes") or {}
+        self.turn_framing = turn_framing(self.plan)
+        if self.meta.get("wire_style") not in (None, self.turn_framing["kind"]):
+            raise ValueError("capture wire_style differs from the lowered turn framing")
+        if self.turn_framing["kind"] == "post_think_direct":
+            self.include_mode_plan = False
+        self.payload_plan = self.plan["payload_diodes"]
 
         self.eff_orient_base_beta = float(self.orient_beta if self.orient_beta is not None else self.router_plan.get("base_orient_beta", 3.25))
         self.eff_payload_base_beta = float(self.payload_beta if self.payload_beta is not None else self.payload_plan.get("base_payload_beta", 0.95))
@@ -203,17 +210,21 @@ class _SolveGeometry:
             self.coupled_eyelid_vec = None
             self.coupled_eyelid_rules = set()
 
+        if self.auxiliary_transport is not None and self.l15_entries and self.R_all is None:
+            raise ValueError("S1 transport requires captured target residuals")
         self.X_all_eff = self.X_all
         self.X_eyelid_only = self.X_all
         if self.l15_entries and self.aux_layer >= 0 and f"activations.{self.aux_layer}" in self.tensors and self.R_all is not None:
             with _pkg.torch.no_grad():
                 X_aux_src = self.tensors[f"activations.{self.aux_layer}"]
                 projection = (X_aux_src, self.R_all, self.gamma_l22_cpu, self.rms_norm_eps)
-                self.X_all_eff = project_auxiliary_rows(self.l15_entries, *projection)
+                if self.auxiliary_transport is not None and (self.auxiliary_transport.src_layer, self.auxiliary_transport.dst_layer) != (self.aux_layer, self.layer):
+                    raise ValueError("S1 transport layer pair differs from the frozen Fisher plan")
+                self.X_all_eff = project_auxiliary_rows(self.l15_entries, *projection, transport=self.auxiliary_transport)
 
                 eye_slice = self.l15_entries[n_ribbon_l15:]
                 if eye_slice:
-                    self.X_eyelid_only = project_auxiliary_rows(eye_slice, *projection)
+                    self.X_eyelid_only = project_auxiliary_rows(eye_slice, *projection, transport=self.auxiliary_transport)
 
         self.eff_fit, self.traj_means_eff_fit, X_bg_eff_fit = (
             _pkg.build_orient_stage_tables(self.meta, self.X_all_eff, self.traj_ids, self.fit_trajs, episode_ids=self.ep_ids)
@@ -404,11 +415,7 @@ class _SolveRouter:
 
         mode_prior_betas: Dict[str, float] = self.router_plan.get("mode_prior_betas") or {}
         self.mode_readout_mixes: Dict[str, Any] = self.router_plan.get("mode_readout_mixes") or {}
-        boost_policy = self.router_plan
-        if "exit_speaker_boost_rules" not in boost_policy:
-            # Projection of Rust's emitted .orient_router | {exit_speaker_boost_rules}.
-            boost_policy = read_json_object(Path(__file__).with_name("legacy_router_defaults.json"))
-        boost_list = Field(boost_policy, "$.orient_router").get("exit_speaker_boost_rules")
+        boost_list = Field(self.router_plan, "$.orient_router").get("exit_speaker_boost_rules")
         exit_speaker_boost_rules = {rule.text() for rule in boost_list.items()}
         sharp_rules = set(self.router_plan.get("sharp_boundary_rules") or [])
         probe_read_neg_modes = {

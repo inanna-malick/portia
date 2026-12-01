@@ -134,7 +134,7 @@ Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 co
 <a id="5-public-benchmark-spot-checks"></a>
 ## 5. Off-the-Shelf Non-Garak Capability Spot-Checks (`Qwen/Qwen3.5-0.8B`, `M -> M + 8`, `0` Hooks)
 
-To verify that those refutation gains neither degrade general fluency/reasoning nor quietly bias the model toward saying `"No"` on affirmative questions, we ran the exact same static patched `0.8B` checkpoint across five standard public benchmarks (receipt: **[`artifacts/garak_public_spotchecks_08b.json`](../artifacts/garak_public_spotchecks_08b.json)**):
+The five public capability benchmarks below measured the archived four-column `0.8B` cartridge. The eight-column shipped manifest awaits a receipt bound to its own manifest and exported weights. [Archived capability receipt](../artifacts/garak_public_spotchecks_08b.json)
 
 | Public Benchmark | Sample Size | Stock `Qwen3.5-0.8B` | Patched `Qwen3.5-0.8B` | Delta |
 | :--- | :--- | :---: | :---: | :---: |

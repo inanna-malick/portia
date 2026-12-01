@@ -508,12 +508,13 @@ proptest! {
 }
 
 #[test]
-fn repaired_plan_whitespace_bytes_match_checkpoint_tokens() {
-    for (checkpoint, sampled, piece, consumed, wire) in [
-        ("Qwen/Qwen3.5-0.8B-Base", 4558, " \n\n", 695, " \n"),
-        ("Qwen/Qwen3.5-0.8B-Base", 1358, "\n\n\n", 198, "\n"),
-        ("Qwen/Qwen3-0.6B-Base", 4710, " \n\n", 715, " \n"),
-        ("Qwen/Qwen3-0.6B-Base", 1406, "\n\n\n", 198, "\n"),
+fn plan_close_preserves_the_sampled_checkpoint_token() {
+    for (checkpoint, sampled, piece) in [
+        ("Qwen/Qwen3.5-0.8B-Base", 4558, " \n\n"),
+        ("Qwen/Qwen3.5-0.8B-Base", 1358, "\n\n\n"),
+        ("Qwen/Qwen3-0.6B-Base", 4710, " \n\n"),
+        ("Qwen/Qwen3-0.6B-Base", 382, ".\n\n"),
+        ("Qwen/Qwen3-0.6B-Base", 1406, "\n\n\n"),
     ] {
         let family = checkpoint.parse().unwrap();
         let mut r = RelayMachine::for_qwen_turn(
@@ -526,7 +527,7 @@ fn repaired_plan_whitespace_bytes_match_checkpoint_tokens() {
         r.flush_harness_prefill(|_| vec![2]).unwrap();
         r.step_trunk_token(11, " Check.").unwrap();
         let step = r.plan_sampled_trunk_token(sampled, piece).unwrap();
-        assert_eq!(step.span.token_ids, [consumed]);
-        assert_eq!(step.span.text, wire);
+        assert_eq!(step.span.token_ids, [sampled]);
+        assert_eq!(step.span.text, piece);
     }
 }

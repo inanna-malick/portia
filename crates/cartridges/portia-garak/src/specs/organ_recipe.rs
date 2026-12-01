@@ -214,6 +214,8 @@ pub struct GarakRecipeCompileSpec {
     /// Local HuggingFace `.safetensors` snapshot directory for direct zero-JSON-ferry weight mmap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_checkpoint: Option<portia_core::CheckpointCompatibilityKey>,
     /// Orthonormal top singular rows of `W_U * (1 + final_norm)` (`10x` priority in 1-ULP `bf16` polish).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub w_u_top_rows: Vec<Vec<f64>>,

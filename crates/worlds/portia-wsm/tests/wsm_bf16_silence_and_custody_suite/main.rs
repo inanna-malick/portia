@@ -519,7 +519,6 @@ for line in sys.stdin:
             "status": "prefilled",
             "token_ids": tids,
             "captured_layers": cap_layers,
-            "captured_pre_mlp": pe if cap_layers else None,
         }
     elif op == "inspect_bf16_forward":
         tids = req.get("token_ids", [1, 2])

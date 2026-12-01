@@ -20,11 +20,12 @@ impl MarginAssistCapture {
     pub(crate) fn compile(
         &self,
         cap: &RuleCaptureData,
+        released: &crate::numerics::StateMatrix,
         direction: &[f64],
         angle: f64,
         base: usize,
         slot: usize,
-    ) -> Result<(WireSlotEntryJson, crate::wire::MarginAssistAudit), V2CompilerError> {
+    ) -> Result<(WireSlotEntryJson, crate::wire::MarginAssistAudit, f64), V2CompilerError> {
         let invalid = |msg: &str| V2CompilerError::InvalidConfig {
             context: "MarginAssist",
             reason: msg.into(),
@@ -43,7 +44,7 @@ impl MarginAssistCapture {
             .iter()
             .any(|v| v.len() != d || v.iter().any(|x| !x.is_finite()))
             || cap.pos_residuals.nrows() != cap.on_cursor_pre_mlp.nrows()
-            || cap.off_cursor_pre_mlp.nrows() == 0
+            || released.nrows() == 0
         {
             return Err(invalid(
                 "expected 3–5 degrees, finite port vectors and paired cursor/residual rows",
@@ -94,14 +95,15 @@ impl MarginAssistCapture {
         )?;
         let audit = self.audit(
             entry.slot_lo,
-            &cap.on_cursor_pre_mlp,
-            &cap.off_cursor_pre_mlp,
+            &cap.on_cursor_pre_mlp.quantize_bf16(),
+            released,
             &axis,
             angle,
             strength,
             |row| entry.eval_delta_h(row),
         )?;
-        Ok((entry, audit))
+        let release_l2 = strength * audit.max_relative_release;
+        Ok((entry, audit, release_l2))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -120,12 +122,34 @@ impl MarginAssistCapture {
             reason: msg.into(),
         };
         let d = pivot.hidden_dim();
-        if released.nrows() == 0 || released.hidden_dim() != d || !strength.is_finite() || strength <= 0. ||
-           !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&angle) ||
-           !self.target_margin.is_finite() || !self.saturation_deficit.is_finite() || self.saturation_deficit <= 0. ||
-           [axis, &self.native_margin_readout, &self.unit_bias_readout, &self.commitment_readout].iter().any(|v| v.len() != d || v.iter().any(|x| !x.is_finite())) {
-            return Err(invalid("unaligned or nonfinite native-margin audit geometry"));
+        if released.nrows() == 0
+            || released.hidden_dim() != d
+            || !strength.is_finite()
+            || strength <= 0.
+            || !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&angle)
+            || !self.target_margin.is_finite()
+            || !self.saturation_deficit.is_finite()
+            || self.saturation_deficit <= 0.
+            || [
+                axis,
+                &self.native_margin_readout,
+                &self.unit_bias_readout,
+                &self.commitment_readout,
+            ]
+            .iter()
+            .any(|v| v.len() != d || v.iter().any(|x| !x.is_finite()))
+        {
+            return Err(invalid(
+                "unaligned or nonfinite native-margin audit geometry",
+            ));
         }
+        let deployed = |row: &[f64]| {
+            let result = delta(row)?;
+            if result.len() != d || result.iter().any(|x| !x.is_finite()) {
+                return Err(invalid("invalid deployed delta under native-margin audit"));
+            }
+            Ok(result)
+        };
         let mut clear = 0;
         let mut max_error = 0.0_f64;
         let mut max_release = 0.0_f64;
@@ -145,8 +169,7 @@ impl MarginAssistCapture {
             if deficit == 0. {
                 clear += 1;
             }
-            let delta = delta(row)?;
-            if delta.len() != d || delta.iter().any(|x| !x.is_finite()) { return Err(invalid("invalid deployed pivot delta")); }
+            let delta = deployed(row)?;
             let error: Vec<_> = delta
                 .iter()
                 .zip(axis)
@@ -165,8 +188,14 @@ impl MarginAssistCapture {
             ));
         }
         for i in 0..released.nrows() {
-            max_release =
-                max_release.max(l2_norm(&delta(released.row(i))?) / strength);
+            let row = released.row(i);
+            let commitment = dot_f64(&self.commitment_readout, row);
+            if !commitment.is_finite() || commitment.abs() > 0.01 {
+                return Err(invalid(
+                    "commitment readout remained active beyond the pivot",
+                ));
+            }
+            max_release = max_release.max(l2_norm(&deployed(row)?) / strength);
             if max_release > 0.02 {
                 return Err(invalid(
                     "margin assist did not release after the commitment cursor",
@@ -174,6 +203,7 @@ impl MarginAssistCapture {
             }
         }
         let audit = crate::wire::MarginAssistAudit {
+            bank: None,
             layer: 0,
             slot_lo,
             microturn_degrees: angle.to_degrees(),
@@ -249,6 +279,9 @@ mod tests {
         assert!((half / saturated - 0.5).abs() < 0.01);
         assert!(slot.eval_delta_h(on.row(2)).unwrap()[3].abs() < 1e-5);
         assert_eq!(slot.eval_delta_h(released.row(0)).unwrap(), [0.; 4]);
+        let mut wrong = out.manifest.clone();
+        wrong.bisimulation_receipt.as_mut().unwrap().margin_assists[0].slot_lo += 1;
+        assert!(wrong.verify_schema_integrity().is_err());
         assert!(out
             .manifest
             .bisimulation_receipt

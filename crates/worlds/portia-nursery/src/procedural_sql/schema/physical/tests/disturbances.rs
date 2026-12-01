@@ -21,8 +21,8 @@ fn physical_disturbances_are_independent_and_visible_to_the_live_driver() -> Res
         for projection in projections {
             let state = CausalWorldState { projection, disturbances: Default::default(), operational_rows: 15.try_into()? };
             let base = ProceduralSqlWorld::try_from_causal(partition, 179, state)?;
-            let base_rows = base.operational_physical_rows().unwrap();
-            let entity = causal::entity::BusinessEntity::for_world(base.operational().unwrap()).unwrap();
+            let base_rows = base.operational_physical_rows();
+            let entity = causal::entity::BusinessEntity::for_world(base.operational()).unwrap();
             let t = qi(&entity.table);
             let k = qi(&entity.key);
             let history = entity.history_name();
@@ -38,7 +38,7 @@ fn physical_disturbances_are_independent_and_visible_to_the_live_driver() -> Res
                 let anchor = schemas.iter().find(|s| s.table_name == entity.table).unwrap();
                 assert_eq!(schemas.len(), base.table_count() + usize::from(disturbances.linked_history));
                 assert!(schemas.len() <= 8);
-                assert_eq!(world.operational_physical_rows(), Some(base_rows + 2 * usize::from(disturbances.linked_history)));
+                assert_eq!(world.operational_physical_rows(), base_rows + 2 * usize::from(disturbances.linked_history));
                 let facet_column = anchor.columns.iter().find(|c| c.name == facet);
                 assert_eq!(facet_column.is_some(), disturbances.nullable_facet);
                 if let Some(column) = facet_column {
@@ -118,7 +118,7 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
         assert_eq!(base_tree.nodes[0].oracle, tree.nodes[0].oracle);
         let read = &tree.nodes[1];
         let NodeOracleSpec::ReadQuery { reference_sql, .. } = &read.oracle else { panic!("expected transit read") };
-        let entity = causal::entity::BusinessEntity::for_world(tree.world.operational().unwrap()).unwrap();
+        let entity = causal::entity::BusinessEntity::for_world(tree.world.operational()).unwrap();
         let history = entity.history_name();
         let db = tree.world.open_in_memory()?;
         let answers = || -> Result<Vec<_>> {
@@ -242,7 +242,7 @@ fn answer_modifiers_change_live_grades_in_two_families_each() -> Result<()> {
         assert!(good.is_perfect(), "{modifier:?}/{projection:?} valid: {good:?}");
         assert!(!bad.is_pass(), "{modifier:?}/{projection:?} stale: {bad:?}");
         if projection == rollup && id == 0 {
-            let b = causal::domains::rollup::names(new.world.operational().unwrap());
+            let b = causal::domains::rollup::names(new.world.operational());
             let [item, id_column, _, _, status, ..] = b.item;
             let [attempt, _, outcome] = b.attempt;
             let NodeOracleSpec::ReadQuery {reference_sql, ..} = &room.oracle else {unreachable!()};
@@ -288,7 +288,7 @@ fn two_posting_modifiers_compose_and_reject_naive_sums_on_sqlite() -> Result<()>
         let rows = query_sqlite_relation(&db, reference_sql)?.rows;
         assert_eq!(rows[0][0], portia_sql::SqlScalar::Int(expected));
         if nullable && fanout {
-            let world = tree.world.operational().unwrap();
+            let world = tree.world.operational();
             let b = billing::names(world);
             let [bill,id,day,_,qty,cents] = b.bill;
             let [_,account,..] = b.account;

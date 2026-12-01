@@ -3,7 +3,7 @@
 
 use super::envelope::RepeatedRead;
 use portia_runtime::ObservationWireChunk;
-use portia_sql_types::{ResultRowObject, SqlScalar, TypedRelation};
+use portia_sql_types::{SqlScalar, TypedRelation};
 
 /// Format a single `serde_json::Value` cell in lossless SQL/psql literal syntax:
 /// - `Null` -> `NULL`
@@ -82,13 +82,13 @@ pub(super) fn psql_footer(kept: usize, total: usize, truncated: bool) -> String 
 }
 
 #[test]
-fn psql_wire_preserves_long_header_and_historical_singular_footers() {
+fn psql_wire_preserves_long_headers_and_validates_footer_cardinality() {
     let long = "expression".repeat(12);
     let rendered = psql_header(&[long.clone(), "x".into()]);
     assert_eq!(rendered, format!(" {long} | x \n{}+---", "-".repeat(34)));
     assert_eq!(psql_footer(1, 1, false), "(1 row)");
     assert_eq!(parse_psql_footer("(1 row)"), Some((1, false)));
-    assert_eq!(parse_psql_footer("(1 rows)"), Some((1, false)));
+    assert_eq!(parse_psql_footer("(1 rows)"), None);
     assert_eq!(parse_psql_footer(&psql_footer(1, 1, true)), Some((1, true)));
 }
 
@@ -337,30 +337,25 @@ fn is_psql_separator_line(line: &str, expected_cols: usize) -> bool {
 
 fn parse_psql_footer(line: &str) -> Option<(usize, bool)> {
     let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("(showing ") {
-        let inner = rest.strip_suffix(", truncated)")?;
-        let count_str = inner.split_whitespace().next()?;
-        let shown = count_str.parse::<usize>().ok()?;
-        return Some((shown, true));
-    }
-    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
-    let (num_s, word) = inner.split_once(' ')?;
-    if word == "rows" || word == "row" {
-        let n = num_s.parse::<usize>().ok()?;
-        return Some((n, false));
-    }
-    None
+    let truncated = trimmed.starts_with("(showing ");
+    let counts = if truncated {
+        trimmed.strip_prefix("(showing ")?.strip_suffix(", truncated)")?
+    } else {
+        trimmed.strip_prefix('(')?.strip_suffix(')')?
+    };
+    let shown: usize = counts.split_once(' ')?.0.parse().ok()?;
+    let total = if let Some((_, rest)) = counts.split_once(" of ") {
+        let total = rest.strip_suffix(" rows")?.parse::<usize>().ok()?;
+        if !truncated || total <= shown { return None; }
+        total
+    } else { shown };
+    (trimmed == psql_footer(shown, total, truncated)).then_some((shown, truncated))
 }
 
-/// Parse a recorded `<tool_response>` wire envelope (supporting both plain-text SQL output
-/// and legacy JSON `<tool_response>` fixtures).
+/// Parse a recorded psql tool-response envelope.
 pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse, String> {
     let raw_body = ObservationWireChunk::extract_tool_response_body(wire)
         .map_err(|e| e.to_string())?;
-    let trimmed = raw_body.trim();
-    if trimmed.starts_with('{') {
-        return parse_legacy_json_tool_response(wire);
-    }
     let body = portia_core::decode_tool_response_text(raw_body);
     let body_trimmed = body.trim();
     if body_trimmed == "OK" {
@@ -517,136 +512,4 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
     }
 
     Err(format!("unrecognized SQL tool_response payload: {body_trimmed:?}"))
-}
-
-fn parse_legacy_json_tool_response(wire: &str) -> Result<ParsedSqlToolResponse, String> {
-    let val: serde_json::Value =
-        ObservationWireChunk::decode_tool_response(wire).map_err(|e| e.to_string())?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "expected JSON object in tool_response".to_string())?;
-    let status = obj
-        .get("status")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing status field in JSON tool_response".to_string())?;
-    if obj.get("completeness").and_then(|v| v.as_str()) == Some("aborted_before_first_row") {
-        return Ok(ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { message: None });
-    }
-    let rows_truncated = obj
-        .get("rows_truncated")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || obj
-            .get("execution_truncated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        || obj.get("completeness").and_then(|v| v.as_str()) == Some("truncated_after_rows");
-    match status {
-        "ERROR" => Ok(ParsedSqlToolResponse::Error {
-            message: obj
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-        }),
-        "CLARIFIED" => Ok(ParsedSqlToolResponse::AskClarified {
-            clarification: obj
-                .get("clarification")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing clarification".to_string())?
-                .to_string(),
-        }),
-        "NUDGED" => Ok(ParsedSqlToolResponse::AskNudged {
-            message: obj
-                .get("clarification")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing clarification".to_string())?
-                .to_string(),
-        }),
-        "REJECTED_BY_OPERATOR" => Ok(ParsedSqlToolResponse::WriteRejectedByOperator),
-        "REJECTED_WITH_FEEDBACK" => Ok(ParsedSqlToolResponse::WriteRejectedWithFeedback {
-            operator_note: obj
-                .get("operator_note")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing operator_note".to_string())?
-                .to_string(),
-        }),
-        "APPLIED" | "ZERO_ROWS_AFFECTED" => {
-            if let Some(n) = obj.get("rows_affected").and_then(|v| v.as_u64()) {
-                if obj.get("rows").is_none() && obj.get("columns").is_none() {
-                    return Ok(ParsedSqlToolResponse::WriteOk {
-                        verb: "WRITE".to_string(),
-                        rows_affected: n as usize,
-                        applied: status == "APPLIED",
-                    });
-                }
-            }
-            Err("malformed Write tool_response payload".to_string())
-        }
-        "OK" => {
-            match (
-                obj.get("rows"),
-                obj.get("columns"),
-                obj.get("rows_affected"),
-            ) {
-                (Some(raw_rows), None, None) => {
-                    let repeated_unchanged = obj
-                        .get("already_observed_unchanged")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if let (Some(names_val), Some(cells_val)) =
-                        (obj.get("column_names"), obj.get("row_cells"))
-                    {
-                        let names: Vec<String> = serde_json::from_value(names_val.clone())
-                            .map_err(|e| e.to_string())?;
-                        let cells: Vec<Vec<serde_json::Value>> =
-                            serde_json::from_value(cells_val.clone())
-                                .map_err(|e| e.to_string())?;
-                        let columns = portia_runtime::allocate_unique_json_column_keys(&names);
-                        let rows = cells
-                            .into_iter()
-                            .map(|r| {
-                                r.into_iter()
-                                    .map(|v| SqlScalar::try_from(v).map_err(|e| e.to_string()))
-                                    .collect()
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        return Ok(ParsedSqlToolResponse::ReadOk {
-                            relation: TypedRelation { columns, rows },
-                            rows_truncated,
-                            repeated_unchanged,
-                        });
-                    }
-                    let rows: Vec<ResultRowObject> = serde_json::from_value(raw_rows.clone())
-                        .map_err(|e| format!("malformed Read tool_response rows: {e}"))?;
-                    let relation = if rows.is_empty() {
-                        TypedRelation::default()
-                    } else {
-                        TypedRelation::try_from(rows.as_slice()).map_err(|e| e.to_string())?
-                    };
-                    Ok(ParsedSqlToolResponse::ReadOk {
-                        relation,
-                        rows_truncated,
-                        repeated_unchanged,
-                    })
-                }
-                (None, Some(_), None) => Ok(ParsedSqlToolResponse::ProbeOk {
-                    ddl_or_catalog: String::new(),
-                }),
-                (None, None, Some(n_val)) => {
-                    let n = n_val
-                        .as_u64()
-                        .ok_or_else(|| "invalid rows_affected".to_string())?
-                        as usize;
-                    Ok(ParsedSqlToolResponse::WriteOk {
-                        verb: "WRITE".to_string(),
-                        rows_affected: n,
-                        applied: n > 0,
-                    })
-                }
-                _ => Err("malformed OK tool_response payload".to_string()),
-            }
-        }
-        other => Err(format!("unknown tool_response status {other:?}")),
-    }
 }

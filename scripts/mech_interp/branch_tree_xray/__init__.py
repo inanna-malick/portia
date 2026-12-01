@@ -60,7 +60,7 @@ from ..scopes.dark_atlas_scope import (
     load_dark_atlas_bundle,
     summarize_dark_atlas_scores,
 )
-from worker_common.banks import normalize_bank_key, resolve_fallback_bank_key
+from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
 
 from .divergence_plates import (
     _align_ref_to_observed_whitespace,
@@ -81,6 +81,7 @@ from .harvest import (
     load_xray_eval_source,
 )
 from .lineage import (
+    MissingTurnFraming,
     ALL_XRAY_LENSES,
     BranchWireSpan,
     MISSING_FAILURE_PROMPT_TOKENS_MSG,
@@ -310,14 +311,21 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             ep = pm["episode"]
             pass_nid = pm.get("pass_node_id")
             pair_fb_bank = pm.get("active_bank")
-            rec_pass = _hydrate_category_rec(
-                reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None,
-                fallback_bank=pair_fb_bank,
-            )
-            rec_fail = _hydrate_category_rec(
-                reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"]),
-                fallback_bank=pair_fb_bank,
-            )
+            try:
+                rec_pass = _hydrate_category_rec(
+                    reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None,
+                    fallback_bank=pair_fb_bank,
+                )
+                rec_fail = _hydrate_category_rec(
+                    reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"]),
+                    fallback_bank=pair_fb_bank,
+                )
+            except MissingTurnFraming as exc:
+                indexed_records.append((idx, {"model_id": grp_model_id, "cartridge_path": grp_cart_path,
+                                              "tree_id": pm["tree_id"], "pass_node_id": pass_nid,
+                                              "fail_node_id": pm["fail_node_id"], "figures": {},
+                                              "unavailable": str(exc)}))
+                continue
             assert rec_fail is not None
             is_cat = rec_fail.get("node_kind") == "category_arm"
             if is_cat and not pm.get("is_category"):

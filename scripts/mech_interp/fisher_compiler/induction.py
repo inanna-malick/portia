@@ -257,14 +257,14 @@ class _SolveInduction:
 
 
         self.step0_ob_specs: Dict[str, Dict[str, Any]] = {
-            sp["obligation_id"]: sp for sp in (self.plan.get("step_zero_obligation_diodes") or [])
+            sp["obligation_id"]: sp for sp in (self.turn_framing.get("step_zero_obligation_diodes") or [])
         }
 
         # Shared (`Abstain` refusal) + `ModelScaleTier` Bank-Transition Step-0 Induction Ledges:
         self.wd_pou_gain = 3.60
         self.row_banks = self.meta.get("capture_row_banks") or []
         all_ledges = list(self.plan.get("shared_induction_ledges") or []) + list(
-            self.plan.get("step_zero_induction_ledges") or []
+            self.turn_framing.get("step_zero_induction_ledges") or []
         )
 
         self.non_orient_obs_by_bank: Dict[str, List[str]] = {}
@@ -381,7 +381,8 @@ class _SolveInduction:
 
         # Result payload token contrast, positioned by the lowered circuit plan.
         res_diode = self.payload_plan.get("result_array_open_diode")
-        if not self.router_only and isinstance(res_diode, dict) and len(self.row_banks) == self.n_rows:
+        if (not self.router_only and isinstance(res_diode, dict) and len(self.row_banks) == self.n_rows
+                and "ModePayload:Result" in self.row_banks):
             runs_r: List[Tuple[str, int, int]] = []
             s_r = 0
             for i_r in range(1, self.n_rows + 1):
@@ -389,110 +390,44 @@ class _SolveInduction:
                     runs_r.append((self.row_banks[s_r], s_r, i_r))
                     s_r = i_r
             result_rules = result_span_rules(self.meta, runs_r, self.ep_ids, self.traj_ids, self.fit_trajs)
-            pos_res: List[int] = []
-            neg_r10_pos2: List[int] = []
-            neg_res_pos0: List[int] = []
-            neg_res_pos1: List[int] = []
-            neg_res_int3: List[int] = []
-            cand_r4_runs: List[Tuple[int, int]] = []
-            raw_r10_runs: List[Tuple[int, int]] = []
-            prom_tok_id = int(res_diode["promote_token_id"])
-            supp_tok_set = {int(t) for t in res_diode.get("suppress_token_ids", [])}
-            fork_off = int(res_diode.get("fork_token_offset", 2))
-            min_res_len = int(res_diode.get("min_span_tokens", 7))
-            if not 0 < fork_off < min_res_len - 1:
-                raise ValueError("Result payload fork requires a preceding and a following token")
-
-            for bname_r, lo_r, hi_r in runs_r:
-                if bname_r != "ModePayload:Result" or hi_r - lo_r < min_res_len:
+            fork_off = res_diode["fork_token_offset"]
+            min_res_len = res_diode["min_span_tokens"]
+            if type(fork_off) is not int or not 0 <= fork_off < min_res_len:
+                raise ValueError("Result fork outside its minimum span")
+            bank_name = "ModePayload:Result"
+            rows_token = res_diode["promote_token_id"]
+            empty_token, = res_diode["suppress_token_ids"]
+            labels = {rows_token: set(self.meta["nonempty_result_fork_rows"]),
+                      empty_token: set(self.meta["empty_result_fork_rows"])}
+            for token, indices in labels.items():
+                for idx in indices:
+                    if (type(idx) is not int or not 0 <= idx < self.n_rows or self.row_banks[idx] != bank_name
+                            or self.meta["capture_row_token_ids"][idx] != token):
+                        raise ValueError(f"invalid Result selector row {idx} for token {token}")
+            from ..sql_organs.operational_replay import result_capture_selectors
+            physical = {rows_token: set(), empty_token: set()}
+            branch_tokens = {'empty': empty_token, 'non_empty': rows_token}
+            for idx, prefix, token in result_capture_selectors(self.meta, self.traj_ids, branch_tokens):
+                if len(prefix) != fork_off:
+                    raise ValueError("Result cursor differs from checkpoint-bound plan")
+                physical[token].add(idx)
+            if physical != labels:
+                raise ValueError("Result class labels disagree with the recorded worker decisions")
+            pos_res, neg_r10_pos2 = [], []
+            neg_res_pos0, neg_res_pos1, neg_res_int3 = [], [], []
+            selectors = labels[rows_token] | labels[empty_token]
+            for name, lo, hi in runs_r:
+                if name != bank_name or lo not in result_rules:
                     continue
-                rule = result_rules.get(lo_r)
-                if rule is None:
-                    continue
-                neg_res_pos0.append(lo_r)
-                neg_res_pos1.extend(range(lo_r + 1, lo_r + fork_off))
-                neg_res_int3.extend(range(lo_r + fork_off + 1, hi_r))
-                if rule == "R4_result_readonly_answer":
-                    cand_r4_runs.append((lo_r, hi_r))
-                else:
-                    raw_r10_runs.append((lo_r, hi_r))
-
-            # Guard `R10_result_after_verify` empty-rows selection so any `R10` span carrying
-            # non-empty `rows` stays positive for the array fork, independently of the plan starter:
-            explicit_empty_pos2 = {int(i) for i in (self.meta.get("empty_result_pos2_indices") or [])}
-            explicit_nonempty_pos2 = {int(i) for i in (self.meta.get("nonempty_result_pos2_indices") or [])}
-            row_tok_ids = self.meta.get("capture_row_token_ids") or self.meta.get("row_token_ids") or []
-            has_row_tok_ids = isinstance(row_tok_ids, list) and len(row_tok_ids) == self.n_rows
-
-            undecided_r10_runs: List[Tuple[int, int]] = []
-            r10_runs: List[Tuple[int, int]] = []
-            nonempty_r10_starts: set[int] = set()
-            for lo_r, hi_r in raw_r10_runs:
-                p2_idx = lo_r + fork_off
-                if p2_idx in explicit_nonempty_pos2 or (has_row_tok_ids and int(row_tok_ids[p2_idx]) == prom_tok_id):
-                    nonempty_r10_starts.add(lo_r)
-                    continue
-                if p2_idx in explicit_empty_pos2 or (has_row_tok_ids and int(row_tok_ids[p2_idx]) in supp_tok_set):
-                    r10_runs.append((lo_r, hi_r))
-                    continue
-                undecided_r10_runs.append((lo_r, hi_r))
-
-            if len(undecided_r10_runs) >= 3:
-                U_cand_p3 = _pkg.F.normalize(
-                    self.X_all[[lo + fork_off + 1 for lo, _ in undecided_r10_runs]].float(), dim=1
-                )
-                sim_mat = U_cand_p3 @ U_cand_p3.T
-                medoid_idx = int(_pkg.torch.median(sim_mat, dim=1).values.argmax().item())
-                medoid_sims = sim_mat[medoid_idx]
-                if float(medoid_sims.median().item()) >= 0.80:
-                    for idx_u, (lo_u, hi_u) in enumerate(undecided_r10_runs):
-                        if float(medoid_sims[idx_u].item()) >= 0.72:
-                            r10_runs.append((lo_u, hi_u))
-                        else:
-                            nonempty_r10_starts.add(lo_u)
-                else:
-                    r10_runs.extend(undecided_r10_runs)
-            else:
-                r10_runs.extend(undecided_r10_runs)
-
-            neg_r10_pos2.extend(lo_r + fork_off for lo_r, _ in r10_runs)
-
-            U_r10_p3 = (
-                _pkg.F.normalize(self.X_all[[lo + fork_off + 1 for lo, _ in r10_runs]].float(), dim=1)
-                if r10_runs
-                else None
-            )
-            filtered_pos_res: List[int] = [lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)]
-            inferred_empty_r4_pos2: List[int] = []
-            matched_r4_count = 0
-            for lo_r, _hi_r in cand_r4_runs:
-                if ((lo_r + fork_off) in explicit_empty_pos2 or
-                        (has_row_tok_ids and int(row_tok_ids[lo_r + fork_off]) in supp_tok_set)):
-                    neg_r10_pos2.append(lo_r + fork_off)
-                    continue
-                if (lo_r + fork_off) in explicit_nonempty_pos2 or (
-                    has_row_tok_ids and int(row_tok_ids[lo_r + fork_off]) == prom_tok_id
-                ):
-                    filtered_pos_res.append(lo_r + fork_off)
-                    continue
-                if U_r10_p3 is not None and U_r10_p3.shape[0] > 0:
-                    v_p3 = _pkg.F.normalize(self.X_all[lo_r + fork_off + 1].float().unsqueeze(0), dim=1)
-                    if float((v_p3 @ U_r10_p3.T).max().item()) >= 0.86:
-                        inferred_empty_r4_pos2.append(lo_r + fork_off)
-                        continue
-                filtered_pos_res.append(lo_r + fork_off)
-                matched_r4_count += 1
-            explicit_empty_fit = {
-                i for i in explicit_empty_pos2 if self.fit_trajs is None or self.traj_ids[i] in self.fit_trajs
-            }
-            if has_row_tok_ids or explicit_nonempty_pos2 or matched_r4_count > 0 or explicit_empty_fit or not cand_r4_runs:
-                pos_res = filtered_pos_res
-                neg_r10_pos2.extend(inferred_empty_r4_pos2)
-            else:
-                pos_res = [lo_r + fork_off for lo_r, _ in cand_r4_runs] + [
-                    lo_r + fork_off for lo_r in sorted(nonempty_r10_starts)
-                ]
-                neg_r10_pos2 = [i for i in neg_r10_pos2 if i in explicit_empty_fit]
+                captured = [i for i in range(lo, hi) if i in selectors]
+                if len(captured) != 1:
+                    raise ValueError(f"expected one recorded Result selector in eligible rows [{lo},{hi})")
+                cursor, = captured
+                (pos_res if cursor in labels[rows_token] else neg_r10_pos2).append(cursor)
+                if lo < cursor:
+                    neg_res_pos0.append(lo)
+                    neg_res_pos1.extend(range(lo + 1, cursor))
+                neg_res_int3.extend(range(cursor + 1, hi))
             v_prom_res = self._tok_eff(int(res_diode["promote_token_id"]))
             supp_vs_res = [
                 self._tok_eff(int(t))
@@ -571,7 +506,7 @@ class _SolveInduction:
                     })
 
             # `R4 ⊥ R10` `ModePlan:Result` `pos = 0` (`\nPlan:` -> `' Return'` vs `' Confirm'`/`' Verify'`):
-            plan_r4_spec = self.payload_plan.get("readonly_plan_step0_diode")
+            plan_r4_spec = self.turn_framing.get("readonly_plan_step0_diode")
             if self.include_mode_plan and isinstance(plan_r4_spec, dict):
                 plan_offset = int(plan_r4_spec.get("fork_token_offset", 0))
                 min_plan_len = int(plan_r4_spec.get("min_span_tokens", 3))

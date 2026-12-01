@@ -180,8 +180,7 @@ pub fn run_batch_command(
             )
         };
 
-        // `run_headless_worker_session_with_widget_into` passes `reset_model_session = true`, syncing
-        // the new driver's schema context and calling `worker.reset_session()` before prefilling.
+        // Each batch task owns its database driver and opens a fresh worker context.
         let session_res = run_headless_worker_session_with_widget_into(
             &mut driver,
             &mut worker,

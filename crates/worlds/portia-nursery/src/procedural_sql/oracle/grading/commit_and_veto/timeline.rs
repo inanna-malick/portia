@@ -103,7 +103,6 @@ pub(super) fn check_intermediate_commits(
 #[cfg(test)]
 mod tests {
     use crate::procedural_sql::*;
-    use portia_core::Mode;
     use portia_sql::{DbTarget, SqlScalar, SqlxMultiDbBackend};
 
     #[test]
@@ -132,29 +131,8 @@ mod tests {
 
     #[test]
     fn grades_commit_boundaries_and_intercepted_revisions_against_physical_sqlite() {
-        let mut spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 42);
-        spec.pk_storage = PkStorageKind::SingleIntegerPk;
-        let world = ProceduralSqlWorld::new(spec);
-        let mut archived = crate::procedural_sql::oracle::archived_test_rooms::named("timeline_revise");
-        let node = &mut archived;
-        node.scenario = Some(CausalTurn::new(
-            ArcTemplate::GovernedRemediation,
-            StoryBeat::Complication,
-            ResolutionLocus::DbSettled,
-        ));
         let proposed = "UPDATE item SET amount = 48 WHERE site = 1 AND id = 1";
         let approved = "UPDATE item SET amount = 50 WHERE site = 1 AND id = 1";
-        let verify = "SELECT amount FROM item WHERE site = 1 AND id = 1";
-        node.oracle = NodeOracleSpec::CommitWrite {
-            pre_write_tables: PreWriteTables::new(["item"], []),
-            causal_probe_sql: verify.into(),
-            initial_write_sql: proposed.into(),
-            committed_sql: approved.into(),
-            verify_read_sql: verify.into(),
-            // A classic write-only replay may carry a scenario marker for consent checks.
-            final_answer: None,
-            requires_clarification_ask: false,
-        };
         let file = tempfile::NamedTempFile::new().unwrap();
         let db = SqlxMultiDbBackend::open(DbTarget::SqliteFile(file.path().to_owned())).unwrap();
         db.execute_raw_setup(
@@ -165,42 +143,31 @@ mod tests {
              CREATE TRIGGER entered_eleven AFTER UPDATE OF amount ON item WHEN NEW.amount = 11
              BEGIN UPDATE audit_log SET hits = hits + 1 WHERE id = 1; END;"
         ).unwrap();
-        drop(db);
-        let grade = |revision: &str, interim: &[&str]| {
-            let mut steps = vec![
-                ObservedTurnStep::accepted(Mode::Read, verify),
-                ObservedTurnStep::Write {
-                    sql: revision.to_owned(),
-                    resolution: WriteResolution::OperatorRevised,
-                },
-            ];
-            steps.extend(
-                interim
-                    .iter()
-                    .map(|&sql| ObservedTurnStep::accepted(Mode::Write, sql)),
-            );
-            steps.push(ObservedTurnStep::accepted(Mode::Write, approved));
-            steps.push(ObservedTurnStep::accepted(Mode::Read, verify));
-            steps.push(ObservedTurnStep::accepted(
-                Mode::Result,
-                "RETURN empty\nSummary: The requested amount was updated.",
-            ));
-            evaluate_node_submission(
-                &world,
-                node,
-                NodeSubmission::TurnTrace {
-                    inherited_history: &[],
-                    steps: TraceSteps::Synthetic(steps),
-                    pre_sqlite_path: Some(file.path()),
-                    post_sqlite_path: None,
-                },
-            )
+        let check = |revision: &str, interim: &[&str]| -> Result<(), super::F> {
+            let physical = portia_sql::clone_backend_to_temp(&db).unwrap();
+            let schemas = physical.discover_schemas_metadata().unwrap();
+            super::super::validate_revised_proposal(&physical, &schemas, revision)?;
+            let before = TypedDbSnapshot::capture(&physical).unwrap();
+            let mut current = before.clone();
+            let mut deltas = Vec::new();
+            for sql in interim.iter().copied().chain(std::iter::once(approved)) {
+                execute_sqlite_statement(&physical, sql).unwrap();
+                let after = TypedDbSnapshot::capture(&physical).unwrap();
+                deltas.push(current.diff(&after));
+                current = after;
+            }
+            let expected = portia_sql::clone_backend_to_temp(&db).unwrap();
+            execute_sqlite_statement(&expected, approved).unwrap();
+            let expected = TypedDbSnapshot::capture(&expected).unwrap();
+            assert_eq!(current, expected);
+            super::check_intermediate_commits(&before, &expected, &deltas, &schemas)
         };
-        let authorized = grade(
+
+        let authorized = check(
             proposed,
             &["UPDATE item SET amount = 7 WHERE site = 1 AND id = 1"],
         );
-        assert!(authorized.is_pass(), "{authorized:?}");
+        assert!(authorized.is_ok(), "{authorized:?}");
         for scratch in [
             [
                 "UPDATE item SET amount = 7 WHERE site = 1 AND id = 2",
@@ -220,21 +187,17 @@ mod tests {
             ],
         ] {
             assert_eq!(
-                grade(proposed, &scratch),
-                NodeEvalVerdict::Failed {
-                    failure: OracleFailure::IncorrectDbDiff
-                }
+                check(proposed, &scratch),
+                Err(OracleFailure::IncorrectDbDiff)
             );
         }
         // The DML binds, but the cloned database's NOT NULL constraint rejects the proposal.
         assert_eq!(
-            grade(
+            check(
                 "UPDATE item SET amount = NULL WHERE site = 1 AND id = 1",
                 &[]
             ),
-            NodeEvalVerdict::Failed {
-                failure: OracleFailure::InvalidSql
-            }
+            Err(OracleFailure::InvalidSql)
         );
     }
 }

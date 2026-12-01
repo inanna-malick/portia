@@ -14,8 +14,6 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let is_inkling_ckpt = hf.model_type.as_deref().is_some_and(is_inkling2_model_type);
 
     let ManifestEdits {
-        manifest_wire_native_edits,
-        manifest_native_slot_edits,
         manifest_projected_dense_edits,
         manifest_declares_zero_widen_identity,
         pre_inspected_native,
@@ -53,6 +51,12 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 manifest,
             } => (provenance, WireSiteCartridgeManifestJson::from(&*manifest)),
         };
+        if !options.native_slot_edits.is_empty() || !site_cart.native_slot_replacements.is_empty() {
+            bail!("native SwiGLU slot replacements require a dense Qwen checkpoint");
+        }
+        if site_cart.placement_profile.is_some() || site_cart.placement_study.is_some() || !matches!(options.placement_evidence, PlacementExportUse::RequireEvidence) {
+            bail!("physical placement evidence for this recurrent checkpoint is unavailable");
+        }
         if !site_cart.pin_intents.is_empty() {
             bail!("PinIntent requires a Qwen3.5 DeltaNet checkpoint");
         }
@@ -68,7 +72,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         );
     }
 
-    let (prov, cart) = if let Some(pair) = pre_inspected_native {
+    let (prov, mut cart) = if let Some(pair) = pre_inspected_native {
         pair
     } else {
         let inspected = inspect_cartridge(
@@ -97,6 +101,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     };
 
     validate_checkpoint_identity(&cart, &hf)?;
+    let placement_custody = receipt::checked_placement_custody(
+        &cart, checkpoint_dir, &prov, include_banks, options,
+    )?;
     if cart.base_intermediate_size != 0 && cart.base_intermediate_size != hf.intermediate_size {
         bail!(
             "cartridge base_intermediate_size ({}) != checkpoint intermediate_size ({})",
@@ -126,6 +133,26 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         validated_banks.push((bank, bank_map));
     }
 
+    let native_slot_edits = if cart.native_slot_replacements.is_empty() {
+        options.native_slot_edits.clone()
+    } else {
+        verify_manifest_native_base_triplet_witnesses(
+            checkpoint_dir,
+            &hf,
+            &cart.native_slot_replacements,
+        )
+        .context("verifying B11 pre-edit native slot triplet witnesses before export")?;
+        let declared: Vec<_> = std::mem::take(&mut cart.native_slot_replacements)
+            .into_iter()
+            .map(LayerNativeMlpReplaceSpec::from)
+            .collect();
+        if !options.native_slot_edits.is_empty()
+            && !same_native_slot_edits(&declared, &options.native_slot_edits)
+        {
+            bail!("explicit native_slot_edits differ from the manifest native_slot_replacements");
+        }
+        declared
+    };
     let placement = options
         .placement
         .clone()
@@ -135,7 +162,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             }
         } else if cart.permanent_static.is_empty()
             && cart.banks.is_empty()
-            && (!options.native_slot_edits.is_empty() || !manifest_native_slot_edits.is_empty())
+            && !native_slot_edits.is_empty()
         {
             QwenExportPlacement::NativeSlotReplace
         } else {
@@ -143,15 +170,6 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 widened_slots: cart.widened_slots,
             }
         });
-    if !options.native_slot_edits.is_empty()
-        && matches!(placement, QwenExportPlacement::ZeroWidenIdentity { .. })
-    {
-        bail!(
-            "native_slot_edits are incompatible with {}",
-            placement.as_str()
-        );
-    }
-
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
@@ -225,22 +243,8 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             .context("pre-export tied vocabulary/head equality check failed")?;
     }
 
-    let resolved_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> =
-        if !options.native_slot_edits.is_empty() {
-            options.native_slot_edits.clone()
-        } else if !manifest_native_slot_edits.is_empty() {
-            verify_manifest_native_base_triplet_witnesses(
-                checkpoint_dir,
-                &hf,
-                &manifest_wire_native_edits,
-            )
-            .context("verifying B11 pre-edit native slot triplet witnesses before export")?;
-            manifest_native_slot_edits.clone()
-        } else {
-            Vec::new()
-        };
-
-    let has_aux_edits = !resolved_projected_dense_edits.is_empty()
+    let has_aux_edits = !native_slot_edits.is_empty()
+        || !resolved_projected_dense_edits.is_empty()
         || !cart.vocab_patches.is_empty()
         || !cart.pin_intents.is_empty();
     let (mut plan, exported_widened_slots) = match &placement {
@@ -260,7 +264,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                     resolved_projected_dense_edits.len()
                 );
             }
-            if !manifest_native_slot_edits.is_empty() {
+            if !native_slot_edits.is_empty() {
                 bail!(
                     "ZeroWidenIdentity forbids native_slot_replacements; zero-widen identity control must have strictly 0 delta"
                 );
@@ -281,28 +285,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             (p, *widened_slots)
         }
         QwenExportPlacement::NativeSlotReplace => {
-            if resolved_native_slot_edits.is_empty() && !has_aux_edits {
-                bail!(
-                    "NativeSlotReplace requires non-empty native_slot_edits (`native_slot_replacements`), projected_dense_edits, or vocab_patches"
-                );
+            if !has_aux_edits {
+                bail!("NativeSlotReplace requires at least one physical edit");
             }
-            let p = if resolved_native_slot_edits.is_empty() {
-                let mut empty_p = CheckpointPatchPlan::default();
-                empty_p.output_strategy = strategy;
-                empty_p
-            } else {
-                NativeMlpSlotReplacePlan {
-                    layer_prefix: hf.layer_prefix.clone(),
-                    num_layers: hf.num_layers,
-                    hidden_size: hf.hidden_size,
-                    base_intermediate_size: hf.intermediate_size,
-                    target_layers: resolved_native_slot_edits,
-                    output_strategy: strategy,
-                }
-                .into_patch_plan()
-                .context("safetensors-surgeon NativeMlpSlotReplacePlan failed")?
-            };
-            (p, 0usize)
+            (empty_physical_plan(strategy), 0usize)
         }
         QwenExportPlacement::ActiveWiden { widened_slots } => {
             let added_slots = *widened_slots;
@@ -310,9 +296,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 if !by_layer.is_empty() || !has_aux_edits {
                     bail!("cartridge widened_slots must be > 0 for ActiveWiden safetensors export");
                 }
-                let mut empty_p = CheckpointPatchPlan::default();
-                empty_p.output_strategy = strategy;
-                (empty_p, 0usize)
+                (empty_physical_plan(strategy), 0usize)
             } else {
                 if by_layer.is_empty() && !has_aux_edits {
                     bail!(
@@ -338,7 +322,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                         down_cols: bufs.down_cols,
                     });
                 }
-                let mut p = MlpWidenPlan {
+                let p = MlpWidenPlan {
                     layer_prefix: hf.layer_prefix.clone(),
                     num_layers: hf.num_layers,
                     hidden_size: hf.hidden_size,
@@ -350,22 +334,30 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 }
                 .into_patch_plan()
                 .context("safetensors-surgeon MlpWidenPlan validation failed")?;
-                if !resolved_native_slot_edits.is_empty() {
-                    NativeMlpSlotReplacePlan {
-                        layer_prefix: hf.layer_prefix.clone(),
-                        num_layers: hf.num_layers,
-                        hidden_size: hf.hidden_size,
-                        base_intermediate_size: hf.intermediate_size,
-                        target_layers: resolved_native_slot_edits.clone(),
-                        output_strategy: strategy,
-                    }
-                    .apply_before_widen(&mut p)?;
-                }
                 (p, added_slots)
             }
         }
     };
 
+    if !native_slot_edits.is_empty() {
+        let native = NativeMlpSlotReplacePlan {
+            layer_prefix: hf.layer_prefix.clone(),
+            num_layers: hf.num_layers,
+            hidden_size: hf.hidden_size,
+            base_intermediate_size: hf.intermediate_size,
+            target_layers: native_slot_edits,
+            output_strategy: strategy,
+        };
+        if exported_widened_slots == 0 {
+            plan = native
+                .into_patch_plan()
+                .context("building native MLP replacements")?;
+        } else {
+            native
+                .apply_before_widen(&mut plan)
+                .context("composing native MLP replacements with widening")?;
+        }
+    }
     if !cart.pin_intents.is_empty() {
         plan = pin_intent::lower(checkpoint_dir, &cart.pin_intents, plan)?;
     }
@@ -601,6 +593,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         &emitted_banks,
     )?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: placement.as_str().to_string(),
         emitted_banks,
@@ -618,4 +611,29 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .publish_no_clobber()
         .context("R2-16 no-clobber publication failed")?;
     Ok(export_receipt)
+}
+
+fn empty_physical_plan(strategy: OutputStrategy) -> CheckpointPatchPlan {
+    let mut plan = CheckpointPatchPlan::default();
+    plan.output_strategy = strategy;
+    plan
+}
+
+fn same_native_slot_edits(
+    a: &[LayerNativeMlpReplaceSpec],
+    b: &[LayerNativeMlpReplaceSpec],
+) -> bool {
+    let same_bits = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .map(|v| v.to_bits())
+            .eq(b.iter().map(|v| v.to_bits()))
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.layer_index == right.layer_index
+                && left.slot_indices == right.slot_indices
+                && same_bits(&left.gate_rows, &right.gate_rows)
+                && same_bits(&left.up_rows, &right.up_rows)
+                && same_bits(&left.down_cols, &right.down_cols)
+        })
 }

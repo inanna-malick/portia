@@ -7,7 +7,7 @@ use super::commands::{
     UiToWorkerMsg, WorkerToUiEvent,
 };
 use super::runner::{
-    reset_interactive_sql_session, run_live_worker_turn_sequence_with_reset_policy_into,
+    reset_interactive_sql_session, run_live_worker_turn_sequence_with_widget_cancellable_into,
     summarize_cli_session_outcome,
 };
 use crate::app::snapshot::{format_surfaced_error_note, render_two_pane_tui_frame};
@@ -16,7 +16,7 @@ use anyhow::bail;
 use portia_core::{SessionInterruptReply, WriteConfirmReply};
 use portia_rpc::{format_human_readable_session_events, parse_repl_command};
 use portia_runtime::{
-    EpisodeObservation, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
+    EpisodeObservation, SessionOutcomeStatus, WarmKvSessionState, SessionRunError,
     StdioQwenWorkerClient,
 };
 use portia_sql::{parse_clarification_reply, AskInteractionMode, LiveSqlSessionDriver};
@@ -141,8 +141,7 @@ pub fn spawn_session_actor(
                 .enable_all()
                 .build()
                 .expect("build portia-tui-worker tokio wait runtime");
-            let mut needs_session_reset = true;
-            let mut kv_has_tool_obs = false;
+            let mut kv = WarmKvSessionState::default();
             let push_snap = |state: &TwoPaneTuiState| {
                 let _ = event_tx.send(WorkerToUiEvent::StateSnapshot(Box::new(
                     state.session.clone(),
@@ -171,8 +170,7 @@ pub fn spawn_session_actor(
                                     &mut driver,
                                     &mut worker,
                                     &mut tui_state,
-                                    &mut needs_session_reset,
-                                    &mut kv_has_tool_obs,
+                                    &mut kv,
                                 ) {
                                     let (title, detail) = format_surfaced_error_note(&err);
                                     tui_state
@@ -187,8 +185,7 @@ pub fn spawn_session_actor(
                                     &mut driver,
                                     &mut worker,
                                     &mut tui_state,
-                                    &mut needs_session_reset,
-                                    &mut kv_has_tool_obs,
+                                    &mut kv,
                                     &task_prompt,
                                     max_turns,
                                     canned_ask_reply.as_deref(),
@@ -219,8 +216,7 @@ fn run_actor_task_turn(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut StdioQwenWorkerClient,
     tui_state: &mut TwoPaneTuiState,
-    needs_session_reset: &mut bool,
-    kv_has_tool_obs: &mut bool,
+    kv: &mut WarmKvSessionState,
     task_prompt: &str,
     max_turns: usize,
     canned_ask_reply: Option<&str>,
@@ -234,19 +230,13 @@ fn run_actor_task_turn(
 
     let db_ver_before = driver.db_version();
     let mut events = Vec::new();
-    let reset_policy = if *needs_session_reset {
-        SessionResetPolicy::ResetKvPreserveDbSession
-    } else {
-        SessionResetPolicy::PreserveWarmSessionKv
-    };
 
-    let res = run_live_worker_turn_sequence_with_reset_policy_into(
+    let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
         driver,
         worker,
         task_prompt,
         max_turns,
-        reset_policy,
-        kv_has_tool_obs,
+        kv,
         Some(cancel_worker.atomic_flag().as_ref()),
         Some(tui_state),
         &mut events,
@@ -284,12 +274,9 @@ fn run_actor_task_turn(
     }
 
     if was_cancelled {
-        let _ = worker.reset_session();
-        *kv_has_tool_obs = false;
         if !durable_writes_occurred && !has_unverified_writes {
             driver.clear_session_candidate_rows();
         }
-        *needs_session_reset = true;
         tui_state.rollback_streaming_turn();
         if durable_writes_occurred {
             let banner = format!(
@@ -325,10 +312,7 @@ fn run_actor_task_turn(
             }
         };
 
-        *needs_session_reset = res.is_err();
-        if *needs_session_reset {
-            let _ = worker.reset_session();
-            *kv_has_tool_obs = false;
+        if !kv.is_warm() {
             if !durable_writes_occurred && !has_unverified_writes {
                 driver.clear_session_candidate_rows();
             }

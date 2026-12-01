@@ -24,6 +24,35 @@ pub(super) struct AssembledOracleObligations {
     pub(super) positive_router_rows: BTreeMap<usize, usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WorldActivation {
+    world: u32,
+    class: usize,
+}
+
+struct ActivationClasses<'a> {
+    worlds: &'a [u32],
+    ranks: Vec<usize>,
+}
+
+impl ActivationClasses<'_> {
+    fn key(&self, row: usize) -> WorldActivation {
+        WorldActivation { world: self.worlds[row], class: self.ranks[row] }
+    }
+
+    fn distinct_rows(&self, indices: impl Iterator<Item = usize>) -> Vec<usize> {
+        self.distinct_suppression_rows(indices, &BTreeSet::new())
+    }
+
+    fn distinct_suppression_rows(&self, indices: impl Iterator<Item = usize>, positives: &BTreeSet<WorldActivation>) -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        indices.filter(|&row| {
+            let key = self.key(row);
+            !positives.contains(&key) && seen.insert(key)
+        }).collect()
+    }
+}
+
 /// Several actions can be admissible at one router cursor. Share its row across rules.
 pub(in crate::nursery_cmd) fn admissible_router_cursors<K: Ord>(
     captures: impl IntoIterator<Item = (EpistemicRuleTag, usize, K)>,
@@ -43,7 +72,6 @@ pub(in crate::nursery_cmd) fn negative_router_indices<K>(
     cursors.values().filter_map(|(row, modes)| (!modes.contains(&mode)).then_some(*row)).collect()
 }
 
-#[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
 pub(super) fn assemble_oracle_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
     channel: InteractionChannel,
@@ -54,12 +82,9 @@ pub(super) fn assemble_oracle_obligations(
     tokenizer: &TokenizerHarness,
 ) -> Result<AssembledOracleObligations> {
     anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
+    let classes = ActivationClasses { worlds: &harvester.row_trajectory_ids, ranks: harvester.pre_rows.lexical_row_classes()? };
     let targets = &plan.harvest_targets;
-    // Classic manifests place the first payload and plan pairs immediately after R10.
-    let router_rules: Vec<_> = EpistemicRuleTag::ALL
-        .into_iter()
-        .filter(|rule| !harvester.evidence.has_classic || *rule != EpistemicRuleTag::R7dAbstainPolicyHold)
-        .collect();
+    let router_rules = EpistemicRuleTag::ALL;
     let payload_slot_base = 2 * router_rules.len();
     if payload_slot_base > widened_slots {
         bail!(
@@ -68,42 +93,36 @@ pub(super) fn assemble_oracle_obligations(
         );
     }
     let mut positive_router_rows = BTreeMap::new();
-    let targeted = !harvester.evidence.decisions.is_empty() && !harvester.evidence.has_classic;
+    let targeted = !harvester.evidence.decisions.is_empty();
     let mut obligations = Vec::with_capacity(router_rules.len() + 24);
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
-    let router_bg = harvester.distinct_rows(harvester.router_background_rows.iter().copied());
+    let router_bg = classes.distinct_rows(harvester.router_background_rows.iter().copied());
 
-    // A warm prefix can admit several next modes (e.g. `CanonicalPrimary` `R3b` `Mode::Read` vs
-    // `WarmMemoryDirectCommit` `R8a` `Mode::Write`). Order captures with `CanonicalPrimary` rows
-    // first so `router_cursors` picks the canonical row index while `admissible_modes` retains
-    // all observed modes (keeping shared prefixes out of `neg_idx`), and assign multi-mode shared
-    // prefixes (`admissible_modes.len() > 1`) in `positive_prompt_indices` strictly to the
-    // canonical primary trajectory's mode so no vector `X[i*]` forces opposing gates open at once.
+    // The earliest capture supplies the positive when a cursor admits several next modes.
+    let classes = &classes;
     let mut ordered_router_captures: Vec<_> = harvester
         .groups
         .iter()
         .flat_map(|(&rule, rows)| {
             rows.iter().map(move |&row| {
-                let is_alt = harvester.row_trajectory_variants.get(row).copied()
-                    != Some(super::CalibrationTrajectoryVariant::CanonicalPrimary);
-                (is_alt, row, rule, harvester.activation_key(row))
+                (row, rule, classes.key(row))
             })
         })
         .collect();
-    ordered_router_captures.sort_by_key(|a| (a.0, a.1, a.2));
+    ordered_router_captures.sort_by_key(|a| (a.0, a.1));
 
     let mut canonical_mode_by_key = BTreeMap::new();
-    for (_, _, rule, key) in &ordered_router_captures {
+    for (_, rule, key) in &ordered_router_captures {
         canonical_mode_by_key
-            .entry(key.clone())
+            .entry(*key)
             .or_insert_with(|| rule.expected_mode::<Mode>());
     }
     let router_cursors = admissible_router_cursors(
         ordered_router_captures
             .into_iter()
-            .map(|(_, row, rule, key)| (rule, row, key)),
+            .map(|(row, rule, key)| (rule, row, key)),
     );
 
     for (rule_idx, rule) in router_rules.into_iter().enumerate() {
@@ -122,7 +141,7 @@ pub(super) fn assemble_oracle_obligations(
         let pos_idx: Vec<_> = pos_raw
             .into_iter()
             .filter_map(|row| {
-                let key = harvester.activation_key(row);
+                let key = classes.key(row);
                 let &(cursor_row, ref admissible_modes) = &router_cursors[&key];
                 let keep = admissible_modes.len() <= 1
                     || canonical_mode_by_key.get(&key) == Some(&mode);
@@ -163,12 +182,12 @@ pub(super) fn assemble_oracle_obligations(
     for ((mode, boundary, target), rows) in &harvester.payload_groups {
         let obligation_id = format!("payload_{}_{boundary}_{target}", mode.as_str().to_lowercase());
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
-        let distinct = harvester.distinct_rows(captured.iter().copied());
+        let distinct = classes.distinct_rows(captured.iter().copied());
         distinct_payload_positives += distinct.len();
         let distinct_set: BTreeSet<usize> = distinct.iter().copied().collect();
         let pos_keys: BTreeSet<_> = distinct
             .iter()
-            .map(|i| harvester.activation_key(*i))
+            .map(|i| classes.key(*i))
             .collect();
         let competitor_by_row: BTreeMap<usize, TokenId> = rows
             .iter()
@@ -197,7 +216,7 @@ pub(super) fn assemble_oracle_obligations(
             layer: LayerIndex::new(resolved_layer),
             slots: SlotRange::pair(base_intermediate_size + *slot_offset),
             positive_prompt_indices: distinct,
-            negative_prompt_indices: harvester.distinct_suppression_rows(
+            negative_prompt_indices: classes.distinct_suppression_rows(
                 harvester.payload_scope_rows[mode].iter().copied(),
                 &pos_keys,
             ),
@@ -213,6 +232,7 @@ pub(super) fn assemble_oracle_obligations(
 
     append_mode_plan_obligations(
         harvester,
+        classes,
         resolved_layer,
         base_intermediate_size,
         widened_slots,
@@ -281,9 +301,9 @@ pub(in crate::nursery_cmd) fn resolve_starter_contrast(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
 fn append_mode_plan_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
+    classes: &ActivationClasses<'_>,
     resolved_layer: usize,
     base_intermediate_size: usize,
     widened_slots: usize,
@@ -318,12 +338,12 @@ fn append_mode_plan_obligations(
     let targets = &plan.harvest_targets;
     let newline_id = span.sentence_period_diode.promote_token_id.get();
     for starter in &span.step_zero_obligation_diodes {
-        let pos_distinct = harvester.distinct_rows(harvester.plan_probe_post_catalog_pos.iter().copied());
+        let pos_distinct = classes.distinct_rows(harvester.plan_probe_post_catalog_pos.iter().copied());
         let pos_keys: BTreeSet<_> = pos_distinct
             .iter()
-            .map(|i| harvester.activation_key(*i))
+            .map(|i| classes.key(*i))
             .collect();
-        let neg_distinct = harvester.distinct_suppression_rows(
+        let neg_distinct = classes.distinct_suppression_rows(
             harvester.plan_probe_post_catalog_neg.iter().copied(),
             &pos_keys,
         );
@@ -376,12 +396,12 @@ fn append_mode_plan_obligations(
         };
         let obligation_id = format!("plan_{}_close_0_{}", mode.as_str().to_lowercase(), newline_id);
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
-        let distinct = harvester.distinct_rows(captured.iter().copied());
+        let distinct = classes.distinct_rows(captured.iter().copied());
         let pos_keys: BTreeSet<_> = distinct
             .iter()
-            .map(|i| harvester.activation_key(*i))
+            .map(|i| classes.key(*i))
             .collect();
-        let neg_distinct = harvester.distinct_suppression_rows(
+        let neg_distinct = classes.distinct_suppression_rows(
             scope_rows.iter().copied(),
             &pos_keys,
         );

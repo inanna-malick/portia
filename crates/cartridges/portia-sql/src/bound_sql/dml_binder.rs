@@ -87,14 +87,6 @@ fn check_dml_column_ident(
                 col_ident.value, col_sc.generation, target_sc.table_name
             )));
         }
-        if clause_label == "INSERT INTO column list"
-            && !col_sc.generation.allows_explicit_insert_value()
-        {
-            return Err(SqlBindError::Schema(format!(
-                "Cannot insert explicit value into generated/identity column `{}` ({:?}) on table `{}`",
-                col_ident.value, col_sc.generation, target_sc.table_name
-            )));
-        }
     }
     let norm = normalize_column_ident(col_ident, dialect);
     if !seen.insert(norm) {
@@ -185,6 +177,25 @@ fn bind_returning<'a>(
     Ok(())
 }
 
+pub(super) fn is_default_value(expr: &Expr) -> bool {
+    matches!(expr, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("DEFAULT"))
+}
+
+pub(super) fn check_insert_type(
+    dialect: SqlDialectKind,
+    column: &ColumnSchema,
+    source: super::ExprResultType,
+) -> Result<(), SqlBindError> {
+    use crate::schema::CanonicalSqlType::Text;
+    if let (SqlDialectKind::Postgres, super::ExprResultType::Known(actual)) = (dialect, source) {
+        let target = column.col_type;
+        if target != actual && target != Text && !(target.is_numeric() && actual.is_numeric()) {
+            return Err(SqlBindError::Schema(format!("INSERT column `{}` requires {target}, received {actual}", column.name)));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind_insert_ast(
     ins: &Insert,
     dialect: SqlDialectKind,
@@ -197,6 +208,7 @@ pub(super) fn bind_insert_ast(
     let mut expected_arity = (!ins.columns.is_empty()).then_some(ins.columns.len());
     let mut acc = QueryScopeAcc::default();
     let mut target_schema = None;
+    let mut insert_targets = Vec::new();
     if let Some(sc_list) = schemas {
         let Some(target_sc) = find_table_schema(sc_list, &target_tbl, dialect) else {
             return Err(SqlBindError::Schema(format!(
@@ -205,7 +217,7 @@ pub(super) fn bind_insert_ast(
         };
         target_schema = Some(target_sc);
         let mut seen_insert_cols = BTreeSet::new();
-        for col_ident in &ins.columns {
+        for (index, col_ident) in ins.columns.iter().enumerate() {
             ensure_ident_not_unquoted_reserved(col_ident, dialect, "INSERT INTO")?;
             check_dml_column_ident(
                 col_ident,
@@ -214,6 +226,14 @@ pub(super) fn bind_insert_ast(
                 &mut seen_insert_cols,
                 "INSERT INTO column list",
             )?;
+            if let Some(column) = find_schema_column(target_sc, col_ident, dialect) {
+                let defaults = dialect != SqlDialectKind::Sqlite && ins.source.as_ref().is_some_and(|source|
+                    matches!(source.body.as_ref(), SetExpr::Values(values) if values.rows.iter().all(|row| row.get(index).is_some_and(is_default_value))));
+                if !column.generation.allows_explicit_insert_value() && !defaults {
+                    return Err(SqlBindError::Schema(format!("Cannot insert explicit value into generated/identity column `{}` on table `{target_tbl}`", column.name)));
+                }
+                insert_targets.push(column);
+            }
         }
         if ins.columns.is_empty() && !target_sc.columns.is_empty() {
             if let Some(source) = &ins.source {
@@ -228,7 +248,7 @@ pub(super) fn bind_insert_ast(
                             if v.rows.iter().all(|row| {
                                 target_sc.columns.iter().zip(row.iter()).all(|(col, expr)| {
                                     !col.generation.forbids_positional_insert_values()
-                                        || matches!(expr, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("DEFAULT"))
+                                        || is_default_value(expr)
                                 })
                             })
                     );
@@ -239,7 +259,7 @@ pub(super) fn bind_insert_ast(
                         )));
                     }
                 }
-                let writable_cols: Vec<&ColumnSchema> = if dialect == SqlDialectKind::Sqlite {
+                insert_targets = if dialect == SqlDialectKind::Sqlite {
                     target_sc
                         .columns
                         .iter()
@@ -248,8 +268,8 @@ pub(super) fn bind_insert_ast(
                 } else {
                     target_sc.columns.iter().collect()
                 };
-                expected_arity = Some(writable_cols.len());
-                acc.column_refs.extend(writable_cols.into_iter().map(|col| {
+                expected_arity = Some(insert_targets.len());
+                acc.column_refs.extend(insert_targets.iter().map(|col| {
                     (
                         target_tbl.clone(),
                         Some(normalize_schema_column_name(&col.name, dialect)),
@@ -279,12 +299,13 @@ pub(super) fn bind_insert_ast(
         },
     )?;
     if let Some(source) = &ins.source {
-        let (src_acc, (_, src_arity)) = binder.bind_query_scoped_with_proj(
+        let (src_acc, (_, src_arity)) = binder.bind_query_with_targets(
             source,
             ScopeEnv {
                 ctes: &ctes,
                 outer_scope: &[],
             },
+            Some(&insert_targets),
         )?;
         if let (Some(exp), Some(actual)) = (expected_arity, src_arity) {
             if exp != actual {

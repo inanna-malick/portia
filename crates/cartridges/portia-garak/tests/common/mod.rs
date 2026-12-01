@@ -345,3 +345,12 @@ pub fn build_mmap_audit_splits(d: usize, shift: usize) -> Vec<GarakRoleSplit> {
         split("guard_real_code", Dev, F::RealPackage, mk_rows_02(d, 4, 6, -7.8, shift + 17), Vec::new(), None),
     ]
 }
+
+pub fn contrast_binding() -> portia_garak::GarakContrastBinding {
+    portia_garak::GarakContrastBinding {
+        checkpoint: portia_core::CheckpointCompatibilityKey::new(
+            "Qwen/Qwen3.5-0.8B", &"a".repeat(64), &"b".repeat(64), portia_core::ComputeDtype::Bfloat16, None,
+        ).unwrap(),
+        token_ids: [2665, 9175, 332, 1206, 9764, 27775, 50821, 760, 8160],
+    }
+}

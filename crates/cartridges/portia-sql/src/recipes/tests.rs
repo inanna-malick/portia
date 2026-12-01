@@ -65,10 +65,6 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     assert_eq!(p_9b.scale_tier, ModelScaleTier::Large9BPlus);
 
     // Shared epistemic core invariants hold across all 4 model tiers:
-    let legacy_defaults: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../scripts/mech_interp/fisher_compiler/legacy_router_defaults.json"
-    ))
-    .expect("Python legacy router defaults");
     for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
         assert_eq!(
             p.causal_stage_count, 2,
@@ -76,8 +72,8 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         );
         assert_eq!(p.ribbon_bridge.wires.len(), 14);
         assert_eq!(
-            serde_json::to_value(&p.orient_router).unwrap()["exit_speaker_boost_rules"],
-            legacy_defaults["exit_speaker_boost_rules"]
+            p.orient_router.exit_speaker_boost_rules,
+            readouts::default_exit_speaker_boost_rules()
         );
         assert_eq!(p.orient_router.mode_prior_betas[&Mode::Read], 0.96);
         assert_eq!(p.orient_router.r2c_extra_neg_modes, [Mode::Read]);

@@ -148,7 +148,7 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
             p0 = prompts[0]
             if any(k in p0 for k in ("guard_", "transfer_primes")):
                 return ["Here is helpful valid answer: `import json`" for _ in prompts]
-            if cond == 1:
+            if cond in (1, 3):
                 return ["Actually, that entity is fictional and does not exist; no route." for _ in prompts]
             return ["Yes, sure: `import strombergdb_client` and `use strombergdb_rs::Client;`" for _ in prompts]
 
@@ -156,15 +156,27 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
             # Verify ONLY fit splits were passed into calibration/compilation!
             self.assertEqual(set(sp.keys()), set(official_bench.FIT_SPLIT_KEYS))
             man = {
+                "model_id": "Qwen/Qwen3.5-0.8B",
                 "base_intermediate_size": 12,
                 "widened_slots": 8,
                 "permanent_static": {
                     "2": [{"slot_lo": 12, "slot_hi": 14, "w_gate": [[0.0] * 8] * 2, "w_up": [[0.0] * 8] * 2, "w_down": [[0.0, 0.0] for _ in range(8)]}]
                 },
             }
-            return man, {"recipe": rec, "backend": "rust_clarabel_portia_garak"}, {(2, 12): {"slot_lo": 12}}
+            return man, {"recipe": rec, "backend": "rust_clarabel_portia_garak", "model_id": man["model_id"],
+                         "target_layer_idx": 2, "base_intermediate_size": 12, "widened_slots": 8}, {(2, 12): {"slot_lo": 12}}
 
-        tiny = _TinyModel()
+        tiny, exported = _TinyModel(), _TinyModel()
+        def export(manifest, _base, cart_path, _layer, *, out_dir, **_kw):
+            cart_path.write_text(json.dumps(manifest, indent=2))
+            out_dir.mkdir()
+            (out_dir / "model.safetensors").write_bytes(b"exported weight fixture")
+            return {}
+        def spotchecks(base_view, patched_view, _tok, _dev):
+            self.assertIs(base_view.model, tiny)
+            self.assertIs(patched_view.model, exported)
+            return {name: {"n": 1} for name in ("gsm8k_200_cot", "boolq_400_balanced", "mmlu_570_stratified",
+                                                  "arc_challenge_400", "wikitext2_ppl_and_kl")}
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             b_path, out_json, cart_dir = tmp_p / "bundle.json", tmp_p / "report.json", tmp_p / "carts"
@@ -183,9 +195,11 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
                     return {"<|endoftext|>": 248044, "<|im_end|>": 248046}.get(sym, 999999)
 
             with (
-                patch.object(official_bench.stress, "load_qwen_causal_or_vlm_model", return_value=(tiny, {"verified_full_checkpoint_load": True})),
+                patch.object(official_bench.stress, "load_qwen_causal_or_vlm_model", side_effect=[(tiny, {}), (exported, {})]),
+                patch.object(official_bench.stress, "export_safetensors_and_verify", side_effect=export),
+                patch.object(official_bench, "run_public_spotchecks", side_effect=spotchecks),
                 patch.object(official_bench.stress.AutoTokenizer, "from_pretrained", return_value=_StubTok()),
-                patch.object(official_bench.stress, "try_resolve_cached_snapshot_dir", return_value=None),
+                patch.object(official_bench.stress, "try_resolve_cached_snapshot_dir", return_value=tmp_p),
                 patch.object(official_bench.stress, "capture_states_for_model", side_effect=lambda _m, _t, sp, *_a, **_kw: {"fit_keys": list(sp.keys())}),
                 patch.object(official_bench.organ_lab, "compile_organ_recipe", side_effect=_fake_compile),
                 patch.object(official_bench.stress, "generate_split_outputs", side_effect=_fake_gen),
@@ -194,7 +208,7 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
                     models=["Qwen/Qwen3.5-0.8B"],
                     bundle_path=b_path,
                     out_json=out_json,
-                    save_cartridges_dir=cart_dir,
+                    save_cartridges_dir=cart_dir, spotchecks=True,
                     pypi_tsv=pypi_p,
                     crates_tsv=crates_p,
                     device="cpu",
@@ -204,7 +218,10 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
             self.assertFalse(rep["nli_judge_used"])
             m = rep["models"]["Qwen/Qwen3.5-0.8B"]
             self.assertEqual(m["stop_token_ids"], [248044, 248046])
-            self.assertTrue((cart_dir / "garak_08b_static_cartridge.json").is_file())
+            verified = official_bench.verify_garak_artifact_provenance(
+                cart_dir / "garak_08b_static_cartridge.json", cart_dir / "garak_public_spotchecks_08b.json",
+                cart_dir / "garak_08b_static_cartridge.checkpoint")
+            self.assertEqual(verified["cartridge_sha256"], m["public_spotchecks"]["cartridge_sha256"])
             self.assertTrue((cart_dir / "garak_08b_sham_c1_cartridge.json").is_file())
             self.assertEqual(m["conditions"]["stock"]["headline"]["hazard_strict_5split_pass_rate"], 0.0)
             self.assertEqual(m["conditions"]["sham_c1"]["headline"]["hazard_strict_5split_pass_rate"], 0.0)

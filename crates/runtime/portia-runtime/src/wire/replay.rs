@@ -450,6 +450,7 @@ pub(crate) fn validate_replay_banks(policy: &BankResolutionPolicy, spans: &[Epis
 
 /// Advance `env` by one deterministic fast-forward step (`oracle_capture_repl` trajectory helper)
 /// and return `(SessionEvent, replay_spans)` with strict ChatML alternation preserved.
+#[allow(clippy::too_many_arguments)]
 pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Sized>(
     env: &mut E,
     turn_index: usize,
@@ -458,6 +459,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
     payload: &str,
     ask_reply: Option<&portia_core::SessionInterruptReply>,
     bank_policy: &BankResolutionPolicy,
+    wire_style: QwenTurnWireStyle,
 ) -> Result<(SessionEvent<E::Observation>, Vec<EpisodeWireSpan>)> {
     let legal = env.legal_modes().map_err(RuntimeError::from_env_error)?;
     if !legal.as_slice().contains(&mode) {
@@ -482,8 +484,9 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
         }
         .into());
     }
-    let mut spans =
-        emit_replay_spans_for_turn(turn_index, mode, plan, payload, bank_policy).to_vec();
+    let mut spans = emit_replay_spans_for_turn_with_style(
+        turn_index, mode, plan, payload, bank_policy, wire_style,
+    ).to_vec();
     if !matches!(mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation() {
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
@@ -513,7 +516,10 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
     let event = SessionEvent {
         mode,
         route: mode.route_tag(),
-        plan: plan.trim_end_matches(['\r', '\n']).to_string(),
+        plan: match wire_style {
+            QwenTurnWireStyle::PreThinkWithPlan => plan.trim_end_matches(['\r', '\n']),
+            QwenTurnWireStyle::PostThinkDirect => plan,
+        }.to_owned(),
         payload: payload.to_string(),
         action,
         observation: obs,

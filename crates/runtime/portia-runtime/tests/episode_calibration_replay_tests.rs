@@ -659,7 +659,12 @@ proptest! {
             &policy,
         ).expect("replay spans");
         let live_text: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
-        let replay_text: String = replay.iter().map(|s| s.text.as_str()).collect();
+        let recorded = machine.turn_replay_spans(&policy)?;
+        let replay_text: String = replay.iter().map(|s| match s.kind {
+            EpisodeSpanKind::AssistantCollapsedSpan { turn_index, collapsed_index } =>
+                recorded[turn_index][collapsed_index].text.as_str(),
+            _ => s.text.as_str(),
+        }).collect();
         prop_assert_eq!(&live_text, &replay_text);
         validate_alternating_chatml_roles(&format!("{replay_text}<|im_start|>user\ndone<|im_end|>\n"))?;
     }
@@ -752,7 +757,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
     assert_eq!(turn_index, 2);
     assert_eq!(widget, AskWidgetKind::WriteSqlConfirm { sql: "UPDATE accounts SET balance = 800 WHERE id = 7;".into() });
     verify_single_pen_schedule(&completed_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).expect("single-pen schedule");
-    assert!(spans_so_far.iter().any(|s| matches!(
+    assert!(!spans_so_far.iter().any(|s| matches!(
         s.kind,
         EpisodeSpanKind::UserPromptSegment { segment: PrefillSegmentKind::Schema, .. }
     )));
@@ -804,7 +809,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
         .expect_err("dup write");
     assert!(matches!(err2.downcast_ref::<SessionRunError>(), Some(SessionRunError::RepeatedTurn { first_turn: 2, repeated_turn: 4, mode: Mode::Write, .. })));
 
-    // 3. Double-newline `271 -> 198` healing across live stdio pipe:
+    // 3. Preserve the sampled double-newline token across live stdio pipe:
     let py_script = r#"python3 -u -c '
 import json, sys
 samples = [(5140," PRO"),(11261,"BE"),(60,"]"),(3001," Check."),(271,"\n\n"),(4001,"SHOW TABLES;"),(198,"\n"),(5001,"</sql>"),(27604," RESULT"),(60,"]"),(3002," Done."),(271,"\n\n"),(4002,"{\"rows\":[],\"summary\":\"ok\"}"),(198,"\n"),(5002,"</result>")]
@@ -812,7 +817,7 @@ for raw in sys.stdin:
     req = json.loads(raw); op = req["op"]
     if op in ("reset_session", "prefill"): print(json.dumps({"status":"prefilled","token_ids":[1]}))
     elif op == "sample_token": tid, p = samples.pop(0); print(json.dumps({"status":"sampled_token","token_id":tid,"token_piece":p,"token_ids":[tid]}))
-    elif op == "consume_token": assert req["token_id"] != 271; print(json.dumps({"status":"consumed_token","token_ids":[req["token_id"]]}))
+    elif op == "consume_token": assert req["token_id"] == tid; print(json.dumps({"status":"consumed_token","token_ids":[req["token_id"]]}))
 '"#;
     let mut stdio_w = StdioQwenWorkerClient::spawn_shell(py_script).expect("spawn python");
     let (_, rcpt2, _) = drive_episode_with_worker(
@@ -823,7 +828,7 @@ for raw in sys.stdin:
         None,
         |_, _| unreachable!(),
         |_| {},
-    ).expect("stdio 271->198");
+    ).expect("stdio sampled token identity");
     assert_eq!(rcpt2.status, SessionOutcomeStatus::Completed);
 
     // 4. Deterministic wire/scanner seams (`'abc\'`, `<schema>` newline, `<tool_response>` literal, `Mode::Ask` JSON/brace):
@@ -930,8 +935,19 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     replay_wire_spans_into_worker(&mut exact_worker, &live_spans, KvPrefillDisposition::ResetSessionKv).unwrap();
     let replay_spans = emit_replay_spans_for_episode(0, "Inspect accounts.", KvPrefillDisposition::ResetSessionKv, &events, &policy).unwrap();
     assert_eq!(replay_spans.len(), 15);
-    let (_, ff_spans) = fast_forward_turn_in_env(&mut MockDomainEnv::default(), 0, Mode::Probe, "Fast-forward.", "SHOW TABLES;", None, &policy).unwrap();
-    validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
+    use portia_core::relay::QwenTurnWireStyle::{PostThinkDirect, PreThinkWithPlan};
+    for style in [PreThinkWithPlan, PostThinkDirect] {
+        let plan = "Fast-forward.\n";
+        let (event, ff_spans) = fast_forward_turn_in_env(
+            &mut MockDomainEnv::default(), 0, Mode::Probe, plan, "SHOW TABLES;", None, &policy, style,
+        ).unwrap();
+        let emitted = portia_runtime::emit_replay_spans_for_turn_with_style(
+            0, event.mode, &event.plan, &event.payload, &policy, style,
+        );
+        assert_eq!(&ff_spans[..4], &emitted);
+        assert_eq!(event.plan.ends_with('\n'), style == PostThinkDirect);
+        validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
+    }
 
     // 3. Stdio 8 MiB line cap, crash stderr tail, timeout, wire helpers, & untraced `<tool_response>` history guard:
     assert_eq!(MAX_WORKER_LINE_BYTES, 8 * 1024 * 1024);

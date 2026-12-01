@@ -136,6 +136,7 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
         vec!["table_name".to_string()],
         vec![],
         WriteConfirmState::Ready,
+        "-- (0 tables)".into(),
     );
     let ok_json = serde_json::to_string(&valid_ok).unwrap();
     let round_trip_ok: DriverObservation = serde_json::from_str(&ok_json).unwrap();
@@ -524,7 +525,7 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
 
 fn test_receipt(before: u64, after: u64, rows_affected: usize) -> WriteCommitReceipt {
     WriteCommitReceipt { op: None, target_table: None, db_version_before: before,
-        db_version_after: after, rows_affected, mutated_tables: Default::default() }
+        db_version_after: after, rows_affected, effect_coverage: Default::default(), mutated_tables: Default::default() }
 }
 
 #[test]
@@ -712,7 +713,8 @@ fn strip_markdown_code_fence_and_wire_obs_preserve_projection_order_and_schema_s
     assert_eq!(strip_markdown_code_fence("  SELECT 1;  "), "SELECT 1;");
 
     let driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE wallets (z_col TEXT NOT NULL, a_col INTEGER PRIMARY KEY);"
+        "CREATE TABLE wallets (z_col TEXT NOT NULL, a_col INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert_eq!(
@@ -750,7 +752,8 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
          CREATE TABLE vaults (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
          CREATE TABLE holds (hold_id INTEGER PRIMARY KEY, vault_id INTEGER NOT NULL REFERENCES vaults(id) ON DELETE RESTRICT);
          INSERT INTO vaults VALUES (1, 500);
-         INSERT INTO holds VALUES (10, 1);"
+         INSERT INTO holds VALUES (10, 1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 

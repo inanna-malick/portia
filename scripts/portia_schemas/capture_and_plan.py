@@ -10,13 +10,13 @@ from ._json import Field, read_json
 
 SQL_MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _U32_MAX = 0xFFFF_FFFF
-_EXO_CHANNELS = "fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split()
-_WIRE_BANK_KEYS = frozenset({
+EXO_13_CHANNELS = frozenset("fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split())
+WIRE_BANK_KEYS = frozenset({
     "Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
     *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
     *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
       for mode in SQL_MODES),
-    *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in _EXO_CHANNELS),
+    *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in EXO_13_CHANNELS),
 })
 
 
@@ -192,8 +192,12 @@ class PayloadDiode(TokenContrast):
         if row.value is None:
             return None
         contrast = TokenContrast._read(row)
-        return cls(**vars(contrast), fork_token_offset=row.get("fork_token_offset", 2).uint(),
-                   min_span_tokens=row.get("min_span_tokens", 7).uint())
+        offset = row.get("fork_token_offset").uint()
+        minimum = row.get("min_span_tokens")
+        span = minimum.uint()
+        if offset >= span:
+            minimum.fail("must include the declared fork token")
+        return cls(**vars(contrast), fork_token_offset=offset, min_span_tokens=span)
 
 
 @dataclass(frozen=True)
@@ -220,13 +224,13 @@ class PayloadDiodes:
     include_closers: bool
     base_payload_beta: float
     result_array_open_diode: PayloadDiode | None
-    readonly_plan_step0_diode: PayloadDiode | None
+    close_token_id: int
 
     @classmethod
     def _read(cls, row: Field) -> PayloadDiodes:
         return cls(row.get("include_closers").boolean(), row.get("base_payload_beta").number(),
                    PayloadDiode._optional(row.get("result_array_open_diode", None)),
-                   PayloadDiode._optional(row.get("readonly_plan_step0_diode", None)))
+                   row.get("close_token_id").uint(_U32_MAX))
 
 
 @dataclass(frozen=True)
@@ -243,24 +247,80 @@ class ObligationDiode:
 
 
 @dataclass(frozen=True)
+class SentencePeriodDiode:
+    promote_token_id: int
+    newline_family_token_ids: tuple[int, ...]
+    manager_subtract_scale: float
+    base_amp: float
+
+    @classmethod
+    def _read(cls, row: Field) -> SentencePeriodDiode:
+        return cls(row.get("promote_token_id").uint(_U32_MAX),
+                   tuple(item.uint(_U32_MAX) for item in row.get("newline_family_token_ids").items()),
+                   row.get("manager_subtract_scale").number(), row.get("base_amp").number())
+
+
+def turn_framing(plan: object) -> dict:
+    """Check the framing discriminator before an active solver reads its variant fields."""
+    root = Field(plan)
+    for key in ("wire_style", "step_zero_induction_ledges", "step_zero_obligation_diodes", "sentence_period_diode"):
+        if key in root.obj():
+            root.get(key).fail("unexpected flat framing field")
+    if "readonly_plan_step0_diode" in root.get("payload_diodes").obj():
+        root.get("payload_diodes").get("readonly_plan_step0_diode").fail("unexpected payload field")
+    node = root.get("turn_framing")
+    fields = node.obj()
+    kind = node.get("kind").one_of(("pre_think_with_plan", "post_think_direct"))
+    if kind == "post_think_direct":
+        if fields.keys() != {"kind"}:
+            node.fail("post_think_direct cannot contain plan-stage fields")
+    else:
+        node.get("step_zero_induction_ledges").items()
+        node.get("step_zero_obligation_diodes").items()
+        SentencePeriodDiode._read(node.get("sentence_period_diode"))
+    return fields
+
+
+@dataclass(frozen=True)
+class PostThinkDirect:
+    pass
+
+
+@dataclass(frozen=True)
+class PreThinkWithPlan:
+    sentence_period_diode: SentencePeriodDiode
+    step_zero_induction_ledges: tuple[InductionLedge, ...]
+    step_zero_obligation_diodes: tuple[ObligationDiode, ...]
+    readonly_plan_step0_diode: PayloadDiode | None
+
+    @classmethod
+    def _read(cls, node: Field) -> PreThinkWithPlan:
+        return cls(SentencePeriodDiode._read(node.get("sentence_period_diode")),
+                   tuple(InductionLedge._read(item) for item in node.get("step_zero_induction_ledges").items()),
+                   tuple(ObligationDiode._read(item) for item in node.get("step_zero_obligation_diodes").items()),
+                   PayloadDiode._optional(node.get("readonly_plan_step0_diode", None)))
+
+
+@dataclass(frozen=True)
 class LoweredCircuitPlan:
     target_layer: int
     aux_layer: int | None
     payload_diodes: PayloadDiodes
     shared_induction_ledges: tuple[InductionLedge, ...]
-    step_zero_induction_ledges: tuple[InductionLedge, ...]
-    step_zero_obligation_diodes: tuple[ObligationDiode, ...]
+    turn_framing: PreThinkWithPlan | PostThinkDirect
 
     @classmethod
     def from_dict(cls, data: object) -> LoweredCircuitPlan:
         root = Field(data)
         root.get("schema_version").one_of(("portia-sql-circuit-plan-v1",))
+        framing = turn_framing(data)
+        recipe = (PreThinkWithPlan._read(root.get("turn_framing"))
+                  if framing["kind"] == "pre_think_with_plan" else PostThinkDirect())
         aux = root.get("aux_layer", None)
         return cls(root.get("target_layer").uint(), None if aux.value is None else aux.uint(),
                    PayloadDiodes._read(root.get("payload_diodes")),
                    tuple(InductionLedge._read(item) for item in root.get("shared_induction_ledges", []).items()),
-                   tuple(InductionLedge._read(item) for item in root.get("step_zero_induction_ledges").items()),
-                   tuple(ObligationDiode._read(item) for item in root.get("step_zero_obligation_diodes").items()))
+                   recipe)
 
     @classmethod
     def from_json_path(cls, path: str | Path) -> LoweredCircuitPlan:
@@ -268,12 +328,20 @@ class LoweredCircuitPlan:
 
     def lookup_diode_or_ledge(self, name: str) -> PayloadDiode | ObligationDiode | InductionLedge | None:
         """Look up a payload field name, obligation ID or ledge name; absent on some tiers."""
-        if name in ("result_array_open_diode", "readonly_plan_step0_diode"):
-            return getattr(self.payload_diodes, name)
-        for ledge in (*self.shared_induction_ledges, *self.step_zero_induction_ledges):
+        if name == "result_array_open_diode":
+            return self.payload_diodes.result_array_open_diode
+        for ledge in self.shared_induction_ledges:
             if ledge.name == name:
                 return ledge
-        return next((item for item in self.step_zero_obligation_diodes if item.obligation_id == name), None)
+        framing = self.turn_framing
+        if isinstance(framing, PreThinkWithPlan):
+            if name == "readonly_plan_step0_diode":
+                return framing.readonly_plan_step0_diode
+            for ledge in framing.step_zero_induction_ledges:
+                if ledge.name == name:
+                    return ledge
+            return next((item for item in framing.step_zero_obligation_diodes if item.obligation_id == name), None)
+        return None
 
 
 @dataclass(frozen=True)
@@ -291,7 +359,7 @@ class CartridgeManifestHeader:
         banks = root.get("banks", {})
         for name in banks.obj():
             layers = banks.get(name)
-            if name not in _WIRE_BANK_KEYS:
+            if name not in WIRE_BANK_KEYS:
                 layers.fail("expected a canonical WireBankKey")
             for layer in layers.obj():
                 entries = layers.get(layer)
@@ -339,34 +407,6 @@ def localized_abstain_openers(meta):
             if bank in ledges and bank != banks[row - 1]:
                 excluded[ledges[bank]].add(row)
     return excluded
-
-
-def is_post_think_capture(meta: dict | None, model_id: str | None = None) -> bool:
-    """Return `True` when capture metadata or model ID selects `QwenTurnWireStyle::PostThinkDirect`."""
-    m = meta if isinstance(meta, dict) else {}
-    ws = str(m.get("wire_style") or ((m.get("provenance") or {}).get("wire_style") if isinstance(m.get("provenance"), dict) else "") or "").strip().lower()
-    if ws == "post_think_direct":
-        return True
-    if ws == "pre_think_with_plan":
-        return False
-    for cand in (model_id, m.get("canonical_model_family"), m.get("model_family")):
-        low = str(cand or "").strip().lower()
-        if not low:
-            continue
-        if low.endswith("-base"):
-            return False
-        if "qwen3.5-" in low or "qwen3-" in low:
-            return True
-    rbs = m.get("capture_row_banks")
-    if isinstance(rbs, list) and "OrientTrunk" in rbs and any(str(b).startswith("ModePayload:") for b in rbs):
-        if not any(str(b).startswith("ModePlan:") for b in rbs):
-            has_plan_ob = any(
-                str(ob.get("bank_name") or "").startswith("ModePlan:") and bool(ob.get("positive_prompt_indices"))
-                for ob in (m.get("obligations") or ())
-            )
-            if not has_plan_ob:
-                return True
-    return False
 
 
 def router_token_modes(root: Field) -> dict[int, str]:

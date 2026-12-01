@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from worker_common.banks import normalize_bank_key
+from worker_common.banks import canonical_manifest_bank
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.tensor_vm import TorchTensorVm
 
@@ -64,26 +64,11 @@ def _build_mux(eng: Any, spec: dict[str, Any]) -> _Mux:
     if not isinstance(raw_banks, list) or not raw_banks:
         raise ValueError("register_mux requires non-empty bank_names")
     carts = getattr(eng, "cartridges", {}) or {}
-    resolved_banks: list[str] = []
-    for raw_b in raw_banks:
-        if not isinstance(raw_b, str) or not raw_b.strip():
-            raise ValueError("register_mux.bank_names entries must be non-empty strings")
-        stripped = raw_b.strip()
-        if stripped == "Base":
-            resolved_banks.append("Base")
-        elif stripped in carts:
-            resolved_banks.append(stripped)
-        else:
-            norm_b = normalize_bank_key(stripped)
-            if norm_b == "Base":
-                resolved_banks.append("Base")
-            elif norm_b in carts:
-                resolved_banks.append(norm_b)
-            else:
-                raise ValueError(
-                    f"register_mux bank {raw_b!r} ({norm_b!r}) is not mounted on engine "
-                    f"(available: {sorted(k for k in carts.keys() if k != 'Base')})"
-                )
+    resolved_banks = [canonical_manifest_bank(bank) for bank in raw_banks]
+    for bank in resolved_banks:
+        if bank != "Base" and bank not in carts:
+            raise ValueError(f"register_mux bank {bank!r} is not mounted on engine "
+                             f"(available: {sorted(carts)})")
     num_banks = len(resolved_banks)
 
     raw_sparse = spec.get("sparse_token_classes") or {}

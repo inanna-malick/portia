@@ -101,7 +101,7 @@ class TestV6Publication(unittest.TestCase):
                         harvest_and_compile_full_select_relational_bridge=('0', [diode(2, 1, .001)], [], s2, None),
                         compile_machine1_cgs2_and_cardinality_organ=('0', [], [], [diode(2, 0, .001)], dict(mem_heads=[])),
                         recapture_machine1_grazing={}, _guard_binding_receipt={'by_entry': {'cold': binding, 'warm': binding}},
-                        v5_silence={}, v5_shadow={}, render_v5_card=None, assess_rails=dict(status='passed', failures=[])).items():
+                        measure_interior_silence={}, measure_payload_shadow={}, render_payload_diagnostics=None, assess_rails=dict(status='passed', failures=[])).items():
                     mocks.enter_context(patch.object(compiler, name, return_value=value))
 
                 # Inject each fault into the real fusion path independently. The tiny router writes let an
@@ -124,6 +124,7 @@ class TestV6Publication(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, 'slot width 130' if case == 'overflow' else 'S4 static fusion failed'):
                         compiler.main()
+                self.assertEqual(fit.call_args.kwargs['auxiliary_transport'].dst_layer, 1)
                 self.assertEqual(fit.call_args.kwargs['max_target_orient_slots'], 126)
                 self.assertNotIn('extra_widened_slots', fit.call_args.kwargs)
                 files = sorted((root/'cartridges_v6').glob('*.json'))

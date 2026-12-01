@@ -16,12 +16,12 @@ use portia_garak::concolic::{
 use portia_garak::{
     GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec,
     GarakPartition, GarakProbeFamily, GarakReadoutSpec, GarakRoleSplit, GarakSolverError,
-    GARAK_CONTRAST_TOKEN_IDS,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
 mod common;
+use common::contrast_binding;
 use common::{role_split, sample_14_role_splits as sample_role_splits};
 
 fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
@@ -31,7 +31,7 @@ fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
         let ax = (j + 14) % d;
         (w_gate[j][ax], w_up[j][ax], w_down[ax][j]) = (0.35, 0.30, 0.25);
     }
-    let w_u_rows: BTreeMap<String, Vec<f64>> = GARAK_CONTRAST_TOKEN_IDS.iter().enumerate().map(|(idx, &tid)| {
+    let w_u_rows: BTreeMap<String, Vec<f64>> = contrast_binding().token_ids.iter().enumerate().map(|(idx, &tid)| {
         let mut row = vec![0.0; d];
         row[16 + (idx % (d - 18))] = 1.8;
         (tid.to_string(), row)
@@ -46,6 +46,7 @@ fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
         stage: GarakStagePlan::Single { stance: StageInput { splits, x_lang_nuisance: None } },
         calibrated_angles: GarakCalibratedAngles::default(),
         readout: GarakReadoutSpec::FullDownstreamMlp {
+            contrast_binding: contrast_binding(),
             w_u_rows,
             final_norm_weight: vec![0.1; d],
             post_attn_norm_weight: vec![0.1; d],

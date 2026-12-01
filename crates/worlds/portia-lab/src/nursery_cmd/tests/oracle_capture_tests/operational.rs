@@ -148,19 +148,19 @@ fn assert_capture(
                 .iter()
                 .find(|t| arms[arm]["episode_index"] == t.episode_index)
                 .unwrap();
-            let original_count = tree.world.operational_physical_rows().unwrap();
+            let original_count = tree.world.operational_physical_rows();
             let minimized = ProceduralSqlWorld::try_from_causal(
                 tree.world.partition(),
                 tree.world.seed(),
                 serde_json::from_value(shrunk["arms"][arm]["state"].clone()).unwrap(),
             )
             .unwrap();
-            let smaller_count = minimized.operational_physical_rows().unwrap();
+            let smaller_count = minimized.operational_physical_rows();
             assert_eq!(shrunk["original_physical_rows"][arm], original_count);
             assert_eq!(shrunk["arms"][arm]["physical_rows"], smaller_count);
             assert!(smaller_count < original_count);
             let reduced = &shrunk["arms"][arm];
-            assert!(minimized.causal_state().unwrap().disturbances.is_empty());
+            assert!(minimized.causal_state().disturbances.is_empty());
             assert_eq!(shrunk["original_sizes"][arm]["physical_rows"], original_count);
             for (axis, metric) in [
                 ("nullable_facet", "nullable_columns"),
@@ -204,6 +204,38 @@ fn assert_capture(
             assert_eq!(agrees, arms[arm]["warrant"][0] == "Read");
             assert_eq!(shrunk["arms"][arm]["original_failure_reproduced"], !agrees);
             agreements.insert(agrees);
+            let boundary = &pair["boundaries"][arm];
+            if !agrees {
+                assert_eq!(boundary["flipped_axis"], "row_budget");
+                let pass = &boundary["pass"];
+                let fail = &boundary["fail"];
+                assert_eq!(pass["seed"]["operational_rows"].as_u64().unwrap() + 1,
+                    fail["seed"]["operational_rows"].as_u64().unwrap());
+                assert_eq!(pass["evidence"]["rule"], fail["evidence"]["rule"]);
+                assert_eq!(pass["evidence"]["warrant"], fail["evidence"]["warrant"]);
+                assert_eq!(pass["seed"]["projection"], fail["seed"]["projection"]);
+                assert_ne!(pass["evidence"]["history_sha256"], fail["evidence"]["history_sha256"]);
+                assert_ne!(pass["evidence"]["tool_observations_sha256"], fail["evidence"]["tool_observations_sha256"]);
+                assert_ne!(pass["evidence"]["observed"], fail["evidence"]["observed"]);
+                let pass_row = pass["evidence"]["activation_row"].as_u64().unwrap() as usize;
+                let fail_row = fail["evidence"]["activation_row"].as_u64().unwrap() as usize;
+                assert_eq!(pass_row, fail_row);
+                for grade in ["pass", "fail"] {
+                    for hook in ["activations", "residuals"] {
+                        let primary = &matrices[&format!("boundary.{grade}.{hook}.22")][pass_row];
+                        let auxiliary = &matrices[&format!("boundary.{grade}.{hook}.15")][pass_row];
+                        assert_eq!(primary.len(), matrices["activations.22"][row].len());
+                        assert_eq!(primary.len(), auxiliary.len());
+                        let expected = if grade == "pass" { 1.0 } else { 0.0 };
+                        assert_eq!(primary[29], expected);
+                        let offset = if hook == "activations" { 0.01 } else { 0.02 };
+                        assert!((auxiliary[29] - expected - offset).abs() < 1e-5);
+                    }
+                }
+            } else {
+                assert!(boundary.is_null());
+            }
+
             let lanes = &matrices[&format!("sibling_pairs.post_{sign}_mean.22")];
             assert_eq!(lanes.len(), records.len());
             assert_eq!(lanes[index], matrices["activations.22"][row]);
@@ -250,6 +282,9 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         &tokenizer_path,
         tokenizer.tok_env().tok_trie().vocab_size(),
     );
+    // Inject a measured, one-row decision boundary in this fixture's actual public wire.
+    // The worker sees only catalog sizes. Its label changes at 8 observed rows.
+    fs::write(checkpoint.join("small-catalog-ask"), []).unwrap();
     let seed = 5851;
     for (channel, slug) in [
         (InteractionChannel::HumanColleague, "human"),
@@ -262,7 +297,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         for tree in &mut trees {
             // Select both independent disturbances explicitly so this test remains stable
             // as the ordinary training portfolio changes its sampled mix.
-            let mut state = *tree.world.causal_state().unwrap();
+            let mut state = *tree.world.causal_state();
             state.disturbances = OperationalDisturbances { nullable_facet: true, linked_history: true, ..Default::default() };
             let world = ProceduralSqlWorld::try_from_causal(tree.world.partition(), seed, state).unwrap();
             *tree = try_operational_tree(world, channel, tree.episode_index).unwrap();
@@ -407,14 +442,14 @@ fn assert_strict_remittance_arm(
 ) -> anyhow::Result<usize> {
     use portia_nursery::procedural_sql::{open_node_pre_state_backend, query_sqlite_relation};
     let reduced = &witness["arms"][index];
-    let original_state = tree.world.causal_state().unwrap();
+    let original_state = tree.world.causal_state();
     let state = serde_json::from_value(reduced["state"].clone())?;
     let world =
         ProceduralSqlWorld::try_from_causal(tree.world.partition(), tree.world.seed(), state)?;
     assert_eq!(state.projection, original_state.projection);
     assert!(state.operational_rows < original_state.operational_rows);
-    let source_count = tree.world.operational_physical_rows().unwrap();
-    let reduced_count = world.operational_physical_rows().unwrap();
+    let source_count = tree.world.operational_physical_rows();
+    let reduced_count = world.operational_physical_rows();
     assert_eq!(witness["original_physical_rows"][index], source_count);
     assert_eq!(reduced["physical_rows"], reduced_count);
     assert!(reduced_count < source_count);

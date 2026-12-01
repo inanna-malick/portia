@@ -7,6 +7,7 @@ fn live_turn_loop_seals_a_sampled_mode_outside_the_mounted_grammar() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert_eq!(
@@ -52,8 +53,7 @@ for line in sys.stdin:
         &mut worker,
         "Inspect wallet 101.",
         4,
-        true,
-        &mut false,
+        &mut portia_runtime::WarmKvSessionState::default(),
         &mut events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )

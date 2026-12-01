@@ -24,7 +24,7 @@ fn sealed_mode_is_rejected_at_the_mode_boundary_with_zero_panic() {
             CartridgeBank::OrientTrunk,
             GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
                 " READ]".to_string(),
-                [" ABSTAIN]".to_string()]
+                [" READ]\n", " ABSTAIN]", " ABSTAIN]\n"].map(str::to_owned)
             )),
         )
     );

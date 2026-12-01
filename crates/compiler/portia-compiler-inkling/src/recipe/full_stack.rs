@@ -587,6 +587,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        placement_study: None,
         placement_profile: None,
         base_intermediate_size: recipe.moe_intermediate_size,
         widened_slots: max_widened_slots,

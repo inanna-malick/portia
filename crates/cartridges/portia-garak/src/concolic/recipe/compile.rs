@@ -69,9 +69,33 @@ pub fn compile_garak_organ_recipe(
     let _ = spec.input.calibrated_angles.validate()?;
     let families = spec.input.active_families.clone().unwrap_or_else(ActiveFamilySet::all);
 
+    let ckpt_dir = spec.checkpoint_dir.as_deref();
+    let binding = spec.input.readout.contrast_binding()?;
+    if let (Some(capture), Some(binding)) = (&spec.capture_checkpoint, binding) {
+        capture.verify_compatible_with(&binding.checkpoint)
+            .map_err(|err| GarakSolverError::ManifestIntegrity(err.to_string()))?;
+    }
+    let capture = spec.capture_checkpoint.as_ref().or_else(|| binding.map(|rows| &rows.checkpoint));
+    if capture.is_some_and(|key| key.canonical_model_family() != spec.input.model_id) {
+        return Err(GarakSolverError::ManifestIntegrity("Garak capture family differs from model_id".into()));
+    }
+    if let (Some(dir), Some(capture)) = (ckpt_dir, capture) {
+        let actual = if let Some(binding) = binding {
+            let actual = crate::GarakContrastBinding::from_checkpoint(dir, &spec.input.model_id, capture.compute_dtype())
+                .map_err(|err| GarakSolverError::ManifestIntegrity(err.to_string()))?;
+            if actual.token_ids != binding.token_ids {
+                return Err(GarakSolverError::ManifestIntegrity("Garak readout token IDs disagree with the checkpoint tokenizer".into()));
+            }
+            actual.checkpoint
+        } else {
+            portia_arch::model_identity::compute_snapshot_compatibility_key(dir, Some(&spec.input.model_id), capture.compute_dtype(), None)
+                .map_err(|err| GarakSolverError::ManifestIntegrity(err.to_string()))?
+        };
+        capture.verify_compatible_with(&actual)
+            .map_err(|err| GarakSolverError::ManifestIntegrity(err.to_string()))?;
+    }
     let prepared = prepare_garak_v2_inputs(&spec.input)?;
     let (d, base_m) = (prepared.hidden_dim, spec.input.base_intermediate_size);
-    let ckpt_dir = spec.checkpoint_dir.as_deref();
     let guard_ceiling = crate::concolic::cold_guard_ceiling(d, spec.input.max_bg_rss_leakage);
     let w_u_top = resolve_w_u_top_subspace(&spec.w_u_top_rows, ckpt_dir, d)?;
     let ds_block = resolve_downstream_swiglu_block(
@@ -281,10 +305,11 @@ pub fn compile_garak_organ_recipe(
             capture_sha256: None,
         }),
         model_id: Some(spec.input.model_id.clone()),
-        checkpoint_compatibility: None,
+        checkpoint_compatibility: capture.cloned(),
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        placement_study: None,
         placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots,

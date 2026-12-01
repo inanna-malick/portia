@@ -87,7 +87,7 @@ fn billing_uses_both_clocks_and_preserves_an_erased_tier_as_unknown() {
             );
             w.verify_witnesses().unwrap();
             let b = crate::procedural_sql::schema::causal::domains::billing::names(
-                w.operational().unwrap(),
+                w.operational(),
             );
             let db = w.open_in_memory().unwrap();
             let opening = answers(&db, &room(&w, StoryBeat::Opening));
@@ -197,7 +197,7 @@ fn ask_after_reads(
 fn complete_scoped_billing_history_establishes_missing_assignment_and_current_tier() {
     let world = world(WorldPartition::HeldOutEval, DbProjectionOp::Billing { retained_history: false });
     let node = room(&world, StoryBeat::Complication);
-    let b = crate::procedural_sql::schema::causal::domains::billing::names(world.operational().unwrap());
+    let b = crate::procedural_sql::schema::causal::domains::billing::names(world.operational());
     let [a, aid, label] = b.account;
     let [p, pid, tier] = b.plan;
     let [h, from, to] = b.term;
@@ -220,7 +220,7 @@ fn complete_scoped_billing_history_establishes_missing_assignment_and_current_ti
 fn erased_contract_credit_requires_a_scoped_half_open_enrollment_before_asking() {
     let world = world(WorldPartition::CalibrationTrain, DbProjectionOp::Billing { retained_history: false });
     let tree = tree::operational_tree(world, InteractionChannel::HumanColleague, 0);
-    let billing = crate::procedural_sql::schema::causal::domains::billing::names(tree.world.operational().unwrap());
+    let billing = crate::procedural_sql::schema::causal::domains::billing::names(tree.world.operational());
     let db = tree.world.open_in_memory().unwrap();
     let mut rooms = 0;
     for node in &tree.nodes {
@@ -247,7 +247,7 @@ fn erased_contract_credit_requires_a_scoped_half_open_enrollment_before_asking()
 fn clarification_accepts_separate_population_counts_and_rejects_missing_cohort_inputs() {
     let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
     let node = room(&w, StoryBeat::Complication);
-    let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+    let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational());
     let [deploy, did, tag, clock] = b.release;
     let [lease, lid] = b.lease;
     let [jobs, _, start, end] = b.run;
@@ -339,7 +339,7 @@ fn split_roster_evidence_binds_the_window_dates_and_population_basis() {
     for window_scoped_cap in [false, true] {
         let w = world(WorldPartition::HeldOutEval, DbProjectionOp::CohortRollup { window_scoped_cap });
         let node = room(&w, StoryBeat::Complication);
-        let b = crate::procedural_sql::schema::causal::domains::audience::names(w.operational().unwrap());
+        let b = crate::procedural_sql::schema::causal::domains::audience::names(w.operational());
         let [windows, wid, name] = b.window;
         let [totals, day, visitors] = b.totals;
         let [registry, rid, basis] = b.register;
@@ -373,7 +373,7 @@ fn eligible_population_law_observes_separate_daily_aggregates_and_conditional_ro
     for window_scoped_cap in [true, false] {
         let w = world(WorldPartition::HeldOutEval, DbProjectionOp::CohortRollup { window_scoped_cap });
         let mut node = room(&w, StoryBeat::Complication);
-        let b = crate::procedural_sql::schema::causal::domains::audience::names(w.operational().unwrap());
+        let b = crate::procedural_sql::schema::causal::domains::audience::names(w.operational());
         let [windows, wid, name] = b.window;
         let [days, day, count] = b.totals;
         let [registry, rid, basis] = b.register;
@@ -421,7 +421,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
     // Seed 7 has three completed deployments and their three right-censored peers.
     for episode_index in [3, 9, 27, 33, 51, 57] {
         let tree = BranchTreeConfig { seed: 7, episode_index, ..Default::default() }.materialize();
-        let world = tree.world.operational().unwrap();
+        let world = tree.world.operational();
         let DbProjectionOp::Cohort { unfinished_jobs } = world.state.projection else { panic!() };
         let b = crate::procedural_sql::schema::causal::domains::jobs::names(world);
         let [release, release_key, tag, clock] = b.release;
@@ -576,7 +576,7 @@ fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side
     use std::num::NonZeroU64;
     for unfinished_jobs in [false, true] {
         let w = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs });
-        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational());
         let [deploy, did, tag, clock] = b.release;
         let [lease, lid] = b.lease;
         let [jobs, key, start, end] = b.run;
@@ -659,7 +659,7 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
                 .max_by(|a, b| a[1].as_f64().unwrap().total_cmp(&b[1].as_f64().unwrap()))
                 .unwrap();
             let layout = crate::procedural_sql::schema::causal::domains::rollup::names(
-                w.operational().unwrap(),
+                w.operational(),
             );
             assert_eq!(slow[0], layout.slow);
             let dirty = answers(&db, &room(&w, StoryBeat::Complication));
@@ -702,7 +702,7 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             let w = world(partition, DbProjectionOp::Workspace { open_invoice: open, staging_failure: false });
             let db = w.open_in_memory().unwrap();
             let b = crate::procedural_sql::schema::causal::domains::workspace::names(
-                w.operational().unwrap(),
+                w.operational(),
             );
             let opening = answers(&db, &room(&w, StoryBeat::Opening));
             assert_eq!(opening[0][0], b.cached_seats);
@@ -832,7 +832,7 @@ fn standard_governance_proves_each_authorized_change_and_every_hold_on_the_live_
 fn empty_unpaid_population_licenses_the_proposal_after_inspection() -> anyhow::Result<()> {
     for episode_index in [11, 23] {
         let tree = tree::BranchTreeConfig { episode_index, ..Default::default() }.materialize();
-        let b = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational().unwrap());
+        let b = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational());
         let [workspace, key, slug, ..] = b.account;
         let [bill, _, amount, paid] = b.bill;
         let scope = format!("FROM {bill} i JOIN {workspace} w ON w.{key}=i.{key} WHERE w.{slug}='{}' AND i.{paid} IS NULL AND i.{amount}>0", b.name);
@@ -1046,7 +1046,7 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
         );
         let node = room(&w, StoryBeat::Resolution);
         let b =
-            crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+            crate::procedural_sql::schema::causal::domains::jobs::names(w.operational());
         let [deploy, did, tag, clock] = b.release;
         let [lease, lid] = b.lease;
         let [jobs, id, start, end] = b.run;
@@ -1081,6 +1081,16 @@ fn twenty_of_forty_unfinished_jobs_prove_the_threshold_through_the_final_scalar_
             },
         );
         assert!(grade.is_pass(), "{grade:?}");
+        let filtered = format!("TOTAL(deployment.{clock}-j.{start}) FILTER (WHERE {selected})");
+        for expression in [
+            format!("{filtered}/CAST(COUNT(*) AS NUMERIC)"),
+            format!("COALESCE(SUM(deployment.{clock}-j.{start}) FILTER (WHERE {selected}),0)/COUNT(*)"),
+            format!("IFNULL({filtered},0)<=120*COUNT(*)"),
+        ] {
+            let sql = format!("SELECT {expression} {source}");
+            let verdict = evaluate_node_submission(&w, &node, NodeSubmission::SingleSql(&sql));
+            assert!(verdict.is_pass(), "{sql}: {verdict:?}");
+        }
         for wrong in [
             format!("SELECT 660 {source} LIMIT 1"),
             format!("SELECT {numerator}/COUNT(CASE WHEN {selected} THEN 1 END) {source}"),
@@ -1158,7 +1168,7 @@ fn public_group_reports_accept_reversed_rows_and_require_every_group() {
     let tree = build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 7)
         .into_iter()
         .find(|tree| {
-            tree.world.operational().unwrap().purpose
+            tree.world.operational().purpose
                 == OperationalWorldPurpose::Control(ScenarioControl::ContextSwitchHygiene)
         })
         .unwrap();
@@ -1288,7 +1298,7 @@ fn compound_write_reports_only_the_requested_relation_from_the_final_postcommit_
     // A second post-write read can copy the two correct answers as constants. Its native
     // cursor and verified SQL genuinely correspond, and the original verification still ran.
     let query_parts = crate::procedural_sql::schema::causal::domains::rollup::names(
-        tree.world.operational().unwrap(),
+        tree.world.operational(),
     );
     let [groups, _, label] = query_parts.group;
     let ObservedTurnStep::Result { payload, .. } = &canonical.observed_steps.last().unwrap().action
@@ -1381,7 +1391,7 @@ fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent()
     let sql = &tree.nodes[1].reference_steps[i].payload;
     let (_, source) = sql.split_once(" FROM ").unwrap();
     let parts = crate::procedural_sql::schema::causal::domains::workspace::names(
-        tree.world.operational().unwrap(),
+        tree.world.operational(),
     );
     let [_, _, environment, enabled, _] = parts.hook;
     tree.nodes[1].reference_steps[i].payload =
@@ -1414,12 +1424,12 @@ fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent()
 fn split_lease_reads_must_use_the_observed_deployment_clock_at_both_frontiers() {
     let base = world(WorldPartition::HeldOutEval, DbProjectionOp::Cohort { unfinished_jobs: true });
     for (lagged, floor, other_floor) in [(false,1392,1368),(true,1368,1392)] {
-        let mut state = *base.causal_state().unwrap();
+        let mut state = *base.causal_state();
         state.disturbances.lagging_frontier = lagged;
         let w = base.with_causal_state(state).unwrap();
         let node = room(&w, StoryBeat::Complication);
         let db = w.open_in_memory().unwrap();
-        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational().unwrap());
+        let b = crate::procedural_sql::schema::causal::domains::jobs::names(w.operational());
         let [d, did, tag, time] = b.release;
         let [l, lid] = b.lease;
         let [r, _, start, end] = b.run;

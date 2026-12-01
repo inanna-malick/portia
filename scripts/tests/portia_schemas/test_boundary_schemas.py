@@ -103,7 +103,7 @@ class NurseryTests(unittest.TestCase):
         self.assertEqual(failure.turns, tuple(RecordedTurn(mode, "inspect", text) for _, mode, text in actions))
 
     def test_bank_reference_turns(self):
-        path = ROOT / "artifacts/nursery_bank/eval_three_act_220n.json"
+        path = ROOT / "artifacts/nursery_bank/eval_development_12n.json"
         node = json.loads(path.read_text())["trees"][0]["nodes"][0]
         turns = RecordedTurn.from_reference_steps(node)
         self.assertEqual(turns[0], RecordedTurn("probe", "", "SHOW TABLES;"))
@@ -125,8 +125,10 @@ class CompilerBoundaryTests(unittest.TestCase):
     def test_rust_cli_plan_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture, plan = Path(tmp) / "capture.json", Path(tmp) / "plan.json"
+            from scripts.tests.lab_bridge.test_rust_circuit_plan_seam import write_recipe_snapshot
+            write_recipe_snapshot(capture.parent, "Qwen/Qwen3.5-0.8B-Base", 32, 32, 24)
             capture.write_text(json.dumps({"model_family": "Qwen/Qwen3.5-0.8B-Base", "activations": {"22": [[0.0]*32]}}))
-            result = subprocess.run([CLI, "compile", "--emit-circuit-plan", "--input-json", capture, "--out-json", plan],
+            result = subprocess.run([CLI, "compile", "--emit-circuit-plan", "--input-json", capture, "--tokenizer", capture.parent / "tokenizer.json", "--out-json", plan],
                                     check=True, capture_output=True, text=True)
             typed = LoweredCircuitPlan.from_json_path(plan)
             receipt = json.loads(result.stdout)
@@ -192,10 +194,11 @@ class CompilerBoundaryTests(unittest.TestCase):
                 CaptureMetadata.from_json_path(path)
 
     def test_plan_requires_finite_floats_and_u32_tokens(self):
-        diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0, "base_amp": 2}
+        diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0,
+                 "base_amp": 2, "fork_token_offset": 0, "min_span_tokens": 2}
         plan = {"schema_version": "portia-sql-circuit-plan-v1", "target_layer": 22,
-                "step_zero_induction_ledges": [], "step_zero_obligation_diodes": [],
-                "payload_diodes": {"include_closers": True, "base_payload_beta": 0.5, "result_array_open_diode": diode}}
+                "turn_framing": {"kind": "post_think_direct"},
+                "payload_diodes": {"close_token_id": 7, "include_closers": True, "base_payload_beta": 0.5, "result_array_open_diode": diode}}
         self.assertEqual(LoweredCircuitPlan.from_dict(plan).payload_diodes.result_array_open_diode.suppress_token_ids,
                          (0xFFFF_FFFF,))
         for field, values, suffix in [
@@ -209,6 +212,15 @@ class CompilerBoundaryTests(unittest.TestCase):
                     ValueError, r"\$\.payload_diodes\.result_array_open_diode\." + field + suffix + ":"
                 ):
                     LoweredCircuitPlan.from_dict(plan)
+
+    def test_postthink_framing_rejects_foreign_plan_fields(self):
+        plan = {"schema_version": "portia-sql-circuit-plan-v1", "target_layer": 0,
+                "turn_framing": {"kind": "post_think_direct"},
+                "payload_diodes": {"close_token_id": 9, "include_closers": False, "base_payload_beta": 1}}
+        self.assertIsNone(LoweredCircuitPlan.from_dict(plan).lookup_diode_or_ledge("readonly_plan_step0_diode"))
+        plan["turn_framing"]["step_zero_induction_ledges"] = []
+        with self.assertRaisesRegex(ValueError, "post_think_direct cannot contain"):
+            LoweredCircuitPlan.from_dict(plan)
 
     def test_manifest_bank_keys_match_canonical_worker_spellings(self):
         from scripts.worker_common import banks as worker

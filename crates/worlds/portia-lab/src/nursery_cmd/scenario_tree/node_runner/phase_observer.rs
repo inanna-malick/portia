@@ -32,8 +32,7 @@ struct Phase {
     #[serde(with = "PendingWrite")]
     pending_write: PendingWriteObligation,
     write_confirm: WriteConfirmState,
-    unverified_committed_write: bool,
-    has_committed_write: bool,
+    commit: portia_sql::TaskCommitState,
     ask_answered_in_task: bool,
     unchanged_repeat_read_exhausted: bool,
     epoch_relations_saturated: bool,
@@ -187,7 +186,10 @@ impl EpistemicDomainEnv for ObservedDriver<'_> {
 #[test]
 fn nested_fixtures_capture_only_their_own_native_grammar() {
     let file = tempfile::NamedTempFile::new().unwrap();
-    let mut sql = LiveSqlSessionDriver::open(file.path()).unwrap();
+    let mut sql = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(file.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let native = sql.prepare_turn_legal_grammars().unwrap();
     let (inner_rows, outer_rows) = with_phase_observer(|| {
         turn_started(0, 0, 0);

@@ -237,7 +237,6 @@ impl LiveSqlSessionDriver {
 
                 if committed {
                     self.task.observations.invalidate_after_committed_write(self.db_version);
-                    self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
                     if let Some(read) = self.task.last_read.take() {
                         self.task.invalidated_read_version = Some(read.db_version);
@@ -248,7 +247,7 @@ impl LiveSqlSessionDriver {
                     mutated_tables.extend(touched);
                     mutated_tables.extend(active_mutated);
                     self.write_ledger
-                        .record_committed_write(target_tbl_name.clone());
+                        .record_committed_write(mutated_tables.iter().cloned());
                     let receipt = WriteCommitReceipt {
                         op: Some(sql_write_op),
                         target_table: Some(target_tbl_name),
@@ -256,6 +255,7 @@ impl LiveSqlSessionDriver {
                         db_version_after: self.db_version,
                         rows_affected: affected,
                         mutated_tables,
+                        effect_coverage: outcome.effect_coverage,
                     };
                     self.task.committed_writes.push(receipt.clone());
                     DriverObservation::ok_committed_write(event_id, self.table_versions.clone(),
@@ -291,6 +291,9 @@ impl LiveSqlSessionDriver {
                     GuardedWriteError::Database(sqlx::Error::Database(error)) => {
                         if error.is_foreign_key_violation() {
                             reason = crate::WriteRejection::ForeignKey { op: sql_write_op, target: target_tbl_name.clone() };
+                        } else if dialect == SqlDialectKind::Sqlite && sql_write_op == crate::SqlWriteOp::Delete
+                            && error.code().as_deref().and_then(|code| code.parse::<i32>().ok()) == Some(libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER) {
+                            reason = crate::WriteRejection::SqliteTriggerOrDeleteRestrict { target: target_tbl_name.clone() };
                         }
                         let disclosed = schemas.into_iter().map(|schema|
                             (self.dialect_table_name(&schema.table_name), schema)).collect();

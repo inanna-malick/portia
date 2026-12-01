@@ -867,6 +867,7 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                 {"op": "capture_visit48_sidecar", "kv_slot": "batch_a", "emit_output_blob": True},
                 {"op": "probe_patchscopes_passes", "kv_slot": "batch_a", "source_cursor": -1, "max_new_tokens": 2},
                 {"op": "clone_kv_slot", "src_kv_slot": "batch_a", "dst_kv_slot": "batch_clone"},
+                {"op": "clone_kv_slot", "src_kv_slot": "batch_a", "dst_kv_slot": "batch_a"},
             ):
                 with self.assertRaisesRegex(RuntimeError, "kv_slot 'batch_a' is poisoned after failed/cancelled operation"):
                     handle_inkling_worker_request(engine, blocked_req)

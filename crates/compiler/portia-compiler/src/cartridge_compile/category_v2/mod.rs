@@ -75,6 +75,7 @@ fn emit_zero_widen_identity_bundle(
             )
         })?;
     let manifest = WireCartridgeManifestJson {
+        placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
             model_family: fam.clone(),
@@ -302,6 +303,7 @@ fn emit_widened_or_dynamic_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
             model_family: fam.clone(),
@@ -373,6 +375,10 @@ pub fn compile_category_v2_bundle(
     let allow_synthetic = allow_synthetic_fixture_targets || spec.allow_synthetic_fixture_targets;
     let mut bound_plan = plan.lowered().clone();
     let placement_profile = if let Some(m) = &spec.placement_measurements {
+        if let Some(source) = &m.source {
+            anyhow::ensure!(spec.checkpoint_revision.as_ref() == Some(&source.checkpoint_revision),
+                "placement measurements belong to a different checkpoint revision");
+        }
         crate::wire::placement::validate_topology(m.topology).map_err(anyhow::Error::msg)?;
         if bound_plan.topology.as_ref().is_some_and(|t| t.layer_attention_kinds.len() != m.topology.total_physical_layers()) {
             bail!("measurement topology differs from checkpoint layer count");

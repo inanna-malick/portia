@@ -522,7 +522,7 @@ class _TurnDecode:
         self._assert_slot_not_poisoned(slot, slot_id=cur_slot_id)
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
-        bank_key = _pkg.normalize_bank_key(bank)
+        bank_key = _pkg.canonical_manifest_bank(bank)
         cur_span_key = (bank_key, str(phase))
         if cur_span_key != slot.active_grammar_span_key:
             slot.active_ll_matcher = None
@@ -539,7 +539,8 @@ class _TurnDecode:
                 slot_idx=slot.bitmask_slot_idx,
             )
         elif allowed_token_ids is not None:
-            valid = [int(t) for t in allowed_token_ids if 0 <= int(t) < int(logits.shape[-1])]
+            limit = min(int(logits.shape[-1]), self.unpadded_vocab_size)
+            valid = [int(t) for t in allowed_token_ids if 0 <= int(t) < limit]
             if not valid:
                 raise ValueError("Empty allowed_token_ids after vocabulary bounds filtering")
             masked = logits.clone().fill_(float("-inf"))
@@ -548,7 +549,8 @@ class _TurnDecode:
             logits = masked
 
         next_tid = self._sample_from_logits(
-            logits, temperature=temperature, min_p=min_p, top_p=top_p
+            logits[:self.unpadded_vocab_size], temperature=temperature, min_p=min_p, top_p=top_p,
+            empty_error="no finite token in the checkpoint vocabulary",
         )
         if slot.active_ll_matcher is not None and next_tid < self.natural_vocab_limit:
             if not slot.active_ll_matcher.consume_token(next_tid):
@@ -631,7 +633,7 @@ class _TurnDecode:
             if not isinstance(raw_gear, dict):
                 raise ValueError("plan_gear_shift must be an object or null")
             gear_spec = _pkg.ParsedPlanGearShiftSpec(
-                plan_bank=_pkg.normalize_bank_key(raw_gear.get("plan_bank", f"ExoPlan:{ch}")),
+                plan_bank=_pkg.canonical_manifest_bank(raw_gear.get("plan_bank", f"ExoPlan:{ch}")),
                 section_header_markdown=str(raw_gear.get("section_header_markdown", "")),
                 max_plan_tokens=max(0, int(raw_gear.get("max_plan_tokens", 512))),
                 arm_visit41_deflator=bool(raw_gear.get("arm_visit41_deflator", False)),
@@ -643,7 +645,7 @@ class _TurnDecode:
             token_id=_pkg.EXO_CHANNEL_TOKEN_IDS[ch],
             token_str=_pkg.EXO_CHANNEL_TOKEN_STRINGS[ch],
             plan_gear_shift=gear_spec,
-            payload_bank=_pkg.normalize_bank_key(raw_b.get("payload_bank", f"ExoPayload:{ch}")),
+            payload_bank=_pkg.canonical_manifest_bank(raw_b.get("payload_bank", f"ExoPayload:{ch}")),
             payload_grammar=raw_b.get("payload_grammar", "Unconstrained"),
             max_payload_tokens=max(1, int(raw_b.get("max_payload_tokens", 4096))),
             prefill_hud_text=hud_text,

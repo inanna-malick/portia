@@ -185,7 +185,7 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
         let role_stance = if raw.role_stance.trim().is_empty() {
             ExoRoleStance::Implementer
         } else {
-            ExoRoleStance::parse_flexible(&raw.role_stance).ok_or_else(|| {
+            ExoRoleStance::from_label(&raw.role_stance).ok_or_else(|| {
                 serde::de::Error::custom(format!("invalid role_stance {:?}", raw.role_stance))
             })?
         };
