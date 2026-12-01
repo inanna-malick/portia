@@ -1,5 +1,5 @@
-use crate::compile::{MountTarget, PipeSlotObligationSpec, SlotRange};
 use crate::*;
+use portia_compiler::cartridge_compile::{MountTarget, PipeSlotObligationSpec, SlotRange};
 use portia_core::{CartridgeBank, Mode, MountPolicy};
 use std::path::Path;
 

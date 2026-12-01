@@ -410,12 +410,9 @@ fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligatio
     let path=dir.path().join("uncaptured.json");
     std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"lowered_circuit_plan":sql})).unwrap()).unwrap();
     read_sql_capture(&path).expect("a raw Rapid capture may lack motor profiles");
-    use portia_compiler::cartridge_compile::{compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy};
-    let manifest = dir.path().join("manifest.json");
-    let err = compile_cartridge_with_plan_validator(&path, CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly, &manifest, validate_sql_plan).unwrap_err();
+    use portia_compiler::cartridge_compile::CompileCartridgeInputSpec;
+    let err = CompileCartridgeInputSpec::read_with_plan_validator(&path, validate_sql_plan).unwrap_err();
     assert!(format!("{err:#}").contains("missing measured margin-assist obligation"));
-    assert!(!manifest.exists());
 }
 
 #[test]

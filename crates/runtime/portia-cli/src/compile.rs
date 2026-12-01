@@ -1,7 +1,4 @@
-//! Pure-Rust Clarabel SOCP + `faer` weight-cartridge compilation facade (`portia-cli compile`),
-//! validating the optional SQL target before invoking [`portia_compiler::cartridge_compile`].
-
-pub(crate) use portia_compiler::cartridge_compile::*;
+//! Model resolution, SQL recipe elaboration and target database validation for `portia-cli compile`.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use portia_core::{ModelFamily, ModelSourceSpec, QwenScaleBand, QwenTuningVariant};
