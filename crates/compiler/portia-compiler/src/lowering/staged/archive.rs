@@ -347,7 +347,7 @@ impl ArchivedStagePass {
                 )?,
             );
         }
-        super::online::margin::restore(&mut data,stage,allocation,&histories,&self.observed_margins,&mut tensors,online.is_some(),pass)?;
+        super::online::margin::restore(&mut data,stage,allocation,&histories,&self.observed_margins,&mut tensors,pass)?;
         if let Some(bind) = online {
             if !tensors.is_empty() {
                 return Err(invalid("unrequested tensors from physical stage worker"));

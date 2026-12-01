@@ -111,7 +111,6 @@ pub(in crate::lowering::staged) fn restore(
     history: &[InputHistories],
     contrasts: &BTreeMap<usize, NativeContrast>,
     tensors: &mut BTreeMap<String, Vec<Vec<f64>>>,
-    from_worker: bool,
     pass: crate::lowering::StagePass,
 ) -> Result<(), V2CompilerError> {
     for (&index, contrast) in contrasts {
@@ -138,17 +137,14 @@ pub(in crate::lowering::staged) fn restore(
         let measured = tensors
             .remove(&tensor_name(index))
             .ok_or_else(|| bad("missing physical logit observations"))?;
-        let logits = if from_worker {
-            if measured.len() != pivot.len() || measured.iter().any(|r| r.len() != 1) {
-                return Err(bad("invalid native logit scalar tensor"));
-            }
-            measured.into_iter().map(|r| r[0]).collect()
-        } else {
-            let [logits]: [_; 1] = measured
-                .try_into()
-                .map_err(|_| bad("invalid archived native logit row"))?;
-            logits
-        };
+        // Worker results use a column at the physical hook. The content-addressed
+        // archive stores the same ordered scalars contiguously as one row.
+        let column = measured.len() == pivot.len() && measured.iter().all(|row| row.len() == 1);
+        let row = matches!(measured.as_slice(),[values] if values.len()==pivot.len());
+        if !column && !row {
+            return Err(bad("invalid native logit scalar tensor"));
+        }
+        let logits = measured.into_iter().flatten().collect();
         let trace = NativeMarginTrace {
             pass,
             contrast: contrast.clone(),
