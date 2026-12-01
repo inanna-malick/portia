@@ -10,7 +10,7 @@ mod controls;
 mod native_replace;
 mod physical;
 pub mod stance_capture;
-pub use physical::CategoryCircuitEvidence;
+pub use physical::{realize_native_groups, CategoryCircuitEvidence};
 mod slot_fit;
 mod spec;
 
@@ -21,7 +21,7 @@ pub use crate::phase_mmu::dc_slots::{
 pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
 pub use slot_fit::{condition_readout_with_sibling_cov, whiten_readout_against_norm_weight};
 pub use spec::{
-    is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryCompileOptions,
+    is_category_v2_compile_input, NativeRealization, NativeControlArtifact, CategoryCompileOptions,
     CategoryNativeMlpBlockSpec, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 
@@ -50,11 +50,11 @@ use slot_fit::{
 };
 use spec::{
     bind_sidecar_if_present, fold_obligation_inline_fit_vectors_into_sidecar_receipt,
-    hydrate_top_level_geometry, resolve_filtered_obligations, write_json_atomic,
+    hydrate_top_level_geometry, resolve_filtered_obligations,
     HydratedTopLevelGeometry,
 };
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn emit_zero_widen_identity_bundle(
     placement_profile: Option<&crate::ir::PlacementProfileReceipt>,
@@ -63,8 +63,7 @@ fn emit_zero_widen_identity_bundle(
     model_family: Option<String>,
     sc_rcpt: Option<&SidecarBindingReceipt>,
     widened_slots: usize,
-    out_json: &Path,
-) -> Result<CategoryCompileBundleOutput> {
+) -> Result<NativeRealization> {
     if plan.circuit.is_some() {
         bail!("ZeroWidenIdentity cannot discard a declared circuit");
     }
@@ -95,20 +94,20 @@ fn emit_zero_widen_identity_bundle(
         ..Default::default()
     };
     manifest.verify_schema_integrity()?;
-    let mut out_val = serde_json::to_value(&manifest)?;
-    out_val["placement_kind"] = serde_json::Value::String("zero_widen_identity".into());
-    write_json_atomic(out_json, &out_val)?;
-    Ok(CategoryCompileBundleOutput {
+    let mut annotations = serde_json::Map::new();
+    annotations.insert("placement_kind".into(), serde_json::Value::String("zero_widen_identity".into()));
+    Ok(NativeRealization {
         scaffold_guard_outcomes: BTreeMap::new(),
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
         model_family,
         placement_kind: "zero_widen_identity".into(),
         widened_slots,
         native_replaced_slots: 0,
-        out_json: out_json.to_path_buf(),
-        sham_c1_out_json: None,
-        label_permuted_out_json: None,
-        slot_ablation_out_jsons: Vec::new(),
+        annotations,
+        source_sha256: String::new(),
+        installed: false,
+        realized_groups: Default::default(),
+        controls: vec![],
         bisimulation_holds: true,
         exact_bf16_zero_verified: true,
         dev_neg_max_gate_bf16: None,
@@ -221,8 +220,9 @@ fn bindings_require_one_matching_capture_and_agree_with_outer_digests() {
 struct WidenedEmitOutcome {
     manifest: WireCartridgeManifestJson,
     widened_slots: usize,
-    sham_c1_out_json: Option<PathBuf>,
-    slot_ablation_out_jsons: Vec<PathBuf>,
+    annotations: serde_json::Map<String, serde_json::Value>,
+    sham_c1: Option<NativeControlArtifact>,
+    slot_ablations: Vec<NativeControlArtifact>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,7 +238,6 @@ fn emit_widened_or_dynamic_bundle(
     bisim_opt: Option<WireBisimulationReceipt>,
     dev_neg_summary: Option<(f64, f64, usize)>,
     compiled: &[CompiledObligationRecord],
-    out_json: &Path,
 ) -> Result<WidenedEmitOutcome> {
     let ws = match &plan.placement {
         CircuitPlacementKind::StaticHfSafetensors {
@@ -329,15 +328,14 @@ fn emit_widened_or_dynamic_bundle(
         ..Default::default()
     };
     manifest.verify_compiled_circuit_integrity()?;
-    let mut out_doc = serde_json::to_value(&manifest)?;
+    let mut annotations = serde_json::Map::new();
     if let Some((dn_mg, dn_zf, dn_rows)) = dev_neg_summary {
-        out_doc["dev_neg_max_gate_bf16"] = serde_json::json!(dn_mg);
-        out_doc["dev_neg_exact_zero_fraction"] = serde_json::json!(dn_zf);
-        out_doc["dev_neg_rows_checked"] = serde_json::json!(dn_rows);
+        annotations.insert("dev_neg_max_gate_bf16".into(), serde_json::json!(dn_mg));
+        annotations.insert("dev_neg_exact_zero_fraction".into(), serde_json::json!(dn_zf));
+        annotations.insert("dev_neg_rows_checked".into(), serde_json::json!(dn_rows));
     }
-    write_json_atomic(out_json, &out_doc)?;
 
-    let sham_c1_out_json = if let Some(ref so) = spec.emit_sham_c1_out {
+    let sham_c1 = if let Some(ref so) = spec.emit_sham_c1_out {
         Some(emit_widened_sham_c1_manifest(
             &manifest,
             ws,
@@ -352,7 +350,7 @@ fn emit_widened_or_dynamic_bundle(
         None
     };
 
-    let slot_ablation_out_jsons = if let Some(ref abd) = spec.emit_slot_ablations_dir {
+    let slot_ablations = if let Some(ref abd) = spec.emit_slot_ablations_dir {
         emit_widened_slot_ablations(&manifest, compiled, &obligation_physical_slots, abd)?
     } else {
         Vec::new()
@@ -361,18 +359,30 @@ fn emit_widened_or_dynamic_bundle(
     Ok(WidenedEmitOutcome {
         manifest,
         widened_slots: ws,
-        sham_c1_out_json,
-        slot_ablation_out_jsons,
+        annotations,
+        sham_c1,
+        slot_ablations,
     })
 }
 
-/// Compile a `portia-circuit-plan-v2` specification from `input_json` into `out_json` (plus any
-/// requested `sham_c1` / `label_permuted` / `slot_ablation` control manifests).
-pub fn compile_category_v2_bundle(
+fn verify_installed_category(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan, dir: &Path) -> Result<()> {
+    let installed = portia_arch::wire::deployment::InstalledSubstrate::read(dir)?;
+    let topology = plan.topology.as_ref().context("missing native checkpoint topology")?;
+    anyhow::ensure!(installed.files["config.json"] == topology.compatibility.checkpoint_config_sha256()
+        && installed.files["tokenizer.json"] == topology.compatibility.tokenizer_sha256()
+        && options.base_intermediate_size.is_none_or(|n| n == installed.base_intermediate_size)
+        && options.fit_evidence.installed_substrate_sha256.as_ref() == Some(&installed.sha256),
+        "native capture does not match the installed checkpoint");
+    Ok(())
+}
+
+/// Realize the native stages and controls without publishing any executable artifact.
+/// Production capture identities are verified against the local installed checkpoint.
+pub fn realize_native_category(
     input_json: &Path,
-    allow_synthetic_fixture_targets: bool,
-    out_json: &Path,
-) -> Result<CategoryCompileBundleOutput> {
+    policy: super::TargetReadoutPolicy,
+    installed: Option<&Path>,
+) -> Result<NativeRealization> {
     let raw = std::fs::read_to_string(input_json)
         .with_context(|| format!("failed reading {}", input_json.display()))?;
     let CategoryV2CompileInputSpec {
@@ -380,7 +390,20 @@ pub fn compile_category_v2_bundle(
         plan,
     }: CategoryV2CompileInputSpec = serde_json::from_str(&raw)
         .with_context(|| format!("failed parsing {}", input_json.display()))?;
-    let allow_synthetic = allow_synthetic_fixture_targets || spec.allow_synthetic_fixture_targets;
+    let allow_synthetic = policy.allows_synthetic();
+    anyhow::ensure!(allow_synthetic || !spec.allow_synthetic_fixture_targets,
+        "synthetic fixture targets require explicit operator authorization");
+    if installed.is_some() || !allow_synthetic {
+        verify_installed_category(&spec, plan.lowered(), installed.context("native realization requires an installed checkpoint")?)?;
+    }
+    let mut candidate = evaluate(input_json, &raw, spec, plan, allow_synthetic)?;
+    use sha2::{Digest, Sha256};
+    candidate.source_sha256 = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    candidate.installed = installed.is_some() && !allow_synthetic;
+    Ok(candidate)
+}
+
+fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: PlanInput, allow_synthetic: bool) -> Result<NativeRealization> {
     let mut bound_plan = plan.lowered().clone();
     let placement_profile = if let Some(m) = &spec.placement_measurements {
         anyhow::ensure!(spec.checkpoint_revision.as_ref() == Some(&m.source.checkpoint_revision),
@@ -455,7 +478,6 @@ pub fn compile_category_v2_bundle(
             model_family,
             capture.as_ref().map(|capture| &capture.receipt),
             *widened_slots,
-            out_json,
         );
     }
 
@@ -480,13 +502,13 @@ pub fn compile_category_v2_bundle(
         {
             anyhow::ensure!(stratum_filter.is_none() && !dom_exact_zero, "physical circuit requires all declared leaves and cannot certify the DC slot exact-zero policy");
             return physical::emit(
-                &raw,
+                raw,
                 plan,
                 &spec,
                 capture.as_ref(),
                 placement_profile,
                 model_family,
-                out_json,
+                None,
             );
         }
     } else if spec
@@ -578,8 +600,9 @@ pub fn compile_category_v2_bundle(
         manifest,
         widened_emitted,
         native_emitted,
-        sham_out_opt,
-        ab_outs,
+        annotations,
+        sham_control,
+        ab_controls,
         native_layer_slots,
         obligation_native_slot_indices,
     ) = if is_native {
@@ -597,14 +620,14 @@ pub fn compile_category_v2_bundle(
             dev_neg_summary,
             blocks: &blocks,
             compiled: &compiled,
-            out_json,
         })?;
         (
             out.manifest,
             0,
             out.native_replaced_slots,
-            out.sham_c1_out_json,
-            out.slot_ablation_out_jsons,
+            out.annotations,
+            out.sham_c1,
+            out.slot_ablations,
             out.layer_selected_slots,
             out.obligation_native_slot_indices,
         )
@@ -621,21 +644,21 @@ pub fn compile_category_v2_bundle(
             bisim_opt,
             dev_neg_summary,
             &compiled,
-            out_json,
         )?;
         (
             out.manifest,
             out.widened_slots,
             0,
-            out.sham_c1_out_json,
-            out.slot_ablation_out_jsons,
+            out.annotations,
+            out.sham_c1,
+            out.slot_ablations,
             BTreeMap::new(),
             vec![None; compiled.len()],
         )
     };
 
     let lp_out_opt = if let Some(ref lpo) = spec.emit_label_permuted_out {
-        emit_label_permuted_control_bundle(&LabelPermutedBundleParams {
+        Some(emit_label_permuted_control_bundle(&LabelPermutedBundleParams {
             spec: &spec,
             stratum_filter,
             hidden_dim: geom.hidden_dim,
@@ -650,7 +673,7 @@ pub fn compile_category_v2_bundle(
             obligation_native_slot_indices: &obligation_native_slot_indices,
             active_manifest: &manifest,
             lpo,
-        })?
+        })?)
     } else {
         None
     };
@@ -666,17 +689,18 @@ pub fn compile_category_v2_bundle(
         CircuitPlacementKind::DynamicRuntimeSpan => "dynamic_runtime_span",
     };
 
-    Ok(CategoryCompileBundleOutput {
+    Ok(NativeRealization {
         scaffold_guard_outcomes,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
         model_family,
         placement_kind: placement_kind.into(),
         widened_slots: widened_emitted,
         native_replaced_slots: native_emitted,
-        out_json: out_json.to_path_buf(),
-        sham_c1_out_json: sham_out_opt,
-        label_permuted_out_json: lp_out_opt,
-        slot_ablation_out_jsons: ab_outs,
+        annotations,
+        source_sha256: String::new(),
+        installed: false,
+        realized_groups: Default::default(),
+        controls: sham_control.into_iter().chain(ab_controls).chain(lp_out_opt).collect(),
         bisimulation_holds: bisim_ok,
         exact_bf16_zero_verified: exact_zero_all,
         dev_neg_max_gate_bf16: dev_neg_summary.map(|(mg, _, _)| mg),

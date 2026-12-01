@@ -37,7 +37,7 @@ use crate::wire::{
 use crate::wire::layer::LayerMap;
 use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, WireBankKey};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 pub(crate) fn compile_groups_parallel(
@@ -82,7 +82,7 @@ pub(crate) fn verify_group_triggers_linked(
 
 pub(crate) fn assemble_compiled_circuit<'a>(
     mut plan: RegisterAllocationPlan,
-    artifacts: Vec<CompiledGroupArtifact>,
+    artifacts: BTreeMap<usize, CompiledGroupArtifact>,
     bus_meta: PrebuiltBusMap,
     resolve: impl Fn(usize,TriggerHandle,LayerIndex)->Result<&'a RuleCaptureData,V2CompilerError>,
     geom: &ModelGeometryTables,
@@ -122,7 +122,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     let mut margin_assists = Vec::new();
     let mut native_slot_replacements = Vec::new();
     let mut pin_intents = Vec::new();
-    for (gid, art) in artifacts.into_iter().enumerate() {
+    for (gid, art) in artifacts {
         if let (Some(_), Some(entry)) = (&art.headwind_audit, &art.entry) {
             let group = &mut plan.coalesced_groups[gid];
             group.rel_slot_lo = entry.slot_lo - geom.base_intermediate_size;
@@ -385,7 +385,40 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    assemble_compiled_circuit(plan, artifacts, bus_meta, |_,t,l|registry.resolve(t,l), geom, leak_ceiling, receipt)
+    assemble_compiled_circuit(plan, artifacts.into_iter().enumerate().collect(), bus_meta, |_,t,l|registry.resolve(t,l), geom, leak_ceiling, receipt)
+}
+
+/// Evaluate named native physical groups against the full circuit's allocation.
+/// Cross-stage and mixed-fitter interference is certified when the assembled result is published.
+pub fn realize_allocated_native_groups(
+    plan: &RegisterAllocationPlan,
+    group_ids: &BTreeSet<usize>,
+    registry: &CaptureRegistry,
+    geom: &ModelGeometryTables,
+) -> Result<CompiledCircuit, V2CompilerError> {
+    if group_ids.is_empty() {
+        return Err(V2CompilerError::WireIntegrity("empty native group selection".into()));
+    }
+    let groups = group_ids.iter().map(|id| {
+        let group = plan.coalesced_groups.get(*id)
+            .filter(|g| g.group_id == *id)
+            .ok_or_else(|| V2CompilerError::WireIntegrity(format!("unknown native group {id}")))?;
+        let [member] = group.member_wire_indices.as_slice() else {
+            return Err(V2CompilerError::WireIntegrity(format!("native group {id} is not a single physical organ")));
+        };
+        let leaf = plan.allocated_wires.get(*member)
+            .filter(|w| w.coalesce_group_id == *id && w.host_mlp_layer == group.host_mlp_layer)
+            .ok_or_else(|| V2CompilerError::WireIntegrity(format!("native group {id} lacks its allocated leaf")))?;
+        if !matches!(leaf.wire.organ(), Organ::MarginAssist { .. } | Organ::DampHeadwind { .. } | Organ::PinIntent { .. }) {
+            return Err(V2CompilerError::WireIntegrity(format!("group {id} is not a native physical organ")));
+        }
+        Ok(group)
+    }).collect::<Result<Vec<_>, _>>()?;
+    verify_group_triggers_linked(&groups, &plan.allocated_wires, registry)?;
+    let artifacts = compile_groups_parallel(&groups, &plan.allocated_wires, registry, geom, &BTreeMap::new(), false)?;
+    let artifacts = group_ids.iter().copied().zip(artifacts).collect();
+    assemble_compiled_circuit(plan.clone(), artifacts, BTreeMap::new(), |_,t,l|registry.resolve(t,l),
+        geom, DEFAULT_SWIGLU_LEAK_CEILING, None)
 }
 
 /// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].

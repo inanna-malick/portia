@@ -1,4 +1,5 @@
 //! Replay the exact lowering and independently execute the emitted coefficients in BF16.
+mod native;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
 use crate::cartridge_compile::verify_wire_cartridge_bisimulation;

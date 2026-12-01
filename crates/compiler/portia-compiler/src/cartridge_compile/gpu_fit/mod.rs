@@ -3,7 +3,7 @@ mod types;
 pub use types::*;
 impl FitEvidence {
     pub fn is_empty(&self) -> bool {
-        self.stages.is_empty()
+        self.stages.is_empty() && self.stage_replay.is_none() && self.installed_substrate_sha256.is_none()
     }
 }
 mod prepare;

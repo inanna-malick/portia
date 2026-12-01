@@ -246,7 +246,7 @@ pub(in super::super) fn compile_obligation_records(
         let pre_div = if spec.use_strict_pre_divergence_cursors {
             if !ob_pairs.is_empty() && ob_fit_pairs.is_empty() {
                 return Err(V2CompilerError::InvalidConfig {
-                    context: "compile_category_v2_bundle",
+                    context: "realize_native_category",
                     reason: format!(
                         "obligation `{}` received only DevGuard sibling_pairs (0 CalibrationFit pairs) under use_strict_pre_divergence_cursors",
                         ob.obligation_id
