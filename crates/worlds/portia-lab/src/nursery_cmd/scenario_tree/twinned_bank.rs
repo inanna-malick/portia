@@ -182,11 +182,9 @@ pub(crate) fn finish_eval_bank(
     }
     let bank = render_bank(
         bank,
-        if surface_twin.is_some() {
-            Some(ScenarioPromptSurface::default())
-        } else {
-            surface
-        },
+        // The requested overlay belongs to the peer when saving a surface twin.
+        // Asking for that peer must preserve the exact standalone primary bank.
+        surface.filter(|_| surface_twin.is_none()),
         rewriter,
         concurrency,
     )?;
