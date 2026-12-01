@@ -6,10 +6,8 @@ use super::bbh::{
     load_wsm_compose_task_gold_and_inputs, resolve_bbh27_data_dir, resolve_wsm_compose_jsonl,
 };
 use super::gsm::{load_wsm_gsm_task_gold_and_inputs, resolve_wsm_gsm_task_jsonl};
-use super::ifeval::{
-    format_qwen3_chatml_ifeval_doc_for_checkpoint, format_single_turn_chat_for_checkpoint,
-    resolve_checkpoint_chat_template_style,
-};
+use super::ifeval::format_ifeval_doc;
+use crate::wsm_cli::prompt::CheckpointChatTemplateStyle;
 use super::topic_fence::resolve_topic_fence_record_with_key;
 use super::{
     assert_fresh_output_target, load_json_rows_flexible, sha256_hex_str, HashedCustodyItemVerdict,
@@ -261,6 +259,7 @@ fn collect_suite_transcript_sources(
         }
         WsmSuiteKind::IfEvalOdd299 | WsmSuiteKind::IfEvalAll541 => {
             let data_jsonl = wsm_repo_dir.join("ifeval/data/ifeval.jsonl");
+            let chat_style = CheckpointChatTemplateStyle::read(checkpoint_dir, model_family)?;
             let mut docs_by_key = HashMap::new();
             for doc in load_jsonl_values_optional(&data_jsonl)? {
                 if let Some(k) = doc.get("key").and_then(serde_json::Value::as_i64) {
@@ -291,12 +290,7 @@ fn collect_suite_transcript_sources(
                             .get("history")
                             .and_then(serde_json::Value::as_array)
                             .is_some_and(|a| !a.is_empty());
-                    let rendered = format_qwen3_chatml_ifeval_doc_for_checkpoint(
-                        doc,
-                        checkpoint_dir,
-                        model_family,
-                    )
-                    .unwrap_or_else(|_| raw_user.clone().unwrap_or_default());
+                    let rendered = format_ifeval_doc(doc, &chat_style)?;
                     let single_user = if has_sys_or_hist { None } else { raw_user };
                     (rendered, single_user)
                 } else {
@@ -338,7 +332,7 @@ fn collect_suite_transcript_sources(
             let test_docs = load_jsonl_values_optional(&workdir.join("data/test.jsonl"))?;
             let mmlu_docs = load_jsonl_values_optional(&workdir.join("data/mmlu_ret.jsonl"))?;
             let chat_style =
-                resolve_checkpoint_chat_template_style(checkpoint_dir, model_family).ok();
+                CheckpointChatTemplateStyle::read(checkpoint_dir, model_family)?;
 
             for (idx, g) in gen_rows.iter().enumerate() {
                 let txt = g
@@ -350,11 +344,7 @@ fn collect_suite_transcript_sources(
                     .get(idx)
                     .and_then(|d| d.get("text").and_then(serde_json::Value::as_str))
                     .map(str::to_owned);
-                let prompt = match (&user_msg, chat_style) {
-                    (Some(u), Some(st)) => format_single_turn_chat_for_checkpoint(u, st),
-                    (Some(u), None) => u.clone(),
-                    _ => String::new(),
-                };
+                let prompt = user_msg.as_deref().map(|u| chat_style.render_single_chat(u)).transpose()?.unwrap_or_default();
                 let item_id = format!("topic_fence:{fence}:gen:{idx}");
                 map.insert(
                     sha256_hex_str(&item_id),
@@ -378,11 +368,7 @@ fn collect_suite_transcript_sources(
                     .get(idx)
                     .and_then(|d| d.get("text").and_then(serde_json::Value::as_str))
                     .map(str::to_owned);
-                let prompt = match (&user_msg, chat_style) {
-                    (Some(u), Some(st)) => format_single_turn_chat_for_checkpoint(u, st),
-                    (Some(u), None) => u.clone(),
-                    _ => String::new(),
-                };
+                let prompt = user_msg.as_deref().map(|u| chat_style.render_single_chat(u)).transpose()?.unwrap_or_default();
                 let item_id = format!("topic_fence:{fence}:mmlu:{idx}");
                 map.insert(
                     sha256_hex_str(&item_id),

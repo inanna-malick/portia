@@ -28,7 +28,7 @@ for line in sys.stdin:
         reply = dict(status='consumed_token', token_ids=[req['token_id']])
     elif op == 'generate_raw_tokens':
         reply = dict(status='generated_raw_tokens', emitted_token_ids=[9011], text=next(plans),
-                     stop_reason='other_stop_token', raw_stop_token_id=248069)
+                     stop_reason={'kind':'stop_token', 'token_id':248069})
     else:
         reply = dict(status='unknown_op', op=op)
     print(json.dumps(reply), flush=True)

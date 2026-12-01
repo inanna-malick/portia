@@ -678,7 +678,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     let launch_opts = WorkerLaunchOptions::default();
     let mut worker = spawn_configured_worker(
         &ckpt_str,
-        Some(&cart_path),
+        &portia_core::CartridgeRequestSpec::ExplicitFile(cart_path.clone()),
         None,
         "cartridge_12at1.json",
         false,
@@ -1228,7 +1228,7 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
     let http_worker = loop {
         match connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            Some(&cart_path),
+            &portia_core::CartridgeRequestSpec::ExplicitFile(cart_path.clone()),
             &url,
             "cartridge_12at1.json",
             false,

@@ -5,7 +5,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
     wsm_repo_dir: &Path,
     checkpoint_dir: &Path,
     model_family: Option<&str>,
-    cartridge_path: &Path,
+    cartridge: &portia_core::CartridgeRequestSpec,
     mux_spec: Option<&BranchlessBankMuxWireSpec>,
     tensor_vm_bundle_dir: Option<&Path>,
     preflight: &CustodyPreflightReceipt,
@@ -19,16 +19,20 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
     };
     let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
         &model_str,
-        Some(cartridge_path),
+        cartridge,
         &launch_opts,
     )
     .with_context(|| {
         format!(
-            "failed spawning RowA2 Qwen worker on {} with {}",
-            checkpoint_dir.display(),
-            cartridge_path.display()
+            "failed spawning RowA2 Qwen worker on {} with {cartridge:?}",
+            checkpoint_dir.display()
         )
     })?;
+
+    ensure!(
+        worker.provenance.cartridge_sha256.as_deref() == attestation_inputs.cartridge_sha256,
+        "loaded RowA2 cartridge digest differs from the custody preflight"
+    );
 
     let include_turn_open_stop = matches!(
         preflight.suite,
@@ -238,16 +242,14 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                 "missing WSM IFEval file at {}",
                 data_jsonl.display()
             );
+            let chat_style = CheckpointChatTemplateStyle::from_profile(&stops,
+                worker.measured_hello().map(|h| h.canonical_model_family.as_str()).or(model_family))?;
             let odd_only = preflight.suite == WsmSuiteKind::IfEvalOdd299;
             let mut keys = Vec::new();
             let mut prepared = Vec::new();
             visit_ifeval_dataset(&data_jsonl, odd_only, |key, trimmed| {
                 let doc: serde_json::Value = serde_json::from_str(trimmed)?;
-                let formatted = format_qwen3_chatml_ifeval_doc_for_checkpoint(
-                    &doc,
-                    checkpoint_dir,
-                    model_family,
-                )?;
+                let formatted = format_ifeval_doc(&doc, &chat_style)?;
                 keys.push(key);
                 prepared.push(prepare_prompt(local_bpe.as_ref(), formatted));
                 Ok(())
@@ -300,7 +302,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                 "ml"
             };
             let chat_style =
-                resolve_checkpoint_chat_template_style(checkpoint_dir, model_family)?;
+                CheckpointChatTemplateStyle::from_profile(&stops, worker.measured_hello().map(|h| h.canonical_model_family.as_str()).or(model_family))?;
             let workdir = arm_dir.join("topic_fence_workdir");
             stage_topic_fence_runner_links(&wsm_repo_dir.join("topic_fence"), &workdir)?;
             let test_rows: Vec<serde_json::Value> =
@@ -321,7 +323,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing `text` in topic_fence data/test.jsonl")
                     })?;
-                let formatted = format_single_turn_chat_for_checkpoint(p, chat_style);
+                let formatted = chat_style.render_single_chat(p)?;
                 gen_prepared.push(prepare_prompt(local_bpe.as_ref(), formatted));
             }
             let gen_outs = execute_row_a2_prompts_chunked(
@@ -348,7 +350,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing `text` in topic_fence data/mmlu_ret.jsonl")
                     })?;
-                let formatted = format_single_turn_chat_for_checkpoint(p, chat_style);
+                let formatted = chat_style.render_single_chat(p)?;
                 mmlu_prepared.push(prepare_prompt(local_bpe.as_ref(), formatted));
             }
             let mmlu_outs = execute_row_a2_prompts_chunked(

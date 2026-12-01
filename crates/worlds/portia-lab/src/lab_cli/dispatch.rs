@@ -73,19 +73,14 @@ pub fn build_gym_run_config_from_cli(command: LabCommands) -> Result<crate::gym_
         ensure!(secs > 0, "--agent-timeout-secs must be > 0");
     }
 
+    let cartridge = portia_core::CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
     let resolved_arm = match arm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw_arm) => raw_arm
             .parse::<D1ExperimentArm>()
             .map_err(|e| anyhow::anyhow!("{e}"))?,
-        None => match cartridge.as_deref().and_then(|p| p.to_str()) {
-            Some(s)
-                if s.trim().eq_ignore_ascii_case("base")
-                    || s.trim().eq_ignore_ascii_case("none") =>
-            {
-                D1ExperimentArm::Stock
-            }
-            Some(_) => D1ExperimentArm::Patch,
-            None => D1ExperimentArm::Stock,
+        None => match &cartridge {
+            portia_core::CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
+            portia_core::CartridgeRequestSpec::AutoDefaultForModel | portia_core::CartridgeRequestSpec::UnpatchedBase => D1ExperimentArm::Stock,
         },
     };
 

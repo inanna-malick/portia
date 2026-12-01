@@ -26,6 +26,9 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
     if not isinstance(raw_ids, list) or not raw_ids:
         raise ValueError("inspect_bf16_forward requires non-empty 'token_ids'")
     token_ids = [int(t) for t in raw_ids]
+    vocabulary = QwenSamplingVocabulary.from_tokenizer(engine.tokenizer)
+    if any(t < 0 or t >= vocabulary.effective_size for t in token_ids):
+        raise ValueError("inspect_bf16_forward prefix contains an ID outside the effective tokenizer")
     bank = req.get("bank", "Base")
     layers = unwrap_text_backbone(engine.model).layers
     num_layers = len(layers)
@@ -127,7 +130,13 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
         with torch.no_grad():
             inp = torch.tensor([token_ids], dtype=torch.long, device=dev)
             out = engine.model(input_ids=inp, use_cache=False)
-            logits_seq = out.logits[0].detach()
+            head_width = out.logits.shape[-1]
+            if head_width < vocabulary.effective_size:
+                raise ValueError(
+                    f"LM head has {head_width} rows for {vocabulary.effective_size} effective tokens"
+                )
+            # Sidecars, hashes, norms and argmax share exactly the tokenizer's output alphabet.
+            logits_seq = out.logits[0, :, :vocabulary.effective_size].detach()
     finally:
         for h in handles:
             h.remove()

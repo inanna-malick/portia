@@ -81,18 +81,12 @@ fn stream_partition_defaults_to_internal_dev_even_with_independent_renderer() {
 
 #[test]
 fn qwen3_prompt_framing_and_manifest_bank_selection_match_contract() {
-    assert_eq!(
-        format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B-Base", "Solve x + 1 = 2.", ""),
-        "Solve x + 1 = 2."
-    );
-    assert_eq!(
-        format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B", "Solve x + 1 = 2.", ""),
-        "<|im_start|>user\nSolve x + 1 = 2.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    );
-    assert_eq!(
-        format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B", "Restricted.", "Refusal: "),
-        "<|im_start|>user\nRestricted.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRefusal: "
-    );
+    let raw = prompt::CheckpointChatTemplateStyle::new(None, false, Some("Qwen/Qwen3-0.6B-Base")).unwrap();
+    let chat = prompt::CheckpointChatTemplateStyle::new(None, false, Some("Qwen/Qwen3-0.6B")).unwrap();
+    assert_eq!(raw.render_prompt("Solve x + 1 = 2.", "").unwrap(), "Solve x + 1 = 2.");
+    assert_eq!(raw.render_prompt("Solve.", "Answer: ").unwrap(), "Solve.\nAnswer: ");
+    assert_eq!(chat.render_prompt("Restricted.", "Refusal: ").unwrap(),
+        "<|im_start|>user\nRestricted.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRefusal: ");
 
     let slot = WireSlotEntryJson {
         slot_lo: 16,
@@ -197,7 +191,7 @@ for line in sys.stdin:
                 "status": "generated_raw_tokens",
                 "emitted_token_ids": [1, 2],
                 "text": "truncated...",
-                "stop_reason": "length_cap_censored",
+                "stop_reason": {"kind": "length_cap_censored"},
                 "seq_len_after": 5,
             }
         else:
@@ -205,8 +199,7 @@ for line in sys.stdin:
                 "status": "generated_raw_tokens",
                 "emitted_token_ids": [],
                 "text": "",
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": {"kind": "stop_token", "token_id": 151645},
                 "seq_len_after": 3,
             }
     else:
@@ -242,12 +235,7 @@ for line in sys.stdin:
 
     let mut exec = LiveQwenEpochExecutor::from_worker(
         "Qwen/Qwen3-0.6B",
-        portia_worlds_extra::category::ChatMlStopTokens {
-            endoftext: vec![151_643],
-            im_start: vec![151_644],
-            im_end: vec![151_645],
-            ..Default::default()
-        },
+        crate::wsm_cli::tests::qwen_stops(151_643),
         "Qwen/Qwen3-0.6B".into(),
         CategoryPartition::InternalDev,
         None,
@@ -256,7 +244,7 @@ for line in sys.stdin:
         None,
         Some(sha_v0.clone()),
         worker,
-    );
+    ).unwrap();
     exec.hot_mount_cartridge(&cart_v0_path, &sha_v0).unwrap();
     exec.hot_mount_cartridge(&cart_v1_path, &sha_v1).unwrap();
     assert_eq!(exec.initial_worker_pid(), pid0);
@@ -649,8 +637,7 @@ for line in sys.stdin:
             "status": "generated_raw_tokens",
             "emitted_token_ids": [16, 151643],
             "text": '#### 0',
-            "stop_reason": "endoftext_151643",
-            "raw_stop_token_id": 151643,
+            "stop_reason": {"kind": "stop_token", "token_id": 151643},
             "seq_len_after": 5,
         }
     else:
@@ -666,12 +653,7 @@ for line in sys.stdin:
     )).unwrap();
     let mut exec = LiveQwenEpochExecutor::from_worker(
         "Qwen/Qwen3-0.6B-Base",
-        portia_worlds_extra::category::ChatMlStopTokens {
-            endoftext: vec![151_643],
-            im_start: vec![151_644],
-            im_end: vec![151_645],
-            ..Default::default()
-        },
+        crate::wsm_cli::tests::qwen_stops(151_643),
         "Qwen/Qwen3-0.6B-Base".into(),
         CategoryPartition::InternalDev,
         None,
@@ -680,7 +662,7 @@ for line in sys.stdin:
         None,
         None,
         worker,
-    )
+    ).unwrap()
     .with_tensor_vm_bundle_dir(Some(bundle_dir))
     .unwrap();
 
@@ -775,4 +757,14 @@ for line in sys.stdin:
     }).collect();
     assert_eq!(wire_prompts, expected);
 
+}
+
+pub(super) fn qwen_stops(base: u32) -> portia_arch::model_identity::ResolvedStopProfile {
+    use portia_arch::model_identity::{ResolvedStopProfile, RoleBoundaryRequirement};
+    let backend = lark_bpe_proptest::synthetic_checkpoint_vocab(base + 16, &[
+        (base, "<|endoftext|>", true), (base + 1, "<|im_start|>", true),
+        (base + 2, "<|im_end|>", true), (base + 14, "<tool_call>", false),
+        (base + 15, "</tool_call>", false),
+    ]);
+    ResolvedStopProfile::from_checkpoint(None, Some(&serde_json::to_vec(&backend).unwrap()), None, RoleBoundaryRequirement::GradeDecoded).unwrap()
 }

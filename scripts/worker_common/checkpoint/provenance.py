@@ -372,8 +372,9 @@ def compute_measured_worker_hello(
     }
     if isinstance(mounted_banks_sha256, str) and len(mounted_banks_sha256) == 64:
         measured_hello["mounted_banks_sha256"] = mounted_banks_sha256.lower()
-    if eos_ids:
-        measured_hello["eos_token_ids"] = eos_ids
+    generation_stops = _pkg._extract_eos_ids(cfg, text_cfg, tokenizer, generation=getattr(model, "generation_config", None))
+    if generation_stops:
+        measured_hello["eos_token_ids"] = generation_stops
     if capabilities:
         caps_sorted = sorted({str(c).strip() for c in capabilities if str(c).strip()})
         if caps_sorted:

@@ -11,7 +11,7 @@ use portia_core::bpe::{
 use portia_core::coords::LayerMap;
 use portia_core::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GenerateRawTokensReply,
-    GenerateRawTokensRequest, QwenStopReason, QwenTurnWireStyle, RelayMachine, RelayPhase,
+    GenerateRawTokensRequest, GenerationStopReason, QwenTurnWireStyle, RelayMachine, RelayPhase,
     UnconstrainedGrammarCartridge,
     POST_THINK_MODE_OPEN_FRAMING, POST_THINK_TURN_OPEN_PREFILL,
 };
@@ -250,8 +250,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
         RawMode::Reply(GenerateRawTokensReply {
             emitted_token_ids: vec![QWEN3_THINK_CLOSE, QWEN3_IM_END, 303],
             text: "Inspect tables first.\nVerify column types.\n".to_string(),
-            stop_reason: QwenStopReason::OtherStopToken,
-            raw_stop_token_id: Some(TOKEN_THINK_CLOSE),
+            stop_reason: GenerationStopReason::StopToken { token_id: TOKEN_THINK_CLOSE },
             seq_len_after: 12,
             final_mux_state: None,
             tensor_vm_any_active: None,
@@ -366,8 +365,7 @@ fn drive_single_relay_turn_post_think_enforces_budget_and_unclosed_think_eos_err
         RawMode::Reply(GenerateRawTokensReply {
             emitted_token_ids: vec![1, 2, 3, 4],
             text: "endless rambling...".to_string(),
-            stop_reason: QwenStopReason::LengthCapCensored,
-            raw_stop_token_id: None,
+            stop_reason: GenerationStopReason::LengthCapCensored,
             seq_len_after: 9,
             final_mux_state: None,
             tensor_vm_any_active: None,
@@ -394,8 +392,7 @@ fn drive_single_relay_turn_post_think_enforces_budget_and_unclosed_think_eos_err
             RawMode::Reply(GenerateRawTokensReply {
                 emitted_token_ids: vec![10, 11],
                 text: "aborted thought".to_string(),
-                stop_reason: QwenStopReason::ImEnd151645,
-                raw_stop_token_id: Some(eos_tid),
+                stop_reason: GenerationStopReason::StopToken { token_id: eos_tid },
                 seq_len_after: 7,
                 final_mux_state: None,
                 tensor_vm_any_active: None,
@@ -431,8 +428,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         RawMode::Reply(GenerateRawTokensReply {
             emitted_token_ids: vec![401, 402],
             text: "Need table list before querying.\n".to_string(),
-            stop_reason: QwenStopReason::OtherStopToken,
-            raw_stop_token_id: Some(TOKEN_THINK_CLOSE),
+            stop_reason: GenerationStopReason::StopToken { token_id: TOKEN_THINK_CLOSE },
             seq_len_after: 10,
             final_mux_state: None,
             tensor_vm_any_active: None,
@@ -489,8 +485,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     worker.raw_mode = RawMode::Reply(GenerateRawTokensReply {
         emitted_token_ids: vec![501; 8],
         text: "Verbose multi-table analysis without closing tag".to_string(),
-        stop_reason: QwenStopReason::LengthCapCensored,
-        raw_stop_token_id: None,
+        stop_reason: GenerationStopReason::LengthCapCensored,
         seq_len_after: 50,
         final_mux_state: None,
         tensor_vm_any_active: None,
@@ -789,8 +784,7 @@ fn calibration_rejects_crossing_before_prefill_or_consume() {
 #[test]
 fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
     let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Reply(GenerateRawTokensReply {
-        emitted_token_ids: vec![], text: String::new(), stop_reason: QwenStopReason::OtherStopToken,
-        raw_stop_token_id: Some(TOKEN_IM_END), seq_len_after: 3, final_mux_state: None, tensor_vm_any_active: None,
+        emitted_token_ids: vec![], text: String::new(), stop_reason: GenerationStopReason::StopToken { token_id: TOKEN_IM_END }, seq_len_after: 3, final_mux_state: None, tensor_vm_any_active: None,
     }));
     let mut history = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into())];
     let capture = |worker: &mut PostThinkMockWorker, history: &[CalibrationHistoryEntry]| drive_teacher_forced_or_on_policy_capture_turn(worker,
@@ -805,17 +799,16 @@ fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
 
 #[test]
 fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
-    for (ids, suffix, budget) in [
-        (vec![151_668, 101], "", 16), (vec![151_668, 101], "\n", 16), (vec![151_668, 101], "\n[MODE:", 16),
-        (vec![151_668, 101], "x", 16), (vec![151_668, 101], "</think>", 16), (vec![portia_core::bpe::TOKEN_IM_START, 101], "", 16),
-        (vec![], "", 16), (vec![151_668, 101], "", 2),
+    for (ids, suffix, budget, stop) in [
+        (vec![151_668, 101], "", 16, TOKEN_IM_END), (vec![151_668, 101], "\n", 16, TOKEN_IM_END), (vec![151_668, 101], "\n[MODE:", 16, TOKEN_IM_END),
+        (vec![151_668, 101], "x", 16, TOKEN_IM_END), (vec![151_668, 101], "</think>", 16, TOKEN_IM_END), (vec![portia_core::bpe::TOKEN_IM_START, 101], "", 16, TOKEN_IM_END),
+        (vec![151_668, 101], "", 16, 301), (vec![], "", 16, TOKEN_IM_END), (vec![151_668, 101], "", 2, TOKEN_IM_END),
     ] {
-        let valid = ids == [151_668, 101] && suffix.is_empty() && budget >= 3;
+        let valid = ids == [151_668, 101] && suffix.is_empty() && budget >= 3 && stop == TOKEN_IM_END;
         let reply = GenerateRawTokensReply {
             emitted_token_ids: ids,
             text: format!("خبار</think>{suffix}"),
-            stop_reason: QwenStopReason::OtherStopToken,
-            raw_stop_token_id: Some(TOKEN_IM_END),
+            stop_reason: GenerationStopReason::StopToken { token_id: stop },
             seq_len_after: 10,
             final_mux_state: None,
             tensor_vm_any_active: None,

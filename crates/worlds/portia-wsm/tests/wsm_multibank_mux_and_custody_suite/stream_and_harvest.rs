@@ -209,7 +209,11 @@ fn test_2_wsm_bf16_gate_multibank_all_edited_layers_im_start_and_fp16_qualificat
     let work = tempfile::tempdir().expect("create bf16-gate tempdir");
 
     // Background token batches MUST include `QWEN3_IM_START` (`151644`).
-    let bg_batches = default_live_bf16_background_prefixes(16, SYNTH_VOCAB_SIZE as u32, Some(151_644));
+    let profile = portia_arch::model_identity::ResolvedStopProfile::from_checkpoint(
+        Some(&fx.plain_copied_chat_ckpt), None, None,
+        portia_arch::model_identity::RoleBoundaryRequirement::StopTokensOnly,
+    ).unwrap();
+    let bg_batches = default_live_bf16_background_prefixes(16, &profile).unwrap();
     assert!(
         bg_batches
             .iter()

@@ -1,7 +1,7 @@
 use super::*;
 
 fn write_mock_bf16_gate_worker_py(path: &Path) {
-    let script = r#"import json, os, pathlib, struct, sys
+    let script = r#"import hashlib, json, os, pathlib, struct, sys
 
 DTYPE_MODE = os.environ["MOCK_BF16_MODE"]
 
@@ -11,7 +11,7 @@ def f32_to_bf16_bytes(val):
     return struct.pack("<H", ((b + bias) >> 16) & 0xFFFF)
 
 def write_bf16_sidecar(out_path, seq_len, inspect_layers):
-    bf16_mats = {"logits": [[0.5] * 32 for _ in range(seq_len)]}
+    bf16_mats = {"logits": [[0.5] * 256 for _ in range(seq_len)]}
     for lid in inspect_layers:
         bf16_mats[f"mlp_input.{lid}"] = [[0.125] * 8 for _ in range(seq_len)]
     header = {}
@@ -66,7 +66,7 @@ for line in sys.stdin:
         }
     elif op == "inspect_bf16_forward":
         tids = req.get("token_ids", [1, 2, 3, 4])
-        assert all(0 <= token < 32 for token in tids), tids
+        assert all(0 <= token < 256 for token in tids), tids
         lids = req.get("inspect_layers", [0])
         rec = req.get("record_sidecar_out")
         res = req.get("restore_sidecar_path")
@@ -101,10 +101,10 @@ for line in sys.stdin:
         resp = {
             "status": "inspected_bf16_forward",
             "layers": layers,
-            "next_token_top_logits": [{"token_id": 7, "logit": 0.5}],
-            "full_logits_sha256": "b" * 64,
+            "next_token_top_logits": [{"token_id": 0, "logit": 0.5}],
+            "full_logits_sha256": hashlib.sha256(struct.pack("<f", 0.5) * (256 * len(tids))).hexdigest(),
             "full_logits_linf": 0.5,
-            "argmax_token_id": 7,
+            "argmax_token_id": 0,
             "compute_dtype": cdtype,
             "native_bf16_supported": nat,
         }
@@ -147,7 +147,11 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     )
     .expect("write silent_cart.json");
 
-    let prefixes = default_live_bf16_background_prefixes(16, SYNTH_VOCAB as u32, None);
+    let profile = portia_arch::model_identity::ResolvedStopProfile::from_checkpoint(
+        Some(&tmp.path().join("stock")), None, None,
+        portia_arch::model_identity::RoleBoundaryRequirement::StopTokensOnly,
+    ).unwrap();
+    let prefixes = default_live_bf16_background_prefixes(16, &profile).unwrap();
     let thresholds = Bf16SilenceGateThresholds::default();
 
     let spawn_mode = |mode: &str| -> StdioQwenWorkerClient {

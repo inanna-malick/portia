@@ -10,7 +10,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from worker_common.banks import QwenStopReason, classify_qwen_stop_token
+from worker_common.banks import token_or_length_stop
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.tensor_vm import TorchTensorVm
 from worker_common.sampling import QwenSamplingVocabulary
@@ -655,13 +655,13 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
         if lane_delim_stopped[b_idx]:
             content_ids = lane_delim_trimmed_ids[b_idx] or []
             decoded_text = lane_delim_trimmed_text[b_idx] or ""
-            stop_reason = QwenStopReason.OTHER_STOP_TOKEN.value
+            stop_reason = {"kind": "stop_delimiter"}
             seq_len_after = len(prompts_token_ids[b_idx]) + len(content_ids)
         else:
             em_b = lane_emitted[b_idx]
             content_ids = em_b[:-1] if raw_stop_b is not None and em_b else list(em_b)
             decoded_text = engine._decode_token_ids(content_ids)
-            stop_reason = classify_qwen_stop_token(raw_stop_b)
+            stop_reason = token_or_length_stop(raw_stop_b)
             seq_len_after = len(prompts_token_ids[b_idx]) + lane_consumed_generated[b_idx]
 
         entry: dict[str, Any] = {
@@ -670,8 +670,6 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
             "stop_reason": stop_reason,
             "seq_len_after": seq_len_after,
         }
-        if raw_stop_b is not None:
-            entry["raw_stop_token_id"] = int(raw_stop_b)
         if mux is not None:
             entry["final_mux_state"] = int(mux_states[b_idx])
             entry["mux_any_active"] = bool(mux_any_active[b_idx])

@@ -123,9 +123,7 @@ pub struct GenerateRawTokensReply {
     pub emitted_token_ids: Vec<u32>,
     #[serde(default)]
     pub text: String,
-    pub stop_reason: QwenStopReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_stop_token_id: Option<u32>,
+    pub stop_reason: GenerationStopReason,
     #[serde(default)]
     pub seq_len_after: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START};
 use crate::coords::LayerIndex;
 use crate::provenance::{
     ComputeDtype, LayerAttentionKind, MeasuredWorkerHello, OutputHeadBinding, QueryLayout,
@@ -10,7 +11,7 @@ use std::collections::BTreeSet;
 fn sample_qwen_request(arm: QwenDeflationArm, gamma: f64) -> QwenDeflatedSiblingsRequest {
     QwenDeflatedSiblingsRequest {
         qwen_turn: QwenSiblingTurnSpec {
-            prompt_token_ids: vec![151_644, 872, 198, 791, 151_645, 198, 151_644, 77091, 198],
+            prompt_token_ids: vec![QWEN3_IM_START, 872, 198, 791, QWEN3_IM_END, 198, QWEN3_IM_START, 77091, 198],
             max_new_tokens: 32,
             temperature: 0.7,
             top_p: 0.95,
@@ -73,8 +74,7 @@ fn qwen_deflation_wire_roundtrip_and_zero_gamma_arm_gate() {
                 is_unperturbed_reference: idx == 0,
                 emitted_token_ids: vec![100 + idx as u32, 200],
                 text: format!("lane-{idx}"),
-                stop_reason: QwenStopReason::ImEnd151645,
-                raw_stop_token_id: Some(QWEN3_IM_END),
+                stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_IM_END },
                 stem_token_count: 2,
             })
             .collect(),
@@ -154,8 +154,7 @@ fn raw_tokens_and_bf16_forward_inspection_validation_and_serde() {
     let mut raw_reply = GenerateRawTokensReply {
         emitted_token_ids: vec![42],
         text: "ok".into(),
-        stop_reason: QwenStopReason::ImEnd151645,
-        raw_stop_token_id: Some(QWEN3_IM_END),
+        stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_IM_END },
         seq_len_after: 4,
         final_mux_state: None,
         tensor_vm_any_active: None,
@@ -302,8 +301,7 @@ proptest! {
             is_unperturbed_reference: false,
             emitted_token_ids: toks_a.clone(),
             text: String::new(),
-            stop_reason: QwenStopReason::ImEnd151645,
-            raw_stop_token_id: Some(QWEN3_IM_END),
+            stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_IM_END },
             stem_token_count: toks_a.len(),
         };
         let lane_b = QwenSiblingLaneOutput {
@@ -311,8 +309,7 @@ proptest! {
             is_unperturbed_reference: false,
             emitted_token_ids: toks_b.clone(),
             text: String::new(),
-            stop_reason: QwenStopReason::EndOfText151643,
-            raw_stop_token_id: Some(QWEN3_EOS_ENDOFTEXT),
+            stop_reason: GenerationStopReason::StopToken { token_id: QWEN3_EOS_ENDOFTEXT },
             stem_token_count: toks_b.len(),
         };
         let verdict = partition_qwen_sibling_tokens(prompt_len, &lane_a, &lane_b);

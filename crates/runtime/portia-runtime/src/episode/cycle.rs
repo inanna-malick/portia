@@ -132,7 +132,7 @@ impl SessionRunError {
         token_budget: usize,
         prefix: &str,
     ) -> Result<usize, Self> {
-        let samples = reply.emitted_token_ids.len() + usize::from(reply.raw_stop_token_id.is_some());
+        let samples = reply.emitted_token_ids.len() + usize::from(reply.stop_reason.token_id().is_some());
         let tokens_generated = prior_samples.saturating_add(samples);
         if tokens_generated > token_budget {
             return Err(Self::TokenBudgetExceeded {

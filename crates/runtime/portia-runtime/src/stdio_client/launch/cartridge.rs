@@ -5,7 +5,7 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct ResolvedWorkerCartridge {
     pub effective_spec: CartridgeRequestSpec,
-    pub resolved_path: PathBuf,
+    pub resolved_path: Option<PathBuf>,
     pub display_label: String,
     pub expected_mounted: bool,
     pub expected_sha256: Option<String>,
@@ -35,14 +35,7 @@ impl ResolvedWorkerCartridge {
 
     #[must_use]
     pub fn report_cartridge_path(&self) -> Option<String> {
-        match &self.inspected {
-            InspectedCartridge::UnpatchedBase { .. } => None,
-            InspectedCartridge::Layer { provenance, .. }
-            | InspectedCartridge::Site { provenance, .. } => provenance
-                .cartridge_path
-                .clone()
-                .or_else(|| Some(self.resolved_path.display().to_string())),
-        }
+        self.resolved_path.as_ref().map(|p| p.display().to_string())
     }
 }
 
@@ -67,7 +60,7 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
     let effective_spec = resolve_effective_cartridge_request_spec(request_spec);
     let resolved_path =
         resolve_worker_cartridge_path_from_spec(roots, model, &effective_spec, &norm_opts)?;
-    let mut inspected = inspect_cartridge(model, &resolved_path, &norm_opts)
+    let mut inspected = inspect_cartridge(model, resolved_path.as_deref(), &norm_opts)
         .map_err(RuntimeError::from_env_error)?;
     let (expected_mounted, expected_sha256, mode_grammars, available_banks) = match &mut inspected {
         InspectedCartridge::UnpatchedBase { provenance } => {
@@ -115,14 +108,9 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
             format!("{} (env)", p.display())
         }
         (CartridgeRequestSpec::AutoDefaultForModel, CartridgeRequestSpec::AutoDefaultForModel) => {
-            if is_unpatched_base_or_stock_sentinel(&resolved_path) {
-                "none (Base W_0, default)".to_string()
-            } else {
-                let fname = resolved_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_else(|| resolved_path.to_str().unwrap_or("cartridge.json"));
-                format!("{fname} (default)")
+            match &resolved_path {
+                Some(path) => format!("{} (default)", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()),
+                None => "none (Base W_0, default)".to_string(),
             }
         }
     };

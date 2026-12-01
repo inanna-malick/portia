@@ -17,6 +17,7 @@ from worker_common.banks import (
     cartridge_family,
     compute_mounted_qwen_banks_sha256,
     normalize_bank_key,
+    resolve_cartridge_file,
     resolve_fallback_bank_key,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
 )
@@ -244,15 +245,13 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             raise RuntimeError(
                 f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
             )
-        raw_path_str = "" if cartridge_path is None else str(cartridge_path).strip()
-        is_unmount = raw_path_str.lower() in ("", "none", "stock")
 
         exp_sha: str | None = None
         if expected_sha256 is not None and str(expected_sha256).strip():
             cand_sha = str(expected_sha256).strip().lower()
             if len(cand_sha) != 64 or any(c not in "0123456789abcdef" for c in cand_sha):
                 raise ValueError(f"expected_sha256 ({expected_sha256!r}) must be a 64-char hex digest")
-            if is_unmount:
+            if cartridge_path is None:
                 raise ValueError("expected_sha256 cannot be verified when unmounting cartridge")
             exp_sha = cand_sha
 
@@ -264,9 +263,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         artifact_family: str | None = None
         raw_bundle: dict[str, Any] | None = None
 
-        if not is_unmount:
-            cpath = _load_explicit_cartridge_file(raw_path_str)
-            assert cpath is not None
+        if cartridge_path is not None:
+            cpath = resolve_cartridge_file(Path(cartridge_path))
             raw_bytes = cpath.read_bytes()
             manifest_sha = hashlib.sha256(raw_bytes).hexdigest()
             if exp_sha is not None and manifest_sha != exp_sha:

@@ -372,7 +372,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
             };
             StdioQwenWorkerClient::spawn_default_with_options(
                 snapshot.to_str().context("checkpoint path must be UTF-8")?,
-                Some(Path::new("none")),
+                &portia_core::CartridgeRequestSpec::UnpatchedBase,
                 &options,
             )?
         } else {

@@ -132,9 +132,9 @@ def build_miniature_inkling_components(
     )
     ll_tok: Any = None
     if build_ll_tok:
-        from worker_common.grammar import build_ll_tokenizer
+        from worker_common.grammar import INKLING_ENDOFTEXT_ID, build_ll_tokenizer
 
-        ll_tok = build_ll_tokenizer(hf_tok)
+        ll_tok = build_ll_tokenizer(hf_tok, natural_vocab_limit=natural_limit, keep_eos_token_id=INKLING_ENDOFTEXT_ID)
         if vocab_full and seed == 17:
             _CACHED_MINI_FIXTURE = (copy.deepcopy(model), hf_tok, ll_tok)
     return model, hf_tok, ll_tok

@@ -116,7 +116,8 @@ pub struct GymRunConfig {
     pub deepswe_tasks_dir: Option<PathBuf>,
     pub suite: GymSuiteFilter,
     pub model: String,
-    pub cartridge: Option<PathBuf>,
+    #[serde(default, deserialize_with = "CartridgeRequestSpec::deserialize_persisted")]
+    pub cartridge: CartridgeRequestSpec,
     pub worker_cmd: Option<String>,
     #[serde(default)]
     pub worker_url: Option<String>,
@@ -161,11 +162,6 @@ impl GymRunConfig {
         }
     }
 
-    #[must_use]
-    pub fn cartridge_request_spec(&self) -> CartridgeRequestSpec {
-        CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref())
-    }
-
     pub fn worker_endpoint_spec(&self) -> Result<WorkerEndpointSpec, CoreProtocolError> {
         WorkerEndpointSpec::try_from_cli(self.worker_url.as_deref(), self.worker_cmd.as_deref())
     }
@@ -180,7 +176,7 @@ impl Default for GymRunConfig {
             deepswe_tasks_dir: None,
             suite: GymSuiteFilter::Canary5,
             model: ModelFamily::INKLING_2_MINI_ID.to_string(),
-            cartridge: None,
+            cartridge: CartridgeRequestSpec::AutoDefaultForModel,
             worker_cmd: None,
             worker_url: None,
             tokenizer_json: None,

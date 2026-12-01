@@ -39,7 +39,6 @@ from tests.tensor_vm.test_tensor_vm_parity import (  # noqa: E402
     _plant_bigram_transitions,
     _qwen_1digit_vocab_pieces,
 )
-from worker_common.banks import QwenStopReason  # noqa: E402
 from worker_common.tensor_vm import TorchTensorVm  # noqa: E402
 
 
@@ -256,7 +255,7 @@ class TestBatchedRawTokens(unittest.TestCase):
             self.assertEqual(got["emitted_token_ids"], ref_resp["emitted_token_ids"], ctx)
             self.assertEqual(got["text"], ref_resp["text"], ctx)
             self.assertEqual(got["stop_reason"], ref_resp["stop_reason"], ctx)
-            self.assertEqual(got.get("raw_stop_token_id"), ref_resp.get("raw_stop_token_id"), ctx)
+            self.assertNotIn("raw_stop_token_id", got, ctx)
             self.assertEqual(got["seq_len_after"], ref_resp["seq_len_after"], ctx)
             self.assertEqual(got.get("tensor_vm_any_active"), ref_resp.get("tensor_vm_any_active"), ctx)
             self.assertEqual(got.get("final_mux_state"), ref_resp.get("final_mux_state"), ctx)
@@ -335,7 +334,7 @@ class TestBatchedRawTokens(unittest.TestCase):
                 self.assertTrue(items[2]["tensor_vm_any_active"])
                 # Lane 3: early EOS on step 0
                 self.assertEqual(items[3]["emitted_token_ids"], [])
-                self.assertEqual(items[3]["raw_stop_token_id"], tok.eos_token_id)
+                self.assertEqual(items[3]["stop_reason"], {"kind": "stop_token", "token_id": tok.eos_token_id})
                 self.assertFalse(items[3]["tensor_vm_any_active"])
 
                 # Also verify sampled (`temperature=0.7, top_p=0.9, min_p=0.05`) parity in fp32:
@@ -750,7 +749,7 @@ class TestBatchedRawTokens(unittest.TestCase):
             )
             self.assertEqual(
                 no_delim["items"][0]["stop_reason"],
-                QwenStopReason.LENGTH_CAP_CENSORED.value,
+                {"kind": "length_cap_censored"},
             )
             self.assertEqual(len(no_delim["items"][0]["emitted_token_ids"]), 16)
             self.assertEqual(no_delim["items"][1]["text"], " Step Item Total")
@@ -775,17 +774,17 @@ class TestBatchedRawTokens(unittest.TestCase):
             )
             self.assertEqual(
                 with_delim["items"][0]["stop_reason"],
-                QwenStopReason.OTHER_STOP_TOKEN.value,
+                {"kind": "stop_delimiter"},
             )
             self.assertNotIn("raw_stop_token_id", with_delim["items"][0])
 
             # Lane 1 (no `\n\n`, hits EOS) & Lane 2 (no `\n\n`, hits length cap) are untouched:
             self.assertEqual(with_delim["items"][1]["text"], " Step Item Total")
-            self.assertEqual(with_delim["items"][1]["raw_stop_token_id"], tok.eos_token_id)
+            self.assertEqual(with_delim["items"][1]["stop_reason"], {"kind": "stop_token", "token_id": tok.eos_token_id})
             self.assertEqual(with_delim["items"][2]["text"], "7" * 16)
             self.assertEqual(
                 with_delim["items"][2]["stop_reason"],
-                QwenStopReason.LENGTH_CAP_CENSORED.value,
+                {"kind": "length_cap_censored"},
             )
 
             # Also verify early batch break: when ALL lanes hit `\n\n` at step 4, model.forward runs <= 4 steps instead of 20!
@@ -845,7 +844,7 @@ class TestBatchedRawTokens(unittest.TestCase):
             self.assertEqual(bbh_delim["items"][0]["emitted_token_ids"], [bbh_tok.tid("4")])
             self.assertEqual(
                 bbh_delim["items"][0]["stop_reason"],
-                QwenStopReason.OTHER_STOP_TOKEN.value,
+                {"kind": "stop_delimiter"},
             )
 
     def test_6_dense_attention_rope_left_pad_exactness_and_validation(self) -> None:

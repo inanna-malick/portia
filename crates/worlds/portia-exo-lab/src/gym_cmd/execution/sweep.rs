@@ -217,13 +217,11 @@ pub(crate) fn run_gym_command_with_binding(
                     allow_cartridge_model_mismatch: false,
                     trace_jsonl: cfg_http.trace_jsonl.clone(),
                 };
-                let cart_spec = cfg_http.cartridge_request_spec();
-                let cart_path = cart_spec.as_sentinel_or_path();
                 let cart_label =
-                    resolve_default_cartridge_label_for_model(&cfg_http.model, cart_path);
+                    resolve_default_cartridge_label_for_model(&cfg_http.model, &cfg_http.cartridge);
                 let client = connect_configured_http_worker(
                     &cfg_http.model,
-                    cart_path,
+                    &cfg_http.cartridge,
                     &url_owned,
                     &cart_label,
                     false,
@@ -253,13 +251,11 @@ pub(crate) fn run_gym_command_with_binding(
                     allow_cartridge_model_mismatch: false,
                     trace_jsonl: cfg_shared.trace_jsonl.clone(),
                 };
-                let cart_spec = cfg_shared.cartridge_request_spec();
-                let cart_path = cart_spec.as_sentinel_or_path();
                 let cart_label =
-                    resolve_default_cartridge_label_for_model(&cfg_shared.model, cart_path);
+                    resolve_default_cartridge_label_for_model(&cfg_shared.model, &cfg_shared.cartridge);
                 let w = spawn_configured_worker(
                     &cfg_shared.model,
-                    cart_path,
+                    &cfg_shared.cartridge,
                     stdio_cmd_shared.as_deref(),
                     &cart_label,
                     false,
@@ -299,14 +295,12 @@ pub(crate) fn run_gym_command_with_binding(
                     allow_cartridge_model_mismatch: false,
                     trace_jsonl: slot_trace,
                 };
-                let cart_spec = cfg_spawn.cartridge_request_spec();
-                let cart_path = cart_spec.as_sentinel_or_path();
                 let cart_label =
-                    resolve_default_cartridge_label_for_model(&cfg_spawn.model, cart_path);
+                    resolve_default_cartridge_label_for_model(&cfg_spawn.model, &cfg_spawn.cartridge);
                 let w = if shards.len() >= 2 {
                     let gpu_id = &shards[slot % shards.len()];
                     let (py_bin, argv) =
-                        portia_runtime::resolve_default_worker_argv(&cfg_spawn.model, cart_path)?;
+                        portia_runtime::resolve_default_worker_argv(&cfg_spawn.model, &cfg_spawn.cartridge)?;
                     let mut cmd_str = format!("CUDA_VISIBLE_DEVICES={gpu_id} {py_bin:?}");
                     for arg in argv {
                         cmd_str.push(' ');
@@ -314,7 +308,7 @@ pub(crate) fn run_gym_command_with_binding(
                     }
                     let mut w = spawn_configured_worker(
                         &cfg_spawn.model,
-                        cart_path,
+                        &cfg_spawn.cartridge,
                         Some(&cmd_str),
                         &cart_label,
                         false,
@@ -325,7 +319,7 @@ pub(crate) fn run_gym_command_with_binding(
                 } else {
                     spawn_configured_worker(
                         &cfg_spawn.model,
-                        cart_path,
+                        &cfg_spawn.cartridge,
                         stdio_cmd_spawn.as_deref(),
                         &cart_label,
                         false,

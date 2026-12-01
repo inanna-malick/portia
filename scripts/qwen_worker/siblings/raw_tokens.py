@@ -11,7 +11,7 @@ import torch
 from worker_common.sampling import QwenSamplingVocabulary
 from worker_common.banks import (
     _normalize_kv_slot_id,
-    classify_qwen_stop_token,
+    token_or_length_stop,
     resolve_fallback_bank_key,
 )
 
@@ -342,7 +342,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                 engine.consume_token(bank, nxt_tid)
 
     content_ids = emitted[:-1] if raw_stop is not None and emitted else emitted
-    stop_reason = classify_qwen_stop_token(raw_stop)
+    stop_reason = token_or_length_stop(raw_stop)
     reply: dict[str, Any] = {
         "status": "generated_raw_tokens",
         "emitted_token_ids": content_ids,
@@ -350,8 +350,6 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
         "stop_reason": stop_reason,
         "seq_len_after": len(slot.session_token_ids),
     }
-    if raw_stop is not None:
-        reply["raw_stop_token_id"] = int(raw_stop)
     if mux is not None:
         reply["final_mux_state"] = int(mux.state.item())
         reply["mux_any_active"] = bool(mux_ever_active)

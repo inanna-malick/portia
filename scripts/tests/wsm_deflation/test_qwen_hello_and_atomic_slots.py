@@ -133,6 +133,17 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
                 h_tok.update(raw)
                 h_tok.update(b"\0")
             self.assertEqual(compute_framed_tokenizer_sha256(ckpt), h_tok.hexdigest())
+            template = b"{{ messages[0].content }}"
+            (ckpt / "chat_template.jinja").write_bytes(template)
+            h_tok.update(b"chat_template.jinja\0" + template + b"\0")
+            self.assertEqual(compute_framed_tokenizer_sha256(ckpt), h_tok.hexdigest())
+            named_dir = ckpt / "chat_templates"
+            named_dir.mkdir()
+            for name in ("tools.jinja", "default.jinja"):
+                (named_dir / name).write_bytes(template)
+            for name in ("default.jinja", "tools.jinja"):
+                h_tok.update(f"chat_templates/{name}".encode() + b"\0" + template + b"\0")
+            self.assertEqual(compute_framed_tokenizer_sha256(ckpt), h_tok.hexdigest())
 
             compat_sha = compute_rust_parity_checkpoint_config_sha256(ckpt)
             self.assertEqual(len(compat_sha), 64)

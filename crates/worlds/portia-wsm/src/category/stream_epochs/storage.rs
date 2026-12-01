@@ -40,11 +40,21 @@ fn visit_epoch_rows<T: serde::de::DeserializeOwned>(
     Ok(())
 }
 
-pub(super) fn reserve_epoch_writer(epochs_dir: &Path) -> Result<File> {
+pub(super) struct EpochWriterLock(File);
+
+impl Drop for EpochWriterLock {
+    fn drop(&mut self) {
+        // A concurrent worker fork can briefly inherit the open file description.
+        // Release the flock at the end of this writer's critical section.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn reserve_epoch_writer(epochs_dir: &Path) -> Result<EpochWriterLock> {
     let lock = File::open(epochs_dir)?;
     lock.try_lock()
         .with_context(|| format!("epoch directory {} is busy", epochs_dir.display()))?;
-    Ok(lock)
+    Ok(EpochWriterLock(lock))
 }
 
 pub(super) fn list_epoch_dirs(epochs_dir: &Path) -> Result<(usize, Vec<(usize, PathBuf)>)> {

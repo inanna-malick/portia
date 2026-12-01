@@ -13,7 +13,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from worker_common.banks import INKLING_2_MINI_HIDDEN_SIZE, QwenStopReason, classify_qwen_stop_token  # noqa: E402
+from worker_common.banks import INKLING_2_MINI_HIDDEN_SIZE, token_or_length_stop  # noqa: E402
 from worker_common.deflation import (  # noqa: E402
     EMPIRICAL_OUTLIER_COORDS,
     LaneTrajectoryCapture,
@@ -166,10 +166,9 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
                 load_deflation_safetensors_cached(st_path, expected_sha256="0" * 64, d_model=d)
 
     def test_pairwise_divergence_zero_of_k_retention_and_g_pair_gram(self) -> None:
-        self.assertEqual(classify_qwen_stop_token(151645), QwenStopReason.IM_END_151645.value)
-        self.assertEqual(classify_qwen_stop_token(151643), QwenStopReason.ENDOFTEXT_151643.value)
-        self.assertEqual(classify_qwen_stop_token(151644), QwenStopReason.IM_START_151644.value)
-        self.assertEqual(classify_qwen_stop_token(None), QwenStopReason.LENGTH_CAP_CENSORED.value)
+        for token_id in [0, 151643, 151644, 151645, 248046]:
+            self.assertEqual(token_or_length_stop(token_id), {"kind": "stop_token", "token_id": token_id})
+        self.assertEqual(token_or_length_stop(None), {"kind": "length_cap_censored"})
 
         d = 8
         p0 = torch.ones(d)
@@ -178,8 +177,7 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
         lane_a = LaneTrajectoryCapture(
             lane_idx=0,
             emitted_token_ids=(10, 20, 151645),
-            stop_reason=QwenStopReason.IM_END_151645.value,
-            raw_stop_token_id=151645,
+            stop_reason=token_or_length_stop(151645),
             prompt_end_state=p0,
             consumed_step_states=(s0, s1),
             post_eos_state=torch.full((d,), 6.0),
@@ -187,8 +185,7 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
         lane_b = LaneTrajectoryCapture(
             lane_idx=1,
             emitted_token_ids=(10, 99, 100),
-            stop_reason=QwenStopReason.LENGTH_CAP_CENSORED.value,
-            raw_stop_token_id=None,
+            stop_reason=token_or_length_stop(None),
             prompt_end_state=p0,
             consumed_step_states=(s0, s1, s1),
         )
@@ -203,8 +200,7 @@ class TestCgs2WhiteningAndArms(unittest.TestCase):
         lane_prefix = LaneTrajectoryCapture(
             lane_idx=2,
             emitted_token_ids=(10,),
-            stop_reason=QwenStopReason.IM_END_151645.value,
-            raw_stop_token_id=151645,
+            stop_reason=token_or_length_stop(151645),
             prompt_end_state=p0,
             consumed_step_states=(s0,),
         )

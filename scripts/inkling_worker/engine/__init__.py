@@ -37,6 +37,7 @@ from worker_common.checkpoint import (
     unwrap_inkling_text_model,
 )
 from worker_common.grammar import (
+    INKLING_ENDOFTEXT_ID,
     INKLING_NATURAL_VOCAB_LIMIT,
     GrammarCache,
     PinnedGpuBitmaskBuffer,

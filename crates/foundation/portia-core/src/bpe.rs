@@ -94,11 +94,20 @@ impl QwenThinkingTokens {
         Ok(())
     }
 
-    pub fn checked_raw_body<'a>(self, text: &'a str, ids: &[u32]) -> Result<Option<&'a str>, CoreProtocolError> {
-        let result = if !text.is_empty() && ids.is_empty() {
-            Err(CoreProtocolError::BoundaryViolation("raw thinking text without emitted IDs".into()))
-        } else {
-            self.checked_emitted_body(text, ids)
+    pub fn checked_raw_body<'a>(
+        self,
+        text: &'a str,
+        ids: &[u32],
+        stop: crate::GenerationStopReason,
+    ) -> Result<Option<&'a str>, CoreProtocolError> {
+        let result = match stop {
+            crate::GenerationStopReason::StopToken { token_id } if !self.stop_ids().contains(&token_id) =>
+                Err(CoreProtocolError::BoundaryViolation(format!("unexpected raw thinking stop token {token_id}"))),
+            crate::GenerationStopReason::StopDelimiter =>
+                Err(CoreProtocolError::BoundaryViolation("raw thinking requested no text delimiter".into())),
+            _ if !text.is_empty() && ids.is_empty() =>
+                Err(CoreProtocolError::BoundaryViolation("raw thinking text without emitted IDs".into())),
+            _ => self.checked_emitted_body(text, ids),
         };
         result.map_err(|err| CoreProtocolError::BoundaryViolation(format!(
             "{err}; raw batch already advanced KV: restore the pre-turn prefix or reset KV before retrying"

@@ -3,7 +3,7 @@
 
 use super::launch::resolve_explicit_cartridge_against_roots;
 use super::mount_state::{
-    is_unpatched_base_or_stock_sentinel, MountedCartridgeState, RuntimeProvenance,
+    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
 use super::StdioQwenWorkerClient;
@@ -14,7 +14,7 @@ use portia_arch::model_identity::{inspect_cartridge, verify_measured_worker_hell
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
-    CartridgeBank, CartridgeRequestSpec, KvPrefillDisposition, NormalizedWireChunk,
+    CartridgeBank, KvPrefillDisposition, NormalizedWireChunk,
     PayloadGrammarAutomaton, PenOwner,
 };
 use std::collections::BTreeSet;
@@ -122,7 +122,7 @@ impl StdioQwenWorkerClient {
                 let unpatched = provenance
                     .cartridge_path
                     .as_deref()
-                    .is_none_or(|p| is_unpatched_base_or_stock_sentinel(Path::new(p)))
+                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
                     && !provenance.cartridge_mounted;
                 if unpatched {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
@@ -193,9 +193,9 @@ impl StdioQwenWorkerClient {
         }
     }
 
-    pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        match CartridgeRequestSpec::from_optional_cli_path(Some(cartridge_path)) {
-            CartridgeRequestSpec::UnpatchedBase | CartridgeRequestSpec::AutoDefaultForModel => {
+    pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: Option<&Path>) -> Result<()> {
+        match cartridge_path {
+            None => {
                 self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
                 self.manifest_mode_grammars.clear();
                 self.provenance.cartridge_mounted = false;
@@ -204,8 +204,8 @@ impl StdioQwenWorkerClient {
                 self.expected_handshake_cartridge = Some((false, None));
                 Ok(())
             }
-            CartridgeRequestSpec::ExplicitFile(raw_path) => {
-                let resolved = resolve_explicit_cartridge_against_roots(&raw_path);
+            Some(raw_path) => {
+                let resolved = resolve_explicit_cartridge_against_roots(raw_path);
                 if !resolved.exists() {
                     return Err(WorkerLaunchError::CartridgeNotFound { path: resolved }.into());
                 }
@@ -218,7 +218,7 @@ impl StdioQwenWorkerClient {
                     allow_cartridge_model_mismatch: true,
                     ..Default::default()
                 };
-                let inspected = inspect_cartridge("unverified", &resolved, &opts).map_err(|e| {
+                let inspected = inspect_cartridge("unverified", Some(&resolved), &opts).map_err(|e| {
                     RuntimeError::from(WorkerLaunchError::InvalidCartridgeManifest {
                         path: resolved.clone(),
                         detail: format!("{e:#}"),

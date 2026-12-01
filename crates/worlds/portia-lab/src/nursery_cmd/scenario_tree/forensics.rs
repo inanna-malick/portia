@@ -314,7 +314,7 @@ pub(super) fn format_replay_command(
         cmd.push_str(" --self-check");
     } else {
         cmd.push_str(&format!(" --model {:?}", cfg.model));
-        if let Some(cart) = cfg.cartridge.as_sentinel_or_path() {
+        if let Some(cart) = cfg.cartridge.cli_arg() {
             cmd.push_str(&format!(" --cartridge {:?}", cart));
         }
     }

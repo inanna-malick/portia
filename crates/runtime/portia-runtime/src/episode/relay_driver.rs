@@ -161,8 +161,8 @@ where
                 match worker.generate_raw_tokens(raw_req) {
                     Ok(reply) => {
                         let total = SessionRunError::check_raw_thinking_budget(&reply, steps, max_tokens_per_turn, &partial_text)?;
-                        let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?;
-                        let close_id = match (body, reply.raw_stop_token_id)
+                        let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids, reply.stop_reason)?;
+                        let close_id = match (body, reply.stop_reason.token_id())
                         {
                             (Some(_), _) => None,
                             (None, Some(id)) if id == thinking_tokens.think_close => Some(id),

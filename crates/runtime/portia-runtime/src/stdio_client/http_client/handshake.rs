@@ -3,7 +3,7 @@
 use super::HttpInklingWorkerClient;
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use crate::stdio_client::mount_state::{
-    is_unpatched_base_or_stock_sentinel, MountedCartridgeState, RuntimeProvenance,
+    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
 use crate::stdio_client::protocol::{WorkerRequest, WorkerResponse};
 use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family};
@@ -13,12 +13,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 impl HttpInklingWorkerClient {
-    pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        if is_unpatched_base_or_stock_sentinel(cartridge_path) {
+    pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: Option<&Path>) -> Result<()> {
+        let Some(cartridge_path) = cartridge_path else {
             self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
             self.manifest_mode_grammars.clear();
             return Ok(());
-        }
+        };
         let resolved =
             crate::stdio_client::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
         let (grammars, banks) =
@@ -93,7 +93,7 @@ impl HttpInklingWorkerClient {
                 let unpatched = provenance
                     .cartridge_path
                     .as_deref()
-                    .is_none_or(|p| is_unpatched_base_or_stock_sentinel(Path::new(p)))
+                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
                     && !provenance.cartridge_mounted;
                 if unpatched {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
@@ -221,7 +221,7 @@ impl HttpInklingWorkerClient {
     ) -> Result<()> {
         match spec {
             CartridgeRequestSpec::UnpatchedBase => {
-                self.load_manifest_from_cartridge_path(Path::new("none"))?;
+                self.load_manifest_from_cartridge_path(None)?;
                 if self.provenance.cartridge_mounted || self.provenance.cartridge_sha256.is_some() {
                     self.reload_cartridge_bundle(requested_model, None)?;
                     if self.provenance.cartridge_mounted {
@@ -235,17 +235,11 @@ impl HttpInklingWorkerClient {
                 Ok(())
             }
             CartridgeRequestSpec::ExplicitFile(cartridge_path) => {
-                if is_unpatched_base_or_stock_sentinel(cartridge_path) {
-                    return self.sync_cartridge_spec_over_http(
-                        requested_model,
-                        &CartridgeRequestSpec::UnpatchedBase,
-                    );
-                }
                 let resolved =
                     crate::stdio_client::launch::resolve_explicit_cartridge_against_roots(
                         cartridge_path,
                     );
-                self.load_manifest_from_cartridge_path(&resolved)?;
+                self.load_manifest_from_cartridge_path(Some(&resolved))?;
                 let (local_sha, _) = self
                     .core
                     .blob_client
@@ -268,14 +262,5 @@ impl HttpInklingWorkerClient {
         }
     }
 
-    /// Synchronize an explicit `--cartridge` path (`none`, `stock`, or local JSON manifest) against
-    /// the remote HTTP worker's mounted `RuntimeProvenance`.
-    pub fn sync_cartridge_over_http(
-        &mut self,
-        requested_model: &str,
-        cartridge_path: &Path,
-    ) -> Result<()> {
-        let spec = CartridgeRequestSpec::from_optional_cli_path(Some(cartridge_path));
-        self.sync_cartridge_spec_over_http(requested_model, &spec)
-    }
+
 }

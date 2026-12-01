@@ -113,9 +113,10 @@ def _parse_requested_family_hint(raw: str | None) -> str | None:
     return None
 
 
-def _extract_eos_ids(cfg: Any, text_cfg: Any, tokenizer: Any = None) -> list[int]:
+def _extract_eos_ids(cfg: Any, text_cfg: Any, tokenizer: Any = None, *, generation: Any = None) -> list[int]:
     ids: list[int] = []
-    for src in (text_cfg, cfg, tokenizer):
+    sources = (generation, tokenizer) if getattr(generation, "eos_token_id", None) is not None else (text_cfg, cfg, tokenizer)
+    for src in sources:
         if src is None:
             continue
         raw = getattr(src, "eos_token_id", None)

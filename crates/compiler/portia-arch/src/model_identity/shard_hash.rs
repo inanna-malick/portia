@@ -50,7 +50,7 @@ pub(crate) fn hash_safetensors_payload_window(
 }
 
 /// Compute raw `config_sha256` (`sha256(config.json)`) and framed `tokenizer_sha256`
-/// (`sha256` over `<filename>\0<raw_bytes>\0` for present `["tokenizer.json", "tokenizer_config.json"]`),
+/// (`sha256` over `<filename>\0<raw_bytes>\0` for tokenizer files followed by standalone Jinja templates in lexical order),
 /// matching `MeasuredWorkerHello` (`R2-19`) byte-for-byte across Rust and Python workers.
 pub fn compute_raw_config_and_tokenizer_digests(snapshot_dir: &Path) -> Result<(String, String)> {
     if !snapshot_dir.is_dir() {
@@ -69,10 +69,14 @@ pub fn compute_raw_config_and_tokenizer_digests(snapshot_dir: &Path) -> Result<(
 fn compute_framed_tokenizer_sha256(snapshot_dir: &Path) -> Result<String> {
     let mut tok_hasher = Sha256::new();
     let mut found_tok = false;
-    for name in ["tokenizer.json", "tokenizer_config.json"] {
+    let named = super::chat_template::named_template_files(snapshot_dir)?;
+    for name in ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
+        .into_iter()
+        .chain(named.iter().map(String::as_str))
+    {
         let p = snapshot_dir.join(name);
         if p.is_file() {
-            found_tok = true;
+            found_tok |= matches!(name, "tokenizer.json" | "tokenizer_config.json");
             tok_hasher.update(name.as_bytes());
             tok_hasher.update(b"\0");
             tok_hasher.update(std::fs::read(&p)?);

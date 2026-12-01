@@ -1,3 +1,6 @@
+#[path = "support/stop_profile.rs"]
+mod stop_profile;
+use stop_profile::qwen3_stops;
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
@@ -117,16 +120,11 @@ fn discourse_vacuous_refusal_leak_and_row_a1_tool_call_guards() {
     let red_spec = generate_reduction_world(&mut red_tape);
     let mut ref_obs = synthesize_reference_reduction_observation(&red_spec);
     ref_obs.emitted_token_ids.insert(0, QWEN3_TOOL_CALL_OPEN_TOKEN_ID);
-    let stops = portia_worlds_extra::category::ChatMlStopTokens {
-        tool_call_open: Some(QWEN3_TOOL_CALL_OPEN_TOKEN_ID),
-        im_end: vec![151_645],
-        ..Default::default()
-    };
-    let mut ref_obs = stops.observe(
+    let stops = qwen3_stops();
+    let mut ref_obs = ModelObservation::from_generation(stops,
         ref_obs.response_text,
         ref_obs.emitted_token_ids,
-        portia_core::QwenStopReason::OtherStopToken,
-        Some(151_645),
+        portia_core::GenerationStopReason::StopToken { token_id: 151_645 },
         portia_worlds_extra::category::GenerationTokenBudget(32),
     );
     let v_a1 = grader.grade_reduction(
@@ -203,16 +201,11 @@ fn completion_boundary_premature_stop_and_role_leak_detection() {
     // Emitting `<|im_start|>` 151644 triggers NextTurnRoleHallucination.
     let mut leak_obs = synthesize_reference_discourse_observation(two_blk);
     leak_obs.emitted_token_ids.push(QWEN3_IM_START_TOKEN_ID);
-    let stops = portia_worlds_extra::category::ChatMlStopTokens {
-        im_start: vec![QWEN3_IM_START_TOKEN_ID],
-        im_end: vec![151_645],
-        ..Default::default()
-    };
-    let leak_obs = stops.observe(
+    let stops = qwen3_stops();
+    let leak_obs = ModelObservation::from_generation(stops,
         leak_obs.response_text,
         leak_obs.emitted_token_ids,
-        portia_core::QwenStopReason::OtherStopToken,
-        Some(151_645),
+        portia_core::GenerationStopReason::StopToken { token_id: 151_645 },
         portia_worlds_extra::category::GenerationTokenBudget(32),
     );
     let v_role_leak = grader.grade_discourse(

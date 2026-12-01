@@ -1,4 +1,5 @@
 use super::*;
+use portia_core::CartridgeRequestSpec;
 
 /// Execute full preflight, sealed external WSM scoring (or standalone `RowA2` / `RowB`
 /// generation + judging), optional `custody_root`-confined verdict export, and paired control reduction.
@@ -15,6 +16,7 @@ pub fn execute_custody_eval_with_transcript(
     if let Some(tp) = save_transcript_jsonl {
         assert_fresh_output_target(tp)?;
     }
+    let requested_cartridge = CartridgeRequestSpec::from_optional_cli_path(cfg.cartridge_path.as_deref());
     let mut row_b_cartridge_sha256: Option<String> = None;
     match cfg.row_kind {
         WsmEvalRowKind::RowA1StaticCheckpoint => {
@@ -48,21 +50,10 @@ pub fn execute_custody_eval_with_transcript(
                 cfg.register_mux_json_path.is_none() && cfg.tensor_vm_bundle_dir.is_none(),
                 "RowBLarkSpanCartridge forbids RowA2 --register-mux-json / --tensor-vm-bundle-dir flags"
             );
-            let cart_path = cfg.cartridge_path.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "RowBLarkSpanCartridge forbids plain/unpatched execution; provide an explicit Row-B `--cartridge <MANIFEST.json>` and attested generations inside `custody_root`"
-                )
-            })?;
-            let raw_str = cart_path.to_string_lossy();
-            let trimmed = raw_str.trim();
-            ensure!(
-                !trimmed.is_empty()
-                    && !trimmed.eq_ignore_ascii_case("none")
-                    && !trimmed.eq_ignore_ascii_case("stock")
-                    && cart_path.is_file(),
-                "RowBLarkSpanCartridge requires an existing non-stock `--cartridge` manifest file, got {}",
-                cart_path.display()
-            );
+            let CartridgeRequestSpec::ExplicitFile(cart_path) = &requested_cartridge else {
+                bail!("RowBLarkSpanCartridge requires an existing non-stock `--cartridge` manifest file");
+            };
+            ensure!(cart_path.is_file(), "RowBLarkSpanCartridge requires an existing non-stock `--cartridge` manifest file, got {}", cart_path.display());
             let cart_raw = fs::read(cart_path).with_context(|| {
                 format!("failed reading Row-B cartridge {}", cart_path.display())
             })?;
@@ -93,24 +84,16 @@ pub fn execute_custody_eval_with_transcript(
     let is_live_row_a2 = cfg.row_kind == WsmEvalRowKind::RowA2BranchlessRuntimeMux
         && cfg.row_a2_mux_generations_path.is_none();
 
-    let (effective_cartridge_path, cartridge_sha256) = if is_live_row_a2 {
-        match &cfg.cartridge_path {
-            Some(cart_path) => {
-                let raw_str = cart_path.to_string_lossy();
-                let trimmed = raw_str.trim();
-                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("stock") {
-                    (Some(PathBuf::from("none")), None)
-                } else {
-                    ensure!(
-                        cart_path.is_file(),
-                        "--cartridge path does not exist or is not a file: {}",
-                        cart_path.display()
-                    );
-                    let sha = sha256_file_hex(cart_path)?;
-                    (Some(cart_path.clone()), Some(sha))
-                }
+    let (live_cartridge, cartridge_sha256) = if is_live_row_a2 {
+        match requested_cartridge {
+            CartridgeRequestSpec::ExplicitFile(path) => {
+                ensure!(path.is_file(), "--cartridge path does not exist or is not a file: {}", path.display());
+                let sha = sha256_file_hex(&path)?;
+                (Some(CartridgeRequestSpec::ExplicitFile(path)), Some(sha))
             }
-            None => (Some(PathBuf::from("none")), None),
+            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
+                (Some(CartridgeRequestSpec::UnpatchedBase), None)
+            }
         }
     } else {
         (None, row_b_cartridge_sha256.clone())
@@ -248,7 +231,7 @@ pub fn execute_custody_eval_with_transcript(
     };
 
     let t0 = Instant::now();
-    let effective_mux_path = if let Some(ref cart_path) = effective_cartridge_path {
+    let effective_mux_path = if let Some(ref cartridge) = live_cartridge {
         let att_inputs = RowA2AttestationInputs {
             checkpoint_sha256: &raw_checkpoint_sha256,
             cartridge_sha256: cartridge_sha256.as_deref(),
@@ -259,7 +242,7 @@ pub fn execute_custody_eval_with_transcript(
             &cfg.wsm_repo_dir,
             &cfg.checkpoint_dir,
             cfg.model_family.as_deref(),
-            cart_path,
+            cartridge,
             loaded_mux_spec.as_ref(),
             validated_tensor_vm.as_ref().map(|(d, _, _)| d.as_path()),
             &preflight,

@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use portia_core::{CartridgeRequestSpec, ModelSourceSpec, SessionWritePolicy, WorkerEndpointSpec};
 use portia_rpc::{open_local_session_driver_with_policy, DaemonSpawnConfig};
 use portia_sql::RedactedDbDisplay;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub use portia_runtime::spawn_configured_worker;
 
@@ -31,7 +31,7 @@ impl WorkerOverrideFlags {
             CartridgeRequestSpec::from_optional_cli_path(cartridge).anchor_client_path(cwd)?;
         Ok(DaemonSpawnConfig {
             default_model: model,
-            default_cartridge: cartridge.as_sentinel_or_path().map(PathBuf::from),
+            default_cartridge: cartridge,
             worker_cmd: self.worker_cmd.filter(|cmd| !cmd.trim().is_empty()),
             model_family: self.model_family,
             allow_cartridge_model_mismatch: self.allow_cartridge_model_mismatch,
@@ -53,7 +53,7 @@ impl WorkerRuntimeArgs {
         let endpoint = WorkerEndpointSpec::try_from_cli(None, self.worker.worker_cmd.as_deref())?;
         let model = client_model_source(&self.model, cwd)?.worker_model_id();
         let cartridge_label =
-            resolve_default_cartridge_label_for_model(&model, cartridge.as_sentinel_or_path());
+            resolve_default_cartridge_label_for_model(&model, &cartridge);
         Ok(LocalWorkerLaunch {
             model,
             cartridge,
@@ -81,7 +81,7 @@ impl LocalWorkerLaunch {
         };
         spawn_configured_worker(
             &self.model,
-            self.cartridge.as_sentinel_or_path(),
+            &self.cartridge,
             worker_cmd,
             &self.cartridge_label,
             policy.is_read_only(),

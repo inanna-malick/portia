@@ -19,6 +19,7 @@ pub mod strategies;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
+pub use tokenizer::synthetic_checkpoint_vocab;
 pub mod unforced_locus;
 mod verifier;
 

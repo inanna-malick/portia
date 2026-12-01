@@ -228,8 +228,11 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
 
         self.decode_kernels = _pkg.InklingCompiledDecodeKernels(self.text_config, use_compile=use_compile)
         self.plain_codec = _pkg.PlainVocabCodec(self.tokenizer, natural_vocab_limit=self.natural_vocab_limit)
-        self.ll_tokenizer = ll_tokenizer if ll_tokenizer is not None else _pkg.build_ll_tokenizer(self.tokenizer)
+        self.ll_tokenizer = ll_tokenizer if ll_tokenizer is not None else _pkg.build_ll_tokenizer(
+            self.tokenizer, natural_vocab_limit=self.natural_vocab_limit, keep_eos_token_id=_pkg.INKLING_ENDOFTEXT_ID
+        )
         self.grammar_cache = _pkg.GrammarCache(
+            natural_vocab_limit=self.natural_vocab_limit,
             max_entries=64,
             ll_tokenizer=self.ll_tokenizer,
             tokenizer=self.tokenizer,
