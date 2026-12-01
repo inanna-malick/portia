@@ -53,3 +53,5 @@
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 ```
+
+- `cartridge_compile/input_specs/margin_assist.rs` resolves a measured one-token assist into consecutive physical obligations before capture hydration is consumed. It requires per-site direction, native margin, commitment, and upstream mount evidence.

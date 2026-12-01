@@ -199,7 +199,13 @@ pub(crate) fn elaborate_circuit_and_geometry(
             .organ
             .clone()
             .unwrap_or(ExplicitObligationOrgan::ResidualRotation);
+        let locus = Locus::new();
         let organ = match organ_kind {
+            ExplicitObligationOrgan::ProfiledMarginAssist{..} => bail!("margin-assist profile was not placed"),
+            ExplicitObligationOrgan::MarginAssist {envelope,..} => {
+                registry.bind_margin_assist(locus.into(),host_layer,*envelope);
+                Organ::MarginAssist{layer:host_layer,target_dir:eff_ob.v_target.clone(),angle}
+            }
             ExplicitObligationOrgan::DeltaNetControl {
                 target_deltanet_layer,
                 flush_heads,
@@ -338,13 +344,17 @@ pub(crate) fn elaborate_circuit_and_geometry(
             eff_n_neg_for_scale,
         );
 
-        let locus = Locus::new();
         let prior_layers: Vec<LayerIndex> = all_layers
             .iter()
             .copied()
             .filter(|&l| l < host_layer)
             .collect();
         let mut cap = LocusCapture::new(host_layer, on_mat, pos_res_mat, off_mat, solver_config);
+        if let Some(ExplicitObligationOrgan::MarginAssist {captured_after_layers,..}) = &eff_ob.organ {
+            if !prior_layers.iter().copied().eq(captured_after_layers.iter().copied()) {
+                bail!("{} at {host_layer}: measured upstream layers {captured_after_layers:?} disagree with compiled predecessors {prior_layers:?}",eff_ob.obligation_id);
+            }
+        }
         if !prior_layers.is_empty() {
             cap = cap.after_upstream_layers(prior_layers);
         }

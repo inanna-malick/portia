@@ -415,6 +415,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Mode::Abstain, 1.52),
     ]);
     ModeWideRouterPlan {
+        margin_assists: BTreeMap::new(),
         min_guard_margin: default_min_guard_margin(),
         protected_contrast_pairs: pairs.iter().map(|&(a, b)| [a, b]).collect(),
         mode_readout_mixes,

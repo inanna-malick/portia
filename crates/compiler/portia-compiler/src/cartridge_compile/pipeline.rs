@@ -46,6 +46,7 @@ pub fn compile_cartridge_input(
 
     let resolved_target_dirs = compiled.resolved_target_dirs;
     let mut cartridge = compiled.manifest;
+    cartridge.placement_profile = prep.placement_profile.clone();
     // Schema-agnostic dynamic cartridges pair with a turn-time `PayloadGrammarAutomaton`
     // (`SpanGrammarSource::TurnStatefulAutomaton`, e.g. `EpistemicSqlGrammarCartridge`) so the
     // compiled weight manifest works across arbitrary databases without embedding one static schema.
