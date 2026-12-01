@@ -34,6 +34,23 @@ from tests.mech_interp.fixtures import wire
 from tests.mech_interp.test_sql_organs import fixture_tokenizer
 
 
+def recorded_turns(turns, world_ids, result_selectors):
+    """Write the per-turn ranges and Result cursor receipts for a synthetic capture."""
+    receipts = []
+    turns = sorted(turns, key=lambda turn: turn[2])
+    for (rule, mode, start), end in zip(turns, [turn[2] for turn in turns[1:]] + [len(world_ids)], strict=True):
+        receipt = dict(rule=rule, expected_mode=mode, router_row=start, world_id=world_ids[start],
+                       capture_row_count=end - start, positive_router_row=start, warranted=True,
+                       entry="cold", episode_index=start, node_id=0, tree_id=f"tree-{start}",
+                       variant="canonical_primary", trajectory_id=f"{start:064x}")
+        if mode == "Result":
+            row, presence, prefix, token = result_selectors[start]
+            receipt["result_selector"] = dict(result_payload_row=row, presence=presence,
+                                              return_prefix_token_ids=prefix, target_token_id=token)
+        receipts.append(receipt)
+    return receipts
+
+
 def _build_postthink_9b_capture_bundle(
     d_model: int = 32,
     *,
@@ -78,12 +95,10 @@ def _build_postthink_9b_capture_bundle(
             acts_30.append(x30 + scenery + 0.01 * torch.randn(d_model, generator=gen))
             return idx
 
-        # <think>...</think> Base background rows
+        # A harvested turn records its sampled router decision before its prefill controls.
+        r1_pos.append(push_row("OrientTrunk", 5140, 4.0 * unit(1), 4.0 * unit(1)))
         for _ in range(2):
             bg_rows.append(push_row("Base", 198, 3.0 * unit(0), 3.0 * unit(0)))
-
-        # R1 Probe turn (OrientTrunk -> ModePayload:Probe directly, 0 ModePlan)
-        r1_pos.append(push_row("OrientTrunk", 5140, 4.0 * unit(1), 4.0 * unit(1)))
         probe_close_neg.append(push_row("ModePayload:Probe", 10, 3.5 * unit(10), 3.5 * unit(10)))
         probe_close_neg.append(push_row("ModePayload:Probe", 11, 3.5 * unit(10), 3.5 * unit(10)))
         probe_close_pos.append(push_row("ModePayload:Probe", 198, 4.0 * unit(11), 4.0 * unit(11)))
@@ -316,6 +331,11 @@ def _build_postthink_9b_capture_bundle(
         "activations.30": x30_mat,
         "residuals.30": x30_mat * 45.0,
     }
+    turns = [(ob["obligation_id"], ob["expected_mode"], row) for ob in obligations
+             if ob["bank_name"] == "OrientTrunk" for row in ob["positive_prompt_indices"]]
+    selectors = {router: (row, presence, [1], row_tokens[row])
+                 for routers, rows, presence in ((r4_pos, nonempty_res_pos, "non_empty"), (r10_pos, empty_res_pos, "empty"))
+                 for router, row in zip(routers, rows, strict=True)}
     meta = {
         "model_family": "Qwen/Qwen3.5-9B",
         "wire_style": "post_think_direct",
@@ -323,6 +343,7 @@ def _build_postthink_9b_capture_bundle(
         "base_intermediate_size": 12288,
         "widened_slots": 64,
         "row_trajectory_ids": world_ids,
+        "oracle_decisions": recorded_turns(turns, world_ids, selectors),
         "capture_row_banks": row_banks,
         "capture_row_token_ids": row_tokens,
         "nonempty_result_fork_rows": nonempty_res_pos,
