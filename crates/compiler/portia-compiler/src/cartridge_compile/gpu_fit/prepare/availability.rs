@@ -13,9 +13,20 @@ impl FitEvidence {
         let mut unavailable = BTreeMap::new();
         let mut links = Vec::new();
         let mut measured = BTreeSet::new();
+        let mut requirements = BTreeMap::<String, BTreeSet<usize>>::new();
         let mut group_by_key = BTreeMap::new();
         for wire in &allocation.allocated_wires {
             group_by_key.insert(wire.label.as_str(), wire.coalesce_group_id);
+            requirements
+                .entry(wire.label.clone())
+                .or_default()
+                .insert(wire.coalesce_group_id);
+            if let Some(local) = &wire.wire.leaf_name {
+                requirements
+                    .entry(local.clone())
+                    .or_default()
+                    .insert(wire.coalesce_group_id);
+            }
         }
         for kernel in program.kernels.iter().filter(|k| !k.receivers.is_empty()) {
             let op = super::super::operations::resolve_receivers(
@@ -43,6 +54,7 @@ impl FitEvidence {
                     unavailable.entry(wire.coalesce_group_id).or_insert(reason);
                 }
             }
+            requirements.insert(op.key.clone(), groups.clone());
             links.push(groups);
         }
         for stage in circuit.capture_plan()?.stages {
@@ -98,6 +110,18 @@ impl FitEvidence {
                 }
             }
         }
+        let mut dependencies = Vec::new();
+        for op in &program.kernels {
+            for dependency in &op.depends_on {
+                let upstream = requirements
+                    .get(dependency)
+                    .with_context(|| format!("unknown fit dependency {dependency:?}"))?;
+                let users = requirements
+                    .get(&op.key)
+                    .context("analytical dependency has no physical consumer")?;
+                dependencies.push((upstream, users));
+            }
+        }
         // Multi-receiver operations are atomic. A missing endpoint can invalidate a
         // different stage, which in turn may invalidate its causal descendants.
         loop {
@@ -107,6 +131,15 @@ impl FitEvidence {
                     for &id in groups {
                         unavailable
                             .entry(id)
+                            .or_insert(FitOmission::UpstreamUnavailable);
+                    }
+                }
+            }
+            for &(upstream, users) in &dependencies {
+                if upstream.iter().any(|id| unavailable.contains_key(id)) {
+                    for id in users {
+                        unavailable
+                            .entry(*id)
                             .or_insert(FitOmission::UpstreamUnavailable);
                     }
                 }
