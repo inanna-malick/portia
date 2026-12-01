@@ -67,6 +67,55 @@ fn err(reason: impl Into<String>) -> V2CompilerError {
 }
 
 impl CaptureStageSpec {
+    /// Array selectors in physical group/leaf order, invariant under process-local symbol allocation.
+    pub fn receiver_inputs(&self, alloc: &RegisterAllocationPlan) -> Vec<ReceiverInput> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut record = |input| {
+            if seen.insert(input) {
+                out.push(input);
+            }
+        };
+        for &id in &self.receiver_groups {
+            let g = &alloc.coalesced_groups[id];
+            let layer = LayerIndex::new(g.host_mlp_layer);
+            let mut triggers = vec![(g.trigger, layer)];
+            // Resolve priority through authored occurrence order, never through transient symbol numbering.
+            triggers.extend(
+                alloc
+                    .allocated_wires
+                    .iter()
+                    .filter(|w| g.inhibited_by.iter().any(|r| r.label == w.label))
+                    .map(|w| (w.wire.trigger(), w.host_mlp_layer.into())),
+            );
+            for &i in &g.member_wire_indices {
+                match alloc.allocated_wires[i].wire.organ() {
+                    crate::ir::Organ::DampHeadwind { passed_twin, .. } => {
+                        triggers.push(((*passed_twin).into(), layer))
+                    }
+                    crate::ir::Organ::ReflexGateClamp {
+                        benign_contrast: Some(l),
+                        ..
+                    } => triggers.push(((*l).into(), layer)),
+                    crate::ir::Organ::SubmergedPointer {
+                        window,
+                        actuation: crate::ir::PointerActuation::AttendNaturalKeys { key_span, .. },
+                        ..
+                    } => {
+                        record(ReceiverInput::NaturalKey(*key_span, window.target_gqa()));
+                        record(ReceiverInput::BackgroundKey(*key_span, window.target_gqa()));
+                    }
+                    _ => (),
+                }
+            }
+            for (trig, l) in triggers {
+                record(ReceiverInput::On(trig, l));
+                record(ReceiverInput::Residual(trig, l));
+                record(ReceiverInput::Off(trig, l));
+            }
+        }
+        out
+    }
     fn matrices<'a>(
         &self,
         registry: &'a CaptureRegistry,
@@ -119,13 +168,19 @@ impl StageReplay {
         if self.executable_sha256.as_deref() != expected {
             return Err(err("worker used a different staged executable"));
         }
-        self.histories.sort_by_key(|h| h.input);
+        let order = stage.receiver_inputs(alloc);
+        let ordinals: BTreeMap<_, _> = order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        self.histories
+            .sort_by_key(|h| ordinals.get(&h.input).copied());
         let shapes = stage.input_shapes(registry)?;
-        if self.histories.len() != shapes.len() {
+        if self.histories.len() != shapes.len() || order.len() != shapes.len() {
             return Err(err("incomplete receiver row histories"));
         }
-        for ((input, nrows), history) in shapes.iter().zip(&self.histories) {
-            if *input != history.input || *nrows != history.rows.len() || *nrows == 0 {
+        for (input, history) in order.iter().zip(&self.histories) {
+            if *input != history.input
+                || shapes.get(input) != Some(&history.rows.len())
+                || history.rows.is_empty()
+            {
                 return Err(err("missing or misidentified receiver rows"));
             }
             for row in &history.rows {
@@ -136,6 +191,14 @@ impl StageReplay {
                     || row.windows(2).any(|p| p[0].bank == p[1].bank)
                 {
                     return Err(err("bank history is empty or uncoalesced"));
+                }
+                // Natural key states are read at their own earlier cursor, potentially during a
+                // different prefill bank, before the downstream reader's predecessors have fired.
+                if matches!(
+                    input,
+                    ReceiverInput::NaturalKey(..) | ReceiverInput::BackgroundKey(..)
+                ) {
+                    continue;
                 }
                 if !stage
                     .mount
@@ -219,10 +282,8 @@ impl StageReplay {
 
 pub(super) fn compare(
     stage: &CaptureStageSpec,
-    isolated: &CaptureRegistry,
-    physical: &CaptureRegistry,
-    reference: &StageReplay,
-    deployed: &StageReplay,
+    (isolated, reference): (&CaptureRegistry, &StageReplay),
+    (physical, deployed): (&CaptureRegistry, &StageReplay),
     bound: f64,
     groups: BTreeSet<usize>,
     allocation_sha256: &str,
@@ -235,19 +296,24 @@ pub(super) fn compare(
     if !bound.is_finite() || bound < 0.0 {
         return Err(err("invalid receiver interference bound"));
     }
+    for &(trig, layer) in &stage.triggers {
+        if isolated.resolve(trig, layer)?.polarities != physical.resolve(trig, layer)?.polarities {
+            return Err(err("receiver polarity changed between counterfactuals"));
+        }
+    }
     let mut hashes = [Sha256::new(), Sha256::new()];
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
-    for ((key, a), (other, b)) in stage
-        .matrices(isolated)?
-        .into_iter()
-        .zip(stage.matrices(physical)?)
-    {
-        if key != other || a.nrows() != b.nrows() || a.hidden_dim() != b.hidden_dim() {
+    let baseline = stage.matrices(isolated)?;
+    let deployed_matrices = stage.matrices(physical)?;
+    for (index, history) in reference.histories.iter().enumerate() {
+        let a = baseline[&history.input];
+        let b = deployed_matrices[&history.input];
+        if a.nrows() != b.nrows() || a.hidden_dim() != b.hidden_dim() {
             return Err(err("counterfactual receiver shape mismatch"));
         }
         for h in &mut hashes {
-            serde_json::to_writer(&mut *h, &(key, a.nrows(), a.hidden_dim()))
+            serde_json::to_writer(&mut *h, &(index, a.nrows(), a.hidden_dim()))
                 .map_err(|e| err(e.to_string()))?;
         }
         for (&left, &right) in a.as_slice().iter().zip(b.as_slice()) {
@@ -271,7 +337,15 @@ pub(super) fn compare(
         )));
     }
     let mut history = Sha256::new();
-    serde_json::to_writer(&mut history, &reference.histories).map_err(|e| err(e.to_string()))?;
+    serde_json::to_writer(
+        &mut history,
+        &reference
+            .histories
+            .iter()
+            .map(|h| &h.rows)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|e| err(e.to_string()))?;
     let [a, b] = hashes;
     Ok(StageInterferenceReceipt {
         stage_index: stage.stage_index,

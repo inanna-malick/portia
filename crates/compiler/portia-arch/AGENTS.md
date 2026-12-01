@@ -23,3 +23,5 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 `wire/manifest/executable.rs` binds every executable field of a headwind- or margin-certified manifest to its physical audit, including companion bank slots, native replacements and recurrent controls. Physical layer coordinates have the same binding after site-manifest conversion.
 
 - Placement measurements can carry checkpoint, hook, target polarity, and disjoint fit/guard world provenance. The compiled manifest records studies selected outside the DP in `placement_study`. A donor observation certifies only its own intervention.
+
+`wire/stage_replay.rs` carries immutable receiver interference reports bound to the final executable and physical allocation. The compiler checks their raw paired matrices and token/bank histories against the resolved circuit before publication.
