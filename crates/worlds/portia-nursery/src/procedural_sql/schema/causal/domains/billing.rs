@@ -151,14 +151,15 @@ pub(super) fn project(w: &OperationalSqlWorld, history: bool, saturday_tier: i64
     };
     let postings = posting_columns(w).map_or_else(String::new, |[journal, _, _]| {
         let [_, iid, ..] = b.bill;
-        let mut rows = format!("INSERT INTO {journal} SELECT {iid},{iid},'posted' FROM {i};");
+        let [posted, voided] = w.billing_posting_statuses();
+        let mut rows = format!("INSERT INTO {journal} SELECT {iid},{iid},'{posted}' FROM {i};");
         if w.state.disturbances.three_valued_null_exclusion {
             // A new valid, unexceptional statement and a wholly void posting. SQL NULL is not unequal to 'void'.
-            rows.push_str(&format!("INSERT INTO {i} VALUES({k}+{invoices}+10,{k},'2026-10-31','2026-10-31',7,7*{price}),({k}+{invoices}+11,{k},'2026-10-31','2026-10-31',9,9*{price});INSERT INTO {journal} VALUES({k}+{invoices}+10,{k}+{invoices}+10,NULL),({k}+{invoices}+11,{k}+{invoices}+11,'void');"));
+            rows.push_str(&format!("INSERT INTO {i} VALUES({k}+{invoices}+10,{k},'2026-10-31','2026-10-31',7,7*{price}),({k}+{invoices}+11,{k},'2026-10-31','2026-10-31',9,9*{price});INSERT INTO {journal} VALUES({k}+{invoices}+10,{k}+{invoices}+10,NULL),({k}+{invoices}+11,{k}+{invoices}+11,'{voided}');"));
         }
         if w.state.disturbances.join_fanout {
             // One additional billed shipment is paid through two independently posted lines.
-            rows.push_str(&format!("INSERT INTO {i} VALUES({k}+{invoices}+12,{k},'2026-10-31','2026-10-31',4,4*{price});INSERT INTO {journal} VALUES({k}+{invoices}+12,{k}+{invoices}+12,'posted'),({k}+{invoices}+13,{k}+{invoices}+12,'posted');"));
+            rows.push_str(&format!("INSERT INTO {i} VALUES({k}+{invoices}+12,{k},'2026-10-31','2026-10-31',4,4*{price});INSERT INTO {journal} VALUES({k}+{invoices}+12,{k}+{invoices}+12,'{posted}'),({k}+{invoices}+13,{k}+{invoices}+12,'{posted}');"));
         }
         rows
     });

@@ -328,3 +328,25 @@ fn archived_v4_modifier_omission_preserves_signed_materialization() -> Result<()
     assert_eq!(seen.len(), 7);
     Ok(())
 }
+
+
+#[test]
+fn freight_posting_statuses_are_partition_disjoint_and_replay_v1_records() -> Result<()> {
+    let mut state = state(DbProjectionOp::Billing { retained_history: false });
+    state.disturbances.three_valued_null_exclusion = true;
+    state.disturbances.join_fanout = true;
+    let train = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, 77, state)?;
+    let eval = ProceduralSqlWorld::try_from_causal(WorldPartition::HeldOutEval, 77, state)?;
+    let train_slugs = train.identifier_inventory().slugs_lower;
+    let eval_slugs = eval.identifier_inventory().slugs_lower;
+    assert!(train_slugs.contains("freight posted") && train_slugs.contains("freight voided"));
+    assert!(eval_slugs.contains("posted") && eval_slugs.contains("void"));
+    assert!(train_slugs.is_disjoint(&eval_slugs));
+    let mut legacy = serde_json::to_value(&train)?;
+    legacy["operational"]["public_labels"] = serde_json::json!("business_names_v1");
+    let restored: ProceduralSqlWorld = serde_json::from_value(legacy)?;
+    let restored_slugs = restored.identifier_inventory().slugs_lower;
+    assert!(restored_slugs.contains("posted") && restored_slugs.contains("void"));
+    assert!(!restored_slugs.contains("freight posted"));
+    Ok(())
+}
