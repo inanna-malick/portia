@@ -10,16 +10,18 @@ fn decode_recorded_plan(raw: &serde_json::value::RawValue) -> Result<LoweredSqlC
 
 /// Reconstruct and verify the SQL circuit without reserializing the capture's wire plan.
 pub fn validate_sql_plan(raw: &serde_json::value::RawValue, spec: &CompileCartridgeInputSpec) -> Result<()> {
-    validate_measured_obligations(&decode_recorded_plan(raw)?, spec)
+    validate_measured_obligations(&decode_recorded_plan(raw)?, spec, true)
 }
 
-fn validate_measured_obligations(plan: &LoweredSqlCircuitPlan, spec: &CompileCartridgeInputSpec) -> Result<()> {
+fn validate_measured_obligations(plan: &LoweredSqlCircuitPlan, spec: &CompileCartridgeInputSpec, compiling:bool) -> Result<()> {
     for (rule, recipe) in &plan.orient_router.margin_assists {
         let mut supplied = spec.obligations.iter().flatten().filter(|o| o.obligation_id == rule.as_str());
-        let obligation = supplied.next().with_context(|| {
-            format!("missing measured margin-assist obligation at the {} decision", rule.as_str())
-        })?;
+        let Some(obligation) = supplied.next() else {
+            ensure!(!compiling, "missing measured margin-assist obligation at the {} decision",rule.as_str());
+            continue;
+        };
         ensure!(supplied.next().is_none(), "duplicate measured margin-assist obligation for {rule}");
+        if !compiling && obligation.organ.is_none() {continue;}
         let Some(portia_compiler::cartridge_compile::ExplicitObligationOrgan::ProfiledMarginAssist { profile }) = &obligation.organ else {
             anyhow::bail!("missing causal curve and physical margin/commitment readouts for {rule}");
         };
@@ -30,7 +32,7 @@ fn validate_measured_obligations(plan: &LoweredSqlCircuitPlan, spec: &CompileCar
 }
 
 pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
-    CompileCartridgeInputSpec::read_with_plan_validator(path, validate_sql_plan)
+    CompileCartridgeInputSpec::read_with_plan_validator(path, |raw,spec| validate_measured_obligations(&decode_recorded_plan(raw)?,spec,false))
 }
 
 /// Physical checkpoint metadata required to lower a SQL plan.
@@ -174,7 +176,7 @@ pub fn sql_circuit_plan_from_capture_json(
     let mut recorded_plan = None;
     let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw, capture| {
         let plan = decode_recorded_plan(raw)?;
-        validate_measured_obligations(&plan, capture)?;
+        validate_measured_obligations(&plan, capture,false)?;
         recorded_plan = Some(plan);
         Ok(())
     })?;

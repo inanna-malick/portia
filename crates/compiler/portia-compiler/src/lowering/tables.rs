@@ -22,12 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub(crate) measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
     pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
         BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     /// Allocation already chosen by an upstream domain adapter, verified against the compiled physical groups.
     pub selected_placement: Option<crate::ir::PlacementProfileReceipt>,
+    pin_receivers: BTreeMap<super::PinReceiver, crate::numerics::StateMatrix>,
+    negative_native_residuals: BTreeMap<(TriggerHandle, LayerIndex), crate::numerics::StateMatrix>,
     fibers: BTreeMap<(TriggerHandle, LayerIndex), RuleCaptureData>,
     layers_by_trigger: BTreeMap<TriggerHandle, BTreeSet<usize>>,
     key_spans: BTreeMap<(KeySpanLocus, LayerIndex), KeySpanCapture>,
@@ -37,6 +40,34 @@ impl CaptureRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind one direction from the measured activation archive at this allocated leaf.
+    /// Distinct leaves may share a trigger and still have distinct motor readouts.
+    pub fn bind_target_direction(&mut self, label: &str, layer: LayerIndex, row: Vec<f64>) -> Result<(), V2CompilerError> {
+        let key = (label.to_owned(), layer);
+        if row.is_empty() || row.iter().any(|v| !v.is_finite()) || crate::numerics::normalize_unit_vec(&row).is_none() {
+            return Err(V2CompilerError::WireIntegrity(format!("invalid physical direction for {label} at {layer}")));
+        }
+        if self.measured_directions.get(&key).is_some_and(|v| v != &row) {
+            return Err(V2CompilerError::WireIntegrity(format!("conflicting physical directions for {label} at {layer}")));
+        }
+        self.measured_directions.insert(key, row);
+        Ok(())
+    }
+
+    pub(crate) fn target_direction<'a>(&'a self, label: &str, layer: LayerIndex, declared: &'a [f64], width: usize) -> Result<&'a [f64], V2CompilerError> {
+        let physical = self.measured_directions.get(&(label.to_owned(), layer));
+        let direction = match (declared.is_empty(), physical) {
+            (true, Some(row)) => row.as_slice(),
+            (false, None) => declared,
+            (false, Some(row)) if row == declared => declared,
+            _ => return Err(V2CompilerError::WireIntegrity(format!("missing or inconsistent measured target for {label} at {layer}"))),
+        };
+        if direction.len() != width || direction.iter().any(|x| !x.is_finite()) {
+            return Err(V2CompilerError::WireIntegrity(format!("invalid target dimension or value for {label} at {layer}")));
+        }
+        Ok(direction)
     }
 
     pub fn bind_headwind(&mut self, trigger: TriggerHandle, layer: LayerIndex, capture: crate::solvers::mlp::headwind::HeadwindCapture) -> &mut Self {
@@ -81,6 +112,25 @@ impl CaptureRegistry {
         };
         self.insert(axis.into(), capture.layer, data);
         self
+    }
+
+    pub fn bind_pin_receiver(&mut self, receiver: super::PinReceiver, rows: crate::numerics::StateMatrix) -> &mut Self {
+        self.pin_receivers.insert(receiver, rows);
+        self
+    }
+
+    pub fn pin_receiver(&self, receiver: super::PinReceiver) -> Result<&crate::numerics::StateMatrix, V2CompilerError> {
+        self.pin_receivers.get(&receiver).ok_or_else(|| V2CompilerError::WireIntegrity(format!("missing native {:?} capture at layer {} for {}", receiver.port, receiver.layer, receiver.locus)))
+    }
+
+    /// Raw residual stream captured at the same negative cursors as the normalized MLP inputs.
+    pub fn bind_off_residuals(&mut self, trigger: TriggerHandle, layer: LayerIndex, rows: crate::numerics::StateMatrix) -> &mut Self {
+        self.negative_native_residuals.insert((trigger, layer), rows);
+        self
+    }
+
+    pub fn off_residuals(&self, trigger: TriggerHandle, layer: LayerIndex) -> Result<&crate::numerics::StateMatrix, V2CompilerError> {
+        self.negative_native_residuals.get(&(trigger, layer)).ok_or_else(|| V2CompilerError::WireIntegrity(format!("missing measured negative native residuals for {trigger} at {layer}")))
     }
 
     pub fn bind_key_span(&mut self, key_span: KeySpanLocus, capture: KeySpanCapture) -> &mut Self {

@@ -9,7 +9,10 @@ use crate::ir::regalloc::{
 };
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
-pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive};
+pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
+mod calibration;
+mod native;
+pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};
 mod replay;
 mod verify;
 use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
@@ -21,12 +24,12 @@ use crate::wire::layer::LayerMap;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 pub use replay::{
-    CaptureBankSpan, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
+    CaptureBankSpan, CaptureHistory, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
     StageInterferenceReport, StagePass, StageReplay,
 };
 use std::collections::{BTreeMap, BTreeSet};
+pub use verify::{project_stage_manifest, verify_stage_interference, CapturedStageInputs};
 use portia_arch::ir_id::EpistemicBusId;
-pub use verify::{verify_stage_interference, CapturedStageInputs};
 
 pub(crate) type PrebuiltBusMap = BTreeMap<
     EpistemicBusId,
@@ -351,7 +354,7 @@ where
                 (isolated, reference),
                 bound,
                 groups,
-                &allocation_sha256,
+                (&reg_plan, &allocation_sha256),
             )?
         } else {
             let partial = build_partial_stage_manifest(|id| artifacts.get(&id), &groups, &symbols, geom)?;
@@ -384,7 +387,7 @@ where
                 (&physical, &observed),
                 bound,
                 groups,
-                &allocation_sha256,
+                (&reg_plan, &allocation_sha256),
             )?
         };
         checks.push(check);

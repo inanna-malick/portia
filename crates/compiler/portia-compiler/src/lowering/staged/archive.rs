@@ -1,7 +1,8 @@
 //! Portable, hash-bound fitter observations. Matrix ordinals refer to the Rust-emitted
 //! receiver input list; token histories are interned once for a multi-stage archive.
 use super::verify::{measure_stage, measure_stage_interference, CapturedStageInputs};
-use super::{CaptureBankSpan, InputHistories, ReceiverInput, StageInterferenceReport, StageReplay};
+use super::HeadwindGuard;
+use super::{CaptureHistory, InputHistories, ReceiverInput, StageInterferenceReport, StageReplay};
 use crate::error::V2CompilerError;
 use crate::ir::regalloc::RegisterAllocationPlan;
 use crate::ir::{
@@ -10,6 +11,7 @@ use crate::ir::{
 };
 use crate::lowering::{CaptureRegistry, KeySpanCapture, RuleCaptureData};
 use crate::numerics::StateMatrix;
+use crate::solvers::mlp::headwind::HeadwindEvidence;
 use crate::solvers::swiglu::polarity::CursorPolarity;
 use crate::wire::WireCartridgeManifestJson;
 use portia_core::provenance::is_valid_sha256_hex;
@@ -23,7 +25,7 @@ pub struct StageEvidenceArchive {
     pub plan_sha256: String,
     pub checkpoint_config_sha256: String,
     pub allocation_sha256: String,
-    pub histories: Vec<Vec<CaptureBankSpan>>,
+    pub histories: Vec<CaptureHistory>,
     pub stages: Vec<ArchivedStage>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,9 @@ pub struct ArchivedStagePass {
     pub sidecar: SidecarBindingReceipt,
     /// In CaptureStageSpec::receiver_inputs order, as emitted in the physical fit request.
     pub inputs: Vec<ArchivedReceiverRows>,
+    /// Per-leaf scalar parameters and installed homogeneous-rail evidence. Vector ports are sidecar rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub margin_calibration: BTreeMap<usize, serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +54,8 @@ pub struct ArchivedReceiverRows {
     /// Required for the on-cursor matrix of a bipolar axis. A unipolar locus is positive by construction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub polarities: Vec<CursorPolarity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headwind: Option<HeadwindEvidence>,
 }
 
 fn invalid(detail: impl Into<String>) -> V2CompilerError {
@@ -56,11 +63,114 @@ fn invalid(detail: impl Into<String>) -> V2CompilerError {
 }
 
 impl ArchivedStagePass {
+    /// Record the callback's measured receiver tensors, using the same order and token histories
+    /// as the physical verifier. Content-addressed sidecars can be reused across resumed captures.
+    pub fn record(
+        stage: &CaptureStageSpec,
+        allocation: &RegisterAllocationPlan,
+        registry: &CaptureRegistry,
+        replay: &StageReplay,
+        histories: &mut Vec<CaptureHistory>,
+        directory: &Path,
+    ) -> Result<Self, V2CompilerError> {
+        use crate::numerics::activation_sidecar::{
+            activation_sidecar_digests, write_f64_sidecar_views, SidecarRows,
+        };
+
+        let order = stage.receiver_inputs(allocation);
+        let origins: BTreeMap<_, _> = replay
+            .histories
+            .iter()
+            .map(|r| (r.input, &r.rows))
+            .collect();
+        if order.len() != origins.len() || origins.len() != replay.histories.len() {
+            return Err(invalid(
+                "capture histories do not cover exactly the allocated receiver inputs",
+            ));
+        }
+        let mut interned: BTreeMap<_, _> =
+            histories.iter().enumerate().map(|(i, h)| (h, i)).collect();
+        let mut added = Vec::new();
+        let mut views = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for (index, key) in order.into_iter().enumerate() {
+            let rows = origins
+                .get(&key)
+                .ok_or_else(|| invalid("missing receiver history for capture"))?;
+            let matrix = key.matrix(registry)?;
+            if rows.len() != matrix.nrows() {
+                return Err(invalid("wrong number of capture histories"));
+            }
+            let mut history_indices = Vec::with_capacity(rows.len());
+            for h in *rows {
+                let i = *interned.entry(h).or_insert_with(|| {
+                    let i = histories.len() + added.len();
+                    added.push(h);
+                    i
+                });
+                history_indices.push(i);
+            }
+            let tensor = format!("receiver.{index}");
+            views.insert(tensor.clone(), SidecarRows::Matrix(matrix));
+            let polarities = match key {
+                ReceiverInput::On(TriggerHandle::Axis(a), layer) => {
+                    registry.resolve(a.into(), layer)?.polarities.clone()
+                }
+                _ => Vec::new(),
+            };
+            inputs.push(ArchivedReceiverRows {
+                tensor,
+                history_indices,
+                polarities,
+                headwind: match key {
+                    ReceiverInput::HeadwindGuard(t, l, HeadwindGuard::Failed) => {
+                        Some(registry.headwind[&(t, l)].provenance.clone())
+                    }
+                    _ => None,
+                },
+            });
+        }
+        let calibration = super::calibration::Calibration::read(stage, allocation, registry)?;
+        for (name, row) in &calibration.rows {
+            views.insert(name.clone(), SidecarRows::Single(row));
+        }
+        let temporary =
+            tempfile::NamedTempFile::new_in(directory).map_err(|e| invalid(e.to_string()))?;
+        let logical = write_f64_sidecar_views(temporary.path(), &views)?;
+        let digests = activation_sidecar_digests(temporary.path())?;
+        if digests.logical_sha256 != logical {
+            return Err(invalid("stage writer produced inconsistent logical digest"));
+        }
+        let name = format!("stage-{}.safetensors", digests.bytes_sha256);
+        let target = directory.join(&name);
+        if let Err(e) = temporary.persist_noclobber(&target) {
+            if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(invalid(e.error.to_string()));
+            }
+            if activation_sidecar_digests(&target)?.bytes_sha256 != digests.bytes_sha256 {
+                return Err(invalid(
+                    "existing stage capture differs from its content address",
+                ));
+            }
+        }
+        histories.extend(added.into_iter().cloned());
+        Ok(Self {
+            executable_sha256: replay.executable_sha256.clone(),
+            sidecar: SidecarBindingReceipt {
+                sidecar_rel_path: name,
+                raw_safetensors_sha256: digests.bytes_sha256,
+                logical_capture_sha256: logical,
+            },
+            inputs,
+            margin_calibration: calibration.margins,
+        })
+    }
+
     fn hydrate(
         &self,
         stage: &CaptureStageSpec,
         allocation: &RegisterAllocationPlan,
-        tapes: &[Vec<CaptureBankSpan>],
+        tapes: &[CaptureHistory],
         dir: &Path,
     ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let path = Path::new(&self.sidecar.sidecar_rel_path);
@@ -83,13 +193,15 @@ impl ArchivedStagePass {
             Some(&self.sidecar.logical_capture_sha256),
         )?;
         let order = stage.receiver_inputs(allocation);
-        if order.len() != self.inputs.len() || tensors.len() != order.len() {
+        if order.len() != self.inputs.len() {
             return Err(invalid(
                 "stage sidecar does not exactly cover receiver matrices",
             ));
         }
         let mut matrices = BTreeMap::new();
         let mut polarity = BTreeMap::new();
+        let mut headwind = BTreeMap::new();
+        let mut pins = Vec::new();
         let mut histories = Vec::new();
         for (key, entry) in order.into_iter().zip(&self.inputs) {
             let values = tensors.remove(&entry.tensor).ok_or_else(|| {
@@ -117,6 +229,17 @@ impl ArchivedStagePass {
                         "unexpected polarity labels on physical receiver input",
                     ))
                 }
+                _ => (),
+            }
+            match (key, &entry.headwind) {
+                (ReceiverInput::HeadwindGuard(t, l, HeadwindGuard::Failed), Some(source)) => {
+                    headwind.insert((t, l), source.clone());
+                }
+                (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
+                | (_, Some(_)) => {
+                    return Err(invalid("missing or misplaced headwind source binding"))
+                }
+                (ReceiverInput::Pin(p), None) => pins.push(p),
                 _ => (),
             }
             matrices.insert(key, m);
@@ -157,6 +280,7 @@ impl ArchivedStagePass {
                 pop(ReceiverInput::Off(trig, layer))?,
                 Default::default(),
             );
+            data.bind_off_residuals(trig, layer, pop(ReceiverInput::OffResidual(trig, layer))?);
             match trig {
                 TriggerHandle::Axis(a) => {
                     fiber.polarities = polarity
@@ -169,6 +293,18 @@ impl ArchivedStagePass {
                 }
             }
         }
+        for (key, source) in headwind {
+            let guard = |kind| ReceiverInput::HeadwindGuard(key.0, key.1, kind);
+            let capture = source.bind_rows(
+                pop(guard(HeadwindGuard::Failed))?,
+                pop(guard(HeadwindGuard::Passed))?,
+                pop(guard(HeadwindGuard::Background))?,
+            )?;
+            data.bind_headwind(key.0, key.1, capture);
+        }
+        for receiver in pins {
+            data.bind_pin_receiver(receiver, pop(ReceiverInput::Pin(receiver))?);
+        }
         for &(key, win) in &stage.key_spans {
             let layer = win.target_gqa();
             data.bind_key_span(
@@ -180,6 +316,13 @@ impl ArchivedStagePass {
                 )?,
             );
         }
+        super::calibration::Calibration::restore(
+            stage,
+            allocation,
+            &mut data,
+            tensors,
+            self.margin_calibration.clone(),
+        )?;
         Ok((
             data,
             StageReplay {
@@ -190,16 +333,42 @@ impl ArchivedStagePass {
     }
 }
 
+/// Operand pair at one measured physical precursor cursor. Indices address the archive's interned histories.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFitRow {
+    pub world_id: String,
+    pub pack: String,
+    pub history_index: usize,
+    pub fold: crate::cartridge_compile::gpu_fit::EvidenceFold,
+    pub role: crate::cartridge_compile::gpu_fit::EvidenceRole,
+    pub pre_mlp: Vec<f64>,
+    pub residual: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedNativeRow {
+    /// Index into the enclosing archive's complete world, pack, fold, role and token/bank history.
+    pub history_index: usize,
+    pub values: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFitRows {
+    pub on: Vec<StagedFitRow>,
+    pub off: Vec<StagedFitRow>,
+    pub native: BTreeMap<ReceiverInput, Vec<StagedNativeRow>>,
+    pub measured_targets: BTreeMap<String, Vec<f64>>,
+    pub margin: Option<crate::solvers::mlp::margin::MarginAssistCapture>,
+}
+
 impl StageEvidenceArchive {
-    pub fn measure(
+    fn bound_directory(
         &self,
-        circuit: &Circuit,
         allocation: &RegisterAllocationPlan,
-        manifest: &WireCartridgeManifestJson,
         base_dir: &Path,
         expected_plan_sha256: &str,
         expected_checkpoint_sha256: &str,
-    ) -> Result<StageInterferenceReport, V2CompilerError> {
+    ) -> Result<std::path::PathBuf, V2CompilerError> {
         if !is_valid_sha256_hex(expected_plan_sha256)
             || !is_valid_sha256_hex(expected_checkpoint_sha256)
             || self.plan_sha256 != expected_plan_sha256
@@ -210,9 +379,198 @@ impl StageEvidenceArchive {
                 "staged archive differs from the pinned plan, checkpoint or allocation",
             ));
         }
-        let base = base_dir
-            .canonicalize()
-            .map_err(|e| invalid(e.to_string()))?;
+        let mut worlds = BTreeMap::new();
+        for history in &self.histories {
+            let origin = (history.pack.as_str(), history.fold);
+            if worlds
+                .insert(history.world_id.as_str(), origin)
+                .is_some_and(|prior| prior != origin)
+            {
+                return Err(invalid("a stage world crosses physical folds or packs"));
+            }
+        }
+        base_dir.canonicalize().map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Read the same stage's isolated precursor operands used by the final physical interference check.
+    /// Publication additionally verifies the precursor's executable digest against the fitted coefficients.
+    pub fn predecessor_fit_rows(
+        &self,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        group_id: usize,
+        base_dir: &Path,
+        expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<StagedFitRows, V2CompilerError> {
+        let dir = self.bound_directory(
+            allocation,
+            base_dir,
+            expected_plan_sha256,
+            expected_checkpoint_sha256,
+        )?;
+        if crate::ir::regalloc::allocate_neural_registers(
+            circuit,
+            allocation.max_widened_slots_used,
+        )? != *allocation
+        {
+            return Err(invalid(
+                "fit source allocation differs from resolved circuit",
+            ));
+        }
+        let plan = circuit.capture_plan()?;
+        if plan.requires_binding
+            || self.stages.len() > plan.stages.len()
+            || self
+                .stages
+                .iter()
+                .zip(&plan.stages)
+                .any(|(actual, planned)| actual.receiver_groups != planned.receiver_groups)
+        {
+            return Err(invalid(
+                "fit source is not an ordered prefix of the resolved capture plan",
+            ));
+        }
+        let stage = plan
+            .stages
+            .iter()
+            .find(|s| s.receiver_groups.contains(&group_id))
+            .ok_or_else(|| invalid("unknown fit receiver group"))?;
+        let archive = self
+            .stages
+            .get(stage.stage_index)
+            .ok_or_else(|| invalid("fit source lacks this receiver's measured predecessor pass"))?;
+        if archive.receiver_groups != stage.receiver_groups {
+            return Err(invalid("fit source belongs to alternate receivers"));
+        }
+        let arm = &archive.predecessor;
+        if stage.predecessor_groups.is_empty() != arm.executable_sha256.is_none()
+            || arm
+                .executable_sha256
+                .as_deref()
+                .is_some_and(|s| !is_valid_sha256_hex(s))
+        {
+            return Err(invalid(
+                "fit source lacks its physical precursor executable",
+            ));
+        }
+        let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir)?;
+        replay.verify(
+            arm.executable_sha256.as_deref(),
+            stage,
+            &registry,
+            &plan.stages,
+            allocation,
+        )?;
+        let group = &allocation.coalesced_groups[group_id];
+        let trigger = group.trigger;
+        let layer = portia_core::LayerIndex::new(group.host_mlp_layer);
+        let fiber = registry.resolve(trigger, layer)?;
+        let order = stage.receiver_inputs(allocation);
+        let indices = |k| {
+            order
+                .iter()
+                .position(|a| *a == k)
+                .map(|i| arm.inputs[i].history_indices.as_slice())
+                .ok_or_else(|| invalid("missing fit source operand"))
+        };
+        let pair = |norm_key,
+                    raw_key,
+                    norm: &StateMatrix,
+                    raw: &StateMatrix|
+         -> Result<Vec<StagedFitRow>, V2CompilerError> {
+            let histories = indices(norm_key)?;
+            if histories != indices(raw_key)? || norm.hidden_dim() != raw.hidden_dim() {
+                return Err(invalid(
+                    "normalized and native fit operands refer to different physical rows or widths",
+                ));
+            }
+            histories
+                .iter()
+                .enumerate()
+                .map(|(i, &history_index)| {
+                    let origin = &self.histories[history_index];
+                    Ok(StagedFitRow {
+                        world_id: origin.world_id.clone(),
+                        pack: origin.pack.clone(),
+                        history_index,
+                        fold: origin.fold,
+                        role: origin.role,
+                        pre_mlp: norm.row(i).to_vec(),
+                        residual: raw.row(i).to_vec(),
+                    })
+                })
+                .collect()
+        };
+        let mut native = BTreeMap::new();
+        for &key in &order {
+            let applies = match key {
+                ReceiverInput::Pin(p) => p.group == group_id,
+                ReceiverInput::HeadwindGuard(t, l, _) => t == trigger && l == layer,
+                _ => false,
+            };
+            if applies {
+                let matrix = key.matrix(&registry)?;
+                native.insert(
+                    key,
+                    indices(key)?
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &history_index)| StagedNativeRow {
+                            history_index,
+                            values: matrix.row(i).to_vec(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Ok(StagedFitRows {
+            native,
+            measured_targets: group
+                .member_wire_indices
+                .iter()
+                .filter_map(|&i| {
+                    let label = &allocation.allocated_wires[i].label;
+                    registry
+                        .measured_directions
+                        .get(&(label.clone(), layer))
+                        .map(|v| (label.clone(), v.clone()))
+                })
+                .collect(),
+            margin: registry
+                .margin_assists
+                .get(&(group.trigger, layer))
+                .cloned(),
+            on: pair(
+                ReceiverInput::On(trigger, layer),
+                ReceiverInput::Residual(trigger, layer),
+                &fiber.on_cursor_pre_mlp,
+                &fiber.pos_residuals,
+            )?,
+            off: pair(
+                ReceiverInput::Off(trigger, layer),
+                ReceiverInput::OffResidual(trigger, layer),
+                &fiber.off_cursor_pre_mlp,
+                registry.off_residuals(trigger, layer)?,
+            )?,
+        })
+    }
+
+    pub fn measure(
+        &self,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        manifest: &WireCartridgeManifestJson,
+        base_dir: &Path,
+        expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<StageInterferenceReport, V2CompilerError> {
+        let base = self.bound_directory(
+            allocation,
+            base_dir,
+            expected_plan_sha256,
+            expected_checkpoint_sha256,
+        )?;
         measure_stage_interference(
             circuit,
             allocation,

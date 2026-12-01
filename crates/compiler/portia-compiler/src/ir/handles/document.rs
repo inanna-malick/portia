@@ -31,6 +31,19 @@ impl Symbol {
     }
 }
 
+/// Placement names become document-owned together with their associated triggers.
+pub trait PlacementSymbols {
+    fn sensor_band(&mut self) -> Option<&mut crate::ir::StageBand>;
+}
+impl PlacementSymbols for portia_core::LoopSiteCoord {
+    fn sensor_band(&mut self) -> Option<&mut crate::ir::StageBand> { None }
+}
+impl PlacementSymbols for crate::ir::StagePlacement {
+    fn sensor_band(&mut self) -> Option<&mut crate::ir::StageBand> {
+        match self { Self::ProfileGuided{constraint,..}=>Some(constraint), Self::Fixed{..}=>None }
+    }
+}
+
 /// Substitutions supplied when independently authored circuit fragments intentionally share state.
 #[derive(Debug, Default, Clone)]
 pub struct IrBindings(BTreeMap<Symbol, Symbol>);
@@ -49,7 +62,10 @@ impl IrBindings {
         self.0.insert(source, target);
         Ok(())
     }
-    pub fn instantiate<P: Clone>(&self, fragment: &Circuit<P>) -> Result<Circuit<P>, String> {
+    pub fn instantiate<P: Clone + PlacementSymbols>(
+        &self,
+        fragment: &Circuit<P>,
+    ) -> Result<Circuit<P>, String> {
         let mut out = fragment.clone();
         let mut document = IrDocument::new();
         let mut bindings = self.0.clone();
@@ -174,10 +190,10 @@ impl IrDocument {
         Ok(clipboard)
     }
 
-    pub(super) fn encode_circuit<P>(&mut self, circuit: &mut Circuit<P>) {
+    pub(super) fn encode_circuit<P: PlacementSymbols>(&mut self, circuit: &mut Circuit<P>) {
         visit_circuit(circuit, &mut Export(self));
     }
-    pub(super) fn decode_circuit<P>(&mut self, circuit: &mut Circuit<P>) {
+    pub(super) fn decode_circuit<P: PlacementSymbols>(&mut self, circuit: &mut Circuit<P>) {
         visit_circuit(circuit, &mut Import(self));
     }
 
@@ -304,10 +320,14 @@ impl Remap for RecipeReferences<'_> {
     }
 }
 
-fn visit_circuit<P>(c: &mut Circuit<P>, map: &mut impl Remap) {
+fn visit_circuit<P: PlacementSymbols>(c: &mut Circuit<P>, map: &mut impl Remap) {
     match c {
         Circuit::Wire(w) => {
             w.trigger = map.trigger(w.trigger);
+            if let Some(band)=w.placement.sensor_band(){
+                band.sensor_anchor=band.sensor_anchor.map(|id|map.id(id));
+                band.remap_sequence(|id|map.id(id));
+            }
             match &mut w.organ {
                 Organ::EpistemicRead { bus, .. } | Organ::EpistemicStamp { bus, .. } => {
                     bus.id = map.id(bus.id())

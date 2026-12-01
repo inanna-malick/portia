@@ -45,7 +45,7 @@ pub struct HeadwindEvidence {
 
 #[derive(Debug, Clone)]
 pub struct HeadwindCapture {
-    provenance: HeadwindEvidence,
+    pub(crate) provenance: HeadwindEvidence,
     pub(crate) failed: StateMatrix,
     pub(crate) passed: StateMatrix,
     pub(crate) background: StateMatrix,

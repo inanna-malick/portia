@@ -33,11 +33,67 @@ pub enum PinReadout {
     PhysicalVector { direction: Vec<f32> },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Quantized native halfspaces measured on one pair of fit/guard folds at
+/// the actual post-input-RMSNorm receiver. Rows are write/latch/read/rail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FittedPinSlot {
+    pub stage_key: String,
+    pub controls: [Vec<f32>; 4],
+    pub control_sha256: String,
+    pub frame_sha256: String,
+    pub readout: Vec<f32>,
+}
+
+/// Captured physical rows are valid for one ordered upstream checkpoint.
+/// The enclosing executable also binds every source locus and slot identity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FittedPinReceiver {
+    pub installed_substrate_sha256: String,
+    pub plan_sha256: String,
+    pub capture_sha256: String,
+    pub request_sha256: String,
+    pub response_sha256: String,
+    pub coefficients_sha256: String,
+    pub rail: Option<super::RailConsumerWitness>,
+    pub slots: BTreeMap<ClipboardSlotId, FittedPinSlot>,
+}
+
+impl FittedPinReceiver {
+    pub fn validate_receipt(
+        &self,
+        receipt: &super::fitting::CompilationReceipt,
+    ) -> Result<(), V2CompilerError> {
+        use super::fitting::FitDisposition;
+        if self.plan_sha256 != receipt.plan_sha256
+            || self.capture_sha256 != receipt.capture_sha256
+            || self.request_sha256 != receipt.request_sha256
+            || self.response_sha256 != receipt.response_sha256
+            || self.coefficients_sha256 != receipt.coefficients_sha256
+            || self.slots.values().any(|s| {
+                !matches!(
+                    receipt.stages.get(&s.stage_key),
+                    Some(FitDisposition::Fitted { .. })
+                )
+            })
+        {
+            return Err(V2CompilerError::WireIntegrity(
+                "PinIntent measured rows do not belong to a fitted stage of this transaction"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RailInitPolicy {
     DirectNative,
     Token0SwiGlu,
+    CapturedToken0SwiGlu(Box<super::RailConsumerWitness>),
+    FittedSemantic(Box<FittedPinReceiver>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +137,9 @@ impl PinIntentSpec {
     }
 
     pub fn physical_width(&self) -> Option<usize> {
+        if let RailInitPolicy::FittedSemantic(fit) = &self.rail_init {
+            return fit.slots.values().next().map(|s| s.readout.len());
+        }
         self.slots.iter().find_map(|slot| match &slot.readout {
             PinReadout::PhysicalVector { direction } => Some(direction.len()),
             PinReadout::CapturedLocus { .. } => None,
@@ -118,6 +177,56 @@ impl PinIntentSpec {
             return Err(invalid("expected 2 to 4 obligation slots"));
         }
         Self::slots_by_id(std::slice::from_ref(self))?;
+        if let RailInitPolicy::FittedSemantic(f) = &self.rail_init {
+            use half::bf16;
+            use portia_core::provenance::is_valid_sha256_hex;
+            use sha2::{Digest, Sha256};
+            let ids = self.slots.iter().map(|s| s.id).collect::<BTreeSet<_>>();
+            if !is_valid_sha256_hex(&f.installed_substrate_sha256)
+                || ids != f.slots.keys().copied().collect()
+                || (self.layer.get() > 0) != f.rail.is_some()
+                || !self
+                    .ports()
+                    .all(|p| matches!(p, PulseDriver::SemanticTwinDiode { .. }))
+                || self
+                    .slots
+                    .iter()
+                    .any(|s| !matches!(s.readout, PinReadout::CapturedLocus { .. }))
+            {
+                return Err(invalid(
+                    "fitted native slot source, destination or producer custody is incomplete",
+                ));
+            }
+            for s in f.slots.values() {
+                if hidden_size == 0
+                    || s.stage_key.is_empty()
+                    || !is_valid_sha256_hex(&s.frame_sha256)
+                    || std::iter::once(&s.readout).chain(&s.controls).any(|v| {
+                        v.len() != hidden_size
+                            || !v.iter().any(|x| *x != 0.)
+                            || v.iter()
+                                .any(|x| !x.is_finite() || !bf16::from_f32(*x).is_finite())
+                    })
+                {
+                    return Err(invalid(
+                        "invalid fitted physical controls, captured readout or frame binding",
+                    ));
+                }
+                let mut digest = Sha256::new();
+                for &v in s.controls.iter().flatten() {
+                    let q = bf16::from_f32(v);
+                    if q.to_f32() != v {
+                        return Err(invalid(
+                            "fitted register coefficient must equal its signed BF16 representation",
+                        ));
+                    }
+                    digest.update(q.to_le_bytes());
+                }
+                if s.control_sha256 != format!("{:x}", digest.finalize()) {
+                    return Err(invalid("physical register control digest mismatch"));
+                }
+            }
+        }
         for tokens in self.ports().filter_map(PulseDriver::token_rows) {
             if tokens.is_empty()
                 || tokens.keys().any(String::is_empty)

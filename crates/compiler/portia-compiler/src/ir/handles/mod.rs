@@ -7,7 +7,7 @@
 pub(crate) mod circuit_serde;
 pub(crate) mod document;
 
-pub use self::document::{IrBindings, IrDocument};
+pub use self::document::{IrBindings, IrDocument, PlacementSymbols};
 pub use portia_arch::ir_id;
 
 use crate::ir::gqa::{GqaWindow, PointerActuation};

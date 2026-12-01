@@ -1,4 +1,6 @@
 //! Hardware replay evidence for one grouped receiver pass.
+use super::{HeadwindGuard, PinReceiver};
+use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
 use crate::error::V2CompilerError;
 use crate::ir::regalloc::RegisterAllocationPlan;
 use crate::ir::{CaptureStageSpec, KeySpanLocus, TriggerHandle};
@@ -29,7 +31,7 @@ pub struct StageCaptureRequest<'a> {
 }
 
 /// Contiguous tokens actually consumed under one bank, including the receiver cursor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CaptureBankSpan {
     pub bank: CartridgeBank,
     pub token_ids: Vec<u32>,
@@ -41,15 +43,27 @@ pub enum ReceiverInput {
     On(TriggerHandle, LayerIndex),
     Residual(TriggerHandle, LayerIndex),
     Off(TriggerHandle, LayerIndex),
+    OffResidual(TriggerHandle, LayerIndex),
+    Pin(PinReceiver),
+    HeadwindGuard(TriggerHandle, LayerIndex, HeadwindGuard),
     NaturalKey(KeySpanLocus, LayerIndex),
     BackgroundKey(KeySpanLocus, LayerIndex),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CaptureHistory {
+    pub world_id: String,
+    pub pack: String,
+    pub fold: EvidenceFold,
+    pub role: EvidenceRole,
+    pub spans: Vec<CaptureBankSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputHistories {
     pub input: ReceiverInput,
     /// One physical token/bank history per matrix row, in capture order.
-    pub rows: Vec<Vec<CaptureBankSpan>>,
+    pub rows: Vec<CaptureHistory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +105,14 @@ impl CaptureStageSpec {
             for &i in &g.member_wire_indices {
                 match alloc.allocated_wires[i].wire.organ() {
                     crate::ir::Organ::DampHeadwind { passed_twin, .. } => {
-                        triggers.push(((*passed_twin).into(), layer))
+                        triggers.push(((*passed_twin).into(), layer));
+                        for role in [
+                            HeadwindGuard::Failed,
+                            HeadwindGuard::Passed,
+                            HeadwindGuard::Background,
+                        ] {
+                            record(ReceiverInput::HeadwindGuard(g.trigger, layer, role));
+                        }
                     }
                     crate::ir::Organ::ReflexGateClamp {
                         benign_contrast: Some(l),
@@ -105,6 +126,11 @@ impl CaptureStageSpec {
                         record(ReceiverInput::NaturalKey(*key_span, window.target_gqa()));
                         record(ReceiverInput::BackgroundKey(*key_span, window.target_gqa()));
                     }
+                    crate::ir::Organ::PinIntent { clipboard } => {
+                        for port in PinReceiver::declarations(id, clipboard) {
+                            record(ReceiverInput::Pin(port));
+                        }
+                    }
                     _ => (),
                 }
             }
@@ -112,47 +138,45 @@ impl CaptureStageSpec {
                 record(ReceiverInput::On(trig, l));
                 record(ReceiverInput::Residual(trig, l));
                 record(ReceiverInput::Off(trig, l));
+                record(ReceiverInput::OffResidual(trig, l));
             }
         }
         out
     }
-    fn matrices<'a>(
-        &self,
-        registry: &'a CaptureRegistry,
-    ) -> Result<BTreeMap<ReceiverInput, &'a StateMatrix>, V2CompilerError> {
-        let mut out = BTreeMap::new();
-        let triggers = self
-            .triggers
-            .iter()
-            .copied()
-            .chain(self.benign_contrasts.iter().map(|&(l, ly)| (l.into(), ly)));
-        for (t, l) in triggers {
-            let c = registry.resolve(t, l)?;
-            out.insert(ReceiverInput::On(t, l), &c.on_cursor_pre_mlp);
-            out.insert(ReceiverInput::Residual(t, l), &c.pos_residuals);
-            out.insert(ReceiverInput::Off(t, l), &c.off_cursor_pre_mlp);
-        }
-        for &(key, win) in &self.key_spans {
-            let l = win.target_gqa();
-            let c = registry.resolve_key_span(key, l)?;
-            out.insert(ReceiverInput::NaturalKey(key, l), &c.target_key_residuals);
-            out.insert(
-                ReceiverInput::BackgroundKey(key, l),
-                &c.background_key_residuals,
-            );
-        }
-        Ok(out)
-    }
-
     pub fn input_shapes(
         &self,
         registry: &CaptureRegistry,
+        allocation: &RegisterAllocationPlan,
     ) -> Result<BTreeMap<ReceiverInput, usize>, V2CompilerError> {
-        Ok(self
-            .matrices(registry)?
+        self.receiver_inputs(allocation)
             .into_iter()
-            .map(|(k, m)| (k, m.nrows()))
-            .collect())
+            .map(|k| Ok((k, k.matrix(registry)?.nrows())))
+            .collect()
+    }
+}
+
+impl ReceiverInput {
+    pub(super) fn matrix(self, r: &CaptureRegistry) -> Result<&StateMatrix, V2CompilerError> {
+        Ok(match self {
+            Self::On(t, l) => &r.resolve(t, l)?.on_cursor_pre_mlp,
+            Self::Residual(t, l) => &r.resolve(t, l)?.pos_residuals,
+            Self::Off(t, l) => &r.resolve(t, l)?.off_cursor_pre_mlp,
+            Self::OffResidual(t, l) => r.off_residuals(t, l)?,
+            Self::NaturalKey(k, l) => &r.resolve_key_span(k, l)?.target_key_residuals,
+            Self::BackgroundKey(k, l) => &r.resolve_key_span(k, l)?.background_key_residuals,
+            Self::Pin(p) => r.pin_receiver(p)?,
+            Self::HeadwindGuard(t, l, role) => {
+                let capture = r
+                    .headwind
+                    .get(&(t, l))
+                    .ok_or_else(|| err("missing held-out headwind receiver states"))?;
+                match role {
+                    HeadwindGuard::Failed => &capture.failed,
+                    HeadwindGuard::Passed => &capture.passed,
+                    HeadwindGuard::Background => &capture.background,
+                }
+            }
+        })
     }
 }
 
@@ -172,18 +196,124 @@ impl StageReplay {
         let ordinals: BTreeMap<_, _> = order.iter().enumerate().map(|(i, k)| (*k, i)).collect();
         self.histories
             .sort_by_key(|h| ordinals.get(&h.input).copied());
-        let shapes = stage.input_shapes(registry)?;
+        let shapes = stage.input_shapes(registry, alloc)?;
         if self.histories.len() != shapes.len() || order.len() != shapes.len() {
             return Err(err("incomplete receiver row histories"));
         }
+        let by_input: BTreeMap<_, _> = self
+            .histories
+            .iter()
+            .map(|h| (h.input, h.rows.as_slice()))
+            .collect();
+        for &id in &stage.receiver_groups {
+            let group = &alloc.coalesced_groups[id];
+            let layer = LayerIndex::new(group.host_mlp_layer);
+            let t = group.trigger;
+            if let crate::ir::Organ::DampHeadwind {
+                passed_twin,
+                wrong_minus_right,
+                ..
+            } = alloc.allocated_wires[group.member_wire_indices[0]]
+                .wire
+                .organ()
+            {
+                let pass = (*passed_twin).into();
+                let source = &registry.headwind[&(t, layer)];
+                source.verify_fit(
+                    &registry.resolve(t, layer)?.on_cursor_pre_mlp,
+                    &registry.resolve(pass, layer)?.on_cursor_pre_mlp,
+                    &registry.resolve(t, layer)?.off_cursor_pre_mlp,
+                    registry.target_direction(
+                        &alloc.allocated_wires[group.member_wire_indices[0]].label,
+                        layer,
+                        wrong_minus_right,
+                        source.failed.hidden_dim(),
+                    )?,
+                )?;
+                let e = &source.provenance;
+                for (k, worlds) in [
+                    (ReceiverInput::On(t, layer), &e.fit_failed),
+                    (ReceiverInput::On(pass, layer), &e.fit_passed),
+                    (ReceiverInput::Off(t, layer), &e.fit_background),
+                ] {
+                    let rows = by_input
+                        .get(&k)
+                        .ok_or_else(|| err("missing headwind calibration origins"))?;
+                    if rows.len() != worlds.len()
+                        || !rows
+                            .iter()
+                            .zip(worlds)
+                            .all(|(r, w)| r.fold == EvidenceFold::Fit && r.world_id == w.world_id)
+                    {
+                        return Err(err(
+                            "headwind calibration sources differ from physical histories",
+                        ));
+                    }
+                }
+            }
+        }
         for (input, history) in order.iter().zip(&self.histories) {
+            let companion = match *input {
+                ReceiverInput::On(t, l) => Some(ReceiverInput::Residual(t, l)),
+                ReceiverInput::Off(t, l) => Some(ReceiverInput::OffResidual(t, l)),
+                _ => None,
+            };
+            if companion
+                .is_some_and(|other| by_input.get(&other).copied() != Some(history.rows.as_slice()))
+            {
+                return Err(err(
+                    "normalized and native receiver operands use different physical cursors",
+                ));
+            }
             if *input != history.input
                 || shapes.get(input) != Some(&history.rows.len())
                 || history.rows.is_empty()
             {
                 return Err(err("missing or misidentified receiver rows"));
             }
-            for row in &history.rows {
+            for (index, origin) in history.rows.iter().enumerate() {
+                let valid_role = match *input {
+                    ReceiverInput::On(t, l) => {
+                        use crate::solvers::swiglu::polarity::CursorPolarity;
+                        let role = match registry.resolve(t, l)?.polarities.get(index) {
+                            Some(CursorPolarity::PlusOne) => EvidenceRole::Positive,
+                            Some(CursorPolarity::MinusOne) => EvidenceRole::Negative,
+                            Some(CursorPolarity::ZeroNeutral) => EvidenceRole::Background,
+                            None => return Err(err("receiver row has no signed polarity")),
+                        };
+                        role == origin.role
+                    }
+                    ReceiverInput::Off(..) => origin.role != EvidenceRole::Positive,
+                    ReceiverInput::HeadwindGuard(t, l, kind) => {
+                        let evidence = &registry.headwind[&(t, l)].provenance;
+                        let (worlds, role) = match kind {
+                            HeadwindGuard::Failed => {
+                                (&evidence.guard_failed, EvidenceRole::Positive)
+                            }
+                            HeadwindGuard::Passed => {
+                                (&evidence.guard_passed, EvidenceRole::Negative)
+                            }
+                            HeadwindGuard::Background => {
+                                (&evidence.guard_background, EvidenceRole::Background)
+                            }
+                        };
+                        origin.fold == EvidenceFold::Guard
+                            && origin.role == role
+                            && worlds
+                                .get(index)
+                                .is_some_and(|row| row.world_id == origin.world_id)
+                    }
+                    _ => true,
+                };
+                if !valid_role {
+                    return Err(err(
+                        "physical receiver row disagrees with its measured role",
+                    ));
+                }
+                if origin.world_id.trim().is_empty() || origin.pack.trim().is_empty() {
+                    return Err(err("receiver row lacks a physical world or pack"));
+                }
+                let row = &origin.spans;
                 let Some(last) = row.last() else {
                     return Err(err("empty replay history"));
                 };
@@ -248,10 +378,14 @@ impl StageReplay {
                 ReceiverInput::On(_, l)
                 | ReceiverInput::Residual(_, l)
                 | ReceiverInput::Off(_, l)
+                | ReceiverInput::OffResidual(_, l)
                 | ReceiverInput::NaturalKey(_, l)
-                | ReceiverInput::BackgroundKey(_, l) => l.get(),
+                | ReceiverInput::BackgroundKey(_, l)
+                | ReceiverInput::HeadwindGuard(_, l, _) => l.get(),
+                ReceiverInput::Pin(port) => port.layer.get(),
             };
-            for row in &history.rows {
+            for origin in &history.rows {
+                let row = &origin.spans;
                 for (i, span) in row.iter().enumerate() {
                     let earlier_token = i + 1 < row.len() || span.token_ids.len() > 1;
                     groups.extend(
@@ -286,7 +420,7 @@ pub(super) fn compare(
     (physical, deployed): (&CaptureRegistry, &StageReplay),
     bound: f64,
     groups: BTreeSet<usize>,
-    allocation_sha256: &str,
+    (alloc, allocation_sha256): (&RegisterAllocationPlan, &str),
 ) -> Result<StageInterferenceReceipt, V2CompilerError> {
     if reference.histories != deployed.histories {
         return Err(err(
@@ -301,14 +435,22 @@ pub(super) fn compare(
             return Err(err("receiver polarity changed between counterfactuals"));
         }
     }
+    let parameters = super::calibration::Calibration::read(stage, alloc, isolated)?;
+    if parameters != super::calibration::Calibration::read(stage, alloc, physical)? {
+        return Err(err(
+            "physical fit direction, margin readouts or rail changed between interventions",
+        ));
+    }
     let mut hashes = [Sha256::new(), Sha256::new()];
+    for hash in &mut hashes {
+        serde_json::to_writer(hash, &parameters).map_err(|e| err(e.to_string()))?;
+    }
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
-    let baseline = stage.matrices(isolated)?;
-    let deployed_matrices = stage.matrices(physical)?;
+
     for (index, history) in reference.histories.iter().enumerate() {
-        let a = baseline[&history.input];
-        let b = deployed_matrices[&history.input];
+        let a = history.input.matrix(isolated)?;
+        let b = history.input.matrix(physical)?;
         if a.nrows() != b.nrows() || a.hidden_dim() != b.hidden_dim() {
             return Err(err("counterfactual receiver shape mismatch"));
         }

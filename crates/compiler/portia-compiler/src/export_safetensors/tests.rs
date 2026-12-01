@@ -608,29 +608,10 @@ fn clipboard_compiler_preserves_mode_grammar_and_rejects_a_locus_inhibitor() {
     );
 }
 
-#[test]
-fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
-    use std::process::Command;
-    let dir = tempfile::tempdir().unwrap();
-    let hf = |action: &str| {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
-        let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-        assert!(Command::new(python)
-            .arg("-I")
-            .arg(script)
-            .arg(action)
-            .arg(dir.path())
-            .env("CUDA_VISIBLE_DEVICES", "")
-            .env("HF_HUB_OFFLINE", "1")
-            .status()
-            .unwrap()
-            .success());
-    };
-    hf("prepare_pin");
+fn fixture_with_measured_readouts(dir: &Path) -> portia_arch::wire::PinIntentSpec {
     let mut spec = fixture_pin_intent();
     let directions: Vec<Vec<f32>> =
-        serde_json::from_slice(&std::fs::read(dir.path().join("readout.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join("readout.json")).unwrap()).unwrap();
     for (slot, direction) in spec.slots.iter_mut().zip(directions) {
         slot.readout = portia_arch::wire::PinReadout::PhysicalVector { direction };
     }
@@ -638,6 +619,32 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         tokens: BTreeMap::from([("read_b".to_string(), 9)]),
     };
 
+    spec
+}
+
+fn stock_pin(action: &str, dir: &Path) {
+    use std::process::Command;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
+    let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+    assert!(Command::new(python)
+        .arg("-I")
+        .arg(script)
+        .arg(action)
+        .arg(dir)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("HF_HUB_OFFLINE", "1")
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let hf = |op: &str| stock_pin(op, dir.path());
+    hf("prepare_pin");
+    let spec = fixture_with_measured_readouts(dir.path());
     let family = "custom/qwen3.5";
     let base = dir.path().join("base");
     let manifest = WireCartridgeManifestJson {
@@ -896,4 +903,116 @@ fn native_options_preserve_authenticated_replacements_and_host_witnesses_across_
     assert!(down
         .chunks_exact(m + 1)
         .all(|row| row[2] == 0. && row[m] == 5. && row[0] == 0.25));
+}
+
+#[test]
+fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null() {
+    use portia_arch::wire::{
+        DarkReadoutClaim, OmegaDarkFrame, RailConsumerWitness, RailInitPolicy,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    stock_pin("prepare_rail", dir);
+    let frame: OmegaDarkFrame =
+        serde_json::from_slice(&std::fs::read(dir.join("frame.json")).unwrap()).unwrap();
+    let stage = frame.bootstrap_slots(&[0.; 32], 32, 1e-5).unwrap();
+    let rows = |v: &[f32], step: usize| {
+        v.chunks_exact(step)
+            .map(<[f32]>::to_vec)
+            .collect::<Vec<_>>()
+    };
+    let entry = WireSlotEntryJson {
+        slot_lo: 32,
+        slot_hi: 96,
+        w_gate: rows(&stage.gate_rows, 32),
+        w_up: rows(&stage.up_rows, 32),
+        w_down: rows(&stage.down_cols, 64),
+        ..Default::default()
+    };
+    let mut manifest = WireCartridgeManifestJson {
+        model_id: Some("custom/qwen3.5".into()),
+        base_intermediate_size: 32,
+        widened_slots: 64,
+        ..Default::default()
+    };
+    manifest
+        .permanent_static
+        .insert(portia_core::LayerIndex::new(0), vec![entry]);
+    let options = ExportSafetensorsOptions {
+        launch_options: WorkerLaunchOptions {
+            model_family: Some("custom/qwen3.5".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cart = dir.join("cartridge.json");
+    let export = |cart_spec: &WireCartridgeManifestJson, from: &str, to: &str| {
+        std::fs::write(&cart, serde_json::to_vec(cart_spec).unwrap()).unwrap();
+        export_cartridge_to_safetensors_dir_with_receipt(
+            &dir.join(from),
+            &cart,
+            &dir.join(to),
+            &[],
+            true,
+            &options,
+        )
+    };
+    export(&manifest, "base", "producer").unwrap();
+    stock_pin("capture_rail", dir);
+    let original: RailConsumerWitness =
+        serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
+    let mut spec = fixture_with_measured_readouts(dir);
+    spec.layer = portia_core::LayerIndex::new(1);
+    let event = |name: &str, id| portia_arch::wire::PulseDriver::Layer0Lexical {
+        tokens: BTreeMap::from([(name.to_owned(), id)]),
+    };
+    spec.slots[0].latch = event("open_a", 7);
+    spec.slots[1].latch = event("open_b", 8);
+    spec.span_close = event("close", 3);
+    let make = |w: RailConsumerWitness| {
+        let mut s = spec.clone();
+        s.rail_init = RailInitPolicy::CapturedToken0SwiGlu(Box::new(w));
+        WireCartridgeManifestJson {
+            model_id: Some("custom/qwen3.5".into()),
+            base_intermediate_size: 96,
+            pin_intents: vec![s],
+            ..Default::default()
+        }
+    };
+    let mut false_null = original.clone();
+    false_null.frame.claim = DarkReadoutClaim::ExactLinearNull;
+    let err = export(&make(false_null), "producer", "false_null").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("observable at word row"),
+        "{err:#}"
+    );
+    let mut tampered = original.clone();
+    tampered.capture_sha256 = "0".repeat(64);
+    let err = export(&make(tampered), "producer", "tampered").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("capture digest mismatch"),
+        "{err:#}"
+    );
+    for case in ["short", "duplicate", "reversed"] {
+        let mut bad = original.clone();
+        bad.capture_file = format!("{case}.safetensors");
+        bad.capture_sha256 = format!("{:x}", sha2::Sha256::digest(std::fs::read(dir.join(&bad.capture_file)).unwrap()));
+        let err = export(&make(bad),"producer",case).unwrap_err();
+        assert!(format!("{err:#}").contains("guard"),"{err:#}");
+    }
+    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
+    export(&fitted,"producer","semantic").unwrap();
+    let mut foreign=fitted.clone();
+    foreign.compilation.as_mut().unwrap().capture_sha256="a".repeat(64);
+    assert!(export(&foreign,"producer","foreign").is_err());
+    export(&make(original), "producer", "pinned").unwrap();
+    // Compare named and shaped tensors independent of safetensors header layout.
+    let tensor_digest = |dir:&Path| {
+        let bytes=std::fs::read(dir.join("model.safetensors")).unwrap();
+        let table=safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        table.tensors().into_iter().map(|(name,v)|(name,(v.dtype(),v.shape().to_vec(),sha2::Sha256::digest(v.data())))).collect::<BTreeMap<_,_>>()
+    };
+    assert_eq!(tensor_digest(&dir.join("semantic")), tensor_digest(&dir.join("pinned")));
+
+    stock_pin("verify_pin", dir);
 }

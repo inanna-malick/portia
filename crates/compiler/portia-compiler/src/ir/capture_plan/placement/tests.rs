@@ -217,7 +217,7 @@ fn complete_three_turn_window_and_execution_visits_survive_replay() {
                 role: OrganRole::ActuatorTransmission,
                 constraint: band
                     .in_sequence(ConsecutiveStep {
-                        group: NonZeroU64::new(1).unwrap(),
+                        group: ConsecutiveGroupId::sql_recipe(std::num::NonZeroU64::new(1).unwrap()),
                         offset: i,
                         length: 3,
                     })
@@ -268,4 +268,20 @@ proptest! {
         prop_assert_eq!(r.total_score,value);
         prop_assert_eq!(r.leaves.iter().map(|l|l.chosen.layer.get()).collect::<Vec<_>>(),coords.to_vec());
     }
+}
+
+#[test]
+fn separate_fragment_imports_choose_independent_consecutive_turn_windows() {
+    use crate::ir::IrBindings;
+    let topology=RecurrentLoopTopology::feed_forward(5);
+    let group=ConsecutiveGroupId::new_local();
+    let turns=(0..2).map(|offset|{
+        let band=StageBand::new(topology,VisitStepIndex::new(0),VisitStepIndex::new(4)).unwrap()
+            .in_sequence(ConsecutiveStep{group,offset,length:2}).unwrap();
+        wire(&format!("t{offset}"),StagePlacement::ProfileGuided{role:OrganRole::ActuatorTransmission,constraint:band})
+    }).reduce(Circuit::then).unwrap();
+    let left=crate::ir::IrBindings::default().instantiate(&turns).unwrap().scoped("left");
+    let right=IrBindings::default().instantiate(&turns).unwrap().scoped("right");
+    let probes=(left & right).placement_measurement_requests(topology,4,None).unwrap();
+    assert!(probes.feasible.iter().any(|a|a.sites.iter().map(|s|s.layer.get()).collect::<Vec<_>>()==[0,1,3,4]));
 }
