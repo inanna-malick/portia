@@ -112,6 +112,8 @@ impl PrefillSegmentKind {
 pub enum CartridgeBank {
     Base,
     OrientTrunk,
+    /// Qwen Post opening and free thinking through the closing delimiter.
+    ThinkingStance,
     /// Per-mode `<think>` / `PlanBody` thinking cartridge (`"ModePlan:<Mode>"`), swapped out at
     /// `</think>` for [`CartridgeBank::ModePayload`].
     ModePlan(Mode),
@@ -150,6 +152,7 @@ impl CartridgeBank {
         match self {
             Self::Base => "Base",
             Self::OrientTrunk => "OrientTrunk",
+            Self::ThinkingStance => "ThinkingStance",
             Self::ModePlan(Mode::Probe) => "ModePlan:Probe",
             Self::ModePlan(Mode::Read) => "ModePlan:Read",
             Self::ModePlan(Mode::Ask) => "ModePlan:Ask",
@@ -199,7 +202,8 @@ impl CartridgeBank {
         match self {
             Self::Base | Self::PrefillSegment(_) => PenOwner::HarnessPen,
             Self::OrientTrunk => PenOwner::RouterPen,
-            Self::ModePlan(_)
+            Self::ThinkingStance
+            | Self::ModePlan(_)
             | Self::ModePayload(_)
             | Self::ExoRole(_)
             | Self::ExoPlan(_)
@@ -216,7 +220,8 @@ impl CartridgeBank {
             return self;
         }
         match self {
-            Self::ModePlan(_)
+            Self::ThinkingStance
+            | Self::ModePlan(_)
             | Self::ExoRole(_)
             | Self::ExoPlan(_)
             | Self::ExoPayload(_)
@@ -239,7 +244,7 @@ impl CartridgeBank {
             )
         }
         match (self, other) {
-            (Self::Base, Self::Base) | (Self::OrientTrunk, Self::OrientTrunk) => true,
+            (Self::Base, Self::Base) | (Self::OrientTrunk, Self::OrientTrunk) | (Self::ThinkingStance, Self::ThinkingStance) => true,
             (Self::ModePlan(a), Self::ModePlan(b))
             | (Self::ModePayload(a), Self::ModePayload(b)) => mode_eq(a, b),
             (Self::ExoRole(a), Self::ExoRole(b)) => a.const_eq(b),
@@ -253,6 +258,7 @@ impl CartridgeBank {
                     | (PrefillSegmentKind::ToolObs, PrefillSegmentKind::ToolObs)
             ),
             (Self::Base, _)
+            | (Self::ThinkingStance, _)
             | (Self::OrientTrunk, _)
             | (Self::ModePlan(_), _)
             | (Self::ModePayload(_), _)
@@ -269,6 +275,7 @@ impl CartridgeBank {
     pub fn from_wire_key(raw: &str) -> Option<Self> {
         match raw {
             "Base" => return Some(Self::Base),
+            "ThinkingStance" => return Some(Self::ThinkingStance),
             "OrientTrunk" => return Some(Self::OrientTrunk),
             _ => {}
         }
@@ -438,6 +445,8 @@ impl std::str::FromStr for WireBankKey {
 #[serde(try_from = "CartridgeBank", into = "CartridgeBank")]
 pub enum NonBaseCartridgeBank {
     OrientTrunk,
+    /// Qwen Post opening and free thinking through the closing delimiter.
+    ThinkingStance,
     ModePlan(Mode),
     ModePayload(Mode),
     ExoRole(ExoRoleStance),
@@ -452,6 +461,7 @@ impl NonBaseCartridgeBank {
     pub const fn as_cartridge_bank(self) -> CartridgeBank {
         match self {
             Self::OrientTrunk => CartridgeBank::OrientTrunk,
+            Self::ThinkingStance => CartridgeBank::ThinkingStance,
             Self::ModePlan(m) => CartridgeBank::ModePlan(m),
             Self::ModePayload(m) => CartridgeBank::ModePayload(m),
             Self::ExoRole(r) => CartridgeBank::ExoRole(r),
@@ -477,6 +487,7 @@ impl TryFrom<CartridgeBank> for NonBaseCartridgeBank {
                 "CartridgeBank::Base is not a dynamic compilable bank".to_string(),
             )),
             CartridgeBank::OrientTrunk => Ok(Self::OrientTrunk),
+            CartridgeBank::ThinkingStance => Ok(Self::ThinkingStance),
             CartridgeBank::ModePlan(m) => Ok(Self::ModePlan(m)),
             CartridgeBank::ModePayload(m) => Ok(Self::ModePayload(m)),
             CartridgeBank::ExoRole(r) => Ok(Self::ExoRole(r)),
@@ -520,7 +531,7 @@ mod tests {
 
     #[test]
     fn bank_and_mount_decoders_accept_only_their_emitted_keys() {
-        let banks = [CartridgeBank::Base, CartridgeBank::OrientTrunk]
+        let banks = [CartridgeBank::Base, CartridgeBank::ThinkingStance, CartridgeBank::OrientTrunk]
             .into_iter()
             .chain(
                 Mode::ALL

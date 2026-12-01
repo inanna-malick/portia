@@ -80,6 +80,7 @@ fn emit_zero_widen_identity_bundle(
             )
         })?;
     let manifest = WireCartridgeManifestJson {
+        compilation: None,
         placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
@@ -309,6 +310,7 @@ fn emit_widened_or_dynamic_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        compilation: None,
         placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {

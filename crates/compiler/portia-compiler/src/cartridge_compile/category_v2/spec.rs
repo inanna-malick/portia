@@ -245,6 +245,10 @@ impl<'de> Deserialize<'de> for PlanInput {
             #[serde(deserialize_with = "present")]
             lowered_circuit_plan_v2: Option<LoweredCircuitPlan>,
             #[serde(deserialize_with = "present")]
+            fitting: Option<Option<crate::cartridge_compile::gpu_fit::FitProgram>>,
+            #[serde(deserialize_with = "present")]
+            bank_routing: Option<Option<portia_arch::wire::deployment::BankRoutingPlan>>,
+            #[serde(deserialize_with = "present")]
             schema_version: Option<String>,
             #[serde(deserialize_with = "present")]
             placement: Option<CircuitPlacementKind>,
@@ -269,6 +273,8 @@ impl<'de> Deserialize<'de> for PlanInput {
                 ("topology", fields.topology.is_some()),
                 ("domain_spec", fields.domain_spec.is_some()),
                 ("circuit", fields.circuit.is_some()),
+                ("fitting", fields.fitting.is_some()),
+                ("bank_routing", fields.bank_routing.is_some()),
                 ("capture_stages", fields.capture_stages.is_some()),
                 ("sidecar_bindings", fields.sidecar_bindings.is_some()),
             ] {
@@ -279,6 +285,8 @@ impl<'de> Deserialize<'de> for PlanInput {
             Ok(Self::Nested { lowered_circuit_plan_v2 })
         } else {
             Ok(Self::Inline(LoweredCircuitPlan {
+                fitting: fields.fitting.flatten(),
+                bank_routing: fields.bank_routing.flatten(),
                 schema_version: fields.schema_version.ok_or_else(|| D::Error::missing_field("schema_version"))?,
                 placement: fields.placement.ok_or_else(|| D::Error::missing_field("placement"))?,
                 topology: fields.topology.flatten(),
@@ -310,6 +318,8 @@ fn deserialize_token_rows<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileOptions {
+    #[serde(default, skip_serializing_if = "crate::cartridge_compile::gpu_fit::FitEvidence::is_empty")]
+    pub fit_evidence: crate::cartridge_compile::gpu_fit::FitEvidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_study: Option<crate::wire::placement::PlacementIntervention>,
     #[serde(default)]

@@ -587,6 +587,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: recipe.moe_intermediate_size,
@@ -595,6 +596,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         permanent_static: BTreeMap::new(),
         vocab_patches,
         softcapped_swiglu,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
     };
