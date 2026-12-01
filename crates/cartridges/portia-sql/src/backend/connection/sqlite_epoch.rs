@@ -5,6 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::Result;
+use sqlx::Row;
 
 use super::target::DbTarget;
 use crate::backend::{LiveSqlxPool, SqlxMultiDbBackend};
@@ -14,6 +15,19 @@ pub enum SqliteEpochProbe {
     Unsupported,
     Valid(u64),
     ProbeError,
+}
+
+pub(crate) struct SqliteCatalogVersions {
+    pub(crate) data: SqliteEpochProbe,
+    pub(crate) schema: SqliteEpochProbe,
+}
+
+impl SqliteEpochProbe {
+    fn schema_cookie(value: Option<i64>) -> Self {
+        value
+            .and_then(|v| u64::try_from(v).ok().or_else(|| i32::try_from(v).ok().map(|c| u64::from(c.cast_unsigned()))))
+            .map_or(Self::ProbeError, Self::Valid)
+    }
 }
 
 impl SqlxMultiDbBackend {
@@ -33,15 +47,11 @@ impl SqlxMultiDbBackend {
         let LiveSqlxPool::Sqlite(pool) = &self.pool else {
             return SqliteEpochProbe::Unsupported;
         };
-        self.runtime
-            .block_on(sqlx::query_scalar::<_, i64>("PRAGMA main.schema_version").fetch_one(pool))
-            .ok()
-            .and_then(|v| {
-                u64::try_from(v)
-                    .ok()
-                    .or_else(|| i32::try_from(v).ok().map(|c| u64::from(c.cast_unsigned())))
-            })
-            .map_or(SqliteEpochProbe::ProbeError, SqliteEpochProbe::Valid)
+        SqliteEpochProbe::schema_cookie(
+            self.runtime
+                .block_on(sqlx::query_scalar::<_, i64>("PRAGMA main.schema_version").fetch_one(pool))
+                .ok(),
+        )
     }
 
     #[must_use]
@@ -51,6 +61,29 @@ impl SqlxMultiDbBackend {
             return SqliteEpochProbe::ProbeError;
         }
         self.probe_sqlite_epoch("PRAGMA data_version")
+    }
+
+    /// Read both catalog cookies on a single SQLite connection. Direct PRAGMAs
+    /// cannot be shadowed by ordinary tables called pragma_data_version.
+    pub(crate) fn sqlite_catalog_versions(&self) -> SqliteCatalogVersions {
+        use SqliteEpochProbe::{ProbeError, Unsupported, Valid};
+        let LiveSqlxPool::Sqlite(pool) = &self.pool else {
+            return SqliteCatalogVersions { data: Unsupported, schema: Unsupported };
+        };
+        let versions = self.runtime.block_on(
+            sqlx::raw_sql("PRAGMA main.data_version; PRAGMA main.schema_version;").fetch_all(pool),
+        );
+        let Ok(rows) = versions else {
+            return SqliteCatalogVersions { data: ProbeError, schema: ProbeError };
+        };
+        let [data, schema] = rows.as_slice() else {
+            return SqliteCatalogVersions { data: ProbeError, schema: ProbeError };
+        };
+        let data = data.try_get::<i64, _>("data_version").ok()
+            .and_then(|v| u64::try_from(v).ok()).map_or(ProbeError, Valid);
+        #[cfg(test)]
+        let data = if self.fail_data_version_probe { ProbeError } else { data };
+        SqliteCatalogVersions { data, schema: SqliteEpochProbe::schema_cookie(schema.try_get("schema_version").ok()) }
     }
 
     /// Read the 32-bit big-endian SQLite file change counter at header bytes `24..28` when backed

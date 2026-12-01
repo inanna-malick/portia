@@ -1,4 +1,5 @@
 """Numerical stage observations on stock HF blocks using the public stage-forward entry point."""
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import torch
 from safetensors.torch import load_file
 from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
-from mech_interp.circuit_gpu_fitter.stage_forward import _fingerprint, _read_request, measure_stage
+from mech_interp.circuit_gpu_fitter.stage_forward import _fingerprint, _observed_mount, _read_request, measure_stage
 from mech_interp.circuit_gpu_fitter.stage_forward.hooks import capture_receivers
 from worker_common.checkpoint import compute_framed_tokenizer_sha256, compute_rust_parity_checkpoint_config_sha256
 
@@ -55,22 +56,43 @@ class StageForwardTests(unittest.TestCase):
 
     def request(self, installed, executable):
         measured = compute_rust_parity_checkpoint_config_sha256(self.ckpt)
-        return {"schema_version": "portia-stage-forward-v1", "pass": "deployed", "stage_index": 0,
+        routing = {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
+                   "declared_base_passthrough_banks": ["Base", "OrientTrunk", "Prefill:User", "Prefill:Schema",
+                       "Prefill:ToolObs", *[f"ModePayload:{s}" for s in ("Probe","Read","Write","Ask","Result","Abstain")]]}
+        return {"schema_version": "portia-stage-forward-v2", "pass": "deployed", "stage_index": 0,
                 "plan_sha256": "d" * 64, "allocation_sha256": "a" * 64, "checkpoint_config_sha256": measured,
-                "installed_substrate_sha256": installed, "mounted_groups": [0], "executable_sha256": executable,
+                "installed_substrate_sha256": installed,
+                "placement": {"kind": "routed", "bank_routing_plan": routing},
+                "mount": {"kind": "overlay", "groups": [0], "executable_sha256": executable,
+                          "manifest": self.manifest, "realization": {"kind": "runtime"}},
                 "checkpoint": {"revision": "fixture", "compatibility": {"canonical_model_family": "Qwen/Qwen3-0.6B-Base",
                                 "compute_dtype": "bfloat16", "tokenizer_sha256": compute_framed_tokenizer_sha256(self.ckpt),
-                                "checkpoint_config_sha256": measured}}, "manifest": self.manifest,
-                "bank_routing_plan": {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
-                                      "declared_base_passthrough_banks": ["Base", "OrientTrunk", "Prefill:User", "Prefill:Schema", "Prefill:ToolObs",
-                                                                      *[f"ModePayload:{s}" for s in ("Probe","Read","Write","Ask","Result","Abstain")]]},
+                                "checkpoint_config_sha256": measured}},
                 "histories": self.histories, "inputs": self.inputs,
                 "logit_contrasts": [{"tensor": "readout", "promote": [3, 5, 7], "suppress": [4, 6],
                                      "history_indices": [2, 0, 1, 0]}]}
 
-    def assert_observations(self, response):
+    def fingerprint(self, source, manifest, native):
+        # Unit tests replace only the external Rust fingerprint command. The
+        # opt-in integration below authenticates the actual checked slot bytes.
+        self.assertEqual(source, self.ckpt)
+        self.assertIsNone(native)
+        config = hashlib.sha256((source / "config.json").read_bytes()).hexdigest()
+        executable = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest() if manifest is not None else None
+        return {"source_config_sha256": config, "source_substrate_sha256": "b" * 64,
+                "checkpoint_config_sha256": config, "installed_substrate_sha256": "b" * 64,
+                "executable_sha256": executable}
+
+    def assert_mount(self, response, request_path, expected):
+        self.assertEqual(set(response), {"schema_version", "request_sha256", "mount", "histories", "sidecar"})
+        self.assertEqual(response["schema_version"], "portia-stage-forward-result-v2")
+        self.assertEqual(response["request_sha256"], hashlib.sha256(request_path.read_bytes()).hexdigest())
+        self.assertEqual(response["mount"], expected)
+
+    def assert_observations(self, response, *, switched=True):
         projected = json.loads(json.dumps(self.histories))
-        projected[0]["spans"][0]["bank"] = "ThinkingStance"
+        if switched:
+            projected[0]["spans"][0]["bank"] = "ThinkingStance"
         self.assertEqual(response["histories"], projected)
         sidecar = self.root / response["sidecar"]["path"]
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), response["sidecar"]["sha256"])
@@ -89,26 +111,21 @@ class StageForwardTests(unittest.TestCase):
         expected = logits[:, [3, 5, 7]].mean(1) - logits[:, [4, 6]].mean(1)
         torch.testing.assert_close(readout[:, 0], expected[[2, 0, 1, 0]], rtol=0, atol=0)
         # All three end on the same token and bank. Prior mixed-bank KV changes its receiver.
-        self.assertFalse(torch.equal(rows["receiver.1"][0], rows["receiver.1"][1]))
+        self.assertEqual(torch.equal(rows["receiver.1"][0], rows["receiver.1"][1]), not switched)
         self.assertFalse(torch.equal(rows["receiver.1"][1], rows["receiver.1"][2]))
         norm = self.model.model.layers[1].post_attention_layernorm
         torch.testing.assert_close(norm(rows["receiver.1"].bfloat16()).double(), rows["receiver.0"], atol=0, rtol=0)
 
     def test_measured_history_and_bf16_hooks_survive_pinned_local_reload(self):
-        # This unit isolates the Rust subprocess; the opt-in sibling exercises its real binary.
-        def fingerprint(path, cart, native):
-            self.assertIsNone(native)
-            self.assertEqual(cart, self.manifest)
-            return {"checkpoint_config_sha256": hashlib.sha256((path / "config.json").read_bytes()).hexdigest(),
-                    "installed_substrate_sha256": "b" * 64,
-                    "executable_sha256": hashlib.sha256(json.dumps(cart, sort_keys=True).encode()).hexdigest()}
-
-        proof = fingerprint(self.ckpt, self.manifest, None)
+        proof = self.fingerprint(self.ckpt, self.manifest, None)
         req = self.request(proof["installed_substrate_sha256"], proof["executable_sha256"])
         src, dest = self.root / "request.json", self.root / "result.json"
         src.write_text(json.dumps(req))
-        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=fingerprint):
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
             result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+            self.assert_mount(result, src, {"kind": "overlay", "groups": [0],
+                                          "executable_sha256": proof["executable_sha256"],
+                                          "installed_substrate_sha256": proof["installed_substrate_sha256"]})
             self.assert_observations(result)
             before = dest.read_bytes()
             req["histories"][0]["spans"][0]["bank"] = "ThinkingStance"
@@ -125,6 +142,118 @@ class StageForwardTests(unittest.TestCase):
         src.write_text(json.dumps(req))
         with self.assertRaisesRegex(ValueError, "integer"):
             _read_request(src)
+
+    def test_substrate_and_permanent_runtime_rows_keep_their_physical_mounts(self):
+        src, dest = self.root / "request.json", self.root / "result.json"
+        req = self.request("b" * 64, "a" * 64)
+        routed = req["placement"]
+        permanent = {"kind": "permanent_static"}
+        static = deepcopy(self.manifest)
+        static["permanent_static"] = static["banks"].pop("ThinkingStance")
+        proof = self.fingerprint(self.ckpt, static, None)
+        overlay = {**req["mount"], "manifest": static, "executable_sha256": proof["executable_sha256"]}
+        stock = {"kind": "substrate"}
+        cases = [(routed, stock), (permanent, stock), (permanent, overlay)]
+        observations = []
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
+            for placement, mount in cases:
+                with self.subTest(placement=placement["kind"], mount=mount["kind"]):
+                    src.write_text(json.dumps({**req, "mount": mount, "placement": placement}))
+                    result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+                    expected = {"kind": mount["kind"], "installed_substrate_sha256": "b" * 64}
+                    if mount["kind"] == "overlay":
+                        expected.update(groups=mount["groups"], executable_sha256=mount["executable_sha256"])
+                    self.assert_mount(result, src, expected)
+                    self.assert_observations(result, switched=False)
+                    observations.append(load_file(self.root / result["sidecar"]["path"])["receiver.1"])
+        torch.testing.assert_close(observations[0], observations[1], atol=0, rtol=0)
+        self.assertFalse(torch.equal(observations[1], observations[2]))
+
+    def test_rejects_incoherent_mount_or_placement_before_model_load(self):
+        req = self.request("b" * 64, "a" * 64)
+        overlay = req["mount"]
+        src = self.root / "request.json"
+        for replacement in [
+            {"schema_version": "portia-stage-forward-v1"},
+            {"manifest": self.manifest}, {"mounted_groups": [0]}, {"executable_sha256": "a" * 64},
+            {"installed_native_checkpoint": None}, {"bank_routing_plan": None},
+            {"mount": {"kind": "substrate", "executable_sha256": None}},
+            {"mount": {"kind": "substrate", "manifest": self.manifest}},
+            {"mount": {**overlay, "groups": []}},
+            {"mount": {**overlay, "groups": [1, 0]}},
+            {"mount": {**overlay, "groups": [0, 0]}},
+            {"mount": {**overlay, "executable_sha256": None}},
+            {"mount": {**overlay, "manifest": None}},
+            {"mount": {**overlay, "realization": {"kind": "runtime", "path": str(self.ckpt)}}},
+            {"placement": {"kind": "routed"}},
+            {"placement": {"kind": "permanent_static", "bank_routing_plan": req["placement"]["bank_routing_plan"]}},
+        ]:
+            with self.subTest(replacement=replacement):
+                src.write_text(json.dumps({**req, **replacement}))
+                with self.assertRaises(ValueError):
+                    _read_request(src)
+
+    def test_native_overlay_binds_the_installed_checkpoint_before_loading_it(self):
+        # Native instruction semantics are verified by the source-to-export Rust
+        # fingerprint. This test probes the wire discriminator and worker boundary.
+        req = self.request("b" * 64, "a" * 64)
+        src, dest = self.root / "request.json", self.root / "result.json"
+        installed = self.root / "native"
+        installed.mkdir()
+        (installed / "config.json").write_text("{}")
+        port = lambda label, token: {"kind": "layer0_lexical", "tokens": {label: token}}
+        readout = {"kind": "physical_vector", "direction": [1.] + [0.] * 15}
+        slots = [{"id": f"clipboard#local:{i + 1}", "latch": port(f"open{i}", 5 + i),
+                  "discharge": port(f"clear{i}", 7 + i), "read": port("read", 4),
+                  "readout": readout} for i in range(2)]
+        decl = {"layer": 0, "rail_init": "direct_native", "slots": slots, "span_close": port("end", 3)}
+        manifest = {**self.manifest, "pin_intents": [decl]}
+        mount = {**req["mount"], "manifest": manifest, "realization": {
+            "kind": "installed_native", "path": str(installed), "installed_substrate_sha256": "c" * 64,
+        }}
+        for bad in [
+            {**mount, "realization": {"kind": "runtime"}},
+            {**mount, "manifest": self.manifest},
+            {**mount, "realization": {**mount["realization"], "path": "native"}},
+            {**mount, "realization": {**mount["realization"], "installed_substrate_sha256": "short"}},
+        ]:
+            with self.subTest(mount=bad):
+                src.write_text(json.dumps({**req, "mount": bad}))
+                with self.assertRaises(ValueError):
+                    _read_request(src)
+        src.write_text(json.dumps({**req, "mount": mount}))
+        _, _, parsed, _ = _read_request(src)
+        checked = {**self.fingerprint(self.ckpt, manifest, None),
+                   "checkpoint_config_sha256": hashlib.sha256((installed / "config.json").read_bytes()).hexdigest(),
+                   "installed_substrate_sha256": "c" * 64, "executable_sha256": "a" * 64}
+        self.assertEqual(_observed_mount(checked, parsed, req["installed_substrate_sha256"], self.ckpt),
+                         {"kind": "overlay", "groups": [0], "executable_sha256": "a" * 64,
+                          "installed_substrate_sha256": "c" * 64})
+        # A runtime fingerprint proves only the source. Reusing it for this
+        # otherwise well-formed native request must fail before HF model loading.
+        wrong = {**self.fingerprint(self.ckpt, manifest, None), "executable_sha256": "a" * 64}
+        with (mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", return_value=wrong) as measured,
+              mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._load_local_model") as load):
+            with self.assertRaises(ValueError):
+                measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+            measured.assert_called_once_with(self.ckpt, manifest, installed)
+            load.assert_not_called()
+        self.assertFalse(dest.exists())
+
+    def test_changed_live_fingerprint_cannot_publish_observations(self):
+        proof = self.fingerprint(self.ckpt, self.manifest, None)
+        src, dest = self.root / "request.json", self.root / "result.json"
+        req = self.request(proof["source_substrate_sha256"], proof["executable_sha256"])
+        src.write_text(json.dumps(req))
+        dest.write_bytes(b"previous measured response")
+        changed = {**proof, "executable_sha256": "f" * 64}
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint",
+                        side_effect=[proof, changed]) as verify:
+            with self.assertRaisesRegex(ValueError, "mounted stage executable"):
+                measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(dest.read_bytes(), b"previous measured response")
+        self.assertEqual(list(self.root.glob("*.stage.safetensors")), [])
 
     def test_logit_contrast_rejects_invalid_tokens_and_output_keys(self):
         req = self.request("0" * 64, "1" * 64)
@@ -248,10 +377,13 @@ class StageForwardTests(unittest.TestCase):
         src.write_text(json.dumps(self.request(proof["installed_substrate_sha256"], proof["executable_sha256"])))
         subprocess.run([sys.executable, "-m", "mech_interp.circuit_gpu_fitter", "--stage-forward", str(src),
                         "--response", str(dest), "--checkpoint", str(self.ckpt), "--device", "cpu"], check=True)
-        self.assert_observations(json.loads(dest.read_text()))
+        result = json.loads(dest.read_text())
+        self.assert_mount(result, src, {"kind": "overlay", "groups": [0], "executable_sha256": proof["executable_sha256"],
+                                      "installed_substrate_sha256": proof["installed_substrate_sha256"]})
+        self.assert_observations(result)
 
 
-def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False):
+def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import AddedToken, PreTrainedTokenizerFast
@@ -363,60 +495,63 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False)
         vocab_size=248320, hidden_size=hidden, intermediate_size=64, num_hidden_layers=len(layers),
         num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
-        layer_types=layers, dtype="bfloat16", tie_word_embeddings=False,
+        layer_types=layers, dtype="bfloat16", tie_word_embeddings=separable_router,
         eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
     )
     torch.manual_seed(23)
     model = Qwen3_5ForCausalLM(cfg).to(torch.bfloat16).eval()
     markers = [user, "<tool_response>", *observations]
-    with torch.no_grad():
-        for p in model.parameters():
-            p.zero_()
-        emb = model.get_input_embeddings().weight
-        emb[:, 0] = 1.
-        # Different public observations produce distinct V directions. The common mode cursor
-        # reads those cached directions even though its last consumed tokens are identical.
-        for i, marker in enumerate(markers):
-            tokens = {ids[marker][0]}
-            if not marker.startswith(("<", " ")):
-                first = tokenizer.encode(" " + marker, add_special_tokens=False)[0]
-                if tokenizer.decode([first]).strip():
-                    tokens.add(first)
-            for token in tokens:
-                emb[token, 1] = 1.
-                emb[token, i + 2] = 2.
-        attn = model.model.layers[0].self_attn
-        attn.q_norm.weight[7] = 3.
-        attn.k_norm.weight[7] = 3.
-        for q_head in range(4):
-            attn.q_proj.weight[q_head * 16 + 7, 0] = 2.
-        for kv_head in range(2):
-            attn.k_proj.weight[kv_head * 8 + 7, 1] = 2.
-        for i in range(len(markers)):
-            kv_head, column = divmod(i, 8)
-            attn.v_proj.weight[kv_head * 8 + column, i + 2] = 1.
-            attn.o_proj.weight[14 + i, 2 * kv_head * 8 + column] = 1.
-        # The mode cursor's colon reads the preceding thinking-close token via
-        # stock GQA. Only an installed L1 writer can put a value on axis 28.
-        colon, = tokenizer.encode(":", add_special_tokens=False)
-        emb[colon, 26] = 1.
-        emb[ids["</think>"][0], 27] = 1.
-        router_attention = model.model.layers[2].self_attn
-        router_attention.q_proj.weight[7, 26] = 2.
-        router_attention.k_proj.weight[7, 27] = 2.
-        router_attention.q_norm.weight[7] = 3.
-        router_attention.k_norm.weight[7] = 3.
-        router_attention.v_proj.weight[0, 28] = 1.
-        router_attention.o_proj.weight[30, 0] = 1.
-        # Give the stock model a deterministic thinking delimiter, then separate mode reads.
-        model.lm_head.weight[ids["</think>"][0], 0] = 20.
-        newline, = tokenizer.encode("\n", add_special_tokens=False)
-        period, = tokenizer.encode(".", add_special_tokens=False)
-        emb[newline, 31] = 2.
-        model.lm_head.weight[period, 31] = 32.
-        for mode, marker in [(" PROBE]", user), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
-                             (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
-            model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
+    colon, = tokenizer.encode(":", add_special_tokens=False)
+    if separable_router:
+        configure_sql_verb_attention(model, tokenizer, modes)
+    else:
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+            emb = model.get_input_embeddings().weight
+            emb[:, 0] = 1.
+            # Different public observations produce distinct V directions. The common mode cursor
+            # reads those cached directions even though its last consumed tokens are identical.
+            for i, marker in enumerate(markers):
+                tokens = {ids[marker][0]}
+                if not marker.startswith(("<", " ")):
+                    first = tokenizer.encode(" " + marker, add_special_tokens=False)[0]
+                    if tokenizer.decode([first]).strip():
+                        tokens.add(first)
+                for token in tokens:
+                    emb[token, 1] = 1.
+                    emb[token, i + 2] = 2.
+            attn = model.model.layers[0].self_attn
+            attn.q_norm.weight[7] = 3.
+            attn.k_norm.weight[7] = 3.
+            for q_head in range(4):
+                attn.q_proj.weight[q_head * 16 + 7, 0] = 2.
+            for kv_head in range(2):
+                attn.k_proj.weight[kv_head * 8 + 7, 1] = 2.
+            for i in range(len(markers)):
+                kv_head, column = divmod(i, 8)
+                attn.v_proj.weight[kv_head * 8 + column, i + 2] = 1.
+                attn.o_proj.weight[14 + i, 2 * kv_head * 8 + column] = 1.
+            # The mode cursor's colon reads the preceding thinking-close token via
+            # stock GQA. Only an installed L1 writer can put a value on axis 28.
+            emb[colon, 26] = 1.
+            emb[ids["</think>"][0], 27] = 1.
+            router_attention = model.model.layers[2].self_attn
+            router_attention.q_proj.weight[7, 26] = 2.
+            router_attention.k_proj.weight[7, 27] = 2.
+            router_attention.q_norm.weight[7] = 3.
+            router_attention.k_norm.weight[7] = 3.
+            router_attention.v_proj.weight[0, 28] = 1.
+            router_attention.o_proj.weight[30, 0] = 1.
+            # Give the stock model a deterministic thinking delimiter, then separate mode reads.
+            model.lm_head.weight[ids["</think>"][0], 0] = 20.
+            newline, = tokenizer.encode("\n", add_special_tokens=False)
+            period, = tokenizer.encode(".", add_special_tokens=False)
+            emb[newline, 31] = 2.
+            model.lm_head.weight[period, 31] = 32.
+            for mode, marker in [(" PROBE]", user), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
+                                 (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
+                model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
     model.save_pretrained(path)
     record = {
         "family": "Qwen/Qwen3.5-0.8B", "revision": "tiny-stage-fixture",
@@ -430,11 +565,60 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False)
                           "checkpoint_config_sha256": compute_rust_parity_checkpoint_config_sha256(path),
                           "tokenizer_sha256": compute_framed_tokenizer_sha256(path)},
     }
+    if separable_router:
+        record["observation_features"] = {word: 6 + i for i, word in enumerate(("user", "SHOW TABLES", "DESCRIBE", "SELECT"))}
+        del record["stage_transport"]
     (path / "stage_fixture.json").write_text(json.dumps(record, indent=2) + "\n")
     return record
 
 
-def verify_worker_history(checkpoint, cartridge, history_path):
+def configure_sql_verb_attention(model, tokenizer, modes):
+    """Carry ordinary SQL statement vocabulary to the mode cursor in a tied dense BF16 trunk.
+
+    The public SQL statements are consumed before the decision. The six output labels have
+    orthogonal coordinates, all dark on a stock router prefix. No oracle or fitted rows are used.
+    """
+    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+    with torch.no_grad():
+        if model.get_input_embeddings().weight.data_ptr() != model.get_output_embeddings().weight.data_ptr():
+            raise ValueError("positive SQL fixture requires a tied input/output matrix")
+        for parameter in model.parameters():
+            parameter.zero_()
+        emb = model.get_input_embeddings().weight
+        emb[:, 0] = 1
+        colon, = encode(":")
+        emb[colon, 1] = 2
+        # Keep the ordinary SQL terminator and following newline physically distinct
+        # when the same tokenizer supplies the harvested payload spans.
+        for coordinate, spelling in [(20, ";"), (21, "\n")]:
+            token, = encode(spelling)
+            emb[token, coordinate] = 2
+        # GQA's last two head coordinates are outside the rotary subspace. A nonzero
+        # orthogonal key component lets key norm preserve the four lexical priorities.
+        attn = model.model.layers[0].self_attn
+        attn.q_norm.weight[7] = 4
+        attn.k_norm.weight[7] = 4
+        attn.q_proj.weight[7, 1] = 1
+        attn.k_proj.weight[6, 0] = 1
+        for index, (word, priority) in enumerate(zip(
+                ("user", "SHOW TABLES", "DESCRIBE", "SELECT"), (0.25, 0.625, 1.25, 4), strict=True)):
+            for spelling in (word, " " + word):
+                tokens = encode(spelling)
+                if len(tokens) != 1:
+                    raise ValueError(f"fixture tokenizer requires one complete SQL marker: {spelling!r}")
+                emb[tokens[0], 2 + index] = 1
+            attn.k_proj.weight[7, 2 + index] = priority
+            attn.v_proj.weight[index, 2 + index] = 4
+            attn.o_proj.weight[6 + index, index] = 1
+        for index, mode in enumerate(modes):
+            emb[encode(mode)[0], 12 + index] = 1
+        # The ordinary decoder supplies its own closing delimiter on a fresh thought.
+        # SQL mode alternatives still have exactly equal raw stock scores at their cursor.
+        close, = encode("</think>")
+        emb[close, 0] = 6
+
+
+def verify_worker_history(checkpoint, cartridge, history_path, required_bank="ThinkingStance"):
     """Run a supplied physical history through the normal released Qwen bank resolver and KV slot."""
     from qwen_worker.engine import LiveQwen35Engine
     from qwen_worker.protocol import handle_worker_request
@@ -444,8 +628,8 @@ def verify_worker_history(checkpoint, cartridge, history_path):
     engine = LiveQwen35Engine(str(checkpoint), str(cartridge), model_family="Qwen/Qwen3.5-0.8B")
     try:
         release = engine._verified_release
-        if release is None or "ThinkingStance" not in release.steered:
-            raise ValueError("fixture requires a verified steered ThinkingStance")
+        if release is None or required_bank not in release.steered:
+            raise ValueError(f"fixture requires a verified steered {required_bank}")
         expected_ids, expected_banks = [], []
         for i, span in enumerate(history["spans"]):
             requested, tokens = span["requested_bank"], span["token_ids"]
@@ -461,8 +645,8 @@ def verify_worker_history(checkpoint, cartridge, history_path):
             expected_banks.extend([bank] * len(tokens))
         slot = engine._current_slot()
         if (list(slot.session_token_ids) != expected_ids or list(slot.session_token_banks) != expected_banks
-                or "ThinkingStance" not in expected_banks or slot.past_key_values is None):
-            raise ValueError("live KV differs from the registered ThinkingStance history")
+                or required_bank not in expected_banks or slot.past_key_values is None):
+            raise ValueError(f"live KV differs from the registered {required_bank} history")
         return {"world_id": history["world_id"], "verified_bank_release_sha256": release.replay_sha256,
                 "token_ids": list(slot.session_token_ids), "effective_banks": list(slot.session_token_banks)}
     finally:
@@ -470,21 +654,21 @@ def verify_worker_history(checkpoint, cartridge, history_path):
 
 
 @torch.inference_mode()
-def verify_export(checkpoint, exported, history_path, cartridge):
-    """Compare the stock and static ThinkingStance HF exports on one registered positive pivot."""
+def verify_export(checkpoint, exported, history_path, cartridge, bank="ThinkingStance", target_token=None):
+    """Replay a registered stock cursor through the HF export and check the realized slot increment."""
     from transformers import AutoModelForCausalLM
     from worker_common.checkpoint import compute_installed_substrate_sha256
     from mech_interp.sql_organs.operational_replay import replay_token_spans
 
     fixture = json.loads((checkpoint / "stage_fixture.json").read_bytes())
-    layer, axis = fixture["stage_transport"]["write_layer"], fixture["stage_transport"]["write_axis"]
-    bank = "ThinkingStance"
+    coordinate = fixture.get("stage_transport") if bank == "ThinkingStance" else None
+    pivot_token = coordinate["key_token"] if coordinate else fixture["token_ids"]["[MODE:"][-1]
     history = json.loads(history_path.read_bytes())
     spans = history["spans"]
     if (history["role"] != "positive" or not spans or any(s["bank"] != "Base" for s in spans)
             or spans[-1]["requested_bank"] != bank or not spans[-1]["token_ids"]
-            or spans[-1]["token_ids"][-1] != fixture["stage_transport"]["key_token"]):
-        raise ValueError("static HF probe requires the registered stock positive thinking pivot")
+            or spans[-1]["token_ids"][-1] != pivot_token):
+        raise ValueError(f"static HF probe requires the registered stock positive {bank} pivot")
 
     manifest_bytes = cartridge.read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -500,9 +684,15 @@ def verify_export(checkpoint, exported, history_path, cartridge):
             or compute_rust_parity_checkpoint_config_sha256(checkpoint) != receipt["source_compatibility"]["checkpoint_config_sha256"]
             or compute_framed_tokenizer_sha256(checkpoint) != receipt["source_compatibility"]["tokenizer_sha256"]):
         raise ValueError("static HF export provenance differs from the candidate or source")
-    entry, = manifest["banks"][bank][str(layer)]
+    by_layer = manifest["banks"][bank]
+    layer = coordinate["write_layer"] if coordinate else min(map(int, by_layer))
+    entries = [(slice(entry["slot_lo"], entry["slot_hi"]),
+                *(torch.tensor(entry[k], dtype=torch.bfloat16) for k in ("w_gate", "w_up", "w_down")))
+               for entry in by_layer[str(layer)]]
     base = manifest["base_intermediate_size"]
-    gate, up, down = [torch.tensor(entry[k], dtype=torch.bfloat16) for k in ("w_gate", "w_up", "w_down")]
+    modes = sorted({ids[0] for name, ids in fixture["token_ids"].items() if name.startswith(" ") and name.endswith("]")})
+    if not coordinate and target_token not in modes:
+        raise ValueError("expected a registered SQL first-mode token")
 
     def observe(path, installed):
         model, loading = AutoModelForCausalLM.from_pretrained(
@@ -518,33 +708,43 @@ def verify_export(checkpoint, exported, history_path, cartridge):
         if block.mlp.down_proj.in_features != width:
             raise ValueError("static HF model width differs from the allocated candidate")
         if installed:
-            rows = slice(entry["slot_lo"], entry["slot_hi"])
-            torch.testing.assert_close(block.mlp.gate_proj.weight[rows], gate, atol=0, rtol=0)
-            torch.testing.assert_close(block.mlp.up_proj.weight[rows], up, atol=0, rtol=0)
-            torch.testing.assert_close(block.mlp.down_proj.weight[:, rows], down, atol=0, rtol=0)
+            for rows, gate, up, down in entries:
+                torch.testing.assert_close(block.mlp.gate_proj.weight[rows], gate, atol=0, rtol=0)
+                torch.testing.assert_close(block.mlp.up_proj.weight[rows], up, atol=0, rtol=0)
+                torch.testing.assert_close(block.mlp.down_proj.weight[:, rows], down, atol=0, rtol=0)
 
         pivot = {}
         def capture(_mlp, args, output):
             pivot["input"] = args[0][0, -1].clone()
-            pivot["output"] = output[0, -1, axis].item()
+            pivot["output"] = output[0, -1].float()
 
         with block.mlp.register_forward_hook(capture):
             tape = ((i, bank if installed else "Base", span["token_ids"]) for i, span in enumerate(spans))
-            replay_token_spans(model, tape, lambda active: active, lambda *_: None)
+            final = replay_token_spans(model, tape, lambda active: active, lambda *_: None)
+        if target_token is not None:
+            logits = final.logits[0, -1].float()
+            pivot["margin"] = (logits[target_token] - logits[[v for v in modes if v != target_token]].max()).item()
         return pivot
 
     stock, installed = observe(checkpoint, False), observe(exported, True)
     torch.testing.assert_close(installed["input"], stock["input"], atol=0, rtol=0)
     x = stock["input"]
-    expected = (down @ (torch.nn.functional.silu(gate @ x) * (up @ x)))[axis].item()
-    observed = installed["output"] - stock["output"]
-    if not expected > 0 or not observed > 0:
-        raise ValueError(f"expected a positive L{layer} MLP increment on axis {axis}, got {observed}")
-    # The full exported projection rounds once after reducing all native and widened channels.
+    expected_vector = sum((down @ (torch.nn.functional.silu(gate @ x) * (up @ x))).float()
+                          for _, gate, up, down in entries)
+    observed_vector = installed["output"] - stock["output"]
+    axis = coordinate["write_axis"] if coordinate else expected_vector.abs().argmax().item()
+    observed, expected = observed_vector[axis].item(), expected_vector[axis].item()
+    if coordinate:
+        if not expected > 0 or not observed > 0:
+            raise ValueError(f"expected a positive L{layer} MLP increment on axis {axis}, got {observed}")
+    elif not (stock["margin"] == 0 and installed["margin"] > 0 and abs(expected) > 0):
+        raise ValueError(f"SQL mode margin from stock to export: {stock['margin']} to {installed['margin']}")
+    # Stock native MLP is zero. Compare the largest component to avoid a relative test on cancellation.
     torch.testing.assert_close(observed, expected, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=0)
     return {"world_id": history["world_id"], "requested_bank": bank, "layer": layer, "axis": axis,
             "final_token_id": spans[-1]["token_ids"][-1], "token_count": sum(len(s["token_ids"]) for s in spans),
-            "stock": stock["output"], "installed": installed["output"], "delta": observed,
+            "stock": stock["output"][axis].item(), "installed": installed["output"][axis].item(), "delta": observed,
+            "stock_mode_margin": stock.get("margin"), "installed_mode_margin": installed.get("margin"),
             "expected_slot_delta": expected, "normalized_input_equal": True,
             "stock_substrate_sha256": stock_sha, "exported_substrate_sha256": export_sha}
 
@@ -556,23 +756,28 @@ if __name__ == "__main__":
         parser.add_argument("--write-checkpoint", type=Path, required=True)
         parser.add_argument("--tokenizer-snapshot", type=Path)
         parser.add_argument("--clipboard-host", action="store_true")
+        parser.add_argument("--separable-router", action="store_true")
         options = parser.parse_args()
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
-                                              clipboard_host=options.clipboard_host), sort_keys=True))
+                                              clipboard_host=options.clipboard_host, separable_router=options.separable_router), sort_keys=True))
     elif "--verify-export" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
         for flag in ["--verify-export", "--checkpoint", "--history", "--cartridge"]:
             parser.add_argument(flag, type=Path, required=True)
+        parser.add_argument("--bank", default="ThinkingStance")
+        parser.add_argument("--expected-token", type=int)
         options = parser.parse_args()
-        print(json.dumps(verify_export(options.checkpoint, options.verify_export, options.history, options.cartridge)))
+        print(json.dumps(verify_export(options.checkpoint, options.verify_export, options.history, options.cartridge,
+                                       options.bank, options.expected_token)))
     elif "--verify-history" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
         parser.add_argument("--verify-history", type=Path, required=True)
         parser.add_argument("--checkpoint", type=Path, required=True)
         parser.add_argument("--cartridge", type=Path, required=True)
+        parser.add_argument("--bank", default="ThinkingStance")
         options = parser.parse_args()
-        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history)))
+        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history, options.bank)))
     else:
         unittest.main()

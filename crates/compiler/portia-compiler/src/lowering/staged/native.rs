@@ -176,11 +176,41 @@ mod tests {
         let allocation = allocate_neural_registers(&ordinary, 2).unwrap();
         let ordinary_stage = ordinary.capture_plan().unwrap().stages.remove(0);
         let policy = ordinary_stage.receiver_cursors(&allocation).unwrap();
-        assert!(policy[&ReceiverInput::Off(locus.into(), layer)].verify(passive).is_err());
+        assert!(policy[&ReceiverInput::Off(locus.into(), layer)].verify(passive, &allocation).is_err());
         let shared = circuit.and(ordinary);
         let allocation = allocate_neural_registers(&shared, 4).unwrap();
         let stage = shared.capture_plan().unwrap().stages.remove(0);
         assert!(stage.receiver_cursors(&allocation).unwrap_err().to_string().contains("incompatible"));
+    }
+
+    #[test]
+    fn phase_carrier_replay_binds_a_disarmed_control_to_one_slot_across_its_declared_banks() {
+        use crate::ir::HostSpan;
+        use portia_arch::wire::{deployment::recurrent::ShutterRole, DarkReadoutClaim, OmegaDarkFrame};
+        use portia_core::Mode;
+
+        let first = Locus::new();
+        let other = Locus::new();
+        let slot = ClipboardSlotId::new_local();
+        let second_slot = ClipboardSlotId::new_local();
+        let read = CartridgeBank::ModePayload(Mode::Read);
+        let write = CartridgeBank::ModePayload(Mode::Write);
+        let carrier = |locus: Locus, installed_slot, bank| locus.drives(Organ::PhaseCarrier {
+            installed_slot, role: ShutterRole::WriteRead,
+            frame: OmegaDarkFrame { claim: DarkReadoutClaim::CheckedLowLeakage, rail: vec![1., 0.], wires: vec![] },
+            probe_count: 1, amplitude: 1.,
+        }).mounted_on(HostSpan::dynamic_bank(bank));
+        let off = ReceiverInput::Off(first.into(), LayerIndex::new(0));
+        for (second, is_disarmed) in [(slot, false), (second_slot, true)] {
+            let c = carrier(first, slot, read).and(carrier(other, second, write));
+            let alloc = allocate_neural_registers(&c, 4).unwrap();
+            let stage = c.capture_plan().unwrap().stages.remove(0);
+            assert_eq!(stage.receiver_cursors(&alloc).unwrap()[&off].verify(write, &alloc).is_ok(), is_disarmed);
+        }
+        let c = carrier(first, slot, read).and(carrier(first, second_slot, read));
+        let alloc = allocate_neural_registers(&c, 4).unwrap();
+        let stage = c.capture_plan().unwrap().stages.remove(0);
+        assert!(stage.receiver_cursors(&alloc).unwrap_err().to_string().contains("incompatible"));
     }
 
     #[test]

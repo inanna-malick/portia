@@ -7,6 +7,7 @@ use crate::ir::{CaptureStageSpec, KeySpanLocus, TriggerHandle};
 use crate::lowering::tables::CaptureRegistry;
 use crate::numerics::StateMatrix;
 pub use portia_arch::wire::stage_replay::{StageInterferenceReceipt, StageInterferenceReport};
+use portia_arch::ir_id::ClipboardSlotId;
 use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,7 @@ pub enum StagePass {
 /// backend replays the exact cursor histories captured on the isolated intervention.
 #[derive(Debug)]
 pub struct StageCaptureRequest<'a> {
+    pub resident: &'a super::StageResident,
     pub pass: StagePass,
     pub stage: &'a CaptureStageSpec,
     pub allocation: &'a RegisterAllocationPlan,
@@ -65,19 +67,64 @@ pub struct CaptureHistory {
 }
 
 impl CaptureHistory {
-    /// Match the source trajectory across physically different stage projections.
-    pub fn same_requested_cursor(&self, other: &Self) -> bool {
+    fn same_origin(&self, other: &Self) -> bool {
         self.world_id == other.world_id
             && self.pack == other.pack
             && self.fold == other.fold
-            && self.role == other.role
             && self.intervention == other.intervention
+    }
+
+    /// Leaves can classify an identical physical cursor differently for their own supervision.
+    pub(crate) fn same_physical_cursor(&self, other: &Self) -> bool {
+        self.same_origin(other) && self.spans == other.spans
+    }
+
+    /// Match the source trajectory across physically different stage projections.
+    pub fn same_requested_cursor(&self, other: &Self) -> bool {
+        self.same_origin(other) && self.role == other.role
             && self.spans.len() == other.spans.len()
             && self
                 .spans
                 .iter()
                 .zip(&other.spans)
                 .all(|(a, b)| a.requested_bank == b.requested_bank && a.token_ids == b.token_ids)
+    }
+
+    /// A causal shutter arm changes only the bank of the final armed interval.
+    /// Span lengths can differ when the control continues its preceding bank.
+    fn same_shutter_input(&self, disarmed: &Self) -> bool {
+        let Some((active, before)) = self.spans.split_last() else { return false };
+        let Some(control_bank) = disarmed.spans.last().map(|s| s.requested_bank) else { return false };
+        if self.intervention != disarmed.intervention {
+            return false;
+        }
+        let mut control = disarmed.spans.iter().flat_map(|s| {
+            s.token_ids.iter().map(move |&id| (s.requested_bank, s.bank, id))
+        });
+        for span in before {
+            for &id in &span.token_ids {
+                if control.next() != Some((span.requested_bank, span.bank, id)) {
+                    return false;
+                }
+            }
+        }
+        active.token_ids.iter().all(|&id| {
+            control.next().is_some_and(|(bank, _, token)| bank == control_bank && token == id)
+        }) && control.next().is_none()
+    }
+
+    pub(crate) fn verify_requested_banks(
+        &self,
+        routing: &portia_arch::wire::deployment::BankRoutingPlan,
+    ) -> Result<(), V2CompilerError> {
+        for span in &self.spans {
+            if !routing.steered_banks.contains(&span.requested_bank)
+                && !routing.declared_base_passthrough_banks.contains(&span.requested_bank)
+            {
+                return Err(err(format!("requested source bank {} is outside the registered protocol", span.requested_bank)));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_effective_banks(
@@ -144,31 +191,76 @@ pub(super) fn installed_banks(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReceiverCursor {
     Mounted(MountPolicy),
-    DisarmedCarrier { active: CartridgeBank },
+    DisarmedCarrier { slot: ClipboardSlotId, group: usize },
     EarlierKey,
 }
 
 impl ReceiverCursor {
-    pub(super) fn verify(self, requested: CartridgeBank) -> Result<(), V2CompilerError> {
+    pub(super) fn verify(
+        self,
+        requested: CartridgeBank,
+        alloc: &RegisterAllocationPlan,
+    ) -> Result<(), V2CompilerError> {
         match self {
             Self::Mounted(mount) if !mount.co_mounted_with(MountPolicy::DynamicBank(requested)) =>
                 Err(err("wrong receiver bank at the physical cursor")),
-            Self::DisarmedCarrier { active } if requested == active =>
-                Err(err("carrier control ends in its active requested bank")),
+            Self::DisarmedCarrier { slot, .. } if alloc.allocated_wires.iter().any(|leaf| {
+                matches!(leaf.wire.organ(), crate::ir::Organ::PhaseCarrier { installed_slot, .. } if *installed_slot == slot)
+                    && leaf.span.mount == MountPolicy::DynamicBank(requested)
+            }) => Err(err("carrier control ends in an armed requested bank of its register")),
             Self::Mounted(_) | Self::DisarmedCarrier { .. } | Self::EarlierKey => Ok(()),
         }
     }
 }
 
 impl CaptureStageSpec {
+    /// Only a signed disarmed arm with the same physical prefix certifies shutter isolation.
+    /// Background observations remain available without contributing a causal pair.
+    pub(super) fn verify_carrier_controls<'a>(
+        &self,
+        alloc: &RegisterAllocationPlan,
+        mut rows: impl FnMut(ReceiverInput) -> Option<Vec<&'a CaptureHistory>>,
+    ) -> Result<(), V2CompilerError> {
+        for &id in &self.receiver_groups {
+            let g = &alloc.coalesced_groups[id];
+            if !matches!(alloc.allocated_wires[g.member_wire_indices[0]].wire.organ(), crate::ir::Organ::PhaseCarrier { .. }) {
+                continue;
+            }
+            let layer = LayerIndex::new(g.host_mlp_layer);
+            let armed = rows(ReceiverInput::On(g.trigger, layer)).ok_or_else(|| err("missing armed carrier rows"))?;
+            let disarmed = rows(ReceiverInput::Off(g.trigger, layer)).ok_or_else(|| err("missing disarmed carrier rows"))?;
+            let mut cohorts: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
+            for h in armed {
+                if h.role != EvidenceRole::Positive {
+                    return Err(err("armed carrier cursor lacks positive source supervision"));
+                }
+                cohorts.entry((&h.pack, &h.world_id, h.fold)).or_default().0.push(h);
+            }
+            for h in disarmed {
+                match h.role {
+                    EvidenceRole::Negative => cohorts.entry((&h.pack, &h.world_id, h.fold)).or_default().1.push(h),
+                    EvidenceRole::Background => {}
+                    EvidenceRole::Positive => return Err(err("disarmed carrier cursor has positive source supervision")),
+                }
+            }
+            if cohorts.is_empty() || cohorts.values().any(|(on, off)| {
+                on.iter().any(|a| !off.iter().any(|b| a.same_shutter_input(b)))
+                    || off.iter().any(|b| !on.iter().any(|a| a.same_shutter_input(b)))
+            }) {
+                return Err(err("carrier controls require paired BPE prefixes and identical physical history before the shutter switch"));
+            }
+        }
+        Ok(())
+    }
+
     fn visit_receivers(&self, alloc: &RegisterAllocationPlan, mut record: impl FnMut(ReceiverInput, ReceiverCursor)) {
         for &id in &self.receiver_groups {
             let g = &alloc.coalesced_groups[id];
             let layer = LayerIndex::new(g.host_mlp_layer);
             let in_mount = ReceiverCursor::Mounted(g.mount_policy);
             let control = match (&alloc.allocated_wires[g.member_wire_indices[0]].wire.organ, g.mount_policy) {
-                (crate::ir::Organ::PhaseCarrier { .. }, MountPolicy::DynamicBank(active)) =>
-                    ReceiverCursor::DisarmedCarrier { active },
+                (crate::ir::Organ::PhaseCarrier { installed_slot, .. }, MountPolicy::DynamicBank(_)) =>
+                    ReceiverCursor::DisarmedCarrier { slot: *installed_slot, group: id },
                 _ => in_mount,
             };
             let mut triggers = vec![(g.trigger, layer, control)];
@@ -240,7 +332,7 @@ impl CaptureStageSpec {
             }
         });
         if let Some(input) = conflict {
-            return Err(err(format!("shared receiver {input:?} requires incompatible in-bank and disarmed controls")));
+            return Err(err(format!("shared receiver {input:?} requires incompatible physical bank or register controls")));
         }
         Ok(policies)
     }
@@ -426,7 +518,7 @@ impl StageReplay {
                 // Natural key states are read at their own earlier cursor, potentially during a
                 // different prefill bank, before the downstream reader's predecessors have fired.
                 let cursor = cursors[input];
-                cursor.verify(last.requested_bank)?;
+                cursor.verify(last.requested_bank, alloc)?;
                 if cursor == ReceiverCursor::EarlierKey {
                     continue;
                 }
@@ -456,6 +548,7 @@ impl StageReplay {
                 }
             }
         }
+        stage.verify_carrier_controls(alloc, |input| by_input.get(&input).map(|rows| rows.iter().collect()))?;
         Ok(())
     }
 
@@ -509,6 +602,32 @@ impl StageReplay {
     }
 }
 
+/// The fit consumes the BF16 receiver matrices and readouts from this observation.
+pub(super) fn receiver_inputs_digest(
+    stage: &CaptureStageSpec,
+    allocation: &RegisterAllocationPlan,
+    registry: &CaptureRegistry,
+    replay: &StageReplay,
+) -> Result<String, V2CompilerError> {
+    let mut hash = Sha256::new();
+    let parameters = super::calibration::Calibration::read(stage, allocation, registry)?;
+    serde_json::to_writer(&mut hash, &parameters).map_err(|e| err(e.to_string()))?;
+    for (index, observation) in &registry.observed_margins {
+        serde_json::to_writer(&mut hash, &(index, &observation.contrast, observation.logits.len())).map_err(|e|err(e.to_string()))?;
+        for value in &observation.logits {hash.update(value.to_le_bytes());}
+    }
+    for (index, history) in replay.histories.iter().enumerate() {
+        let matrix = history.input.matrix(registry)?;
+        serde_json::to_writer(&mut hash,&(index,matrix.nrows(),matrix.hidden_dim())).map_err(|e| err(e.to_string()))?;
+        for &value in matrix.as_slice() {
+            let rounded = half::bf16::from_f64(value);
+            if !rounded.is_finite() {return Err(err("non-finite BF16 receiver observation"));}
+            hash.update(rounded.to_bits().to_le_bytes());
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub(super) fn compare(
     stage: &CaptureStageSpec,
     (isolated, reference): (&CaptureRegistry, &StageReplay),
@@ -549,10 +668,6 @@ pub(super) fn compare(
             "physical fit direction, margin readouts or rail changed between interventions",
         ));
     }
-    let mut hashes = [Sha256::new(), Sha256::new()];
-    for hash in &mut hashes {
-        serde_json::to_writer(hash, &parameters).map_err(|e| err(e.to_string()))?;
-    }
     if isolated.observed_margins.keys().ne(physical.observed_margins.keys()) {
         return Err(err("counterfactual omitted a native margin observation"));
     }
@@ -567,23 +682,16 @@ pub(super) fn compare(
         for (&native,&treated) in before.logits.iter().zip(&after.logits) {
             if treated<native.min(0.) {return Err(err("mounted intervention regressed the observed native decision margin"));}
         }
-        for (hash,observation) in hashes.iter_mut().zip([before,after]) {
-            serde_json::to_writer(&mut *hash,&(index,&observation.contrast,observation.logits.len())).map_err(|e|err(e.to_string()))?;
-            for value in &observation.logits {hash.update(value.to_le_bytes());}
-        }
+
     }
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
 
-    for (index, history) in reference.histories.iter().enumerate() {
+    for history in &reference.histories {
         let a = history.input.matrix(isolated)?;
         let b = history.input.matrix(physical)?;
         if a.nrows() != b.nrows() || a.hidden_dim() != b.hidden_dim() {
             return Err(err("counterfactual receiver shape mismatch"));
-        }
-        for h in &mut hashes {
-            serde_json::to_writer(&mut *h, &(index, a.nrows(), a.hidden_dim()))
-                .map_err(|e| err(e.to_string()))?;
         }
         for (&left, &right) in a.as_slice().iter().zip(b.as_slice()) {
             let ab = half::bf16::from_f64(left);
@@ -591,8 +699,6 @@ pub(super) fn compare(
             if !ab.is_finite() || !bb.is_finite() {
                 return Err(err("non-finite BF16 receiver observation"));
             }
-            hashes[0].update(ab.to_bits().to_le_bytes());
-            hashes[1].update(bb.to_bits().to_le_bytes());
             let delta = bb.to_f64() - ab.to_f64();
             min_signed = min_signed.min(delta);
             max_signed = max_signed.max(delta);
@@ -614,7 +720,12 @@ pub(super) fn compare(
         .map_err(|e| err(e.to_string()))?;
         Ok::<_, V2CompilerError>(format!("{:x}", hash.finalize()))
     };
-    let [a, b] = hashes;
+    let predecessor_inputs_sha256 = receiver_inputs_digest(stage, alloc, isolated, reference)?;
+    let deployed_inputs_sha256 = if std::ptr::eq(isolated,physical) {
+        predecessor_inputs_sha256.clone()
+    } else {
+        receiver_inputs_digest(stage, alloc, physical, deployed)?
+    };
     Ok(StageInterferenceReceipt {
         stage_index: stage.stage_index,
         receiver_groups: stage.receiver_groups.clone(),
@@ -625,11 +736,40 @@ pub(super) fn compare(
         deployed_executable_sha256: deployed.executable_sha256.clone(),
         predecessor_history_sha256: history_digest(reference)?,
         deployed_history_sha256: history_digest(deployed)?,
-        predecessor_inputs_sha256: format!("{:x}", a.finalize()),
-        deployed_inputs_sha256: format!("{:x}", b.finalize()),
+        predecessor_inputs_sha256,
+        deployed_inputs_sha256,
         min_signed_bf16_input_delta: min_signed,
         max_signed_bf16_input_delta: max_signed,
         max_bf16_input_delta: max_delta,
         receiver_bound: bound,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_carrier_replay_matches_tokens_across_a_coalesced_disarmed_interval() {
+        let base = CartridgeBank::Base;
+        let armed = CartridgeBank::ThinkingStance;
+        let span = |requested_bank, bank, ids: &[u32]| CaptureBankSpan {
+            requested_bank, bank, token_ids: ids.to_vec(),
+        };
+        let history = |role, spans| CaptureHistory {
+            world_id: "one".into(), pack: "shutter".into(), fold: EvidenceFold::Guard,
+            role, spans, intervention: None,
+        };
+        let active = history(EvidenceRole::Positive, vec![
+            span(base, base, &[7, 9]), span(armed, armed, &[5, 4])
+        ]);
+        let mut control = history(EvidenceRole::Negative, vec![span(base, base, &[7, 9, 5, 4])]);
+        assert!(active.same_shutter_input(&control));
+        control.spans[0].token_ids[3] = 6;
+        assert!(!active.same_shutter_input(&control));
+        control.spans = vec![span(base, armed, &[7, 9]), span(CartridgeBank::OrientTrunk, base, &[5, 4])];
+        assert!(!active.same_shutter_input(&control));
+        control.spans[0].bank = base;
+        assert!(active.same_shutter_input(&control));
+    }
 }

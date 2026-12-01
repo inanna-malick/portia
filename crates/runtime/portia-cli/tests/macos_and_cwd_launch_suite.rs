@@ -85,7 +85,7 @@ fn write_snapshot(snapshot: &Path, family: &str, width: usize, layers: usize, in
     std::fs::write(
         snapshot.join("config.json"),
         json!({"_name_or_path": family, "model_type": "qwen3_5","dtype":"bfloat16", "hidden_size": width,
-            "num_hidden_layers": layers, "layer_types": (0..layers).map(|i|if i%4==3 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>(), "intermediate_size": intermediate})
+            "num_attention_heads": 8, "num_key_value_heads": 2, "num_hidden_layers": layers, "layer_types": (0..layers).map(|i|if i%4==3 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>(), "intermediate_size": intermediate})
         .to_string(),
     )
     .unwrap();

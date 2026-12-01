@@ -61,6 +61,7 @@ impl HarvestCapture<'_> {
             sidecar_dir,
             capture_path,
             stop_tokens,
+            ..
         } = *self;
         let use_unperturbed_ref = protect_stock_pass_stems || equation_trigger_cursor;
         let grader = StandardCategoryGrader;

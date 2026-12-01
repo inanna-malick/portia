@@ -2,7 +2,7 @@
 //! choices for magnitude, posting order, nonparticipating identifiers and unit representation.
 mod dag;
 mod evidence;
-pub use evidence::QuantitativeEvidence;
+pub use evidence::{HabitEndpoint, MatchedHabitWorld, QuantitativeEvidence};
 mod render;
 mod seed;
 mod shrinking;
@@ -146,6 +146,16 @@ pub enum ComputationDag {
     Retention,
 }
 impl ComputationDag {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accumulation => "accumulation",
+            Self::TwoBranchDifference => "two_branch_difference",
+            Self::SignedLedger => "signed_ledger",
+            Self::RateScaling => "rate_scaling",
+            Self::EqualLot => "equal_lot",
+            Self::Retention => "retention",
+        }
+    }
     pub const ALL: [Self; 6] = [
         Self::Accumulation,
         Self::TwoBranchDifference,

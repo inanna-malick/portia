@@ -113,9 +113,9 @@ fn sqlite_input_digest(ddl: &str, seed_sql: &str) -> String {
 }
 
 impl CalibrationWorldFingerprint {
-    fn evidence_fold(world: u32) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
+    pub(super) fn evidence_fold(world: u32) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
         use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
-        if world % 2 == 0 { EvidenceFold::Fit } else { EvidenceFold::Guard }
+        if world.is_multiple_of(2) { EvidenceFold::Fit } else { EvidenceFold::Guard }
     }
 
     pub(super) fn fold(&self) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {

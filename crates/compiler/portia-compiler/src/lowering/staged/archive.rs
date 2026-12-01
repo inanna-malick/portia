@@ -485,12 +485,14 @@ impl StageEvidenceArchive {
         base_dir.canonicalize().map_err(|e| invalid(e.to_string()))
     }
 
-    /// Restore the exact measured ancestor pass on the original allocation. The
-    /// fitted executable is independently checked against this digest at publication.
-    pub fn predecessor_registry(
-        &self,circuit:&Circuit,allocation:&RegisterAllocationPlan,group_id:usize,base_dir:&Path,
-        expected_plan_sha256:&str,expected_checkpoint_sha256:&str,
-    )->Result<(CaptureRegistry,CaptureStageSpec,&ArchivedStagePass),V2CompilerError>{
+    /// Reopen one checksummed physical observation on its original allocation. The caller
+    /// checks its recorded executable against the independent mounted candidate during replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_observation(
+        &self, circuit: &Circuit, allocation: &RegisterAllocationPlan, group_id: usize,
+        pass: super::StagePass, base_dir: &Path, expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<(super::StageObservation, CaptureStageSpec, &ArchivedStagePass), V2CompilerError> {
         let dir = self.bound_directory(
             allocation,
             base_dir,
@@ -540,25 +542,31 @@ impl StageEvidenceArchive {
             .iter()
             .find(|s| s.receiver_groups == stage.receiver_groups)
             .ok_or_else(|| invalid("fit source lacks this receiver's measured predecessor pass"))?;
-        if archive.receiver_groups != stage.receiver_groups {
-            return Err(invalid("fit source belongs to alternate receivers"));
+        let arm = match pass {
+            super::StagePass::Predecessors => &archive.predecessor,
+            super::StagePass::Deployed => archive.deployed.as_ref().ok_or_else(|| invalid("missing deployed stage observation"))?,
+        };
+        let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir,pass)?;
+        let deployed;
+        let mounted = match pass {
+            super::StagePass::Predecessors => &stage.predecessor_groups,
+            super::StagePass::Deployed => {
+                deployed = replay.deployed_groups(stage,allocation).into_iter()
+                    .filter(|g| self.retained_groups.as_ref().is_none_or(|retained| retained.contains(g)))
+                    .collect::<BTreeSet<_>>();
+                if deployed == stage.predecessor_groups {
+                    return Err(invalid("unexpected deployed observation with no additional mounted groups"));
+                }
+                &deployed
+            }
+        };
+        if mounted.is_empty() != arm.executable_sha256.is_none()
+            || arm.executable_sha256.as_deref().is_some_and(|s| !is_valid_sha256_hex(s)) {
+            return Err(invalid("stage observation lacks its registered physical executable"));
         }
-        let arm = &archive.predecessor;
-        if stage.predecessor_groups.is_empty() != arm.executable_sha256.is_none()
-            || arm
-                .executable_sha256
-                .as_deref()
-                .is_some_and(|s| !is_valid_sha256_hex(s))
-        {
-            return Err(invalid(
-                "fit source lacks its physical precursor executable",
-            ));
-        }
-        let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir,super::StagePass::Predecessors)?;
         replay.verify(
             arm.executable_sha256.as_deref(),
-            &stage
-                .predecessor_groups
+            &mounted
                 .iter()
                 .filter_map(|&g| match allocation.coalesced_groups[g].mount_policy {
                     portia_core::MountPolicy::DynamicBank(b) => Some(b),
@@ -570,7 +578,7 @@ impl StageEvidenceArchive {
             &plan.stages,
             allocation,
         )?;
-        Ok((registry,stage.clone(),arm))
+        Ok((super::StageObservation { registry, replay }, stage.clone(), arm))
     }
 
     /// Read the same stage's isolated precursor operands used by the final physical interference check.
@@ -584,7 +592,9 @@ impl StageEvidenceArchive {
         expected_plan_sha256: &str,
         expected_checkpoint_sha256: &str,
     ) -> Result<StagedFitRows, V2CompilerError> {
-        let (registry,stage,arm)=self.predecessor_registry(circuit,allocation,group_id,base_dir,expected_plan_sha256,expected_checkpoint_sha256)?;
+        let (observation, stage, arm) = self.stage_observation(circuit, allocation, group_id,
+            super::StagePass::Predecessors, base_dir, expected_plan_sha256, expected_checkpoint_sha256)?;
+        let registry = observation.registry;
         let group = &allocation.coalesced_groups[group_id];
         let trigger = group.trigger;
         let layer = portia_core::LayerIndex::new(group.host_mlp_layer);

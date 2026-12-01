@@ -514,18 +514,106 @@ pub(super) fn overlay(
         stage_replay: Some(archive),
         ..Default::default()
     };
+    // Exercise the online request issuer on the same checkpoint and measured histories.
+    // A host can arm another phase even when that driver's circuit is absent from this overlay.
+    let mut online = evidence.clone();
+    online.physical_histories.tapes = rig.events.iter().map(|e| e.history(false)).collect();
+    online.physical_histories.rows.insert(
+        "read-carrier".into(),
+        (0..rig.events.len()).map(Some).collect(),
+    );
+    let checkpoint = portia_compiler::cartridge_compile::gpu_fit::FitCheckpoint {
+        compatibility: compat.clone(),
+        revision: "installed".into(),
+    };
+    use portia_compiler::lowering::online::{StageMount, StagePlacement, SubstrateMount};
+    let authority = SubstrateMount::read(&installed)?;
+    let issue = |authority: &SubstrateMount, evidence: &FitEvidence| {
+        portia_compiler::lowering::online::StageForwardRequest::new(
+            "phase fixture",
+            &checkpoint,
+            authority,
+            &rig.allocation,
+            &rig.stage,
+            &rig.stage,
+            portia_compiler::lowering::StagePass::Predecessors,
+            StageMount::Substrate {},
+            evidence,
+            StagePlacement::from(plan.bank_routing.as_ref()),
+        )
+        .map(|request| request.histories.len())
+    };
+    ensure!(
+        issue(&authority, &online)? == rig.events.len(),
+        "issued phase check omits physical cursors"
+    );
+    // Reopen a checkpoint whose config also arms ThinkingStance on this slot.
+    // Keep the measured weights and token histories for both rejection cases.
+    let extra_dir = root.join("two-armed-phases");
+    fs::create_dir(&extra_dir)?;
+    for name in stock
+        .files
+        .keys()
+        .filter(|name| name.as_str() != "config.json")
+    {
+        let dest = extra_dir.join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::hard_link(installed.join(name), dest)?;
+    }
+    let mut extra_host = host.clone();
+    extra_host.slots[0]
+        .phase_roles
+        .insert(CartridgeBank::ThinkingStance, ShutterRole::ReadOnly);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(installed.join("config.json"))?)?;
+    config["portia_recurrent_host"] = json!(extra_host);
+    write(&extra_dir.join("config.json"), &config)?;
+    let extra = SubstrateMount::read(&extra_dir)?;
+    online
+        .phase_carriers
+        .get_mut("read-carrier")
+        .unwrap()
+        .rail
+        .baseline = extra.installed().clone();
+    ensure!(
+        issue(&extra, &online)
+            .unwrap_err()
+            .to_string()
+            .contains("armed phase of its installed register"),
+        "online request accepted a negative measured under another armed phase"
+    );
+    let submitted = &mut online
+        .phase_carriers
+        .get_mut("read-carrier")
+        .unwrap()
+        .rail
+        .baseline;
+    submitted.recurrent_host.as_mut().unwrap().slots[0]
+        .phase_roles
+        .remove(&CartridgeBank::ThinkingStance);
+    ensure!(
+        submitted.sha256 == extra.sha256(),
+        "fixture lost its original checkpoint digest"
+    );
+    ensure!(
+        issue(&extra, &online)
+            .unwrap_err()
+            .to_string()
+            .contains("baseline differs from the physically loaded checkpoint"),
+        "online request accepted a substituted role map with the stock digest"
+    );
     let input = root.join("routed.json");
     write(
         &input,
         &json!({"lowered_circuit_plan_v2":plan,"fit_evidence":evidence,"checkpoint_revision":"installed","base_intermediate_size":stock.base_intermediate_size,"widened_slots":64,"activations_safetensors":"overlay_predecessor.safetensors"}),
     )?;
     let out = root.join("released.json");
-    let compile = |existing: Option<&Path>| -> Result<Output> {
+    let compile = |existing: Option<&Path>, input: &Path, out: &Path| -> Result<Output> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_portia-cli"));
         cmd.args(["compile", "--input-json"])
-            .arg(&input)
+            .arg(input)
             .arg("--out-json")
-            .arg(&out)
+            .arg(out)
             .args([
                 "--compilation-mode",
                 "wind-tunnel-rapid",
@@ -540,7 +628,7 @@ pub(super) fn overlay(
         }
         Ok(cmd.output()?)
     };
-    let wrong = compile(Some(original))?;
+    let wrong = compile(Some(original), &input, &out)?;
     ensure!(
         !wrong.status.success()
             && !out.exists()
@@ -549,7 +637,7 @@ pub(super) fn overlay(
         "{}",
         String::from_utf8_lossy(&wrong.stderr)
     );
-    success(compile(None)?)?;
+    success(compile(None, &input, &out)?)?;
     let published = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(&out)?)?;
     let prior = published
         .compilation
@@ -606,7 +694,94 @@ pub(super) fn overlay(
         InstalledSubstrate::read(&retained)? == stock,
         "retained native checkpoint differs"
     );
-    success(compile(Some(&retained))?)?;
+    // Re-open the same accepted stock archive through ordinary CLI ingress.
+    // Change one custody coordinate at a time and keep every measured tensor byte.
+    let original_input: serde_json::Value = serde_json::from_slice(&fs::read(&input)?)?;
+    let invalid_input = root.join("crossed-control.json");
+    let invalid_output = root.join("crossed-control-out.json");
+    let reject = |forged: serde_json::Value, why: &str| -> Result<()> {
+        write(&invalid_input, &forged)?;
+        let result = compile(Some(&retained), &invalid_input, &invalid_output)?;
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        ensure!(
+            !result.status.success() && !invalid_output.exists() && diagnostic.contains(why),
+            "expected {why}, got {diagnostic}"
+        );
+        Ok(())
+    };
+    for (field, why) in [
+        ("requested_bank", "armed requested bank"),
+        ("bank", "worker observed"),
+    ] {
+        let mut forged = original_input.clone();
+        let histories = forged["fit_evidence"]["stage_replay"]["histories"]
+            .as_array_mut()
+            .unwrap();
+        let history = histories
+            .iter_mut()
+            .find(|h| h["role"] == "negative")
+            .unwrap();
+        history["spans"].as_array_mut().unwrap().last_mut().unwrap()[field] = json!(phase);
+        reject(forged, why)?;
+    }
+    let mut unreachable = original_input.clone();
+    let histories = unreachable["fit_evidence"]["stage_replay"]["histories"]
+        .as_array_mut()
+        .unwrap();
+    let negative = histories
+        .iter_mut()
+        .find(|h| h["role"] == "negative")
+        .unwrap();
+    negative["spans"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["requested_bank"] = json!(CartridgeBank::ModePlan(Mode::Read));
+    reject(unreachable, "outside the registered protocol")?;
+
+    for change_token in [true, false] {
+        let mut forged = original_input.clone();
+        let histories = forged["fit_evidence"]["stage_replay"]["histories"]
+            .as_array_mut()
+            .unwrap();
+        let negative = histories
+            .iter_mut()
+            .find(|h| h["role"] == "negative")
+            .unwrap();
+        let spans = negative["spans"].as_array_mut().unwrap();
+        if change_token {
+            *spans.last_mut().unwrap()["token_ids"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap() = json!(22);
+        } else {
+            spans[0]["requested_bank"] = json!(CartridgeBank::OrientTrunk);
+        }
+        reject(forged, "paired BPE prefixes")?;
+    }
+    let mut missing = original_input.clone();
+    let rows = missing["fit_evidence"]["stages"]["read-carrier"]
+        .as_array_mut()
+        .unwrap();
+    let world = rows[0]["world_id"].clone();
+    rows.retain(|r| r["world_id"] != world);
+    reject(
+        missing,
+        "physical carrier operands differ from the registered source cursors",
+    )?;
+
+    let mut crossed = original_input;
+    let witness_guard =
+        &mut crossed["fit_evidence"]["phase_carriers"]["read-carrier"]["rail"]["guard"];
+    *witness_guard = json!(RailGuard::DisarmInstalledReadout {
+        slot: host.protected_siblings[0].id
+    });
+    reject(
+        crossed,
+        "carrier guard excludes a different native register",
+    )?;
+    success(compile(Some(&retained), &input, &out)?)?;
     let resumed = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(out)?)?;
     ensure!(
         resumed.bank_release == published.bank_release

@@ -236,7 +236,7 @@ impl LiveSqlSessionDriver {
         let initial_cache = CachedCatalogMetadata {
             db_version: 0,
             schema_version: backend.sqlite_schema_version(),
-            schemas: initial_schemas,
+            schemas: initial_schemas.into(),
         };
         Ok(Self {
             backend,

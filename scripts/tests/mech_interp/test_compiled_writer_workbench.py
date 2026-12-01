@@ -578,25 +578,30 @@ def signed_mode_fixture(checkpoint, output, prepare):
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
     literals = [" ABSTAIN]", " WRITE]"]
     decoder = ModeReader(tokenizer)
+    relay_literals = literals + [label + "\n" for label in literals]
     ids = [tokenizer.encode(literal, add_special_tokens=False)[0] for literal in literals]
     direction = model.lm_head.weight[ids[0]].float() - model.lm_head.weight[ids[1]].float()
     captures, residuals, results = [], [], []
     def observe(_, inputs, activation):
         captures.append(activation[0, -1].to(torch.float64))
         residuals.append(inputs[0][0, -1].to(torch.float64))
-    for symbol in ["X", "Y"]:
-        token, = tokenizer.encode(symbol, add_special_tokens=False)
-        with model.model.layers[0].post_attention_layernorm.register_forward_hook(observe):
-            forward = model(input_ids=torch.tensor([[token]]), use_cache=True, logits_to_keep=1)
-        logits = forward.logits[0, -1].float()
-        labels = [
-            decoder.complete(model, forward.past_key_values, logits, literals, alternative)["mode"]
-            for alternative in (False, True)
-        ]
-        results.append({"labels": labels, "abstain_minus_write": (logits[ids[0]] - logits[ids[1]]).item()})
+    for cohort in range(2 if prepare else 1):
+        # The second cohort measures fresh forwards with the same inputs. Its rows are
+        # numerically identical but occupy independently observed physical source addresses.
+        for symbol in ["X", "Y"]:
+            token, = tokenizer.encode(symbol, add_special_tokens=False)
+            with model.model.layers[0].post_attention_layernorm.register_forward_hook(observe):
+                forward = model(input_ids=torch.tensor([[token]]), use_cache=True, logits_to_keep=1)
+            if cohort == 0:
+                logits = forward.logits[0, -1].float()
+                labels = [
+                    decoder.complete(model, forward.past_key_values, logits, relay_literals, alternative)["mode"]
+                    for alternative in (False, True)
+                ]
+                results.append({"labels": labels, "abstain_minus_write": (logits[ids[0]] - logits[ids[1]]).item()})
     if prepare:
-        if len(captures) != 2:
-            raise ValueError("stock label spans must contain exactly one completed mode token")
+        for rows in (captures, residuals):
+            torch.testing.assert_close(torch.stack(rows[:2]), torch.stack(rows[2:]), atol=0, rtol=0)
         save_file({"activations.0": torch.stack(captures), "residuals.0": torch.stack(residuals)},
                   str(output.parent / "capture.safetensors"))
     output.write_text(json.dumps({"direction": direction.tolist(), "results": results}))

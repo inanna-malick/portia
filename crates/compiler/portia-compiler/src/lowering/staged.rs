@@ -9,30 +9,35 @@ use crate::ir::regalloc::{
 };
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
-pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
+pub use archive::{
+    ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive, StagedFitRow,
+    StagedFitRows, StagedNativeRow,
+};
 mod calibration;
 mod deflation;
 pub use deflation::{RecordedDeflation, DeflationBasis, SiblingForward};
 mod native;
 pub mod online;
-pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};
+pub use native::{HeadwindGuard, PinCaptureHook, PinCapturePort, PinReceiver};
 mod replay;
+mod traversal;
 mod verify;
+use crate::ir::CaptureStageSpec;
 use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
 use crate::lowering::tables::{CaptureRegistry, CompiledCircuit, ModelGeometryTables};
 use crate::lowering::{
     assemble_compiled_circuit, compile_groups_parallel, verify_group_triggers_linked,
 };
-use crate::wire::layer::LayerMap;
-use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
-use portia_core::{LayerIndex, MountPolicy, WireBankKey};
-pub use replay::{
-    CaptureBankSpan, CaptureHistory, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
-    StageInterferenceReport, StagePass, StageReplay,
-};
-use std::collections::{BTreeMap, BTreeSet};
-pub use verify::{project_stage_manifest, verify_stage_interference, CapturedStageInputs};
+use crate::wire::WireCartridgeManifestJson;
 use portia_arch::ir_id::EpistemicBusId;
+pub use replay::{
+    CaptureBankSpan, CaptureHistory, InputHistories, ReceiverInput, StageCaptureRequest,
+    StageInterferenceReceipt, StageInterferenceReport, StagePass, StageReplay,
+};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+pub use traversal::{StageDriver, StageObservation, StageResident, StageTraversal};
+pub use verify::{project_stage_manifest, verify_stage_interference, CapturedStageInputs};
 
 pub(crate) type PrebuiltBusMap = BTreeMap<
     EpistemicBusId,
@@ -51,7 +56,11 @@ pub(crate) fn prebuild_bus_codebooks(
 ) -> Result<PrebuiltBusMap, V2CompilerError> {
     let mut buses: BTreeMap<EpistemicBusId, (EpistemicBus, BTreeSet<EpistemicAxis>, usize)> =
         BTreeMap::new();
-    for w in plan.allocated_wires.iter().filter(|w|selected.is_none_or(|ids|ids.contains(&w.coalesce_group_id))) {
+    for w in plan
+        .allocated_wires
+        .iter()
+        .filter(|w| selected.is_none_or(|ids| ids.contains(&w.coalesce_group_id)))
+    {
         match w.wire.organ() {
             Organ::EpistemicStamp { bus, axis, .. } => {
                 let entry = buses
@@ -70,7 +79,8 @@ pub(crate) fn prebuild_bus_codebooks(
             | Organ::DeltaNetControl { .. }
             | Organ::DampHeadwind { .. }
             | Organ::PinIntent { .. }
-            | Organ::PhaseCarrier { .. } | Organ::MarginAssist { .. }
+            | Organ::PhaseCarrier { .. }
+            | Organ::MarginAssist { .. }
             | Organ::ReflexGateClamp { .. } => {}
         }
     }
@@ -126,93 +136,14 @@ pub(crate) fn prebuild_bus_codebooks(
     Ok(out)
 }
 
-fn build_partial_stage_manifest<'a>(
-    artifact: impl Fn(usize) -> Option<&'a CompiledGroupArtifact>,
-    groups: &BTreeSet<usize>,
-    symbols: &crate::ir::IrDocument,
-    geom: &ModelGeometryTables,
-) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
-    if groups.is_empty() {
-        return Ok(None);
-    }
-    let arts = groups
-        .iter()
-        .map(|id| {
-            artifact(*id).ok_or_else(|| {
-                V2CompilerError::WireIntegrity(format!("group {id} has not been compiled"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut gram = BTreeMap::new();
-    let mut banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>> = BTreeMap::new();
-    let mut permanent_static: LayerMap<Vec<WireSlotEntryJson>> = BTreeMap::new();
-    for art in &arts {
-        for (mode, g) in &art.mode_grammar_entries {
-            if gram.insert(*mode, g.clone()).is_some_and(|prev| prev != *g) {
-                return Err(V2CompilerError::WireIntegrity(format!(
-                    "conflicting grammar for {mode:?} in staged mount"
-                )));
-            }
-        }
-        let Some(ref entry) = art.entry else {
-            continue;
-        };
-        let lk = LayerIndex::new(art.host_mlp_layer);
-        match art.mount_policy {
-            MountPolicy::PermanentStatic => {
-                permanent_static.entry(lk).or_default().push(entry.clone());
-            }
-            MountPolicy::DynamicBank(bank) => {
-                banks
-                    .entry(WireBankKey(bank))
-                    .or_default()
-                    .entry(lk)
-                    .or_default()
-                    .push(entry.clone());
-            }
-        }
-    }
-    Ok(Some(WireCartridgeManifestJson {
-        header: Some(WireCartridgeHeader {
-            model_family: geom.model_id.clone(),
-            checkpoint_revision: None,
-            capture_sha256: None,
-        }),
-        model_id: Some(geom.model_id.clone()),
-        checkpoint_compatibility: None,
-        provenance_record: None,
-        compilation: None,
-        placement_study: None,
-        placement_profile: None,
-        base_intermediate_size: geom.base_intermediate_size,
-        widened_slots: geom.widened_slot_capacity,
-        native_slot_replacements: arts
-            .iter()
-            .filter_map(|a| a.native_replacement.clone())
-            .collect(),
-        pin_intents: arts.iter().filter_map(|a| a.pin_intent.clone())
-            .map(|pin| symbols.published_clipboard(pin)).collect::<Result<_, _>>()?,
-        banks,
-        permanent_static,
-        vocab_patches: Vec::new(),
-        softcapped_swiglu: None,
-        mode_grammars: gram,
-        bank_release: None,
-        bisimulation_receipt: None,
-    }))
-}
-
 pub(super) fn verify_compiled_placement(
     receipt: &crate::ir::PlacementProfileReceipt,
     plan: &RegisterAllocationPlan,
-    artifacts: &BTreeMap<usize, CompiledGroupArtifact>,
-    geom: &ModelGeometryTables,
+    manifest: &WireCartridgeManifestJson,
 ) -> Result<(), V2CompilerError> {
     crate::ir::placement::verify_selected_allocation(receipt, plan)?;
-    let symbols = crate::ir::IrDocument::from_allocation(plan);
     for g in &plan.coalesced_groups {
-        let partial =
-            build_partial_stage_manifest(|id| artifacts.get(&id), &g.predecessor_groups, &symbols, geom)?;
+        let partial = project_stage_manifest(manifest, plan, &g.predecessor_groups)?;
         let sha = partial
             .as_ref()
             .map(|p| p.physical_executable_sha256())
@@ -268,155 +199,53 @@ where
     let (physical, receipt) =
         circuit.physical_for_compile(measurements, geom.widened_slot_capacity, Some(&kv_groups))?;
     let circuit = physical.as_ref();
-    let cap_plan = circuit.capture_plan()?;
-    let reg_plan = allocate_neural_registers_with_kv_groups(
+    let allocation = allocate_neural_registers_with_kv_groups(
         circuit,
         geom.widened_slot_capacity,
         Some(&kv_groups),
     )?;
-    let bus_meta = prebuild_bus_codebooks(&reg_plan,None, geom)?;
-    let codebooks_only: BTreeMap<EpistemicBusId, PrebuiltBusCodebook> = bus_meta
+    let buses = prebuild_bus_codebooks(&allocation, None, geom)?;
+    let codebooks = buses
         .iter()
         .map(|(&id, (_, pre, _, _))| (id, pre.clone()))
         .collect();
-
-    let allocation_sha256 = reg_plan.physical_sha256()?;
-    let symbols = crate::ir::IrDocument::from_allocation(&reg_plan);
-    let mut artifacts = BTreeMap::new();
-    let mut inputs = Vec::new();
-    let mut group_stage = BTreeMap::new();
-    for stage in &cap_plan.stages {
-        let mut partial =
-            build_partial_stage_manifest(|id| artifacts.get(&id), &stage.predecessor_groups, &symbols, geom)?;
-        if let Some(p) = &mut partial {
-            p.placement_profile = receipt.clone();
-        }
-        let sha = partial
-            .as_ref()
-            .map(|p| p.physical_executable_sha256())
-            .transpose()?;
-        if let Some(p) = &receipt {
-            for &gid in &stage.receiver_groups {
-                for &leaf in &reg_plan.coalesced_groups[gid].member_wire_indices {
-                    p.verify_upstream(&cap_plan.candidates[leaf].rule, sha.as_deref())
-                        .map_err(V2CompilerError::WireIntegrity)?;
-                }
-            }
-        }
-        let mut registry = CaptureRegistry::new();
-        let mut replay = capture_stage(
-            &StageCaptureRequest {
-                pass: StagePass::Predecessors,
-                stage,
-                allocation: &reg_plan,
-                mounted_groups: &stage.predecessor_groups,
-                replay_histories: None,
-            },
-            partial.as_ref(),
-            &mut registry,
-        )?;
-        replay.verify(
-            sha.as_deref(),
-            &replay::installed_banks(partial.as_ref()),
-            stage,
-            &registry,
-            &cap_plan.stages,
-            &reg_plan,
-        )?;
-        let groups: Vec<&AllocatedCoalescedGroup> = stage
-            .receiver_groups
-            .iter()
-            .map(|&id| &reg_plan.coalesced_groups[id])
-            .collect();
-        verify_group_triggers_linked(&groups, &reg_plan.allocated_wires, &registry)?;
-        let compiled = compile_groups_parallel(
-            &groups,
-            &reg_plan.allocated_wires,
-            &registry,
-            geom,
-            &codebooks_only,
-            false,
-        )?;
-        for (g, art) in groups.into_iter().zip(compiled) {
-            artifacts.insert(g.group_id, art);
-            group_stage.insert(g.group_id, stage.stage_index);
-        }
-        inputs.push((replay, registry));
-    }
-    let mut checks = Vec::new();
-    for (stage, (reference, isolated)) in cap_plan.stages.iter().zip(&inputs) {
-        let groups = reference.deployed_groups(stage, &reg_plan);
-        let bound = stage
-            .receiver_groups
-            .iter()
-            .flat_map(|&id| &reg_plan.coalesced_groups[id].member_wire_indices)
-            .map(|&i| f64::from(reg_plan.allocated_wires[i].wire.receiver_input_bound))
-            .fold(f64::INFINITY, f64::min);
-        let check = if groups == stage.predecessor_groups {
-            replay::compare(
-                stage,
-                (isolated, reference),
-                (isolated, reference),
-                bound,
-                groups,
-                (&reg_plan, &allocation_sha256),
-            )?
-        } else {
-            let partial = build_partial_stage_manifest(|id| artifacts.get(&id), &groups, &symbols, geom)?;
-            let sha = partial
-                .as_ref()
-                .map(|p| p.physical_executable_sha256())
-                .transpose()?;
-            let mut physical = CaptureRegistry::new();
-            let mut observed = capture_stage(
-                &StageCaptureRequest {
-                    pass: StagePass::Deployed,
-                    stage,
-                    allocation: &reg_plan,
-                    mounted_groups: &groups,
-                    replay_histories: Some(&reference.histories),
-                },
-                partial.as_ref(),
-                &mut physical,
-            )?;
-            observed.verify(
-                sha.as_deref(),
-                &replay::installed_banks(partial.as_ref()),
-                stage,
-                &physical,
-                &cap_plan.stages,
-                &reg_plan,
-            )?;
-            replay::compare(
-                stage,
-                (isolated, reference),
-                (&physical, &observed),
-                bound,
-                groups,
-                (&reg_plan, &allocation_sha256),
-            )?
-        };
-        checks.push(check);
-    }
-    if !(0..reg_plan.coalesced_groups.len()).all(|id| artifacts.contains_key(&id)) {
-        return Err(V2CompilerError::WireIntegrity("missing compiled stage group".into()));
-    }
-    let mut result = assemble_compiled_circuit(
-        reg_plan,
+    let symbols = crate::ir::IrDocument::from_allocation(&allocation);
+    let empty = super::native_group_manifest(std::iter::empty(), &symbols, geom)?;
+    let traversal = StageTraversal::new(
+        circuit,
+        &allocation,
+        (0..allocation.coalesced_groups.len()).collect(),
+        empty,
+        receipt.as_ref(),
+        StageResident::Stock,
+    )?;
+    let mut driver = NativeStageDriver {
+        callback: &mut capture_stage,
+        geom,
+        allocation: &allocation,
+        symbols,
+        codebooks,
+        artifacts: Default::default(),
+        captures: Default::default(),
+        group_stage: Default::default(),
+    };
+    let (candidate, report) = traversal.execute(&mut driver)?;
+    let NativeStageDriver {
         artifacts,
-        bus_meta,
-        |id, t, l| inputs[group_stage[&id]].1.resolve(t, l),
+        captures,
+        group_stage,
+        ..
+    } = driver;
+    let mut result = assemble_compiled_circuit(
+        allocation,
+        artifacts,
+        buses,
+        |id, trigger, layer| captures[&group_stage[&id]].resolve(trigger, layer),
         geom,
         crate::wire::DEFAULT_SWIGLU_LEAK_CEILING,
         receipt,
+        Some(candidate),
     )?;
-    let report = StageInterferenceReport {
-        allocated_groups: cap_plan.coalesced_slot_groups,
-        omitted_groups: Default::default(),
-        executable_sha256: result.manifest.physical_executable_sha256()?,
-        allocation_sha256,
-        stages: checks,
-    };
     report
         .verify(
             &result.manifest.physical_executable_sha256()?,
@@ -425,4 +254,91 @@ where
         .map_err(V2CompilerError::WireIntegrity)?;
     result.stage_interference = Some(report);
     Ok(result)
+}
+
+struct NativeStageDriver<'a, F> {
+    callback: &'a mut F,
+    geom: &'a ModelGeometryTables,
+    allocation: &'a RegisterAllocationPlan,
+    symbols: crate::ir::IrDocument,
+    codebooks: BTreeMap<EpistemicBusId, PrebuiltBusCodebook>,
+    artifacts: BTreeMap<usize, CompiledGroupArtifact>,
+    captures: BTreeMap<usize, CaptureRegistry>,
+    group_stage: BTreeMap<usize, usize>,
+}
+
+impl<F> StageDriver for NativeStageDriver<'_, F>
+where
+    F: FnMut(
+        &StageCaptureRequest<'_>,
+        Option<&WireCartridgeManifestJson>,
+        &mut CaptureRegistry,
+    ) -> Result<StageReplay, V2CompilerError>,
+{
+    type Error = V2CompilerError;
+    fn capture(
+        &mut self,
+        request: &StageCaptureRequest<'_>,
+        projection: Option<&WireCartridgeManifestJson>,
+        _: Option<&CaptureRegistry>,
+    ) -> Result<StageObservation, Self::Error> {
+        let mut registry = CaptureRegistry::new();
+        let replay = (self.callback)(request, projection, &mut registry)?;
+        Ok(StageObservation { registry, replay })
+    }
+    fn retain(
+        &mut self,
+        stage: &CaptureStageSpec,
+        pass: StagePass,
+        observation: StageObservation,
+    ) -> Result<(), Self::Error> {
+        if pass == StagePass::Predecessors {
+            self.captures
+                .insert(stage.stage_index, observation.registry);
+            self.group_stage.extend(
+                stage
+                    .receiver_groups
+                    .iter()
+                    .map(|&id| (id, stage.stage_index)),
+            );
+        }
+        Ok(())
+    }
+    fn baseline(&self, stage: &CaptureStageSpec) -> Result<Cow<'_, CaptureRegistry>, Self::Error> {
+        self.captures
+            .get(&stage.stage_index)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| V2CompilerError::WireIntegrity("missing isolated native capture".into()))
+    }
+    fn fit(
+        &mut self,
+        _: &[usize],
+        ids: &BTreeSet<usize>,
+        _: Option<&WireCartridgeManifestJson>,
+    ) -> Result<WireCartridgeManifestJson, Self::Error> {
+        let mut batch = BTreeMap::new();
+        let mut by_stage: BTreeMap<usize, Vec<&AllocatedCoalescedGroup>> = BTreeMap::new();
+        for &id in ids {
+            by_stage
+                .entry(self.group_stage[&id])
+                .or_default()
+                .push(&self.allocation.coalesced_groups[id]);
+        }
+        for (stage, groups) in by_stage {
+            let registry = &self.captures[&stage];
+            verify_group_triggers_linked(&groups, &self.allocation.allocated_wires, registry)?;
+            let compiled = compile_groups_parallel(
+                &groups,
+                &self.allocation.allocated_wires,
+                registry,
+                self.geom,
+                &self.codebooks,
+                false,
+            )?;
+            batch.extend(groups.into_iter().map(|g| g.group_id).zip(compiled));
+        }
+        let result = super::native_group_manifest(batch.values(), &self.symbols, self.geom)?;
+        self.artifacts.extend(batch);
+        Ok(result)
+    }
 }

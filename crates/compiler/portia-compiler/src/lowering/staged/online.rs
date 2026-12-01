@@ -4,6 +4,9 @@
 pub mod relational;
 #[path = "online/margin.rs"]
 pub mod margin;
+#[path = "online/mount.rs"]
+mod mount;
+pub use mount::{ObservedMount, StageMount, StagePlacement, SubstrateMount};
 use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
 use crate::cartridge_compile::gpu_fit::{
     EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
@@ -14,10 +17,7 @@ use crate::wire::WireCartridgeManifestJson;
 use portia_arch::wire::deployment::BankRoutingPlan;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
 
 /// Bind calibration against rows and cursor histories observed at the same physical hooks.
 pub type StageCalibrationBinder<'a> = dyn FnMut(
@@ -40,28 +40,18 @@ pub struct ForwardOperand {
     pub hook: StageForwardHook,
     pub history_indices: Vec<usize>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstalledNativeStage {
-    pub path: PathBuf,
-    pub installed_substrate_sha256: String,
-    pub executable_sha256: String,
-}
 #[derive(Debug, Serialize)]
 pub struct StageForwardRequest<'a> {
     pub schema_version: &'static str,
     pub plan_sha256: &'a str,
     pub checkpoint_config_sha256: &'a str,
     pub checkpoint: &'a FitCheckpoint,
-    pub installed_substrate_sha256: &'a str,
+    pub installed_substrate_sha256: &'a SubstrateMount,
     pub allocation_sha256: String,
     pub stage_index: usize,
     pub pass: StagePass,
-    pub mounted_groups: &'a BTreeSet<usize>,
-    pub executable_sha256: Option<String>,
-    pub bank_routing_plan: Option<&'a BankRoutingPlan>,
-    pub manifest: Option<&'a WireCartridgeManifestJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub installed_native_checkpoint: Option<InstalledNativeStage>,
+    pub mount: StageMount<&'a WireCartridgeManifestJson>,
+    pub placement: StagePlacement<&'a BankRoutingPlan>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub deflation_bases: BTreeMap<String, PathBuf>,
     pub histories: Vec<CaptureHistory>,
@@ -74,14 +64,44 @@ pub struct StageForwardRequest<'a> {
 pub struct StageForwardResponse {
     pub schema_version: String,
     pub request_sha256: String,
-    pub installed_substrate_sha256: String,
-    pub executable_sha256: Option<String>,
+    pub mount: ObservedMount,
     pub histories: Vec<CaptureHistory>,
     pub sidecar: TensorFile,
 }
 
 fn bad(s: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(s.into())
+}
+
+impl super::replay::ReceiverCursor {
+    /// The installed host can authorize other drivers outside this projected circuit.
+    fn installed_carrier_slot<'a>(
+        self,
+        alloc: &RegisterAllocationPlan,
+        evidence: &FitEvidence,
+        installed: &'a portia_arch::wire::deployment::InstalledSubstrate,
+    ) -> Result<Option<&'a portia_arch::wire::deployment::recurrent::RecurrentHostSlot>, V2CompilerError> {
+        let Self::DisarmedCarrier { group, slot } = self else {
+            return Ok(None);
+        };
+        let leaf = &alloc.allocated_wires[alloc.coalesced_groups[group].member_wire_indices[0]];
+        let measured = evidence.phase_carriers.get(&leaf.label).or_else(|| {
+            let name = leaf.wire.leaf_name.as_ref()?;
+            if alloc.allocated_wires.iter().any(|w| w.label != leaf.label && w.wire.leaf_name.as_ref() == Some(name)) {
+                return None;
+            }
+            evidence.phase_carriers.get(name)
+        }).ok_or_else(|| bad("carrier control lacks the installed register measurement"))?;
+        if !measured.rail.guard.admits(Some(slot)) {
+            return Err(bad("carrier guard excludes a different native register"));
+        }
+        if &measured.rail.baseline != installed {
+            return Err(bad("carrier baseline differs from the physically loaded checkpoint"));
+        }
+        let host = installed.recurrent_host.as_ref()
+            .ok_or_else(|| bad("carrier control lacks its installed recurrent host"))?;
+        alloc.phase_carrier_host_slot(group, host).map(Some)
+    }
 }
 
 impl ReceiverInput {
@@ -109,41 +129,22 @@ impl<'a> StageForwardRequest<'a> {
     pub fn new(
         plan_sha256: &'a str,
         checkpoint: &'a FitCheckpoint,
-        installed_substrate_sha256: &'a str,
+        installed_substrate_sha256: &'a SubstrateMount,
         alloc: &RegisterAllocationPlan,
         stage: &CaptureStageSpec,
         original_stage: &CaptureStageSpec,
         pass: StagePass,
-        mounted_groups: &'a BTreeSet<usize>,
-        manifest: Option<&'a WireCartridgeManifestJson>,
+        mount: StageMount<&'a WireCartridgeManifestJson>,
         evidence: &FitEvidence,
-        bank_routing_plan: Option<&'a BankRoutingPlan>,
+        placement: StagePlacement<&'a BankRoutingPlan>,
     ) -> Result<Self, V2CompilerError> {
-        if manifest.is_some() == mounted_groups.is_empty() {
-            return Err(bad(
-                "projected stage mount does not match its registered groups",
-            ));
-        }
-        let banks = super::replay::installed_banks(manifest);
-        if let Some(routing) = bank_routing_plan {
-            routing.validate()?;
-            if !banks.is_subset(&routing.steered_banks) {
-                return Err(bad(
-                    "physical stage mounts a bank outside the registered routing",
-                ));
-            }
-        } else if !banks.is_empty() {
-            return Err(bad(
-                "dynamic stage requires its explicit bank routing policy",
-            ));
-        }
         let source = &evidence.physical_histories;
         let order = stage.receiver_inputs(alloc);
         let cursors = stage.receiver_cursors(alloc)?;
         let mut histories = Vec::new();
         let mut lookup = BTreeMap::new();
         let mut inputs = Vec::new();
-        for (i, key) in order.into_iter().enumerate() {
+        for (i, key) in order.iter().copied().enumerate() {
             let rows = original_stage
                 .registered_rows(key, stage, alloc, evidence)?
                 .ok_or_else(|| bad(format!("missing registered physical inputs for {key:?}")))?;
@@ -154,6 +155,8 @@ impl<'a> StageForwardRequest<'a> {
                 )));
             }
             let mut ids = Vec::new();
+            let cursor = cursors[&key];
+            let carrier_slot = cursor.installed_carrier_slot(alloc, evidence, installed_substrate_sha256.installed())?;
             for row in rows {
                 let origin = source
                     .tapes
@@ -161,18 +164,9 @@ impl<'a> StageForwardRequest<'a> {
                     .ok_or_else(|| bad("online source references absent tape"))?;
                 origin.verify_effective_banks(&BTreeSet::new())?;
                 let last = origin.spans.last().ok_or_else(|| bad("source history lacks its final cursor"))?;
-                cursors[&key].verify(last.requested_bank)?;
-                if bank_routing_plan.is_some_and(|r| {
-                    origin.spans.iter().any(|s| {
-                        !r.steered_banks.contains(&s.requested_bank)
-                            && !r
-                                .declared_base_passthrough_banks
-                                .contains(&s.requested_bank)
-                    })
-                }) {
-                    return Err(bad(
-                        "requested source bank is outside the registered protocol",
-                    ));
+                cursor.verify(last.requested_bank, alloc)?;
+                if carrier_slot.is_some_and(|slot| slot.phase_roles.contains_key(&last.requested_bank)) {
+                    return Err(bad("carrier control uses an armed phase of its installed register"));
                 }
                 let local = *lookup.entry(row).or_insert_with(|| {
                     let x = histories.len();
@@ -189,8 +183,13 @@ impl<'a> StageForwardRequest<'a> {
                 history_indices: ids,
             });
         }
+        stage.verify_carrier_controls(alloc, |key| {
+            let index = order.iter().position(|k| *k == key)?;
+            Some(inputs[index].history_indices.iter().map(|&i| &histories[i]).collect())
+        })?;
+        placement.verify(&mount, &histories)?;
         Ok(Self {
-            schema_version: "portia-stage-forward-v1",
+            schema_version: "portia-stage-forward-v2",
             plan_sha256,
             checkpoint_config_sha256: checkpoint.compatibility.checkpoint_config_sha256(),
             checkpoint,
@@ -198,13 +197,8 @@ impl<'a> StageForwardRequest<'a> {
             allocation_sha256: alloc.physical_sha256()?,
             stage_index: stage.stage_index,
             pass,
-            mounted_groups,
-            executable_sha256: manifest
-                .map(|m| m.physical_executable_sha256())
-                .transpose()?,
-            manifest,
-            bank_routing_plan,
-            installed_native_checkpoint: None,
+            mount,
+            placement,
             deflation_bases: BTreeMap::new(),
             histories,
             logit_contrasts:margin::requests(stage,alloc,&inputs,evidence)?,
@@ -435,15 +429,9 @@ impl StageForwardRequest<'_> {
     /// Validate receipt identity, actual mounted phases, ordered cursors, tensor names and shapes.
     pub fn verify_observation(&self,response:&StageForwardResponse,request_sha256:&str,directory:&std::path::Path)
         -> Result<(crate::ir::SidecarBindingReceipt,crate::ir::lowered_plan::SidecarRowMatrices),V2CompilerError> {
-        let installed = self
-            .installed_native_checkpoint
-            .as_ref()
-            .map(|c| c.installed_substrate_sha256.as_str())
-            .unwrap_or(self.installed_substrate_sha256);
-        if response.schema_version != "portia-stage-forward-result-v1"
+        if response.schema_version != "portia-stage-forward-result-v2"
             || response.request_sha256 != request_sha256
-            || response.installed_substrate_sha256 != installed
-            || response.executable_sha256 != self.executable_sha256
+            || !self.mount.observed(self.installed_substrate_sha256.sha256(), &response.mount)
             || response.histories.len() != self.histories.len()
             || !self
                 .histories
@@ -453,7 +441,7 @@ impl StageForwardRequest<'_> {
         {
             return Err(bad("stage forward used a different request, physical checkpoint, mounted executable or token/bank history"));
         }
-        let installed_banks = super::replay::installed_banks(self.manifest);
+        let installed_banks = super::replay::installed_banks(self.mount.manifest());
         for observed in &response.histories {
             observed.verify_effective_banks(&installed_banks)?;
         }
@@ -502,7 +490,7 @@ impl StageForwardRequest<'_> {
             .get(self.stage_index)
             .ok_or_else(|| bad("unknown stage forward receiver"))?;
         let (sidecar,tensors)=self.verify_observation(&response,request_sha256,directory)?;
-        let installed_banks=super::replay::installed_banks(self.manifest);
+        let installed_banks=super::replay::installed_banks(self.mount.manifest());
         let canonical = stage.receiver_inputs(allocation);
         if self.inputs.len() != canonical.len() {
             return Err(bad("stage request omits a receiver"));
@@ -535,7 +523,7 @@ impl StageForwardRequest<'_> {
         let arm = ArchivedStagePass {
             observed_margins:self.logit_contrasts.iter().map(|p|(p.leaf,p.contrast.clone())).collect(),
             relational: Default::default(),
-            executable_sha256: self.executable_sha256.clone(),
+            executable_sha256: self.mount.executable_sha256().map(str::to_owned),
             sidecar,
             inputs,
             margin_calibration: Default::default(),
@@ -543,7 +531,7 @@ impl StageForwardRequest<'_> {
         let (registry, mut replay) =
             arm.registry_from_tensors(stage, allocation, &response.histories, tensors, Some(bind), self.pass)?;
         replay.verify(
-            self.executable_sha256.as_deref(),
+            self.mount.executable_sha256(),
             &installed_banks,
             stage,
             &registry,
@@ -569,6 +557,7 @@ pub struct OnlineLayout {
     pub circuit: crate::ir::Circuit,
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
+    pub placement_profile: Option<crate::ir::PlacementProfileReceipt>,
     pub bank_routing: Option<BankRoutingPlan>,
     pub program: crate::cartridge_compile::gpu_fit::FitProgram,
     pub checkpoint: FitCheckpoint,
@@ -601,8 +590,8 @@ impl OnlineLayout {
             .ok_or_else(|| bad("physical forward requires the declared circuit"))?;
         let (circuit, profile) = authored.physical_for_compile(placement, capacity, None)?;
         let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, capacity)?;
-        if let Some(p) = profile {
-            crate::ir::placement::verify_selected_allocation(&p, &allocation)?;
+        if let Some(p) = &profile {
+            crate::ir::placement::verify_selected_allocation(p, &allocation)?;
         }
         let checkpoint = FitCheckpoint {
             compatibility: topo.compatibility.clone(),
@@ -612,6 +601,7 @@ impl OnlineLayout {
             circuit: circuit.into_owned(),
             allocation,
             evidence: evidence.clone(),
+            placement_profile: profile,
             bank_routing: plan.bank_routing.clone(),
             program: plan
                 .fitting

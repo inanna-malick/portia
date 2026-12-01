@@ -1315,6 +1315,30 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                 .unwrap(),
             *report
         );
+        // Drive the ordinary native compiler again, now solely from reopened physical
+        // observations. The callback obtains the stored receipt, independently of the
+        // mount proposed by the live traversal.
+        let replay_archive = |source: &StageEvidenceArchive| {
+            compile_circuit_staged(&circuit, &gs, |request, _, registry| {
+                let group = *request.stage.receiver_groups.first().unwrap();
+                let (observed, stage, _) = source.stage_observation(
+                    &circuit, &alloc, group, request.pass, tmp.path(), &plan_sha, &checkpoint_sha,
+                )?;
+                assert_eq!(&stage.receiver_groups, &request.stage.receiver_groups);
+                *registry = observed.registry;
+                Ok(observed.replay)
+            })
+        };
+        let replayed = replay_archive(&reopened).unwrap();
+        assert_eq!(replayed.manifest.physical_executable_sha256().unwrap(), out.manifest.physical_executable_sha256().unwrap());
+        assert_eq!(replayed.stage_interference.as_ref(), Some(report));
+        let mut changed = reopened.clone();
+        let deployed = changed.stages.iter_mut().find_map(|s| s.deployed.as_mut()).unwrap();
+        deployed.executable_sha256 = Some("e".repeat(64));
+        assert!(replay_archive(&changed).err().unwrap().to_string().contains("different staged executable"));
+        let mut changed = reopened.clone();
+        changed.stages[0].predecessor.sidecar.raw_safetensors_sha256 = "f".repeat(64);
+        assert!(replay_archive(&changed).is_err());
         let read_fit = |a: &StageEvidenceArchive| a.predecessor_fit_rows(&circuit, &alloc, id["orient_exit"], tmp.path(), &plan_sha, &checkpoint_sha);
         let root_group = *schedule.stages[0].receiver_groups.first().unwrap();
         let mut prefix = reopened.clone();
