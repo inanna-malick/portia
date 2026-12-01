@@ -22,7 +22,7 @@ use crate::solvers::swiglu::ternary::compile_coupled_ternary_pair;
 use crate::wire::WireSlotEntryJson;
 use portia_core::LayerIndex;
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 const LIE_EXACT_CANCELLATION_TOL: f64 = 1e-12;
 
@@ -146,7 +146,7 @@ pub(crate) fn compile_coalesced_group(
     all_wires: &[AllocatedWireLeaf],
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
-    bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+    bus_codebooks: &BTreeMap<EpistemicBusId, PrebuiltBusCodebook>,
     build_concolic_lenses: bool,
 ) -> Result<CompiledGroupArtifact, V2CompilerError> {
     let host_layer = LayerIndex::new(group.host_mlp_layer);
@@ -174,6 +174,7 @@ pub(crate) fn compile_coalesced_group(
         crate::ir::Organ::MarginAssist {
             angle, target_dir, ..
         } => {
+            let target_dir = registry.target_direction(&first.label, host_layer, target_dir, d)?;
             let evidence = registry
                 .margin_assists
                 .get(&(group.trigger, host_layer))
@@ -225,6 +226,7 @@ pub(crate) fn compile_coalesced_group(
             ..
         } => {
             use crate::solvers::mlp::headwind::{fit_damping, DampingFit};
+            let wrong_minus_right = registry.target_direction(&first.label,host_layer,wrong_minus_right,d)?;
             let passed =
                 registry.resolve(crate::ir::TriggerHandle::Locus(*passed_twin), host_layer)?;
             if cap.stage_provenance != passed.stage_provenance {

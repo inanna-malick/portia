@@ -49,7 +49,7 @@ with open(sys.argv[1], 'w') as log:
         ))
         .unwrap();
         let outcome = worker.generate_turn_streaming_with_grammar(
-            budget,
+            portia_runtime::TurnDecodePolicy::with_equal_limits(budget),
             &portia_core::LegalModeSet::all(),
             |_| {},
         );
@@ -161,7 +161,7 @@ fn session_cycle_keeps_commits_and_records_unexecuted_duplicate() {
             .flat_map(|(mode, sql)| {
                 [
                     serde_json::json!([
-                        mode.qwen35_first_token_id(),
+                        100,
                         format!(" {}", mode.as_str())
                     ]),
                     serde_json::json!([60, "]"]),

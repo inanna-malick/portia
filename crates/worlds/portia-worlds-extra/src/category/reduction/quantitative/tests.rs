@@ -18,6 +18,7 @@ fn example(
         language,
         dag,
         framing,
+        skin: NarrativeSkin::Ledger,
         extreme: false,
         debit_first: false,
         distractor: false,
@@ -212,17 +213,19 @@ fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() 
     ] {
         for &domain in Domain::inventory(partition).unwrap() {
             for dag in ComputationDag::ALL {
-                let baseline = example(partition, domain, Language::En, dag, Framing::Report);
+                let mut baseline = example(partition, domain, Language::En, dag, Framing::Report);
+                baseline.distractor = true;
                 let (CategoryWorldSpec::Reduction(base), base_prompt) =
                     baseline.instantiate().unwrap()
                 else {
                     unreachable!()
                 };
                 for language in Language::ALL {
-                    for framing in Framing::ALL {
+                    for (framing, skin) in Framing::ALL.into_iter().flat_map(|framing| NarrativeSkin::ALL.map(|skin| (framing, skin))) {
                         let localized = QuantitativeSeed {
                             language,
                             framing,
+                            skin,
                             ..baseline.clone()
                         };
                         let (CategoryWorldSpec::Reduction(world), prompt) =
@@ -230,11 +233,13 @@ fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() 
                         else {
                             unreachable!()
                         };
+                        assert_eq!(world.entities, base.entities);
+                        assert_eq!(QuantitativeSeed::from_tape(&localized.to_tape().unwrap()).unwrap(), localized);
                         assert_eq!(world.certificate, base.certificate);
                         assert_eq!(world.premise_dag, base.premise_dag);
                         assert_eq!(
                             prompt.user_prompt == base_prompt.user_prompt,
-                            language == Language::En && framing == Framing::Report
+                            language == Language::En && framing == Framing::Report && skin == NarrativeSkin::Ledger
                         );
                     }
                 }
@@ -307,4 +312,29 @@ fn shrink_and_projection_keep_replayable_native_evidence() {
         .epistemic_reading()
         .habits
         .contains(&CognitiveHabit::IsolateDistractors));
+}
+
+#[test]
+fn target_boundary_requires_the_authored_grade_flip_after_nuisance_removal() {
+    use portia_core::domain::epistemic::BoundaryGrade;
+    use QuantitativeTwinFamily::{RelevantDistractor, UnitScale};
+    let mut seed = example(CategoryPartition::CalibrationFit, Domain::WarehouseAndFreight,
+        Language::De, ComputationDag::RateScaling, Framing::Question);
+    seed.extreme = true;
+    seed.distractor = true;
+    seed.scaled = true;
+    let mine = |family, fails: fn(&QuantitativeSeed) -> bool| {
+        QuantitativeFamilyBoundary::new(family).mine(seed.clone(), |s| {
+            Ok::<_, ()>(if fails(s) { BoundaryGrade::Fail(s.clone()) } else { BoundaryGrade::Pass(s.clone()) })
+        }, |fail, pass| fail != pass).unwrap()
+    };
+    let edge = mine(UnitScale, |s| s.scaled).unwrap();
+    assert_eq!(edge.flipped_axis, UnitScale);
+    assert!(!edge.fail.seed.extreme && !edge.fail.seed.distractor && edge.fail.seed.scaled);
+    assert!(!edge.pass.seed.scaled);
+    assert!(mine(UnitScale, |s| s.distractor).is_none());
+    assert!(mine(UnitScale, |s| s.scaled && s.extreme).is_none());
+    let distractor = mine(RelevantDistractor, |s| s.distractor).unwrap();
+    assert!(distractor.fail.seed.distractor && !distractor.pass.seed.distractor);
+    assert!(distractor.fail.seed.scaled && !distractor.fail.seed.extreme);
 }

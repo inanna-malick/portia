@@ -7,8 +7,8 @@ use crate::discovery::epistemic::ops::IntoEpistemicProjection;
 use crate::discovery::gqa_bus::{EpistemicAxis, EpistemicProjection};
 use crate::error::V2CompilerError;
 use crate::ir::gqa::{GqaWindow, NonEmptyHeads};
-use crate::ir::handles::{mint_nonzero_id, short_file, TriggerHandle};
-use crate::ir::handles::symbol_table::{intern_or_mint_bus_id, record_bus_id_in_scope};
+use crate::ir::handles::{short_file, TriggerHandle};
+use portia_arch::ir_id::{EpistemicBusId, IrScope};
 use crate::ir::organ::Organ;
 use crate::ir::{Circuit, WireLeaf};
 use crate::numerics::sod::ChordalAngleRad;
@@ -39,7 +39,7 @@ impl Sign {
 
 #[derive(Serialize, Deserialize)]
 struct RawEpistemicBus {
-    key: String,
+    key: EpistemicBusId,
     window: GqaWindow,
     symbolic_copy_heads: NonEmptyHeads,
 }
@@ -48,7 +48,7 @@ struct RawEpistemicBus {
 /// leaves across banks, scopes, and `.inhibits(...)` trees without breaking distributive laws.
 #[derive(Clone)]
 pub struct EpistemicBus {
-    id: NonZeroU64,
+    pub(crate) id: EpistemicBusId,
     window: GqaWindow,
     symbolic_copy_heads: NonEmptyHeads,
     origin_file: &'static str,
@@ -61,7 +61,7 @@ impl EpistemicBus {
     pub fn new(window: GqaWindow, symbolic_copy_heads: NonEmptyHeads) -> Self {
         let loc = Location::caller();
         Self {
-            id: mint_nonzero_id(),
+            id: EpistemicBusId::new_local(),
             window,
             symbolic_copy_heads,
             origin_file: loc.file(),
@@ -72,23 +72,21 @@ impl EpistemicBus {
     /// Construct a call-to-call deterministic [`EpistemicBus`] for pure recipe elaboration and
     /// compact wire plan reconstruction (`origin_line == 0`).
     #[must_use]
-    pub const fn deterministic_bus(
+    pub fn deterministic_bus(
         id: NonZeroU64,
         window: GqaWindow,
         symbolic_copy_heads: NonEmptyHeads,
     ) -> Self {
-        Self {
-            id,
-            window,
-            symbolic_copy_heads,
-            origin_file: "<recipe>",
-            origin_line: 0,
-        }
+        Self::in_scope(IrScope::recipe("portia.sql.scale.v1"), id, window, symbolic_copy_heads)
+    }
+
+    pub const fn in_scope(scope: IrScope, symbol: NonZeroU64, window: GqaWindow, symbolic_copy_heads: NonEmptyHeads) -> Self {
+        Self { id: EpistemicBusId::recipe(scope, symbol), window, symbolic_copy_heads, origin_file: "<recipe>", origin_line: 0 }
     }
 
     #[inline]
     #[must_use]
-    pub const fn id(&self) -> NonZeroU64 {
+    pub const fn id(&self) -> EpistemicBusId {
         self.id
     }
 
@@ -205,7 +203,7 @@ impl fmt::Display for EpistemicBus {
         if self.origin_line == 0 {
             write!(
                 f,
-                "bus#{}@L{}->L{}",
+                "{}@L{}->L{}",
                 self.id,
                 self.window.upstream_mlp(),
                 self.window.target_gqa()
@@ -213,7 +211,7 @@ impl fmt::Display for EpistemicBus {
         } else {
             write!(
                 f,
-                "bus#{}@{}:{}",
+                "{}@{}:{}",
                 self.id,
                 short_file(self.origin_file),
                 self.origin_line
@@ -230,10 +228,8 @@ impl fmt::Debug for EpistemicBus {
 
 impl Serialize for EpistemicBus {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let key = format!("bus#{}", self.id);
-        record_bus_id_in_scope(&key, self.id);
         RawEpistemicBus {
-            key,
+            key: self.id,
             window: self.window,
             symbolic_copy_heads: self.symbolic_copy_heads.clone(),
         }
@@ -245,7 +241,7 @@ impl<'de> Deserialize<'de> for EpistemicBus {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawEpistemicBus::deserialize(deserializer)?;
         Ok(Self {
-            id: intern_or_mint_bus_id(&raw.key),
+            id: raw.key,
             window: raw.window,
             symbolic_copy_heads: raw.symbolic_copy_heads,
             origin_file: "<wire>",

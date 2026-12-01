@@ -68,6 +68,17 @@ pub struct EmittedTensorTargetReceipt {
     pub edit_kind: String,
 }
 
+/// Installed DeltaNet location of an obligation. Both head indices are absolute
+/// within the widened layer. The address selects a key coordinate in that head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardSlotPlacement {
+    pub id: portia_arch::ir_id::ClipboardSlotId,
+    pub layer: portia_core::LayerIndex,
+    pub key_head: usize,
+    pub value_head: usize,
+    pub address: usize,
+}
+
 /// Deterministic cryptographic & structural receipt persisted inside `<out_dir>/portia_export_receipt.json`
 /// before open-FD verification and atomic no-clobber directory publication (`R2-16`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +95,8 @@ pub struct ExportSafetensorsReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate: Option<portia_arch::wire::deployment::InstalledSubstrate>,
     pub physical_targets: Vec<EmittedTensorTargetReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipboard_slots: Vec<ClipboardSlotPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen3_fim_rows_sha256_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -87,6 +87,7 @@ pub fn export_zero_widen_checkpoint_with_family(
     }
     write_exported_model_provenance(staged.stage_dir(), &prov, widened_slots.get(), &[])?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        clipboard_slots: Vec::new(),
         placement_custody: None,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: "zero_widen_identity".to_string(),
@@ -370,6 +371,7 @@ pub(super) fn export_inkling_3d_cartridge(
 
     write_exported_model_provenance(staged.stage_dir(), prov, added_experts, &emitted_banks)?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        clipboard_slots: Vec::new(),
         placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: "inkling_moe_3d".to_string(),

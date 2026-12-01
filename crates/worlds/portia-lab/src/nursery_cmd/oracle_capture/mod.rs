@@ -463,11 +463,15 @@ fn finalize_oracle_capture_harvest(
         logical_capture_sha256,
     })?;
     let tokenizer = setup.tokenizer.publish(output_path)?;
+    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations)?;
+    if plan.lowered().bank_routing.is_some(){
+        fit_evidence.installed_substrate_sha256=Some(portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?.sha256);
+    }
     let bundle_json = OracleCaptureBundleJson {
         tokenizer,
         room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
-            fit_evidence: procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations)?,
+            fit_evidence,
             capture_scope: Some(scope),
             placement_measurements: None,
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },

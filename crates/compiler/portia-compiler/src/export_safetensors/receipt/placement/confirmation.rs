@@ -94,6 +94,7 @@ impl RegisteredStage {
         &self,
         rows: &BTreeMap<String, GuardWorld>,
         tokenizer: &HfPlainBpeEncoder,
+        vocab: usize,
     ) -> Result<()> {
         ensure!(
             !self.targets.is_empty()
@@ -169,6 +170,12 @@ impl RegisteredStage {
                         },
                     ) if hash(scorer_sha256) => (*stock_pass, *installed_pass),
                     (Target::Token { token_id }, Grade::Token { stock, installed }) => {
+                        ensure!(
+                            [token_id, stock, installed]
+                                .into_iter()
+                                .all(|id| (*id as usize) < vocab),
+                            "guard grade references a token outside the checkpoint vocabulary"
+                        );
                         (stock == token_id, installed == token_id)
                     }
                     _ => anyhow::bail!("guard grade does not establish the registered target"),

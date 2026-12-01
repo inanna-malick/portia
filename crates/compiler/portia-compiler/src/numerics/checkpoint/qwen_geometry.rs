@@ -181,13 +181,24 @@ pub fn extract_compiler_weight_geometry_with_options(
         .collect();
 
     let mut valid_req_tids: Vec<u32> = Vec::new();
-    let mode_seed_tids: Vec<u32> = if config.is_qwen3_dense() {
-        Vec::new()
-    } else {
-        Mode::ALL.into_iter().map(Mode::qwen35_first_token_id).collect()
-    };
-    for tid in mode_seed_tids
-        .into_iter()
+    // Tensor-only geometry can still be extracted for non-lexical circuits.
+    // A mode-named row always comes from the actual checkpoint encoding.
+    let mut mode_starters = BTreeMap::new();
+    let tokenizer_path = checkpoint_dir.join("tokenizer.json");
+    if tokenizer_path.try_exists().map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))? {
+        let tokenizer = portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&tokenizer_path)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        for mode in Mode::ALL {
+            let ids = tokenizer.encode_checkpoint_wire(&format!(" {}]", mode.as_str()))
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            let Some(&id) = ids.first() else { continue };
+            if id as usize >= vocab_rows {
+                return Err(V2CompilerError::WireIntegrity(format!("{mode:?} starter {id} exceeds the output head")));
+            }
+            mode_starters.insert(mode, id);
+        }
+    }
+    for tid in mode_starters.values().copied()
         .chain(opts.named_token_ids.iter().copied())
     {
         if (tid as usize) < vocab_rows && !valid_req_tids.contains(&tid) {
@@ -206,12 +217,9 @@ pub fn extract_compiler_weight_geometry_with_options(
             named_token_unembeddings.insert(tid.to_string(), row.clone());
         }
     }
-    if !config.is_qwen3_dense() {
-        for mode in Mode::ALL {
-            let tid = mode.qwen35_first_token_id() as usize;
-            if let Some(row) = loaded_wu_rows.get(&tid) {
-                named_token_unembeddings.insert(format!("{mode:?}"), row.clone());
-            }
+    for (mode, tid) in mode_starters {
+        if let Some(row) = loaded_wu_rows.get(&(tid as usize)) {
+            named_token_unembeddings.insert(mode.as_str().to_owned(), row.clone());
         }
     }
 

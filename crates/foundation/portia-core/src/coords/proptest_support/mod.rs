@@ -360,3 +360,17 @@ fn arb_nonempty_hostile_string() -> BoxedStrategy<String> {
         .prop_map(|s| if s.is_empty() { "x".to_string() } else { s })
         .boxed()
 }
+
+/// Recorded Qwen pieces used by deterministic wire fixtures.
+pub mod qwen_token_fixtures {
+    pub const TOKEN_SPACE_PRO: u32 = 5140;
+    pub const TOKEN_SPACE_READ: u32 = 18104;
+    pub const TOKEN_SPACE_AS: u32 = 5574;
+    pub const TOKEN_SPACE_WRITE: u32 = 37272;
+    pub const TOKEN_SPACE_RESULT: u32 = 27604;
+    pub const TOKEN_SPACE_AB: u32 = 13732;
+    pub const TOKEN_CONT_BE: u32 = 11261;
+    pub const TOKEN_CONT_K: u32 = 42;
+    pub const TOKEN_CONT_ST: u32 = 759;
+    pub const TOKEN_CONT_AIN: u32 = 6622;
+}

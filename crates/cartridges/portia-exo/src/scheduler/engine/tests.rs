@@ -290,6 +290,7 @@ impl WorkerTransport for ResumeProbeWorker {
         _phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> portia_runtime::Result<SampledTokenOutcome> {
         Err(WorkerFatalError::ProtocolMismatch("unused".to_string()).into())
     }

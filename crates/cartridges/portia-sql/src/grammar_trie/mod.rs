@@ -18,7 +18,7 @@ pub use crate::schema::{ColumnSchema, TableSchema};
 pub use cartridge::{
     compile_epistemic_span_grammar,
     sealed_mode_empty_payload_spec, CatalogDiscovery, DiscoveryPhase, EpistemicPhaseState,
-    EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability, TaskCommitState, SqlDecisionEvidence, WriteRejection,
+    EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability, TaskCommitState, SqlDecisionEvidence, VerifiedSqlOutlier, WriteRejection,
 };
 pub use catalog_bridge::{
     inspect_all_table_schemas, inspect_table_schema,

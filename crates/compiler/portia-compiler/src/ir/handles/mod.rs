@@ -4,35 +4,28 @@
 //! - [`Axis`]: oriented `-θ / 0 / +θ` ternary dipole, also able to drive any isometric [`Organ`].
 //! - [`KeySpanLocus`]: compile-time distinct `t_key < t_cursor` key-span handle for `AttendNaturalKeys`.
 
-mod circuit_serde;
-pub(crate) mod symbol_table;
+pub(crate) mod circuit_serde;
+pub(crate) mod document;
 
-pub use self::symbol_table::WireSymbolTable;
+pub use self::document::{IrBindings, IrDocument, PlacementSymbols};
+pub use portia_arch::ir_id;
 
 use crate::ir::gqa::{GqaWindow, PointerActuation};
 use crate::ir::organ::Organ;
-use self::symbol_table::with_active_symbol_table;
 use crate::ir::{Circuit, WireLeaf};
 use crate::numerics::sod::ChordalAngleRad;
+use portia_arch::ir_id::{AxisId, IrScope, KeySpanId, LocusId};
 use portia_core::LayerIndex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::panic::Location;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn mint_nonzero_id() -> NonZeroU64 {
-    NonZeroU64::new(NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed)).expect("64-bit counter")
-}
-
 pub(crate) fn short_file(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 macro_rules! impl_opaque_handle_traits {
-    ($ty:ident, $prefix:literal, $map_field:ident, $intern_method:ident) => {
+    ($ty:ident, $id:ident) => {
         impl Default for $ty {
             #[track_caller]
             fn default() -> Self {
@@ -67,56 +60,49 @@ macro_rules! impl_opaque_handle_traits {
         }
         impl fmt::Display for $ty {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if self.origin_line == 0 {
-                    write!(f, concat!($prefix, "#{}"), self.id)
-                } else {
-                    write!(
-                        f,
-                        concat!($prefix, "#{}@{}:{}"),
-                        self.id(),
-                        short_file(self.origin_file),
-                        self.origin_line
-                    )
+                write!(f, "{}", self.id)?;
+                if self.origin_line != 0 {
+                    write!(f, "@{}:{}", short_file(self.origin_file), self.origin_line)?;
                 }
+                Ok(())
             }
         }
         impl Serialize for $ty {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let default_name = || format!(concat!($prefix, "#{}"), self.id);
-                let key = with_active_symbol_table(|opt| match opt {
-                    Some(tbl) => tbl.$map_field.name_for(*self, default_name),
-                    None => default_name(),
-                });
-                serializer.serialize_str(&key)
+                self.id.serialize(serializer)
             }
         }
         impl<'de> Deserialize<'de> for $ty {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let key = String::deserialize(deserializer)?;
-                Ok(with_active_symbol_table(|opt| match opt {
-                    Some(tbl) => tbl.$intern_method(&key),
-                    None => WireSymbolTable::new().$intern_method(&key),
-                }))
+                $id::deserialize(deserializer).map(Self::from_id)
+            }
+        }
+        impl $ty {
+            #[track_caller]
+            #[must_use]
+            pub fn new() -> Self {
+                let loc = Location::caller();
+                Self {
+                    id: $id::new_local(),
+                    origin_file: loc.file(),
+                    origin_line: loc.line(),
+                }
+            }
+            pub const fn from_id(id: $id) -> Self {
+                Self {
+                    id,
+                    origin_file: "<document>",
+                    origin_line: 0,
+                }
+            }
+            pub const fn id(self) -> $id {
+                self.id
+            }
+            pub const fn origin(self) -> (&'static str, u32) {
+                (self.origin_file, self.origin_line)
             }
         }
     };
-}
-
-/// SQL scale recipes carry reproducible numbers. Scoped aliases and Rust-created
-/// loci occupy the local namespace even when their numeric portions coincide.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum LocusId {
-    Deterministic(NonZeroU64),
-    Local(NonZeroU64),
-}
-
-impl fmt::Display for LocusId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Deterministic(id) => write!(f, "{id}"),
-            Self::Local(id) => write!(f, "local:{id}"),
-        }
-    }
 }
 
 /// Unipolar (`0` vs `+θ`) half-space recognition cone handle (`Copy`, zero string literals).
@@ -128,47 +114,11 @@ pub struct Locus {
 }
 
 impl Locus {
-    #[track_caller]
-    #[must_use]
-    pub fn new() -> Self {
-        let loc = Location::caller();
-        Self {
-            id: LocusId::Local(mint_nonzero_id()),
-            origin_file: loc.file(),
-            origin_line: loc.line(),
-        }
+    pub fn deterministic_wire(symbol: NonZeroU64) -> Self {
+        Self::from_id(LocusId::sql_recipe(symbol))
     }
-
-    pub(crate) fn new_wire() -> Self {
-        Self {
-            id: LocusId::Local(mint_nonzero_id()),
-            origin_file: "<wire>",
-            origin_line: 0,
-        }
-    }
-
-    /// Construct the reproducible `locus#N` identity used in scale recipes.
-    pub const fn deterministic_wire(id: NonZeroU64) -> Self {
-        Self {
-            id: LocusId::Deterministic(id),
-            origin_file: "<scale_recipe>",
-            origin_line: 0,
-        }
-    }
-
-    /// Diagnostic number. Use the opaque locus itself as the key for linked data.
-    #[inline]
-    #[must_use]
-    pub const fn id(self) -> NonZeroU64 {
-        match self.id {
-            LocusId::Deterministic(id) | LocusId::Local(id) => id,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn origin(self) -> (&'static str, u32) {
-        (self.origin_file, self.origin_line)
+    pub const fn in_scope(scope: IrScope, symbol: NonZeroU64) -> Self {
+        Self::from_id(LocusId::recipe(scope, symbol))
     }
 
     /// Connect this unipolar [`Locus`] (`0 / +θ`) to any isometric 2-slot [`Organ`].
@@ -209,43 +159,12 @@ impl Locus {
 /// Oriented (`-θ / 0 / +θ`) ternary dipole handle able to drive any isometric 2-slot [`Organ`].
 #[derive(Clone, Copy)]
 pub struct Axis {
-    id: NonZeroU64,
+    id: AxisId,
     origin_file: &'static str,
     origin_line: u32,
 }
 
 impl Axis {
-    #[track_caller]
-    #[must_use]
-    pub fn new() -> Self {
-        let loc = Location::caller();
-        Self {
-            id: mint_nonzero_id(),
-            origin_file: loc.file(),
-            origin_line: loc.line(),
-        }
-    }
-
-    pub(crate) fn new_wire() -> Self {
-        Self {
-            id: mint_nonzero_id(),
-            origin_file: "<wire>",
-            origin_line: 0,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn id(self) -> NonZeroU64 {
-        self.id
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn origin(self) -> (&'static str, u32) {
-        (self.origin_file, self.origin_line)
-    }
-
     /// Connect this bipolar [`Axis`] (`-θ / 0 / +θ`) to any isometric 2-slot [`Organ`].
     #[must_use]
     pub fn drives(self, organ: Organ) -> Circuit {
@@ -279,47 +198,14 @@ impl Axis {
 /// Compile-time distinct natural-key span handle (`t_key < t_cursor`) for `AttendNaturalKeys`.
 #[derive(Clone, Copy)]
 pub struct KeySpanLocus {
-    id: NonZeroU64,
+    id: KeySpanId,
     origin_file: &'static str,
     origin_line: u32,
 }
 
-impl KeySpanLocus {
-    #[track_caller]
-    #[must_use]
-    pub fn new() -> Self {
-        let loc = Location::caller();
-        Self {
-            id: mint_nonzero_id(),
-            origin_file: loc.file(),
-            origin_line: loc.line(),
-        }
-    }
-
-    pub(crate) fn new_wire() -> Self {
-        Self {
-            id: mint_nonzero_id(),
-            origin_file: "<wire>",
-            origin_line: 0,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn id(self) -> NonZeroU64 {
-        self.id
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn origin(self) -> (&'static str, u32) {
-        (self.origin_file, self.origin_line)
-    }
-}
-
-impl_opaque_handle_traits!(Locus, "locus", loci, locus_for_key);
-impl_opaque_handle_traits!(Axis, "axis", axes, axis_for_key);
-impl_opaque_handle_traits!(KeySpanLocus, "keyspan", key_spans, key_span_for_key);
+impl_opaque_handle_traits!(Locus, LocusId);
+impl_opaque_handle_traits!(Axis, AxisId);
+impl_opaque_handle_traits!(KeySpanLocus, KeySpanId);
 
 /// Unified opaque trigger handle (`Locus` or `Axis`) driving any isometric 2-slot [`Organ`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

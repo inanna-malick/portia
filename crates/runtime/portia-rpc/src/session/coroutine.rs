@@ -13,7 +13,6 @@ use anyhow::{bail, Result};
 use portia_core::{SessionPolicyError, SessionResumeAction};
 use portia_runtime::{
     AskChitchatPolicy, CaptureRequest, EpisodeConfig, EpisodeMachine, EpisodeYield,
-    DEFAULT_MAX_TOKENS_PER_TURN,
 };
 use serde_json::Value;
 
@@ -102,7 +101,7 @@ impl ManagedSqlSession {
             model_family: self.worker.provenance().protocol_family(),
             prior_kv_has_tool_obs: self.kv_session.has_tool_observation(),
             max_turns,
-            max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
+            decode_policy: Default::default(),
             reset_policy,
             ask_chitchat_policy: AskChitchatPolicy::YieldChitchatToPrompt,
             capture: CaptureRequest::none(),

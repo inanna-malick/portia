@@ -169,7 +169,7 @@ pub fn replay_episode_tape_on_cpu(
         .count();
     let ep_cfg = EpisodeConfig {
         max_turns: recorded_turns,
-        max_tokens_per_turn: 131_072,
+        decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(131_072),
         base_ui_turn_index: usize::try_from(initial_episode_state.epistemic.turns_elapsed)
             .unwrap_or(usize::MAX),
         ..EpisodeConfig::default()

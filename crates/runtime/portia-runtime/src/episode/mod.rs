@@ -3,6 +3,8 @@
 
 pub mod coalgebra;
 mod cycle;
+mod decode;
+pub use decode::{ThinkingSampling, TurnDecodePolicy, TurnTokenCounts};
 pub mod driver;
 mod relay_driver;
 mod steps;

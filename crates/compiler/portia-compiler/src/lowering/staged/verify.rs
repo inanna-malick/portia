@@ -28,6 +28,7 @@ fn projected_executable(
     if groups.is_empty() {
         return Ok(None);
     }
+    let symbols = crate::ir::IrDocument::from_allocation(allocation);
     let mut projection = WireCartridgeManifestJson {
         base_intermediate_size: manifest.base_intermediate_size,
         widened_slots: manifest.widened_slots,
@@ -51,10 +52,11 @@ fn projected_executable(
         let mut hi = g.rel_slot_hi;
         match first.organ() {
             Organ::PinIntent { clipboard } => {
-                if !manifest.pin_intents.contains(clipboard) {
+                let canonical = symbols.published_clipboard(clipboard.clone())?;
+                if !manifest.pin_intents.contains(&canonical) {
                     return Err(invalid("allocated clipboard is absent from the executable"));
                 }
-                projection.pin_intents.push(clipboard.clone());
+                projection.pin_intents.push(canonical);
             }
             Organ::DampHeadwind { .. } => {
                 let native = manifest

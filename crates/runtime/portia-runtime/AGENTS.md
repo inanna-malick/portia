@@ -31,6 +31,8 @@ User-authored text is a single `Prefill:User` message, including literal schema 
 - **`prefill` vs. `prefill_untraced`:** Passing `CaptureRequest::none()` to `worker.prefill(...)` falls back to `default_capture`; history/replay/close-suffix prefills that must suppress capture must call `worker.prefill_untraced(...)`.
 - **Once-Per-Phase Grammar Mounting (`episode/relay_driver.rs`):** Mount grammar specs once at the start of each relay phase so `llguidance` matcher state is never reset mid-span.
 
+The streaming relay, episode coalgebra, and on-policy capture use the same `episode/decode.rs` policy. Each turn has independent thinking and payload budgets. The model-owned mode header counts toward payload. The worker receives identical thinking sampler parameters on the raw and token-stepped paths.
+
 ## Verification
 
 ```bash

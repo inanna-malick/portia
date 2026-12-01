@@ -1,5 +1,6 @@
 //! Solver-independent model and cartridge architecture metadata.
 
+pub mod ir_id;
 pub mod model_identity;
 pub mod bpe_encoder;
 pub mod error;

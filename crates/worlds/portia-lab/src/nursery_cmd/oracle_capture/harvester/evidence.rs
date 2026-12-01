@@ -204,6 +204,8 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epistemic: Option<EpistemicReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    outlier: Option<portia_sql::VerifiedSqlOutlier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     r6_resolution: Option<ResolutionLocus>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
@@ -247,7 +249,9 @@ impl OracleDecision {
         let evidence = portia_sql::SqlDecisionEvidence {
             rule: self.rule,
             visibility: reading.coords.visibility,
+            outlier: self.outlier.clone(),
         };
+        if !evidence.epistemic_reading().habits.contains(&habit) { return None; }
         let grade = match self.model_agrees {
             Some(true) => portia_core::domain::epistemic::BoundaryGrade::Pass(evidence),
             Some(false) => portia_core::domain::epistemic::BoundaryGrade::Fail(evidence),
@@ -316,6 +320,7 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub legal_modes: &'a portia_core::LegalModeSet,
     pub trajectory: &'a CaptureTrajectory,
     pub observations: &'a HistoryObservations,
+    pub outlier: Option<&'a portia_sql::VerifiedSqlOutlier>,
     pub bindings: Option<&'a BoundSource>,
     pub reference_step: usize,
     pub warranted: bool,
@@ -358,10 +363,11 @@ impl DecisionEvidence {
             router_row,
             result_selector: result_selector.clone(),
             language: trajectory.language.to_owned(), tape,
+            outlier: source.outlier.cloned(),
             epistemic: warranted.then(|| {
                 let visibility = observations.values().map(|reply| reply.visibility()).max()
                     .unwrap_or(portia_core::domain::epistemic::Visibility::Uninspected);
-                portia_sql::SqlDecisionEvidence { rule, visibility }.epistemic_reading()
+                portia_sql::SqlDecisionEvidence { rule, visibility, outlier: source.outlier.cloned() }.epistemic_reading()
             }),
             capture_row_count: rows.len(),
             positive_router_row: None,
@@ -660,7 +666,7 @@ mod router_ranking_tests {
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
             raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
-            epistemic: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
+            epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,
         };
         let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;

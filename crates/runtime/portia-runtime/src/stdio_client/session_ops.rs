@@ -296,7 +296,7 @@ impl StdioQwenWorkerClient {
         pen: PenOwner,
         phase: RelayPhase,
     ) -> Result<(u32, String)> {
-        let out = <Self as WorkerTransport>::sample_token(self, bank, pen, phase, None, None)?;
+        let out = <Self as WorkerTransport>::sample_token(self, bank, pen, phase, None, None, None)?;
         for &tid in &out.token_ids {
             let _ = <Self as WorkerTransport>::consume_token(
                 self,
@@ -311,7 +311,7 @@ impl StdioQwenWorkerClient {
 
     pub fn generate_turn_streaming_with_grammar_cancellable<G: PayloadGrammarAutomaton + ?Sized>(
         &mut self,
-        max_tokens_per_turn: usize,
+        decode_policy: crate::TurnDecodePolicy,
         grammar: &G,
         cancel_requested: Option<&AtomicBool>,
         on_event: impl FnMut(&RelayStreamEvent),
@@ -320,7 +320,7 @@ impl StdioQwenWorkerClient {
         let (completed, _) = drive_single_relay_turn(
             self,
             0,
-            max_tokens_per_turn,
+            decode_policy,
             grammar,
             &capture,
             cancel_requested,
@@ -331,12 +331,12 @@ impl StdioQwenWorkerClient {
 
     pub fn generate_turn_streaming_with_grammar<G: PayloadGrammarAutomaton + ?Sized>(
         &mut self,
-        max_tokens_per_turn: usize,
+        decode_policy: crate::TurnDecodePolicy,
         grammar: &G,
         on_event: impl FnMut(&RelayStreamEvent),
     ) -> Result<CompletedRelayTurn<QwenChatMlProtocol>> {
         self.generate_turn_streaming_with_grammar_cancellable(
-            max_tokens_per_turn,
+            decode_policy,
             grammar,
             None,
             on_event,

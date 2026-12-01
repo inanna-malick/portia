@@ -1,5 +1,9 @@
 //! One checkpoint-bound SQL recipe in the shared lowered-plan envelope.
-use super::SqlRecipe;
+use super::{SqlRecipe, TurnFramingRecipe};
+use portia_arch::wire::deployment::{BankProtocol,BankRoutingPlan};
+use portia_compiler::cartridge_compile::gpu_fit::FitProgram;
+use portia_core::{CartridgeBank,MountPolicy};
+use std::collections::BTreeSet;
 use portia_compiler::ir::lowered_plan::PlanDomain;
 use portia_compiler::ir::{
     Circuit, CircuitPlacementKind, LoweredCircuitPlan, PlanTopologyWitness,
@@ -62,11 +66,36 @@ impl TryFrom<SqlPlanEnvelope> for LoweredSqlCircuitPlan {
     }
 }
 
+/// Route precisely the banks inhabited by authored leaves. A runtime phase with
+/// no corresponding organ deliberately executes the stock model.
+fn sql_bank_routing(recipe:&SqlRecipe) -> BankRoutingPlan {
+    fn collect(c:&Circuit,mount:MountPolicy,banks:&mut BTreeSet<CartridgeBank>){
+        match c {
+            Circuit::Wire(_) => if let MountPolicy::DynamicBank(b)=mount{banks.insert(b);},
+            Circuit::Mounted{span, inner}=>collect(inner,span.mount,banks),
+            Circuit::Scoped{inner,..}=>collect(inner,mount,banks),
+            Circuit::Seq(l,r)|Circuit::Parallel(l,r)|Circuit::Inhibit{high:l,low:r}=>{collect(l,mount,banks);collect(r,mount,banks);}
+        }
+    }
+    let mut steered_banks=BTreeSet::new();
+    collect(&recipe.circuit,MountPolicy::PermanentStatic,&mut steered_banks);
+    let protocol=match recipe.turn_framing {
+        TurnFramingRecipe::PostThinkDirect{}=>BankProtocol::QwenPostThinkDirect,
+        TurnFramingRecipe::PreThinkWithPlan(_)=>BankProtocol::QwenPreThinkWithPlan,
+    };
+    let declared_base_passthrough_banks=protocol.reachable_banks().difference(&steered_banks).copied().collect();
+    BankRoutingPlan{protocol,steered_banks,declared_base_passthrough_banks}
+}
+
+fn sql_fit_program()->FitProgram{
+    FitProgram{required_packs:["original","logbook","journal","docket"].map(str::to_owned).into(),..Default::default()}
+}
+
 impl LoweredSqlCircuitPlan {
     pub(super) fn new(recipe: SqlRecipe, topology: PlanTopologyWitness) -> Result<Self, V2CompilerError> {
         Self::try_from(LoweredCircuitPlan {
-            fitting: None,
-            bank_routing: None,
+            fitting: Some(sql_fit_program()),
+            bank_routing: Some(sql_bank_routing(&recipe)),
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
             placement: CircuitPlacementKind::DynamicRuntimeSpan,
             topology: Some(topology),
@@ -120,6 +149,18 @@ impl TryFrom<LoweredCircuitPlan<SqlPlanDomain>> for LoweredSqlCircuitPlan {
             return Err(V2CompilerError::InvalidConfig {
                 context: "SQL activation sidecar", reason: "a capture describes one activation archive".into(),
             });
+        }
+        let SqlPlanDomain::Sql(recipe)=&plan.domain_spec;
+        if let Some(policy)=&plan.bank_routing {
+            policy.validate()?;
+            if *policy!=sql_bank_routing(recipe){
+                return Err(V2CompilerError::WireIntegrity("SQL routing differs from the authored turn framing or mounted organs".into()));
+            }
+        }
+        if let Some(fit)=&plan.fitting {
+            if plan.bank_routing.is_none() || fit.required_packs!=sql_fit_program().required_packs{
+                return Err(V2CompilerError::WireIntegrity("SQL fitting requires authenticated calibration packs and bank routing".into()));
+            }
         }
         plan.validate_v2()?;
         Ok(Self(plan))

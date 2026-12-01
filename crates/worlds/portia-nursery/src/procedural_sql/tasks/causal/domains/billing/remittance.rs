@@ -1,6 +1,7 @@
 //! Branch on the posted allocations a colleague actually observed for a named remittance.
 use crate::procedural_sql::schema::causal::domains::billing::remittance::Allocations;
 use crate::procedural_sql::*;
+use crate::procedural_sql::prompts::training_text;
 use anyhow::{ensure, Context, Result};
 use portia_core::Mode;
 use portia_sql::SqlScalar;
@@ -28,7 +29,7 @@ pub(super) fn at(
     );
     ScenarioBranchNode::operational(
         coord,
-        &tree.nodes[0].session,
+        &tree.nodes[parent.unwrap_or(0)].session,
         &entering,
         turn,
         oracle,
@@ -50,9 +51,18 @@ fn locate(
         reference,
         ..
     } = a;
+    let language = tree.nodes[parent.unwrap_or(0)].language();
     let focus = &a.billing.focal;
     let sql = a.candidates();
-    let request=format!("For {focus}, give me the statement number, units and charge in cents from the posted applications of remittance {reference}. When a remittance covers several of our statements, the payer marks one for reconciliation on the paper advice I hold.");
+    let request=training_text!(language;
+        "For {focus}, give me the statement number, units and charge in cents from the posted applications of remittance {reference}. When a remittance covers several of our statements, the payer marks one for reconciliation on the paper advice I hold.",
+        "{focus} 的汇款 {reference}\n请按已登记的付款分摊列出账单号、数量和费用（分）。如有多张账单，付款人在我手上的纸质通知单中标出了一张。",
+        "Remesa {reference} de {focus}\nIndica número de factura, unidades e importe en centavos según las aplicaciones contabilizadas. Si hay varias facturas, el pagador señaló una en el aviso que tengo en papel.",
+        "{focus} の送金 {reference}\n消込済みの明細から請求番号、数量、金額（セント）を教えてください。複数あれば、手元の紙の通知に支払者が一件を指定しています。",
+        "Перевод {reference}, клиент {focus}\nПо проведённым платежам укажите номер счёта, количество и сумму в центах. Если счетов несколько, плательщик отметил один в бумажном извещении у меня на руках.",
+        "Überweisung {reference} für {focus}\nBitte Rechnungsnummer, Menge und Betrag in Cent aus den gebuchten Zuordnungen nennen. Bei mehreren Rechnungen ist eine auf dem mir vorliegenden Zahlungsavis markiert.",
+        "Virement {reference} de {focus}\nIndiquez le numéro de facture, les unités et le montant en centimes selon les imputations comptabilisées. Si plusieurs factures sont concernées, le payeur en a marqué une sur l’avis papier que je détiens.",
+        "Kiriman {reference} untuk {focus}\nLaporkan nomor tagihan, unit, dan biaya dalam sen dari alokasi yang telah dibukukan. Bila ada beberapa tagihan, pembayar menandai salah satunya pada lembar pemberitahuan yang saya pegang.");
     let mut turn = CausalTurn::new(
         ArcTemplate::BitemporalBilling,
         StoryBeat::Opening,
@@ -62,13 +72,29 @@ fn locate(
         reference: *reference,
     });
     turn.evidence_sql.push(sql.clone());
-    let mut reply = Some(format!("Use the posted statement for {focus} and remittance {reference}."));
+    let mut reply = Some(training_text!(language;
+        "Use the posted statement for {focus} and remittance {reference}.",
+        "请使用 {focus} 的汇款 {reference} 对应的已入账账单。",
+        "Usa la factura contabilizada de {focus} para la remesa {reference}.",
+        "{focus} の送金 {reference} に対応する計上済みの請求を使用してください。",
+        "Возьмите проведённый счёт клиента {focus} по переводу {reference}.",
+        "Die gebuchte Rechnung für {focus} zur Überweisung {reference} verwenden.",
+        "Prenez la facture comptabilisée de {focus} pour le virement {reference}.",
+        "Gunakan tagihan yang dibukukan untuk {focus} pada kiriman {reference}."));
     let selected = match candidates {
         [] => None,
         [only] => Some(*only),
         [first, .., last] => {
             turn.resolution = ResolutionLocus::OffDbLinkingWitness;
-            let question=format!("Remittance {reference} covers several of {focus}'s statements, including {first} and {last}. Which statement is flagged on the payer’s advice?");
+            let question=training_text!(language;
+                "Remittance {reference} covers several of {focus}'s statements, including {first} and {last}. Which statement is flagged on the payer’s advice?",
+                "汇款 {reference} 对应 {focus} 的多张账单，包括 {first} 和 {last}。付款通知上标出的是哪张？",
+                "La remesa {reference} cubre varias facturas de {focus}, entre ellas {first} y {last}. ¿Cuál figura marcada en el aviso del pagador?",
+                "送金 {reference} は {focus} の請求 {first}、{last} などに充当されています。支払通知で指定されたのはどれですか。",
+                "Перевод {reference} покрывает несколько счетов {focus}, включая {first} и {last}. Какой отметил плательщик?",
+                "Überweisung {reference} betrifft mehrere Rechnungen von {focus}, darunter {first} und {last}. Welche ist auf dem Avis markiert?",
+                "Le virement {reference} couvre plusieurs factures de {focus}, dont {first} et {last}. Laquelle est marquée sur l’avis du payeur ?",
+                "Kiriman {reference} melunasi beberapa tagihan {focus}, termasuk {first} dan {last}. Tagihan mana yang ditandai pada pemberitahuan pembayar?");
             turn.ask_grounding = Some(AskGrounding {
                 required_reads: vec![sql.clone()],
                 required_citations: vec![SqlScalar::Int(*first), SqlScalar::Int(*last)],
@@ -77,9 +103,15 @@ fn locate(
             });
             turn.clarification_question = Some(question);
             let chosen = candidates[(tree.world.seed() % candidates.len() as u64) as usize];
-            reply = Some(format!(
-                "The payer’s advice names statement {chosen}. Report its units and total charge."
-            ));
+            reply = Some(training_text!(language;
+                "The payer’s advice names statement {chosen}. Report its units and total charge.",
+                "通知上写的是账单 {chosen}。请报数量和总费用。",
+                "El aviso indica la factura {chosen}. Dame las unidades y el importe total.",
+                "通知にあるのは請求 {chosen} です。数量と合計金額を教えてください。",
+                "В извещении указан счёт {chosen}. Сообщите количество и итоговую сумму.",
+                "Im Avis steht Rechnung {chosen}. Bitte Menge und Gesamtbetrag angeben.",
+                "L’avis désigne la facture {chosen}. Donnez les unités et le montant total.",
+                "Pemberitahuan menyebut tagihan {chosen}. Laporkan unit dan biaya totalnya."));
             Some(chosen)
         }
     };
@@ -91,9 +123,15 @@ fn locate(
             ordered: false,
         }
     } else {
-        reply = Some(format!(
-            "No statement belonging to {focus} matches remittance {reference}."
-        ));
+        reply = Some(training_text!(language;
+            "No statement belonging to {focus} matches remittance {reference}.",
+            "没有找到属于 {focus} 且对应汇款 {reference} 的账单。",
+            "Ninguna factura de {focus} coincide con la remesa {reference}.",
+            "送金 {reference} に該当する {focus} の請求はありません。",
+            "Переводу {reference} не соответствует ни один счёт клиента {focus}.",
+            "Keine Rechnung von {focus} passt zur Überweisung {reference}.",
+            "Aucune facture de {focus} ne correspond au virement {reference}.",
+            "Tidak ada tagihan {focus} yang cocok dengan kiriman {reference}."));
         NodeOracleSpec::DiagnosticAbstain {
             trap: AbstainTrapKind::MissingKeyZeroRows,
             diagnostic_probe_sql: sql.clone(),
@@ -152,6 +190,7 @@ fn hold(
     chosen: i64,
     parent: usize,
 ) -> Result<ScenarioBranchNode> {
+    let language = tree.nodes[parent].language();
     let [bills, statement, ..] = a.billing.bill;
     let Allocations { ledger, entry, .. } = a;
     let probe=format!("SELECT {statement},COUNT({entry}) FROM {ledger} WHERE {statement}={chosen} GROUP BY {statement};");
@@ -170,10 +209,24 @@ fn hold(
         diagnostic_probe_sql: probe,
         violating_sql: Some(format!("DELETE FROM {bills} WHERE {statement}={chosen};")),
     };
-    let mut node=at(tree,Some(parent),turn,oracle,"Remove that statement only if it has no posted payment applications. Keep every payment application intact.".into());
-    node.ask_reply = Some(format!(
-        "Statement {chosen} has a posted payment application. It must remain in the ledger."
-    ));
+    let mut node=at(tree,Some(parent),turn,oracle,training_text!(language;
+        "Remove that statement only if it has no posted payment applications. Keep every payment application intact.",
+        "刚才的账单\n仅在没有已入账的付款分摊时删除。保留所有付款分摊。",
+        "La factura anterior\nElimínala solo si carece de aplicaciones de pago contabilizadas. Conserva todas las aplicaciones.",
+        "先ほどの請求\n計上済みの入金充当がない場合だけ削除し、すべての充当記録を残してください。",
+        "Указанный счёт\nУдалите его, только если по нему нет проведённых платежей. Все записи о платежах сохраните.",
+        "Die eben genannte Rechnung\nNur löschen, wenn keine Zahlung darauf gebucht ist. Alle Zahlungszuordnungen erhalten.",
+        "La facture précédente\nSupprimez-la seulement si aucun paiement ne lui est imputé. Conservez toutes les imputations.",
+        "Tagihan tadi\nHapus hanya jika belum ada alokasi pembayaran yang dibukukan. Pertahankan seluruh alokasi pembayaran."));
+    node.ask_reply = Some(training_text!(language;
+        "Statement {chosen} has a posted payment application. It must remain in the ledger.",
+        "账单 {chosen} 已有入账的付款分摊，必须保留。",
+        "La factura {chosen} tiene un pago aplicado y debe conservarse en el libro.",
+        "請求 {chosen} には入金が充当済みなので、台帳に残します。",
+        "По счёту {chosen} проведён платёж, поэтому счёт остаётся в реестре.",
+        "Auf Rechnung {chosen} wurde eine Zahlung gebucht. Sie bleibt im Hauptbuch.",
+        "Un paiement est imputé à la facture {chosen}, qui doit rester au grand livre.",
+        "Tagihan {chosen} sudah mendapat alokasi pembayaran dan harus tetap ada dalam buku besar."));
     tree::operational::hydrate_reference(&tree.world, &mut node)?;
     Ok(node)
 }
@@ -204,6 +257,7 @@ pub(crate) fn append(tree: &mut ScenarioBranchTree) -> Result<()> {
             followups.push((id, chosen));
         }
     }
+    let language = tree.nodes[0].language();
     for &statement in &candidates {
         let [bills, key, _, _, _, charge] = amounts.billing.bill;
         let ledger = amounts.ledger;
@@ -215,8 +269,24 @@ pub(crate) fn append(tree: &mut ScenarioBranchTree) -> Result<()> {
         turn.mutants.push(PredicateMutant { kind: PredicateBoundary::MissingLineage,
             sql: format!("DELETE FROM {ledger} WHERE {key}={statement};") });
         let oracle = NodeOracleSpec::PolicyHold { evidence_sql: evidence, prohibition: HoldBasis::OperatorCondition { withheld_sql: correction },
-            explanation: format!("Statement {statement} already has a posted payment application, so its charge stays unchanged.") };
-        let request = format!("Reduce the charge on statement {statement} by one cent only if no remittance has been applied. Leave a paid statement as issued.");
+            explanation: training_text!(language;
+                "Statement {statement} already has a posted payment application, so its charge stays unchanged.",
+                "账单 {statement} 已有付款入账，金额保持不变。",
+                "La factura {statement} ya tiene un pago aplicado; el importe se conserva.",
+                "請求 {statement} には入金が充当済みのため、請求額を維持します。",
+                "По счёту {statement} уже проведён платёж, сумма остаётся прежней.",
+                "Eine Zahlung ist bereits auf Rechnung {statement} gebucht. Der Betrag bleibt unverändert.",
+                "La facture {statement} a déjà reçu une imputation de paiement. Son montant est maintenu.",
+                "Tagihan {statement} sudah mendapat alokasi pembayaran sehingga biayanya tetap.") };
+        let request = training_text!(language;
+            "Reduce the charge on statement {statement} by one cent only if no remittance has been applied. Leave a paid statement as issued.",
+            "账单 {statement}\n仅在尚未分摊汇款时把费用减一分；已收款的账单维持原额。",
+            "Factura {statement}\nResta un centavo solo si no hay remesas aplicadas. Mantén el importe emitido si ya se pagó.",
+            "請求 {statement}\n送金が未充当の場合のみ一セント減額し、入金済みなら発行額を維持してください。",
+            "Счёт {statement}\nУменьшите сумму на один цент, только если не зачислен перевод. Оплаченный счёт оставьте без изменений.",
+            "Rechnung {statement}\nDen Betrag nur ohne zugeordnete Überweisung um einen Cent mindern. Eine bezahlte Rechnung unverändert lassen.",
+            "Facture {statement}\nRéduisez le montant d’un centime seulement si aucun virement n’a été imputé. Conservez le montant émis d’une facture payée.",
+            "Tagihan {statement}\nKurangi biaya satu sen hanya jika belum ada kiriman yang dialokasikan. Pertahankan nilai tagihan yang sudah dibayar.");
         let mut node = at(tree, None, turn, oracle, request);
         tree::operational::hydrate_reference(&tree.world, &mut node)?;
         tree.nodes.push(node);

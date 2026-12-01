@@ -311,7 +311,8 @@ fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) ->
     let mut target_tok_sigs = Vec::new();
     let mut lookalike_tok_sigs = Vec::new();
 
-    for root_idx in 0..roots {
+    for (partition, root_idx) in [CategoryPartition::CalibrationFit, CategoryPartition::InternalDev]
+        .into_iter().flat_map(|p| (0..roots).map(move |idx| (p, idx))) {
         let domain = if root_idx.is_multiple_of(2) {
             CategoryDomainKind::Discourse
         } else {
@@ -319,7 +320,7 @@ fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) ->
         };
         let step = root_idx / 2;
         let root_id = LatentRootId::new(
-            CategoryPartition::CalibrationFit,
+            partition,
             domain,
             seed,
             root_idx as u64,
@@ -536,6 +537,7 @@ for line in sys.stdin:
                 "layer_inputs_f32": [pe for _ in range(max(1, len(tids)))],
             }
             bf16_sc[f"mlp_input.{lid}"] = [pe for _ in range(max(1, len(tids)))]
+            bf16_sc[f"residual.{lid}"] = [[2 * v for v in pe] for _ in range(max(1, len(tids)))]
         rec = req.get("record_sidecar_out")
         if rec:
             write_safetensors(rec, bf16_mats=bf16_sc)
@@ -561,8 +563,8 @@ for line in sys.stdin:
 
         # Root 0 -> call 1 (`k_div = 1` in mixed mode, `k_div = 0` in all_kdiv0 mode);
         # Root 2 -> call 3 (`k_div = 0` in both modes, testing `!pre_distinct && post_distinct`).
-        use_kdiv1 = (MODE == "mixed_kdiv1_and_kdiv0" and gen_call_idx == 1)
-        sentinel_mag = 42.5 if gen_call_idx == 1 else (88.5 if MODE == "mixed_kdiv1_and_kdiv0" else 99.5)
+        use_kdiv1 = (MODE == "mixed_kdiv1_and_kdiv0" and gen_call_idx in (1, 5))
+        sentinel_mag = 42.5 if gen_call_idx in (1, 5) else (88.5 if MODE == "mixed_kdiv1_and_kdiv0" else 99.5)
         post_pos_sentinel = make_vec(0.25, 2.0, 0.5, +sentinel_mag)
         post_neg_sentinel = make_vec(0.25, -2.0, -0.5, -sentinel_mag)
 
@@ -652,8 +654,10 @@ for line in sys.stdin:
                 sc_sha = hashlib.sha256(b"corrupt_not_safetensors").hexdigest()
             else:
                 f64_mats = {f"prompt_end.{lid}": [pe for _ in range(max(1, k))]}
+                f64_mats[f"prompt_end_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
                 if pre_rows:
                     f64_mats[f"pre_divergence.{lid}"] = pre_rows
+                    f64_mats[f"pre_divergence_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
                 if post_rows:
                     f64_mats[f"post_divergence_mean.{lid}"] = post_rows
                 real_sha = write_safetensors(sc_out, f64_mats=f64_mats)

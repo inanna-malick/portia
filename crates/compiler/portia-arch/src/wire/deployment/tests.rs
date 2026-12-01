@@ -95,6 +95,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         }),
         interference: None,
         executable_sha256: cart.physical_executable_sha256().unwrap(),
+        measurements:Default::default(),
         required_packs: BTreeSet::new(),
         packs,
         stages: BTreeMap::from([("phase".to_owned(), stage)]),

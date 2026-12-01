@@ -62,7 +62,7 @@ def sql_recipe(data: object) -> dict:
     """Project the canonical lowered-plan envelope to its checkpoint-bound SQL body."""
     root = Field(data)
     root.get("schema_version").one_of(("portia-circuit-plan-v2",))
-    fields = {"schema_version", "placement", "topology", "domain_spec", "sidecar_bindings", "capture_stages", "circuit"}
+    fields = {"schema_version", "placement", "topology", "domain_spec", "sidecar_bindings", "capture_stages", "circuit", "fitting", "bank_routing"}
     unknown = root.obj().keys() - fields
     if unknown:
         root.fail(f"unknown plan fields {sorted(unknown)}")
@@ -95,6 +95,21 @@ def sql_recipe(data: object) -> dict:
             digest = field.text()
             if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
                 field.fail("expected a canonical SHA-256 digest")
+    if (policy := root.get("bank_routing", None)).value is not None:
+        style = domain.get("turn_framing").get("kind").text()
+        protocol = policy.get("protocol").one_of(("qwen_pre_think_with_plan", "qwen_post_think_direct"))
+        if protocol != f"qwen_{style}":
+            policy.fail("routing protocol and turn framing disagree")
+        fields = ("steered_banks", "declared_base_passthrough_banks")
+        declared = [item.text() for name in fields for item in policy.get(name).items()]
+        if len(set(declared)) != len(declared):
+            policy.fail("duplicate or conflicting SQL bank dispositions")
+    if (fit := root.get("fitting", None)).value is not None:
+        if policy.value is None:
+            fit.fail("a SQL fitting program requires routing dispositions")
+        packs = [p.text() for p in fit.get("required_packs").items()]
+        if len(packs) != len(set(packs)) or not packs:
+            fit.fail("expected distinct authored calibration pack names")
     return domain.obj()
 
 

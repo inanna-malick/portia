@@ -23,8 +23,8 @@ impl QuantitativeSeed {
             pair_id: format!("{}/to/{:?}", lp.spec_id, family),
             root_id: self.root.clone(),
             stratum_key: format!(
-                "quantitative/{:?}/{:?}/{:?}/{:?}/{:?}",
-                left.domain, left.language, left.framing, left.dag, family
+                "quantitative/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+                left.domain, left.language, left.framing, left.skin, left.dag, family
             ),
             action_assignment_reversed: false,
             held_constant_digest: compute_held_constant_digest(&lw, &rw, &morphism),

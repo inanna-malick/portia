@@ -1,14 +1,16 @@
 //! Exact interval dynamic programming for the series-parallel Circuit algebra.
-use super::super::{Circuit, Organ, WireLeaf};
+use super::super::{Circuit, EpistemicBus, Organ, WireLeaf};
 use crate::error::V2CompilerError;
+use crate::ir::bus::check::verify_same_bus_geometry;
 use crate::ir::regalloc::RegisterAllocationPlan;
 use crate::wire::placement::{
     validate_topology, PlacedLeaf, PlacementAlternative, PlacementMeasurementPlan,
     PlacementMeasurements, PlacementProbe, PlacementProfileReceipt, StagePlacement,
 };
+use portia_arch::ir_id::EpistemicBusId;
 use portia_core::{LoopSiteCoord, MountPolicy, RecurrentLoopTopology, VisitStepIndex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use portia_arch::ir_id::ConsecutiveGroupId;
 
 pub(crate) fn error(reason: impl Into<String>) -> V2CompilerError {
     V2CompilerError::InvalidConfig {
@@ -72,14 +74,20 @@ pub(crate) fn candidates(
     }
 }
 
-fn walk(
-    c: &Circuit,
+fn walk<'a>(
+    c: &'a Circuit,
     scope: &str,
     out: &mut Vec<CandidateCapture>,
+    buses: &mut BTreeMap<EpistemicBusId, &'a EpistemicBus>,
     topology: Option<RecurrentLoopTopology>,
 ) -> Result<(), V2CompilerError> {
     match c {
         Circuit::Wire(w) => {
+            if let Organ::EpistemicStamp { bus, .. } | Organ::EpistemicRead { bus, .. } = w.organ()
+            {
+                let definition = buses.entry(bus.id()).or_insert(bus);
+                verify_same_bus_geometry(definition, bus)?;
+            }
             let local = w
                 .leaf_name
                 .clone()
@@ -95,12 +103,12 @@ fn walk(
             });
         }
         Circuit::Parallel(a, b) | Circuit::Seq(a, b) | Circuit::Inhibit { high: a, low: b } => {
-            walk(a, scope, out, topology)?;
-            walk(b, scope, out, topology)?;
+            walk(a, scope, out, buses, topology)?;
+            walk(b, scope, out, buses, topology)?;
         }
-        Circuit::Mounted { inner, .. } => walk(inner, scope, out, topology)?,
+        Circuit::Mounted { inner, .. } => walk(inner, scope, out, buses, topology)?,
         Circuit::Scoped { segment, inner } => {
-            walk(inner, &format!("{scope}{segment}/"), out, topology)?
+            walk(inner, &format!("{scope}{segment}/"), out, buses, topology)?
         }
     }
     Ok(())
@@ -114,7 +122,7 @@ pub(crate) fn capture(
         validate_topology(t).map_err(error)?;
     }
     let mut leaves = Vec::new();
-    walk(c, "", &mut leaves, topology)?;
+    walk(c, "", &mut leaves, &mut BTreeMap::new(), topology)?;
     let mut checkpoint = topology;
     for leaf in &leaves {
         if let StagePlacement::ProfileGuided { constraint, .. } = leaf.requested {
@@ -155,8 +163,9 @@ struct State {
     first: usize,
     last: usize,
     mounts: BTreeSet<(usize, MountPolicy)>,
-    buses: BTreeMap<NonZeroU64, usize>,
-    consecutive: BTreeMap<NonZeroU64, usize>,
+    buses: BTreeMap<EpistemicBusId, usize>,
+    sensors: BTreeMap<portia_arch::ir_id::LocusId, usize>,
+    consecutive: BTreeMap<ConsecutiveGroupId, usize>,
 }
 
 fn compatible<K: Ord>(a: &BTreeMap<K, usize>, b: &BTreeMap<K, usize>) -> bool {
@@ -184,7 +193,11 @@ fn assignments(
                     .ok_or_else(|| error("site outside checkpoint"))?
                     .get();
                 let mut consecutive = BTreeMap::new();
+                let mut sensors = BTreeMap::new();
                 if let StagePlacement::ProfileGuided { constraint, .. } = req.requested {
+                    if let Some(anchor) = constraint.sensor_anchor {
+                        sensors.insert(anchor, step);
+                    }
                     if let Some(pos) = constraint.consecutive() {
                         let Some(start) = step.checked_sub(usize::from(pos.offset)) else {
                             continue;
@@ -204,6 +217,7 @@ fn assignments(
                     last: step,
                     mounts: BTreeSet::from([(step, mount)]),
                     buses,
+                    sensors,
                     consecutive,
                 });
             }
@@ -225,6 +239,7 @@ fn assignments(
                                     .iter()
                                     .any(|(j, y)| s == j && x.co_mounted_with(*y))
                             })
+                        || !compatible(&l.sensors, &r.sensors)
                         || !compatible(&l.buses, &r.buses)
                         || !compatible(&l.consecutive, &r.consecutive)
                     {
@@ -233,6 +248,8 @@ fn assignments(
                     if states.len() >= MAX_PLACEMENT_ASSIGNMENTS {
                         return Err(error(format!("placement exceeds {MAX_PLACEMENT_ASSIGNMENTS} physical alternatives; narrow the measured candidate bands")));
                     }
+                    let mut sensors = l.sensors.clone();
+                    sensors.extend(&r.sensors);
                     let mut buses = l.buses.clone();
                     buses.extend(&r.buses);
                     let mut consecutive = l.consecutive.clone();
@@ -243,6 +260,7 @@ fn assignments(
                         steps: [l.steps.as_slice(), r.steps.as_slice()].concat(),
                         mounts: l.mounts.union(&r.mounts).copied().collect(),
                         buses,
+                        sensors,
                         consecutive,
                     });
                 }

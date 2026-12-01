@@ -147,6 +147,7 @@ pub fn verify_sql_plan_tokenizer(plan: &LoweredSqlCircuitPlan, path: &Path) -> R
 }
 
 pub(super) fn verify_sql_plan_readouts(plan: &LoweredSqlCircuitPlan, tokenizer: &Tokenizer) -> Result<()> {
+    if let Some(stance)=&plan.stance {stance.verify_tokens(tokenizer)?;}
     let tokens = SqlRecipeTokens::resolve(tokenizer)?;
     let verify_contrast =
         |name: &str, promote, suppress: &[TokenId], expected: &Contrast| -> Result<()> {

@@ -182,15 +182,16 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         return resp
     if op == "sample_token":
         layers, cap_res = _resolve_capture_layers(req)
+        sampling = req.get("thinking_sampling") or req
         tid, piece = engine.sample_token(
             req.get("bank", "Base"),
             req.get("pen", "PayloadPen"),
             req.get("phase", "PayloadBody"),
             req.get("allowed_token_ids"),
             req.get("grammar_spec"),
-            temperature=req.get("temperature"),
-            top_p=req.get("top_p"),
-            min_p=req.get("min_p"),
+            temperature=sampling.get("temperature"),
+            top_p=sampling.get("top_p"),
+            min_p=sampling.get("min_p"),
             capture_layers=layers,
             capture_residual=cap_res,
         )

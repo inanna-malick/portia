@@ -152,17 +152,6 @@ const fn pattern_char_to_prompt_sym(b: u8) -> usize {
     }
 }
 
-pub(crate) fn prompt_rules_for_bits(bits: u64) -> Vec<PromptRuleId> {
-    let mut ids = canonical_prompt_rule_patterns()
-        .into_iter()
-        .map(|(rule, _)| rule)
-        .filter(|rule| rule.bit() & bits != 0)
-        .collect::<Vec<_>>();
-    ids.sort_unstable_by_key(|rule| *rule as usize);
-    ids.dedup();
-    ids
-}
-
 fn canonical_prompt_rule_patterns() -> Vec<(PromptRuleId, String)> {
     let raw_specs: &[(PromptRuleId, &[&str])] = &[
         (

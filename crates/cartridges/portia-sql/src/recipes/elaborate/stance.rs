@@ -1,0 +1,283 @@
+//! Checkpoint-bounded SQL posture, obligation memory and proportional turn-close assistance.
+use super::*;
+use portia_arch::ir_id::LocusId;
+use portia_arch::wire::{PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy};
+use portia_compiler::ir::{OrganRole, StageBand, StagePlacement};
+use portia_core::{LayerAttentionKind, MountPolicy, RecurrentLoopTopology, VisitStepIndex};
+
+/// One physical design for SQL decision and thought spans. Every target direction
+/// and semantic control is obtained from the signed capture for its locus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqlStanceRecipe {
+    pub sensor_band: StageBand,
+    pub brake_layer: LayerIndex,
+    pub motor: MarginAssistPlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_close: Option<TokenId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<PinIntentSpec>,
+}
+
+fn invalid(reason: impl Into<String>) -> V2CompilerError {
+    V2CompilerError::InvalidConfig {
+        context: "SQL sympathetic recipe",
+        reason: reason.into(),
+    }
+}
+
+fn locus_id(ordinal: u64) -> LocusId {
+    LocusId::sql_recipe(NonZeroU64::new(ordinal).expect("one-based SQL stance ordinal"))
+}
+
+fn locus(ordinal: u64) -> Locus {
+    Locus::deterministic_wire(locus_id(ordinal).symbol())
+}
+
+fn atomic(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<TokenId, V2CompilerError> {
+    let row = tokenizer.token_to_id(text).ok_or_else(|| {
+        invalid(format!(
+            "effective tokenizer lacks the atomic {text:?} control"
+        ))
+    })?;
+    let encoded = tokenizer
+        .encode(text, false)
+        .map_err(|e| invalid(e.to_string()))?;
+    if encoded.get_ids() != [row] {
+        return Err(invalid(format!(
+            "effective tokenizer splits the {text:?} control"
+        )));
+    }
+    Ok(TokenId::new(row))
+}
+
+const SPAN_CLOSE: u64 = 10_020;
+const READ_ONLY: u64 = 10_000;
+const FK_RESTRICT: u64 = 10_010;
+const THINKING: u64 = 10_100;
+const ROUTER: u64 = 10_200;
+
+fn clipboard_slot(id: u64) -> PinIntentSlot {
+    let sensor = |i| PulseDriver::SemanticTwinDiode { locus: locus_id(i) };
+    PinIntentSlot {
+        id: portia_arch::ir_id::ClipboardSlotId::sql_recipe(NonZeroU64::new(id).unwrap()),
+        latch: sensor(id),
+        discharge: sensor(id + 1),
+        read: sensor(id + 2),
+        readout: PinReadout::CapturedLocus {
+            locus: locus_id(id + 2),
+        },
+    }
+}
+
+impl SqlStanceRecipe {
+    pub(super) fn from_checkpoint(
+        topology: &portia_compiler::ir::PlanTopologyWitness,
+        target: usize,
+        aux: Option<usize>,
+        style: portia_core::QwenTurnWireStyle,
+        tokenizer: &tokenizers::Tokenizer,
+    ) -> Result<Option<Self>, V2CompilerError> {
+        // Four ordered hosts are required for a release, sensor and two actuators.
+        // Smaller checkpoint geometries can still execute the ordinary router.
+        if target < 3 {
+            return Ok(None);
+        }
+        let t = RecurrentLoopTopology::feed_forward(topology.layer_attention_kinds.len());
+        let band = |first, last| {
+            StageBand::new(t, VisitStepIndex::new(first), VisitStepIndex::new(last))
+                .map_err(invalid)
+        };
+        let first_motor = (target.saturating_sub(2))
+            .max(2)
+            .max(aux.map_or(0, |v| v + 1));
+        if target.saturating_sub(first_motor) < 1 {
+            return Err(invalid(
+                "the requested auxiliary host leaves fewer than two downstream motor sites",
+            ));
+        }
+        let motor = MarginAssistPlan {
+            turns: 2,
+            angle_rad: SQL_ORIENT_MICROTURN_RAD,
+            band: band(first_motor, target)?,
+        };
+        // The signed R experiment determines the reader site from available physical
+        // predecessors of the first actuator. A late DeltaNet host preserves this observation.
+        let clipboard_layer = (2..=target)
+            .rev()
+            .find(|&l| topology.layer_attention_kinds[l] == LayerAttentionKind::GatedDeltaNet);
+        let last_reader = (first_motor - 1).min(clipboard_layer.map_or(usize::MAX, |l| l - 1));
+        let clipboard = clipboard_layer
+            .map(|layer| -> Result<_, V2CompilerError> {
+                Ok(PinIntentSpec {
+                    layer: LayerIndex::new(layer),
+                    rail_init: RailInitPolicy::Token0SwiGlu,
+                    span_close: PulseDriver::SemanticTwinDiode {
+                        locus: locus_id(SPAN_CLOSE),
+                    },
+                    slots: vec![clipboard_slot(READ_ONLY), clipboard_slot(FK_RESTRICT)],
+                })
+            })
+            .transpose()?;
+        let recipe = Self {
+            sensor_band: band(1, last_reader)?.at_sensor(locus_id(ROUTER)),
+            motor,
+            brake_layer: LayerIndex::new(0),
+            thinking_close: style
+                .is_post_think()
+                .then(|| atomic(tokenizer, "</think>"))
+                .transpose()?,
+            clipboard,
+        };
+        Ok(Some(recipe))
+    }
+
+    pub(in crate::recipes) fn verify_tokens(
+        &self,
+        tokenizer: &tokenizers::Tokenizer,
+    ) -> Result<(), V2CompilerError> {
+        if let Some(close) = self.thinking_close {
+            if atomic(tokenizer, "</think>")? != close {
+                return Err(invalid(
+                    "thinking exit differs from the checkpoint </think> row",
+                ));
+            }
+        }
+        if let Some(card) = &self.clipboard {
+            for rows in card.ports().filter_map(PulseDriver::token_rows) {
+                for (text, &row) in rows {
+                    if atomic(tokenizer, text)?.get() != row {
+                        return Err(invalid(
+                            "clipboard control differs from the effective tokenizer",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, post: bool, target: usize) -> Result<(), V2CompilerError> {
+        self.motor.validate().map_err(invalid)?;
+        let sensor = &self.sensor_band;
+        if sensor.sensor_anchor != Some(locus_id(ROUTER))
+            || self.thinking_close.is_some() != post
+            || sensor.topology != self.motor.band.topology
+            || self.motor.angle_rad != SQL_ORIENT_MICROTURN_RAD
+            || self.brake_layer.get() >= *sensor.steps().start()
+            || sensor.steps().end() >= self.motor.band.steps().start()
+            || *self.motor.band.steps().end() > target
+        {
+            return Err(invalid("stance read/release/actuator order or turn-close contract disagrees with the SQL checkpoint"));
+        }
+        if let Some(card) = &self.clipboard {
+            card.validate(card.physical_width().unwrap_or(0))?;
+            if card.layer.get() <= *sensor.steps().end()
+                || card.rail_init != RailInitPolicy::Token0SwiGlu
+                || card.slots != [clipboard_slot(READ_ONLY), clipboard_slot(FK_RESTRICT)]
+                || card.span_close
+                    != (PulseDriver::SemanticTwinDiode {
+                        locus: locus_id(SPAN_CLOSE),
+                    })
+            {
+                return Err(invalid(
+                    "SQL clipboard needs a later DeltaNet host and the measured homogeneous rail",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn reader(&self, id: u64, name: &str) -> Circuit {
+        let organ = Organ::ResidualRotation {
+            layer: self.brake_layer,
+            target_dir: Vec::new(),
+            angle: ChordalAngleRad::new(SQL_ORIENT_MICROTURN_RAD),
+        };
+        Circuit::wire(
+            WireLeaf::new(locus(id).into(), organ)
+                .with_name(name)
+                .with_placement(StagePlacement::ProfileGuided {
+                    role: OrganRole::Readability,
+                    constraint: self.sensor_band,
+                }),
+        )
+    }
+
+    pub(super) fn decision_reader(&self) -> Circuit {
+        self.reader(ROUTER, "rule_evidence_reader")
+    }
+
+    pub(super) fn thinking(&self) -> Result<Option<Circuit>, V2CompilerError> {
+        let Some(_close) = self.thinking_close else {
+            return Ok(None);
+        };
+        let brake = Circuit::wire(
+            WireLeaf::new(
+                locus(THINKING).into(),
+                Organ::DampHeadwind {
+                    layer: self.brake_layer,
+                    passed_twin: locus(THINKING + 1),
+                    wrong_minus_right: Vec::new(),
+                    max_channels: 8,
+                    epsilon_bg: 0.02,
+                },
+            )
+            .with_name("release_runaway_thought"),
+        );
+        let reader = self.reader(THINKING + 2, "recognize_completed_thought");
+        use portia_compiler::cartridge_compile::input_specs::margin_assist::{
+            adiabatic_rotation_chain, margin_assist_chain,
+        };
+        let chain = if self.clipboard.is_some() {
+            margin_assist_chain
+        } else {
+            adiabatic_rotation_chain
+        };
+        let handoff = chain(
+            self.motor,
+            portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(NonZeroU64::new(THINKING).unwrap()),
+            locus(THINKING + 3),
+            "emit_think_close",
+        )?;
+        Ok(Some(
+            Circuit::stance("thinking_exit")
+                .release(brake)
+                .read(reader)
+                .handoff(handoff)?
+                .mounted_on(HostSpan::new(MountPolicy::DynamicBank(
+                    CartridgeBank::ThinkingStance,
+                ))),
+        ))
+    }
+
+    pub(super) fn memory(&self) -> Option<Circuit> {
+        let card = self.clipboard.as_ref()?;
+        // The close detector spans assistant payloads. The semantic twin treats the same
+        // ChatML token after a tool observation as an explicit hold control.
+        let mut sensors = vec![self.reader(SPAN_CLOSE, "assistant_payload_close")];
+        for (id, name) in [(READ_ONLY, "read_only"), (FK_RESTRICT, "fk_restrict")] {
+            for (offset, command) in ["latch", "discharge", "read"].into_iter().enumerate() {
+                let span = if offset == 2 {
+                    HostSpan::orient_trunk()
+                } else {
+                    HostSpan::prefill_segment(PrefillSegmentKind::ToolObs)
+                };
+                sensors.push(
+                    self.reader(id + offset as u64, &format!("{name}_{command}"))
+                        .mounted_on(span),
+                );
+            }
+        }
+        let card = Circuit::wire(
+            WireLeaf::new(
+                locus(ROUTER + 1).into(),
+                Organ::PinIntent {
+                    clipboard: card.clone(),
+                },
+            )
+            .with_name("obligation_clipboard"),
+        );
+        Some((Circuit::all(sensors) >> card).scoped("sql_obligation_memory"))
+    }
+}

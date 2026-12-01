@@ -284,6 +284,7 @@ impl WorkerTransport for MockInklingWorker {
         _phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
         self.sample_token_calls += 1;
         Err(WorkerFatalError::ProtocolMismatch(

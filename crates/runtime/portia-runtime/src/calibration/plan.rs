@@ -116,13 +116,13 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                 last_top_ids: prev_top_ids,
             })
         }
-        CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
+        CalibrationPlanMode::OnPolicy { decode_policy } => {
             let mut consumed_text = String::new();
             let mut remaining_post_plan_framing = post_plan.clone();
             let mut terminated_with_newline = false;
             let mut plan_rows = Vec::new();
 
-            for step_i in 0..max_plan_tokens.max(1) {
+            for step_i in 0..decode_policy.max_payload_tokens {
                 let gspec = (step_i == 0).then(|| {
                     GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string())
                 });
@@ -132,6 +132,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
                     RelayPhase::PlanBody,
                     None,
                     gspec,
+                    None,
                 )?;
                 let cur_top = if !sampled.top_token_ids.is_empty() {
                     sampled.top_token_ids.clone()

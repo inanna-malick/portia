@@ -644,6 +644,7 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         _phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<portia_core::GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> RuntimeResult<SampledTokenOutcome> {
         panic!("InklingExoIsaProtocol uses 1-RTT generate_span")
     }

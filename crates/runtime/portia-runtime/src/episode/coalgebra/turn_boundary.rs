@@ -149,16 +149,18 @@ pub(super) fn lift_turn_step<
             req,
             cont: turn_cont,
         } => {
-            if ledger.turn_tokens_generated >= ledger.config.max_tokens_per_turn {
+            let limit = ledger.config.decode_policy.limit(req.phase);
+            let generated = ledger.turn_tokens_generated.in_phase(req.phase);
+            if generated >= limit {
                 return Err(SessionRunError::TokenBudgetExceeded {
-                    tokens_generated: ledger.turn_tokens_generated,
-                    token_budget: ledger.config.max_tokens_per_turn,
+                    tokens_generated: generated,
+                    token_budget: limit,
                     phase_at_exhaustion: format!("{:?}", req.phase),
                     partial_text: P::partial_wire_text(&turn_cont.state),
                 }
                 .into());
             }
-            ledger.turn_tokens_generated += 1;
+            ledger.turn_tokens_generated.add(req.phase, 1);
             Ok(EpisodeStep::SampleToken {
                 req,
                 cont: EpisodeSampleCont {
@@ -183,7 +185,7 @@ pub(super) fn lift_turn_step<
             req,
             cont: turn_cont,
         } => {
-            if ledger.config.max_tokens_per_turn == 0 {
+            if ledger.config.decode_policy.max_payload_tokens == 0 && ledger.config.decode_policy.max_thinking_tokens == 0 {
                 return Err(SessionRunError::TokenBudgetExceeded {
                     tokens_generated: 0,
                     token_budget: 0,
@@ -223,7 +225,7 @@ pub(super) fn open_next_turn_or_complete<
             spans: ledger.spans,
         });
     }
-    ledger.turn_tokens_generated = 0;
+    ledger.turn_tokens_generated = Default::default();
     let spec = env_state.next_turn_spec(&ledger)?;
     let turn_step = P::begin_turn_coalgebra(ledger.bank_resolution.clone(), &spec, ledger.config.model_family.as_ref(), P::bind_data_syntax(portia_sql_types::lexer::sql_has_unclosed_quote));
     lift_turn_step(env_state, ledger, turn_step)

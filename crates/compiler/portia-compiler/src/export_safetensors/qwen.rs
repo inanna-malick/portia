@@ -374,8 +374,12 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 .context("composing native MLP replacements with widening")?;
         }
     }
+    let mut clipboard_slots = Vec::new();
     if !cart.pin_intents.is_empty() {
-        plan = pin_intent::lower(checkpoint_dir, &cart.pin_intents, plan)?;
+        if cart.pin_intents.iter().any(|s|matches!(s.rail_init,portia_arch::wire::RailInitPolicy::CapturedToken0SwiGlu(_)|portia_arch::wire::RailInitPolicy::FittedSemantic(_))) {
+            ensure!(cart.vocab_patches.is_empty() && resolved_projected_dense_edits.is_empty(),"transport witness requires a separately staged upstream checkpoint");
+        }
+        (plan,clipboard_slots) = pin_intent::lower(checkpoint_dir,cartridge_json.parent().context("missing cartridge parent")?, &cart.pin_intents, plan)?;
     }
 
     for proj in &resolved_projected_dense_edits {
@@ -583,7 +587,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed")?;
 
     certified::read_back(staged.stage_dir(), &hf, &cart, exported_widened_slots)?;
-    pin_intent::verify_signals(staged.stage_dir(), &cart.pin_intents)
+    pin_intent::verify_signals(checkpoint_dir, staged.stage_dir(), &cart.pin_intents)
         .context("verifying staged PinIntent control signals")?;
     if is_tied_ckpt {
         verify_tied_vocab_tensors_equal(staged.stage_dir())
@@ -612,6 +616,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         &emitted_banks,
     )?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        clipboard_slots,
         placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: placement.as_str().to_string(),

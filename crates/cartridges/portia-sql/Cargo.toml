@@ -45,6 +45,7 @@ llguidance = { workspace = true }
 serde_json.workspace = true
 
 [dev-dependencies]
+portia-core = { workspace = true, features = ["proptest-support"] }
 llguidance.workspace = true
 half.workspace = true
 safetensors.workspace = true

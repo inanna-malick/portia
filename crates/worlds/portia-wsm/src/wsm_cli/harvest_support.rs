@@ -4,7 +4,7 @@
 use crate::wsm_cmd::bf16_gate::{
     default_live_bf16_background_prefixes, static_silent_background_prefixes, MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use half::bf16;
 use portia_compiler::ir::lowered_plan::PlanTopologyWitness;
 use portia_compiler::model_identity::compute_snapshot_compatibility_key;
@@ -13,7 +13,7 @@ use portia_compiler::{
     write_f64_row_matrices_sidecar, Qwen35CheckpointConfig,
 };
 use portia_core::relay::protocol::sibling_deflation::{InspectBf16ForwardRequest, LayerHookPoint};
-use portia_core::{CartridgeBank, ComputeDtype, LayerIndex};
+use portia_core::{CartridgeBank, ComputeDtype};
 use portia_worlds_extra::category::CategoryDomainKind;
 use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
 use safetensors::tensor::{Dtype, SafeTensors};
@@ -54,6 +54,10 @@ pub struct WsmHarvestRootRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsmHarvestMetadata {
+    pub guard_roots: Vec<WsmHarvestRootRecord>,
+    /// The common fitter measures each allocated candidate with its exact predecessor mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_request: Option<portia_arch::wire::placement::PlacementMeasurementPlan>,
     pub total_roots: usize,
     pub lanes_per_root: usize,
     pub inspect_layer: usize,
@@ -67,8 +71,7 @@ pub struct WsmHarvestMetadata {
     pub divergent_pairs_count: usize,
     #[serde(default)]
     pub measured_capture_dtype: String,
-    #[serde(default)]
-    pub supervision_source: String,
+    pub supervision: Vec<super::harvest_runner::supervision::HarvestSupervision>,
     #[serde(default)]
     pub exact_bf16_zero: bool,
     #[serde(default)]
@@ -77,7 +80,10 @@ pub struct WsmHarvestMetadata {
     pub background_activation_rows: usize,
 }
 
+#[derive(Default)]
 pub(super) struct CapturedBf16Background {
+    pub residuals: Vec<Vec<f64>>,
+    pub prefix_ids: Vec<String>,
     pub prefixes_captured: usize,
     pub rows: Vec<Vec<f64>>,
 }
@@ -174,30 +180,16 @@ pub(super) fn rows_bf16_separable(a: &[f64], b: &[f64]) -> bool {
     diff_sq.sqrt() > 2e-2 * scale
 }
 
-fn read_bf16_mlp_input_sidecar_rows(
+fn read_bf16_sidecar_rows(
+    st: &SafeTensors,
     sidecar_path: &Path,
+    name: &str,
     inspect_layer: usize,
     expected_cols: usize,
-) -> Result<Option<Vec<Vec<f64>>>> {
-    if !sidecar_path.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(sidecar_path).with_context(|| {
-        format!(
-            "failed reading harvest bf16 background sidecar {}",
-            sidecar_path.display()
-        )
-    })?;
-    let st = SafeTensors::deserialize(&bytes).map_err(|e| {
-        anyhow::anyhow!(
-            "corrupt harvest bf16 background sidecar {}: {e}",
-            sidecar_path.display()
-        )
-    })?;
-    let tensor_key = format!("mlp_input.{inspect_layer}");
-    let Ok(view) = st.tensor(&tensor_key) else {
-        return Ok(None);
-    };
+) -> Result<Vec<Vec<f64>>> {
+    let tensor_key = format!("{name}.{inspect_layer}");
+    let view = st.tensor(&tensor_key)
+        .with_context(|| format!("background archive {} lacks {tensor_key}", sidecar_path.display()))?;
     ensure!(
         view.dtype() == Dtype::BF16 && view.shape().len() == 2 && view.shape()[1] == expected_cols,
         "harvest bf16 background tensor `{tensor_key}` in {} has unexpected dtype/shape ({:?}, {:?}; expected BF16 [T, {expected_cols}])",
@@ -228,7 +220,7 @@ fn read_bf16_mlp_input_sidecar_rows(
         }
         rows.push(row);
     }
-    Ok(Some(rows))
+    Ok(rows)
 }
 
 pub(super) fn capture_harvest_bf16_background_rows(
@@ -247,11 +239,10 @@ pub(super) fn capture_harvest_bf16_background_rows(
     let mut batches = default_live_bf16_background_prefixes(num_background_prefixes, stops)?;
     batches.extend(static_silent_background_prefixes(stops)?);
 
-    let lk = LayerIndex::new(inspect_layer);
-    let mut bg_rows = Vec::new();
+    let mut captured = CapturedBf16Background { prefixes_captured: batches.len(), ..Default::default() };
     for (idx, batch) in batches.iter().enumerate() {
         let sc_path = tmp_dir.join(format!("bg_prefix_{idx:04}.safetensors"));
-        let reply = WorkerTransport::inspect_bf16_forward(
+        WorkerTransport::inspect_bf16_forward(
             worker,
             InspectBf16ForwardRequest {
                 token_ids: batch.clone(),
@@ -260,7 +251,7 @@ pub(super) fn capture_harvest_bf16_background_rows(
                 restore_layer_inputs: BTreeMap::new(),
                 restore_sidecar_path: None,
                 record_sidecar_out: Some(sc_path.clone()),
-                return_layer_inputs_inline: true,
+                return_layer_inputs_inline: false,
                 top_k_logits: 1,
             },
         )
@@ -270,43 +261,21 @@ pub(super) fn capture_harvest_bf16_background_rows(
             )
         })?;
 
-        let batch_rows = if let Some(rows) =
-            read_bf16_mlp_input_sidecar_rows(&sc_path, inspect_layer, hidden_dim)?
-        {
-            rows
-        } else if let Some(inline_rows) = reply
-            .layers
-            .get(&lk)
-            .filter(|l| !l.layer_inputs_f32.is_empty())
-            .map(|l| &l.layer_inputs_f32)
-        {
-            let mut conv = Vec::with_capacity(inline_rows.len());
-            for (r_idx, r) in inline_rows.iter().enumerate() {
-                ensure!(
-                    r.len() == hidden_dim && r.iter().all(|v| v.is_finite()),
-                    "inline layer_inputs_f32[{r_idx}] dimension/finiteness mismatch on background prefix {idx}: len={} (expected {hidden_dim})",
-                    r.len()
-                );
-                conv.push(r.iter().map(|&v| bf16::from_f32(v).to_f64()).collect());
-            }
-            conv
-        } else {
-            bail!(
-                "worker inspect_bf16_forward on background prefix {idx} emitted neither `mlp_input.{inspect_layer}` sidecar nor inline `layer_inputs_f32`"
-            );
-        };
-        ensure!(
-            batch_rows.len() == batch.len(),
-            "background prefix {idx} captured {} rows, expected {}",
-            batch_rows.len(),
-            batch.len()
-        );
-        bg_rows.extend(batch_rows);
+        let bytes = fs::read(&sc_path).with_context(|| format!("open background prefix {idx} sidecar"))?;
+        let archive = SafeTensors::deserialize(&bytes)?;
+        let batch_rows = read_bf16_sidecar_rows(&archive, &sc_path, "mlp_input", inspect_layer, hidden_dim)?;
+        let residuals = read_bf16_sidecar_rows(&archive, &sc_path, "residual", inspect_layer, hidden_dim)?;
+        ensure!(batch_rows.len() == batch.len() && residuals.len() == batch.len(),
+            "background prefix {idx}: expected {} paired gate/residual rows", batch.len());
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        for token in batch { hasher.update(token.to_le_bytes()); }
+        let id = format!("neutral-bpe/{:x}", hasher.finalize());
+        captured.prefix_ids.extend(std::iter::repeat_n(id, batch_rows.len()));
+        captured.rows.extend(batch_rows);
+        captured.residuals.extend(residuals);
     }
-    Ok(CapturedBf16Background {
-        prefixes_captured: batches.len(),
-        rows: bg_rows,
-    })
+    Ok(captured)
 }
 
 pub(super) fn verify_and_load_world_sidecar(

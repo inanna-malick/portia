@@ -10,7 +10,9 @@ mod controls;
 mod native_replace;
 mod physical;
 pub mod stance_capture;
+pub mod topic_fence;
 pub use physical::{realize_native_groups, CategoryCircuitEvidence};
+mod scoped;
 mod slot_fit;
 mod spec;
 
@@ -22,7 +24,7 @@ pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
 pub use slot_fit::{condition_readout_with_sibling_cov, whiten_readout_against_norm_weight};
 pub use spec::{
     is_category_v2_compile_input, NativeRealization, NativeControlArtifact, CategoryCompileOptions,
-    CategoryNativeMlpBlockSpec, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
+    CategoryNativeMlpBlockSpec, GateRowSource, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 
 use crate::cartridge_compile::MountTarget;
@@ -492,6 +494,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
     });
 
     let mut capture = bind_sidecar_if_present(input_json, &spec, plan)?;
+    spec.validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
 
     if spec.slot_obligations.iter().any(|ob| ob.contrastive_stance.is_some()) {
         anyhow::ensure!(matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors {

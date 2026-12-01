@@ -83,7 +83,7 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
     let mut first_tape = None;
     for close_id in [TOKEN_THINK_CLOSE, 991] {
         worker.samples.extend([(TOKEN_NEWLINE, "\n".into(), vec![]), (close_id, "</think>".into(), vec![])]);
-        let turn = capture(&mut worker, &mut cache, &prefix, CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 });
+        let turn = capture(&mut worker, &mut cache, &prefix, CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(2) });
         assert_eq!(turn.spans[0].token_ids, [100, TOKEN_NEWLINE, TOKEN_NEWLINE, close_id]);
         let thought = turn.post_think.as_ref().unwrap();
         assert!(!thought.teacher_forced);
@@ -125,9 +125,8 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
 }
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
-use portia_core::bpe::{
-    TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,
-};
+use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
+use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_K, TOKEN_SPACE_AS};
 use portia_core::relay::{
     has_completed_close_tag_outside_literals, normalize_wire_chunk,
     verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,
@@ -607,7 +606,7 @@ proptest! {
         let reply = if operator_approves { SessionInterruptReply::ApproveWrite } else { SessionInterruptReply::VetoWrite };
         let cfg = EpisodeConfig {
             max_turns: 8,
-            max_tokens_per_turn: 128,
+            decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(128),
             model_family: None,
             prior_kv_has_tool_obs: false,
             base_ui_turn_index: 0,
@@ -740,7 +739,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
         "<schema>accounts(id)</schema>\nUpdate account 7 to 900.",
         EpisodeConfig {
             max_turns: 10,
-            max_tokens_per_turn: 128,
+            decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(128),
             model_family: None,
             prior_kv_has_tool_obs: false,
             base_ui_turn_index: 0,
@@ -880,7 +879,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         0,
         &history,
         common::calibration_header(Mode::Result),
-        CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
+        CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(16) },
         ForcedPayloadSpec {
             body_tokens: vec![(7001, "{\"rows\":[],\"summary\":\"".into()), (7002, "ok".into()), (7003, "\"}".into())],
             close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (8001, "</result>".into())],
