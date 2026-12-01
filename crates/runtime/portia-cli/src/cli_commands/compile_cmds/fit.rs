@@ -45,12 +45,18 @@ impl FitDevice {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+enum FitInvocation {
+    #[default]
+    Operator,
+    RebuildingNativeSource,
+    InstalledOverlay(Box<portia_compiler::wire::fitting::NativeOrigin>),
+}
+
 #[derive(Debug, Default, Clone, clap::Args)]
 pub struct FitArgs {
     #[arg(skip)]
-    native_origin: Option<Box<portia_compiler::wire::fitting::NativeOrigin>>,
-    #[arg(skip)]
-    native_source_pass: bool,
+    invocation: FitInvocation,
     /// Fit inhabited stages on targeted captures, or enforce release evidence coverage.
     #[arg(long,value_enum,conflicts_with_all=["emit_circuit_plan","emit_placement_request"])]
     pub compilation_mode: Option<FitMode>,
@@ -72,11 +78,15 @@ pub struct FitArgs {
 
 impl FitArgs {
     fn bind_origin(&self,mut fit:PreparedFit)->Result<PreparedFit>{
-        if let Some(origin)=&self.native_origin { fit.bind_native_origin((**origin).clone())?; }
+        if let FitInvocation::InstalledOverlay(origin) = &self.invocation {
+            fit.bind_native_origin((**origin).clone())?;
+        }
         Ok(fit)
     }
     fn report(&self,manifest:&portia_compiler::wire::WireCartridgeManifestJson)->Result<()>{
-        if !self.native_source_pass { println!("{}",serde_json::to_string(&manifest.compilation)?); }
+        if !matches!(self.invocation, FitInvocation::RebuildingNativeSource) {
+            println!("{}", serde_json::to_string(&manifest.compilation)?);
+        }
         Ok(())
     }
 }
@@ -86,7 +96,7 @@ fn prepare_for_stage(
     mode: CompilationMode,
     dir: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
-    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, _installed:Option<&Path>,
+    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, installed:Option<&Path>,
 ) -> Result<PreparedFit> {
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
@@ -140,6 +150,7 @@ fn prepare_for_stage(
         );
     }
     let mut spec = portia_sql::recipes::read_sql_capture(path)?;
+    spec.hydrate_fit_readouts(path, installed)?;
     if let Some((archive,_))=replay {spec.fit_evidence.stage_replay=Some(archive.clone());}
     let raw = spec
         .lowered_circuit_plan
@@ -270,7 +281,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 category.as_ref(), None,None,args.installed_checkpoint.as_deref(),
             )?,
         ),
-        _ => {
+        (Some(_), None) | (None, Some(_)) => anyhow::bail!("offline fitting requires both the archived request and response"),
+        (None, None) => {
             // Retain request/response/tensors beside the executable for independent operator replay.
             let work = dir.join(format!(
                 "{}.fit",
@@ -283,7 +295,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .prefix("run-")
                 .tempdir_in(work)?
                 .keep();
-            if let Some(layout)=staged::layout(input,category.as_ref())? {
+            if let Some(layout)=staged::layout(input,category.as_ref(),args.installed_checkpoint.as_deref())? {
                 return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
             }
             let req = saved.join("request.json");

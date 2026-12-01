@@ -12,13 +12,50 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 fn hash_file(path: &Path) -> Result<String> {
     let mut sum = Sha256::new();
     std::io::copy(&mut BufReader::new(File::open(path)?), &mut sum)?;
     Ok(format!("{:x}", sum.finalize()))
+}
+
+struct RegisteredRailCapture {
+    path: PathBuf,
+    layer: portia_core::LayerIndex,
+}
+
+impl RegisteredRailCapture {
+    fn open(dir: &Path, witness: &RailConsumerWitness) -> Result<Self> {
+        let name = Path::new(&witness.capture_file);
+        ensure!(name.components().count() == 1 && matches!(name.components().next(), Some(Component::Normal(_))),
+            "invalid consumer capture filename");
+        let base = dir.canonicalize()?;
+        let path = base.join(name).canonicalize()?;
+        ensure!(path.starts_with(&base) && hash_file(&path)? == witness.capture_sha256,
+            "physical rail capture escaped custody or changed");
+
+        let (_, header) = read_safetensors_header(&path)?;
+        let metadata = header.metadata().as_ref().context("missing physical consumer provenance")?;
+        witness.producer.validate()?;
+        witness.baseline.validate()?;
+        ensure!(metadata.get("producer_sha256") == Some(&witness.producer.sha256)
+            && metadata.get("baseline_sha256") == Some(&witness.baseline.sha256)
+            && witness.producer.sha256 != witness.baseline.sha256,
+            "rail capture checkpoint identities differ from the registered operands");
+        ensure!(portia_core::provenance::is_valid_sha256_hex(&witness.request_sha256)
+            && metadata.get("request_sha256") == Some(&witness.request_sha256), "rail request SHA mismatch");
+        let prefixes: Vec<Vec<u32>> = serde_json::from_str(metadata.get("prefixes").context("capture prefix evidence missing")?)?;
+        ensure!(prefixes == witness.consumer_prefixes, "capture prefix/layer custody mismatch");
+        let layer = metadata.get("consumer_layer").context("missing physical rail layer")?.parse()?;
+        Ok(Self { path, layer: portia_core::LayerIndex::new(layer) })
+    }
+}
+
+/// Recover the physical consumer layer from its authenticated capture.
+pub fn receiver_rail_capture_layer(dir: &Path, witness: &RailConsumerWitness) -> Result<portia_core::LayerIndex> {
+    Ok(RegisteredRailCapture::open(dir, witness)?.layer)
 }
 
 /// Check the native rail producer against the same checkpoint inventory that
@@ -529,19 +566,8 @@ pub(super) fn receiver(
         "token-zero SwiGLU producer must precede DeltaNet consumer"
     );
     verify_installed_rail_producer(source, w)?;
-    ensure!(
-        Path::new(&w.capture_file).components().count() == 1
-            && matches!(
-                Path::new(&w.capture_file).components().next(),
-                Some(Component::Normal(_))
-            ),
-        "invalid consumer capture filename"
-    );
-    let capture = evidence_dir.join(&w.capture_file);
-    ensure!(
-        hash_file(&capture)? == w.capture_sha256,
-        "native receiver capture digest mismatch"
-    );
+    let capture = RegisteredRailCapture::open(evidence_dir, w)?;
+    ensure!(capture.layer == portia_core::LayerIndex::new(layer), "capture prefix/layer custody mismatch");
     ensure!(
         w.consumer_prefixes.len() >= 2
             && w.consumer_prefixes.first().is_some_and(Vec::is_empty)
@@ -553,40 +579,14 @@ pub(super) fn receiver(
                 .all(|&t| (t as usize) < vocab),
         "capture needs a cold and distinct warm effective-token prefix"
     );
-    let (_, meta) = read_safetensors_header(&capture)?;
-    let metadata = meta
-        .metadata()
-        .as_ref()
-        .context("missing physical consumer provenance")?;
-    let tagged: Vec<Vec<u32>> = serde_json::from_str(
-        metadata
-            .get("prefixes")
-            .context("capture prefix evidence missing")?,
-    )?;
-    ensure!(
-        tagged == w.consumer_prefixes && metadata.get("consumer_layer") == Some(&layer.to_string()),
-        "capture prefix/layer custody mismatch"
-    );
-    w.baseline.validate()?;
-    ensure!(
-        metadata.get("producer_sha256") == Some(&w.producer.sha256)
-            && metadata.get("baseline_sha256") == Some(&w.baseline.sha256)
-            && w.producer.sha256 != w.baseline.sha256,
-        "rail capture checkpoint identities differ from the registered operands"
-    );
-    ensure!(
-        portia_core::provenance::is_valid_sha256_hex(&w.request_sha256)
-            && metadata.get("request_sha256") == Some(&w.request_sha256),
-        "rail request SHA mismatch"
-    );
-    check_readout(source, &capture, w, vocab)?;
+    check_readout(source, &capture.path, w, vocab)?;
     let gamma_names = ["model.", "model.language_model.", "model.llm."]
         .map(|p| format!("{p}layers.{layer}.input_layernorm.weight"));
     let (_, gamma) = read_checkpoint_tensor_f64(source, &gamma_names)?;
     let rail = w
         .frame
         .rail_reader(&gamma.into_iter().map(|x| x as f32).collect::<Vec<_>>())?;
-    LexicalReceiver::from_consumer_capture(&capture, "consumer", vocab, tagged.len(), rail)
+    LexicalReceiver::from_consumer_capture(&capture.path, "consumer", vocab, w.consumer_prefixes.len(), rail)
         .map_err(Into::into)
 }
 

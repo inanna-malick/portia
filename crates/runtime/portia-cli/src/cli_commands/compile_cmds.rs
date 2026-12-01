@@ -150,6 +150,9 @@ pub struct CompileArgs {
     /// Resolve a RailCapturePlan against the original and producer-installed checkpoints.
     #[arg(long,requires="input_json",conflicts_with_all=["emit_placement_request","emit_circuit_plan","compilation_mode"])]
     pub emit_rail_capture_request: bool,
+    /// Create the capture plan's absent producer checkpoint with this many allocated SwiGLU slots.
+    #[arg(long, requires = "emit_rail_capture_request")]
+    pub materialize_rail_preview_width: Option<std::num::NonZeroUsize>,
     /// Resolve a RailFramePlan and its coactive physical addresses against the tied checkpoint.
     #[arg(long,requires="input_json",conflicts_with_all=["emit_rail_capture_request","emit_placement_request","emit_circuit_plan","compilation_mode"])]
     pub emit_rail_frame_request: bool,
@@ -172,7 +175,17 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
         let request=if args.emit_rail_frame_request {
             serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_frame(&serde_json::from_value(plan)?,base)?)?
         } else {
-            serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_capture(&serde_json::from_value(plan)?,base)?)?
+            let plan: portia_compiler::wire::RailCapturePlan = serde_json::from_value(plan)?;
+            if let Some(width) = args.materialize_rail_preview_width {
+                let hi = plan.probe_count.checked_mul(2)
+                    .and_then(|n| plan.producer_slot_lo.checked_add(n))
+                    .context("rail preview slot range overflows")?;
+                portia_compiler::export_safetensors::materialize_phase_carrier_preview(
+                    &base.join(&plan.baseline_checkpoint), &base.join(&plan.producer_checkpoint),
+                    plan.producer_slot_lo..hi, &plan.frame, plan.probe_count, plan.amplitude, width.get(),
+                )?;
+            }
+            serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_capture(&plan,base)?)?
         };
         let parent=out_json.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let out=tempfile::NamedTempFile::new_in(parent)?;

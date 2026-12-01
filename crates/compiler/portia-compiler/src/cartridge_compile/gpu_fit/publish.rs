@@ -1,9 +1,10 @@
 //! Replay the exact lowering and independently execute the emitted coefficients in BF16.
 mod native;
 mod shutters;
+mod routing;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
-use crate::wire::fitting::CompilationReceipt;
+use crate::wire::fitting::{CompilationReceipt, NumericalFitTransaction};
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::{MountPolicy, WireBankKey};
@@ -11,7 +12,7 @@ use safetensors::{Dtype, SafeTensors};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
@@ -178,11 +179,24 @@ impl PreparedFit {
     }
 }
 
+/// Constructed together once all three input digests have been verified.
+struct VerifiedNumericalFit {
+    receipt: NumericalFitTransaction,
+    request: PathBuf,
+    response: PathBuf,
+    coefficients: PathBuf,
+}
+
+impl VerifiedNumericalFit {
+    fn inputs(&self) -> [&Path; 3] {
+        [&self.request, &self.response, &self.coefficients]
+    }
+}
+
 pub struct FittedCandidate {
     pub manifest: WireCartridgeManifestJson,
     pub measurements: BTreeMap<String, BTreeMap<String, f64>>,
-    pub numerical: Option<crate::wire::fitting::NumericalFitTransaction>,
-    source_files: Vec<std::path::PathBuf>,
+    numerical: Option<VerifiedNumericalFit>,
     verified_sha256: String,
 }
 
@@ -195,11 +209,12 @@ impl FittedCandidate {
         Ok(format!("{:x}",hash.finalize()))
     }
     pub(super) fn verify_source(&self,prepared:&PreparedFit)->Result<()> {
-        ensure!(self.verified_sha256==Self::transaction_digest(&prepared.request,&self.manifest,self.numerical.as_ref())?, "private stage candidate changed after its coefficient verification");
+        let receipt = self.numerical.as_ref().map(|fit| &fit.receipt);
+        ensure!(self.verified_sha256==Self::transaction_digest(&prepared.request,&self.manifest,receipt)?, "private stage candidate changed after its coefficient verification");
         Ok(())
     }
     pub fn numerical_files(&self)->Option<(&Path,&Path)> {
-        self.source_files.first().zip(self.source_files.get(1)).map(|(r,s)|(r.as_path(),s.as_path()))
+        self.numerical.as_ref().map(|fit| (fit.request.as_path(), fit.response.as_path()))
     }
 }
 
@@ -232,7 +247,7 @@ pub fn realize_fitted_coefficients(
     let Some((request_file,response_file))=files else {
         ensure!(request.stages.is_empty() && (native.is_some() || !prepared.phase_carriers.is_empty()),"missing numerical fit artifacts");
         manifest.seal_physical_executable()?;
-        return Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None,source_files:Vec::new()});
+        return Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None});
     };
     ensure!(!request.stages.is_empty(),"native-only realization does not consume numerical artifacts");
     let request_bytes = std::fs::read(request_file)?;
@@ -416,7 +431,18 @@ pub fn realize_fitted_coefficients(
         manifest.bisimulation_receipt=Some(join_observations(manifest.bisimulation_receipt.take(),fitted)?);
     }
     manifest.seal_physical_executable()?;
-    Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,Some(&numerical))?,manifest,measurements,numerical:Some(numerical),source_files:vec![request_file.to_owned(),response_file.to_owned(),coeff_path]})
+    let verified_sha256 = FittedCandidate::transaction_digest(request, &manifest, Some(&numerical))?;
+    Ok(FittedCandidate {
+        manifest,
+        measurements,
+        verified_sha256,
+        numerical: Some(VerifiedNumericalFit {
+            receipt: numerical,
+            request: request_file.to_owned(),
+            response: response_file.to_owned(),
+            coefficients: coeff_path,
+        }),
+    })
 }
 
 fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fitted:crate::wire::WireBisimulationReceipt) -> Result<crate::wire::WireBisimulationReceipt>{
@@ -441,8 +467,9 @@ fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fit
 
 pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, output:&Path)->Result<WireCartridgeManifestJson>{
     ensure!(!prepared.partial,"cannot publish a partial executable");
-    let FittedCandidate{mut manifest, measurements,numerical,source_files,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
-    prepared.check_output(output,installed,&source_files.iter().map(|f|f.as_path()).collect::<Vec<_>>())?;
+    let FittedCandidate{mut manifest, measurements,numerical,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
+    let inputs = numerical.as_ref().map(VerifiedNumericalFit::inputs);
+    prepared.check_output(output, installed, inputs.as_ref().map_or(&[], |paths| paths.as_slice()))?;
     let request=&prepared.request;
     let identity=&request.checkpoint.compatibility;
     let executable_sha256 = manifest.physical_executable_sha256()?;
@@ -483,12 +510,13 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         }
     }
     ensure!(prepared.native_origin.is_some()==prepared.native_source.is_some(),"missing verified original native compilation for this marked overlay");
+    let rapid_projection = prepared.rapid_bank_projection(&manifest, interference.as_ref())?;
     manifest.compilation = Some(CompilationReceipt {
         native_origin: prepared.native_origin,
         mode: request.compilation_mode,
         plan_sha256: request.plan_sha256.clone(),
         capture_sha256: request.source_sha256.clone(),
-        numerical,
+        numerical: numerical.map(|fit| fit.receipt),
         executable_sha256,
         interference,
         measurements,
@@ -497,7 +525,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         stages: prepared.outcomes,
     });
     match (prepared.routing, installed) {
-        (Some(routing), Some(dir)) => request.bind_dynamic_release(&mut manifest, &routing, dir, output)?,
+        (Some(routing), Some(dir)) => request.bind_dynamic_release(&mut manifest, &routing, rapid_projection, dir, output)?,
         (Some(_), None) => bail!("dynamic bank release requires the installed checkpoint"),
         (None, _) => ensure!(
             manifest.banks.is_empty(),

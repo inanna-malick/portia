@@ -466,18 +466,27 @@ impl StagedCheckpointPublication {
 
     /// Publish the staged directory to `output_dir` via a single no-clobber directory rename (`R2-16`).
     pub fn publish_no_clobber(self) -> Result<PatchReceipt, SurgeonError> {
-        if let Ok(stage_fd) = File::open(self.stage_dir.path()) {
-            let _ = stage_fd.sync_all();
-        }
-        rename_dir_no_clobber(self.stage_dir.path(), &self.output_dir)?;
+        publish_checkpoint_dir_no_clobber(self.stage_dir.path(), &self.output_dir)?;
         let _ = self.stage_dir.keep();
-        if let Some(parent) = self.output_dir.parent() {
-            if let Ok(dir_fd) = File::open(parent) {
-                let _ = dir_fd.sync_all();
-            }
-        }
         Ok(self.receipt)
     }
+}
+
+/// Promote a completed, verified checkpoint using the same no-clobber publication as a staged patch.
+pub fn publish_checkpoint_dir_no_clobber(stage: &Path, output: &Path) -> Result<(), SurgeonError> {
+    if let Ok(dir) = File::open(stage) {
+        let _ = dir.sync_all();
+    }
+    rename_dir_no_clobber(stage, output)?;
+    let mut parents = std::collections::BTreeSet::new();
+    parents.extend(stage.parent());
+    parents.extend(output.parent());
+    for parent in parents {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn rename_dir_no_clobber(stage: &Path, output: &Path) -> Result<(), SurgeonError> {

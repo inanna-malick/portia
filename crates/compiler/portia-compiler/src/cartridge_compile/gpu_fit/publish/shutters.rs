@@ -2,7 +2,7 @@
 use crate::{
     cartridge_compile::gpu_fit::FitRequest,
     wire::{
-        deployment::{BankRoutingPlan, InstalledSubstrate},
+        deployment::{BankRoutingPlan, InstalledSubstrate, RapidBankProjection},
         WireCartridgeManifestJson,
     },
 };
@@ -15,7 +15,8 @@ impl FitRequest {
     pub fn bind_dynamic_release(
         &self,
         manifest: &mut WireCartridgeManifestJson,
-        routing: &BankRoutingPlan,
+        declared: &BankRoutingPlan,
+        rapid_projection: Option<RapidBankProjection>,
         checkpoint: &Path,
         output: &Path,
     ) -> Result<()> {
@@ -35,6 +36,8 @@ impl FitRequest {
             self.installed_substrate_sha256.as_ref() == Some(&installed.sha256),
             "missing or mismatched installed substrate digest in capture"
         );
+        let projected = rapid_projection.as_ref().map(RapidBankProjection::effective_routing).transpose()?;
+        let routing = projected.as_ref().unwrap_or(declared);
         let shutters = match (&installed.recurrent_host, &self.recurrent_shutter_request) {
             (None, None) => None,
             (Some(_), Some(request)) => {
@@ -66,7 +69,7 @@ impl FitRequest {
                 anyhow::bail!("a shutter request requires installed recurrent registers")
             }
         };
-        manifest.bind_dynamic_bank_release_with_shutters(routing, installed, shutters)?;
+        manifest.bind_projected_bank_release(routing, installed, shutters, rapid_projection)?;
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ pub(super) mod shutter_test;
 pub(super) mod tests;
 mod transport;
 mod phase;
-pub use phase::{phase_carrier_entry,verify_phase_carrier};
+pub use phase::{materialize_phase_carrier_preview, phase_carrier_entry,verify_phase_carrier};
 use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{
@@ -25,7 +25,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-pub use transport::{prepare_rail_capture, prepare_rail_frame, verify_installed_rail_producer};
+pub use transport::{prepare_rail_capture, prepare_rail_frame, verify_installed_rail_producer, receiver_rail_capture_layer};
 
 fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
     let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));

@@ -1,5 +1,5 @@
 //! Rebuild the physical native checkpoint from the original measured program before fitting its overlay.
-use super::{CategoryV2CompileInputSpec, FitArgs, FitMode};
+use super::{CategoryV2CompileInputSpec, FitArgs, FitInvocation, FitMode};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::gpu_fit::{NativeFitSource, TensorFile},
@@ -107,7 +107,7 @@ pub(super) fn install_for_overlay(
         return Ok(None);
     };
     ensure!(
-        !args.native_source_pass,
+        matches!(args.invocation, FitInvocation::Operator),
         "nested native source captures are invalid"
     );
     let installed_sha = evidence
@@ -201,7 +201,7 @@ fn install(
             fit_response: response,
             installed_checkpoint: Some(source.clone()),
             fit_device: args.fit_device,
-            native_source_pass: true,
+            invocation: FitInvocation::RebuildingNativeSource,
             ..Default::default()
         },
         mode,
@@ -227,6 +227,17 @@ fn install(
         "native source must publish its complete independent measured permanent program"
     );
     receipt.validate()?;
+    if let Some(files) = &original.numerical {
+        let transaction = receipt
+            .numerical
+            .as_ref()
+            .context("missing registered original numerical transaction")?;
+        ensure!(
+            transaction.request_sha256 == files.request.sha256
+                && transaction.response_sha256 == files.response.sha256,
+            "recompiled native source consumed different offline request or response bytes"
+        );
+    }
     let mut stages = BTreeMap::new();
     for pin in &manifest.pin_intents {
         let RailInitPolicy::FittedSemantic(proof) = &pin.rail_init else {
@@ -264,6 +275,7 @@ fn install(
             ..Default::default()
         },
     )?;
+    w0.verify_at(&source)?;
     let independent = physical
         .installed_substrate
         .as_ref()
@@ -283,12 +295,9 @@ fn install(
     } else {
         // Each immutable checkpoint is installed once. Racing compilers verify the winning bytes.
         let retained = work.join(format!("native-{installed_sha}"));
-        if !retained.try_exists()? {
-            if let Err(error) = fs::rename(&staged, &retained) {
-                if !retained.try_exists()? {
-                    return Err(error.into());
-                }
-            }
+        match safetensors_surgeon::publish_checkpoint_dir_no_clobber(&staged, &retained) {
+            Ok(()) | Err(safetensors_surgeon::SurgeonError::DestinationAlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
         verify_export(&retained, &physical, independent)?;
         retained.canonicalize()?
@@ -304,7 +313,7 @@ fn install(
     let _transaction_directory = run.keep();
     Ok(FitArgs {
         installed_checkpoint: Some(checkpoint),
-        native_origin: Some(Box::new(origin)),
+        invocation: FitInvocation::InstalledOverlay(Box::new(origin)),
         ..args.clone()
     })
 }

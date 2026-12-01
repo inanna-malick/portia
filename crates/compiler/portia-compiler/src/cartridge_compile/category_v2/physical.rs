@@ -104,15 +104,23 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         let group = prepared.allocation.coalesced_groups.get(id).filter(|g| g.group_id==id).context("unknown allocated native group")?;
         let [index] = group.member_wire_indices.as_slice() else {bail!("native realization requires a single declared leaf per group")};
         let name = &physical_rules.get(*index).context("missing allocated circuit leaf")?.rule;
-        let ob = options.slot_obligations.iter().find(|ob| &ob.obligation_id==name).context("missing native stage obligation")?;
-        match (&ob.contrastive_stance,&ob.physical_capture) {
-            (Some(_), None) => { stance.insert(id); }
-            (None, Some(_)) => { physical.insert(id); }
-            _ => bail!("native stage {name} requires exactly one physical or stance capture"),
+        if let Some(ob)=options.slot_obligations.iter().find(|ob|&ob.obligation_id==name) {
+            match (&ob.contrastive_stance,&ob.physical_capture) {
+                (Some(_),None)=>{stance.insert(id);}
+                (None,Some(_))=>{physical.insert(id);}
+                _=>bail!("native stage {name} requires one registered source"),
+            }
+        } else {
+            let leaf=&prepared.allocation.allocated_wires[*index];
+            ensure!(staged::registered_leaf(&options.fit_evidence,leaf) && prepared.stage_replay.is_some(),
+                "missing registered native stage {name}");
+            physical.insert(id);
         }
     }
-    let mut direct = if physical.is_empty() { None } else {
-        Some(emit(source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, &physical,installed)))?)
+    let mut direct=if physical.is_empty(){None}else if let Some(archive)=&prepared.stage_replay {
+        Some(staged::realize(source,&plan,options,&capture,prepared,&physical,installed,archive)?)
+    } else {
+        Some(emit(source,&plan,options,Some(&capture),None,model_family,Some((&prepared.allocation,&physical,installed)))?)
     };
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
@@ -432,30 +440,20 @@ pub(super) fn emit<D>(
         ..Default::default()
     };
     if let Some((_,_,dir))=selected {
-        use crate::numerics::checkpoint::{io,qwen_config::QwenCheckpointConfig,wu_svd};
-        let config=QwenCheckpointConfig::from_checkpoint_dir(dir)?;
-        let layout=io::resolve_checkpoint_layout(dir,&config)?;
-        let mut mlps=BTreeSet::new();let mut gqas=BTreeSet::new();let mut deltas=BTreeSet::new();
-        for (_,alloc) in selected_leaves(){match alloc.wire.organ(){
-            Organ::DampHeadwind{layer,..}=>{mlps.insert(layer.get());},
-            Organ::SubmergedPointer{window,..}=>{gqas.insert(window.target_gqa().get());},
-            Organ::EpistemicStamp{bus,..}|Organ::EpistemicRead{bus,..}=>{gqas.insert(bus.window().target_gqa().get());},
-            Organ::DeltaNetControl{window,..}=>{deltas.insert(window.target_deltanet().get());},
-            _=>{}
-        }}
-        if !gqas.is_empty() || !deltas.is_empty(){geometry.w_u_top_basis=Some(wu_svd::load_w_u_top_singular_subspace_with_layout(dir,96,&layout,convention)?);}
-        for layer in mlps{
-            let native=io::load_downstream_swiglu_block_with_convention(dir,&layout.layer_prefix,layer,convention)?;
-            if let Some(raw)=geometry.downstream_mlps.get(&layer){ensure!(raw.w_gate.as_slice()==native.w_gate.as_slice() && raw.w_up.as_slice()==native.w_up.as_slice() && raw.w_down_cols.as_slice()==native.w_down_cols.as_slice() && raw.post_attn_norm_scale==native.post_attn_norm_scale,"native fit source conflicts with installed MLP {layer}");} else {geometry.downstream_mlps.insert(layer,native);}
-        }
-        for layer in gqas{geometry.gqa_layers.insert(layer,io::load_qwen35_gqa_pointer_layer(dir,layer,config.partial_rotary_factor)?);}
-        for layer in deltas{geometry.deltanet_layers.insert(layer,io::load_qwen35_deltanet_layer(dir,layer)?);}
+        staged::installed_geometry(&mut geometry,dir,convention,selected_leaves().map(|(_,leaf)|leaf))?;
     }
     registry.selected_placement=profile;
-    let mut manifest = match selected {
+    let manifest = match selected {
         Some((plan, groups,_)) => crate::lowering::realize_allocated_native_groups(plan, groups, &registry, &geometry)?,
         None => compile_circuit(circuit, &registry, &geometry)?,
     }.manifest;
+    finish(manifest,plan,options,bound,source,model_family,placement_kind,capacity,
+        selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids,_)| ids.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,
+        bound:&BoundCapture,source:&str,model_family:Option<String>,placement_kind:&str,capacity:usize,realized_groups:BTreeSet<usize>) -> Result<NativeRealization>{
     manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
     if let Some(header) = &mut manifest.header {
         let mut digest = Sha256::new();
@@ -494,7 +492,7 @@ pub(super) fn emit<D>(
         native_replaced_slots,
         source_sha256: String::new(),
         installed: false,
-        realized_groups: selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids,_)| ids.clone()),
+        realized_groups,
         annotations,
         controls: vec![],
         bisimulation_holds,
@@ -504,6 +502,9 @@ pub(super) fn emit<D>(
         manifest,
     })
 }
+
+mod staged;
+pub(crate) use staged::registered_leaf;
 
 #[cfg(test)]
 mod tests;

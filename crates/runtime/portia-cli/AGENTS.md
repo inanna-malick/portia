@@ -58,6 +58,5 @@ A routed numerical capture that targets a preinstalled recurrent host records it
 
 `tests/postthink_staged.rs` generates a three-layer BF16 checkpoint and uses the nursery's two independent procedural SQLite root rooms to exercise PostThinkDirect. A two-leaf Rust fixture reads the captured SQL warrant at its thought and router prefixes. The normal WindTunnelRapid compile fits both stages, re-forwards the installed first stage, exports the ThinkingStance bank to HF, and mounts the verified switched cartridge on its authenticated source. Run `cargo test -p portia-cli --test postthink_staged` in the Nix shell.
 
-
 The staged fit coordinator in `fit/staged/relational.rs` co-schedules the key and query groups of a measured relational operation and requests their normalized MLP and pre-GQA operands from the mounted worker.
-The staged fit coordinator in `fit/staged/relational.rs` co-schedules the key and query groups of a measured relational operation and requests their normalized MLP and pre-GQA operands from the mounted worker.
+For an allocated phase-carrier preview, pass `--materialize-rail-preview-width N` with `compile --emit-rail-capture-request`. The plan names the baseline, a new checkpoint directory and the absolute producer slot. The Rust exporter installs the registered rows before issuing the stock comparison request. Omit the width to measure an existing checkpoint.

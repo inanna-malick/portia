@@ -250,6 +250,20 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
             .rows
             .insert(leaf.scoped.clone(), origins);
     }
+    // Transformer directions from the observed continuation compete only on genuinely
+    // inhabited physical stages. The stage planner will read these prefixes at the winning site.
+    for (leaf,ids) in &evidence.physical_histories.native_cursors {
+        if !evidence.post_think_readouts.contains_key(leaf) {continue;}
+        ensure!(!evidence.stages.contains_key(leaf),"duplicate native PostThink observation");
+        let mut rows=Vec::new();let mut origins=Vec::new();
+        for &id in ids {
+            let h=evidence.physical_histories.tapes.get(id).context("missing measured thought prefix")?;
+            rows.push(EvidenceRow::from_history(rows.len(),h));
+            origins.push(Some(id));
+        }
+        evidence.stages.insert(leaf.clone(),rows);
+        evidence.physical_histories.rows.insert(leaf.clone(),origins);
+    }
     let mut tensors = BTreeMap::new();
     let protected:Vec<_>=["geometry.vocab_top_k_eigvecs","geometry.protected_sql_embeddings"].iter()
         .filter_map(|k|geometry.get(*k)).flatten().collect();
@@ -257,7 +271,6 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
         if matches!(operation.kernel, FitKernel::NopeRelationalBridge { .. }) {
             if let Some(edges)=evidence.physical_histories.relational.get(&operation.key) {
                 use portia_compiler::cartridge_compile::gpu_fit::FitReceiver;
-                use portia_compiler::lowering::online::relational::labels;
                 let mut offsets=vec![0i64];
                 let mut rows=Vec::new();
                 let mut key_rows=Vec::new();
@@ -266,7 +279,8 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
                     offsets.push(offsets.last().copied().unwrap().checked_add(i64::try_from(e.decoys.len())?).context("too many relational decoys")?);
                     for (role,k,q) in [(EvidenceRole::Positive,e.key,e.query),(EvidenceRole::Negative,e.key_off,e.query_off),(EvidenceRole::Background,e.key_background,e.background)] {
                         let h=&evidence.physical_histories.tapes[k];
-                        rows.push(labels(role,i,h));
+                        ensure!(h.role==role,"relational selector conflicts with the captured role");
+                        rows.push(EvidenceRow::from_history(i,h));
                         key_rows.push(Some(k));
                         query_rows.push(Some(q));
                     }

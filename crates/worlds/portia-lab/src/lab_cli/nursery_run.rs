@@ -226,6 +226,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             progress_file,
             oracle_capture_out,
             stance_probe,
+            receiver_rails,
             shrink_failures,
             save_bank_json,
             load_bank_json, prompt_surface,
@@ -309,6 +310,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
 
             let harvest_cfg = OracleCaptureHarvestConfig {
                 stance_probe,
+                receiver_rails,
                 shrink_failures,
                 model_family: resolve_model_family(&model, launch_options.model_family.as_deref())
                     .ok()

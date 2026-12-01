@@ -167,6 +167,11 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+impl EvidenceRow {
+    pub fn from_history(row:usize,h:&crate::lowering::CaptureHistory)->Self{
+        Self{row,role:h.role,fold:h.fold,world_id:h.world_id.clone(),pack:h.pack.clone()}
+    }
+}
 /// Actual last sampled token of a censored own-thought, kept with its complete consumed history.
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -270,9 +275,19 @@ pub struct PhaseCarrierMeasurement {
     pub rail: portia_arch::wire::RailConsumerWitness,
 }
 
+/// A direction measured against the output head and the token identities that define it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredSqlReadout {
+    pub direction: Option<Vec<f64>>,
+    pub contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    /// Derived from verified W_U rows, never accepted as a submitted omission.
+    #[serde(skip)]
+    pub measured_readouts: BTreeMap<String, MeasuredSqlReadout>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub post_think_readouts: BTreeMap<String,PostThinkReadout>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

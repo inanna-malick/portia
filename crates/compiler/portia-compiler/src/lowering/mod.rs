@@ -400,9 +400,25 @@ pub fn realize_allocated_native_groups(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
 ) -> Result<CompiledCircuit, V2CompilerError> {
-    if group_ids.is_empty() {
-        return Err(V2CompilerError::WireIntegrity("empty native group selection".into()));
+    realize_native_stage_groups(plan,&[(group_ids,registry)],geom)
+}
+
+/// Realize each native group on the exact physical predecessor capture of its own stage.
+pub fn realize_native_stage_groups(
+    plan:&RegisterAllocationPlan, stages:&[(&BTreeSet<usize>,&CaptureRegistry)],geom:&ModelGeometryTables,
+)->Result<CompiledCircuit,V2CompilerError>{
+    let mut sources=BTreeMap::new();
+    for &(ids,registry) in stages {
+        for &id in ids {
+            if sources.insert(id,registry).is_some(){return Err(V2CompilerError::WireIntegrity("duplicate native stage group".into()));}
+        }
     }
+    let all_ids:BTreeSet<_>=sources.keys().copied().collect();
+    if all_ids.is_empty(){return Err(V2CompilerError::WireIntegrity("empty native group selection".into()));}
+    let bus_meta=prebuild_bus_codebooks(plan,Some(&all_ids),geom)?;
+    let codebooks=bus_meta.iter().map(|(&id,(_,p,_,_))|(id,p.clone())).collect();
+    let mut compiled=BTreeMap::new();
+    for &(group_ids,registry) in stages {
     let groups = group_ids.iter().map(|id| {
         let group = plan.coalesced_groups.get(*id)
             .filter(|g| g.group_id == *id)
@@ -418,13 +434,13 @@ pub fn realize_allocated_native_groups(
         }
         Ok(group)
     }).collect::<Result<Vec<_>, _>>()?;
-    verify_group_triggers_linked(&groups, &plan.allocated_wires, registry)?;
-    let bus_meta=prebuild_bus_codebooks(plan,Some(group_ids),geom)?;
-    let codebooks=bus_meta.iter().map(|(&id,(_,projection,_,_))|(id,projection.clone())).collect();
-    let artifacts = compile_groups_parallel(&groups, &plan.allocated_wires, registry, geom, &codebooks, false)?;
-    let artifacts = group_ids.iter().copied().zip(artifacts).collect();
-    assemble_compiled_circuit(plan.clone(), artifacts, bus_meta, |_,t,l|registry.resolve(t,l),
-        geom, DEFAULT_SWIGLU_LEAK_CEILING, None)
+        verify_group_triggers_linked(&groups,&plan.allocated_wires,registry)?;
+        let artifacts=compile_groups_parallel(&groups,&plan.allocated_wires,registry,geom,&codebooks,false)?;
+        compiled.extend(group_ids.iter().copied().zip(artifacts));
+    }
+    assemble_compiled_circuit(plan.clone(),compiled,bus_meta,|id,t,l|sources[&id].resolve(t,l),
+        geom,DEFAULT_SWIGLU_LEAK_CEILING,None)
+
 }
 
 /// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].
