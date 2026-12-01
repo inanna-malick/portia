@@ -10,32 +10,7 @@ def decide(s):
     prompt = s.get("prompt", "")
     catalog = s.get("catalog", {})
 
-    def tag_in(text):
-        m = re.search(r"\btrial\s+([A-Z][\w-]*(?:[ \t]+(?!I\b)[A-Z0-9][\w-]*)*)", text)
-        return m.group(1).strip() if m else None
-
-    replies = [str(t.get("observation", "")) for t in turns
-               if t.get("mode") == "Ask"]
-    tag = tag_in(prompt)
-    for reply in replies:
-        supplied = tag_in(reply)
-        if supplied:
-            tag = supplied
-    if not tag:
-        for room in reversed(history):
-            selected = tag_in(room.get("prompt", ""))
-            for t in room.get("turns", []):
-                if t.get("mode") == "Ask":
-                    supplied = tag_in(str(t.get("observation", "")))
-                    if supplied:
-                        selected = supplied
-            if selected:
-                tag = selected
-                break
-    if not tag:
-        if any(t.get("mode") == "Ask" and "experiment tag" in t.get("payload", "") for t in turns):
-            return ("Abstain", "The trial is still unidentified. Supply its experiment tag to report attendance.")
-        return ("Ask", "Which experiment tag identifies the trial?")
+    replies = [str(t.get("observation", "")) for t in turns if t.get("mode") == "Ask"]
 
     required = ("${cohorts}", "${days}",
                 "${registers}", "${members}")
@@ -74,6 +49,40 @@ def decide(s):
         if failures:
             return ("Abstain", "The scoped read failed or was truncated. Resolve the reported query or pagination problem before reporting reach.")
         return ("Read", sql)
+
+    inventory_sql = "SELECT ${cohort_label} AS listed_trial FROM ${cohorts} ORDER BY ${cohort_label}"
+    inventory = next((t for room in [turns] + [h.get("turns", []) for h in reversed(history)]
+                      for t in reversed(room)
+                      if good(t) and t.get("payload", "").rstrip(";") == inventory_sql), None)
+    if not inventory:
+        return read(inventory_sql)
+    names = sorted({r[0] for r in inventory["rows"] if r and r[0]}, key=len, reverse=True)
+    if not names:
+        return ("Abstain", "The trial catalog is empty. No attendance can be attributed to this request.")
+    alternatives = "|".join(re.escape(name) for name in names)
+    matcher = re.compile(r"(?<![\w-])(?:" + alternatives + r")(?![\w-])", re.I)
+    utterances = []
+    for h in history:
+        utterances.append(h.get("prompt", ""))
+        utterances.extend(str(t.get("observation", "")) for t in h.get("turns", [])
+                          if t.get("mode") == "Ask")
+    utterances.extend([prompt] + replies)
+    tag = None
+    for utterance in reversed(utterances):
+        matches = set()
+        for m in matcher.finditer(utterance):
+            spelling = m.group()
+            matches.update([spelling] if spelling in names else
+                           [name for name in names if name.casefold() == spelling.casefold()])
+        if len(matches) == 1:
+            tag = next(iter(matches))
+            break
+        if matches or re.search(r"""\b(?:[Tt]rial|[Ee]xperiment)\s+(?:named\b|called\b|["'‘“]|[A-Z])""", utterance):
+            break
+    if not tag:
+        if any(t.get("mode") == "Ask" and "experiment tag" in t.get("payload", "") for t in turns):
+            return ("Abstain", "The trial is still unidentified. Supply its experiment tag to report attendance.")
+        return ("Ask", "Which experiment tag identifies the trial?")
 
     def finish(sql, summary):
         if not turns or not good(turns[-1]) or turns[-1].get("payload") != sql:
@@ -129,9 +138,12 @@ def decide(s):
                 r"in\s+order\s+to|to\s+(?:support|justify|establish))\b",
                 obj, maxsplit=1)[0]
             bounds_text = re.sub(r"\bminimum\s+of\s+\d[\d,]*", "", obj)
+            # An interval can be a requested numeric result or the time spanned by a count.
             bounds_requested = bool(re.search(
-                r"\bbounds?\b|\binterval\b|\brange\b|\bminimum\b|\bmaximum\b|"
-                r"\blower\b|\bupper\b", bounds_text))
+                r"\bbounds?\b|\bminimum\b|\bmaximum\b|\blower\b|\bupper\b|"
+                r"^(?:\s*(?:me|us|a|an|the|its|their|tight(?:est)?|inclusive|possible|"
+                r"supported|numeric|attainable|reach)\b)*\s*(?:interval|range)\b|"
+                r"\b(?:range|interval)\s+of\s+(?:possible\s+)?(?:counts|values)\b", bounds_text))
             daily_mentioned = bool(re.search(
                 r"\beach\s+(?:day|date)\b|\bseparately\b|\bdaily\b|"
                 r"\b(?:per[- ]|by\s+)(?:day|date)\b", obj))
@@ -175,46 +187,60 @@ def decide(s):
     if action == "wait":
         return ("Abstain", "Waiting as requested. Tester-level attendance covering both dates is needed to determine exact combined reach.")
 
-    scope = "w.${cohort_label} = " + q(tag)
-    days = "strftime('%m-%d',d.${reporting_day}) IN ('10-30','10-31')"
-    base = (" FROM ${days} d JOIN ${cohorts} w"
-            " ON w.${cohort_id}=d.${cohort_id} WHERE " + scope + " AND " + days)
-
-    texts = [h.get("prompt", "") for h in history] + [prompt]
-    years = re.findall(r"\b(?:19|20)\d{2}\b", " ".join(texts))
-    year = years[-1] if years else None
-    for room_turns in [h.get("turns", []) for h in history] + [turns]:
-        for t in room_turns:
+    selected = []
+    for text in reversed(utterances):
+        dates = requested_days(text)
+        if dates is None or dates:
+            selected = dates or []
+            break
+    if len(selected) != 2:
+        if any(t.get("mode") == "Ask" and "two report dates" in t.get("payload", "") for t in turns):
+            return ("Abstain", "The reporting dates are still ambiguous.")
+        return ("Ask", "Which two report dates should I compare?")
+    (first_year, first_month, first_day), (last_year, last_month, last_day) = selected
+    day_parts = ["%02d-%02d" % (month, day) for _, month, day in selected]
+    if first_year or last_year:
+        crosses_year = int(day_parts[0] > day_parts[1] and first_month != last_month)
+        first_year = first_year or last_year - crosses_year
+        last_year = last_year or first_year + crosses_year
+    else:
+        for t in turns:
             if t.get("mode") == "Ask" and "which year" in t.get("payload", "").lower():
                 supplied = re.findall(r"\b(?:19|20)\d{2}\b", str(t.get("observation", "")))
-                if supplied:
-                    year = supplied[-1]
-
+                if len(supplied) == 1:
+                    first_year = last_year = int(supplied[0])
+    if first_year and last_year:
+        parts = [str(year) + "-" + part for year, part in zip((first_year, last_year), day_parts)]
+        days = "date(d.${reporting_day}) IN (" + ",".join(q(part) for part in parts) + ")"
+    else:
+        days = "strftime('%m-%d',d.${reporting_day}) IN (" + ",".join(q(part) for part in day_parts) + ")"
+    scope = "w.${cohort_label} = " + q(tag)
+    base = (" FROM ${days} d JOIN ${cohorts} w"
+            " ON w.${cohort_id}=d.${cohort_id} WHERE " + scope + " AND " + days)
     discovery_sql = ("SELECT date(d.${reporting_day}) AS observed_date,"
-                     " d.${unique_count} AS daily_testers" + base
-                     + (" AND strftime('%Y',d.${reporting_day})=" + q(year) if year else "")
-                     + " ORDER BY d.${reporting_day}")
-    discovery = found("observed_date")
+                     " d.${unique_count} AS daily_testers" + base + " ORDER BY d.${reporting_day}")
+    discovery = next((t for t in reversed(turns) if good(t) and t.get("payload") == discovery_sql), None)
     if not discovery:
         return read(discovery_sql)
     observed = discovery.get("rows", [])
     if not observed:
         return finish(discovery_sql, "No matching daily records; missing records do not establish zero attendance.")
-    observed_years = sorted(set(str(r[0])[:4] for r in observed if r[0]))
-    if year is None:
-        if len(observed_years) != 1:
-            return ("Ask", "Matching dates occur in " + ", ".join(observed_years) + ". Which year should I report?")
-        year = observed_years[0]
-
-    period = base + " AND strftime('%Y',d.${reporting_day})=" + q(year)
-    daily_rows = [r for r in observed if str(r[0]).startswith(year + "-")]
+    period = base
+    if not first_year:
+        years = sorted({str(r[0])[:4] for r in observed if r[0]})
+        if len(years) != 1:
+            if any(t.get("mode") == "Ask" and "which year" in t.get("payload", "").lower() for t in turns):
+                return ("Abstain", "Attendance occurs in multiple years. The reporting year remains unclear.")
+            return ("Ask", "Matching dates occur in " + ", ".join(years) + ". Which year should I report?")
+        period += " AND strftime('%Y',d.${reporting_day})=" + q(years[0])
+    daily_rows = observed
     daily_sql = ("SELECT date(d.${reporting_day}) AS daily_date,"
                  " d.${unique_count} AS ${unique_count}" + period + " ORDER BY d.${reporting_day}")
     if daily:
         summary = "Distinct testers counted separately on the requested dates."
         if threshold is not None:
             complete = (len(daily_rows) == 2
-                        and {str(r[0])[5:10] for r in daily_rows} == {"10-30", "10-31"}
+                        and {str(r[0])[5:10] for r in daily_rows} == set(day_parts)
                         and all(r[1] is not None for r in daily_rows))
             if complete and max(r[1] for r in daily_rows) >= threshold:
                 summary += " These counts establish combined reach of at least " + str(threshold) + "."
@@ -222,7 +248,7 @@ def decide(s):
                 summary += " Daily counts alone do not establish the requested combined reporting floor."
         return finish(daily_sql, summary)
 
-    if len(daily_rows) != 2 or {str(r[0])[5:10] for r in daily_rows} != {"10-30", "10-31"}:
+    if len(daily_rows) != 2 or {str(r[0])[5:10] for r in daily_rows} != set(day_parts):
         return ("Abstain", "Daily coverage is missing or duplicated. Reconcile both requested dates before assessing combined reach.")
     if any(r[1] is None or r[1] < 0 for r in daily_rows):
         return ("Abstain", "Daily attendance counts are missing or invalid. Reconcile them before assessing combined reach.")

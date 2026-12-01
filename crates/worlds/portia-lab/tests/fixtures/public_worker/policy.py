@@ -3,7 +3,7 @@ import ast
 import hashlib
 import json
 import re
-from calendar import month_name
+from calendar import month_abbr, month_name
 from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,7 +15,8 @@ def q(value):
 
 
 MONTHS = {name.lower(): i for i, name in enumerate(month_name) if name}
-MONTH_PATTERN = "|".join(MONTHS)
+MONTHS.update({name.lower(): i for i, name in enumerate(month_abbr) if name})
+MONTH_PATTERN = "|".join(sorted(MONTHS, key=len, reverse=True))
 
 
 def requested_month(texts):
@@ -40,21 +41,35 @@ def requested_month(texts):
     return tuple(d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (start, end))
 
 
+def requested_days(text):
+    """Return the distinct public dates in order, including shared-month pairs."""
+    matches = []
+    for match in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
+        matches.append((match.start(), tuple(map(int, match.groups()))))
+    named = rf"\b({MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?"
+    sibling = r"\s*(?:,?\s*and|to|through|[-–—&/])\s*(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4})\b)?"
+    for match in re.finditer(named, text, re.I):
+        month = MONTHS[match[1].lower()]
+        year = int(match[3]) if match[3] else None
+        following = re.match(sibling, text[match.end():], re.I)
+        if following:
+            other_year = int(following[2]) if following[2] else year
+            matches.append((match.end() + following.start(1), (other_year, month, int(following[1]))))
+            year = year or other_year
+        matches.append((match.start(), (year, month, int(match[2]))))
+    ordered = list(dict.fromkeys(day for _, day in sorted(matches)))
+    try:
+        for year, month, day in ordered:
+            date(year or 2000, month, day)
+    except ValueError:
+        return None
+    return ordered
+
+
 def requested_day(text):
     """Parse one distinct ISO or named day. A year may be absent from the request."""
-    matches = set()
-    for match in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
-        matches.add(tuple(map(int, match.groups())))
-    for match in re.finditer(rf"\b({MONTH_PATTERN})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?", text, re.I):
-        matches.add((int(match[3]) if match[3] else None, MONTHS[match[1].lower()], int(match[2])))
-    if len(matches) == 1:
-        year, month, day = matches.pop()
-        try:
-            date(year or 2000, month, day)
-        except ValueError:
-            return None
-        return year, month, day
-    return None
+    days = requested_days(text)
+    return days[0] if days and len(days) == 1 else None
 
 
 def requested_clock_window(text):
@@ -86,7 +101,7 @@ def compile_decision(path, checksum, symbols):
                    "MULTILINE DOTALL I M S")
     regex = SimpleNamespace(**{name: getattr(re, name) for name in expressions.split()})
     env = {"__builtins__": permitted, "re": regex, "q": q, "requested_month": requested_month,
-           "requested_day": requested_day, "requested_clock_window": requested_clock_window}
+           "requested_day": requested_day, "requested_days": requested_days, "requested_clock_window": requested_clock_window}
     tree = ast.parse(source, filename=str(path))
     forbidden_names = {"open", "exec", "eval", "compile", "getattr", "setattr", "globals",
                        "locals", "vars", "dir", "breakpoint", "input", "os", "sys"}

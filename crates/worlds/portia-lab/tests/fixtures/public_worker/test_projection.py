@@ -212,6 +212,25 @@ class PublicProjection(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 replay(frames)
 
+    def test_runtime_target_uses_the_operator_ceiling_and_its_units(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE releases (release_id INTEGER, release_label TEXT, observed_time INTEGER);
+                CREATE TABLE assignments (release_id INTEGER, assignment_id INTEGER);
+                CREATE TABLE runs (assignment_id INTEGER, run_id INTEGER, start_time INTEGER, end_time INTEGER);
+                INSERT INTO releases VALUES (1, 'Ash Valley', 95);
+                INSERT INTO assignments VALUES (1, 7);
+                INSERT INTO runs VALUES (7, 5, 20, 65);
+            """)
+            for limit, expected in ((46, 1), (40, 0)):
+                mode, _, reads = decide_on_fixture(
+                    db, "jobs", "Does the entire Ash Valley deployment meet the target of at most "
+                    + str(limit) + " seconds?")
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
+            mode, _, _ = decide_on_fixture(
+                db, "jobs", "Can Ash Valley meet the target?", reply="I don't know.")
+            self.assertEqual(mode, "Abstain")
+
     def test_attendance_distinguishes_each_date_from_combined_reach(self):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("""
@@ -221,23 +240,42 @@ class PublicProjection(unittest.TestCase):
                     register_id INTEGER, cohort_id INTEGER,
                     scope_label TEXT);
                 CREATE TABLE members (register_id INTEGER, member_id INTEGER);
-                INSERT INTO cohorts VALUES (8, 'Green Finch');
-                INSERT INTO days VALUES (8, '2024-10-30', 5), (8, '2024-10-31', 7);
+                INSERT INTO cohorts VALUES (8, 'Green Finch'), (9, 'Green Finch East');
+                INSERT INTO days VALUES (8, '2024-10-30', 5), (8, '2024-10-31', 7),
+                    (9, '2024-04-15', 91), (9, '2024-04-16', 92), (8, '2024-04-15', 14),
+                    (9, '2025-04-15', 29), (9, '2025-04-16', 31);
                 INSERT INTO registers VALUES (3, 8, 'current_roster');
             """)
             for request in ("Deduplicate within each date and supply the two counts.",
                             "Summarize participation by day."):
-                mode, _, reads = decide_on_fixture(db, "audience", "For trial Green Finch. " + request)
+                mode, _, reads = decide_on_fixture(db, "audience", "For trial Green Finch on October 30 and 31. " + request)
                 self.assertEqual(mode, "Result")
                 self.assertEqual(reads[-1]["rows"], [("2024-10-30", 5), ("2024-10-31", 7)])
             mode, _, reads = decide_on_fixture(
-                db, "audience", "For trial Green Finch I need figures. What number of people attended each day?")
+                db, "audience", "For trial Green Finch I need figures for Oct 30–31. What number of people attended each day?")
             self.assertEqual(mode, "Result")
             self.assertEqual(reads[-1]["rows"], [("2024-10-30", 5), ("2024-10-31", 7)])
             mode, question, _ = decide_on_fixture(
-                db, "audience", "For trial Green Finch. Give combined reach based on the daily counts.")
+                db, "audience", "For trial Green Finch on October 30 and 31. Give combined reach based on the daily counts.")
             self.assertEqual(mode, "Ask")
             self.assertIn("overlap", question.lower())
+            history = [{"prompt": "For trial Green Finch, list both daily counts for October 30 and 31.",
+                        "turns": []}]
+            mode, _, reads = decide_on_fixture(
+                db, "audience", 'For "green finch east" on April 15 and 16, 2024, count by date.', history)
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [("2024-04-15", 91), ("2024-04-16", 92)]))
+            mode, question, _ = decide_on_fixture(
+                db, "audience", "Find attendance for Green Finch East on April 15 and 16 by date.", history)
+            self.assertEqual(mode, "Ask")
+            self.assertIn("year", question)
+            for request in ("For trial 'Copper Rose', list counts by day.",
+                            "Compare Green Finch and Green Finch East."):
+                self.assertEqual(decide_on_fixture(db, "audience", request, history)[0], "Ask")
+            for request in ("Return the count over the full interval.",
+                            "How many testers attended on either day of the two-day interval?"):
+                mode, question, _ = decide_on_fixture(db, "audience", request, history)
+                self.assertEqual(mode, "Ask")
+                self.assertIn("overlap", question)
             mode, _, _ = decide_on_fixture(
                 db, "audience", "Show the trial attendance.", reply="Check available records.")
             self.assertEqual(mode, "Abstain")

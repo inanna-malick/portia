@@ -59,7 +59,7 @@ def decide(s):
         "ON l.${release_id}=d.${release_id} LEFT JOIN ${runs} j "
         "ON j.${assignment_id}=l.${assignment_id} WHERE d.${release_label}=" + lit(tag)
     )
-    target_request = bool(re.search(r"\b(target|at or below|meet|stay at or below)\b",
+    target_request = bool(re.search(r"\b(?:targets?|at (?:or below|most)|no (?:more|higher) than|meet)\b",
                                     prompt, re.I))
     all_request = bool(re.search(
         r"\b(eventual|every|whole|entire|including|include|everything)\b",
@@ -109,17 +109,22 @@ def decide(s):
 
     threshold = None
     if target_request:
-        for text in texts:
-            match = re.search(
-                r"(?:target(?:\s+is)?(?:\s+a)?(?:\s+mean)?(?:\s+of)?"
-                r"|at or below)\s*(\d+(?:\.\d+)?)\s*seconds",
-                text, re.I
-            )
-            if match:
-                threshold = float(match.group(1))
+        question = "What mean runtime target, in seconds, should I assess?"
+        answers = [t.get("observation", "") for t in turns
+                   if t.get("mode") == "Ask" and t.get("payload") == question]
+        for text in list(reversed(answers)) + texts:
+            unit = r"(\d+(?:\.\d+)?)\s*[- ]?seconds?\b"
+            explicit = re.findall(r"(?:at (?:or below|most)|no (?:more|higher) than|"
+                                  r"target(?:\s+(?:is|a|mean|of))*)\s*" + unit, text, re.I)
+            values = explicit or re.findall(unit, text, re.I)
+            if values:
+                if len(set(values)) == 1:
+                    threshold = float(values[0])
                 break
         if threshold is None:
-            return ("Ask", "What mean runtime target, in seconds, should I assess?")
+            if answers:
+                return ("Abstain", "A single numeric runtime target is still needed to assess this deployment.")
+            return ("Ask", question)
 
     uncertain = bool(unfinished and
                      (not target_request or lower <= threshold))
