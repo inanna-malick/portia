@@ -96,7 +96,7 @@ pub(super) fn exercise(
     archive: &StageEvidenceArchive,
     preview: &WireCartridgeManifestJson,
     frozen: &StageInterferenceReport,
-) -> Result<()> {
+) -> Result<WireCartridgeManifestJson> {
     let prep = || prepare(dir, stock, circuit, alloc, archive, true);
     let (input, prepared) = prep()?;
     let installed = dir.join("stock");
@@ -357,5 +357,107 @@ pub(super) fn exercise(
         *v = 0.;
     }
     reject("borrow-from-fisher", prep()?.1, &dead, &borrow, frozen)?;
+    Ok(release)
+}
+
+/// In this checkpoint the Fisher actuator owns exactly one output coordinate. Its
+/// three bank neighbors have no writes there, so a stock/mounted difference on
+/// that coordinate isolates its measured contribution on each real history.
+pub(super) fn check_fisher(
+    stock: &Observations,
+    mounted: &Observations,
+    release: &WireCartridgeManifestJson,
+) -> Result<()> {
+    let entries = &release.banks[&WireBankKey(BANK)][&LayerIndex::new(0)];
+    let axis = &stock.axes[3];
+    let nonzero: Vec<_> = axis
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != 0.0)
+        .collect();
+    let [(wire, 1.0)] = nonzero.as_slice() else {
+        anyhow::bail!("fixture readout must select one positive wire");
+    };
+    ensure!(entries[..3]
+        .iter()
+        .all(|entry| entry.w_down[*wire].iter().all(|&v| v == 0.0)));
+    ensure!(entries[3]
+        .w_down
+        .iter()
+        .enumerate()
+        .all(|(i, r)| i == *wire || r.iter().all(|&v| v == 0.0)));
+    let key = super::NAMES[3];
+    let metrics = &release.compilation.as_ref().unwrap().measurements[key];
+    for bound in ["guard_owned_lower_signed_write", "guard_lower_signed_write"] {
+        let mut forged = release.clone();
+        let values = forged
+            .compilation
+            .as_mut()
+            .unwrap()
+            .measurements
+            .get_mut(key)
+            .unwrap();
+        *values
+            .get_mut(bound)
+            .with_context(|| format!("missing Fisher measurement {bound}"))? += 0.75;
+        assert_eq!(
+            release.physical_executable_sha256()?,
+            forged.physical_executable_sha256()?
+        );
+        assert!(
+            forged.verify_dynamic_bank_release().is_err(),
+            "original bank digest accepted a forged Fisher {bound}"
+        );
+    }
+    for (kind, role, metric) in [
+        (Kind::Failed, "on", "lower_signed_write"),
+        (Kind::Passed, "off", "upper_off_l2"),
+        (Kind::Background, "background", "max_background_l2"),
+    ] {
+        let worlds = stock.pick(3, EvidenceFold::Guard, kind);
+        let enrolled = worlds.iter().map(|r| &r.world_id).collect::<BTreeSet<_>>();
+        assert_eq!(
+            metrics[&format!("guard_{role}_worlds")],
+            enrolled.len() as f64
+        );
+        let on = kind == Kind::Failed;
+        let initial = if on { f64::INFINITY } else { 0.0 };
+        let mut whole = initial;
+        let mut owned = initial;
+        for (before, after) in worlds
+            .into_iter()
+            .zip(mounted.pick(3, EvidenceFold::Guard, kind))
+        {
+            assert_eq!(before.world_id, after.world_id);
+            assert_eq!(before.tokens, after.tokens);
+            let shift = after.mlp_output[*wire] - before.mlp_output[*wire];
+            if on {
+                whole = whole.min(shift);
+                owned = owned.min(shift);
+            } else {
+                let norm = after
+                    .mlp_output
+                    .iter()
+                    .zip(&before.mlp_output)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                whole = whole.max(norm);
+                owned = owned.max(shift.abs());
+            }
+        }
+        for (key, observed) in [
+            (format!("guard_{metric}"), whole),
+            (format!("guard_owned_{metric}"), owned),
+        ] {
+            let actual = metrics
+                .get(&key)
+                .with_context(|| format!("missing Fisher measurement {key}"))?;
+            ensure!(
+                (actual - observed).abs() <= 1e-12,
+                "{key} committed {actual}, physical BF16 stock/mount measured {observed}"
+            );
+        }
+    }
     Ok(())
 }

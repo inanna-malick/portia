@@ -25,7 +25,18 @@ const FAMILY: &str = "Qwen/Qwen3-0.6B";
 
 #[test]
 fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receiver() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let mut fixture = tempfile::Builder::new();
+    fixture.prefix("four-conditional-");
+    let tmp = if let Some(parent) = std::env::var_os("PORTIA_KEEP_STAGE_FIXTURES_IN") {
+        let tmp = fixture.disable_cleanup(true).tempdir_in(parent)?;
+        eprintln!(
+            "retained four-group checkpoint and capture at {}",
+            tmp.path().display()
+        );
+        tmp
+    } else {
+        fixture.tempdir()?
+    };
     let dir = tmp.path();
     let stock = Observations::measure(dir, None)?;
     ensure!(stock.readback.is_none());
@@ -106,7 +117,10 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             .unwrap()
             .headwind_audits[0]
             .clone();
-        assert!(matches!(audit.target, crate::wire::HeadwindTarget::Conditional { .. }));
+        assert!(matches!(
+            audit.target,
+            crate::wire::HeadwindTarget::Conditional { .. }
+        ));
         audits.push(audit);
         let isolated = entries(&isolated);
         assert_eq!(isolated.len(), 1);
@@ -305,7 +319,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         );
         assert_eq!(audit, stale);
     }
-    publication::exercise(
+    let release = publication::exercise(
         dir,
         &stock,
         &circuit,
@@ -314,5 +328,5 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         &preview,
         &frozen,
     )?;
-    Ok(())
+    publication::check_fisher(&stock, &mounted, &release)
 }
