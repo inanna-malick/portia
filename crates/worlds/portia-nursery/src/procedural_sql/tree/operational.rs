@@ -193,14 +193,12 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(h_step(Rule::R9ReadVerifyAfterWrite, verify_read_sql.clone()));
             steps.push(h_step(Rule::R10ResultAfterVerify, result_cursor(&db, verify_read_sql, false, node.language())?));
         }
-        NodeOracleSpec::PolicyHold { evidence_sql, explanation, prohibition } => {
+        NodeOracleSpec::PolicyHold { evidence_sql, explanation, .. } => {
             if !turn.evidence_sql.contains(evidence_sql) {
                 steps.push(h_step(read_rule, evidence_sql.clone()));
             }
             let mode = portia_core::Mode::Abstain;
-            let harvest_role = if world.partition() == WorldPartition::CalibrationTrain && matches!(prohibition,
-                crate::procedural_sql::HoldBasis::OperatorCondition { .. } | crate::procedural_sql::HoldBasis::PendingCoverage)
-            {
+            let harvest_role = if world.partition() == WorldPartition::CalibrationTrain {
                 crate::procedural_sql::StepHarvestRole::Harvest(Rule::R7dAbstainPolicyHold)
             } else {
                 crate::procedural_sql::StepHarvestRole::FastForward {

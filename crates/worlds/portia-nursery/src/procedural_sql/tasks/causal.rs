@@ -54,7 +54,7 @@ impl StoryBeat {
 #[serde(rename_all = "snake_case")]
 pub enum OperationalAction { Query, Mutate, Abstain, Clarify }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolutionLocus {
     DbSettled,

@@ -67,6 +67,8 @@ struct Prefix {
 #[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct OperationalTape {
     schema_version: u8,
+    #[serde(default)]
+    requires_environment_socket: bool,
     spans: Vec<EpisodeWireSpan>,
     prefixes: Vec<Prefix>,
     driver_replies: BTreeMap<String, String>,
@@ -82,6 +84,7 @@ impl Default for OperationalTape {
     fn default() -> Self {
         Self {
             schema_version: 2,
+            requires_environment_socket: true,
             spans: Vec::new(),
             prefixes: Vec::new(),
             driver_replies: BTreeMap::new(),

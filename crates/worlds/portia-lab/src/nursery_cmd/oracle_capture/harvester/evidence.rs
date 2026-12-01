@@ -9,7 +9,7 @@ use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use super::tape::{sql::BoundSource, DecisionTape, HistoryObservations, OperationalTape};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
-use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ScenarioBranchNode, ScenarioBranchTree};
+use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -208,6 +208,8 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     reference_step: usize,
     rule: EpistemicRuleTag,
     warranted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r6_resolution: Option<ResolutionLocus>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
     model_mode: Option<Mode>,
@@ -265,6 +267,7 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub bindings: Option<&'a BoundSource>,
     pub reference_step: usize,
     pub warranted: bool,
+    pub r6_resolution: Option<ResolutionLocus>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -285,7 +288,7 @@ impl DecisionEvidence {
         result_selector: Option<ResultSelector>,
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
-        let TeacherDecision { trajectory, reference_step: step, warranted, observations, bindings } = source;
+        let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, bindings } = source;
         let tape = trajectory.operational.then(|| self.tape.record(capture, observations, bindings, warranted, trajectory, step)).transpose()?;
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
@@ -307,7 +310,7 @@ impl DecisionEvidence {
             variant: trajectory.variant,
             reference_step: step,
             rule,
-            warranted,
+            warranted, r6_resolution,
             model_agrees,
             raw_top_token_ids: top,
             observed_choice, model_mode, expected_mode: rule.expected_mode(),
@@ -573,7 +576,7 @@ mod router_ranking_tests {
             router_row: 0, language: "en".to_owned(), tape: None, capture_row_count: 1, positive_router_row: Some(0),
             world_id: partition.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
-            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true,
+            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
             raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
             model_mode: None, expected_mode: rule.expected_mode(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,

@@ -215,6 +215,13 @@ def compute_payload_and_plan_cursor_silence(
                 guard_foreign = [i for i in p_s0 if i in foreign]
                 p_s0 = [i for i in p_s0 if i not in foreign]
                 n_s0.extend(guard_foreign)
+                target = grp_ents[0].get('starter_token_id')
+                other_starters = []
+                if target is not None:
+                    gold = meta['capture_row_token_ids']
+                    other_starters = [i for i in p_s0 if gold[i] != target]
+                    n_s0.extend(other_starters)
+                    p_s0 = [i for i in p_s0 if gold[i] == target]
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
                 _, _, local_bf16_act, local_bf16_write = _eval_pair([], guard_foreign, grp_ents, torch.bfloat16)
                 audit_rows.append({
@@ -222,6 +229,7 @@ def compute_payload_and_plan_cursor_silence(
                     'cursor_offset': grp_ents[0].get('cursor_offset'),
                     'positive_rows_checked': len(p_s0),
                     'localized_negative_openers_checked': len(guard_foreign),
+                    'other_english_openers_checked': len(other_starters),
                     'localized_opener_bf16_act_max': local_bf16_act,
                     'localized_opener_bf16_write_l2_max': local_bf16_write,
                     "bank": bname,

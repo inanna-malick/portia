@@ -49,7 +49,8 @@ fn compile_standalone_sql_plans_from_catalog() {
             .iter()
             .find(|ledge| ledge["name"] == "payload_abstain_refusal_step0")
             .unwrap();
-        assert_eq!(abstain["promote_token_id"], 238998);
+        assert_eq!(abstain["promote_token_id"], 760);
+        assert_eq!(abstain["suppress_token_ids"], serde_json::json!([4703, 8966, 12334, 14011]));
         assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
         let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
             serde_json::from_value(json.clone()).unwrap();

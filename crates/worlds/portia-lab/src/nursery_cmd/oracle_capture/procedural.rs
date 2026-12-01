@@ -547,8 +547,7 @@ pub(super) fn teacher_has_evidence(
             use portia_nursery::procedural_sql::{evaluate_node_submission, NodeSubmission, TraceSteps};
             if !matches!((rule, &target.oracle), (EpistemicRuleTag::R7aAbstainFkRestrict, NodeOracleSpec::DiagnosticAbstain {
                 trap: AbstainTrapKind::FkRestrictChildExists, .. }) | (EpistemicRuleTag::R7dAbstainPolicyHold,
-                NodeOracleSpec::PolicyHold { prohibition: portia_nursery::procedural_sql::HoldBasis::PendingCoverage
-                    | portia_nursery::procedural_sql::HoldBasis::OperatorCondition { .. }, .. })) {
+                NodeOracleSpec::PolicyHold { .. })) {
                 return Ok(false);
             }
             let mut turns = earlier.to_vec();
@@ -658,6 +657,9 @@ fn harvest_trajectory(
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision {
                         trajectory: &trajectory, reference_step: step_index, warranted,
+                        r6_resolution: if warranted && *rule == EpistemicRuleTag::R6AskAmbiguousCandidates {
+                            target.scenario.as_ref().map(|turn| turn.resolution)
+                        } else { None },
                         observations: &tool_receipts, bindings: bindings.as_ref(),
                     }))
                     .with_context(|| {

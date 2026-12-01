@@ -92,6 +92,23 @@ def captured_forks(post):
             raw['prefixes'].append(dict(parent=len(raw['prefixes']) - 1, span=0))
             current['tape']['history'] = len(raw['prefixes']) - 1
         data['oracle_decisions'].append(current)
+    # These are physically recorded English answers in the held-out shadow fixtures.
+    abstain = data['oracle_decisions'][0]
+    original = raw['spans'][abstain['tape']['payload']['span']]
+    for i, word in enumerate(('The', 'Entry')):
+        span = copy.deepcopy(original)
+        span['text'] = span['text'].replace('不明', word)
+        span['token_ids'] = list(span['text'].encode())
+        decision = abstain if i == 0 else copy.deepcopy(abstain)
+        if i:
+            decision.update(trajectory_id='another-refusal', router_row=len(data['oracle_decisions']) * 4)
+            data['oracle_decisions'].append(decision)
+        sid = len(raw['spans'])
+        raw['spans'].append(span)
+        decision['tape']['turn'][2] = sid
+        anchor = decision['tape']['payload']
+        lo = anchor['tokens'][0]
+        anchor.update(span=sid, tokens=[lo, lo + len(word)], bytes=[lo, lo + len(word)])
     return data
 
 
@@ -255,6 +272,65 @@ class OperationalReplayTests(unittest.TestCase):
                 decision['tape'][field] = 3 if field == 'entry_prompt_turn' else 'f' * 64
             with self.subTest(field=field), self.assertRaises(ValueError):
                 load_operational_tapes(altered, ByteTokenizer())
+
+    def test_signed_cold_socket_and_inherited_access_transition(self):
+        from copy import deepcopy
+        for post in (False, True):
+            with self.subTest(post=post):
+                meta = native_capture(post)
+                raw = meta['operational_tape']
+                raw.update(schema_version=2, requires_environment_socket=True)
+                first = meta['oracle_decisions'][0]
+                first.update(tree_id='sql', language='ja')
+                if post:
+                    lo = len('<|im_start|>assistant\n<think>\n'.encode())
+                    first['post_think']['model_emission']['span_tokens'] = [lo, lo + len('確認'.encode())]
+                first['tape']['capture_positions'] = dict(router_background_count=int(post),
+                                                          plan_tokens=None if post else [0, 1], payload_offsets=[0, 1])
+                def span(kind, text):
+                    sid = len(raw['spans'])
+                    raw['spans'].append(dict(kind=kind, text=text, requested_bank='Base', resolved_bank='Base',
+                                             pen='HarnessPen', token_ids=list(text.encode())))
+                    return sid
+                socket = span({'EnvironmentSocket': dict(turn_index=0, socket=dict(
+                    dialect='sqlite', caller='human_colleague', access='read_write'))},
+                    '<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n')
+                notice = span({'UserPromptSegment': dict(turn_index=1, segment='User', access_change='read_only')},
+                              '<|im_start|>user\nenv: access changed to read-only.\nAgain<|im_end|>\n')
+                warm = deepcopy(first)
+                warm.update(entry='warm', trajectory_id='warm', router_row=4)
+                meta['oracle_decisions'].append(warm)
+                path = [socket, 0, *first['tape']['turn'], notice]
+                raw['prefixes'] = [dict(span=sid, parent=i-1 if i else None) for i, sid in enumerate(path)]
+                meta.update(capture_row_token_ids=[32, 32 if post else 10, *'不'.encode()[:2]] * 2,
+                            row_trajectory_ids=[0] * 8, capture_row_banks=meta['capture_row_banks'] * 2)
+
+                def sign():
+                    hashes = []
+                    for node in raw['prefixes']:
+                        prior = bytes(32) if node['parent'] is None else hashes[node['parent']]
+                        encoded = json.dumps(raw['spans'][node['span']], ensure_ascii=False,
+                                             sort_keys=True, separators=(',', ':')).encode()
+                        hashes.append(sha256(prior + sha256(encoded).digest()).digest())
+                    for d, i, sid, turn in [(first, 1, 0, 0), (warm, len(path)-1, notice, 1)]:
+                        d['tape'].update(history=i, entry_prompt_turn=turn,
+                                         entry_prompt_sha256=sha256(raw['spans'][sid]['text'].encode()).hexdigest(),
+                                         history_sha256=sha256(b'portia-operational-history-v1\0'
+                                             + d['trajectory_id'].encode() + bytes(8) + hashes[i]).hexdigest())
+                sign()
+                a, b = load_operational_tapes(meta, ByteTokenizer())
+                self.assertEqual(a.spans[0].role, 'socket')
+                self.assertEqual([s.role for s in b.spans].count('socket'), 1)
+                self.assertIn('access changed to read-only.', b.spans[b.history_size - 1].text)
+                raw['spans'][socket]['requested_bank'] = 'Prefill:User'
+                sign()
+                with self.assertRaisesRegex(ValueError, 'socket provenance'):
+                    load_operational_tapes(meta, ByteTokenizer())
+                raw['spans'][socket]['requested_bank'] = 'Base'
+                raw['spans'][notice]['kind']['UserPromptSegment'].pop('access_change')
+                sign()
+                with self.assertRaisesRegex(ValueError, 'lacks its typed transition'):
+                    load_operational_tapes(meta, ByteTokenizer())
 
     def test_replay_remounts_recorded_requests_with_contiguous_kv(self):
         class Model(torch.nn.Module):
