@@ -136,18 +136,31 @@ impl StageRowOrigins<'_> {
 }
 
 impl OperationalTape {
-    fn consumed_prefix(&self, d: &DecisionTape, pos: RowPosition) -> Result<Vec<CaptureBankSpan>> {
-        let mut ancestry = Vec::new();
-        let mut next = Some(d.history);
-        while let Some(i) = next {
-            let prefix = self.prefixes.get(i).context("missing captured prefix")?;
-            ensure!(
-                prefix.parent.is_none_or(|p| p < i),
-                "invalid stage capture ancestry"
-            );
-            ancestry.push(prefix.span);
-            next = prefix.parent;
+    pub(super) fn ancestry(&self, mut next: Option<usize>) -> Result<Vec<usize>> {
+        let mut result=Vec::new();
+        while let Some(i)=next {
+            let prefix=self.prefixes.get(i).context("missing captured prefix")?;
+            ensure!(prefix.parent.is_none_or(|p|p<i),"invalid stage capture ancestry");
+            result.push(i);
+            next=prefix.parent;
         }
+        result.reverse();
+        Ok(result)
+    }
+    fn consumed_prefix(&self,d:&DecisionTape,pos:RowPosition)->Result<Vec<CaptureBankSpan>> {
+        self.turn_prefix(d,pos.turn,pos.consumed)
+    }
+    pub(super) fn turn_prefix(&self,d:&DecisionTape,turn:usize,count:usize)->Result<Vec<CaptureBankSpan>> {
+        let ancestry=self.ancestry(Some(d.history))?;
+        let previous=ancestry.into_iter().map(|i|self.prefixes[i].span).chain(d.turn[..turn].iter().copied());
+        self.prefix_at(previous,d.turn[turn],count)
+    }
+    pub(super) fn history_prefix(&self, prefix:usize, count:usize)->Result<Vec<CaptureBankSpan>> {
+        let p=self.prefixes.get(prefix).context("unknown tool observation")?;
+        let ancestry=self.ancestry(p.parent)?;
+        self.prefix_at(ancestry.into_iter().map(|i|self.prefixes[i].span),p.span,count)
+    }
+    fn prefix_at(&self,previous:impl Iterator<Item=usize>,span:usize,count:usize)->Result<Vec<CaptureBankSpan>> {
         let mut out: Vec<CaptureBankSpan> = Vec::new();
         let mut append = |span: usize, count: Option<usize>| -> Result<()> {
             let span = self.spans.get(span).context("missing stage capture span")?;
@@ -172,14 +185,8 @@ impl OperationalTape {
             }
             Ok(())
         };
-        for id in ancestry
-            .into_iter()
-            .rev()
-            .chain(d.turn[..pos.turn].iter().copied())
-        {
-            append(id, None)?;
-        }
-        append(d.turn[pos.turn], Some(pos.consumed))?;
+        for id in previous {append(id,None)?;}
+        append(span,Some(count))?;
         ensure!(!out.is_empty(), "measured receiver has empty context");
         Ok(out)
     }

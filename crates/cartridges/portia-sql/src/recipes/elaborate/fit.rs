@@ -108,6 +108,20 @@ pub(in crate::recipes) fn sql_fit_program(
             ));
         }
     }
+    let authored = recipe.native_measurement_duties();
+    for kernel in &mut kernels {
+        for receiver in &mut kernel.receivers {
+            let name = match receiver {
+                FitReceiver::Transport { leaf, .. } | FitReceiver::Key { leaf, .. }
+                | FitReceiver::Query { leaf, .. } | FitReceiver::Clipboard { leaf, .. } => leaf,
+            };
+            let mut matches = authored.iter().filter(|d| &d.name == name);
+            let leaf = matches.next().filter(|_| matches.next().is_none()).ok_or_else(||
+                V2CompilerError::WireIntegrity(format!("SQL analytical receiver {name} must resolve to one declared leaf"))
+            )?;
+            name.clone_from(&leaf.scoped);
+        }
+    }
     let required_stages = recipe.circuit.capture_plan()?.candidates.into_iter()
         .map(|candidate| candidate.rule)
         .chain(kernels.iter().map(|kernel| kernel.key.clone()))

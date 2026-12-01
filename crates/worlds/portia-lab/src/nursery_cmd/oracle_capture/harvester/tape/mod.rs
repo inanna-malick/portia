@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 mod mode_label;
 mod observation;
 mod stage;
+mod native;
+pub(in crate::nursery_cmd::oracle_capture) use native::NativeCursorSet;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
 
