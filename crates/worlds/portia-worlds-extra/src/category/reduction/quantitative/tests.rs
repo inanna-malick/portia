@@ -284,7 +284,7 @@ fn shrink_and_projection_keep_replayable_native_evidence() {
             } else {
                 BoundaryGrade::Pass(witness)
             })
-        })
+        }, |fail, pass| fail != pass)
         .unwrap()
         .unwrap();
     assert_eq!(
