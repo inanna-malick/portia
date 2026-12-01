@@ -159,6 +159,7 @@ pub(in crate::export_safetensors) fn semantic_fixture(
         slots,
     };
     let mut compilation = CompilationReceipt {
+        native_origin: None,
         mode: CompilationMode::WindTunnelRapid,
         plan_sha256: fit.plan_sha256.clone(),
         capture_sha256: fit.capture_sha256.clone(),

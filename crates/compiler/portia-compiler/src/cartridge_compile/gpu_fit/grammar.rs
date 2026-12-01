@@ -153,6 +153,7 @@ pub fn compile_grammar(
         ..Default::default()
     };
     manifest.compilation = Some(CompilationReceipt {
+        native_origin: None,
         mode,
         plan_sha256: digest(&serde_json::to_vec(plan)?),
         capture_sha256: capture,

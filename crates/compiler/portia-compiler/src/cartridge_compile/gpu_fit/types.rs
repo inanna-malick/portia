@@ -222,9 +222,28 @@ pub struct FitSiblingPair {
     /// Both normalized gate matrices have one row for this comparison at this index.
     pub gate_row: usize,
 }
+/// Original measurements and installed W0, authenticated independently from a later overlay capture.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFitSource {
+    pub capture: TensorFile,
+    pub checkpoint: PathBuf,
+    pub source_substrate_sha256: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub numerical:Option<NativeNumericalFiles>,
+    /// Independent static placement confirmation when the source has fitted placement.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub placement_evidence: Option<TensorFile>,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeNumericalFiles {pub request:TensorFile,pub response:TensorFile}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_source:Option<NativeFitSource>,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
@@ -303,6 +322,8 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(super) native_source:Option<NativeFitSource>,
+    pub(super) native_origin:Option<Box<crate::wire::fitting::NativeOrigin>>,
     pub request: FitRequest,
     pub required_packs: BTreeSet<String>,
     pub packs: BTreeMap<String, WorldFolds>,
