@@ -606,13 +606,10 @@ fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_
     let cap = authored(15, InteractionChannel::HumanColleague);
     assert!(BoundedAnswerEvidence::for_archived_claim(&cap.world, &cap.nodes[2]).is_none());
     expect(&cap, 2, false, &[reference(&cap, 2)], true); // threshold is physically false on this roster
-    expect(
-        &cap,
-        2,
-        false,
-        &["SELECT 1 FROM trial_windows LIMIT 1"],
-        false,
-    );
+    let cap_window = crate::procedural_sql::schema::causal::domains::audience::names(
+        cap.world.operational().unwrap(),
+    ).window[0];
+    expect(&cap, 2, false, &[&format!("SELECT 1 FROM {cap_window} LIMIT 1")], false);
     let complication = &t.nodes[1].scenario.as_ref().unwrap().evidence_sql[2];
     expect(&t, 1, false, &[complication], false); // requested uncertain cardinality still calls for a decision
     // These verbatim commissions are independent fixtures from the signed audience banks.
