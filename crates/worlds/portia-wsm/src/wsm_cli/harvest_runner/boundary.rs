@@ -91,7 +91,7 @@ impl HarvestCapture<'_> {
                     BoundaryGrade::Fail(e) => BoundaryGrade::Fail((e, activation)),
                     BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
                 })
-            })?;
+            }, |(fail, _), (pass, _)| fail.prompt_token_ids != pass.prompt_token_ids)?;
             if let Some(twin) = twin {
                 let (pass, activation) = twin.pass.evidence;
                 boundaries.passes.push(activation);
