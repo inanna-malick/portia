@@ -19,6 +19,7 @@ use super::{BoundReadQuery, QualifiedTableRef, SqlBindError, SqlObjectNameError}
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct QueryScopeAcc {
+    pub(super) output_arity: Option<usize>,
     pub(super) output_origins: super::scope_cols::OutputOrigins,
     pub(super) column_refs: BTreeSet<(TableName, Option<String>)>,
     pub(super) direct_tables: BTreeSet<TableName>,
@@ -167,7 +168,7 @@ impl<'a> QueryBinder<'a> {
                         acc.output_origins = self.cte_defs[cte_id].output_origins.clone();
                         return Ok((
                             None,
-                            (self.cte_output_cols.get(cte_id).cloned().flatten(), None),
+                            (self.cte_output_cols.get(cte_id).cloned().flatten(), self.cte_defs[cte_id].output_arity),
                         ));
                     }
                 }
@@ -192,7 +193,7 @@ impl<'a> QueryBinder<'a> {
                 }
                 acc.direct_tables.insert(resolved);
                 acc.direct_qualified.insert(qref);
-                Ok((None, (out_cols, None)))
+                Ok((None, (out_cols, self.schemas.map(|_| acc.output_origins.len()))))
             }
             SetExpr::Insert(_) | SetExpr::Update(_) => Err(SqlBindError::Schema(
                 "Nested DML inside query expression is not permitted".to_string(),
@@ -207,15 +208,6 @@ impl<'a> QueryBinder<'a> {
     ) -> Result<QueryScopeAcc, SqlBindError> {
         self.bind_query_scoped_with_proj(query, outer_env)
             .map(|(acc, _)| acc)
-    }
-
-    pub(super) fn bind_query_scoped_with_cols(
-        &mut self,
-        query: &Query,
-        outer_env: ScopeEnv<'a, '_>,
-    ) -> Result<(QueryScopeAcc, Option<BTreeSet<String>>), SqlBindError> {
-        self.bind_query_scoped_with_proj(query, outer_env)
-            .map(|(acc, (cols, _))| (acc, cols))
     }
 
     pub(super) fn bind_ctes(
@@ -381,7 +373,8 @@ impl<'a> QueryBinder<'a> {
         env: ScopeEnv<'a, '_>,
         names: &[Ident],
     ) -> Result<(), SqlBindError> {
-        let (mut acc, inferred) = self.bind_query_scoped_with_cols(query, env)?;
+        let (mut acc, (inferred, arity)) = self.bind_query_scoped_with_proj(query, env)?;
+        super::select_binder::check_alias_arity(names, arity)?;
         for ((name, _), alias) in acc.output_origins.iter_mut().zip(names) {
             *name = normalize_column_ident(alias, self.dialect);
         }
@@ -446,6 +439,7 @@ impl<'a> QueryBinder<'a> {
         self.bind_aux(&query.for_clause, body_env, &mut acc)?;
         self.bind_aux(&query.settings, body_env, &mut acc)?;
         self.bind_aux(&query.format_clause, body_env, &mut acc)?;
+        acc.output_arity = out_arity;
         Ok((acc, (out_cols, out_arity)))
     }
 }

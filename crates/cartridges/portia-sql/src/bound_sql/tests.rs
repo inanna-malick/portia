@@ -33,6 +33,32 @@ fn sample_schemas() -> Vec<TableSchema> {
 }
 
 #[test]
+fn binds_known_derived_names_and_enforces_alias_scope_and_arity() {
+    let schemas = sample_schemas();
+    for dialect in SqlDialectKind::ALL {
+        for sql in [
+            "SELECT d.n FROM (SELECT amount AS n, id + 1 FROM orders) d",
+            "WITH c(x,y) AS (SELECT amount, id + 1 FROM orders) SELECT c.y FROM c",
+            "SELECT id FROM orders t WHERE EXISTS (SELECT 1 FROM orders t WHERE t.id=1)",
+        ] {
+            bind_sql_for_dialect(sql, dialect, Some(&schemas)).unwrap_or_else(|e| panic!("{dialect:?}: {sql}: {e}"));
+        }
+        for sql in [
+            "SELECT d.fake FROM (SELECT amount AS n, id + 1 FROM orders) d",
+            "SELECT d.fake FROM (SELECT id + 1 FROM orders) d",
+            "WITH c(x,y) AS (SELECT id FROM orders) SELECT x FROM c",
+            "WITH c(x) AS (SELECT * FROM (SELECT id, amount FROM orders) d) SELECT x FROM c",
+            "SELECT x FROM (SELECT amount FROM orders) d(x,y)",
+            "SELECT x FROM (SELECT amount, id FROM orders) d(x)",
+            "SELECT 1 FROM orders t JOIN orders t ON 1=1",
+            "SELECT 1 FROM orders t, (SELECT 1) t",
+        ] {
+            assert!(bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_err(), "{dialect:?}: {sql}");
+        }
+    }
+}
+
+#[test]
 fn empty_catalog_validates_table_lookups_but_none_skips_validation() {
     for dialect in SqlDialectKind::ALL {
         for sql in [
