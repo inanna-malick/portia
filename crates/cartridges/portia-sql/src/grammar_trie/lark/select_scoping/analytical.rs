@@ -3,8 +3,26 @@
 use std::fmt::Write as _;
 
 use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
-use super::mealy_heads::{emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
+use super::mealy_heads::{emit_bounded_comma_tail, emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
+
+/// A bounded projection list containing at least one item with the indicated
+/// property. The tail starts at the position of that item, preserving the cap.
+fn emit_marked_projection(out: &mut String, prefix: &str, ordinary: &str, marker: &str, any: &str) {
+    let tail = format!("{prefix}_tail");
+    emit_bounded_comma_tail(out, &tail, any, MAX_SELECT_PROJECTION_COLS - 1);
+    for i in 1..MAX_SELECT_PROJECTION_COLS {
+        let _ = writeln!(out, "{prefix}_{i}: {marker} {tail}_{i} | {ordinary} \",\" {prefix}_{}", i + 1);
+    }
+    let _ = writeln!(out, "{prefix}_{MAX_SELECT_PROJECTION_COLS}: {marker}");
+}
+
+fn emit_grouped_calculation(out: &mut String, prefix: &str, family: &str, from: &str) {
+    let _ = writeln!(out, "{prefix}_value: {family}sc_proj_expr arg_arith_op {family}agg_proj_expr | {family}agg_proj_expr arg_arith_op {family}sc_proj_expr");
+    let _ = writeln!(out, "{prefix}_calc: {prefix}_value | NUM_FUNC1_OPEN {prefix}_value \")\" | ROUND_OPEN {prefix}_value ( \",\" {family}sc_arg0_num )? \")\" | CAST_OPEN {prefix}_value K_AS type_name \")\"");
+    let _ = writeln!(out, "{prefix}_mark: {prefix}_calc col_alias_opt\n{prefix}_any: {prefix}_mark | {family}res_col\n{prefix}_stmt: K_SELECT ( K_DISTINCT | K_ALL )? {prefix}_proj_1 {from}");
+    emit_marked_projection(out, &format!("{prefix}_proj"), &format!("{family}res_col"), &format!("{prefix}_mark"), &format!("{prefix}_any"));
+}
 
 pub(super) fn emit_analytical_select(
     out: &mut String,
@@ -12,6 +30,7 @@ pub(super) fn emit_analytical_select(
     schemas: &[&TableSchema],
     dialect: SqlDialectKind,
     has_catalog_columns: bool,
+    has_join_scope: bool,
 ) {
     for (family, scalar, column) in [
         ("anal_", "anal_sc_", "anal_col"),
@@ -40,9 +59,31 @@ pub(super) fn emit_analytical_select(
     };
     emit_scoped_expr_family(out, "output_", &order_typing, true, true);
     emit_scoped_expr_family(out, "output_sc_", &order_typing, true, false);
+    if has_catalog_columns {
+        out.push_str(concat!(
+            "group_clause: K_GROUP K_BY physical_group_key ( \",\" physical_group_key )* ( K_HAVING physical_expr )?\n",
+            "alias_sort: K_ORDER K_BY physical_order_key ( \",\" physical_order_key )* limit_tail?\n",
+            "alias_sorted_scalar: K_SELECT ( K_DISTINCT | K_ALL )? alias_scalar_proj_1 K_FROM table_name ( K_WHERE physical_sc_expr )? group_clause? alias_sort\n",
+            "alias_sorted_agg: K_SELECT ( K_DISTINCT | K_ALL )? alias_agg_proj_1 K_FROM table_name ( K_WHERE physical_sc_expr )? ( group_clause | K_HAVING physical_agg_having_expr )? alias_sort\n",
+            "alias_scalar_mark: physical_sc_select_value OUTPUT_ALIAS\nalias_agg_mark: physical_agg_proj_expr OUTPUT_ALIAS\n",
+        ));
+        emit_grouped_calculation(out, "group_calc", "physical_", "K_FROM ( anal_base_rel | anal_aliased_rel anal_base_joins ) ( K_WHERE physical_sc_expr )? group_clause anal_base_end");
+        let joined = if has_join_scope {
+            // The unaliased JOIN family requires qualification for column homonyms,
+            // throughout the calculation, ON predicate, grouping and sort keys.
+            emit_grouped_calculation(out, "join_group_calc", "jn_", "jn_f_grp_ord");
+            " | join_group_calc_stmt"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "catalog_projection_stmt: group_calc_stmt | alias_sorted_scalar | alias_sorted_agg{joined}");
+        emit_marked_projection(out, "alias_scalar_proj", "physical_sc_res_col", "alias_scalar_mark", "physical_sc_res_col");
+        emit_marked_projection(out, "alias_agg_proj", "physical_agg_res_col", "alias_agg_mark", "physical_agg_res_col");
+    }
+    let projection = if has_catalog_columns { " | catalog_projection_stmt" } else { "" };
+    let _ = writeln!(out, "analytical_select: anal_scalar_row | anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | WITH_HEAD anal_with_body | anal_compound{projection}");
+    let _ = writeln!(out, "anal_plain_stmt: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | select_core{projection}");
     out.push_str(concat!(
-        "analytical_select: anal_scalar_row | anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | WITH_HEAD anal_with_body | anal_compound\n",
-        "anal_plain_stmt: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | select_core\n",
         "anal_compound: anal_plain_stmt ( COMPOUND_OP anal_plain_stmt ){1,3}\n",
         "anal_derived_rel: \"(\" (anal_plain_stmt | anal_compound) \")\" anal_alias?\n",
         "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item )*\n",

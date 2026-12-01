@@ -719,3 +719,41 @@ fn sqlite_function_names_are_also_physical_columns() {
     assert!(bind_sql_for_dialect(missing, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
     assert!(sqlite.query_readonly(missing, Default::default(), None).is_err());
 }
+
+#[test]
+fn grouped_calculations_and_projected_sort_keys_bind_on_bare_relations() {
+    let sqlite = SqlxMultiDbBackend::open_in_memory().unwrap();
+    sqlite.execute_raw_setup(
+        "CREATE TABLE Invoice (InvoiceId INTEGER, InvoiceDate TEXT, Total REAL);
+         CREATE TABLE InvoiceLine (InvoiceId INTEGER, UnitPrice REAL, Quantity INTEGER);
+         INSERT INTO Invoice VALUES (201,'2024-04-01',15);
+         INSERT INTO InvoiceLine VALUES (201,4,3);"
+    ).unwrap();
+    let schemas = sqlite.discover_schemas_metadata().unwrap();
+    let verifier = GrammarVerifier::new(
+        TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+        GrammarUnderTest::Lark(lark_for(&schemas, Mode::Read)),
+    ).unwrap();
+    let reconciliation = "SELECT Invoice.Total,ROUND(Invoice.Total-SUM(InvoiceLine.UnitPrice*InvoiceLine.Quantity),2) AS difference FROM Invoice JOIN InvoiceLine ON InvoiceLine.InvoiceId=Invoice.InvoiceId WHERE Invoice.InvoiceId=201 GROUP BY Invoice.InvoiceId,Invoice.Total;";
+    for sql in [
+        reconciliation,
+        "SELECT DISTINCT InvoiceDate AS effective_date,Total AS published FROM Invoice WHERE Total=15 ORDER BY effective_date,published;",
+        "SELECT SUM(Total) AS balance FROM Invoice ORDER BY balance;",
+    ] {
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert!(verdict.is_accepted(), "{sql}: {verdict:?}");
+        bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+        assert_eq!(sqlite.query_readonly(sql, Default::default(), None).unwrap().rows.len(), 1);
+    }
+    let ungrouped = reconciliation.split(" GROUP BY").next().unwrap().to_owned() + ";";
+    assert!(!verifier.verify_string_greedy(&ungrouped).unwrap().is_accepted());
+    for ambiguous in [
+        reconciliation.replace("InvoiceLine.InvoiceId=Invoice.InvoiceId","InvoiceId=Invoice.InvoiceId"),
+        reconciliation.replace("SUM(InvoiceLine.UnitPrice*InvoiceLine.Quantity)", "SUM(InvoiceId)"),
+    ] {
+        assert!(!verifier.verify_string_greedy(&ambiguous).unwrap().is_accepted(), "{ambiguous}");
+        assert!(bind_sql_for_dialect(&ambiguous, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+    }
+    let undeclared = "SELECT DISTINCT InvoiceDate AS day FROM Invoice ORDER BY missing_alias;";
+    assert!(bind_sql_for_dialect(undeclared, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+}
