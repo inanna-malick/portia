@@ -194,11 +194,11 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     world_id: u32,
     episode_index: usize,
     tree_id: String,
-    trajectory_id: String,
+    pub(super) trajectory_id: String,
     node_id: usize,
     entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
-    reference_step: usize,
+    pub(super) reference_step: usize,
     rule: EpistemicRuleTag,
     pub(super) warranted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +313,7 @@ pub(in crate::nursery_cmd) struct ObservationArm {
 /// Teacher decision attached to one reference step of an actual calibration trajectory.
 #[derive(Clone, Copy)]
 pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
+    pub legal_modes: &'a portia_core::LegalModeSet,
     pub trajectory: &'a CaptureTrajectory,
     pub observations: &'a HistoryObservations,
     pub bindings: Option<&'a BoundSource>,
@@ -328,20 +329,26 @@ pub(in crate::nursery_cmd) struct DecisionEvidence {
     pub(in crate::nursery_cmd) candidates: BTreeMap<String, Vec<ObservationArm>>,
 }
 
+pub(super) struct CapturedDecisionRows {
+    pub rows: std::ops::Range<usize>,
+    pub presence: Option<ResultRowPresence>,
+    pub result_selector: Option<ResultSelector>,
+    pub result_fork_offset: Option<usize>,
+}
+
 impl DecisionEvidence {
-    pub(in crate::nursery_cmd) fn record(
+    pub(super) fn record(
         &mut self,
         source: TeacherDecision<'_>,
         rule: EpistemicRuleTag,
-        rows: std::ops::Range<usize>,
-        presence: Option<ResultRowPresence>,
-        result_selector: Option<ResultSelector>,
-        result_fork_offset: Option<usize>,
+        captured: CapturedDecisionRows,
         mode_first: &BTreeMap<u32, Mode>,
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
-        let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, bindings } = source;
-        let tape = Some(self.tape.record(capture, result_fork_offset, observations, bindings, warranted, trajectory, step)?);
+        let CapturedDecisionRows { rows, presence, result_selector, result_fork_offset } = captured;
+        let tape = Some(self.tape.record(capture, result_fork_offset, source, tokenizer)?);
+        let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, .. } = source;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
         let observed_choice = ObservedRouterChoice::from_ranking(&top, mode_first);

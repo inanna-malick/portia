@@ -470,7 +470,7 @@ fn harvest_trajectory(
                     .then(|| BoundSource::read(&driver, &step.payload)).transpose()?;
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision {
-                        trajectory: &trajectory, reference_step: step_index, warranted,
+                        trajectory: &trajectory, reference_step: step_index, warranted, legal_modes: &legal,
                         r6_resolution: if warranted && *rule == EpistemicRuleTag::R6AskAmbiguousCandidates {
                             Some(target.scenario.resolution)
                         } else { None },

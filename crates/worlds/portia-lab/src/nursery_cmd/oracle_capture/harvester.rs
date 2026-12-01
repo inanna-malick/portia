@@ -472,8 +472,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     ValidatedCalibrationPayload::Result(presence) => Some(presence),
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
-                let rows = row_idx..harvester.pre_rows.len();
-                harvester.evidence.record(source, rule, rows, presence, selector, result_fork_pos, &harvester.mode_first, &mut turn)?;
+                let rows = evidence::CapturedDecisionRows { rows: row_idx..harvester.pre_rows.len(),
+                    presence, result_selector: selector, result_fork_offset: result_fork_pos };
+                harvester.evidence.record(source, rule, rows, &harvester.mode_first, &harvester.tokenizer, &mut turn)?;
             }
             Ok(turn.into_history_entry())
         };
