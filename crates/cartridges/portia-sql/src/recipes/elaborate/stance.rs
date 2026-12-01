@@ -262,8 +262,8 @@ impl SqlStanceRecipe {
 
     pub(super) fn memory(&self) -> Option<Circuit> {
         let card = self.clipboard.as_ref()?;
-        // The close detector spans assistant payloads. The semantic twin treats the same
-        // ChatML token after a tool observation as an explicit hold control.
+        // Clear at the final cursor owned by the assistant payload bank. The ToolObs
+        // turn delimiter provides a hold control before the observation boundary write.
         let mut sensors = vec![self.reader(SPAN_CLOSE, "assistant_payload_close")];
         for (id, name) in [(READ_ONLY, "read_only"), (FK_RESTRICT, "fk_restrict")] {
             for (offset, command) in ["latch", "discharge", "read"].into_iter().enumerate() {

@@ -11,7 +11,7 @@ pub(super) struct ReferenceSqlGrammar {
     tokenizer: TokenizerHarness,
     // A live tree revisits the same discovery state across rooms/checkpoints. Bound the cache
     // to that tree; equal text in different grammar specializations must be checked separately.
-    checked: BTreeMap<String, (GrammarVerifier, BTreeSet<String>)>,
+    checked: BTreeMap<std::sync::Arc<String>, (GrammarVerifier, BTreeSet<String>)>,
 }
 
 impl ReferenceSqlGrammar {
@@ -36,7 +36,7 @@ impl ReferenceSqlGrammar {
         let (verifier, payloads) = match self.checked.entry(source) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let grammar = GrammarUnderTest::Lark(entry.key().clone());
+                let grammar = GrammarUnderTest::Lark(entry.key().as_ref().clone());
                 let verifier = GrammarVerifier::new(self.tokenizer.clone(), grammar)
                     .with_context(|| {
                         format!("compiling mounted {:?} grammar", step.mode)

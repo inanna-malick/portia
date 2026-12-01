@@ -124,7 +124,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
 
             for step_i in 0..decode_policy.max_payload_tokens {
                 let gspec = (step_i == 0).then(|| {
-                    GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string())
+                    GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK)
                 });
                 let sampled = worker.sample_token(
                     plan_res,

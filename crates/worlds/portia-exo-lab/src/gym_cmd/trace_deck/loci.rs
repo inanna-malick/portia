@@ -459,7 +459,7 @@ pub fn detect_turn_first_unforced_locus(
                     if let Some(harness) = tokenizer_harness {
                         if let Ok(verifier) = GrammarVerifier::new(
                             harness.clone(),
-                            GrammarUnderTest::Lark(grammar_lark.clone()),
+                            GrammarUnderTest::Lark(grammar_lark.as_ref().clone()),
                         ) {
                             if let Ok(Some(loc)) =
                                 verifier.first_unforced_divergence(pass_payload, fail_payload)
@@ -478,7 +478,7 @@ pub fn detect_turn_first_unforced_locus(
                         if let Some(byte_harness) = cached_synthetic_byte_harness() {
                             if let Ok(verifier) = GrammarVerifier::new(
                                 byte_harness.clone(),
-                                GrammarUnderTest::Lark(grammar_lark.clone()),
+                                GrammarUnderTest::Lark(grammar_lark.as_ref().clone()),
                             ) {
                                 let pass_b0: Vec<u32> =
                                     pass_payload.iter().map(|&t| t - 1).collect();

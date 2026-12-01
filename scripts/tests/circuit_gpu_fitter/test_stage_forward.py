@@ -383,7 +383,7 @@ class StageForwardTests(unittest.TestCase):
         self.assert_observations(result)
 
 
-def write_sql_checkpoint(path, tokenizer_snapshot=None):
+def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import AddedToken, PreTrainedTokenizerFast
@@ -488,11 +488,14 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None):
             raise ValueError(f"fixture BPE failed to round-trip {text!r}: {tokens}")
     assert tokenizer.decode(tokenizer.encode("Élodie ⚖️ 表", add_special_tokens=False)) == "Élodie ⚖️ 表"
     hidden = 32
+    layers = ["full_attention"] * 3
+    if clipboard_host:
+        layers.append("linear_attention")
     cfg = Qwen3_5TextConfig(
-        vocab_size=248320, hidden_size=hidden, intermediate_size=64, num_hidden_layers=3,
+        vocab_size=248320, hidden_size=hidden, intermediate_size=64, num_hidden_layers=len(layers),
         num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
-        layer_types=["full_attention"] * 3, dtype="bfloat16", tie_word_embeddings=False,
+        layer_types=layers, dtype="bfloat16", tie_word_embeddings=False,
         eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
     )
     torch.manual_seed(23)
@@ -684,8 +687,10 @@ if __name__ == "__main__":
         parser = ArgumentParser()
         parser.add_argument("--write-checkpoint", type=Path, required=True)
         parser.add_argument("--tokenizer-snapshot", type=Path)
+        parser.add_argument("--clipboard-host", action="store_true")
         options = parser.parse_args()
-        print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot), sort_keys=True))
+        print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
+                                              clipboard_host=options.clipboard_host), sort_keys=True))
     elif "--verify-export" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()

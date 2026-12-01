@@ -17,7 +17,13 @@ use crate::wire::WireCartridgeManifestJson;
 use portia_arch::wire::deployment::BankRoutingPlan;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
+
+/// Bind calibration against rows and cursor histories observed at the same physical hooks.
+pub type StageCalibrationBinder<'a> = dyn FnMut(
+    &mut crate::lowering::CaptureRegistry,
+    &[super::InputHistories],
+) -> Result<(), V2CompilerError> + 'a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +52,8 @@ pub struct StageForwardRequest<'a> {
     pub pass: StagePass,
     pub mount: StageMount<&'a WireCartridgeManifestJson>,
     pub placement: StagePlacement<&'a BankRoutingPlan>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub deflation_bases: BTreeMap<String, PathBuf>,
     pub histories: Vec<CaptureHistory>,
     pub inputs: Vec<ForwardOperand>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
@@ -151,6 +159,7 @@ impl<'a> StageForwardRequest<'a> {
             pass,
             mount,
             placement,
+            deflation_bases: BTreeMap::new(),
             histories,
             logit_contrasts:margin::requests(stage,alloc,&inputs,evidence)?,
             inputs,
@@ -238,8 +247,16 @@ fn source_rows(
             let mut found=BTreeSet::new();
             for w in &allocation.allocated_wires {
                 if matches!(w.wire.trigger(),TriggerHandle::Locus(l) if l.id()==port.locus) {
-                    if let Some(ids)=evidence.physical_histories.native_cursors.get(&w.label) {
-                        for &i in ids {
+                    let physical=&evidence.physical_histories;
+                    let registered=if physical.semantic_twins.is_empty() {
+                        physical.native_cursors.get(&w.label).cloned().unwrap_or_default()
+                    } else {
+                        physical.semantic_twins.iter().filter_map(|(key, control)| {
+                            Some((control.ports.get(&w.label)?, physical.rows.get(key)?))
+                        }).flat_map(|(ids, admitted)| admitted.iter().flatten().filter(|id|ids.contains(id)).copied()).collect()
+                    };
+                    {
+                        for i in registered {
                             evidence.physical_histories.tapes.get(i).ok_or_else(||bad("unregistered native control cursor"))?
                                 .verify_effective_banks(&BTreeSet::new())?;
                             found.insert(i);
@@ -425,7 +442,7 @@ impl StageForwardRequest<'_> {
         directory: &std::path::Path,
         stages: &[CaptureStageSpec],
         allocation: &RegisterAllocationPlan,
-        bind: &mut dyn FnMut(&mut crate::lowering::CaptureRegistry) -> Result<(), V2CompilerError>,
+        bind: &mut StageCalibrationBinder<'_>,
     ) -> Result<(crate::lowering::CaptureRegistry, super::StageReplay), V2CompilerError> {
         use super::{ArchivedReceiverRows, ArchivedStagePass};
         use crate::solvers::swiglu::polarity::CursorPolarity;

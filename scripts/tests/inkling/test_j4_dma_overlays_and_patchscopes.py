@@ -542,7 +542,7 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
         self.assertEqual(sb_role.resolve_bank_key("ExoRole:reviewer"), "Base")
         self.assertEqual(sb_role.resolve_bank_key("ExoRole:spec_tester"), "Base")
         self.assertEqual(sb_role.resolve_bank_key("ExoRole:coordinator"), "Base")
-        with self.assertRaisesRegex(ValueError, "Unknown ExoRoleStance"):
+        with self.assertRaisesRegex(ValueError, "^Unsupported cartridge bank 'ExoRole:not_a_real_role'$"):
             sb_role.resolve_bank_key("ExoRole:not_a_real_role")
         _, _, partial_role_eng = fresh_mini_engine(cartridge_bundle=role_manifest)
         p_fork = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]

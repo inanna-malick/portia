@@ -540,7 +540,7 @@ fn changed_relations_require_a_new_describe_in_grammar_binding_and_execution() {
         let portia_core::GrammarCartridgeSpec::LarkGrammar(lark) = driver.payload_grammar_spec(mode).unwrap() else {
             panic!("expected a mounted SQL grammar")
         };
-        GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark)).unwrap()
+        GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark))).unwrap()
             .verify_string_greedy(&format!("{sql}\n</sql>")).unwrap().is_accepted()
     };
     assert!(admitted(&driver, Mode::Probe, "DESCRIBE changing;"));

@@ -264,8 +264,12 @@ The following CPU fixtures build their own weights. They exercise the publicatio
 
 ```sh
 nix-shell --run 'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 CARGO_BUILD_JOBS=2 cargo test -p portia-cli --test fit_publication --test semantic_publication --test transport_publication --test relational_publication'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 CARGO_BUILD_JOBS=2 cargo test -p portia-cli --test postthink_staged'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 CARGO_BUILD_JOBS=2 cargo test -p portia-compiler --lib physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state'
 nix-shell --run 'CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 PYTHONPATH=scripts python3 -m unittest discover -s scripts/tests/circuit_gpu_fitter -p test_rail_frame.py'
 ```
+
+The staged CLI fixture harvests two procedural SQLite roots and fits a two-leaf circuit over the recorded SQL decisions. Set `PORTIA_POSTTHINK_SMOKE_OUT` to a fresh directory to retain its checkpoint, staged evidence, export and runtime mount receipts. The recurrent fixture checks the physical clipboard through a phase switch and measures disarmed output at the surrounding cursors.
 
 ### Timing the SQL grammar
 

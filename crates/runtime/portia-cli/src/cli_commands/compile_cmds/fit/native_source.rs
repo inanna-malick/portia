@@ -1,5 +1,5 @@
 //! Rebuild the physical native checkpoint from the original measured program before fitting its overlay.
-use super::{CategoryV2CompileInputSpec, FitArgs, FitMode};
+use super::{CategoryV2CompileInputSpec, FitArgs, FitInvocation, FitMode};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::gpu_fit::{NativeFitSource, TensorFile},
@@ -107,7 +107,7 @@ pub(super) fn install_for_overlay(
         return Ok(None);
     };
     ensure!(
-        !args.native_source_pass,
+        matches!(args.invocation, FitInvocation::Operator),
         "nested native source captures are invalid"
     );
     let installed_sha = evidence
@@ -220,7 +220,7 @@ fn install(
             fit_response: response,
             installed_checkpoint: Some(source.clone()),
             fit_device: args.fit_device,
-            native_source_pass: true,
+            invocation: FitInvocation::RebuildingNativeSource,
             ..Default::default()
         },
         source_mode,
@@ -332,7 +332,7 @@ fn install(
     let _transaction_directory = run.keep();
     Ok(FitArgs {
         installed_checkpoint: Some(checkpoint),
-        native_origin: Some(Box::new(origin)),
+        invocation: FitInvocation::InstalledOverlay(Box::new(origin)),
         ..args.clone()
     })
 }

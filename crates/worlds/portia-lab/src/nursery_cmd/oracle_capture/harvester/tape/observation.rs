@@ -99,6 +99,10 @@ pub(in crate::nursery_cmd) struct ToolReceipt {
 }
 
 impl ToolReceipt {
+    pub(in crate::nursery_cmd::oracle_capture) fn confirms_access_point(&self, access: portia_sql_types::SessionAccessMode, wire: &str) -> bool {
+        self.outcome.kind == ToolKind::Read && self.outcome.complete && self.outcome.visible_rows == 1 &&
+        self.outcome.session_read_only == Some(access.is_read_only()) && self.outcome.verify_wire(wire).is_ok()
+    }
     pub(super) fn session_read_only(&self)->Option<bool>{self.outcome.session_read_only}
     pub(super) fn discloses_schema(&self)->bool { self.outcome.kind==ToolKind::Describe && !self.ddl.is_empty() }
     pub(super) fn is_decision_evidence(&self)->bool {

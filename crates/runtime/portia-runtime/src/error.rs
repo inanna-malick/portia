@@ -126,6 +126,12 @@ pub enum ReplayError {
 /// Calibration history, ChatML alternation, or teacher-forcing capture failure.
 #[derive(Debug, Error)]
 pub enum CalibrationError {
+    #[error("{source}")]
+    RejectedThinking {
+        observation: Box<crate::calibration::RejectedThinkingObservation>,
+        #[source]
+        source: Box<RuntimeError>,
+    },
     #[error("calibration history must not be empty")]
     EmptyHistory,
     #[error("calibration history must open with `CalibrationHistoryEntry::UserPrompt`")]

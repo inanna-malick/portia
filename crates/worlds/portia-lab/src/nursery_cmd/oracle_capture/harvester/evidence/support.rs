@@ -1,6 +1,7 @@
 //! Per-rule capture support and coverage across selected physical worlds.
 use super::{world_fold, CaptureEntry, OracleDecision};
-use crate::nursery_cmd::oracle_capture::procedural::ProceduralHarvestWorkUnit;
+use crate::nursery_cmd::oracle_capture::procedural::{CalibrationWorldFingerprint, ProceduralHarvestWorkUnit};
+use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
 use portia_sql_types::EpistemicRuleTag;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +14,8 @@ pub struct EntrySupport {
 }
 
 impl EntrySupport {
-    fn from_decisions(decisions: &[&OracleDecision], parity: u32, entry: CaptureEntry) -> Self {
-        let selected = decisions.iter().copied().filter(|d| d.world_id % 2 == parity && d.entry == entry);
+    fn from_decisions(decisions: &[&OracleDecision], fold: EvidenceFold, entry: CaptureEntry) -> Self {
+        let selected = decisions.iter().copied().filter(|d| CalibrationWorldFingerprint::evidence_fold(d.world_id) == fold && d.entry == entry);
         Self {
             decisions: selected.clone().map(|d| (&d.trajectory_id, d.reference_step))
                 .collect::<BTreeSet<_>>().len(),
@@ -38,20 +39,20 @@ pub struct FoldSupport {
 }
 
 impl FoldSupport {
-    fn from_decisions(decisions: &[&OracleDecision], parity: u32, eligible: &BTreeSet<u32>) -> Self {
+    fn from_decisions(decisions: &[&OracleDecision], fold: EvidenceFold, eligible: &BTreeSet<u32>) -> Self {
         let mut r6_resolution_counts = BTreeMap::new();
-        let distinct: BTreeSet<_> = decisions.iter().filter(|d| d.world_id % 2 == parity)
+        let distinct: BTreeSet<_> = decisions.iter().filter(|d| CalibrationWorldFingerprint::evidence_fold(d.world_id) == fold)
             .filter_map(|d| Some((d.r6_resolution?, &d.trajectory_id, d.reference_step))).collect();
         for (locus, _, _) in distinct {
             *r6_resolution_counts.entry(locus).or_default() += 1;
         }
         Self {
             r6_resolution_counts,
-            eligible_worlds: eligible.iter().filter(|world| *world % 2 == parity).count(),
-            worlds: decisions.iter().filter(|d| d.world_id % 2 == parity)
+            eligible_worlds: eligible.iter().filter(|&&world| CalibrationWorldFingerprint::evidence_fold(world) == fold).count(),
+            worlds: decisions.iter().filter(|d| CalibrationWorldFingerprint::evidence_fold(d.world_id) == fold)
                 .map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
-            cold: EntrySupport::from_decisions(decisions, parity, CaptureEntry::Cold),
-            warm: EntrySupport::from_decisions(decisions, parity, CaptureEntry::Warm),
+            cold: EntrySupport::from_decisions(decisions, fold, CaptureEntry::Cold),
+            warm: EntrySupport::from_decisions(decisions, fold, CaptureEntry::Warm),
         }
     }
 }
@@ -103,8 +104,8 @@ pub(in crate::nursery_cmd) fn rule_support(
             (
                 rule,
                 RuleSupport {
-                    fit: FoldSupport::from_decisions(&ds, 0, eligible),
-                    guard: FoldSupport::from_decisions(&ds, 1, eligible),
+                    fit: FoldSupport::from_decisions(&ds, EvidenceFold::Fit, eligible),
+                    guard: FoldSupport::from_decisions(&ds, EvidenceFold::Guard, eligible),
                     worlds: ds.iter().map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
                     trajectories: ds
                         .iter()

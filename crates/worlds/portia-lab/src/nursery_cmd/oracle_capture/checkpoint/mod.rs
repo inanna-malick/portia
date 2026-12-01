@@ -1,5 +1,6 @@
 //! A completed physical tree is independent of the worker's KV cache. Save its measured rows
 //! and evidence as one immutable directory, then resume in the original tree and row order.
+mod rejected;
 mod source;
 #[cfg(test)]
 pub(super) use source::checkpoint_files;
@@ -58,6 +59,7 @@ pub(super) struct Checkpoints {
     pub(super) output: PathBuf,
     identity: String,
     units: Vec<String>,
+    worker_slots: std::collections::BTreeMap<usize, String>,
     width: usize,
 }
 
@@ -67,7 +69,7 @@ impl Checkpoints {
         setup: &HarvestGeometrySetup,
         config: &OracleCaptureHarvestConfig,
         units: &[ProceduralHarvestWorkUnit],
-        workers: impl IntoIterator<Item = &'a StdioQwenWorkerClient>,
+        workers: impl IntoIterator<Item = (usize, &'a StdioQwenWorkerClient)>,
     ) -> Result<Self> {
         let parts = output.with_added_extension("parts");
         std::fs::create_dir_all(&parts)?;
@@ -118,6 +120,7 @@ impl Checkpoints {
             output: output.to_owned(),
             identity,
             units: source.units,
+            worker_slots: source.worker_slots,
             width: setup.expected_hidden_dim,
         })
     }
@@ -125,6 +128,8 @@ impl Checkpoints {
     pub(super) fn run(
         &self,
         index: usize,
+        worker_slot: usize,
+        unit: &ProceduralHarvestWorkUnit,
         harvest: impl FnOnce() -> Result<HarvesterShard>,
     ) -> Result<HarvesterShard> {
         let dir = self.dir.join(format!("tree_{index:04}"));
@@ -142,7 +147,15 @@ impl Checkpoints {
             );
             return Ok(shard);
         }
-        let mut shard = harvest()?;
+        let mut shard = match harvest() {
+            Ok(shard) => shard,
+            Err(error) => {
+                if let Err(write_error) = self.record_rejected_thinking(index, worker_slot, unit, &error) {
+                    return Err(error.context(format!("persisting rejected thinking observation: {write_error:#}")));
+                }
+                return Err(error);
+            }
+        };
         let staging = tempfile::Builder::new()
             .prefix(".tree-pending-")
             .tempdir_in(&self.dir)?;
@@ -283,6 +296,7 @@ mod tests {
             output: output.clone(),
             identity: String::new(),
             units: Vec::new(),
+            worker_slots: Default::default(),
             width: 0,
         };
         std::fs::write(store.pending_sidecar(), b"old weights")?;

@@ -106,3 +106,5 @@ SQL worlds use `portia_sql::schema` for catalog metadata and `portia_sql::Result
 Pinned external transfer fixtures include 206 complete Chinook invoices and the rental/payment history for Sakila films 175 through 200. The source importer verifies foreign-key closure and exact upstream records. Each external commission renders a colleague request and a distinct IPC directive over the same physical oracle.
 
 The operational projection and the stress lattice both implement `BoundaryShrinkSource`. Each lower cover changes a single row budget, disturbance, modifier or stress coordinate.
+
+Calibration appends permission-only siblings after the database-projection branches so existing paired node coordinates stay aligned. Both children receive the same localized rename request and target row. A writable parent witnesses a read-only transition and its writable control; a read-only parent witnesses restoration of writes and its read-only control.

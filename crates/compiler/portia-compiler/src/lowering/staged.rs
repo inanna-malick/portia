@@ -14,6 +14,8 @@ pub use archive::{
     StagedFitRows, StagedNativeRow,
 };
 mod calibration;
+mod deflation;
+pub use deflation::{RecordedDeflation, DeflationBasis, SiblingForward};
 mod native;
 pub mod online;
 pub use native::{HeadwindGuard, PinCaptureHook, PinCapturePort, PinReceiver};

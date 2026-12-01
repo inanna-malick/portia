@@ -83,7 +83,7 @@ fn stage_replay(
                         *path.last_mut().unwrap().token_ids.last_mut().unwrap() += 1000;
                         EvidenceRole::Negative
                     } else { EvidenceRole::Positive };
-                    CaptureHistory { world_id: format!("world-{i}"), pack: "synthetic".into(), fold: EvidenceFold::Fit, role, spans: path }
+                    CaptureHistory { intervention: None, world_id: format!("world-{i}"), pack: "synthetic".into(), fold: EvidenceFold::Fit, role, spans: path }
                 }).collect(),
             })
             .collect(),

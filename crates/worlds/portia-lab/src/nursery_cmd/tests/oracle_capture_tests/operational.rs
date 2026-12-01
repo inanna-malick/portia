@@ -10,13 +10,227 @@ use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
     procedural_sql::{
         tree::{calibration_observation_pair, try_operational_tree}, OperationalDisturbances,
-        ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
+        ObservationForkFamily, ProceduralSqlWorld, ScenarioBranchTree, StepHarvestRole,
     },
     InteractionChannel,
 };
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, num::NonZeroU16, path::Path};
+
+/// The DB-only fixtures address earlier projections. The warm access controls
+/// are appended last and exercise the independent permission axis below.
+fn omit_access_forks(tree: &mut ScenarioBranchTree) {
+    use portia_nursery::procedural_sql::CalibrationExercise;
+    tree.nodes.retain(|node| !matches!(node.scenario.calibration_exercise, Some(CalibrationExercise::AccessRename { .. })));
+}
+
+fn session_access_tree(seed: u64, channel: InteractionChannel) -> anyhow::Result<ScenarioBranchTree> {
+    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, WorldPartition};
+    let state = CausalWorldState {
+        projection: DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging, observed_miss:false},
+        disturbances: OperationalDisturbances::default(), operational_rows: 24u16.try_into()?,
+    };
+    let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+    Ok(fork_and_ancestors(try_operational_tree(world, channel, 0)?, ObservationForkFamily::SessionAccess))
+}
+
+fn fork_and_ancestors(mut tree: ScenarioBranchTree, family: ObservationForkFamily) -> ScenarioBranchTree {
+    let mut selected = BTreeSet::new();
+    for node in &tree.nodes {
+        if node.scenario.observation_fork.is_some_and(|fork| fork.family == family) {
+            let mut id = Some(node.node_id());
+            while let Some(i) = id { selected.insert(i); id = tree.nodes[i].parent_node_id(); }
+        }
+    }
+    let ordered = selected.iter().copied().collect::<Vec<_>>();
+    tree.nodes = ordered.iter().enumerate().map(|(i, old_id)| {
+        let mut node = tree.nodes[*old_id].clone();
+        node.coord.node_id = i;
+        node.coord.parent_node_id = node.coord.parent_node_id.map(|p|ordered.binary_search(&p).unwrap());
+        node
+    }).collect();
+    tree
+}
+
+#[test]
+fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world() -> anyhow::Result<()> {
+    use portia_sql_types::SessionAccessMode;
+    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
+        eprintln!("Skipping offline permission-fork BPE test: no cached Qwen tokenizer");
+        return Ok(());
+    };
+    let source = snapshot.join("tokenizer.json");
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, tokenizer.tok_env().tok_trie().vocab_size());
+    let seed = 713;
+    let channel = InteractionChannel::HumanColleague;
+    let tree = session_access_tree(seed, channel)?;
+    {
+        use crate::nursery_cmd::oracle_capture::{harvester::evidence::CaptureTrajectory, CalibrationTrajectoryVariant};
+        let node = tree.nodes.last().unwrap();
+        let mut forged = node.clone();
+        forged.scenario.before_turn_sql.push("CREATE TABLE unrelated(id INTEGER);".to_owned());
+        assert!(CaptureTrajectory::new(&tree,&forged,CalibrationTrajectoryVariant::CanonicalPrimary,1).is_err());
+    }
+    let config = OracleCaptureHarvestConfig {
+        episodes:1,seed,channel,checkpoint_dir:Some(checkpoint),jobs:1,target_layer:Some(22),max_plan_tokens:16,
+        load_bank_trees:Some(vec![tree]), ..Default::default()
+    };
+    let output=dir.path().join("capture.json");
+    let receipt=run_oracle_capture_harvest_with_factory(&config,&output,move |_,_|Ok(StdioQwenWorkerClient::spawn_shell(&worker)?))?;
+    let capture:Value=serde_json::from_slice(&fs::read(&output)?)?;
+    let pairs=&capture["sibling_pairs"];
+    assert_eq!(receipt.verified_observation_pairs,2,"{:?}: {}",pairs["family_coverage"]["session_access"],pairs["rejected"]);
+    let mut transitions=BTreeSet::new();
+    for pair in pairs["records"].as_array().unwrap() {
+        assert_eq!(pair["family"],"session_access");
+        let [a,b]=[&pair["original_arms"][0],&pair["original_arms"][1]];
+        for field in ["parent","prior","turn","prompt"] { assert_eq!(a["access"][field],b["access"][field]); }
+        for field in ["state","world_id","episode_index","sql"] { assert_eq!(a[field],b[field]); }
+        assert_ne!(a["router_row"],b["router_row"]);
+        let cut=pair["first_differing_span"].as_u64().unwrap() as usize;
+        let ta:Vec<EpisodeWireSpan>=serde_json::from_value(a["history_spans"].clone())?;
+        let tb:Vec<EpisodeWireSpan>=serde_json::from_value(b["history_spans"].clone())?;
+        assert_eq!(ta.len(),tb.len());
+        for (l,r) in ta[..cut].iter().zip(&tb[..cut]) {
+            assert_eq!(l.token_ids,r.token_ids);
+            assert_eq!(l.requested_bank,r.requested_bank);
+            assert_eq!(l.resolved_bank,r.resolved_bank);
+        }
+        let [body_a,body_b] = [&ta,&tb].map(|tape| ObservationWireChunk::extract_tool_response_body(&tape.last().unwrap().text).unwrap());
+        let [data_a,data_b] = [body_a,body_b].map(portia_sql::session::strip_read_only_trailer);
+        assert_ne!(data_a.is_some(), data_b.is_some());
+        assert_eq!(data_a.unwrap_or(body_a),data_b.unwrap_or(body_b));
+        use crate::nursery_cmd::oracle_capture::{harvester::evidence::ObservationArm, isobar_bridge::verify_session_access};
+        let left:ObservationArm=serde_json::from_value(a.clone())?;
+        let right:ObservationArm=serde_json::from_value(b.clone())?;
+        verify_session_access(&tokenizer,&left,&right).unwrap();
+        let mut wrong_parent = right.clone();
+        wrong_parent.access.as_mut().unwrap().parent+=1;
+        assert!(verify_session_access(&tokenizer,&left,&wrong_parent).is_err());
+        let mut hidden = right.clone();
+        hidden.history_spans[cut].text.clone_from(&left.history_spans[cut].text);
+        hidden.history_spans[cut].token_ids.clone_from(&left.history_spans[cut].token_ids);
+        assert!(verify_session_access(&tokenizer,&left,&hidden).is_err());
+        let mut forged_row = right.clone();
+        let observed=forged_row.history_spans.last_mut().unwrap();
+        observed.text=portia_core::ObservationWireChunk::from_tool_response_text(portia_core::Mode::Read,"unrelated row").into_string();
+        observed.token_ids=tokenizer.tokenize_str(&observed.text);
+        assert!(verify_session_access(&tokenizer,&left,&forged_row).is_err());
+        for (arm,tape) in [(a,&ta),(b,&tb)] {
+            let prior:SessionAccessMode=serde_json::from_value(arm["access"]["prior"].clone())?;
+            let current:SessionAccessMode=serde_json::from_value(arm["access"]["current"].clone())?;
+            transitions.insert((prior.is_read_only(), current.is_read_only()));
+            let expected_change=(current!=prior).then_some(current);
+            assert!(matches!(tape[cut].kind,EpisodeSpanKind::UserPromptSegment{access_change,..} if access_change==expected_change));
+            assert_eq!(tape[cut].text,portia_runtime::format_task_user_prompt_envelope(arm["access"]["prompt"].as_str().unwrap(), expected_change));
+            assert_eq!(arm["target_sql_step"],0);
+            let expected=if current.is_read_only() { portia_core::Mode::Abstain } else { portia_core::Mode::Write };
+            assert_eq!(arm["warrant"][0], serde_json::to_value(expected)?);
+        }
+    }
+    assert_eq!(transitions.len(),4);
+    Ok(())
+}
+
+/// Exercises the actual PostThink worker, host discovery and signed semantic tape
+/// producer together. The stock four-block checkpoint is generated locally.
+#[test]
+#[ignore = "bounded CPU stock-worker capture"]
+fn postthink_access_and_fk_publish_scoped_semantic_controls() -> anyhow::Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::FitEvidence;
+    use std::process::Command;
+
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts").canonicalize()?;
+    let python = std::env::var("PORTIA_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
+    let writer = Command::new(&python)
+        .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"))
+        .arg("--write-checkpoint").arg(&checkpoint).arg("--clipboard-host")
+        .env("PYTHONPATH", &scripts).env("CUDA_VISIBLE_DEVICES", "-1")
+        .env("OMP_NUM_THREADS", "1").output()?;
+    anyhow::ensure!(writer.status.success(), "{}", String::from_utf8_lossy(&writer.stderr));
+    let runner = scripts.join("portia_qwen_stdio_worker.py");
+    let family = "Qwen/Qwen3.5-0.8B";
+    let worker = shlex::try_join([
+        "env", "CUDA_VISIBLE_DEVICES=-1", "PORTIA_DEVICE=cpu", "OMP_NUM_THREADS=1",
+        python.as_str(), runner.to_str().unwrap(), "--model-path", checkpoint.to_str().unwrap(),
+        "--model-family", family, "--cartridge-json", "none",
+    ])?;
+    let seed = 713;
+    let channel = InteractionChannel::HumanColleague;
+    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ReceiptEvidence, WorldPartition};
+    let mut trees = vec![session_access_tree(seed, channel)?];
+    for evidence in [ReceiptEvidence::LinkedPosted, ReceiptEvidence::LinkedMissing] {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Receiving { evidence },
+            disturbances: OperationalDisturbances::default(),
+            operational_rows: NonZeroU16::new(24).unwrap(),
+        };
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed+1, state)?;
+        let tree = try_operational_tree(world, channel, trees.len())?;
+        trees.push(fork_and_ancestors(tree, ObservationForkFamily::RestrictedMutation));
+    }
+    let config = OracleCaptureHarvestConfig {
+        episodes: 1, seed, channel, model_family: family.into(), checkpoint_dir: Some(checkpoint),
+        jobs: 1, target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(trees),
+        ..Default::default()
+    };
+    let output = dir.path().join("postthink.json");
+    let receipt = run_oracle_capture_harvest_with_factory(&config, &output, move |_, _| {
+        Ok(StdioQwenWorkerClient::spawn_shell(&worker)?)
+    })?;
+    assert_eq!(receipt.verified_observation_pairs, 4);
+    let capture: Value = serde_json::from_slice(&fs::read(&output)?)?;
+    let evidence: FitEvidence = serde_json::from_value(capture["fit_evidence"].clone())?;
+    let sidecar = dir.path().join(capture["activations_safetensors"].as_str().unwrap());
+    let matrices = portia_compiler::read_activation_sidecar(&sidecar)?;
+    evidence.verify_semantic_binding(matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
+    let histories = &evidence.physical_histories;
+    assert_eq!(histories.semantic_twins.len(), 2, "read-only and FK duties need their own scope");
+    let pairs = capture["sibling_pairs"]["records"].as_array().unwrap();
+    let decisions = capture["oracle_decisions"].as_array().unwrap();
+    for arm in pairs.iter().flat_map(|pair| pair["original_arms"].as_array().unwrap()) {
+        let decision = decisions.iter().find(|d| d["router_row"] == arm["router_row"]).unwrap();
+        let emitted = &decision["post_think"]["model_emission"];
+        assert_eq!(emitted["stop_reason"]["token_id"], 248069);
+        assert!(!emitted["token_ids"].as_array().unwrap().is_empty());
+    }
+    let mut scope_by_family = std::collections::BTreeMap::new();
+    for pair in pairs {
+        let family = pair["family"].as_str().unwrap();
+        let witness = match family {
+            "session_access" => pair["family_id"].as_str().unwrap(),
+            "restricted_mutation" => pair["pair_id"].as_str().unwrap(),
+            other => panic!("fixture yielded unrelated family {other}"),
+        };
+        let read = format!("{witness}/read");
+        let (scope, controls) = histories.semantic_twins.iter().find(|(_, c)|
+            c.pairs.iter().any(|twin| twin.source == read)).expect("missing verified read source");
+        if let Some(previous) = scope_by_family.insert(family, scope) { assert_eq!(previous, scope); }
+        assert!(!evidence.stages.contains_key(scope), "stock checkpoint has no measured receiver rail");
+        for sensor in controls.sensors.keys() {
+            assert!(!evidence.stages[sensor].is_empty());
+        }
+        for event in ["read", "write"] {
+            let key = format!("{witness}/{event}");
+            let twin = controls.pairs.iter().find(|t| t.source == key)
+                .unwrap_or_else(|| panic!("missing {key} across {:?}", controls.pairs));
+            let [a, b] = twin.cursors.map(|i| &histories.tapes[i]);
+            assert_eq!((&a.world_id, &a.pack, a.fold), (&b.world_id, &b.pack, b.fold));
+            assert_ne!(a.spans, b.spans);
+        }
+        assert!(controls.pairs.iter().any(|t| t.source.starts_with(&format!("{witness}/close/"))));
+        assert_eq!(controls.ports.len(), 4);
+        assert_eq!(controls.sensors.len(), 4);
+    }
+    assert_ne!(scope_by_family["session_access"], scope_by_family["restricted_mutation"]);
+    Ok(())
+}
 
 fn assert_receipted_fork(tokenizer: &TokenizerHarness, fork: &Value, arms: &Value) {
     let tapes: [Vec<EpisodeWireSpan>; 2] = std::array::from_fn(|arm| {
@@ -384,7 +598,8 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
     let worker = write_checkpoint_tokenized_worker(&checkpoint, &tokenizer_path, tokenizer.tok_env().tok_trie().vocab_size());
     let channel = InteractionChannel::HumanColleague;
     let seed = 811;
-    let trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
+    let mut trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
+    for tree in &mut trees { omit_access_forks(tree); }
     let config = OracleCaptureHarvestConfig {
         episodes: 2, seed, channel, checkpoint_dir: Some(checkpoint), jobs: 1,
         load_bank_trees: Some(trees.to_vec()), target_layer: Some(22), max_plan_tokens: 16,
@@ -505,7 +720,8 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
     );
     let seed = 412;
     let channel = InteractionChannel::HumanColleague;
-    let trees = calibration_candidate_cardinality_triplet(channel, seed, 12, 24u16.try_into()?)?;
+    let mut trees = calibration_candidate_cardinality_triplet(channel, seed, 12, 24u16.try_into()?)?;
+    for tree in &mut trees { omit_access_forks(tree); }
     let config = OracleCaptureHarvestConfig {
         episodes: trees.len(),
         seed,
@@ -705,7 +921,9 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
         };
         let world =
             ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
-        trees.push(try_operational_tree(world, channel, trees.len())?);
+        let mut tree = try_operational_tree(world, channel, trees.len())?;
+        omit_access_forks(&mut tree);
+        trees.push(tree);
     }
     let config = OracleCaptureHarvestConfig {
         episodes: trees.len(),

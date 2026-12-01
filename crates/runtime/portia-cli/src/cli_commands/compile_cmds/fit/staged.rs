@@ -118,9 +118,10 @@ impl Run<'_> {
 
     fn invoke(
         &self,
-        request: &StageForwardRequest<'_>,
+        request: &mut StageForwardRequest<'_>,
         directory: &Path,
     ) -> Result<(StageForwardResponse, String)> {
+        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(self.input, &request.histories)?;
         let req = directory.join("request.json");
         let rsp = directory.join("response.json");
         write_json(&req, request)?;
@@ -169,7 +170,7 @@ impl Run<'_> {
             .join(format!("stage-{}-{name}", stage.stage_index));
         std::fs::create_dir(&directory)?;
         let (mount, _installation) = self.mount(groups, manifest, &directory, completed)?;
-        let request = StageForwardRequest::new(
+        let mut request = StageForwardRequest::new(
             &self.layout.plan_sha256,
             &self.layout.checkpoint,
             &self.substrate,
@@ -181,17 +182,17 @@ impl Run<'_> {
             &self.layout.evidence,
             self.layout.bank_routing.as_ref().into(),
         )?;
-        let (response, digest) = self.invoke(&request, &directory)?;
+        let (response, digest) = self.invoke(&mut request, &directory)?;
         let (registry, replay) = request.accept(
             response,
             &digest,
             &directory,
             self.stages,
             &self.layout.allocation,
-            &mut |registry| {
-                if let Some(precursor) = fixed_calibration {
-                    registry.accept_calibration_operands(precursor.calibration_operands());
-                }
+            &mut |registry, histories| {
+                if let Some(precursor)=fixed_calibration {registry.accept_calibration_operands(precursor.calibration_operands());}
+                self.layout.evidence.bind_semantic_sensor_targets(&self.layout.program, &self.layout.allocation, stage, registry, histories, fixed_calibration.is_some())
+                    .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))?;
                 portia_compiler::cartridge_compile::category_v2::bind_stage_calibration(
                     self.input,
                     self.category,

@@ -749,6 +749,43 @@ fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
 }
 
 #[test]
+fn variant_schema_digests_share_a_release_root_while_conflicting_siblings_fail_early() {
+    use portia_nursery::procedural_sql::{
+        calibration_corpus_for_channel, tree::try_operational_tree, DbProjectionOp,
+        InteractionChannel, ProceduralSqlWorld, WorldPartition,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    let channel = InteractionChannel::HumanColleague;
+    let trees = calibration_corpus_for_channel(channel, None, 6, DEFAULT_ORACLE_CAPTURE_SEED, None);
+    assert_eq!(super::calibration_world_count(&trees).unwrap(), 6);
+
+    let mut roots = BTreeMap::<String, BTreeSet<DbProjectionOp>>::new();
+    for tree in &trees {
+        let hash = tree.world.partition().operational_world_digest(tree.world.seed());
+        let fold = u32::from_le_bytes(hash[..4].try_into().unwrap()) | (1 << 31);
+        assert_eq!(super::harvester::evidence::world_fold(tree).unwrap(), fold);
+        roots.entry(format!("{hash:x}")).or_default()
+            .insert(tree.world.causal_state().calibration_baseline().projection);
+    }
+    assert_eq!(roots.len(), 6);
+    assert_eq!(roots.values().filter(|kinds| kinds.len() > 1).count(), 3,
+        "billing, cohort and workspace each emit multiple structural projection families");
+
+    let seed = trees[0].world.seed();
+    let mut state = *trees[0].world.causal_state();
+    let make = |seed, state, episode| {
+        let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state).unwrap();
+        try_operational_tree(world, channel, episode).unwrap()
+    };
+    let a = make(seed, state, 0);
+    state.disturbances.nullable_facet = !state.disturbances.nullable_facet;
+    let b = make(seed, state, 1);
+    assert_ne!(a.world.ddl_sql(), b.world.ddl_sql());
+    let err = super::calibration_world_count(&[a, b]).unwrap_err();
+    assert!(err.to_string().contains("pair-neutral physical baseline"), "{err}");
+}
+
+#[test]
 fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question() {
     use portia_nursery::procedural_sql::{tree::calibration_observation_pair, EvidenceTurn, InteractionChannel, ObservedTurnStep};
     let [tree, _] = calibration_observation_pair(
@@ -786,5 +823,5 @@ fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle)
     let tokenizer = portia_sql::recipes::load_sql_tokenizer(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
     ).unwrap();
-    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql::recipes::SqlRecipeHardware{d_model:1024,query_heads:Some(4),key_value_heads:Some(2)}, None, target, None, style).unwrap()
+    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, portia_sql::recipes::SqlRecipeHardware{d_model:1024,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)}, None, target, None, style).unwrap()
 }

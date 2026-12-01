@@ -972,6 +972,12 @@ fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_con
 }
 
 #[test]
+fn native_readout_rejects_a_full_rank_source_with_confounded_word_nuisance() {
+    let root = tempfile::tempdir().unwrap();
+    StockPin::start().action("verify_confounded", &[root.path()]);
+}
+
+#[test]
 fn physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state() {
     verify_transport_case("prepare_intrinsic");
 }

@@ -14,7 +14,7 @@ pub use envelope::{
     CommittedWriteSummary, SqlExecutionLimitHit, TableName, TableSchemaInfo, WriteCommitReceipt,
 };
 pub use psql_wire::{
-    format_psql_cell, format_psql_read_body, format_psql_row_line, parse_sql_tool_response_wire,
+    format_psql_cell, format_psql_read_body, format_psql_row_line, parse_sql_tool_response_wire, strip_read_only_trailer,
     ParsedSqlToolResponse,
 };
 pub(crate) use sketch_ddl::format_constraint_rollback;

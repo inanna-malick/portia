@@ -14,7 +14,7 @@ pub use calibration::{
     drive_calibration_turn_with_prefix_cache, drive_teacher_forced_or_on_policy_capture_turn,
     plan_ended_complete_sentence, validate_alternating_chatml_roles, validate_calibration_history,
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache,
-    CalibrationThinkingTrace, CalibrationThoughtEmission, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow, CapturedPlanStepRow,
+    CalibrationThinkingTrace, CalibrationThoughtEmission, RejectedThinkingObservation, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow, CapturedPlanStepRow,
     ForcedPayloadSpec, RouterBackgroundStep, MAX_CALIBRATION_PREFIX_SLOTS,
 };
 pub use env::{

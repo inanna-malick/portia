@@ -325,6 +325,7 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
         crate::procedural_sql::tasks::causal::domains::billing::append_erased_contract(&mut tree)?;
     }
     super::calibration::append_receipt_forks(&mut tree)?;
+    super::calibration::append_access_forks(&mut tree)?;
     tree.validate_topology()?;
     Ok(tree)
 }

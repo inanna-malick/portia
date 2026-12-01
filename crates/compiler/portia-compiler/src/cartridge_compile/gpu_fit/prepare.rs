@@ -1,5 +1,6 @@
 //! Derive row selectors, numerical targets and physical addresses from a single resolved circuit.
 mod availability;
+mod verification;
 use super::*;
 use crate::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TensorPipeCaptureResponse,
@@ -180,6 +181,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         Some(&binding.raw_safetensors_sha256),
         Some(&binding.logical_capture_sha256),
     )?;
+    source.evidence.verify_semantic_binding(geometry.get("semantic_history_sha256").map(Vec::as_slice))?;
     let circuit = plan
         .circuit
         .as_ref()
@@ -195,6 +197,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    let required_inventory=program.required_inventory(&allocation);
     let mut registered_native=native_leaves.clone();
     registered_native.extend(allocation.allocated_wires.iter().filter(|w|
         crate::cartridge_compile::category_v2::registered_leaf(source.evidence,w)).map(|w|w.label.clone()));
@@ -215,10 +218,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     let mut allocated = BTreeMap::new();
     let mut supplemental = SidecarRowMatrices::new();
     let mut contrasts = super::fisher_geometry::SameModeFitSupport::default();
-    let mut verification = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
-    let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
+    let mut verification = verification::VerificationRows::default();
     let mut obligations = BTreeMap::new();
     let mut operation_rows=BTreeMap::new();
+    let mut semantic_history_indices=BTreeMap::new();
     let mut consumed = BTreeSet::new();
     let mut used_kernel = BTreeSet::new();
     let mut native_groups = BTreeSet::new();
@@ -230,6 +233,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
 
+    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, source.evidence, &allocation)?;
     let packs = source.evidence.packed()?;
     let archive_scope = source.evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
     let unavailable = if let Some(retained) = archive_scope {
@@ -240,7 +244,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
         ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
         unavailable
-    } else if source.evidence.measured_readouts.values().any(|r| r.direction.is_none()) {
+    } else if source.evidence.measured_readouts.values().any(|r| r.direction.is_none())
+        || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &source.evidence.physical_histories.tapes)) {
         source.evidence.uninhabited_groups(program, &physical, &allocation, mode)?
     } else {BTreeMap::new()};
     let mut receivers = BTreeMap::new();
@@ -248,7 +253,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         .kernels
         .iter()
         .filter(|kernel| !kernel.receivers.is_empty())
-        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&program.required_stages))
+        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&required_inventory))
         .collect::<Result<Vec<_>>>()?;
     for k in &measured_kernels {
         ensure!(
@@ -278,6 +283,12 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             );
         }
         if let Some(s) = stage {
+            if source.evidence.physical_histories.semantic_twins.contains_key(&k.key) {
+                let (matrices, histories) = super::operations::semantic::observed::operands(k,source.evidence,&allocation,&physical,
+                    &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256(),&geometry)?;
+                semantic_history_indices.insert(k.key.clone(),histories);
+                for (name,rows) in matrices { ensure!(supplemental.insert(name,rows).is_none(),"duplicate physical semantic operand"); }
+            }
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
                 let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
@@ -306,7 +317,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .as_deref()
             .unwrap_or(&wire.label)
             .to_string();
-        let key=if program.required_stages.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
+        let key=if required_inventory.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
         wire_stage_keys.push(key.clone());
         ensure!(
             !outcomes.contains_key(&key),
@@ -490,10 +501,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             continue;
         }
         let mut applied_rows=Vec::new();
+        let mut verification_sources = Vec::new();
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
         if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
-                source.scoped_gates.matches(evidence_key, wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
+                source.scoped_gates.matches(evidence_key.as_str(), wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }
@@ -515,7 +527,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 )
             })
             .transpose()?;
-        let mut seen_cursors = BTreeSet::new();
+        let mut seen_cursors = BTreeMap::new();
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
@@ -565,7 +577,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     let table=if r.role==EvidenceRole::Positive{&physical.on}else{&physical.off};
                     let mut matching=table.iter().filter(|row|measured.histories.get(row.history_index).is_some_and(|measured|measured.same_requested_cursor(original)));
                     let actual=matching.next().context("registered physical tape absent from installed predecessor capture")?;
-                    ensure!(matching.next().is_none() && seen_cursors.insert((r.role,actual.history_index)), "{key}: repeated precursor tape");
+                    ensure!(matching.next().is_none(), "{key}: ambiguous measured precursor tape");
+                    // Several different authenticated pairs can share the same lane
+                    // and cursor. They contribute one independent root's total mass.
+                    let previous = seen_cursors.insert((r.role,actual.history_index), physical_sibling);
+                    ensure!(previous.is_none_or(|verified| verified && physical_sibling), "{key}: repeated precursor tape");
                     (&actual.pre_mlp,&actual.residual)
                 }else {
                 let pre = geometry
@@ -597,10 +613,18 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                                 && &p.residual == res
                         })
                         .collect::<Vec<_>>();
-                    ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index)), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
+                    ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index), false).is_none(), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
                 }
                     (pre,res)
                 };
+                let origin = if !scoped && physical_rows.is_none() {
+                    let history = registered.flatten().map(|id| source.evidence.physical_histories.tapes
+                        .get(id).context("global receiver history index outside the capture")).transpose()?;
+                    Some((r, history))
+                } else {
+                    None
+                };
+                verification_sources.push(origin);
                 pres.push(pre.clone());
                 residuals.push(res.clone());
                 pres.len() - 1
@@ -655,7 +679,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         {
             let radians = angle.radians();
             let original = PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?;
-            let measured = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            let sensor = sensors.archived_target(wire, source.evidence, physical_rows.as_ref(), &mut supplemental)?;
+            let installed = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
+            let measured = sensor.as_deref().or(installed);
             ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");
             let target = measured.unwrap_or(target_dir)
                 .iter()
@@ -692,13 +719,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 supplemental.insert(address.clone(), values);
                 inputs.insert(role.to_owned(), address);
             }
-            let pre = verification.entry(layer).or_default();
-            let res = verification_residuals.entry(layer).or_default();
-            let base = pre.len();
-            pre.extend(pres.iter().cloned());
-            res.extend(residuals.iter().cloned());
+            let verified = pres.iter().zip(&residuals).zip(verification_sources)
+                .map(|((pre, residual), origin)| verification.insert(layer, pre, residual, origin))
+                .collect::<Result<Vec<_>>>()?;
             let indices = |fit: &[usize], guard: &[usize]| {
-                fit.iter().chain(guard).map(|i| base + i).collect()
+                fit.iter().chain(guard).map(|&i| verified[i]).collect()
             };
             let mount = MountTarget::resolved(wire.span.mount);
             let mut ob = PipeSlotObligationSpec {
@@ -730,7 +755,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 ob.gate_neg_target = original.gate_neg_target;
             }
             contrasts.register(&schedule, wire.coalesce_group_id, &ob,
-                selected.fit_positive.iter().map(|&i| base + i))?;
+                selected.fit_positive.iter().map(|&i| verified[i]))?;
             obligations.insert(key.clone(), ob);
             supplemental.insert(inputs["activations"].clone(), pres);
             supplemental.insert(inputs["residuals"].clone(), residuals);
@@ -787,7 +812,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             outputs,
         });
     }
-    contrasts.bind(&mut stages, &obligations, &verification, &mut supplemental)?;
+    contrasts.bind(&mut stages, &obligations, &verification.activations, &mut supplemental)?;
     ensure!(
         source.evidence.stages.keys().chain(source.evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
         "capture includes supervision for an absent circuit leaf"
@@ -796,7 +821,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         program.kernels.iter().all(|k| used_kernel.contains(&k.key)),
         "plan includes numerical kernels outside its circuit"
     );
-    for duty in &program.required_stages {
+    for duty in &required_inventory {
         ensure!(!duty.trim().is_empty(), "empty required stage identity");
         let disposition = outcomes.entry(duty.clone()).or_insert(FitDisposition::Omitted {
             reason: FitOmission::MissingMeasurements,
@@ -887,6 +912,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         active_groups: active_groups.cloned(),
         receiver_rails: source.evidence.receiver_rails.clone(),
         operation_rows,
+        semantic_history_indices,
         measured_kernels,
         native_groups,
         partial:active_groups.is_some(),
@@ -908,7 +934,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         allocated,
         routing: plan.bank_routing.clone(),
         wire_stage_keys,
-        capture: TensorPipeCaptureResponse::new(verification)
-            .with_residuals(verification_residuals),
+        capture: TensorPipeCaptureResponse::new(verification.activations)
+            .with_residuals(verification.residuals),
     })
 }
