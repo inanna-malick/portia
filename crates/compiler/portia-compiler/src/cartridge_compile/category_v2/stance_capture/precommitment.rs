@@ -83,8 +83,8 @@ pub fn verify_source(
     files:&StanceFiles,registered:Option<&BTreeMap<StanceDomain,String>>,root:&Path,installed:&Path,
 )->Result<()> {
     ensure!(registered == Some(&files.fragment_sha256),"stance inputs differ from the physically registered fragment identities");
-    let tokenizer=tokenizers::Tokenizer::from_file(installed.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
-    let opening=tokenizer.encode(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL,false).map_err(anyhow::Error::msg)?;
+    let tokenizer=portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&installed.join("tokenizer.json"))?;
+    let opening=tokenizer.encode_checkpoint_wire(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL)?;
     ensure!(!opening.is_empty(),"installed tokenizer has an empty native thinking opening");
     for (domain,path) in [(StanceDomain::Math,Some(&files.math)),(StanceDomain::Sql,Some(&files.sql)),(StanceDomain::Coding,files.coding_guard.as_ref())] {
         let Some(path)=path else {continue};
@@ -93,7 +93,7 @@ pub fn verify_source(
             for arm in [&p.raw,&p.scaffolded] {
                 for cursor in std::iter::once(&arm.cursor).chain(arm.control.as_ref().map(|c|&c.cursor)) {
                     let StanceCursor::ThinkingEntry {spans} = cursor else { anyhow::bail!("precommitment does not target a native thought opening") };
-                    ensure!(spans.last().is_some_and(|s|s.token_ids==opening.get_ids()),
+                    ensure!(spans.last().is_some_and(|s|s.token_ids==opening),
                         "stance receipt cursor differs from the installed checkpoint's actual native opening");
                 }
             }
