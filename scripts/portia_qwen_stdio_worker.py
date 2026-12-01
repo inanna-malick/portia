@@ -11,18 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from qwen_worker.engine import LiveQwen35Engine, QwenStdioWorker  # noqa: E402
 from qwen_worker.kv_slot import _KvSlotState, _new_utf8_decoder, _normalize_kv_slot_id  # noqa: E402
-from qwen_worker.protocol import (  # noqa: E402
-    _attach_capture_fields,
-    _resolve_capture_layers,
-    handle_worker_request,
-)
+from qwen_worker.protocol import handle_worker_request  # noqa: E402
 from qwen_worker.self_test import run_self_test  # noqa: E402
 from worker_common.banks import (  # noqa: E402
-    _canonicalize_mode_token,
     _load_explicit_cartridge_file,
     canonical_manifest_bank,
     cartridge_family,
-    normalize_bank_key,
     resolve_fallback_bank_key,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
 )
@@ -50,7 +44,6 @@ __all__ = [
     "handle_worker_request",
     "llguidance",
     "main",
-    "normalize_bank_key",
     "resolve_fallback_bank_key",
     "run_self_test",
     "validate_bundle_tensors",

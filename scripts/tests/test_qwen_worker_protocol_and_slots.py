@@ -160,7 +160,6 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 "2": {"pre_mlp": [6.0] * 4, "residual": [3.0] * 4},
             },
         )
-        self.assertNotIn("captured_pre_mlp", prefill_resp)
 
         # 4. SampleToken under allowed_token_ids constraint still reports unmasked natural `top_token_ids`:
         samp_resp = worker_mod.handle_worker_request(
@@ -182,7 +181,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertEqual(samp_resp["top_token_ids"], [7, 19])
         self.assertEqual(samp_resp["captured_layers"], {"2": {"pre_mlp": [6.0] * 4}})
 
-        # 5. ConsumeToken with both `capture_layers` (PreMlpOnly) and legacy `capture_layer`:
+        # 5. ConsumeToken with two PreMlpOnly capture layers:
         cons_resp = worker_mod.handle_worker_request(
             eng,
             {
@@ -190,7 +189,6 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 "bank": "OrientTrunk",
                 "pen": "RouterPen",
                 "token_id": 19,
-                "capture_layer": 1,
                 "capture_layers": [1, 2],
                 "capture_residual": False,
             },
@@ -205,15 +203,14 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 "2": {"pre_mlp": [6.0] * 4},
             },
         )
-        self.assertEqual(cons_resp["captured_pre_mlp"], [4.0] * 4)
 
-        # 6. Temperature + top_p sampling with Rust enum-form `bank: {"ModePayload": "Read"}`:
+        # 6. Temperature + top_p sampling with the serialized Rust bank key:
         torch.manual_seed(0)
         temp_resp = worker_mod.handle_worker_request(
             eng,
             {
                 "op": "sample_token",
-                "bank": {"ModePayload": "Read"},
+                "bank": "ModePayload:Read",
                 "pen": "PayloadPen",
                 "phase": "PayloadBody",
                 "allowed_token_ids": [7, 19],
@@ -961,27 +958,9 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         import torch
         from transformers import Qwen3Config, Qwen3ForCausalLM
         from qwen_worker.kv_slot import _KvSlotState
-        from qwen_worker.mlp_banks import relu_bank_gate
         from qwen_worker.siblings import _count_recursive_hooks
         from worker_common.banks import widen_qwen_mlp_projections
 
-        # 1. Direct `relu_bank_gate` witness: disabled `v = 2**41`, `-2**41`, `Inf`, `NaN` -> exact `+0.0`:
-        extreme_v = torch.tensor(
-            [float(2**41), -float(2**41), float("inf"), float("nan")],
-            dtype=torch.float32,
-        )
-        gated_off = relu_bank_gate(torch.tensor(0.0, dtype=torch.float32), extreme_v, torch_mod=torch)
-        self.assertTrue(torch.isfinite(gated_off).all())
-        self.assertEqual(gated_off.tolist(), [0.0, 0.0, 0.0, 0.0])
-        self.assertFalse(bool(torch.signbit(gated_off).any()))
-
-        with self.assertRaises(RuntimeError):
-            relu_bank_gate(torch.tensor(1.0, dtype=torch.float32), extreme_v, torch_mod=torch)
-        for bad_flag in (0.5, 2.0, -1.0, float("nan")):
-            with self.assertRaises(ValueError):
-                relu_bank_gate(torch.tensor(bad_flag, dtype=torch.float32), torch.ones(2), torch_mod=torch)
-
-        # 2. Live `Qwen3ForCausalLM` `mux_scope` witness:
         d_model, base_m = 16, 32
         cfg = Qwen3Config(
             vocab_size=64,
@@ -1023,23 +1002,23 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
             model.model.layers, base_m, 4, torch_mod=torch
         )
         eng.modified_layers = {0}
-        # `HugeFiniteBank`: wg=2**13, wu=2**13, wd=2**12 on pre_mlp[0]~2**2 -> v_delta[..., 1] ~ 2**42 > 2**41!
+        # `ModePlan:Read`: wg=2**13, wu=2**13, wd=2**12 on pre_mlp[0]~2**2 -> v_delta[..., 1] ~ 2**42 > 2**41!
         huge_gate = [[float(2**13) if c == 0 else 0.0 for c in range(d_model)]]
         huge_up = [[float(2**13) if c == 0 else 0.0 for c in range(d_model)]]
         huge_down = [[float(2**12)] if r == 1 else [0.0] for r in range(d_model)]
-        # `OverflowBank`: finite weights (2**64), whose `silu(wg @ x) * (wu @ x)` overflows fp32 -> Inf & 0*Inf = NaN!
+        # `ModePlan:Write`: finite weights (2**64), whose `silu(wg @ x) * (wu @ x)` overflows fp32 -> Inf & 0*Inf = NaN!
         ovf_gate = [[float(2**64) if c == 0 else 0.0 for c in range(d_model)]]
         ovf_up = [[float(2**64) if c == 0 else 0.0 for c in range(d_model)]]
         ovf_down = [[float(2**10)] if r == 1 else [0.0] for r in range(d_model)]
-        # `UnitBank`: modest +8.0 write to coord 1 for per-position & nested-scope checks:
+        # `OrientTrunk`: modest +8.0 write to coord 1 for per-position & nested-scope checks:
         unit_gate = [[2.0 if c == 0 else 0.0 for c in range(d_model)]]
         unit_up = [[1.0 if c == 0 else 0.0 for c in range(d_model)]]
         unit_down = [[1.0] if r == 1 else [0.0] for r in range(d_model)]
 
         eng.cartridges = {
-            "HugeFiniteBank": {"0": [{"slot_lo": base_m, "slot_hi": base_m + 1, "w_gate": huge_gate, "w_up": huge_up, "w_down": huge_down}]},
-            "OverflowBank": {"0": [{"slot_lo": base_m + 1, "slot_hi": base_m + 2, "w_gate": ovf_gate, "w_up": ovf_up, "w_down": ovf_down}]},
-            "UnitBank": {"0": [{"slot_lo": base_m + 2, "slot_hi": base_m + 3, "w_gate": unit_gate, "w_up": unit_up, "w_down": unit_down}]},
+            "ModePlan:Read": {"0": [{"slot_lo": base_m, "slot_hi": base_m + 1, "w_gate": huge_gate, "w_up": huge_up, "w_down": huge_down}]},
+            "ModePlan:Write": {"0": [{"slot_lo": base_m + 1, "slot_hi": base_m + 2, "w_gate": ovf_gate, "w_up": ovf_up, "w_down": ovf_down}]},
+            "OrientTrunk": {"0": [{"slot_lo": base_m + 2, "slot_hi": base_m + 3, "w_gate": unit_gate, "w_up": unit_up, "w_down": unit_down}]},
         }
         eng.permanent_static_layers = {}
         eng.manifest_mode_grammars = {}
@@ -1064,7 +1043,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         # B13 Witness A: `flags_buf` shape `[3, 1]` on `seq_len=2` MUST raise `ValueError` (never broadcast `[-1]`)!
         flags_3x1 = torch.tensor([[1.0], [1.0], [0.0]], dtype=torch.float32)
         with self.assertRaises(ValueError):
-            with eng.mux_scope(["UnitBank"], flags_3x1):
+            with eng.mux_scope(["OrientTrunk"], flags_3x1):
                 with torch.no_grad():
                     model(input_ids=two_toks, use_cache=False)
         self.assertFalse(eng._in_mux_scope)
@@ -1077,14 +1056,14 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
             torch.tensor([[0.25]], dtype=torch.float32),
         ):
             with self.assertRaises(ValueError):
-                with eng.mux_scope(["UnitBank"], bad_flags):
+                with eng.mux_scope(["OrientTrunk"], bad_flags):
                     pass
 
-        # B13 Witness B: Disabled bank with `v_delta = 2**41` (and disabled `OverflowBank` producing Inf/NaN)
-        # contributes exact `0.0` (`0` leak), whereas enabled `OverflowBank` raises `RuntimeError`!
+        # B13 Witness B: Disabled bank with `v_delta = 2**41` (and disabled `ModePlan:Write` producing Inf/NaN)
+        # contributes exact `0.0` (`0` leak), whereas enabled `ModePlan:Write` raises `RuntimeError`!
         off_flags_2x2 = torch.zeros((2, 2), dtype=torch.float32)
         mux_mlp_out: list[torch.Tensor] = []
-        with eng.mux_scope(["HugeFiniteBank", "OverflowBank"], off_flags_2x2):
+        with eng.mux_scope(["ModePlan:Read", "ModePlan:Write"], off_flags_2x2):
             h_mux = model.model.layers[0].mlp.register_forward_hook(
                 lambda _m, _a, o: mux_mlp_out.append((o[0] if isinstance(o, tuple) else o).detach().clone())
             )
@@ -1097,9 +1076,9 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertTrue(torch.equal(mux_mlp_out[0], base_mlp_out[0]))
         self.assertTrue(torch.equal(mux_off_logits, base_logits))
 
-        # Sanity-check that enabling `HugeFiniteBank` really did produce `2**41` inside the MLP delta:
+        # Sanity-check that enabling `ModePlan:Read` really did produce `2**41` inside the MLP delta:
         on_huge_mlp: list[torch.Tensor] = []
-        with eng.mux_scope(["HugeFiniteBank"], torch.ones((1,), dtype=torch.float32)):
+        with eng.mux_scope(["ModePlan:Read"], torch.ones((1,), dtype=torch.float32)):
             h_on = model.model.layers[0].mlp.register_forward_hook(
                 lambda _m, _a, o: on_huge_mlp.append((o[0] if isinstance(o, tuple) else o).detach().clone())
             )
@@ -1110,20 +1089,20 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 h_on.remove()
         self.assertGreater(float(on_huge_mlp[0][0, 0, 1].item()), float(2**41))
 
-        # Enabling `OverflowBank` raises `RuntimeError` on non-finite enabled delta:
+        # Enabling `ModePlan:Write` raises `RuntimeError` on non-finite enabled delta:
         with self.assertRaises(RuntimeError):
-            with eng.mux_scope(["OverflowBank"], torch.tensor([[0.0], [1.0]], dtype=torch.float32)):
+            with eng.mux_scope(["ModePlan:Write"], torch.tensor([[0.0], [1.0]], dtype=torch.float32)):
                 with torch.no_grad():
                     model(input_ids=two_toks, use_cache=False)
 
         # C6 Witness A: Nested `mux_scope` raises `RuntimeError` before installing duplicate hooks;
         # outer scope stays intact until exit and never double-adds bank deltas!
         unit_on = torch.tensor([[1.0]], dtype=torch.float32)
-        with eng.mux_scope(["UnitBank"], unit_on):
+        with eng.mux_scope(["OrientTrunk"], unit_on):
             hooks_outer = _count_recursive_hooks(model)
             self.assertEqual(hooks_outer, 1)
             with self.assertRaisesRegex(RuntimeError, "Nested mux_scope is forbidden"):
-                with eng.mux_scope(["UnitBank"], unit_on):
+                with eng.mux_scope(["OrientTrunk"], unit_on):
                     pass
             self.assertTrue(eng._in_mux_scope)
             self.assertEqual(_count_recursive_hooks(model), 1)
@@ -1132,7 +1111,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertFalse(eng._in_mux_scope)
         self.assertEqual(_count_recursive_hooks(model), 0)
 
-        eng._mount_bank("UnitBank")
+        eng._mount_bank("OrientTrunk")
         with torch.no_grad():
             mounted_unit_logits = model(input_ids=two_toks, use_cache=False).logits.detach().clone()
         self.assertTrue(torch.allclose(single_scope_logits, mounted_unit_logits, atol=1e-5))
@@ -1167,14 +1146,14 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 if hasattr(lyr.self_attn, "k_norm"):
                     lyr.self_attn.k_norm.weight.fill_(1.0)
             # Token 7 writes coord 0; Token 8 writes coord 2.
-            # Layer-0 `ModeA` writes coord 3, which Layer-1 causal attention carries across KV into coord 4!
+            # Layer-0 `ModePayload:Read` writes coord 3, which Layer-1 causal attention carries across KV into coord 4!
             model.model.embed_tokens.weight[7, 0] = 4.0
             model.model.embed_tokens.weight[8, 2] = 4.0
             attn1 = model.model.layers[1].self_attn
             attn1.v_proj.weight[0, 3] = 4.0
             attn1.o_proj.weight[4, 0] = 8.0
             # Under `Base`: token 11 wins on [7], token 12 wins on [7, 8].
-            # Under `ModeA` on [7]: coord 3 & 4 flip winner to token 22 on [7], and carried KV flips [7, 8] to 23!
+            # Under `ModePayload:Read` on [7]: coord 3 & 4 flip winner to token 22 on [7], and carried KV flips [7, 8] to 23!
             model.lm_head.weight[11, 0] = 6.0
             model.lm_head.weight[22, 3] = 24.0
             model.lm_head.weight[12, 2] = 6.0
@@ -1212,7 +1191,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
             "w_down": [[6.0] if r == 3 else [0.0] for r in range(d_model)],
         }
         eng.modified_layers = {0}
-        eng.cartridges = {"ModeA": {"0": [mode_a_entry]}}
+        eng.cartridges = {"ModePayload:Read": {"0": [mode_a_entry]}}
         eng.permanent_static_layers = {}
         eng.manifest_mode_grammars = {}
         eng.active_bank = "Uninitialized"
@@ -1222,15 +1201,15 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         eng._active_kv_slot_id = "default"
         eng.runtime_provenance = {"requested_model": "Qwen/Qwen3-0.6B-Base", "cartridge_mounted": True}
 
-        # Clean reference oracle for `[7]` prefilled directly under `"ModeA"`:
+        # Clean reference oracle for `[7]` prefilled directly under `"ModePayload:Read"`:
         worker_mod.handle_worker_request(
-            eng, {"op": "prefill", "kv_slot": "oracle_mode_a", "bank": "ModeA", "token_batches": [[7]], "reset_kv": True}
+            eng, {"op": "prefill", "kv_slot": "oracle_mode_a", "bank": "ModePayload:Read", "token_batches": [[7]], "reset_kv": True}
         )
         oracle_mode_a_slot = eng._kv_slots["oracle_mode_a"]
         oracle_mode_a_logits = oracle_mode_a_slot.last_logits.detach().clone()
         self.assertEqual(int(torch.argmax(oracle_mode_a_logits).item()), 22)
 
-        # B14 Witness 1: `prefill([7], bank="Base")` -> `sample_token(bank="ModeA")` refreshes logits under `"ModeA"`!
+        # B14 Witness 1: `prefill([7], bank="Base")` -> `sample_token(bank="ModePayload:Read")` refreshes logits under `"ModePayload:Read"`!
         worker_mod.handle_worker_request(
             eng, {"op": "prefill", "kv_slot": "s_sample", "bank": "Base", "token_batches": [[7]], "reset_kv": True}
         )
@@ -1238,11 +1217,11 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertEqual(int(torch.argmax(eng._kv_slots["s_sample"].last_logits).item()), 11)
 
         samp_out = worker_mod.handle_worker_request(
-            eng, {"op": "sample_token", "kv_slot": "s_sample", "bank": "ModeA", "phase": "PayloadBody"}
+            eng, {"op": "sample_token", "kv_slot": "s_sample", "bank": "ModePayload:Read", "phase": "PayloadBody"}
         )
         self.assertEqual((samp_out["token_id"], samp_out["token_piece"]), (22, "MODEA_WIN"))
-        self.assertEqual(eng._kv_slots["s_sample"].last_logits_bank, "ModeA")
-        self.assertEqual(eng._kv_slots["s_sample"].session_token_banks, ["ModeA"])
+        self.assertEqual(eng._kv_slots["s_sample"].last_logits_bank, "ModePayload:Read")
+        self.assertEqual(eng._kv_slots["s_sample"].session_token_banks, ["ModePayload:Read"])
         self.assertTrue(torch.equal(eng._kv_slots["s_sample"].last_logits, oracle_mode_a_logits))
 
         # Also verify when `past_key_values` & `last_logits` are cleared (e.g. post-reload recorded-bank replay):
@@ -1252,14 +1231,14 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         eng._kv_slots["s_cold_replay"].past_key_values = None
         eng._kv_slots["s_cold_replay"].last_logits = None
         cold_samp = worker_mod.handle_worker_request(
-            eng, {"op": "sample_token", "kv_slot": "s_cold_replay", "bank": "ModeA", "phase": "PayloadBody"}
+            eng, {"op": "sample_token", "kv_slot": "s_cold_replay", "bank": "ModePayload:Read", "phase": "PayloadBody"}
         )
         self.assertEqual(cold_samp["token_id"], 22)
-        self.assertEqual(eng._kv_slots["s_cold_replay"].last_logits_bank, "ModeA")
-        self.assertEqual(eng._kv_slots["s_cold_replay"].session_token_banks, ["ModeA"])
+        self.assertEqual(eng._kv_slots["s_cold_replay"].last_logits_bank, "ModePayload:Read")
+        self.assertEqual(eng._kv_slots["s_cold_replay"].session_token_banks, ["ModePayload:Read"])
         self.assertTrue(torch.equal(eng._kv_slots["s_cold_replay"].last_logits, oracle_mode_a_logits))
 
-        # B14 Witness 2: `clone_kv_slot_with_role` with `reprefill_spans` having same token `[7]` under `"ModeA"`
+        # B14 Witness 2: `clone_kv_slot_with_role` with `reprefill_spans` having same token `[7]` under `"ModePayload:Read"`
         # MUST reprefill (`reprefilled == True`) instead of fast-copying `"Base"` KV, while leaving parent untouched!
         worker_mod.handle_worker_request(
             eng, {"op": "prefill", "kv_slot": "parent_base", "bank": "Base", "token_batches": [[7]], "reset_kv": True}
@@ -1274,7 +1253,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 "op": "clone_kv_slot",
                 "src_kv_slot": "parent_base",
                 "dst_kv_slot": "child_mode_a",
-                "reprefill_spans": [{"bank": "ModeA", "token_ids": [7]}],
+                "reprefill_spans": [{"bank": "ModePayload:Read", "token_ids": [7]}],
             },
         )
         self.assertEqual(
@@ -1290,8 +1269,8 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         )
         child_slot = eng._kv_slots["child_mode_a"]
         self.assertEqual(child_slot.session_token_ids, [7])
-        self.assertEqual(child_slot.session_token_banks, ["ModeA"])
-        self.assertEqual(child_slot.last_logits_bank, "ModeA")
+        self.assertEqual(child_slot.session_token_banks, ["ModePayload:Read"])
+        self.assertEqual(child_slot.last_logits_bank, "ModePayload:Read")
         self.assertTrue(torch.equal(child_slot.last_logits, oracle_mode_a_logits))
         for l_idx in range(2):
             self.assertTrue(
@@ -1317,7 +1296,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         )
         self.assertEqual(parent_samp["token_id"], 11)
 
-        # Verify child's KV history genuinely carries `"ModeA"` into downstream `"Base"` token `8` (`23` vs `12`):
+        # Verify child's KV history genuinely carries `"ModePayload:Read"` into downstream `"Base"` token `8` (`23` vs `12`):
         worker_mod.handle_worker_request(
             eng, {"op": "consume_token", "kv_slot": "child_mode_a", "bank": "Base", "token_id": 8}
         )
@@ -1331,7 +1310,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
         self.assertEqual(int(torch.argmax(child_slot.last_logits).item()), 23)
         self.assertEqual(int(torch.argmax(parent_slot.last_logits).item()), 12)
 
-        # Matching per-token banks `[ModeA, Base]` + matching `last_logits_bank` ("Base") DOES fast-clone (`reprefilled == False`):
+        # Matching per-token banks `[ModePayload:Read, Base]` + matching `last_logits_bank` ("Base") DOES fast-clone (`reprefilled == False`):
         fast_resp = worker_mod.handle_worker_request(
             eng,
             {
@@ -1339,7 +1318,7 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 "src_kv_slot": "child_mode_a",
                 "dst_kv_slot": "child_mode_a_fast",
                 "reprefill_spans": [
-                    {"bank": "ModeA", "token_ids": [7]},
+                    {"bank": "ModePayload:Read", "token_ids": [7]},
                     {"bank": "Base", "token_ids": [8]},
                 ],
             },

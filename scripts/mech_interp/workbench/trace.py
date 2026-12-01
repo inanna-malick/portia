@@ -62,12 +62,12 @@ def reconstruct_turn_prefixes_from_trace_jsonl(trace_jsonl_path: str | Path) -> 
             unavailable = "Generated span does not identify one consumed token"
             return
         try:
-            resolved = _pkg.canonical_manifest_bank(_pkg.normalize_bank_key(span.get(bank_field)))
+            resolved = _pkg.canonical_manifest_bank(span.get(bank_field))
         except ValueError:
             unavailable = "Missing or invalid recorded resolved consumer bank"
             return
         try:
-            requested = _pkg.canonical_manifest_bank(_pkg.normalize_bank_key(span.get("requested_bank")))
+            requested = _pkg.canonical_manifest_bank(span.get("requested_bank"))
         except ValueError:
             unavailable = "Missing or invalid recorded requested consumer bank"
             return

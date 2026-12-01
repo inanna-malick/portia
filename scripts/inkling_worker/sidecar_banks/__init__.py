@@ -20,7 +20,6 @@ from worker_common.banks import (
     canonical_manifest_bank,
     cartridge_family,
     coord_to_visit_step,
-    normalize_bank_key,
     parse_canonical_site_key,
     visit_step_to_coord,
 )

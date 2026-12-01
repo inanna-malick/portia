@@ -57,7 +57,7 @@ from mech_interp import (
     resolve_penultimate_and_final_gqa_layers,
     segment_capture_trajectories,
 )
-from worker_common.banks import canonical_manifest_bank, normalize_bank_key, resolve_fallback_bank_key
+from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
 from mech_interp.fisher_compiler import OracleFitPolicy
 from mech_interp.fisher_compiler.capture import require_compilable_capture
 from mech_interp.model_hooks import (

@@ -98,7 +98,6 @@ impl WorkerTransport for StdioQwenWorkerClient {
         capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
         let eff = self.effective_capture(capture);
-        let fb = eff.layers.first().copied();
         let req = WorkerRequest::Prefill {
             token_batches: Vec::new(),
             bank,
@@ -114,11 +113,10 @@ impl WorkerTransport for StdioQwenWorkerClient {
                 token_ids,
                 captured_layers,
                 captured_sites,
-                captured_pre_mlp,
                 top_token_ids,
             } => Ok(PrefillOutcome {
                 token_ids,
-                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_layers,
                 captured_sites,
                 top_token_ids,
             }),
@@ -224,7 +222,6 @@ impl WorkerTransport for StdioQwenWorkerClient {
         capture: &CaptureRequest,
     ) -> Result<ConsumeTokenOutcome> {
         let eff = self.effective_capture(capture);
-        let fb = eff.layers.first().copied();
         let req = WorkerRequest::ConsumeToken {
             bank,
             pen,
@@ -238,18 +235,16 @@ impl WorkerTransport for StdioQwenWorkerClient {
                 token_ids,
                 captured_layers,
                 captured_sites,
-                captured_pre_mlp,
                 top_token_ids,
             }
             | WorkerResponse::Prefilled {
                 token_ids,
                 captured_layers,
                 captured_sites,
-                captured_pre_mlp,
                 top_token_ids,
             } => Ok(ConsumeTokenOutcome {
                 token_ids,
-                captured_layers: merge_legacy_capture(captured_layers, captured_pre_mlp, fb),
+                captured_layers,
                 captured_sites,
                 top_token_ids,
             }),

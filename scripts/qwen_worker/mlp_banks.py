@@ -10,20 +10,16 @@ from worker_common.banks import (
     canonical_manifest_bank,
     compute_mounted_qwen_banks_sha256,
     copy_qwen_mlp_slot_entries,
-    normalize_bank_key,
     resolve_fallback_bank_key,
     restore_qwen_mlp_tail_slices,
     snapshot_qwen_mlp_tail_slices,
     stage_qwen_mlp_slot_entries,
-    validate_mlp_bundle_tensors as validate_bundle_tensors,
+    validate_mlp_bundle_tensors,
     validate_mlp_slot_ownership,
     widen_qwen_mlp_projections,
 )
-from worker_common.checkpoint import unwrap_text_backbone as _unwrap_language_model
+from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.grammar import _is_unconstrained_grammar_spec
-
-BIG_MUX_GATE: float = float(2**40)
-
 
 def _validate_mux_flags_tensor(
     flags_t: Any,
@@ -69,37 +65,6 @@ def _validate_mux_flags_tensor(
     return flags_t > 0.5
 
 
-def relu_bank_gate(
-    flag: Any,
-    v: Any,
-    *,
-    torch_mod: Any = None,
-    big: float = BIG_MUX_GATE,
-) -> Any:
-    """Exact branchless binary bank gate returning `v` on enabled positions and exact `0.0` when disabled."""
-    del big
-    t_mod = torch_mod
-    if t_mod is None:
-        import torch as t_mod
-    if flag is None or isinstance(flag, (str, bytes, dict)):
-        raise ValueError(f"Invalid mux bank gate flag type {type(flag).__name__}")
-    flag_t = flag if isinstance(flag, t_mod.Tensor) else t_mod.as_tensor(flag, device=v.device)
-    if flag_t.dtype == t_mod.bool:
-        active_mask = flag_t.to(device=v.device)
-    else:
-        if flag_t.is_complex() or (
-            flag_t.is_floating_point() and not bool(t_mod.isfinite(flag_t).all().item())
-        ):
-            raise ValueError("mux bank gate flags must be finite binary {0, 1} values")
-        if not bool(((flag_t == 0) | (flag_t == 1)).all().item()):
-            raise ValueError("mux bank gate flags must contain only binary {0, 1} values")
-        active_mask = flag_t.to(device=v.device) > 0.5
-    gated = t_mod.where(active_mask, v, t_mod.zeros_like(v))
-    if not bool(t_mod.isfinite(gated).all().item()):
-        raise RuntimeError("Enabled mux bank produced non-finite MLP delta")
-    return gated
-
-
 class _MlpBankAndDeviceMixin:
     """SwiGLU weight-bank widening, hot-swap mounting, and device fallback methods for `LiveQwen35Engine`."""
 
@@ -134,7 +99,7 @@ class _MlpBankAndDeviceMixin:
         ]
 
     def _widen_mlp_layers_once(self, base_m: int, added_slots: int) -> None:
-        layers = _unwrap_language_model(self.model).layers
+        layers = unwrap_text_backbone(self.model).layers
         # An interrupted startup pass can have installed only some widened layers.
         m_ext = base_m + added_slots
         pending = [layer for layer in layers if int(layer.mlp.gate_proj.weight.shape[0]) < m_ext]
@@ -162,11 +127,11 @@ class _MlpBankAndDeviceMixin:
         set[int],
         int,
     ]:
-        validate_bundle_tensors(
+        validate_mlp_bundle_tensors(
             {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)},
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
-            num_layers=len(_unwrap_language_model(self.model).layers),
+            num_layers=len(unwrap_text_backbone(self.model).layers),
         )
         new_cartridges: dict[str, dict[str, list[dict[str, Any]]]] = {}
         new_perm_static: dict[str, list[dict[str, Any]]] = {}
@@ -189,10 +154,8 @@ class _MlpBankAndDeviceMixin:
         mode_grammars = raw_bundle.get("mode_grammars")
         if isinstance(mode_grammars, dict):
             for mkey, gspec in mode_grammars.items():
-                norm_bkey = normalize_bank_key(mkey)
-                new_mode_grammars[norm_bkey] = gspec
-                short_key = norm_bkey.split(":", 1)[1] if norm_bkey.startswith("ModePayload:") else str(mkey).strip()
-                new_mode_grammars[short_key] = gspec
+                key = canonical_manifest_bank(f"ModePayload:{mkey}")
+                new_mode_grammars[key] = gspec
         return new_cartridges, new_perm_static, new_mode_grammars, new_mod_layers, max_hi
 
     def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any]) -> None:
@@ -227,11 +190,8 @@ class _MlpBankAndDeviceMixin:
 
     def resolve_manifest_grammar(self, bank: Any) -> Any | None:
         grammars = getattr(self, "manifest_mode_grammars", None) or {}
-        bank_key = normalize_bank_key(bank)
-        cands = [bank_key]
-        if bank_key.startswith("ModePayload:") and (s := bank_key.split(":", 1)[1]):
-            cands.extend([s, s.upper(), s.lower()])
-        return next((grammars[k] for k in cands if k in grammars and not _is_unconstrained_grammar_spec(grammars[k])), None)
+        spec = grammars.get(canonical_manifest_bank(bank))
+        return None if _is_unconstrained_grammar_spec(spec) else spec
 
     def _fallback_mps_to_cpu(self) -> None:
         """Move the model to CPU during startup, before the worker accepts any requests."""
@@ -245,14 +205,14 @@ class _MlpBankAndDeviceMixin:
         self._release_accelerator_cache()  # type: ignore[attr-defined]
 
     def _copy_slot_entries(self, layer_idx: int, slot_entries: Any) -> None:
-        mlp = _unwrap_language_model(self.model).layers[int(layer_idx)].mlp
+        mlp = unwrap_text_backbone(self.model).layers[int(layer_idx)].mlp
         copy_qwen_mlp_slot_entries(mlp, slot_entries, torch_mod=self.torch, cache_in_dict=True)
 
     active_bank_name = property(lambda self: self.active_bank, lambda self, v: setattr(self, "active_bank", v))
 
     def _apply_bank_weights(self, bank_key: str) -> None:
         lo, hi = self.base_intermediate_size, self.extended_intermediate_size
-        layers = _unwrap_language_model(self.model).layers
+        layers = unwrap_text_backbone(self.model).layers
         perm_map = getattr(self, "permanent_static_layers", {}) or {}
         dyn_map = (self.cartridges.get(bank_key, {}) if bank_key != "Base" else {}) or {}
 
@@ -367,7 +327,7 @@ class _MlpBankAndDeviceMixin:
         handles: list[Any] = []
         try:
             self._mount_bank("Base")
-            layers = _unwrap_language_model(self.model).layers
+            layers = unwrap_text_backbone(self.model).layers
             per_layer_banks: dict[int, list[tuple[int, Any, Any, Any]]] = {}
             for b_idx, b_name in enumerate(bank_list):
                 if b_name == "Base":

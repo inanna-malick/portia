@@ -186,13 +186,12 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         log_f.flush()
         op = req.get("op")
         cap_layers = req.get("capture_layers") or []
-        cap_layer = cap_layers[0] if cap_layers else req.get("capture_layer")
         if op == "reset_session":
             resp = {"status": "prefilled", "token_ids": [0]}
         elif op == "prefill":
             resp = {"status": "prefilled", "token_ids": [1, 2]}
-            if cap_layer is not None:
-                resp["captured_pre_mlp"] = [float(cap_layer), 0.25, -0.5]
+            if cap_layers:
+                resp["captured_layers"] = {str(l): {"pre_mlp": [float(l), 0.25, -0.5]} for l in cap_layers}
         elif op == "sample_token":
             if tok_idx < len(turn):
                 tid, piece, tids = turn[tok_idx]
@@ -202,8 +201,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
             resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}
         elif op == "consume_token":
             resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
-            if cap_layer is not None:
-                resp["captured_pre_mlp"] = [float(cap_layer), 0.75, 1.25]
+            if cap_layers:
+                resp["captured_layers"] = {str(l): {"pre_mlp": [float(l), 0.75, 1.25]} for l in cap_layers}
         else:
             resp = {"status": "unknown_op", "op": str(op)}
         sys.stdout.write(json.dumps(resp) + "\n")

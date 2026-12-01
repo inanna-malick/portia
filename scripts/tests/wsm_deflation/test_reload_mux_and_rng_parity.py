@@ -347,15 +347,13 @@ class TestReloadMuxAndRngParity(unittest.TestCase):
             )
             self.assertEqual(v2_orient_probe["emitted_token_ids"], [13])
 
-            # Unmount via `"none"`, `"stock"`, and `None`:
-            for unmount_arg in ("none", "stock", None):
-                unm = handle_worker_request(eng, {"op": "reload_cartridge", "cartridge_path": unmount_arg})
-                self.assertEqual(unm["status"], "reloaded_cartridge")
-                self.assertEqual(unm["worker_pid"], os.getpid())
-                self.assertFalse(unm["cartridge_mounted"])
-                self.assertIsNone(unm.get("mounted_banks_sha256"))
-                self.assertEqual(unm["available_banks"], [])
-                self.assertFalse(unm["has_permanent_static"])
+            unm = handle_worker_request(eng, {"op": "reload_cartridge", "cartridge_path": None})
+            self.assertEqual(unm["status"], "reloaded_cartridge")
+            self.assertEqual(unm["worker_pid"], os.getpid())
+            self.assertFalse(unm["cartridge_mounted"])
+            self.assertIsNone(unm.get("mounted_banks_sha256"))
+            self.assertEqual(unm["available_banks"], [])
+            self.assertFalse(unm["has_permanent_static"])
 
             stock_again = handle_worker_request(
                 eng,

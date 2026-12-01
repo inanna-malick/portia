@@ -200,7 +200,6 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
             worker_mod.validate_bundle_tensors(dup_bank_bundle, d_model=8, base_m=8, num_layers=4)
 
     def test_canonical_wire_banks_and_mode_plan_fallback_strictly_resolve_to_base(self) -> None:
-        self.assertIsNone(worker_mod._canonicalize_mode_token("REPORT"))
         for canonical in (
             "Base",
             "OrientTrunk",
@@ -238,7 +237,8 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
                 "Base",
                 f"ModePlan:{mode} absent from available_banks must fall back to Base, never ModePayload:{mode}",
             )
-            self.assertEqual(worker_mod.resolve_fallback_bank_key({"ModePlan": mode}, available), "Base")
+            with self.assertRaisesRegex(ValueError, "Unsupported cartridge bank"):
+                worker_mod.resolve_fallback_bank_key({"ModePlan": mode}, available)
         self.assertEqual(worker_mod.resolve_fallback_bank_key("ModePayload:Ask", available), "Base")
         self.assertEqual(worker_mod.resolve_fallback_bank_key("Prefill:ToolObs", available), "Base")
 

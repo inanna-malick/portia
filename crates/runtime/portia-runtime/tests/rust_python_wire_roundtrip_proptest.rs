@@ -1809,7 +1809,6 @@ class RespPrefilled(StrictBase):
     token_ids: list[StrictInt]
     captured_layers: dict[StrictStr, CapturedLayerStateModel] = Field(default_factory=dict)
     captured_sites: dict[StrictStr, CapturedLayerStateModel] = Field(default_factory=dict)
-    captured_pre_mlp: list[JsonNum] | None = None
     top_token_ids: list[StrictInt] = Field(default_factory=list)
 
     def to_wire(self) -> dict[str, Any]:
@@ -1821,8 +1820,6 @@ class RespPrefilled(StrictBase):
             out["captured_layers"] = _reemit_captured_layers(self.captured_layers)
         if self.captured_sites:
             out["captured_sites"] = _reemit_captured_sites(self.captured_sites)
-        if self.captured_pre_mlp is not None:
-            out["captured_pre_mlp"] = [float(x) for x in self.captured_pre_mlp]
         if self.top_token_ids:
             out["top_token_ids"] = [int(t) for t in self.top_token_ids]
         return out
@@ -1852,7 +1849,6 @@ class RespConsumedToken(StrictBase):
     token_ids: list[StrictInt] = Field(default_factory=list)
     captured_layers: dict[StrictStr, CapturedLayerStateModel] = Field(default_factory=dict)
     captured_sites: dict[StrictStr, CapturedLayerStateModel] = Field(default_factory=dict)
-    captured_pre_mlp: list[JsonNum] | None = None
     top_token_ids: list[StrictInt] = Field(default_factory=list)
 
     def to_wire(self) -> dict[str, Any]:
@@ -1864,8 +1860,6 @@ class RespConsumedToken(StrictBase):
             out["captured_layers"] = _reemit_captured_layers(self.captured_layers)
         if self.captured_sites:
             out["captured_sites"] = _reemit_captured_sites(self.captured_sites)
-        if self.captured_pre_mlp is not None:
-            out["captured_pre_mlp"] = [float(x) for x in self.captured_pre_mlp]
         if self.top_token_ids:
             out["top_token_ids"] = [int(t) for t in self.top_token_ids]
         return out
@@ -3475,16 +3469,14 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         proptest::collection::vec(0u32..200_058, 0..=6),
         arb_layer_map(),
         arb_site_map(),
-        prop::option::of(proptest::collection::vec(arb_clean_f32(), 1..=4)),
         proptest::collection::vec(0u32..200_058, 0..=3),
     )
         .prop_map(
-            |(token_ids, captured_layers, captured_sites, captured_pre_mlp, top_token_ids)| {
+            |(token_ids, captured_layers, captured_sites, top_token_ids)| {
                 WorkerResponse::Prefilled {
                     token_ids,
                     captured_layers,
                     captured_sites,
-                    captured_pre_mlp,
                     top_token_ids,
                 }
             },
@@ -3509,16 +3501,14 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
         proptest::collection::vec(0u32..200_058, 0..=3),
         arb_layer_map(),
         arb_site_map(),
-        prop::option::of(proptest::collection::vec(arb_clean_f32(), 1..=4)),
         proptest::collection::vec(0u32..200_058, 0..=3),
     )
         .prop_map(
-            |(token_ids, captured_layers, captured_sites, captured_pre_mlp, top_token_ids)| {
+            |(token_ids, captured_layers, captured_sites, top_token_ids)| {
                 WorkerResponse::ConsumedToken {
                     token_ids,
                     captured_layers,
                     captured_sites,
-                    captured_pre_mlp,
                     top_token_ids,
                 }
             },

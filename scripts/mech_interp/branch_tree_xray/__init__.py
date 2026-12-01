@@ -60,7 +60,7 @@ from ..scopes.dark_atlas_scope import (
     load_dark_atlas_bundle,
     summarize_dark_atlas_scores,
 )
-from worker_common.banks import normalize_bank_key, resolve_fallback_bank_key
+from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
 
 from .divergence_plates import (
     _align_ref_to_observed_whitespace,

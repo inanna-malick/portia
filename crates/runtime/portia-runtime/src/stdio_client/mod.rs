@@ -45,7 +45,7 @@ pub use protocol::{
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use pipes::{
     apply_runtime_ld_library_path, default_worker_rpc_timeout_with_flag,
-    effective_timeout_for_request, merge_legacy_capture, prepare_remote_safe_deflated_intervention,
+    effective_timeout_for_request, prepare_remote_safe_deflated_intervention,
     prepare_remote_safe_deflated_siblings_request, prepare_remote_safe_turn_spec,
     spawn_stderr_drain, spawn_stdout_line_reader,
 };

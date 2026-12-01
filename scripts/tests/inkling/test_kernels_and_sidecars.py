@@ -59,7 +59,6 @@ from worker_common.banks import (  # noqa: E402
     LoopSiteKey,
     canonical_manifest_bank,
     coord_to_visit_step,
-    normalize_bank_key,
     parse_canonical_site_key,
     visit_step_to_coord,
     visit_to_cache_idx,
@@ -121,8 +120,10 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
 
         self.assertIs(patch_inkling_experts_sync_free, loop_pass_mod.patch_inkling_experts_sync_free)
         self.assertIs(ExpertsSyncFreePatchHandle, loop_pass_mod.ExpertsSyncFreePatchHandle)
-        self.assertEqual(normalize_bank_key({"exo_payload": "rg"}), "ExoPayload:rg")
-        self.assertEqual(canonical_manifest_bank("Role:Reviewer"), "ExoRole:reviewer")
+        self.assertEqual(canonical_manifest_bank("ExoPayload:rg"), "ExoPayload:rg")
+        for alias in ({"exo_payload": "rg"}, "Role:Reviewer"):
+            with self.assertRaisesRegex(ValueError, "Unsupported cartridge bank"):
+                canonical_manifest_bank(alias)
         for bad_bank in ("ExoPayload:broadcast_peer", "NotACanonicalBank"):
             with self.assertRaises(ValueError):
                 canonical_manifest_bank(bad_bank)

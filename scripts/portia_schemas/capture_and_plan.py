@@ -10,13 +10,13 @@ from ._json import Field, read_json
 
 SQL_MODES = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
 _U32_MAX = 0xFFFF_FFFF
-_EXO_CHANNELS = "fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split()
-_WIRE_BANK_KEYS = frozenset({
+EXO_13_CHANNELS = frozenset("fork bash rewind msg_subagent msg_parent respond read rg edit commit escalate fold python".split())
+WIRE_BANK_KEYS = frozenset({
     "Base", "OrientTrunk", "Prefill:Schema", "Prefill:User", "Prefill:ToolObs",
     *(f"ExoRole:{role}" for role in ("coordinator", "spec_tester", "implementer", "reviewer")),
     *(f"{prefix}:{mode}" for prefix in ("ModePlan", "ModePayload")
       for mode in SQL_MODES),
-    *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in _EXO_CHANNELS),
+    *(f"{prefix}:{channel}" for prefix in ("ExoPlan", "ExoPayload") for channel in EXO_13_CHANNELS),
 })
 
 
@@ -291,7 +291,7 @@ class CartridgeManifestHeader:
         banks = root.get("banks", {})
         for name in banks.obj():
             layers = banks.get(name)
-            if name not in _WIRE_BANK_KEYS:
+            if name not in WIRE_BANK_KEYS:
                 layers.fail("expected a canonical WireBankKey")
             for layer in layers.obj():
                 entries = layers.get(layer)
