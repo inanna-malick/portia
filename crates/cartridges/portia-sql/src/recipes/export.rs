@@ -25,7 +25,23 @@ pub fn validate_sql_plan(raw: &serde_json::value::RawValue) -> Result<()> {
 }
 
 pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
-    CompileCartridgeInputSpec::read_with_plan_validator(path, validate_sql_plan)
+    let mut decoded = None;
+    let spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw| {
+        decoded=Some(decode_recorded_plan(raw)?);
+        Ok(())
+    })?;
+    if let Some(plan)=decoded {
+        for (rule,recipe) in &plan.orient_router.margin_assists {
+            let mut supplied=spec.obligations.iter().flatten().filter(|o|o.obligation_id==rule.as_str());
+            let obligation=supplied.next().with_context(||format!("missing measured margin-assist obligation at the {} decision",rule.as_str()))?;
+            ensure!(supplied.next().is_none(),"duplicate measured margin-assist obligation for {rule}");
+            let Some(portia_compiler::cartridge_compile::ExplicitObligationOrgan::ProfiledMarginAssist{profile})=&obligation.organ else {
+                anyhow::bail!("missing causal curve and physical margin/commitment readouts for {rule}");
+            };
+            ensure!(profile.plan==*recipe && obligation.expected_mode==Some(rule.expected_mode()),"measured margin-assist schedule or pivot differs from recipe for {rule}");
+        }
+    }
+    Ok(spec)
 }
 
 /// Physical checkpoint metadata required to lower a SQL plan.

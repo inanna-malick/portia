@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from typing import Any
+
 import torch
+
+from worker_common.banks import require_dynamic_mountable
 
 from .. import sidecar_banks as _pkg
 
@@ -44,6 +47,7 @@ class _ManifestLoader:
         up_cap: float = 25.0,
         device: Any = "cpu",
     ) -> _pkg.VisitStepSidecarBank:
+        require_dynamic_mountable(raw)
         _pkg.cartridge_family(raw)
         sc_spec = raw.get("softcapped_swiglu")
         if isinstance(sc_spec, dict):

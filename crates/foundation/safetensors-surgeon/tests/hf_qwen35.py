@@ -1,6 +1,8 @@
 """Stock Hugging Face CPU forward oracle for the native Rust widener."""
 
 import copy
+import json
+import math
 import sys
 from pathlib import Path
 
@@ -212,6 +214,58 @@ def verify_ram(folder):
 
 
 @torch.inference_mode()
+def prepare_pin(folder):
+    prepare_ram(folder)
+    base = folder / "base"
+    model = reload(base, torch.bfloat16)
+    embed = model.get_input_embeddings().weight
+    # Keep unit residual input ports after the block's RMSNorm.
+    commands = [(0, 2), (1,), (3,), (4,), (5,), (), (0, 2, 4), (0,), (2,)]
+    for tok, ports in enumerate(commands):
+        embed[tok].zero_()
+        for port in ports:
+            embed[tok, port] = 1
+        embed[tok, 15] = math.sqrt(embed.shape[1] - len(ports))
+    model.save_pretrained(base)
+    cfg = json.loads((base / "config.json").read_text())
+    cfg["_name_or_path"] = "custom/qwen3.5"
+    (base / "config.json").write_text(json.dumps(cfg))
+    (base / "tokenizer_config.json").write_text("{}")
+
+
+@torch.inference_mode()
+def verify_pin(folder):
+    model = reload(folder / "pinned", torch.bfloat16)
+    base = reload(folder / "base", torch.bfloat16)
+    assert model.config.linear_num_key_heads == base.config.linear_num_key_heads + 2
+    def run(sequence):
+        return model(torch.tensor([sequence]), use_cache=True, output_hidden_states=True)
+    # 0 sets both, 1/2 discharge one, 3 closes the statement, 4 reads and 5 holds.
+    cases = [([4], [0, 0]), ([0, 4], [.125, -.25]),
+             ([0, 1, 4], [0, -.25]), ([0, 2, 4], [.125, 0]),
+             ([0, 3, 4], [0, 0]), ([0, 6, 4], [0, 0]),
+             ([0, 1, 7, 4], [.125, -.25])]
+    for commands, expected in cases:
+        got = run(commands).hidden_states[1][0, -1, 8:10].float()
+        torch.testing.assert_close(got, torch.tensor(expected, dtype=torch.float32), atol=.004, rtol=.01)
+    group = base.config.linear_num_value_heads // base.config.linear_num_key_heads
+    heads = [base.config.linear_num_value_heads + i * group for i in range(2)]
+    def state(output):
+        return output.cache.get_recurrent_state(0)[0, heads].float()
+    active = state(run([0]))
+    cleared = state(run([0, 3]))
+    torch.testing.assert_close(active.norm(dim=(-1, -2)), cleared.norm(dim=(-1, -2)), atol=.008, rtol=.001)
+    sequence = [0, 1] + [5] * 1000
+    held = run(sequence)
+    drift = (state(held) - state(run([0, 1]))).abs().max().item()
+    leak = (held.logits.float() - base(torch.tensor([sequence]), use_cache=False).logits.float()).abs().max().item()
+    assert drift < 1e-4 and leak < 1e-3, (drift, leak)
+    got = run(sequence + [4]).hidden_states[1][0, -1, 8:10].float()
+    torch.testing.assert_close(got, torch.tensor([0., -.25]), atol=.004, rtol=.01)
+    print(f"PinIntent: independent latches, discharge, close, and 1000 holds; drift={drift:g} disarmed leak={leak:g}", flush=True)
+
+
+@torch.inference_mode()
 def prepare_decimal(folder):
     import json
     ports = json.loads((folder / "ports.json").read_text())
@@ -296,6 +350,10 @@ if __name__ == "__main__":
     elif action == "verify":
         for test_dtype in DTYPES:
             verify(Path(path), test_dtype)
+    elif action == "prepare_pin":
+        prepare_pin(Path(path))
+    elif action == "verify_pin":
+        verify_pin(Path(path))
     elif action == "prepare_ram":
         prepare_ram(Path(path))
     elif action == "verify_ram":

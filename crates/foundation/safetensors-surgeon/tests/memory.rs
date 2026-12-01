@@ -65,7 +65,7 @@ fn rss_child() {
     }
     plan.insert_edit(
         "model.llm.embed.weight",
-        TensorEdit::ReplaceRows2D { rows_by_index },
+        TensorEdit::ReplaceRows2D { rows_by_index, append: None },
     )
     .unwrap();
     plan.insert_edit(

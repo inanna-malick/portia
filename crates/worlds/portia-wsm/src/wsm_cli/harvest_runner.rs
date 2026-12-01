@@ -79,6 +79,7 @@ struct HarvestRows {
 }
 
 pub(super) struct WsmHarvestConfig<'a> {
+    pub stance_probe: Option<&'a Path>,
     pub model: &'a str,
     pub model_family: Option<&'a str>,
     pub roots: usize,
@@ -96,6 +97,7 @@ pub(super) struct WsmHarvestConfig<'a> {
 
 pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvestMetadata> {
     let WsmHarvestConfig {
+        stance_probe,
         model, model_family, roots, lanes, inspect_layer, seed, world_source, magnitude_band,
         bf16_background_prefixes, protect_stock_pass_stems, equation_trigger_cursor,
         out_spec_json, out_sidecar_safetensors,
@@ -179,8 +181,36 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         sidecar_dir: tmp_sc_dir.path(),
     };
     let mut rows = capture.collect_root_rows(&mut worker, roots)?;
-    let boundaries = capture.mine_quantitative_boundaries(&mut worker,
-        rows.twin_fallback_candidates.iter().map(|(_, pair, _, _)| pair))?;
+    let mut stance = if let Some(path) = stance_probe {
+        use portia_compiler::{
+            cartridge_compile::category_v2::stance_capture::{StanceCollector, StanceProbeConfig},
+            discovery::epistemic::stance::StanceDomain,
+        };
+        ensure!(
+            world_source == WsmWorldSource::Quantitative,
+            "stance probe requires quantitative worlds"
+        );
+        Some(StanceCollector::new(
+            StanceProbeConfig::read(path)?,
+            StanceDomain::Math,
+            checkpoint_revision
+                .clone()
+                .context("missing measured checkpoint revision")?,
+            inspect_layer,
+        )?)
+    } else {
+        None
+    };
+    let boundaries = capture.mine_quantitative_boundaries(
+        &mut worker,
+        rows.twin_fallback_candidates
+            .iter()
+            .map(|(_, pair, _, _)| pair),
+        stance.as_mut(),
+    )?;
+    if let Some(stance) = stance {
+        stance.finish()?;
+    }
     let supervision_source = if !rows.pos_rows.is_empty() {
         "same_world_pre_divergence"
     } else if world_source == WsmWorldSource::Quantitative {

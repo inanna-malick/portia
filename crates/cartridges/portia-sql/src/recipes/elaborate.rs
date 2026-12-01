@@ -77,6 +77,7 @@ pub fn elaborate_sql_scale_circuit_plan(
     let relational_epistemic_bridge =
         gated_gqa.then(|| shared_relational_epistemic_bridge_plan(scale_tier));
     let mut orient_router = shared_orient_router_plan();
+    orient_router.margin_assists = overlay.margin_assists;
     for (m_key, beta_override) in &overlay.mode_beta_overrides {
         orient_router
             .mode_prior_betas
@@ -117,6 +118,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         d_model,
         eff_aux,
         target_layer,
+        &orient_router.margin_assists,
         relay_layers,
         &ribbon_bridge,
         gqa_habit_unblend.as_ref(),
@@ -229,6 +231,7 @@ pub(super) fn build_sql_scale_circuit(
     d_model: usize,
     eff_aux: Option<usize>,
     target_layer: usize,
+    margin_assists: &BTreeMap<EpistemicRuleTag,MarginAssistPlan>,
     relay_layers: SqlRelayLayers,
     ribbon_bridge: &DarkRibbonBridgePlan,
     gqa_habit_unblend: Option<&GqaHabitGateUnblendPlan>,
@@ -243,7 +246,7 @@ pub(super) fn build_sql_scale_circuit(
             reason: "d_model must be > 0".to_string(),
         });
     }
-    let theta_orient = ChordalAngleRad::try_new(0.52)?;
+    let theta_orient = ChordalAngleRad::try_new(SQL_ORIENT_MICROTURN_RAD)?;
     let theta_ribbon = ChordalAngleRad::try_new(0.36)?;
     let theta_diode = ChordalAngleRad::try_new(0.42)?;
 
@@ -284,18 +287,21 @@ pub(super) fn build_sql_scale_circuit(
 
     // 1. Build `OrientTrunk` (`aux_layer >> target_layer` when coaxial dark ribbon is active):
     let dst_l = LayerIndex::new(target_layer);
-    let orient_l22_leaves: Vec<Circuit> = EpistemicRuleTag::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, rule)| {
-            let org = Organ::ResidualRotation {
-                layer: dst_l,
-                target_dir: unit_axis(d_model, i),
-                angle: theta_orient,
-            };
-            mk_leaf(org, rule.to_string())
-        })
-        .collect();
+    let mut orient_l22_leaves = Vec::new();
+    for (i, rule) in EpistemicRuleTag::ALL.iter().enumerate() {
+        if let Some(&assist) = margin_assists.get(rule) {
+            let band=assist.band;
+            if band.topology.loop_layers!=0 || band.steps().end()>&target_layer || eff_aux.is_some_and(|l| *band.steps().start()<=l) {
+                return Err(V2CompilerError::InvalidConfig{context:"SQL margin assist",reason:format!("{rule}: physical band must follow the auxiliary reader and end by the mode pivot")});
+            }
+            let group=NonZeroU64::new(i as u64+1).expect("one-based rule");
+            orient_l22_leaves.push(portia_compiler::cartridge_compile::input_specs::margin_assist::margin_assist_chain(
+                assist,group,mint_det_locus(),rule.as_str())?);
+        } else {
+            let org=Organ::ResidualRotation{layer:dst_l,target_dir:unit_axis(d_model,i),angle:theta_orient};
+            orient_l22_leaves.push(mk_leaf(org,rule.to_string()));
+        }
+    }
     let orient_l22 = fold_parallel(orient_l22_leaves)?.scoped("shared_orient_router");
 
     let mut toolobs_leaves: Vec<Circuit> = Vec::new();
@@ -534,5 +540,5 @@ pub(super) fn build_sql_scale_circuit(
     let circuit = fold_parallel(top_branches)?.scoped(format!("portia_sql_{scale_tier:?}"));
     // Statically prove causal `aux_layer < target_layer` staging and neural register allocation!
     let cap_plan = circuit.capture_plan()?;
-    Ok((circuit, cap_plan.stages.len()))
+    Ok((circuit, cap_plan.causal_depth))
 }

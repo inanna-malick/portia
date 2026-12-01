@@ -1,0 +1,480 @@
+//! Differential native-channel attribution on paired, post-normalization MLP inputs.
+use crate::discovery::DownstreamSwigluBlock;
+use crate::error::V2CompilerError;
+use crate::export_safetensors::compute_native_base_triplet_sha256;
+use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, silu_f64, StateMatrix};
+use crate::wire::HeadwindAudit;
+use crate::wire::WireNativeMlpReplaceSpecJson;
+use half::bf16;
+
+#[derive(Debug)]
+pub(crate) enum DampingFit {
+    Native {
+        replacement: WireNativeMlpReplaceSpecJson,
+        audit: HeadwindAudit,
+    },
+    Conditional {
+        counter_push: Vec<f64>,
+        audit: HeadwindAudit,
+    },
+}
+
+fn invalid(reason: impl Into<String>) -> V2CompilerError {
+    V2CompilerError::InvalidConfig {
+        context: "DampHeadwind",
+        reason: reason.into(),
+    }
+}
+
+struct Channel {
+    id: usize,
+    push: f64,
+    projection: Vec<f64>,
+    background: Vec<f64>,
+}
+
+/// Add the calibrated sibling-midpoint covariance to the gate QP. The QP divides
+/// the stacked nuisance-row Gram matrix by row count; preserve both independent
+/// covariance coefficients when combining it with any transported nuisance rows.
+pub(crate) fn conditional_solver_config(
+    config: &crate::solvers::V2SolverConfig,
+    failed: &StateMatrix,
+    passed: &StateMatrix,
+) -> Result<crate::solvers::V2SolverConfig, V2CompilerError> {
+    if !config.gamma_within_cov.is_finite()
+        || config.gamma_within_cov <= 0.0
+        || !config.gamma_nuisance.is_finite()
+        || config.gamma_nuisance < 0.0
+    {
+        return Err(invalid(
+            "conditional headwind damping requires positive twin covariance precision",
+        ));
+    }
+    let count = failed.nrows();
+    let midpoints: Vec<_> = (0..count)
+        .map(|i| {
+            (
+                1.,
+                failed
+                    .row(i)
+                    .iter()
+                    .zip(passed.row(i))
+                    .map(|(f, p)| 0.5 * (f + p))
+                    .collect(),
+            )
+        })
+        .collect();
+    let centered = crate::discovery::sibling_cov::build_weighted_centered_rows(
+        &midpoints,
+        failed.hidden_dim(),
+        count as f64,
+        None,
+    )?;
+    let mut fitted = config.clone();
+    if !fitted.nuisance_cov_rows.is_empty() {
+        let scale = (config.gamma_nuisance / fitted.nuisance_cov_rows.len() as f64).sqrt();
+        for value in fitted.nuisance_cov_rows.iter_mut().flatten() {
+            *value *= scale;
+        }
+    }
+    let scale = config.gamma_within_cov.sqrt();
+    for i in 0..count {
+        fitted
+            .nuisance_cov_rows
+            .push(centered.row(i).iter().map(|v| scale * v).collect());
+    }
+    fitted.gamma_nuisance = fitted.nuisance_cov_rows.len() as f64;
+    Ok(fitted)
+}
+
+pub(crate) fn fit_damping(
+    native: &DownstreamSwigluBlock,
+    failed: &StateMatrix,
+    passed: &StateMatrix,
+    background: &StateMatrix,
+    wrong_minus_right: &[f64],
+    max_channels: usize,
+    epsilon_bg: f64,
+) -> Result<DampingFit, V2CompilerError> {
+    if !(2..=8).contains(&max_channels) || !epsilon_bg.is_finite() || epsilon_bg < 0.0 {
+        return Err(invalid(
+            "expected 2..=8 channels and a finite nonnegative background budget",
+        ));
+    }
+    if failed.nrows() == 0
+        || failed.nrows() != passed.nrows()
+        || background.nrows() == 0
+        || [failed, passed, background]
+            .iter()
+            .any(|m| m.hidden_dim() != native.hidden_dim)
+        || wrong_minus_right.len() != native.hidden_dim
+    {
+        return Err(invalid(
+            "expected aligned failed/passed twins and background controls in the native MLP width",
+        ));
+    }
+    let axis = normalize_unit_vec(wrong_minus_right)
+        .ok_or_else(|| invalid("unusable false-alarm direction"))?;
+    let d = native.hidden_dim;
+    let failed = failed.quantize_bf16();
+    let passed = passed.quantize_bf16();
+    let background = background.quantize_bf16();
+    let deployed = |row: &[f64]| {
+        row.iter()
+            .map(|&x| bf16::from_f64(x).to_f64())
+            .collect::<Vec<_>>()
+    };
+    let mut candidates = Vec::new();
+    for j in 0..native.intermediate_size {
+        let gate = deployed(native.w_gate.row(j));
+        let up = deployed(native.w_up.row(j));
+        let activation = |x: &[f64]| silu_f64(dot_f64(&gate, x)) * dot_f64(&up, x);
+        let diff = (0..failed.nrows())
+            .map(|i| activation(failed.row(i)) - activation(passed.row(i)))
+            .sum::<f64>()
+            / failed.nrows() as f64;
+        let column = deployed(native.w_down_cols.row(j));
+        let alignment = dot_f64(&column, &axis);
+        let push = diff * alignment;
+        if !push.is_finite() {
+            return Err(invalid("nonfinite native differential attribution"));
+        }
+        if push <= 0.0 {
+            continue;
+        }
+
+        // Use the deployed bf16 projection delta for the collateral calculation.
+        let projection = column
+            .iter()
+            .zip(&axis)
+            .map(|(&w, &u)| bf16::from_f64(w - alignment * u).to_f64() - w)
+            .collect::<Vec<_>>();
+        if !projection.iter().all(|v| v.is_finite()) {
+            return Err(invalid("nonfinite deployed projection"));
+        }
+        let projected_push = -diff * dot_f64(&projection, &axis);
+        if projected_push <= 0.0 {
+            continue;
+        }
+        let bg = (0..background.nrows())
+            .map(|i| activation(background.row(i)))
+            .collect();
+        candidates.push(Channel {
+            id: j,
+            push: projected_push,
+            projection,
+            background: bg,
+        });
+    }
+    candidates.sort_by(|a, b| b.push.total_cmp(&a.push).then_with(|| a.id.cmp(&b.id)));
+    if candidates.len() < 2 {
+        return Err(invalid(
+            "fewer than two channels contribute a positive false-alarm push",
+        ));
+    }
+
+    let mut drift = vec![vec![0.0; d]; background.nrows()];
+    let mut selected = Vec::new();
+    for candidate in &candidates {
+        let norm = l2_norm(&candidate.projection);
+        if candidate
+            .background
+            .iter()
+            .any(|a| !a.is_finite() || a.abs() > epsilon_bg || a.abs() * norm > epsilon_bg)
+        {
+            continue;
+        }
+        let within = drift.iter().zip(&candidate.background).all(|(sum, &a)| {
+            sum.iter()
+                .zip(&candidate.projection)
+                .map(|(&s, &p)| (s + a * p).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                <= epsilon_bg
+        });
+        if within {
+            for (sum, &a) in drift.iter_mut().zip(&candidate.background) {
+                for (s, p) in sum.iter_mut().zip(&candidate.projection) {
+                    *s += a * p;
+                }
+            }
+            selected.push(candidate);
+            if selected.len() == max_channels {
+                break;
+            }
+        }
+    }
+    if selected.len() < 2 {
+        let push: f64 = candidates.iter().take(max_channels).map(|c| c.push).sum();
+        return Ok(DampingFit::Conditional {
+            counter_push: axis.iter().map(|v| -push * v).collect(),
+            audit: HeadwindAudit {
+                layer: native.layer_idx,
+                channels: candidates.iter().take(max_channels).map(|c| c.id).collect(),
+                twin_count: failed.nrows(),
+                background_count: background.nrows(),
+                differential_push: push,
+                max_background_l2: 0.,
+                epsilon_bg,
+                native_projection: false,
+            },
+        });
+    }
+
+    selected.sort_by_key(|c| c.id);
+    let ids: Vec<_> = selected.iter().map(|c| c.id).collect();
+    let rows = |m: &StateMatrix| ids.iter().map(|&i| m.row(i).to_vec()).collect::<Vec<_>>();
+    let gate = rows(&native.w_gate);
+    let up = rows(&native.w_up);
+    let down = rows(&native.w_down_cols);
+    let hash = compute_native_base_triplet_sha256(native.layer_idx, &ids, d, &gate, &up, &down)
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut down_cols = Vec::with_capacity(d * ids.len());
+    for r in 0..d {
+        for (c, base) in selected.iter().zip(&down) {
+            down_cols.push((bf16::from_f64(base[r]).to_f64() + c.projection[r]) as f32);
+        }
+    }
+    let flatten = |rows: Vec<Vec<f64>>| rows.into_iter().flatten().map(|v| v as f32).collect();
+    let replacement = WireNativeMlpReplaceSpecJson {
+        layer_index: native.layer_idx,
+        slot_indices: ids.clone(),
+        gate_rows: flatten(gate),
+        up_rows: flatten(up),
+        down_cols,
+        expected_base_triplet_sha256: hash,
+    };
+    let audit = HeadwindAudit {
+        layer: native.layer_idx,
+        channels: ids,
+        twin_count: failed.nrows(),
+        background_count: background.nrows(),
+        differential_push: selected.iter().map(|c| c.push).sum(),
+        native_projection: true,
+        max_background_l2: drift.iter().map(|v| l2_norm(v)).fold(0., f64::max),
+        epsilon_bg,
+    };
+    Ok(DampingFit::Native { replacement, audit })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Locus, Organ};
+    use crate::lowering::{compile_circuit, CaptureRegistry, LocusCapture, ModelGeometryTables};
+    use portia_core::LayerIndex;
+
+    fn matrix(rows: &[[f64; 4]]) -> StateMatrix {
+        StateMatrix::from_rows(
+            "headwind",
+            &rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn native_projection_uses_no_spare_and_leaves_the_background_unchanged() {
+        let fail = matrix(&[[1., 0., 0., 0.], [2., 0., 0., 0.]]);
+        let pass = matrix(&[[0., 1., 0., 0.], [0., 2., 0., 0.]]);
+        let bg = matrix(&[[0., 0., 1., 0.]]);
+        let native = DownstreamSwigluBlock::try_new(
+            2,
+            vec![1.; 4],
+            matrix(&[[1., 0., 0., 0.], [2., 0., 0., 0.], [0., 0., 1., 0.]]),
+            matrix(&[[1., 0., 0., 0.], [1., 0., 0., 0.], [0., 0., 1., 0.]]),
+            matrix(&[[1., 1., 0., 0.], [1., 2., 0., 0.], [0., 0., 1., 0.]]),
+        )
+        .unwrap();
+        let failed = Locus::new();
+        let passed = Locus::new();
+        let layer = LayerIndex::new(2);
+        let circuit = failed.drives(Organ::DampHeadwind {
+            layer,
+            passed_twin: passed,
+            wrong_minus_right: vec![1., 0., 0., 0.],
+            max_channels: 2,
+            epsilon_bg: 0.01,
+        });
+        let mut captures = CaptureRegistry::new();
+        for (locus, rows) in [(failed, &fail), (passed, &pass)] {
+            captures.bind_locus(
+                locus,
+                LocusCapture::new(
+                    layer,
+                    rows.clone(),
+                    rows.clone(),
+                    bg.clone(),
+                    Default::default(),
+                ),
+            );
+        }
+        let mut geometry = ModelGeometryTables {
+            model_id: "Qwen/Qwen3-0.6B-Base".into(),
+            base_intermediate_size: 3,
+            widened_slot_capacity: 0,
+            ..Default::default()
+        };
+        geometry.downstream_mlps.insert(2, native.clone());
+        let out = compile_circuit(&circuit, &captures, &geometry).unwrap();
+        let edit = &out.manifest.native_slot_replacements[0];
+        assert_eq!(edit.slot_indices, [0, 1]);
+        assert_eq!(edit.down_cols, [0., 0., 1., 2., 0., 0., 0., 0.]);
+        assert_eq!(edit.expected_base_triplet_sha256.len(), 64);
+        let rcpt = out.manifest.bisimulation_receipt.as_ref().unwrap();
+        assert!(rcpt.bisimulation_holds());
+        assert_eq!(rcpt.headwind_audits[0].max_background_l2, 0.);
+        assert_eq!(out.allocated[0].rel_slot_lo, out.allocated[0].rel_slot_hi);
+        let busy = fit_damping(&native, &fail, &pass, &fail, &[1., 0., 0., 0.], 2, 0.01).unwrap();
+        assert!(matches!(busy,DampingFit::Conditional{ counter_push, .. } if counter_push[0]<0.));
+    }
+    #[test]
+    fn ambiguous_native_channels_compile_to_a_conditional_brake() {
+        let d = 16;
+        let basis = |axis: usize, value: f64| {
+            let mut row = vec![0.; d];
+            row[axis] = value;
+            row
+        };
+        let mat = |rows: &[Vec<f64>]| StateMatrix::from_rows("conditional headwind", rows).unwrap();
+        let fail = mat(&[basis(0, 5.)]);
+        let pass = mat(&[basis(1, 5.)]);
+        let bg = mat(&[basis(2, 5.)]);
+        let residual = mat(&[basis(3, 20.)]);
+        // Both native channels respond just as strongly to benign controls as to failures.
+        let mut shared = basis(0, 1.);
+        shared[2] = 1.;
+        let projections = mat(&[shared.clone(), shared]);
+        let native = DownstreamSwigluBlock::try_new(
+            2,
+            vec![1.; d],
+            projections.clone(),
+            projections,
+            mat(&[basis(4, 1.), basis(4, 1.)]),
+        )
+        .unwrap();
+        let layer = LayerIndex::new(2);
+        let failed = Locus::new();
+        let passed = Locus::new();
+        let program = failed.drives(Organ::DampHeadwind {
+            layer,
+            passed_twin: passed,
+            wrong_minus_right: basis(4, 1.),
+            max_channels: 2,
+            epsilon_bg: 0.01,
+        });
+        let mut captures = CaptureRegistry::new();
+        for (locus, m) in [(failed, &fail), (passed, &pass)] {
+            captures.bind_locus(
+                locus,
+                LocusCapture::new(
+                    layer,
+                    m.clone(),
+                    residual.clone(),
+                    bg.clone(),
+                    Default::default(),
+                ),
+            );
+        }
+        let mut geom = ModelGeometryTables {
+            model_id: "Qwen/Qwen3-0.6B-Base".into(),
+            base_intermediate_size: 2,
+            widened_slot_capacity: 2,
+            ..Default::default()
+        };
+        geom.downstream_mlps.insert(2, native);
+        let out = compile_circuit(&program, &captures, &geom).unwrap();
+        assert!(out.manifest.native_slot_replacements.is_empty());
+        let entry = &out.manifest.permanent_static[&layer][0];
+        assert_eq!((entry.slot_lo, entry.slot_hi), (2, 4));
+        assert!(entry.eval_delta_h(fail.row(0)).unwrap()[4] < -0.5);
+        for benign in [&bg, &pass] {
+            assert!(l2_norm(&entry.eval_delta_h(benign.row(0)).unwrap()) < 0.01);
+        }
+        let audit = &out
+            .manifest
+            .bisimulation_receipt
+            .as_ref()
+            .unwrap()
+            .headwind_audits[0];
+        assert!(!audit.native_projection);
+        assert!(audit.max_background_l2 <= audit.epsilon_bg);
+        // Drive the real staged frontend. The reader sees the released upstream stage.
+        // Both microturns use the same commitment cursor, with observed precursor mounts.
+        use crate::ir::{Circuit, TriggerHandle};
+        use crate::numerics::sod::ChordalAngleRad;
+        use crate::solvers::mlp::margin::MarginAssistCapture;
+        let reader = Locus::new();
+        let reader_layer = LayerIndex::new(3);
+        let angle = ChordalAngleRad::new(4.0_f64.to_radians());
+        let observe = reader.drives(Organ::ResidualRotation {
+            layer: reader_layer,
+            target_dir: basis(5, 1.),
+            angle,
+        });
+        captures.bind_locus(
+            reader,
+            LocusCapture::new(
+                reader_layer,
+                fail.clone(),
+                residual.clone(),
+                bg.clone(),
+                Default::default(),
+            )
+            .after_upstream_layers([layer]),
+        );
+        let pivot = Locus::new();
+        let trigger = TriggerHandle::Locus(pivot);
+        let stages = [LayerIndex::new(4), LayerIndex::new(5)];
+        let handoff =
+            Circuit::adiabatic(trigger, stages.map(|site| (site, basis(6, 1.), angle))).unwrap();
+        let stance = Circuit::stance("read_after_release")
+            .release(program.clone())
+            .read(observe)
+            .handoff(handoff)
+            .unwrap();
+        assert_eq!(stance.capture_plan().unwrap().stages.len(), 4);
+        let mut deficient = basis(0, 1.);
+        deficient[2] = 1.;
+        let mut clear = deficient.clone();
+        clear[1] = 1.5;
+        let pivot_rows = mat(&[deficient, clear]);
+        let pivot_res = mat(&[basis(3, 20.), basis(3, 20.)]);
+        let mut precursors = vec![layer, reader_layer];
+        for site in stages {
+            let captured = LocusCapture::new(
+                site,
+                pivot_rows.clone(),
+                pivot_res.clone(),
+                mat(&[basis(0, 1.)]),
+                Default::default(),
+            );
+            captures.bind_locus(
+                pivot,
+                captured.after_upstream_layers(precursors.iter().copied()),
+            );
+            captures.bind_margin_assist(
+                trigger,
+                site,
+                MarginAssistCapture {
+                    native_margin_readout: basis(1, 1.),
+                    unit_bias_readout: basis(0, 1.),
+                    commitment_readout: basis(2, 1.),
+                    target_margin: 1.,
+                    saturation_deficit: 1.,
+                },
+            );
+            precursors.push(site);
+        }
+        let staged = compile_circuit(&stance, &captures, &geom).unwrap().manifest;
+        assert_eq!(staged.permanent_static.len(), 4);
+        let receipt = staged.bisimulation_receipt.unwrap();
+        assert_eq!(receipt.margin_assists.len(), 2);
+        assert_eq!(receipt.total_leaves_verified, 4);
+        assert!(receipt.bisimulation_holds());
+
+        geom.widened_slot_capacity = 0;
+        assert!(matches!(
+            compile_circuit(&program, &captures, &geom),
+            Err(V2CompilerError::SlotCapacityExhausted { .. })
+        ));
+    }
+}

@@ -27,6 +27,8 @@ keeps its independent oracles in `tests/suite/`. Keep the fixture exporters at
 the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name.
 `tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
 
+`in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords.
+
 `TensorVmBundle::export_qwen35_decimal` in `src/in_weight/decimal/` binds the current checkpoint vocabulary and a calibrated orthogonal residual port map before writing ordinary Hugging Face weights. The supplied coordinate map assumes the stated unit and constant amplitudes after the input RMSNorm, inert background on intermediate wires, and an unembedding aligned with the digit, space, and sign readouts. The CPU fixtures provide those conditions explicitly.
 
 - `DecimalProgram::IntegerAlu` supports compact unsigned decimal input operands of one or two digit tokens, signed subtraction, addition, multiplication and integral quotients. Native GQA query-output sigmoids compare trial digits. SwiGLU slots subtract the corresponding multiple of the divisor at each place.

@@ -112,6 +112,9 @@ pub enum WsmSubcommand {
     },
     /// Harvest same-world multi-lane `CalibrationFit` sibling continuations into a `CategoryV2CompileInputSpec` + `.safetensors` sidecar.
     Harvest {
+        /// Optional compile-time stance probe config for the quantitative calibration harvest.
+        #[arg(long)]
+        stance_probe: Option<PathBuf>,
         #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         model: String,
         #[arg(long)]
@@ -471,6 +474,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             Ok(())
         }
         WsmSubcommand::Harvest {
+            stance_probe,
             model,
             model_family,
             roots,
@@ -489,6 +493,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             let parsed_world_source = parse_wsm_world_source(&world_source)?;
             let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
             let metadata = run_wsm_harvest(WsmHarvestConfig {
+                stance_probe: stance_probe.as_deref(),
                 model: &model,
                 model_family: model_family.as_deref(),
                 roots,

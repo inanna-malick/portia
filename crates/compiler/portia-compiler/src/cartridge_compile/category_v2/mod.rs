@@ -6,6 +6,7 @@
 //! [`crate::concolic::label_permuted`], and [`crate::solvers::swiglu::slot_ablation`] into a
 //! verified `WireCartridgeManifestJson` bundle (including `"native_slot_replacements"`).
 
+pub mod stance_capture;
 mod controls;
 mod native_replace;
 mod slot_fit;
@@ -410,6 +411,11 @@ pub fn compile_category_v2_bundle(
 
     let mut capture = bind_sidecar_if_present(input_json, &spec, plan)?;
 
+    if spec.slot_obligations.iter().any(|ob| ob.contrastive_stance.is_some()) {
+        anyhow::ensure!(matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { .. }
+        }), "stance compilation requires static widened MLP placement");
+    }
     if let CircuitPlacementKind::StaticHfSafetensors {
         static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },
     } = &plan.placement
@@ -437,7 +443,28 @@ pub fn compile_category_v2_bundle(
         CircuitDomainSpec::Custom { .. } => (None, false),
     };
 
-    let obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;
+    let mut obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;
+    for ob in &mut obligations {
+        if let Some(stance) = &ob.contrastive_stance {
+            anyhow::ensure!(ob.mount.as_ref().is_none_or(|m| m.policy() == MountPolicy::PermanentStatic),
+                "stance obligations require permanent static slots");
+            anyhow::ensure!(ob.positive_activations.is_empty() && ob.target_readout_vector.is_empty()
+                && spec.target_readout_vector.is_empty() && spec.promote_unembed.is_none() && ob.promote_unembed.is_none()
+                && ob.suppress_unembed.is_none() && spec.suppress_unembed.is_none() && spec.sibling_pairs.is_empty(),
+                "ambiguous stance fit or readout source");
+            let sidecar = capture.as_mut().context("stance requires measured activation sidecar")?;
+            let revision = spec.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
+            let (fit, stance_digest) = stance.resolve(input_json.parent().unwrap_or(Path::new(".")), &sidecar.matrices, revision, ob.layer_idx)?;
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(b"portia_stance_v1");
+            hash.update(sidecar.receipt.logical_capture_sha256.as_bytes());
+            hash.update(stance_digest.as_bytes());
+            sidecar.receipt.logical_capture_sha256 = format!("{:x}",hash.finalize());
+            ob.positive_activations = fit.raw_fit_rows;
+            ob.target_readout_vector = fit.direction;
+        }
+    }
     fold_obligation_inline_fit_vectors_into_sidecar_receipt(
         capture.as_mut().map(|capture| &mut capture.receipt),
         &obligations,

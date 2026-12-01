@@ -315,7 +315,11 @@ where
             .await?;
 
         // A requested joint replay uses one original worker. Release every other slot.
-        let replay_worker = cfg_snapshot.shrink_failures.then(|| returned.pop()).flatten().map(|(_, worker)| worker);
+        let replay_worker = if cfg_snapshot.shrink_failures || cfg_snapshot.stance_probe.is_some() {
+            returned.pop().map(|(_, worker)| worker)
+        } else {
+            None
+        };
         drop(returned);
         Ok((setup, shards, replay_worker, checkpoints))
     })?;

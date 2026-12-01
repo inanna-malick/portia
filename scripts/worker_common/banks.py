@@ -170,8 +170,15 @@ def validate_mlp_slot_ownership(banks, permanent):
                 raise ValueError(f'Permanent static and dynamic slots overlap on layer {layer}')
 
 
+def require_dynamic_mountable(raw: dict[str, Any]) -> None:
+    for name in ("pin_intents", "native_slot_replacements"):
+        if raw.get(name, []) != []:
+            raise ValueError(f"{name} requires a physically exported checkpoint; run export-safetensors")
+
+
 def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
     """Validate every mounted MLP slot entry's dimensions, bounds, non-overlap, and finite weights."""
+    require_dynamic_mountable(raw)
     cartridge_family(raw)
     capacity = raw.get("widened_slots")
     if not isinstance(capacity, int) or isinstance(capacity, bool) or not 1 <= capacity <= 128:

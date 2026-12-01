@@ -9,6 +9,14 @@ pub enum OrganRole {
     CausalLeverage,
 }
 
+/// Position in a group of consecutive execution steps, counted from a common unknown start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsecutiveStep {
+    pub group: std::num::NonZeroU64,
+    pub offset: u8,
+    pub length: u8,
+}
+
 /// Inclusive interval in execution order (also on a recurrent checkpoint).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "BandBounds")]
@@ -16,6 +24,8 @@ pub struct StageBand {
     pub topology: RecurrentLoopTopology,
     first: VisitStepIndex,
     last: VisitStepIndex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consecutive: Option<ConsecutiveStep>,
 }
 
 #[derive(Deserialize)]
@@ -23,12 +33,17 @@ struct BandBounds {
     pub topology: RecurrentLoopTopology,
     first: VisitStepIndex,
     last: VisitStepIndex,
+    consecutive: Option<ConsecutiveStep>,
 }
 
 impl TryFrom<BandBounds> for StageBand {
     type Error = &'static str;
     fn try_from(b: BandBounds) -> Result<Self, Self::Error> {
-        Self::new(b.topology, b.first, b.last)
+        let band = Self::new(b.topology, b.first, b.last)?;
+        match b.consecutive {
+            Some(step) => band.in_sequence(step),
+            None => Ok(band),
+        }
     }
 }
 
@@ -46,7 +61,22 @@ impl StageBand {
             topology,
             first,
             last,
+            consecutive: None,
         })
+    }
+
+    pub fn in_sequence(mut self, step: ConsecutiveStep) -> Result<Self, &'static str> {
+        if !(2..=4).contains(&step.length)
+            || step.offset >= step.length
+            || self.steps().count() < usize::from(step.length)
+        {
+            return Err("consecutive placement requires 2..=4 steps within the measured band");
+        }
+        self.consecutive = Some(step);
+        Ok(self)
+    }
+    pub fn consecutive(self) -> Option<ConsecutiveStep> {
+        self.consecutive
     }
 
     pub fn steps(self) -> std::ops::RangeInclusive<usize> {
@@ -100,6 +130,8 @@ pub struct PlacedLeaf {
     pub requested: StagePlacement,
     pub chosen: LoopSiteCoord,
     pub curve: Vec<StageScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_of: Option<LayerIndex>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +165,7 @@ pub struct PlacementMeasurements {
 impl PlacementProfileReceipt {
     pub fn validate(&self) -> Result<(), String> {
         validate_topology(self.topology)?;
+        let mut sequences = std::collections::BTreeMap::new();
         let mut rules = std::collections::BTreeSet::new();
         let mut objective = 0.0;
         let mut magnitude = 0.0;
@@ -143,6 +176,10 @@ impl PlacementProfileReceipt {
             if leaf.rule.trim().is_empty()
                 || !rules.insert(&leaf.rule)
                 || self.topology.site_to_step(leaf.chosen).is_none()
+                || leaf.upstream_of.is_some_and(|limit| {
+                    limit.get() >= self.topology.total_physical_layers()
+                        || leaf.chosen.layer >= limit
+                })
             {
                 return Err(format!("invalid placement leaf {}", leaf.rule));
             }
@@ -153,23 +190,33 @@ impl PlacementProfileReceipt {
                     }
                 }
                 StagePlacement::ProfileGuided { role, constraint } => {
-                    let mut prior = None;
+                    let sites = constraint
+                        .steps()
+                        .filter_map(|s| self.topology.step_to_site(VisitStepIndex::new(s)))
+                        .filter(|s| leaf.upstream_of.is_none_or(|limit| s.layer < limit));
+                    if constraint.topology != self.topology
+                        || !sites.eq(leaf.curve.iter().map(|p| p.site))
+                    {
+                        return Err(format!("incomplete or reordered profile for {}", leaf.rule));
+                    }
+                    if let Some(pos) = constraint.consecutive() {
+                        let step = self.topology.site_to_step(leaf.chosen).unwrap().get();
+                        let start = step
+                            .checked_sub(usize::from(pos.offset))
+                            .ok_or("invalid consecutive placement start")?;
+                        let group = sequences.entry(pos.group).or_insert_with(|| {
+                            (start, pos.length, std::collections::BTreeSet::new())
+                        });
+                        if group.0 != start || group.1 != pos.length || !group.2.insert(pos.offset)
+                        {
+                            return Err("contradictory consecutive placement".into());
+                        }
+                    }
                     let mut selected = None;
                     for score in &leaf.curve {
-                        let step = self
-                            .topology
-                            .site_to_step(score.site)
-                            .ok_or("curve outside topology")?
-                            .get();
-                        if constraint.topology != self.topology
-                            || !constraint.steps().contains(&step)
-                            || prior.is_some_and(|p| p >= step)
-                            || !score.readability.is_finite()
-                            || !score.causal_leverage.is_finite()
-                        {
-                            return Err(format!("invalid profile curve for {}", leaf.rule));
+                        if !score.readability.is_finite() || !score.causal_leverage.is_finite() {
+                            return Err(format!("nonfinite profile for {}", leaf.rule));
                         }
-                        prior = Some(step);
                         if score.site == leaf.chosen {
                             selected = Some(score.score(role));
                         }
@@ -180,6 +227,12 @@ impl PlacementProfileReceipt {
                 }
             }
         }
+        if sequences
+            .values()
+            .any(|(_, len, offsets)| offsets.len() != usize::from(*len))
+        {
+            return Err("incomplete consecutive placement".into());
+        }
         let tolerance = f64::EPSILON * (self.leaves.len() as f64) * magnitude.max(1.0);
         if !objective.is_finite()
             || !magnitude.is_finite()
@@ -187,6 +240,27 @@ impl PlacementProfileReceipt {
             || (objective - self.total_score).abs() > tolerance
         {
             return Err("placement objective disagrees with chosen scores".into());
+        }
+        Ok(())
+    }
+}
+
+/// One decision-cursor intervention, distributed across a measured contiguous window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MarginAssistPlan {
+    pub band: StageBand,
+    pub turns: u8,
+    pub angle_rad: f64,
+}
+
+impl MarginAssistPlan {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&self.angle_rad)
+            || !(2..=4).contains(&self.turns)
+            || self.band.steps().count() < usize::from(self.turns)
+            || self.band.consecutive().is_some()
+        {
+            return Err("margin assist requires 2..=4 consecutive stages of 3..=5 degrees in a common unbound band");
         }
         Ok(())
     }

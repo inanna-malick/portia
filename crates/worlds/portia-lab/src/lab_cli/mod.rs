@@ -185,6 +185,9 @@ pub enum LabCommands {
         human_reviews_json: Option<PathBuf>,
         #[arg(long)]
         oracle_capture_out: Option<PathBuf>,
+        /// Compile-time same-world raw/scaffold calibration config for the requested habit.
+        #[arg(long, requires = "oracle_capture_out")]
+        stance_probe: Option<PathBuf>,
         /// Jointly replay smaller versions of a verified calibration pair when the model chose a different mode.
         #[arg(long, requires = "oracle_capture_out")]
         shrink_failures: bool,

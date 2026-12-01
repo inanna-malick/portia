@@ -136,6 +136,7 @@ struct State {
     last: usize,
     mounts: BTreeSet<(usize, MountPolicy)>,
     buses: BTreeMap<NonZeroU64, usize>,
+    sequence_starts: BTreeMap<NonZeroU64, usize>,
 }
 #[derive(Clone)]
 struct Choice {
@@ -205,6 +206,15 @@ impl Solver<'_> {
                         .site_to_step(site)
                         .ok_or_else(|| error("site outside checkpoint"))?
                         .get();
+                    let mut sequence_starts = BTreeMap::new();
+                    if let StagePlacement::ProfileGuided { constraint, .. } = requested {
+                        if let Some(pos) = constraint.consecutive() {
+                            let Some(start) = step.checked_sub(usize::from(pos.offset)) else {
+                                continue;
+                            };
+                            sequence_starts.insert(pos.group, start);
+                        }
+                    }
                     let mut buses = BTreeMap::new();
                     if let Organ::EpistemicRead { bus, .. } | Organ::EpistemicStamp { bus, .. } =
                         &w.organ
@@ -226,6 +236,7 @@ impl Solver<'_> {
                             last: step,
                             mounts,
                             buses,
+                            sequence_starts,
                         },
                         Choice {
                             score,
@@ -237,6 +248,7 @@ impl Solver<'_> {
                     rule: req.rule.clone(),
                     requested,
                     chosen: req.sites[0],
+                    upstream_of: w.organ.upstream_of(),
                     curve,
                 });
                 Ok(table)
@@ -266,6 +278,14 @@ impl Solver<'_> {
                         {
                             continue;
                         }
+                        if l.sequence_starts
+                            .iter()
+                            .any(|(k, v)| r.sequence_starts.get(k).is_some_and(|other| other != v))
+                        {
+                            continue;
+                        }
+                        let mut sequence_starts = l.sequence_starts.clone();
+                        sequence_starts.extend(&r.sequence_starts);
                         let mut buses = l.buses.clone();
                         buses.extend(&r.buses);
                         let mounts = if need_mounts {
@@ -278,6 +298,7 @@ impl Solver<'_> {
                             last: l.last.max(r.last),
                             mounts,
                             buses,
+                            sequence_starts,
                         };
                         let score = lc.score + rc.score;
                         if !score.is_finite() {
@@ -336,14 +357,13 @@ impl Circuit {
                 leaf_name: w.leaf_name.clone(),
             })
         })?;
-        Ok((
-            bound,
-            PlacementProfileReceipt {
-                topology: m.topology,
-                leaves: solver.leaves,
-                total_score: best.score,
-            },
-        ))
+        let receipt = PlacementProfileReceipt {
+            topology: m.topology,
+            leaves: solver.leaves,
+            total_score: best.score,
+        };
+        receipt.validate().map_err(error)?;
+        Ok((bound, receipt))
     }
 }
 
@@ -410,6 +430,70 @@ mod tests {
             prop_assert_eq!(receipt.leaves.iter().map(|l|l.chosen.layer.get()).collect::<Vec<_>>(),chosen);
             prop_assert!(receipt.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn consecutive_window_keeps_the_global_optimum_and_complete_curve() {
+        use crate::wire::placement::ConsecutiveStep;
+        let topology = RecurrentLoopTopology::feed_forward(5);
+        let band =
+            StageBand::new(topology, VisitStepIndex::new(0), VisitStepIndex::new(4)).unwrap();
+        let make = |offset, name| {
+            wire(
+                name,
+                StagePlacement::ProfileGuided {
+                    role: OrganRole::CausalLeverage,
+                    constraint: band
+                        .in_sequence(ConsecutiveStep {
+                            group: NonZeroU64::new(1).unwrap(),
+                            offset,
+                            length: 3,
+                        })
+                        .unwrap(),
+                },
+            )
+        };
+        let circuit = make(0, "a") >> make(1, "b") >> make(2, "c");
+        let curves = [
+            ("a", [10., 9., 0., 0., 0.]),
+            ("b", [0., 0., 9., 0., 0.]),
+            ("c", [0., 0., 0., 9., 10.]),
+        ]
+        .into_iter()
+        .map(|(name, values)| {
+            (
+                name.to_owned(),
+                values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, causal_leverage)| StageScore {
+                        site: LayerIndex::new(i).into(),
+                        readability: 0.,
+                        causal_leverage,
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+        let (_, receipt) = circuit
+            .place(&PlacementMeasurements { topology, curves })
+            .unwrap();
+        assert_eq!(receipt.total_score, 27.);
+        assert_eq!(
+            receipt
+                .leaves
+                .iter()
+                .map(|leaf| leaf.chosen.layer.get())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let mut truncated = receipt.clone();
+        truncated.leaves[0].curve.remove(0);
+        assert!(truncated.validate().is_err());
+        let mut nonconsecutive = receipt;
+        nonconsecutive.leaves[0].chosen = LayerIndex::new(0).into();
+        nonconsecutive.total_score += 1.;
+        assert!(nonconsecutive.validate().is_err());
     }
 
     #[test]

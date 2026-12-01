@@ -431,3 +431,108 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
     .unwrap_err();
     assert!(err.to_string().contains("B11"), "{err:#}");
 }
+
+#[test]
+fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
+    use portia_arch::wire::{PinIntentSlot, PinIntentSpec};
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let hf = |action: &str| {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../foundation/safetensors-surgeon/tests/hf_qwen35.py");
+        let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+        assert!(Command::new(python)
+            .arg("-I")
+            .arg(script)
+            .arg(action)
+            .arg(dir.path())
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("HF_HUB_OFFLINE", "1")
+            .status()
+            .unwrap()
+            .success());
+    };
+    hf("prepare_pin");
+    let spec = PinIntentSpec {
+        layer: portia_core::LayerIndex::new(0),
+        span_close_wire: 4,
+        slots: [(0, 1, 8, 0.125), (2, 3, 9, -0.25)]
+            .into_iter()
+            .map(|(latch_wire, discharge_wire, coord, gain)| {
+                let mut readout = vec![0.0; 32];
+                readout[coord] = gain;
+                PinIntentSlot {
+                    latch_wire,
+                    discharge_wire,
+                    read_wire: 5,
+                    readout,
+                }
+            })
+            .collect(),
+    };
+    let family = "custom/qwen3.5";
+    let base = dir.path().join("base");
+    let manifest = WireCartridgeManifestJson {
+        model_id: Some(family.into()),
+        base_intermediate_size: 32,
+        pin_intents: vec![spec],
+        ..Default::default()
+    };
+    let path = dir.path().join("cartridge.json");
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let options = ExportSafetensorsOptions {
+        launch_options: WorkerLaunchOptions {
+            model_family: Some(family.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let out = dir.path().join("pinned");
+    export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &out, &[], true, &options)
+        .unwrap();
+    hf("verify_pin");
+
+    let mut mixed = manifest;
+    mixed.widened_slots = 1;
+    mixed.permanent_static.insert(
+        portia_core::LayerIndex::new(0),
+        vec![WireSlotEntryJson {
+            slot_lo: 32,
+            slot_hi: 33,
+            w_gate: vec![vec![0.0; 32]],
+            w_up: vec![vec![0.0; 32]],
+            w_down: vec![vec![0.0]; 32],
+            ..Default::default()
+        }],
+    );
+    std::fs::write(&path, serde_json::to_vec(&mixed).unwrap()).unwrap();
+    let combined = dir.path().join("combined");
+    export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &combined, &[], true, &options)
+        .unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(combined.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["intermediate_size"], 33);
+    assert_eq!(cfg["linear_num_key_heads"], 3);
+    let headers = load_checkpoint_headers(&combined).unwrap();
+    assert_eq!(
+        headers["model.layers.0.mlp.gate_proj.weight"].shape,
+        [33, 32]
+    );
+    assert_eq!(headers["model.layers.0.linear_attn.A_log"].shape, [6]);
+
+    let zero = dir.path().join("zero");
+    let zero_control = ExportSafetensorsOptions {
+        placement: Some(QwenExportPlacement::ZeroWidenIdentity { widened_slots: 1 }),
+        ..options
+    };
+    assert!(export_cartridge_to_safetensors_dir_with_receipt(
+        &base,
+        &path,
+        &zero,
+        &[],
+        true,
+        &zero_control
+    )
+    .is_err());
+    assert!(!zero.exists());
+}

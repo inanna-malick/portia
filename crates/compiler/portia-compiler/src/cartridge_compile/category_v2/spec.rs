@@ -84,6 +84,8 @@ pub struct CategoryNativeMlpBlockSpec {
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategorySlotObligationSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrastive_stance: Option<super::stance_capture::StanceCaptureInput>,
     pub obligation_id: String,
     pub layer_idx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +141,7 @@ pub struct CategorySlotObligationSpec {
 impl Default for CategorySlotObligationSpec {
     fn default() -> Self {
         Self {
+            contrastive_stance: None,
             obligation_id: String::new(),
             layer_idx: 0,
             mount: None,
@@ -647,6 +650,12 @@ pub(super) fn fold_obligation_inline_fit_vectors_into_sidecar_receipt(
         hasher.update((ob.obligation_id.len() as u64).to_le_bytes());
         hasher.update(ob.obligation_id.as_bytes());
         hasher.update((ob.layer_idx as u64).to_le_bytes());
+        if let Some(stance) = &ob.contrastive_stance {
+            let bound = serde_json::to_vec(stance)?;
+            hasher.update(b"contrastive_stance_v1");
+            hasher.update((bound.len() as u64).to_le_bytes());
+            hasher.update(bound);
+        }
         for (label, rows) in [
             ("pos0_activations", &ob.pos0_activations),
             ("positive_activations", &ob.positive_activations),

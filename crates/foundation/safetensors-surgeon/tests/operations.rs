@@ -462,6 +462,7 @@ fn replace_cols_2d_rejects_oob_and_buffer_length_mismatch() {
         .insert_edit(
             "w",
             TensorEdit::ReplaceCols2D {
+                append: None,
                 cols_by_index: std::collections::BTreeMap::from([(4, vec![2.0; 3])]),
             },
         )
@@ -480,6 +481,7 @@ fn replace_cols_2d_rejects_oob_and_buffer_length_mismatch() {
         .insert_edit(
             "w",
             TensorEdit::ReplaceCols2D {
+                append: None,
                 cols_by_index: std::collections::BTreeMap::from([(1, vec![2.0; 2])]),
             },
         )

@@ -45,6 +45,7 @@ pub use lowered_plan::{
 };
 pub use organ::{
     DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget, HostSpan, ModeGrammarBinding, Organ,
+    SlotFootprint,
 };
 
 use crate::error::V2CompilerError;
@@ -216,6 +217,61 @@ pub enum Circuit<P = StagePlacement> {
 pub type IntentExpr = Circuit;
 pub type IntentExprFrame<Child> = CircuitFrame<Child>;
 
+/// A named span unblends competing habits before a measured read and a causal handoff.
+pub struct Stance {
+    name: String,
+}
+pub struct ReleasedStance {
+    name: String,
+    brake: Circuit,
+}
+pub struct ReadStance {
+    name: String,
+    brake: Circuit,
+    reader: Circuit,
+}
+
+impl Stance {
+    pub fn release(self, brake: Circuit) -> ReleasedStance {
+        ReleasedStance {
+            name: self.name,
+            brake,
+        }
+    }
+}
+impl ReleasedStance {
+    pub fn read(self, reader: Circuit) -> ReadStance {
+        ReadStance {
+            name: self.name,
+            brake: self.brake,
+            reader,
+        }
+    }
+}
+impl ReadStance {
+    pub fn handoff(self, action: Circuit) -> Result<Circuit, V2CompilerError> {
+        let mut release_count = 0;
+        for leaf in self.brake.leaves() {
+            match leaf.organ() {
+                Organ::DampHeadwind { .. } => release_count += 1,
+                _ => {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "stance release requires headwind damping".into(),
+                    ))
+                }
+            }
+        }
+        if release_count == 0 || self.name.trim().is_empty() {
+            return Err(V2CompilerError::WireIntegrity(
+                "stance needs a name and a headwind release".into(),
+            ));
+        }
+        let program = self.brake.then(self.reader).then(action).scoped(self.name);
+        program.capture_plan()?;
+        Ok(program)
+    }
+}
+
 impl<P> Circuit<P> {
     pub(crate) fn map_wires<Q, E>(&self, f: &mut impl FnMut(&WireLeaf<P>) -> Result<WireLeaf<Q>, E>) -> Result<Circuit<Q>, E> {
         Ok(match self {
@@ -241,6 +297,63 @@ impl Circuit<LoopSiteCoord> {
 }
 
 impl Circuit {
+    pub fn stance(name: impl Into<String>) -> Stance {
+        Stance { name: name.into() }
+    }
+
+    /// Apply one measured decision at the same pivot through consecutive physical stages.
+    pub fn adiabatic(
+        trigger: TriggerHandle,
+        stages: impl IntoIterator<Item = (LayerIndex, Vec<f64>, crate::numerics::sod::ChordalAngleRad)>,
+    ) -> Result<Self, V2CompilerError> {
+        let stages: Vec<_> = stages.into_iter().collect();
+        if !(2..=4).contains(&stages.len())
+            || stages
+                .windows(2)
+                .any(|w| w[0].0.get().checked_add(1) != Some(w[1].0.get()))
+            || stages.iter().any(|(_, d, a)| {
+                d.is_empty()
+                    || d.iter().any(|v| !v.is_finite())
+                    || !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&a.radians())
+            })
+        {
+            return Err(V2CompilerError::WireIntegrity(
+                "adiabatic assist needs 2–4 consecutive measured sites with 3–5 degree turns"
+                    .into(),
+            ));
+        }
+        stages
+            .into_iter()
+            .map(|(layer, target_dir, angle)| {
+                Self::wire(WireLeaf::new(
+                    trigger,
+                    Organ::MarginAssist {
+                        layer,
+                        target_dir,
+                        angle,
+                    },
+                ))
+            })
+            .reduce(Self::then)
+            .ok_or_else(|| V2CompilerError::WireIntegrity("empty adiabatic sequence".into()))
+    }
+
+    fn leaves(&self) -> Vec<&WireLeaf> {
+        let mut leaves = Vec::new();
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            match node {
+                Self::Wire(wire) => leaves.push(wire.as_ref()),
+                Self::Seq(a, b) | Self::Parallel(a, b) | Self::Inhibit { high: a, low: b } => {
+                    pending.push(b);
+                    pending.push(a);
+                }
+                Self::Scoped { inner, .. } | Self::Mounted { inner, .. } => pending.push(inner),
+            }
+        }
+        leaves
+    }
+
     #[must_use]
     pub fn wire(leaf: WireLeaf) -> Self {
         Self::Wire(Box::new(leaf))

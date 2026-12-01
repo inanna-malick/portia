@@ -17,6 +17,7 @@ use std::path::Path;
 const DEFAULT_TRUNK_WIDENING: usize = 2;
 
 pub(crate) struct PreparedCompileSpec {
+    pub placement_profile: Option<crate::ir::PlacementProfileReceipt>,
     pub capture_sha256: String,
     pub capture: TensorPipeCaptureResponse,
     pub hidden_dim: usize,
@@ -181,6 +182,7 @@ pub(crate) fn prepare_compile_inputs(
         }
         obligations.push(ob);
     }
+    let (obligations, placement_profile) = super::super::input_specs::margin_assist::expand(obligations, d)?;
     if obligations.is_empty() {
         bail!("no active obligations remain after active_modes={active_modes:?} filtering");
     }
@@ -206,6 +208,7 @@ pub(crate) fn prepare_compile_inputs(
     }
 
     Ok(PreparedCompileSpec {
+        placement_profile,
         capture_sha256,
         capture,
         hidden_dim: d,

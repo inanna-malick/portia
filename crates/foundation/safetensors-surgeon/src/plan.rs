@@ -283,18 +283,21 @@ pub(crate) fn lower_native_replace(
         result.insert_edit(
             gate_name,
             TensorEdit::ReplaceRows2D {
+                append: None,
                 rows_by_index: gate_map,
             },
         )?;
         result.insert_edit(
             up_name,
             TensorEdit::ReplaceRows2D {
+                append: None,
                 rows_by_index: up_map,
             },
         )?;
         result.insert_edit(
             down_name,
             TensorEdit::ReplaceCols2D {
+                append: None,
                 cols_by_index: down_map,
             },
         )?;

@@ -158,7 +158,161 @@ pub(crate) fn compile_coalesced_group(
         let high_cap = registry.resolve(inh.trigger, inh.layer)?;
         neg_blocks.push(&high_cap.on_cursor_pre_mlp);
     }
-    let merged_off = StateMatrix::vstack("coalesced_off_cursor", &neg_blocks)?.quantize_bf16();
+    let mut native_replacement = None;
+    let mut headwind_audit = None;
+    let mut pin_intent = None;
+    let mut margin_assist = None;
+    let mut margin_entry = None;
+    let mut margin_controls = None;
+    let mut margin_release_l2 = 0.;
+    let mut counter = None;
+    let mut brake_solver = None;
+    let mut slot_lo = group.rel_slot_lo;
+    let first = &all_wires[group.member_wire_indices[0]];
+    match first.wire.organ() {
+        crate::ir::Organ::MarginAssist {
+            angle, target_dir, ..
+        } => {
+            let evidence = registry
+                .margin_assists
+                .get(&(group.trigger.raw_id(), host_layer))
+                .ok_or_else(|| {
+                    V2CompilerError::WireIntegrity(
+                        "MarginAssist requires calibrated native margin and commitment readouts"
+                            .into(),
+                    )
+                })?;
+            let controls =
+                StateMatrix::vstack("margin_assist_off_cursor", &neg_blocks)?.quantize_bf16();
+            let (entry, mut audit, release_l2) = evidence.compile(
+                cap,
+                &controls,
+                target_dir,
+                angle.radians(),
+                geom.base_intermediate_size,
+                slot_lo,
+            )?;
+            audit.bank = match group.mount_policy {
+                portia_core::MountPolicy::PermanentStatic => None,
+                portia_core::MountPolicy::DynamicBank(bank) => Some(portia_core::WireBankKey(bank)),
+            };
+            audit.layer = group.host_mlp_layer;
+            margin_controls = Some(controls);
+            margin_release_l2 = release_l2;
+            margin_entry = Some(entry);
+            margin_assist = Some(audit);
+        }
+        crate::ir::Organ::PinIntent { clipboard } => {
+            if group.mount_policy != portia_core::MountPolicy::PermanentStatic {
+                return Err(V2CompilerError::WireIntegrity(
+                    "PinIntent requires a static checkpoint".into(),
+                ));
+            }
+            clipboard.validate(d)?;
+            pin_intent = Some(clipboard.clone());
+        }
+        crate::ir::Organ::DampHeadwind {
+            passed_twin,
+            wrong_minus_right,
+            max_channels,
+            epsilon_bg,
+            ..
+        } => {
+            use crate::solvers::mlp::headwind::{fit_damping, DampingFit};
+            let passed =
+                registry.resolve(crate::ir::TriggerHandle::Locus(*passed_twin), host_layer)?;
+            if cap.stage_provenance != passed.stage_provenance {
+                return Err(V2CompilerError::WireIntegrity(
+                    "failed and passing headwind twins must observe the same mounted precursor stages".into(),
+                ));
+            }
+            let native = geom
+                .downstream_mlps
+                .get(&group.host_mlp_layer)
+                .ok_or_else(|| {
+                    V2CompilerError::WireIntegrity(
+                        "DampHeadwind needs the native SwiGLU weights at its capture hook".into(),
+                    )
+                })?;
+            let fit = fit_damping(
+                native,
+                &cap.on_cursor_pre_mlp,
+                &passed.on_cursor_pre_mlp,
+                &cap.off_cursor_pre_mlp,
+                wrong_minus_right,
+                usize::from(*max_channels),
+                *epsilon_bg,
+            )?;
+            let (audit, brake) = match fit {
+                DampingFit::Native { replacement, audit }
+                    if group.mount_policy == portia_core::MountPolicy::PermanentStatic
+                        && group.inhibited_by.is_empty() =>
+                {
+                    native_replacement = Some(replacement);
+                    (audit, None)
+                }
+                DampingFit::Native { mut audit, .. } => {
+                    audit.native_projection = false;
+                    let direction = normalize_unit_vec(wrong_minus_right)
+                        .expect("validated by fit_damping")
+                        .into_iter()
+                        .map(|v| -v * audit.differential_push)
+                        .collect();
+                    (audit, Some(direction))
+                }
+                DampingFit::Conditional {
+                    counter_push,
+                    audit,
+                } => (audit, Some(counter_push)),
+            };
+            if let Some(brake) = brake {
+                // A conditional counter-brake uses a real spare pair above all statically allocated
+                // slots at this layer. Native projections consume zero widened slots.
+                slot_lo = all_wires
+                    .iter()
+                    .filter(|w| w.host_mlp_layer == group.host_mlp_layer)
+                    .map(|w| w.rel_slot_hi)
+                    .max()
+                    .unwrap_or(0);
+                if slot_lo + 2 > geom.widened_slot_capacity {
+                    return Err(V2CompilerError::SlotCapacityExhausted {
+                        layer: group.host_mlp_layer,
+                        bank: group.wire_bank_key.clone(),
+                        requested: slot_lo + 2,
+                        capacity: geom.widened_slot_capacity,
+                    });
+                }
+                neg_blocks.push(&passed.on_cursor_pre_mlp);
+                brake_solver = Some(crate::solvers::mlp::headwind::conditional_solver_config(
+                    &cap.solver_config,
+                    &cap.on_cursor_pre_mlp,
+                    &passed.on_cursor_pre_mlp,
+                )?);
+                let radius = (0..cap.pos_residuals.nrows())
+                    .map(|r| l2_norm(cap.pos_residuals.row(r)))
+                    .sum::<f64>()
+                    / cap.pos_residuals.nrows() as f64;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "missing positive residual radius for conditional brake".into(),
+                    ));
+                }
+                let angle = (l2_norm(&brake) / radius).atan().min(5.0_f64.to_radians());
+                counter = Some((
+                    normalize_unit_vec(&brake).ok_or_else(|| {
+                        V2CompilerError::WireIntegrity("degenerate conditional brake".into())
+                    })?,
+                    angle,
+                ));
+            }
+            headwind_audit = Some(audit);
+        }
+        _ => {}
+    }
+    let merged_off = match margin_controls {
+        Some(rows) => rows,
+        None => StateMatrix::vstack("coalesced_off_cursor", &neg_blocks)?.quantize_bf16(),
+    };
 
     let mut member_labels = Vec::with_capacity(group.member_wire_indices.len());
     let mut mode_grammar_entries = Vec::new();
@@ -169,6 +323,18 @@ pub(crate) fn compile_coalesced_group(
 
     for &w_idx in &group.member_wire_indices {
         let alloc = &all_wires[w_idx];
+        if alloc.wire.required_slot_span() == 0 || margin_assist.is_some() {
+            member_labels.push(alloc.label.clone());
+            if let Some(mg) = super::rule_worker::extract_mode_grammar_entry(&alloc.span) {
+                mode_grammar_entries.push(mg);
+            }
+            if let Some((dir, angle)) = &counter {
+                for (dst, v) in omega_raw.iter_mut().zip(dir) {
+                    *dst += v * angle;
+                }
+            }
+            continue;
+        }
         let ext = extract_leaf_generator(alloc, cap, registry, geom, bus_codebooks)?;
         member_labels.push(ext.leaf_label);
         if let Some(mg) = ext.mode_grammar_entry {
@@ -248,12 +414,16 @@ pub(crate) fn compile_coalesced_group(
             host_mlp_layer: group.host_mlp_layer,
             mode_grammar_entries,
             lens: None,
-            entry: None,
+            entry: margin_entry,
+            native_replacement,
+            headwind_audit,
+            pin_intent,
+            margin_assist,
             pos_checked: cap.on_cursor_pre_mlp.nrows(),
             neg_checked: merged_off.nrows(),
             min_pos_gate: f64::INFINITY,
             max_neg_gate: f64::NEG_INFINITY,
-            max_neg_leak_l2: 0.0,
+            max_neg_leak_l2: margin_release_l2,
             post_bf16_forbidden_leak_rad: 0.0,
             post_bf16_forbidden_leak_tan: 0.0,
             target_hat: vec![0.0; d],
@@ -281,9 +451,18 @@ pub(crate) fn compile_coalesced_group(
     let angle = ChordalAngleRad::try_new(coalesced_rad)?;
 
     let pair = compile_coupled_ternary_pair(
-        &group.group_label, group.rel_slot_lo, group.rel_slot_lo + 1, &cap.on_cursor_pre_mlp,
-        &cap.polarities, &cap.pos_residuals, &merged_off, &unit_omega, angle,
-        cap.q_preserve_gate.as_ref(), q_union.as_ref(), &cap.solver_config,
+        &group.group_label,
+        slot_lo,
+        slot_lo + 1,
+        &cap.on_cursor_pre_mlp,
+        &cap.polarities,
+        &cap.pos_residuals,
+        &merged_off,
+        &unit_omega,
+        angle,
+        cap.q_preserve_gate.as_ref(),
+        q_union.as_ref(),
+        brake_solver.as_ref().unwrap_or(&cap.solver_config),
     )?;
     let forb_ceiling = crate::wire::DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING
         * (d as f64 / 1024.0).sqrt().max(1.0);
@@ -342,7 +521,20 @@ pub(crate) fn compile_coalesced_group(
     let entry =
         WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
 
+    if let Some(audit) = headwind_audit.as_mut() {
+        audit.max_background_l2 = max_neg_leak_l2;
+        if !max_neg_leak_l2.is_finite() || max_neg_leak_l2 > audit.epsilon_bg {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "conditional DampHeadwind leakage {max_neg_leak_l2} exceeds {}",
+                audit.epsilon_bg
+            )));
+        }
+    }
     Ok(CompiledGroupArtifact {
+        native_replacement,
+        headwind_audit,
+        pin_intent,
+        margin_assist,
         group_name: group.group_label.clone(),
         member_labels,
         trigger: group.trigger,

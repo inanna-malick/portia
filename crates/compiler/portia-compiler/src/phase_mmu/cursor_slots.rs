@@ -324,6 +324,8 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         epistemic_bridges: Vec::new(),
         deltanet_controls: Vec::new(),
         reflex_clamps: Vec::new(),
+        headwind_audits: Vec::new(),
+        margin_assists: Vec::new(),
     };
 
     let manifest = WireCartridgeManifestJson {
@@ -335,6 +337,8 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         model_id: Some(cfg.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        pin_intents: Vec::new(),
+        native_slot_replacements: Vec::new(),
         placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots: 2,

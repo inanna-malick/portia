@@ -378,7 +378,13 @@ fn describe_tensor_edit(edit: &TensorEdit) -> &'static str {
     match edit {
         TensorEdit::AddDense2D { .. } => "add_dense_2d",
         TensorEdit::AddProjectedDense2D { .. } => "add_projected_dense_2d",
+        TensorEdit::ReplaceRows2D {
+            append: Some(_), ..
+        } => "replace_and_append_rows_2d",
         TensorEdit::ReplaceRows2D { .. } => "replace_rows_2d",
+        TensorEdit::ReplaceCols2D {
+            append: Some(_), ..
+        } => "replace_and_append_cols_2d",
         TensorEdit::ReplaceCols2D { .. } => "replace_cols_2d",
         TensorEdit::ReplaceMatrix2D { .. } => "replace_matrix_2d",
         TensorEdit::ReplaceVec1D { .. } => "replace_vec_1d",

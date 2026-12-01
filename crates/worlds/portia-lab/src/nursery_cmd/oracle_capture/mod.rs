@@ -1,6 +1,6 @@
 //! Genuine On-Policy Procedural Counterfactual Oracle Capture Harvester
 //! (`portia-lab nursery --oracle-capture-out <PATH>`) assembling the unimodal `OrientTrunk`
-//! (paired slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
+//! (paired slots, `four-degree orientation target`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
 //! strictly from `WorldPartition::CalibrationTrain`.
 
 pub use self::harvester::{validate_calibration_payload, ValidatedCalibrationPayload};
@@ -403,6 +403,9 @@ fn finalize_oracle_capture_harvest(
         isobar_bridge::shrink_captured_pairs(
             worker, setup, config, units, &harvester.evidence.candidates, &mut sibling_pairs,
         )?;
+    }
+    if let Some(path) = &config.stance_probe {
+        procedural::stance::collect(&mut harvester, setup, config, units, path)?;
     }
     let boundary_matrices = isobar_bridge::take_boundary_matrices(&mut sibling_pairs)?;
     let verified_observation_pairs = sibling_pairs.records.len();

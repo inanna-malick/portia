@@ -225,6 +225,59 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     pub(super) post_think: Option<CalibrationThinkingTrace>,
 }
 
+/// Identifies exactly one warranted router action on a fixed physical task and lineage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::nursery_cmd::oracle_capture) struct StanceCursor {
+    pub world: u32,
+    pub tree: String,
+    pub node: usize,
+    trajectory: String,
+    step: usize,
+    entry: CaptureEntry,
+    rule: EpistemicRuleTag,
+    expected: Mode,
+}
+
+impl OracleDecision {
+    pub(in crate::nursery_cmd::oracle_capture) fn stance_trial(
+        &self,
+        habit: portia_core::domain::epistemic::CognitiveHabit,
+    ) -> Option<(
+        StanceCursor,
+        portia_core::domain::epistemic::BoundaryGrade<portia_sql::SqlDecisionEvidence>,
+    )> {
+        let reading = self.epistemic.as_ref()?;
+        if !self.warranted
+            || self.variant != CalibrationTrajectoryVariant::CanonicalPrimary
+            || !reading.habits.contains(&habit)
+        {
+            return None;
+        }
+        let evidence = portia_sql::SqlDecisionEvidence {
+            rule: self.rule,
+            visibility: reading.coords.visibility,
+        };
+        let grade = if self.model_agrees? {
+            portia_core::domain::epistemic::BoundaryGrade::Pass(evidence)
+        } else {
+            portia_core::domain::epistemic::BoundaryGrade::Fail(evidence)
+        };
+        Some((
+            StanceCursor {
+                world: self.world_id,
+                tree: self.tree_id.clone(),
+                node: self.node_id,
+                trajectory: self.trajectory_id.clone(),
+                step: self.reference_step,
+                entry: self.entry,
+                rule: self.rule,
+                expected: self.expected_mode,
+            },
+            grade,
+        ))
+    }
+}
+
 /// An oracle-forced SQL follow-up, including its worker-acknowledged token and mount boundaries.
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct WarrantedSqlPayload {
