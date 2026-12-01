@@ -120,7 +120,7 @@ pub fn open_local_session_driver_with_policy(
 
 /// Open a [`LiveSqlSessionDriver`] directly under a validated [`SessionWritePolicy`] and canonical
 /// RPC wire database target, verifying that direct local SQLite file paths already exist on disk
-/// (matching `LiveSqlSessionDriver::open_target` so mistyped paths fail closed instead of silently
+/// (matching `LiveSqlSessionDriver::open` so mistyped paths fail closed instead of silently
 /// creating empty 0-table SQLite files).
 pub fn open_rpc_session_driver_with_policy(
     raw_db: &str,
@@ -154,7 +154,7 @@ pub fn open_rpc_session_driver_with_policy(
             }
         }
     }
-    LiveSqlSessionDriver::open_session_with_policy(&safe_db, isolate_copy, policy)
+    LiveSqlSessionDriver::open_connection(&safe_db, isolate_copy, policy)
         .map_err(|e| scrub_secret_from_error(e, raw_db))
 }
 

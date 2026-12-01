@@ -25,6 +25,7 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
@@ -133,6 +134,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(

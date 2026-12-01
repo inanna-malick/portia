@@ -74,8 +74,11 @@ fn write_confirm_reply_parses_approve_veto_revise_and_rejects_empty_inputs() {
 fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revise() {
     let setup = "CREATE TABLE accounts (account_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
                  INSERT INTO accounts VALUES (101, 500), (102, 900);";
-    let mut drv_confirm = LiveSqlSessionDriver::from_setup_sql(setup).unwrap();
-    let mut drv_yolo = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut drv_confirm = LiveSqlSessionDriver::from_setup_sql(
+        setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    let mut drv_yolo = LiveSqlSessionDriver::from_setup_sql(
         setup,
         portia_core::SessionWritePolicy::YoloWrites,
     )
@@ -205,7 +208,8 @@ fn conversational_ask_clarification_parses_and_formats_widget_envelopes() {
     // Outbound ParseOnceAtDoor: YieldTerminalAsk records AskUserReply::YieldedToUser,
     // emits TerminalOk {"status":"OK"}, and never reparses `obs.message` as a reply:
     let mut drv = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let yield_obs = drv.execute_turn(Mode::Ask, "Hello! How can I help?", |_| {

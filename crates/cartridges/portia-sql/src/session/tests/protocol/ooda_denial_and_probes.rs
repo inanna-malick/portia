@@ -33,7 +33,10 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
         )
         .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
 
     let probe_obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());
     assert!(probe_obs.ok);
@@ -93,7 +96,7 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
         .unwrap();
     assert_eq!(EpistemicDomainEnv::state_version(&driver), v_before_ext + 1);
     assert!(driver.sync_external_mutations());
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
     let stale_rows = driver.execute_turn(
         Mode::Result,
         r#"{"rows":[{"balance":500}],"summary":"Updated"}"#,
@@ -131,7 +134,8 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             body TEXT NOT NULL
          );
          INSERT INTO accounts VALUES (101, 'MATTERHORN-7', 500), (102, 'CHAMONIX-3', 900);
-         INSERT INTO notes VALUES (1, 'initial-note');"
+         INSERT INTO notes VALUES (1, 'initial-note');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -283,7 +287,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
 
 #[test]
 fn update_trigger_requires_verifying_both_observed_mutation_targets() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE primary_records (
             record_id INTEGER PRIMARY KEY,
             slug TEXT NOT NULL,
@@ -332,7 +336,7 @@ fn update_trigger_requires_verifying_both_observed_mutation_targets() {
             .get(&TableName::from("audit_events")),
         Some(&1)
     );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
     assert!(!driver
         .legal_modes()
         .unwrap()
@@ -350,11 +354,11 @@ fn update_trigger_requires_verifying_both_observed_mutation_targets() {
         verify_read.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
     assert!(!driver.execute_turn(Mode::Read, "SELECT event_id FROM audit_events;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE audit_events;", |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Read, "SELECT event_id FROM audit_events;", |_| unreachable!()).ok);
-    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver.task_epistemic_phase().commit.awaiting_verification());
     assert!(driver
         .legal_modes()
         .unwrap()
@@ -392,7 +396,7 @@ fn update_trigger_requires_verifying_both_observed_mutation_targets() {
             .get(&TableName::from("audit_events")),
         Some(&2)
     );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
 
     let audit_verify = driver.execute_turn(
         Mode::Read,
@@ -404,7 +408,7 @@ fn update_trigger_requires_verifying_both_observed_mutation_targets() {
         audit_verify.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
 
     let audit_repeat = driver.execute_turn(
         Mode::Read,
@@ -418,5 +422,5 @@ fn update_trigger_requires_verifying_both_observed_mutation_targets() {
     assert!(audit_repeat.repeated_read.is_some());
     let verify = driver.execute_turn(Mode::Read, "SELECT archived_at FROM primary_records WHERE record_id = 11;", |_| unreachable!());
     assert_eq!(verify.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
-    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver.task_epistemic_phase().commit.awaiting_verification());
 }

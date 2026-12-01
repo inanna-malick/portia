@@ -12,7 +12,10 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
 
-    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     assert!(!driver.is_yolo());
     assert_eq!(driver.write_confirm_state(), WriteConfirmState::Ready);
 
@@ -135,7 +138,10 @@ fn boyd_ooda_coroutine_loop_effects_and_write_confirm_trace_rendering() {
     let tmp_alpine = tempfile::NamedTempFile::new().unwrap();
     std::fs::copy(&alpine_db_path, tmp_alpine.path()).expect("copy alpine_levain.sqlite");
 
-    let mut driver = LiveSqlSessionDriver::open(tmp_alpine.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(tmp_alpine.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.begin_new_task();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE alpine_levain_campaigns;", |_| unreachable!()).ok);
 

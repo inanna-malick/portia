@@ -8,6 +8,7 @@ fn user_prompt_envelope_preserves_literal_tags_and_manifest_mode_grammars_resolv
     let mut kv = portia_runtime::WarmKvSessionState::default();
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 

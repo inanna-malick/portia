@@ -61,6 +61,7 @@ fn check_stateful_worker(with_tui: bool) {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT, credits INTEGER);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui = with_tui.then(|| {

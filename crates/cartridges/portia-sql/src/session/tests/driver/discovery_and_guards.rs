@@ -9,7 +9,8 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
         "CREATE TABLE workspace_accounts (account_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE api_rate_limits (limit_id INTEGER PRIMARY KEY, name TEXT NOT NULL, rpm INT NOT NULL);
          INSERT INTO workspace_accounts VALUES (101, 'CHAMONIX-RYE', 'ENTERPRISE'), (102, 'ZERMATT-STARTER', 'PRO');
-         INSERT INTO api_rate_limits VALUES (1, 'DEFAULT-TIER', 60);"
+         INSERT INTO api_rate_limits VALUES (1, 'DEFAULT-TIER', 60);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -90,7 +91,8 @@ fn writable_check_diagnostic_abstention_requires_data_observed_not_describe_alon
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE notes (id INTEGER PRIMARY KEY);
          CREATE TABLE limits (id INTEGER PRIMARY KEY, amount INTEGER CHECK (amount >= 0));
-         INSERT INTO limits VALUES (1, 10);"
+         INSERT INTO limits VALUES (1, 10);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -148,7 +150,8 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
             (1, 101, 300),
             (2, 101, 200),
             (3, 102, 400),
-            (4, 103, 100);"
+            (4, 103, 100);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -220,7 +223,10 @@ fn driver_executes_natural_language_abstain_and_multi_table_join_group_by_or_que
 #[test]
 fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
     let mut driver =
-        LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(id INTEGER PRIMARY KEY);")
+        LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        )
             .unwrap();
     let explicit = r#"{"rows":[],"summary":"Done."}"#;
     let cursor = "RETURN empty\nSummary: Done.";
@@ -266,7 +272,7 @@ fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
 
 #[test]
 fn first_read_aborted_after_commit_keeps_all_result_forms_sealed() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items(id INTEGER PRIMARY KEY);",
         portia_core::SessionWritePolicy::YoloWrites,
     )

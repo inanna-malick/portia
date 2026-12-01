@@ -16,7 +16,10 @@ fn three_xhard_axes_clarification_write_confirm_20table_25col_and_multihop_fk() 
     std::fs::copy(&src_db_path, tmp_xhard.path()).expect("copy xhard_orbital_20tables.sqlite");
     let db_path = tmp_xhard.path();
 
-    let mut driver = LiveSqlSessionDriver::open(db_path).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.begin_new_task();
 
     // Axis 1: Ambiguous multi-row read + conversational [MODE: ASK] clarification + out-of-context [MODE: WRITE] confirmation

@@ -153,6 +153,7 @@ fn session_cycle_keeps_commits_and_records_unexecuted_duplicate() {
     for (turns, expected_first, expected_repeat, expected_status) in scenarios {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE counters (id INTEGER PRIMARY KEY, value INT); CREATE TABLE notes (id INTEGER PRIMARY KEY); INSERT INTO counters VALUES (1, 0);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
         )
         .unwrap();
         let tokens: Vec<serde_json::Value> = turns

@@ -47,7 +47,10 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
         )
         .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let mut shadow = ShadowSqliteEpistemicModel::default();
 
     for (step_idx, op) in ops.iter().enumerate() {
@@ -130,7 +133,7 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             driver.task_data_observed(),
             shadow.task_reads_executed > 0 || shadow.task_write_executed
         );
-        prop_assert_eq!(driver.task_epistemic_phase().unverified_committed_write, !shadow.pending_task_targets.is_empty());
+        prop_assert_eq!(driver.task_epistemic_phase().commit.awaiting_verification(), !shadow.pending_task_targets.is_empty());
         prop_assert_eq!(driver.catalog_discovered(), shadow.catalog_discovered);
         prop_assert_eq!(&driver.probed_table_names(), &shadow.probed_tables);
     }

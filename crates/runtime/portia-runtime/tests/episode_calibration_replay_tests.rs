@@ -757,7 +757,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
     assert_eq!(turn_index, 2);
     assert_eq!(widget, AskWidgetKind::WriteSqlConfirm { sql: "UPDATE accounts SET balance = 800 WHERE id = 7;".into() });
     verify_single_pen_schedule(&completed_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).expect("single-pen schedule");
-    assert!(spans_so_far.iter().any(|s| matches!(
+    assert!(!spans_so_far.iter().any(|s| matches!(
         s.kind,
         EpisodeSpanKind::UserPromptSegment { segment: PrefillSegmentKind::Schema, .. }
     )));

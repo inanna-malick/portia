@@ -8,7 +8,8 @@ use portia_core::{Mode, WriteConfirmState};
 fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
-         CREATE TABLE hidden (id INTEGER PRIMARY KEY);"
+         CREATE TABLE hidden (id INTEGER PRIMARY KEY);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
@@ -70,8 +71,8 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
          CREATE TABLE notes(id INTEGER PRIMARY KEY);",
         )
         .unwrap();
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        file.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(file.path().into()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -95,7 +96,7 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
     let task = driver.task();
     assert!(task.executed_reads_for_version(old_version).contains(&read.to_string()));
     assert_eq!(task.rejected_writes_for_version(old_version).keys().map(String::as_str).collect::<Vec<_>>(), [miss]);
-    let phase = task.epistemic_phase_at_version(old_version, n_probed);
+    let phase = task.epistemic_phase_at_version(old_version, driver.write_ledger(), n_probed);
     assert!(phase.unchanged_repeat_read_exhausted && phase.epoch_relations_saturated);
 
     external
@@ -125,7 +126,7 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
         let task = driver.task();
         assert!(task.executed_reads_for_version(version).is_empty());
         assert!(task.rejected_writes_for_version(version).is_empty());
-        let phase = task.epistemic_phase_at_version(version, n_probed);
+        let phase = task.epistemic_phase_at_version(version, driver.write_ledger(), n_probed);
         assert!(!phase.unchanged_repeat_read_exhausted && !phase.epoch_relations_saturated);
     }
     let fresh = driver.execute_turn(Mode::Read, read, |_| unreachable!());
@@ -141,8 +142,8 @@ fn recovering_data_version_preserves_read_after_file_counter_detects_commit() {
     external
         .execute_raw_setup("PRAGMA journal_mode=DELETE; CREATE TABLE entries(id INTEGER);")
         .unwrap();
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        file.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(file.path().into()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -199,8 +200,8 @@ fn wal_commit_with_failed_probe_cannot_reuse_old_read() {
         SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_owned()), false)
             .unwrap();
     external.execute_raw_setup("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE entries(id INTEGER); INSERT INTO entries VALUES(1);").unwrap();
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        file.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(file.path().into()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -251,8 +252,8 @@ fn external_commit_during_approval_invalidates_cursor_even_for_zero_row_write() 
     external
         .execute_raw_setup("CREATE TABLE entries(id INTEGER); INSERT INTO entries VALUES(1);")
         .unwrap();
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        file.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(file.path().into()),
         portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
@@ -288,7 +289,7 @@ fn external_commit_during_approval_invalidates_cursor_even_for_zero_row_write() 
 
 #[test]
 fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries(id INTEGER PRIMARY KEY, value INT); INSERT INTO entries VALUES(1, 7);
          CREATE TABLE notes(id INTEGER PRIMARY KEY);",
         portia_core::SessionWritePolicy::YoloWrites,
@@ -377,7 +378,7 @@ fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover()
             .task()
             .rejected_writes_for_version(version)
             .is_empty());
-        let phase = driver.task().epistemic_phase_at_version(version, n_probed);
+        let phase = driver.task().epistemic_phase_at_version(version, driver.write_ledger(), n_probed);
         assert!(!phase.unchanged_repeat_read_exhausted && !phase.epoch_relations_saturated);
     }
 }
@@ -389,13 +390,19 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
     for in_memory in [true, false] {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut driver = if in_memory {
-            LiveSqlSessionDriver::from_setup_sql(seed_sql).unwrap()
+            LiveSqlSessionDriver::from_setup_sql(
+                seed_sql,
+                portia_core::SessionWritePolicy::ConfirmWrites,
+            ).unwrap()
         } else {
             SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(file.path().to_path_buf()), false)
                 .unwrap()
                 .execute_raw_setup(seed_sql)
                 .unwrap();
-            LiveSqlSessionDriver::open(file.path()).unwrap()
+            LiveSqlSessionDriver::open(
+                crate::DbTarget::SqliteFile(file.path().into()),
+                portia_core::SessionWritePolicy::ConfirmWrites,
+            ).unwrap()
         };
         assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!()).ok);
         for _ in 0..2 {
@@ -456,7 +463,8 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
          INSERT INTO counters VALUES (1, 0);
          CREATE TRIGGER count_updates AFTER UPDATE ON entries BEGIN
              UPDATE counters SET value = value + 1 WHERE id = 1;
-         END;"
+         END;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries, counters;", |_| unreachable!()).ok);
@@ -477,7 +485,8 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         "CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
          INSERT INTO tokens VALUES ('a', X'0001');
          CREATE TABLE auto_t (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT UNIQUE);
-         INSERT INTO auto_t (value) VALUES ('same');"
+         INSERT INTO auto_t (value) VALUES ('same');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(blob_drv.execute_turn(Mode::Probe, "DESCRIBE tokens, auto_t;", |_| unreachable!()).ok);
@@ -513,7 +522,8 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
          CREATE TABLE unrelated (id INTEGER PRIMARY KEY);
-         INSERT INTO entries VALUES (1, 10);"
+         INSERT INTO entries VALUES (1, 10);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries, unrelated;", |_| unreachable!()).ok);
@@ -572,10 +582,16 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
              INSERT INTO entries VALUES (1, 10);",
         )
         .unwrap();
-    let mut ro = LiveSqlSessionDriver::open_read_only(tmp.path()).unwrap();
+    let mut ro = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ReadOnly,
+    ).unwrap();
     assert!(ro.set_read_only(false).is_err());
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!()).ok);
     for sql in [
         "UPDATE entries SET missing = 1;",
@@ -603,7 +619,7 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
 #[test]
 fn fk_discovery_follows_the_failed_operation_and_cancel_preserves_retry_state() {
     use crate::{SessionWritePolicy, SqlWriteOp, WriteRejection};
-    let mut db = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut db = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE parent (id INTEGER PRIMARY KEY);
          CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
          CREATE TABLE leaf (id INTEGER PRIMARY KEY, child_id INTEGER REFERENCES child(id));

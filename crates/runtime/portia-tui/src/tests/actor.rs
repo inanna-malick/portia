@@ -139,8 +139,8 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open_with_policy(
-        &db_path,
+    let driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.clone()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -280,8 +280,8 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open_with_policy(
-        &db_path,
+    let driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.clone()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -386,7 +386,10 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path).unwrap();
+    let driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),
@@ -493,8 +496,8 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open_with_policy(
-        &db_path,
+    let driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.clone()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -655,7 +658,10 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path).unwrap();
+    let driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let initial_schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),
@@ -783,8 +789,8 @@ for line in sys.stdin:
 "#
     ));
 
-    let driver = LiveSqlSessionDriver::open_with_policy(
-        &db_path,
+    let driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(db_path.clone()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -898,7 +904,7 @@ for line in sys.stdin:
         let worker = spawn_python_mock_worker(&format!(
             "fail_before_probe = {fail_before_probe}\n{worker_script}"
         ));
-        let driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
              INSERT INTO items VALUES (1, 'seed');",
             portia_core::SessionWritePolicy::YoloWrites,

@@ -17,7 +17,7 @@ pub(in crate::cli_commands) const MISSING_TUI_FEATURE_MSG: &str =
 
 pub fn inspect_subcommand(db: &str) -> Result<()> {
     let target = portia_sql::DbTarget::parse(db).map_err(|e| scrub_db_url_error(e, db))?;
-    let driver = LiveSqlSessionDriver::open_target_with_policy(
+    let driver = LiveSqlSessionDriver::open(
         target,
         portia_core::SessionWritePolicy::ReadOnly,
     )
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn run_tui_interrupted_after_committed_write_preserves_unverified_tables_and_emits_warning() {
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
              INSERT INTO orders VALUES (1, 'pending');",
             SessionWritePolicy::YoloWrites,
@@ -288,7 +288,10 @@ mod tests {
     #[test]
     fn run_tui_external_sqlite_writer_during_failed_read_reports_zero_committed_writes() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+        let mut driver = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver
             .execute_raw_setup(
                 "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
@@ -322,7 +325,10 @@ mod tests {
         assert!(res.is_err());
 
         // Concurrent external connection commits an INSERT before outcome reconciliation:
-        let ext = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+        let ext = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         ext.backend()
             .execute_raw_setup("INSERT INTO orders VALUES (2, 'external');")
             .unwrap();

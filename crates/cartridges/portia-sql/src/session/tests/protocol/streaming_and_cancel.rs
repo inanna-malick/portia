@@ -11,6 +11,7 @@ fn interrupt_at_write_precommit_rolls_back_the_update() {
     let external = Arc::new(AtomicBool::new(false));
     let driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE seeds(id INTEGER PRIMARY KEY); INSERT INTO seeds VALUES (1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap().with_cancel_flag(Some(external.clone()));
     let view = driver.operation_cancellation();
     let cancel = InterruptOnSecondPoll::new(&view, driver.interrupt_handle());
@@ -29,6 +30,7 @@ fn rejected_read_clears_the_prior_limit_unless_cancelled() {
     use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1), (2);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap().with_execution_budget(SqlExecutionBudget { max_materialized_rows: 1, ..Default::default() });
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
     let read = driver.execute_turn(Mode::Read, "SELECT id FROM items ORDER BY id;", |_| unreachable!());
@@ -47,7 +49,7 @@ fn rejected_read_clears_the_prior_limit_unless_cancelled() {
 fn revised_write_and_rejected_read_consume_only_their_own_interrupt() {
     use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
     let external = Arc::new(AtomicBool::new(false));
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE seeds(id INTEGER PRIMARY KEY); INSERT INTO seeds VALUES (1);",
         portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap().with_cancel_flag(Some(Arc::clone(&external)));
@@ -72,7 +74,7 @@ fn revised_write_and_rejected_read_consume_only_their_own_interrupt() {
 fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
     use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
          INSERT INTO seeds VALUES (1, 'alpha');",
         portia_core::SessionWritePolicy::YoloWrites,
@@ -203,7 +205,7 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE parents (id INTEGER PRIMARY KEY);
          CREATE TABLE children (
              id INTEGER PRIMARY KEY,

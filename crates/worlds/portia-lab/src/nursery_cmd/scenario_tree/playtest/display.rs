@@ -170,7 +170,10 @@ mod tests {
              INSERT INTO samples SELECT i, '{}' FROM series;",
             "東京".repeat(300)
         );
-        let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
+            &setup,
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         assert!(super::super::copy_last_read(&driver, "No read yet.").is_err());
         driver.mark_all_tables_probed().unwrap();
         let query = "SELECT item AS duplicate, note AS duplicate FROM samples ORDER BY item;";
@@ -201,7 +204,10 @@ mod tests {
         external.execute_raw_setup(
             "CREATE TABLE samples (id INTEGER PRIMARY KEY); INSERT INTO samples VALUES (1);",
         ).unwrap();
-        let mut driver = LiveSqlSessionDriver::open(db.path()).unwrap();
+        let mut driver = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(db.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         let query = "SELECT id FROM samples WHERE id=2;";
         assert!(driver.execute_turn(Mode::Read, query, |_| unreachable!()).ok);

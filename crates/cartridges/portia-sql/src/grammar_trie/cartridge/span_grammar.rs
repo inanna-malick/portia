@@ -106,7 +106,7 @@ pub fn compile_epistemic_span_grammar(
                         "operator Veto is latched for the current task"
                     } else if cart.mutability.is_read_only() {
                         "the session is read-only"
-                    } else if cart.phase.unverified_committed_write {
+                    } else if cart.phase.commit.awaiting_verification() {
                         "a committed write is awaiting verification via Mode::Read"
                     } else if cart.has_unprobed_rollback_seal() {
                         if cart.probe_available() {
@@ -181,7 +181,7 @@ pub fn compile_epistemic_span_grammar(
             if !cart.abstain_legal() {
                 bail!(
                     "Mode::Abstain is sealed: {}",
-                    if cart.phase.has_committed_write && !cart.probed_schemas().is_empty() {
+                    if cart.phase.commit.has_commit() && !cart.probed_schemas().is_empty() {
                         "a write has already committed in the current task (report outcome via Mode::Result)"
                     } else if cart.has_unprobed_fk_insert_rollback_seal() {
                         "an INSERT rolled back while an outgoing FK references an unprobed table; DESCRIBE the related table first"
