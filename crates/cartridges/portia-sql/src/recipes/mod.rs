@@ -25,11 +25,11 @@ mod adapter_tests;
 mod export;
 mod starter_tokens;
 use portia_sql_types::EpistemicRuleTag;
-pub use starter_tokens::verify_sql_plan_tokenizer;
+pub use starter_tokens::{load_sql_tokenizer, verify_sql_plan_tokenizer, SqlRecipeTokens};
 pub use adapter::SqlPlanDomain;
 pub use export::{
-    emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture,
-    sql_circuit_plan_from_capture_json, validate_sql_plan, SqlPlanSource,
+    check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture,
+    sql_circuit_plan_from_capture_json, validate_sql_plan, SqlPlanSource, SqlRecipeSnapshot,
 };
 
 use portia_compiler::error::V2CompilerError;
@@ -274,9 +274,7 @@ pub struct SentencePeriodDiodePlan {
 /// Single-token contrast at a specified position within a captured span.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResultArrayOpenDiodeSpec {
-    #[serde(default = "legacy_fork_token_offset")]
     pub fork_token_offset: usize,
-    #[serde(default = "legacy_min_span_tokens")]
     pub min_span_tokens: usize,
     pub promote_token_id: TokenId,
     pub suppress_token_ids: Vec<TokenId>,
@@ -284,18 +282,18 @@ pub struct ResultArrayOpenDiodeSpec {
     pub base_amp: f64,
 }
 
-fn legacy_fork_token_offset() -> usize { 2 }
-fn legacy_min_span_tokens() -> usize { 7 }
 
 /// `ModePayload:*` span closer, `Result` non-empty array commitment, `R4 ⊥ R10` read-only `Plan:` step-0, and DML opener diode specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PayloadSpanDiodePlan {
     pub include_closers: bool,
+    pub close_token_id: TokenId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_openers: Vec<TokenId>,
     pub base_payload_beta: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_array_open_diode: Option<ResultArrayOpenDiodeSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub readonly_plan_step0_diode: Option<ResultArrayOpenDiodeSpec>,
+
 }
 
 /// Per-[`ModelScaleTier`] overlay applied cleanly onto the shared epistemic core.
@@ -315,13 +313,13 @@ const fn default_true_flag() -> bool {
     true
 }
 
-fn plan_abstain_refusal_step0_ledge() -> StepZeroInductionLedgeSpec {
+fn plan_abstain_refusal_step0_ledge(tokens: &SqlRecipeTokens) -> StepZeroInductionLedgeSpec {
     StepZeroInductionLedgeSpec {
         name: "plan_abstain_refusal_step0".to_string(),
         bank: NonBaseCartridgeBank::ModePlan(Mode::Abstain),
         preceding_bank: CartridgeBank::OrientTrunk,
-        promote_token_id: starter_tokens::PLAN_ABSTAIN.promote.id,
-        suppress_token_ids: starter_tokens::PLAN_ABSTAIN.suppress_ids(),
+        promote_token_id: tokens.plan_abstain.promote,
+        suppress_token_ids: tokens.plan_abstain.suppress.clone(),
         suppress_weight: 0.90,
         base_amp: 2.65,
     }
@@ -330,7 +328,7 @@ fn plan_abstain_refusal_step0_ledge() -> StepZeroInductionLedgeSpec {
 impl ScaleTierOverlay {
     /// Canonical graduated intervention profile for `tier`.
     #[must_use]
-    pub fn for_tier(tier: ModelScaleTier) -> Self {
+    pub fn for_tier(tier: ModelScaleTier, tokens: &SqlRecipeTokens) -> Self {
         match tier {
             ModelScaleTier::Sub1B => Self {
                 tier,
@@ -350,7 +348,7 @@ impl ScaleTierOverlay {
                     bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
                     base_amp: 2.15,
                 }],
-                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
+                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge(tokens)],
                 enable_readonly_plan_step0_diode: true,
             },
             ModelScaleTier::Mid2B => Self {
@@ -371,7 +369,7 @@ impl ScaleTierOverlay {
                     bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
                     base_amp: 1.70,
                 }],
-                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
+                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge(tokens)],
                 enable_readonly_plan_step0_diode: true,
             },
             ModelScaleTier::Mid4B => Self {
@@ -419,25 +417,67 @@ pub fn resolve_recipe_wire_style(model_family: Option<&str>) -> portia_core::Qwe
     portia_core::QwenTurnWireStyle::PreThinkWithPlan
 }
 
-const fn is_pre_think_wire_style(style: &portia_core::QwenTurnWireStyle) -> bool {
-    !style.is_post_think()
+/// Circuit obligations that require a generated Plan span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanSpanRecipe {
+    pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    pub sentence_period_diode: SentencePeriodDiodePlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readonly_plan_step0_diode: Option<ResultArrayOpenDiodeSpec>,
+}
+
+/// The direct wire has no generated Plan cursor on which to seat an obligation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TurnFramingRecipe {
+    PreThinkWithPlan(PlanSpanRecipe),
+    PostThinkDirect {},
+}
+
+impl TurnFramingRecipe {
+    pub fn plan(&self) -> Option<&PlanSpanRecipe> {
+        match self {
+            Self::PreThinkWithPlan(plan) => Some(plan),
+            Self::PostThinkDirect {} => None,
+        }
+    }
 }
 
 /// Complete Rust-lowered circuit program & solver contract (`SharedEpistemicCore + ScaleTierOverlay`),
 /// validated through `circuit.capture_plan()` and serialized compactly (`< 32 KB` JSON, omitting the
 /// dense `unit_axis` `Circuit` tree on the wire and reconstructing + re-verifying it on deserialize).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SqlRelayLayers {
+    pub next_gqa: Option<usize>,
+    pub next_deltanet: Option<usize>,
+}
+
+impl SqlRelayLayers {
+    fn target(layer: Option<usize>, kind: &str) -> Result<LayerIndex, V2CompilerError> {
+        layer.map(LayerIndex::new).ok_or_else(|| V2CompilerError::InvalidConfig {
+            context: "SQL relay layers",
+            reason: format!("missing {kind} target for enabled SQL organ. Recompile this plan with its checkpoint topology."),
+        })
+    }
+    fn gqa(self) -> Result<LayerIndex, V2CompilerError> { Self::target(self.next_gqa, "GQA") }
+    fn deltanet(self) -> Result<LayerIndex, V2CompilerError> { Self::target(self.next_deltanet, "DeltaNet") }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "LoweredSqlCircuitPlanWire")]
 pub struct LoweredSqlCircuitPlan {
     pub schema_version: String,
-    #[serde(default, skip_serializing_if = "is_pre_think_wire_style")]
-    pub wire_style: portia_core::QwenTurnWireStyle,
+    pub turn_framing: TurnFramingRecipe,
     pub scale_tier: ModelScaleTier,
     pub harvest_targets: HarvestTargets,
     pub d_model: usize,
     pub width_scale: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_layers: Option<SqlRelayLayers>,
     pub target_layer: usize,
     pub causal_stage_count: usize,
     #[serde(skip_serializing)]
@@ -450,25 +490,24 @@ pub struct LoweredSqlCircuitPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relational_epistemic_bridge: Option<RelationalEpistemicBridgePlan>,
     pub orient_router: ModeWideRouterPlan,
-    pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
-    pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
-    pub sentence_period_diode: SentencePeriodDiodePlan,
     pub payload_diodes: PayloadSpanDiodePlan,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoweredSqlCircuitPlanWire {
     schema_version: String,
-    #[serde(default)]
-    wire_style: portia_core::QwenTurnWireStyle,
+    turn_framing: TurnFramingRecipe,
     scale_tier: ModelScaleTier,
     harvest_targets: HarvestTargets,
     d_model: usize,
     width_scale: f64,
     #[serde(default)]
     aux_layer: Option<usize>,
+    #[serde(default)]
+    relay_layers: Option<SqlRelayLayers>,
     target_layer: usize,
     causal_stage_count: usize,
     ribbon_bridge: DarkRibbonBridgePlan,
@@ -479,11 +518,8 @@ struct LoweredSqlCircuitPlanWire {
     #[serde(default)]
     relational_epistemic_bridge: Option<RelationalEpistemicBridgePlan>,
     orient_router: ModeWideRouterPlan,
-    step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     #[serde(default)]
     shared_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
-    step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
-    sentence_period_diode: SentencePeriodDiodePlan,
     payload_diodes: PayloadSpanDiodePlan,
 }
 
@@ -507,22 +543,26 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
                 .entry(EyelidDisposition::KeepOpen)
                 .or_default();
         }
-        let mut all_ledges = wire.shared_induction_ledges.clone();
-        all_ledges.extend(wire.step_zero_induction_ledges.iter().cloned());
+        let relay_layers = wire.relay_layers.unwrap_or(SqlRelayLayers { next_gqa: None, next_deltanet: None });
+        if wire.payload_diodes.write_openers.len() != 3 {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "SQL payload_write_opener",
+                reason: "SQL write routing requires three measured DML readouts. Recompile this plan with its checkpoint tokenizer.".into(),
+            });
+        }
         let (circuit, stage_count) = build_sql_scale_circuit(
             wire.scale_tier,
-            wire.wire_style,
+            &wire.turn_framing,
             wire.d_model,
             wire.aux_layer,
             wire.target_layer,
             &wire.orient_router.margin_assists,
+            relay_layers,
             &wire.ribbon_bridge,
             wire.gqa_habit_unblend.as_ref(),
             wire.deltanet_observation.as_ref(),
             wire.relational_epistemic_bridge.as_ref(),
-            &wire.step_zero_obligation_diodes,
-            &all_ledges,
-            &wire.sentence_period_diode,
+            &wire.shared_induction_ledges,
             &wire.payload_diodes,
         )?;
         if wire.causal_stage_count != stage_count {
@@ -536,12 +576,13 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
         }
         Ok(Self {
             schema_version: wire.schema_version,
-            wire_style: wire.wire_style,
+            turn_framing: wire.turn_framing,
             scale_tier: wire.scale_tier,
             harvest_targets: wire.harvest_targets,
             d_model: wire.d_model,
             width_scale: wire.width_scale,
             aux_layer: wire.aux_layer,
+            relay_layers: wire.relay_layers,
             target_layer: wire.target_layer,
             causal_stage_count: stage_count,
             circuit,
@@ -550,10 +591,7 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             deltanet_observation: wire.deltanet_observation,
             relational_epistemic_bridge: wire.relational_epistemic_bridge,
             orient_router: wire.orient_router,
-            step_zero_obligation_diodes: wire.step_zero_obligation_diodes,
             shared_induction_ledges: wire.shared_induction_ledges,
-            step_zero_induction_ledges: wire.step_zero_induction_ledges,
-            sentence_period_diode: wire.sentence_period_diode,
             payload_diodes: wire.payload_diodes,
         })
     }
@@ -565,8 +603,8 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan, elaborate_sql_scale_circuit_plan_with_wire_style,
-    shared_abstain_induction_ledges, shared_payload_span_diode_plan,
+    elaborate_sql_scale_circuit_plan,
+    shared_payload_span_diode_plan,
 };
 #[cfg(test)]
 mod tests;

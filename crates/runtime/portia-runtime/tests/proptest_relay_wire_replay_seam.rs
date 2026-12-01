@@ -325,12 +325,12 @@ proptest! {
                 &mut cal_worker,
                 1,
                 &history,
-                Mode::Result,
+                common::calibration_header(Mode::Result),
                 CalibrationPlanMode::TeacherForced {
                     plan_line: "Finish.".to_string(),
                     plan_tokens: vec![(3001, " Finish.".to_string()), (TOKEN_NEWLINE, "\n".to_string())],
                 },
-                ForcedPayloadSpec::PreTokenized {
+                ForcedPayloadSpec {
                     body_tokens: vec![(7001, r#"{"rows":[],"summary":"Done."}"#.to_string())],
                     close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".to_string()), (8001, "</result>".to_string())],
                 },

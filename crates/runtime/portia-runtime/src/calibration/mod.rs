@@ -11,7 +11,7 @@ mod types;
 pub use plan::plan_ended_complete_sentence;
 pub use prefix_cache::{CalibrationPrefixSlotCache, MAX_CALIBRATION_PREFIX_SLOTS};
 pub use types::{
-    canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
+    CalibrationTurnTokens, classify_payload_capture_boundaries,
     validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
     CalibrationPlanMode, CalibrationThinkingTrace, CalibrationThoughtEmission, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
     CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
@@ -24,15 +24,24 @@ use crate::wire::{
 };
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
-use portia_core::bpe::{QwenThinkingTokens, TOKEN_CLOSE_BRACKET};
+use portia_core::bpe::QwenThinkingTokens;
 use portia_core::relay::{
     GenerateRawTokensRequest, QwenTurnWireStyle, RelayPhase, POST_MODE_FRAMING, POST_THINK_MODE_OPEN_FRAMING,
     POST_THINK_TURN_OPEN_PREFILL, TURN_CLOSE_SUFFIX, TURN_OPEN_PREFILL,
 };
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode, NormalizedWireChunk,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk,
     PenOwner,
 };
+
+fn verify_consumed_id(id: u32, acknowledged: &[u32]) -> Result<()> {
+    if acknowledged != [id] {
+        return Err(WorkerFatalError::ProtocolMismatch(format!(
+            "calibration worker acknowledged {acknowledged:?} for forced token {id}"
+        )).into());
+    }
+    Ok(())
+}
 
 fn recorded_prefill_ids(ids: Vec<u32>) -> Result<Vec<u32>> {
     if ids.is_empty() {
@@ -47,7 +56,7 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
     worker: &mut W,
     turn_index: usize,
     history: &[CalibrationHistoryEntry],
-    oracle_mode: Mode,
+    mode_header: CalibrationTurnTokens,
     plan_mode: CalibrationPlanMode,
     forced_payload: ForcedPayloadSpec,
     capture: &CaptureRequest,
@@ -57,7 +66,7 @@ pub fn drive_teacher_forced_or_on_policy_capture_turn<W: WorkerTransport + ?Size
         None,
         turn_index,
         history,
-        oracle_mode,
+        mode_header,
         plan_mode,
         forced_payload,
         capture,
@@ -74,11 +83,12 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     prefix_cache: Option<&mut CalibrationPrefixSlotCache>,
     turn_index: usize,
     history: &[CalibrationHistoryEntry],
-    oracle_mode: Mode,
+    mode_header: CalibrationTurnTokens,
     plan_mode: CalibrationPlanMode,
     forced_payload: ForcedPayloadSpec,
     capture: &CaptureRequest,
 ) -> Result<CalibrationTurnCapture> {
+    let oracle_mode = mode_header.mode;
     let policy = worker.bank_resolution_policy();
     let wire_style = worker.provenance().qwen_turn_wire_style();
     let history_spans = history::prefill_history(worker, prefix_cache, history, wire_style)?;
@@ -90,7 +100,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
             turn_index,
             &prefix_wire,
             history_spans,
-            oracle_mode,
+            mode_header,
             plan_mode,
             forced_payload,
             capture,
@@ -110,15 +120,14 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let mut span0_tids = recorded_prefill_ids(open_out.token_ids)?;
 
     // 2. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk`!
-    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode, worker.provenance().protocol_family().as_ref());
-    debug_assert_eq!(mode_header.last().map(|&(t, _)| t), Some(TOKEN_CLOSE_BRACKET));
-    let mut router_background = Vec::with_capacity(mode_header.len());
-    for (tid, piece) in mode_header {
+    let mut router_background = Vec::with_capacity(mode_header.tokens.len());
+    for (tid, piece) in mode_header.tokens {
         let out = worker.consume_token(orient_res, PenOwner::RouterPen, tid, capture)?;
+        verify_consumed_id(tid, &out.token_ids)?;
         span0_tids.push(tid);
         router_background.push(RouterBackgroundStep {
             token_id: tid,
-            token_piece: piece.to_string(),
+            token_piece: piece,
             captured_layers: out.captured_layers,
         });
     }
@@ -138,6 +147,7 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         worker,
         oracle_mode,
         plan_res,
+        mode_header.newline_id,
         plan_mode,
         capture,
         plan_open.captured_layers,
@@ -174,7 +184,6 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
         worker,
         oracle_mode,
-        payload_res,
         forced_payload,
         capture,
         &mut prev_layers,
@@ -270,12 +279,13 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     turn_index: usize,
     prefix_wire: &str,
     history_spans: Vec<EpisodeWireSpan>,
-    oracle_mode: Mode,
+    mode_header: CalibrationTurnTokens,
     plan_mode: CalibrationPlanMode,
     forced_payload: ForcedPayloadSpec,
     capture: &CaptureRequest,
     policy: &portia_core::relay::BankResolutionPolicy,
 ) -> Result<CalibrationTurnCapture> {
+    let oracle_mode = mode_header.mode;
     let base_res = policy.resolve(CartridgeBank::Base);
     let mut span0_tids = Vec::new();
     let mut model_emission = None;
@@ -301,18 +311,14 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let mut span1_tids = recorded_prefill_ids(mode_open_out.token_ids)?;
 
     // 4. Consume `<space><MODE>]` INCLUDING closing `]` (`tid = 60`) under `OrientTrunk` WITH `capture`!
-    let mode_header = canonical_mode_header_tokens_with_pieces(oracle_mode, worker.provenance().protocol_family().as_ref());
-    debug_assert_eq!(
-        mode_header.last().map(|&(t, _)| t),
-        Some(TOKEN_CLOSE_BRACKET)
-    );
-    let mut router_background = Vec::with_capacity(mode_header.len());
-    for (tid, piece) in mode_header {
+    let mut router_background = Vec::with_capacity(mode_header.tokens.len());
+    for (tid, piece) in mode_header.tokens {
         let out = worker.consume_token(orient_res, PenOwner::RouterPen, tid, capture)?;
+        verify_consumed_id(tid, &out.token_ids)?;
         span1_tids.push(tid);
         router_background.push(RouterBackgroundStep {
             token_id: tid,
-            token_piece: piece.to_string(),
+            token_piece: piece,
             captured_layers: out.captured_layers,
         });
     }
@@ -335,7 +341,6 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
         worker,
         oracle_mode,
-        payload_res,
         forced_payload,
         capture,
         &mut prev_layers,

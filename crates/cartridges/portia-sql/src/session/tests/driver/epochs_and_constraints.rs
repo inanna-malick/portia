@@ -51,11 +51,11 @@ fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
 fn blank_rejected_write_at_another_version_does_not_mutate_the_window() {
     let mut task = TaskEpistemicState::default();
     let sql = "UPDATE entries SET value = 1";
-    task.record_rejected_write(7, sql);
+    task.record_rejected_write(7, sql, crate::WriteRejection::Statement);
     let before = task.clone();
-    task.record_rejected_write(8, " \t\n");
+    task.record_rejected_write(8, " \t\n", crate::WriteRejection::Statement);
     assert_eq!(task, before);
-    assert_eq!(task.rejected_writes_for_version(7), [sql]);
+    assert_eq!(task.rejected_writes_for_version(7).keys().map(String::as_str).collect::<Vec<_>>(), [sql]);
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn external_sync_discards_all_epoch_observations_before_the_next_turn() {
     let n_probed = driver.probed_table_names().len();
     let task = driver.task();
     assert!(task.executed_reads_for_version(old_version).contains(&read.to_string()));
-    assert_eq!(task.rejected_writes_for_version(old_version), [miss]);
+    assert_eq!(task.rejected_writes_for_version(old_version).keys().map(String::as_str).collect::<Vec<_>>(), [miss]);
     let phase = task.epistemic_phase_at_version(old_version, n_probed);
     assert!(phase.unchanged_repeat_read_exhausted && phase.epoch_relations_saturated);
 
@@ -311,7 +311,7 @@ fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover()
     }
     let epoch = driver.db_version();
     assert!(driver.task_epistemic_phase().epoch_relations_saturated);
-    assert_eq!(driver.task().rejected_writes_for_version(epoch), [miss]);
+    assert_eq!(driver.task().rejected_writes_for_version(epoch).keys().map(String::as_str).collect::<Vec<_>>(), [miss]);
 
     assert!(
         driver
@@ -356,7 +356,7 @@ fn observation_window_distinguishes_new_probes_same_epoch_commits_and_rollover()
             .task_epistemic_phase()
             .unchanged_repeat_read_exhausted
     );
-    assert_eq!(driver.task().rejected_writes_for_version(epoch), [miss]);
+    assert_eq!(driver.task().rejected_writes_for_version(epoch).keys().map(String::as_str).collect::<Vec<_>>(), [miss]);
 
     for idx in 1..=6 {
         let q = format!("SELECT * FROM entries WHERE id = {idx};");
@@ -598,4 +598,40 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
         snap_invalid["entries"][0].get("value"),
         Some(&crate::SqlScalar::Int(10))
     );
+}
+
+#[test]
+fn fk_discovery_follows_the_failed_operation_and_cancel_preserves_retry_state() {
+    use crate::{SessionWritePolicy, SqlWriteOp, WriteRejection};
+    let mut db = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+         CREATE TABLE leaf (id INTEGER PRIMARY KEY, child_id INTEGER REFERENCES child(id));
+         INSERT INTO parent VALUES (1); INSERT INTO child VALUES (2, 1); INSERT INTO leaf VALUES (3, 2);",
+        SessionWritePolicy::YoloWrites,
+    ).unwrap();
+    assert!(db.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(db.execute_turn(Mode::Probe, "DESCRIBE child;", |_| unreachable!()).ok);
+    assert!(db.execute_turn(Mode::Read, "SELECT id FROM child;", |_| unreachable!()).ok);
+    let update = "UPDATE child SET parent_id=999 WHERE id=2;";
+    assert!(!db.execute_turn(Mode::Write, update, |_| unreachable!()).ok);
+    assert!(matches!(db.task().rejected_writes_for_version(db.db_version()).get(update),
+        Some(WriteRejection::ForeignKey { op: SqlWriteOp::Update, .. })));
+    assert!(!db.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(db.execute_turn(Mode::Probe, "DESCRIBE parent;", |_| unreachable!()).ok);
+    assert!(!db.execute_turn(Mode::Write, update, |_| unreachable!()).ok);
+    assert!(db.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "unprobed incoming leaf does not prevent correcting an outgoing key");
+    db.begin_new_task();
+    assert!(db.execute_turn(Mode::Read, "SELECT id FROM child;", |_| unreachable!()).ok);
+    let del = "DELETE FROM child WHERE id=2;";
+    assert!(!db.execute_turn(Mode::Write, del, |_| unreachable!()).ok);
+    assert!(!db.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "the actual FK failure points to an unprobed child of the deletion target");
+    assert!(db.execute_turn(Mode::Probe, "DESCRIBE leaf;", |_| unreachable!()).ok);
+    let task = db.task().clone();
+    db.interrupt_handle().interrupt();
+    let cancelled = db.execute_turn(Mode::Write, del, |_| unreachable!());
+    assert!(!cancelled.ok && cancelled.error.as_deref().is_some_and(|e| e.contains("SQLITE_INTERRUPT")));
+    assert_eq!(&task, db.task());
 }

@@ -450,10 +450,10 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
     }
 }
 
-pub fn shared_sentence_period_diode_plan() -> SentencePeriodDiodePlan {
+pub fn shared_sentence_period_diode_plan(tokens: &SqlRecipeTokens) -> SentencePeriodDiodePlan {
     SentencePeriodDiodePlan {
-        promote_token_id: starter_tokens::NEWLINES[0].id,
-        newline_family_token_ids: starter_tokens::NEWLINES.map(|p| p.id).to_vec(),
+        promote_token_id: tokens.newlines[0],
+        newline_family_token_ids: tokens.newlines.to_vec(),
         manager_subtract_scale: 0.92,
         base_amp: 3.40,
     }

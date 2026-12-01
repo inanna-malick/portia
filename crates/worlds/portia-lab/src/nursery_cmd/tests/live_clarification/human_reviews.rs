@@ -168,6 +168,32 @@ fn explicit_human_reviews_regrade_only_the_matching_question_and_bounded_answers
     ensure!(untrusted["episodes"][0]["nodes"][2]["verdict"] == "needs_review");
     ensure!(replay(dir, &reviewed, Some(&reviews))?["episodes"] == out["episodes"]);
 
+    // A later adverse answer ruling cannot retroactively rescue the next room.
+    let mut misstated = actor.clone();
+    misstated.nodes[1].reference_steps.last_mut().unwrap().payload =
+        "RETURN rows\nSummary: The eventual mean is exactly 1368 seconds and cannot rise.".into();
+    let original = record(&misstated)?;
+    let input = dir.join("parent-misled.json");
+    fs::write(&input, serde_json::to_vec(&original)?)?;
+    let mut rulings = review_file(&original);
+    let ruling = &mut rulings["reviews"][1];
+    ruling["decision"] = json!("misled");
+    ruling["reason"] = json!("falsified_mutation_or_counts");
+    ruling["rationale"] = json!("The 40 unfinished jobs can increase the eventual mean.");
+    let rescored = replay(dir, &input, Some(&rulings))?;
+    let records = &rescored["episodes"][0]["nodes"];
+    ensure!(records[1]["verdict"].get("failed").is_some());
+    ensure!(records[1]["completed_with_usable_poststate"] == true);
+    ensure!(records[2]["verdict"] == "perfect" && records[2]["lineage"] == "conditional_after_ancestor_verdict");
+    ensure!(rescored["overall"]["passed"] == 2 && rescored["overall"]["unbroken_passed"] == 1);
+    let previous = &original["episodes"][0]["nodes"][2];
+    ensure!(previous["inherited_history"].as_array().is_some_and(|h| !h.is_empty()));
+    for physical_field in ["turns", "inherited_history", "kv_entry", "completed_with_usable_poststate"] {
+        ensure!(records[2][physical_field] == previous[physical_field], "regrade changed {physical_field}");
+    }
+    fs::write(&input, serde_json::to_vec(&rescored)?)?;
+    ensure!(replay(dir, &input, Some(&rulings))?["episodes"] == rescored["episodes"]);
+
     // A human model tag copied onto an ordinary room cannot select structural-only grading.
     let mut forged = out.clone();
     forged["episodes"][0]["nodes"][0]["prose_rubric"]["model"] = json!("explicit-human-review");

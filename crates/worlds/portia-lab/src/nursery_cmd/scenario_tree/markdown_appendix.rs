@@ -180,10 +180,7 @@ impl ProceduralTreeSweepReport {
     /// Render a self-contained GitHub-Flavored Markdown data appendix directly from this sweep report.
     #[must_use]
     pub fn render_markdown_appendix(&self) -> String {
-        let mut unbroken_cnt = 0usize;
-        let mut live_after_rescue_cnt = 0usize;
-        let mut rescued_here_cnt = 0usize;
-        let mut conditional_cnt = 0usize;
+        let mut lineage_counts = BTreeMap::new();
         // Older v3 reports counted a default archetype for operational rooms.
         // Compute the classic-only table from the typed receipts, including mixed sweeps.
         let mut archetypes = BTreeMap::<SchemaArchetype, BucketStats>::new();
@@ -194,20 +191,13 @@ impl ProceduralTreeSweepReport {
                     .or_default()
                     .record_receipt(node, node.is_colleague_satisfied());
             }
-            match node.lineage {
-                LineageContinuity::Unbroken => unbroken_cnt += 1,
-                LineageContinuity::LiveAfterAncestorRescue | LineageContinuity::BrokenAncestor => {
-                    live_after_rescue_cnt += 1;
-                }
-                LineageContinuity::CheckpointRescued => rescued_here_cnt += 1,
-                LineageContinuity::ConditionalAfterRejectedAsk => conditional_cnt += 1,
-            }
+            *lineage_counts.entry(node.lineage).or_insert(0) += 1;
         }
         self.render_appendix(
             true,
             &archetypes,
             true,
-            Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt, conditional_cnt)),
+            Some(&lineage_counts),
             |node| node.verdict.is_pass() && node.lineage.unbroken(),
             |node| node.is_colleague_satisfied(),
             |node| {
@@ -239,7 +229,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         colleague_recorded: bool,
         archetypes: &BTreeMap<SchemaArchetype, BucketStats>,
         lineage_recorded: bool,
-        lineage_counts: Option<(usize, usize, usize, usize)>,
+        lineage_counts: Option<&BTreeMap<LineageContinuity, usize>>,
         passed_unbroken: impl Fn(&N) -> bool,
         colleague_happy: impl Fn(&N) -> bool,
         failure_bucket: impl Fn(&N) -> Option<String>,
@@ -370,17 +360,23 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         }
         let _ = writeln!(out);
 
-        if let Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt, conditional_cnt)) = lineage_counts {
+        if let Some(counts) = lineage_counts {
             let _ = writeln!(out, "| Lineage Entry Continuity | Explored Rooms |");
             let _ = writeln!(out, "| :--- | :---: |");
             let continuity = if self.self_check { "reference history from root" } else { "live KV from root" };
-            let _ = writeln!(out, "| `unbroken` ({continuity}) | `{unbroken_cnt}` |");
-            if conditional_cnt > 0 { let _ = writeln!(out, "| `conditional_after_rejected_ask` (inherited the recorded answer) | `{conditional_cnt}` |"); }
-            let _ = writeln!(out, "| `live_after_ancestor_rescue` (parent continued after rescue) | `{live_after_rescue_cnt}` |");
-            let _ = writeln!(
-                out,
-                "| `checkpoint_rescued` (replayed ancestor reference history) | `{rescued_here_cnt}` |"
-            );
+            for (entry, name, description) in [
+                (LineageContinuity::Unbroken, "unbroken", continuity),
+                (LineageContinuity::ConditionalAfterRejectedAsk, "conditional_after_rejected_ask", "inherited the recorded answer"),
+                (LineageContinuity::ConditionalAfterAncestorVerdict, "conditional_after_ancestor_verdict", "inherited an ancestor without a passing verdict"),
+                (LineageContinuity::BrokenAncestor, "broken_ancestor", "ancestor lacked a usable poststate"),
+                (LineageContinuity::LiveAfterAncestorRescue, "live_after_ancestor_rescue", "parent continued after rescue"),
+                (LineageContinuity::CheckpointRescued, "checkpoint_rescued", "replayed ancestor reference history"),
+            ] {
+                let count = counts.get(&entry).copied().unwrap_or_default();
+                if count > 0 || matches!(entry, LineageContinuity::Unbroken | LineageContinuity::CheckpointRescued | LineageContinuity::LiveAfterAncestorRescue) {
+                    let _ = writeln!(out, "| `{name}` ({description}) | `{count}` |");
+                }
+            }
             let _ = writeln!(out);
         }
 

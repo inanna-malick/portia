@@ -10,7 +10,7 @@ pub mod stdio_client;
 pub mod wire;
 
 pub use calibration::{
-    canonical_mode_header_tokens_with_pieces, classify_payload_capture_boundaries,
+    CalibrationTurnTokens, classify_payload_capture_boundaries,
     drive_calibration_turn_with_prefix_cache, drive_teacher_forced_or_on_policy_capture_turn,
     plan_ended_complete_sentence, validate_alternating_chatml_roles, validate_calibration_history,
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache,

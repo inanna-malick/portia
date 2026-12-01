@@ -42,10 +42,10 @@ use parallel::{execute_work_unit_into_shard, merge_shards_in_canonical_order};
 use portia_compiler::cartridge_compile::{
     CaptureScope, CaptureStatus, CompileCartridgeInputSpec, CompilerWeightGeometrySpec,
 };
-use portia_compiler::model_identity::{normalize_model_identifier, parse_recorded_model_family, RuntimeProvenance};
+use portia_compiler::model_identity::{parse_recorded_model_family, RuntimeProvenance};
 use portia_compiler::{
     find_latest_hf_snapshot, write_f64_sidecar_views, CheckpointGeometryOptions, SidecarRows,
-    Qwen35CheckpointConfig,
+    QwenCheckpointConfig,
 };
 use portia_core::{Mode, ModelFamily};
 use portia_runtime::StdioQwenWorkerClient;
@@ -64,6 +64,7 @@ pub(super) struct HarvestGeometrySetup {
     pub(super) checkpoint_revision: Option<String>,
     pub(super) checkpoint_dir: PathBuf,
     tokenizer: checkpoint::CaptureTokenizer,
+    plan: portia_sql::recipes::LoweredSqlCircuitPlan,
     pub(super) aux_layer: Option<usize>,
     pub(super) resolved_layer: usize,
     pub(super) expected_hidden_dim: usize,
@@ -158,21 +159,13 @@ pub(super) fn prepare_harvest_geometry<'a>(
     let model_family = worker.provenance.resolved_model_family.clone()
         .or_else(|| worker.provenance.protocol_family())
         .map(|family| family.canonical_id())
-        .unwrap_or_else(|| normalize_model_identifier(&config.model_family));
+        .context("capture requires an identified checkpoint family")?;
     let wire_style = worker.provenance.qwen_turn_wire_style();
     let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
-    let qwen_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
-        .with_context(|| format!("failed reading Qwen3.5 config from {checkpoint_dir:?}"))?;
+    let qwen_cfg = QwenCheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
+        .with_context(|| format!("failed reading Qwen checkpoint config from {checkpoint_dir:?}"))?;
     let resolved_layer = qwen_cfg.resolve_router_layer(config.target_layer)?;
-    let aux_layer = (resolved_layer >= 8).then(|| {
-        let candidate = ((resolved_layer * 2 / 3) / 4) * 4 + 3;
-        if candidate < resolved_layer {
-            candidate
-        } else {
-            resolved_layer / 2
-        }
-    });
     let expected_hidden_dim = qwen_cfg.d_model;
     let base_intermediate_size = qwen_cfg.base_intermediate_size;
     if expected_hidden_dim == 0 {
@@ -181,13 +174,40 @@ pub(super) fn prepare_harvest_geometry<'a>(
     let tokenizer = checkpoint::CaptureTokenizer::from_export(
         worker.effective_tokenizer_json()?, digest, &checkpoint_dir,
     )?;
+    let compute_dtype = |provenance: &RuntimeProvenance| -> Result<portia_core::ComputeDtype> {
+        provenance.dtype.as_deref().map(portia_core::ComputeDtype::parse_canonical).transpose()?
+            .or_else(|| provenance.compatibility_key.as_deref().map(|key| key.compute_dtype()))
+            .context("capture worker must identify its compute dtype")
+    };
+    let worker_dtype = compute_dtype(&worker.provenance)?;
+    let compatibility = portia_compiler::model_identity::compute_snapshot_compatibility_key(
+        &checkpoint_dir, Some(&model_family), worker_dtype, None,
+    )?;
+    for (slot, active) in std::iter::once(&**worker).chain(peers.iter().map(|w| &**w)).enumerate() {
+        ensure!(compute_dtype(&active.provenance)? == worker_dtype &&
+            active.provenance.checkpoint_revision == checkpoint_revision,
+            "capture worker {slot} has different checkpoint revision or compute dtype");
+        if let Some(expected) = active.provenance.compatibility_key.as_deref() {
+            ensure!(expected.checkpoint_config_sha256() == compatibility.checkpoint_config_sha256()
+                && expected.tokenizer_sha256() == compatibility.tokenizer_sha256()
+                && expected.canonical_model_family() == compatibility.canonical_model_family()
+                && expected.compute_dtype() == compatibility.compute_dtype(),
+                "capture checkpoint differs from worker {slot} compatibility key");
+        }
+    }
+    let topology = portia_compiler::ir::PlanTopologyWitness::from_checkpoint_config(compatibility, &qwen_cfg);
+    let backend = tokenizers::Tokenizer::from_bytes(&tokenizer.bytes).map_err(anyhow::Error::msg)?;
+    let plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
+        &backend, &topology, expected_hidden_dim, None, resolved_layer, None, wire_style,
+    ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
+        aux_layer: plan.aux_layer,
+        plan,
         tokenizer,
         model_family,
         wire_style,
         checkpoint_revision,
         checkpoint_dir,
-        aux_layer,
         resolved_layer,
         expected_hidden_dim,
         base_intermediate_size,
@@ -236,7 +256,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     let mut shards = Vec::with_capacity(units.len());
     for (index, unit) in units.iter().enumerate() {
         shards.push(checkpoints.run(index, || execute_work_unit_into_shard(
-            worker,
+            &setup.tokenizer.harness, worker,
             unit,
             setup.aux_layer,
             setup.resolved_layer,
@@ -245,7 +265,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
         ))?);
     }
     let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
-        worker,
+        &setup.tokenizer.harness, worker,
         setup.aux_layer,
         setup.resolved_layer,
         setup.expected_hidden_dim,
@@ -281,8 +301,8 @@ struct OracleCaptureBundleJson {
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
     sibling_pairs: evidence::VerifiedPairs,
     capture_row_token_ids: Vec<u32>,
-    empty_result_pos2_indices: Vec<usize>,
-    nonempty_result_pos2_indices: Vec<usize>,
+    empty_result_fork_rows: Vec<usize>,
+    nonempty_result_fork_rows: Vec<usize>,
 }
 
 fn capture_scope(
@@ -304,7 +324,7 @@ fn capture_scope(
     if harvester.evidence.has_classic {
         scope.reasons.push("mixed operational and classic calibration worlds".into());
     }
-    let tier = ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim);
+    let tier = setup.plan.scale_tier;
     let required = match (tier, setup.wire_style.is_post_think(), worlds.len()) {
         (ModelScaleTier::Sub1B, false, count) if count != 24 => Some("24"),
         (ModelScaleTier::Mid2B | ModelScaleTier::Mid4B, false, count)
@@ -352,7 +372,7 @@ fn finalize_oracle_capture_harvest(
         setup.resolved_layer,
         setup.base_intermediate_size,
         config.widened_slots,
-        portia_sql::recipes::ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim),
+        &setup.plan,
         &setup.tokenizer.harness,
     )?;
     eprintln!(
@@ -436,17 +456,6 @@ fn finalize_oracle_capture_harvest(
 
     let sidecar_digest = portia_runtime::hash_local_file_sha256(&sidecar_path)?.0;
     let sidecar_file_name = checkpoints.sidecar_name(&sidecar_digest)?;
-    let lowered_circuit_plan =
-        portia_sql::recipes::elaborate_sql_scale_circuit_plan_with_wire_style(
-            Some(&setup.model_family),
-            setup.expected_hidden_dim,
-            setup.aux_layer,
-            setup.resolved_layer,
-            None,
-            harvester.wire_style,
-        )
-        .context("failed elaborating multi-scale SQL circuit plan")?;
-
     let mut room_counts_by_depth = BTreeMap::new();
     for unit in units {
         for id in &unit.node_ids {
@@ -469,7 +478,7 @@ fn finalize_oracle_capture_harvest(
                 .collect(),
             capture_row_banks: harvester.row_banks,
             row_trajectory_ids: harvester.row_trajectory_ids,
-            lowered_circuit_plan: Some(serde_json::value::to_raw_value(&lowered_circuit_plan)?),
+            lowered_circuit_plan: Some(serde_json::value::to_raw_value(&setup.plan)?),
             model_family: Some(setup.model_family.clone()),
             checkpoint_revision: setup.checkpoint_revision.clone(),
             base_intermediate_size: Some(setup.base_intermediate_size),
@@ -480,13 +489,13 @@ fn finalize_oracle_capture_harvest(
         calibration_worlds: units.iter().map(|unit| unit.fold.clone()).collect(),
         operational_tape: harvester.evidence.tape,
         oracle_decisions: harvester.evidence.decisions,
-        router_mode_first_tokens: portia_core::bpe::qwen35_mode_first_tokens().map(|(id, token)| (id, token.mode)).collect(),
+        router_mode_first_tokens: harvester.mode_first,
         rule_support: support.clone(),
         observation_fork_arms: harvester.evidence.candidates,
         sibling_pairs,
         capture_row_token_ids: harvester.row_token_ids,
-        empty_result_pos2_indices: harvester.empty_result_pos2_indices,
-        nonempty_result_pos2_indices: harvester.nonempty_result_pos2_indices,
+        empty_result_fork_rows: harvester.empty_result_fork_rows,
+        nonempty_result_fork_rows: harvester.nonempty_result_fork_rows,
     };
 
     checkpoints.publish(&sidecar_file_name, &bundle_json)

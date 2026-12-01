@@ -45,7 +45,7 @@ fn qwen3_dense_topo(num_layers: usize) -> PlanTopologyWitness {
 #[test]
 fn sql_plan_round_trips_losslessly_and_rejects_non_sql_or_bad_version() {
     let sql_plan =
-        elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, None, 22, None).unwrap();
+        super::tests::test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, None, 22, None).unwrap();
     let lifted = LoweredCircuitPlan::from(sql_plan.clone());
     let json = serde_json::to_string(&lifted).unwrap();
     let parsed: LoweredCircuitPlan<SqlPlanDomain> = serde_json::from_str(&json).unwrap();
@@ -119,7 +119,7 @@ fn lowered_sql_circuit_plan_roundtrips_losslessly_across_all_tiers_and_rejects_n
     ];
 
     for (family, d_model, aux_layer, target_layer, expected_tier) in cases {
-        let sql_plan = elaborate_sql_scale_circuit_plan(Some(family), d_model, aux_layer, target_layer, None)
+        let sql_plan = super::tests::test_plan(Some(family), d_model, aux_layer, target_layer, None)
             .expect("elaborate SQL circuit plan");
         assert_eq!(sql_plan.scale_tier, expected_tier);
 
@@ -178,7 +178,7 @@ fn lowered_sql_circuit_plan_roundtrips_losslessly_across_all_tiers_and_rejects_n
 fn lifted_sql_rejects_static_qwen3() {
     // Also verify lifted SQL dynamic plan fails when targeted at StaticHfSafetensors on Qwen3:
     let sql_plan =
-        elaborate_sql_scale_circuit_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(3), 6, None).unwrap();
+        super::tests::test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 1024, Some(3), 6, None).unwrap();
     let mut bad_sql_v2 = LoweredCircuitPlan::from(sql_plan);
     bad_sql_v2.placement = CircuitPlacementKind::StaticHfSafetensors {
         static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 16 },
@@ -192,7 +192,7 @@ fn lifted_sql_rejects_static_qwen3() {
 
 #[test]
 fn capture_import_validates_embedded_plan_before_compilation() {
-    let plan = elaborate_sql_scale_circuit_plan(None, 128, None, 22, None).unwrap();
+    let plan = super::tests::test_plan(None, 128, None, 22, None).unwrap();
     let mut capture = serde_json::json!({"lowered_circuit_plan": plan});
     let wire = &mut capture["lowered_circuit_plan"];
     wire["shared_induction_ledges"] = serde_json::json!([]);

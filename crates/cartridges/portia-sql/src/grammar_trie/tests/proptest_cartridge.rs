@@ -397,9 +397,7 @@ proptest! {
         if extra_unprobed {
             all_table_names.push("audit_notes".to_string());
         }
-        let rejected_vec: Vec<String> = (0..rejected_count)
-            .map(|k| format!("UPDATE orders SET amount = -{k} WHERE order_id = 10;"))
-            .collect();
+        let rejected_vec = vec![crate::WriteRejection::Statement; rejected_count];
         let pending_write = if rejected_count > 0 {
             PendingWriteObligation::UnresolvedRollback
         } else {

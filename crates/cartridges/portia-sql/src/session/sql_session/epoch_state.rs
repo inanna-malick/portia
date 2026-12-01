@@ -7,7 +7,7 @@ use crate::engine::{scalar_from_wire_json, SqlRow};
 use crate::schema::TableSchema;
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
-    compile_epistemic_span_grammar, CatalogDiscovery, EpistemicSqlGrammarCartridge,
+    CatalogDiscovery, EpistemicSqlGrammarCartridge,
     SessionMutability, SqlDialectKind, SqlQueryBudget,
 };
 use anyhow::Result;
@@ -288,7 +288,7 @@ impl LiveSqlSessionDriver {
         };
         let epoch = self.active_epoch();
         let executed_epoch_reads = self.task.executed_reads_for_version(epoch.0);
-        let rejected_epoch_writes = self.task.rejected_writes_for_version(epoch.0);
+        let rejected_epoch_writes: Vec<_> = self.task.rejected_writes_for_version(epoch.0).values().cloned().collect();
         let total = all_table_names.len();
         let surfaced: Vec<_> = all_table_names.into_iter().filter(|name|
             self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
@@ -318,7 +318,7 @@ impl LiveSqlSessionDriver {
 
     pub fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {
         self.with_epistemic_cartridge(|cart| {
-            compile_epistemic_span_grammar(cart, mode)
+            self.grammar_cache.lock().unwrap_or_else(|e| e.into_inner()).at(cart)?.spec(mode)
         })?
     }
 
@@ -330,11 +330,11 @@ impl LiveSqlSessionDriver {
         self.with_epistemic_cartridge(|cart| {
             let legal_modes =
                 LegalModeSet::new(portia_core::PayloadGrammarAutomaton::legal_modes(cart));
+            let mut cache = self.grammar_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grammars = cache.at(cart)?;
             let mut specs_by_mode = BTreeMap::new();
             for &mode in legal_modes.as_slice() {
-                let spec =
-                    compile_epistemic_span_grammar(cart, mode)?;
-                specs_by_mode.insert(mode, spec);
+                specs_by_mode.insert(mode, grammars.spec(mode)?);
             }
             Ok((legal_modes, specs_by_mode))
         })?
