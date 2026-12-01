@@ -10,7 +10,9 @@ use crate::nursery_cmd::tests::checkpoint_worker::{
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{EpistemicRuleTag, Mode};
-use portia_nursery::procedural_sql::{PublicRoomEvidence, ScenarioBranchTree, StepHarvestRole};
+use portia_nursery::procedural_sql::{
+    DbProjectionOp, PublicRoomEvidence, ScenarioBranchTree, StepHarvestRole,
+};
 use portia_runtime::{EpisodeWireSpan, StdioQwenWorkerClient};
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 use serde_json::{json, Value};
@@ -68,13 +70,36 @@ fn signed_turns(
     turns
 }
 
+/// Select the physical attendance fork from the signed bank, independent of portfolio order.
+pub(in crate::nursery_cmd) fn signed_attendance_tree(
+    trees: &[ScenarioBranchTree],
+) -> Result<&ScenarioBranchTree> {
+    trees
+        .iter()
+        .find(|tree| {
+            tree.world.causal_state().is_some_and(|state| {
+                matches!(
+                    state.projection,
+                    DbProjectionOp::CohortRollup {
+                        window_scoped_cap: false
+                    }
+                )
+            }) && tree.nodes.get(2).is_some_and(|node| {
+                node.reference_steps.iter().any(|step| {
+                    step.harvest_role
+                        == StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates)
+                })
+            })
+        })
+        .context("missing unscoped attendance calibration fork with an R6 resolution")
+}
+
 pub(in crate::nursery_cmd) fn run_signed_wire_capture(
     tree: &ScenarioBranchTree,
     dir: &Path,
     tokenizer: &Path,
     model: &str,
 ) -> Result<()> {
-    ensure!(tree.episode_index == 42, "expected calibration episode 42");
     let lineage = tree.lineage_to(2)?;
     ensure!(lineage.iter().map(|n| n.node_id()).eq([0, 1, 2]));
     let turns = signed_turns(&lineage);
@@ -292,11 +317,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         "expected base or post"
     );
     let bank_digest = bank.content_identity()?.bank_content_sha256;
-    let tree = bank
-        .trees
-        .iter()
-        .find(|t| t.episode_index == 42)
-        .context("missing signed E42")?;
+    let tree = signed_attendance_tree(&bank.trees)?;
     let lineage = tree.lineage_to(2)?;
     let turns = signed_turns(&lineage);
     for (label, model, variable) in [
