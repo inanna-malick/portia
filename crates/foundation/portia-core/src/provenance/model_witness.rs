@@ -195,6 +195,8 @@ pub struct MeasuredWorkerHello {
     pub vocab_size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mounted_banks_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_pin_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eos_token_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -218,6 +220,11 @@ impl MeasuredWorkerHello {
                 field: "measured_hello.tokenizer_sha256",
                 value: self.tokenizer_sha256.clone(),
             });
+        }
+        if let Some(sha) = &self.resident_pin_sha256 {
+            if !is_valid_sha256_hex(sha) {
+                return Err(ProvenanceError::InvalidSha256Hex { field: "measured_hello.resident_pin_sha256", value:sha.clone() });
+            }
         }
         if let Some(ref bank_sha) = self.mounted_banks_sha256 {
             if !is_valid_sha256_hex(bank_sha) {
@@ -281,6 +288,7 @@ impl PartialEq for MeasuredWorkerHello {
             && self.num_key_value_heads == other.num_key_value_heads
             && self.head_dim == other.head_dim
             && self.vocab_size == other.vocab_size
+            && self.resident_pin_sha256 == other.resident_pin_sha256
             && self.mounted_banks_sha256 == other.mounted_banks_sha256
             && self.eos_token_ids == other.eos_token_ids
             && self.capabilities == other.capabilities

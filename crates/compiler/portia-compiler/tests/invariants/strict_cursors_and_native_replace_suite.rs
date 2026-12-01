@@ -17,11 +17,15 @@
 //!    active and permuted Frobenius edit norms are measured as parameter deltas against the
 //!    selected native checkpoint slot `W_orig[sj]` (`(b_g, b_u, b_d)`) rather than raw `||W||_F`.
 
+#[path = "../support/native_fixture.rs"]
+mod native_fixture;
+use native_fixture::realize_fixture;
+use portia_compiler::cartridge_compile as native_api;
 #[path = "../checkpoint/qwen3_tokenizer.rs"]
 mod qwen3_tokenizer;
 
 use half::bf16;
-use portia_compiler::cartridge_compile::compile_category_v2_bundle;
+
 use portia_compiler::concolic::label_permuted::{
     LabelPermutedControlReceipt, LabelPermutedValidity, TwinFamilyFitGroup,
 };
@@ -416,7 +420,7 @@ fn strict_pre_divergence_cursors_override_opposing_sidecar_activations() {
         serde_json::to_vec_pretty(&mk_spec(false)).unwrap(),
     )
     .unwrap();
-    let ctrl_bundle = compile_category_v2_bundle(&ctrl_spec_path, false, &ctrl_out_path)
+    let ctrl_bundle = realize_fixture(&ctrl_spec_path, false, &ctrl_out_path)
         .expect("non-strict sidecar control must compile");
     let ctrl_entry = &ctrl_bundle.manifest.permanent_static[&LayerIndex::new(0)][0];
     for r in &sidecar_pos {
@@ -446,7 +450,7 @@ fn strict_pre_divergence_cursors_override_opposing_sidecar_activations() {
         serde_json::to_vec_pretty(&mk_spec(true)).unwrap(),
     )
     .unwrap();
-    let wit_bundle = compile_category_v2_bundle(&wit_spec_path, false, &wit_out_path)
+    let wit_bundle = realize_fixture(&wit_spec_path, false, &wit_out_path)
         .expect("strict pre-divergence mode must override opposing sidecar top_pos/top_neg");
     assert!(wit_bundle.bisimulation_holds);
     assert!(wit_bundle.exact_bf16_zero_verified);
@@ -490,7 +494,7 @@ fn strict_pre_divergence_cursors_override_opposing_sidecar_activations() {
         serde_json::to_vec_pretty(&ob_override_spec).unwrap(),
     )
     .unwrap();
-    let ob_bundle = compile_category_v2_bundle(&ob_spec_path, false, &ob_out_path)
+    let ob_bundle = realize_fixture(&ob_spec_path, false, &ob_out_path)
         .expect("explicit per-obligation activations must override pre_div");
     let ob_entry = &ob_bundle.manifest.permanent_static[&LayerIndex::new(0)][0];
     for r in &sidecar_pos {
@@ -590,7 +594,7 @@ fn zero_sibling_cov_gamma_succeeds_on_pre_only_sibling_pairs_without_empty_matri
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&pos_gamma_path, false, &pos_gamma_out).is_err(),
+        realize_fixture(&pos_gamma_path, false, &pos_gamma_out).is_err(),
         "sibling_cov_gamma > 0.0 with pre-only sibling_pairs (post_divergence_*_mean: None) must fail closed"
     );
     assert!(!pos_gamma_out.exists());
@@ -605,7 +609,7 @@ fn zero_sibling_cov_gamma_succeeds_on_pre_only_sibling_pairs_without_empty_matri
         serde_json::to_vec_pretty(&mk_spec(0.0, &pre_only_pairs, true, false)).unwrap(),
     )
     .unwrap();
-    let zero_bundle = compile_category_v2_bundle(&zero_gamma_path, false, &zero_gamma_out)
+    let zero_bundle = realize_fixture(&zero_gamma_path, false, &zero_gamma_out)
         .expect("sibling_cov_gamma == 0.0 with pre-only sibling_pairs must succeed without EmptyMatrix");
     assert!(zero_bundle.bisimulation_holds);
     assert!(zero_bundle.exact_bf16_zero_verified);
@@ -646,7 +650,7 @@ fn zero_sibling_cov_gamma_succeeds_on_pre_only_sibling_pairs_without_empty_matri
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &dev_gamma_pos_path,
             false,
             &tmp.path().join("dev_only_gamma_pos_out.json")
@@ -662,7 +666,7 @@ fn zero_sibling_cov_gamma_succeeds_on_pre_only_sibling_pairs_without_empty_matri
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &dev_strict_zero_path,
             false,
             &tmp.path().join("dev_only_strict_zero_out.json")
@@ -818,7 +822,7 @@ fn native_slot_replace_excludes_held_out_guard_from_slot_selection_and_fails_clo
         serde_json::to_vec_pretty(&mk_spec(&safe_guard, None)).unwrap(),
     )
     .unwrap();
-    let safe_bundle = compile_category_v2_bundle(&safe_spec_path, false, &safe_out_path)
+    let safe_bundle = realize_fixture(&safe_spec_path, false, &safe_out_path)
         .expect("safe_guard control must select slot 6 and succeed");
     assert_eq!(safe_bundle.native_replaced_slots, 1);
     let safe_doc: Value =
@@ -840,7 +844,7 @@ fn native_slot_replace_excludes_held_out_guard_from_slot_selection_and_fails_clo
         serde_json::to_vec_pretty(&mk_spec(&spiking_guard, Some(7))).unwrap(),
     )
     .unwrap();
-    let exp7_bundle = compile_category_v2_bundle(&exp7_spec_path, false, &exp7_out_path)
+    let exp7_bundle = realize_fixture(&exp7_spec_path, false, &exp7_out_path)
         .expect("explicit slot 7 must pass both fit/off and spiking_guard ablation (< 0.25)");
     assert_eq!(exp7_bundle.native_replaced_slots, 1);
 
@@ -855,7 +859,7 @@ fn native_slot_replace_excludes_held_out_guard_from_slot_selection_and_fails_clo
         serde_json::to_vec_pretty(&mk_spec(&spiking_guard, None)).unwrap(),
     )
     .unwrap();
-    let spike_res = compile_category_v2_bundle(&spike_spec_path, false, &spike_out_path);
+    let spike_res = realize_fixture(&spike_spec_path, false, &spike_out_path);
     assert!(
         spike_res.is_err(),
         "NativeSlotReplace MUST select slot 6 on fit/off without peeking at guard_activations and fail closed on held-out guard ablation spike"
@@ -1000,8 +1004,8 @@ fn native_label_permuted_matches_parameter_delta_frobenius_norm_against_checkpoi
             "control_seed": 20261126_u64,
         });
         std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
-        let bundle = compile_category_v2_bundle(&spec_path, false, &act_out)
-            .unwrap_or_else(|e| panic!("{tag}: compile_category_v2_bundle failed: {e:#}"));
+        let bundle = realize_fixture(&spec_path, false, &act_out)
+            .unwrap_or_else(|e| panic!("{tag}: realize_fixture failed: {e:#}"));
         (bundle, act_out, lp_out, rcpt_out, wg[6].clone(), wu[6].clone(), wdc[6].clone())
     };
 

@@ -9,7 +9,9 @@ use crate::ir::regalloc::{
 };
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
-pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StageEvidenceArchive};
+pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
+mod native;
+pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};
 mod replay;
 mod verify;
 use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
@@ -198,14 +200,14 @@ fn build_partial_stage_manifest<'a>(
 pub(super) fn verify_compiled_placement(
     receipt: &crate::ir::PlacementProfileReceipt,
     plan: &RegisterAllocationPlan,
-    artifacts: &[CompiledGroupArtifact],
+    artifacts: &BTreeMap<usize, CompiledGroupArtifact>,
     geom: &ModelGeometryTables,
 ) -> Result<(), V2CompilerError> {
     crate::ir::placement::verify_selected_allocation(receipt, plan)?;
     let symbols = crate::ir::IrDocument::from_allocation(plan);
     for g in &plan.coalesced_groups {
         let partial =
-            build_partial_stage_manifest(|id| artifacts.get(id), &g.predecessor_groups, &symbols, geom)?;
+            build_partial_stage_manifest(|id| artifacts.get(&id), &g.predecessor_groups, &symbols, geom)?;
         let sha = partial
             .as_ref()
             .map(|p| p.physical_executable_sha256())
@@ -389,16 +391,12 @@ where
         };
         checks.push(check);
     }
-    let ordered = (0..reg_plan.coalesced_groups.len())
-        .map(|id| {
-            artifacts.remove(&id).ok_or_else(|| {
-                V2CompilerError::WireIntegrity(format!("missing compiled group {id}"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    if !(0..reg_plan.coalesced_groups.len()).all(|id| artifacts.contains_key(&id)) {
+        return Err(V2CompilerError::WireIntegrity("missing compiled stage group".into()));
+    }
     let mut result = assemble_compiled_circuit(
         reg_plan,
-        ordered,
+        artifacts,
         bus_meta,
         |id, t, l| inputs[group_stage[&id]].1.resolve(t, l),
         geom,

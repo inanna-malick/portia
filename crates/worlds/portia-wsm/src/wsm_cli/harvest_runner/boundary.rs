@@ -22,17 +22,24 @@ pub(super) struct BoundaryRows {
 }
 
 impl BoundaryRows {
+    pub(super) fn append(&mut self, mut other: Self) {
+        self.receipts.append(&mut other.receipts);
+        self.passes.append(&mut other.passes);
+        self.failures.append(&mut other.failures);
+        self.pass_residuals.append(&mut other.pass_residuals);
+        self.fail_residuals.append(&mut other.fail_residuals);
+    }
     pub(super) fn add_gate_rows(&self, groups: &mut BTreeMap<HarvestSupervisionMode, GateRows>, exact_bf16_zero: bool) {
     for (i, edge) in self.receipts.iter().enumerate() {
         let on = &self.failures[i];
         let off = &self.passes[i];
         let distinct = if exact_bf16_zero { rows_bf16_separable(on, off) } else { rows_l2_distinct(on, off) };
         if distinct {
-            let mode = HarvestSupervisionMode::from_boundary(edge);
+            let Some(mode) = HarvestSupervisionMode::from_boundary(edge) else { continue };
             groups.entry(mode).or_default().push(
                 GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone() },
                 GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone() },
-                &edge.fail.seed.root, HarvestFitWitness::Quantitative { boundary_row: i });
+                &edge.fail.seed.root, HarvestPack::Quantitative(edge.flipped_axis), HarvestFitWitness::Quantitative { boundary_row: i });
         }
     }
     }
@@ -166,11 +173,12 @@ impl HarvestCapture<'_> {
         }
         for pair in pairs {
             ensure!(
-                pair.root_id.partition == CategoryPartition::CalibrationFit,
-                "boundary fitting requires CalibrationFit"
+                pair.root_id.partition.permits_primary_fit_or_dev_render(),
+                "sealed quantitative roots cannot enter harvest"
             );
             let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
             if let Some(collector) = stance.as_deref_mut() {
+                ensure!(pair.root_id.partition.is_allowed_for_fit(), "stance fitting requires CalibrationFit");
                 self.observe_stance(
                     worker,
                     &seed,
@@ -451,8 +459,15 @@ for line in sys.stdin:
         // One stochastic split must not consume the independent greedy label.
         let stochastic = HarvestSupervisionMode::StochasticRescue;
         let mut groups = BTreeMap::<_, GateRows>::new();
-        groups.entry(stochastic).or_default().push(GateActivation {pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id,
+        groups.entry(stochastic).or_default().push(GateActivation {pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
             HarvestFitWitness::Sibling { pair_id: "stochastic".into() });
+        let mut held_out = pair.root_id.clone();
+        held_out.partition = CategoryPartition::InternalDev;
+        groups.get_mut(&stochastic).unwrap().push(
+            GateActivation { pre_mlp: vec![100.0], residual: vec![100.0] },
+            GateActivation { pre_mlp: vec![-100.0], residual: vec![-100.0] },
+            &held_out, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: "guard".into() },
+        );
         measurements.add_gate_rows(&mut groups, false);
         let (circuit, obligations) = supervision::declare_subcones(&groups, supervision::HarvestHosts {inspect:1, sequence:None}, 1, false, false).unwrap();
         let stages = circuit.capture_plan().unwrap().stages;
@@ -462,6 +477,48 @@ for line in sys.stdin:
         for (name, expected) in [("isolate_distractors", -1.0), ("stochastic_rescue", 1.0)] {
             assert_eq!(obligations.iter().find(|o| o.obligation_id == name).unwrap().target_readout_vector, [expected]);
         }
+        // Drive the native, quota-checking fitter with both kinds of observation
+        // from one physical world. Both leaves may fit, but world support is one.
+        let mut mats = BTreeMap::new();
+        for (mode, group) in &groups {
+            for (role, rows) in [("positive_activations", &group.on), ("negative_activations", &group.off),
+                ("positive_residuals", &group.on_residuals), ("negative_residuals", &group.off_residuals)] {
+                mats.insert(format!("{}.{role}", mode.obligation()), rows.as_slice());
+            }
+        }
+        let sc = dir.path().join("observed.safetensors");
+        write_sidecar_atomic(&sc, &mats).unwrap();
+        let (binding, _) = bind_and_verify_activation_sidecar(&sc, None, None).unwrap();
+        let plan = LoweredCircuitPlan {
+            schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+            topology: Some(portia_compiler::ir::PlanTopologyWitness {
+                compatibility: portia_core::CheckpointCompatibilityKey::new("fixture", &"a".repeat(64), &"b".repeat(64), ComputeDtype::Bfloat16, None).unwrap(),
+                rmsnorm_convention: portia_core::RmsNormWeightConvention::DirectWeight,
+                query_layout: portia_core::QueryLayout::Plain,
+                layer_attention_kinds: vec![portia_core::LayerAttentionKind::FullGqa; 2],
+                passthrough_rotary_dim: 0,
+                tie_word_embeddings: false,
+            }),
+            placement: CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 4 } },
+            fitting: Some(supervision::fit_program(WsmWorldSource::Quantitative, supervision::HarvestHosts {inspect:1, sequence:None}, false)),
+            bank_routing: None, sidecar_bindings: vec![binding], capture_stages: stages,
+            circuit: Some(circuit), domain_spec: CircuitDomainSpec::CategoryReduction { stratum_filter: None, require_exact_bf16_zero: false },
+        };
+        let evidence = supervision::fit_evidence(&groups);
+        let capture_path = dir.path().join("harvest.json");
+        fs::write(&capture_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        let source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
+            plan: &plan, input: &capture_path, base_intermediate_size: 8, widened_slots: 4,
+            checkpoint_revision: "fixture", evidence: &evidence, placement:None, obligations:&[],
+            scoped_hosts: obligations.iter().map(|o| (o.obligation_id.as_str(), o.layer_idx)).collect(),
+        };
+        let prepared = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(&source,
+            portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, dir.path()).unwrap();
+        assert_eq!(prepared.request.stages.len(), 2);
+        assert!(matches!(prepared.outcomes["trust_verified_magnitude"], portia_arch::wire::fitting::FitDisposition::Omitted { .. }));
+        assert_eq!(prepared.packs.len(), 1);
+        assert_eq!(prepared.packs["relevant_distractor"].fit.len(), 1);
+        assert_eq!(prepared.packs["relevant_distractor"].guard.len(), 1);
         // The same measured root produces genuine per-family candidate leaves. Later
         // steps have physical predecessor groups and no borrowed first-step fit rows.
         for count in 2..=4 {

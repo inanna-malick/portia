@@ -1,14 +1,17 @@
 //! Rust lowering and verification boundary for the synchronous numerical fitter.
 mod grammar;
 pub use grammar::{compile_grammar, NativeGrammarProgram};
+mod fisher_geometry;
 mod types;
 pub use types::*;
 impl FitEvidence {
     pub fn is_empty(&self) -> bool {
         self.operands.is_none()
+            && self.recurrent_shutter_request.is_none()
             && self.stages.is_empty()
             && self.stage_replay.is_none()
             && self.installed_substrate_sha256.is_none()
+            && self.paired_midpoints.is_empty()
     }
 }
 mod prepare;

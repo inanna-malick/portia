@@ -61,7 +61,7 @@ def _fisher(stage, data):
         "irls_steps",
     }
     k = stage.kernel
-    members(k, {"kind", "slots"}, {"write_scale", "angle_rad"} | tunables)
+    members(k, {"kind", "slots"}, {"write_scale", "angle_rad", "target_column"} | tunables)
     sizes = k.obj().keys() & {"write_scale", "angle_rad"}
     if len(sizes) != 1:
         k.fail("fisher_diode requires exactly one of write_scale or angle_rad")
@@ -80,7 +80,13 @@ def _fisher(stage, data):
             k.get(name).fail("expected a nonnegative weight")
     x = _matrix(data["activations"], "activations")
     residual = _matrix(data["residuals"], "residuals", x.shape[1])
-    target = data["target"].flatten().float()
+    target = data["target"]
+    if "target_column" in k.obj():
+        column = k.get("target_column").uint()
+        if target.ndim != 2 or column >= target.shape[1]:
+            k.fail("transport carrier column is outside the measured basis")
+        target = target[:, column]
+    target = target.flatten().float()
     if residual.shape != x.shape or target.numel() != x.shape[1] or target.norm() == 0:
         raise ValueError("misaligned residuals or empty physical target direction")
     selected = stage.selectors
@@ -208,6 +214,20 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             model, stage.layer, dst, [p.tolist() for p in fit], data["forbidden"], **options
         )
         metrics = {"max_forb_leak": result.max_forb_leak}
+        def stencil(observation, prefix):
+            names = ("probe_basis", "plus_means", "minus_means", "source_norms")
+            return {
+                prefix + name: getattr(observation, name)
+                for name in names
+                if prefix + name in stage.outputs
+            }
+
+        out = {
+            "basis": result.b_dark,
+            "transported": result.transported_b_dark,
+            "singular_gains": torch.tensor(result.singular_gains),
+            **stencil(result, ""),
+        }
         if stage.selectors.guard_positive:
             guard = _indices_by_sequence(probes, stage.selectors.guard_positive)
             check = fit_laminar_transport_basis(
@@ -223,11 +243,13 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             metrics["guard_max_prediction_error_l2"] = (
                 (check.transported_b_dark - result.transported_b_dark).norm(dim=0).max().item()
             )
-        return {
-            "basis": result.b_dark,
-            "transported": result.transported_b_dark,
-            "singular_gains": torch.tensor(result.singular_gains),
-        }, metrics
+            if "guard_transport" in stage.outputs:
+                out.update(
+                    guard_transport=check.transported_b_dark,
+                    guard_gains=torch.tensor(check.singular_gains),
+                    **stencil(check, "guard_"),
+                )
+        return out, metrics
     if kind == "nope_relational_bridge":
         from .transport.relational_bridge import fit_relational_bridge
         from .transport.types import RelationalMatchPair

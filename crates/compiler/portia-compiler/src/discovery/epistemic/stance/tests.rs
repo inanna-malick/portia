@@ -1,3 +1,7 @@
+#[path = "../../../../tests/support/native_fixture.rs"]
+mod native_fixture;
+use native_fixture::realize_fixture;
+use crate::cartridge_compile as native_api;
 use super::*;
 use portia_core::domain::epistemic::{EpistemicCoords, Identifiability, Resolvability, Visibility};
 use serde_json::json;
@@ -17,7 +21,7 @@ impl EpistemicEvidence for Witness {
     }
 }
 
-fn fixture(d: usize) -> (ContrastiveStanceCapture, SidecarRowMatrices) {
+pub(crate) fn fixture(d: usize) -> (ContrastiveStanceCapture, SidecarRowMatrices) {
     let habit = CognitiveHabit::IsolateDistractors;
     let mut capture = ContrastiveStanceCapture {
         habit,
@@ -221,7 +225,7 @@ fn domain_whitener_solves_signed_generalized_eigensystem_and_rejects_leakage() {
 
 #[test]
 fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
-    use crate::cartridge_compile::category_v2::compile_category_v2_bundle;
+
     use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
     let (capture, mut matrices) = fixture(16);
     matrices.insert(
@@ -254,7 +258,7 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
         "slot_obligations":[{"obligation_id":"stance","layer_idx":2,"contrastive_stance":capture}]
     });
     std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
-    compile_category_v2_bundle(&input, true, &out).unwrap();
+    realize_fixture(&input, true, &out).unwrap();
     let text = std::fs::read_to_string(&out).unwrap();
     let manifest: crate::wire::WireCartridgeManifestJson = serde_json::from_str(&text).unwrap();
     assert_eq!(manifest.permanent_static.len(), 1);
@@ -327,7 +331,7 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
         .collect();
     write_f64_row_matrices_sidecar(&sidecar, &geometry).unwrap();
     std::fs::write(&input, serde_json::to_vec(&files).unwrap()).unwrap();
-    compile_category_v2_bundle(&input, true, &out).unwrap();
+    realize_fixture(&input, true, &out).unwrap();
     let compiled: crate::wire::WireCartridgeManifestJson =
         serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     assert_eq!(manifest.permanent_static, compiled.permanent_static);
@@ -336,5 +340,5 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
         serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
     sql["sidecar"]["logical_capture_sha256"] = json!("0".repeat(64));
     std::fs::write(source, serde_json::to_vec(&sql).unwrap()).unwrap();
-    assert!(compile_category_v2_bundle(&input, true, &out).is_err());
+    assert!(realize_fixture(&input, true, &out).is_err());
 }

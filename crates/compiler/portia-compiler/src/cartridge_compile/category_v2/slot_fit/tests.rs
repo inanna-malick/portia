@@ -1,5 +1,9 @@
+#[path = "../../../../tests/support/native_fixture.rs"]
+mod native_fixture;
+use native_fixture::realize_fixture;
+use crate::cartridge_compile as native_api;
 use super::*;
-use crate::cartridge_compile::category_v2::{compile_category_v2_bundle, CategoryV2CompileInputSpec, PlanInput};
+use crate::cartridge_compile::category_v2::{CategoryV2CompileInputSpec, PlanInput};
 use crate::ir::lowered_plan::{
     CircuitDomainSpec, CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
     CIRCUIT_PLAN_V2_SCHEMA_VERSION,
@@ -106,7 +110,7 @@ fn unnormalized_residual_norm_and_midpoint_deflated_onesided_margin_rescue_templ
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&ctrl_in, true, &tmp.path().join("ctrl_out.json")).is_err(),
+        realize_fixture(&ctrl_in, true, &tmp.path().join("ctrl_out.json")).is_err(),
         "legacy pinched gate without midpoint deflation should fail W4B shifted guard"
     );
 
@@ -118,7 +122,7 @@ fn unnormalized_residual_norm_and_midpoint_deflated_onesided_margin_rescue_templ
         serde_json::to_vec_pretty(&mk_spec(None, Some(35.0), true)).unwrap(),
     )
     .unwrap();
-    let out_def = compile_category_v2_bundle(
+    let out_def = realize_fixture(
         &wit_default_norm_in,
         true,
         &tmp.path().join("wit_def_out.json"),
@@ -133,7 +137,7 @@ fn unnormalized_residual_norm_and_midpoint_deflated_onesided_margin_rescue_templ
     )
     .unwrap();
     let out_420 =
-        compile_category_v2_bundle(&wit_420_in, true, &tmp.path().join("wit_420_out.json"))
+        realize_fixture(&wit_420_in, true, &tmp.path().join("wit_420_out.json"))
             .expect("unnormalized_residual_norm=420 compile succeeds");
     assert!(out_420.bisimulation_holds && out_420.exact_bf16_zero_verified);
 
@@ -253,7 +257,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     };
     let b9_in = tmp.path().join("b9_in.json");
     std::fs::write(&b9_in, serde_json::to_vec_pretty(&b9_spec).unwrap()).unwrap();
-    let _ = compile_category_v2_bundle(&b9_in, true, &tmp.path().join("b9_out.json"))
+    let _ = realize_fixture(&b9_in, true, &tmp.path().join("b9_out.json"))
         .expect("B9 midpoint-deflated sham compile");
     let sham_m =
         WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&sham_out).unwrap())
@@ -331,7 +335,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     };
     let b10_in = tmp.path().join("b10_in.json");
     std::fs::write(&b10_in, serde_json::to_vec_pretty(&b10_spec).unwrap()).unwrap();
-    let b10_res = compile_category_v2_bundle(&b10_in, true, &tmp.path().join("b10_out.json"))
+    let b10_res = realize_fixture(&b10_in, true, &tmp.path().join("b10_out.json"))
         .expect("B10 label-permuted compile");
     assert_eq!(b10_res.label_permuted_out_json.as_deref(), Some(lp_out.as_path()));
     let lp_doc: serde_json::Value =
@@ -354,7 +358,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     let b15_ok_in = tmp.path().join("b15_ok_in.json");
     let b15_ok_out = tmp.path().join("b15_ok_out.json");
     std::fs::write(&b15_ok_in, serde_json::to_vec_pretty(&b15_ok_spec).unwrap()).unwrap();
-    let b15_bundle = compile_category_v2_bundle(&b15_ok_in, true, &b15_ok_out)
+    let b15_bundle = realize_fixture(&b15_ok_in, true, &b15_ok_out)
         .expect("silenced dev_guard negative must pass");
     assert_eq!(b15_bundle.dev_neg_exact_zero_fraction, Some(1.0));
     assert!(b15_bundle.dev_neg_max_gate_bf16.is_some_and(|g| g <= -97.5));
@@ -367,7 +371,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     let b15_bad_in = tmp.path().join("b15_bad_in.json");
     std::fs::write(&b15_bad_in, serde_json::to_vec_pretty(&b15_bad_spec).unwrap()).unwrap();
     assert!(
-        compile_category_v2_bundle(&b15_bad_in, true, &tmp.path().join("b15_bad_out.json"))
+        realize_fixture(&b15_bad_in, true, &tmp.path().join("b15_bad_out.json"))
             .is_err(),
         "B15 witness: firing dev_guard negative MUST fail closed"
     );
@@ -424,7 +428,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     )
     .unwrap();
     let out_pure =
-        compile_category_v2_bundle(&b16_pure_in, true, &tmp.path().join("b16_pure_out.json"))
+        realize_fixture(&b16_pure_in, true, &tmp.path().join("b16_pure_out.json"))
             .unwrap();
 
     let e2 = vec![{
@@ -439,7 +443,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     )
     .unwrap();
     let out_e2 =
-        compile_category_v2_bundle(&b16_e2_in, true, &tmp.path().join("b16_e2_out.json"))
+        realize_fixture(&b16_e2_in, true, &tmp.path().join("b16_e2_out.json"))
             .unwrap();
 
     let e3 = vec![{
@@ -454,7 +458,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     )
     .unwrap();
     let out_e3 =
-        compile_category_v2_bundle(&b16_e3_in, true, &tmp.path().join("b16_e3_out.json"))
+        realize_fixture(&b16_e3_in, true, &tmp.path().join("b16_e3_out.json"))
             .unwrap();
 
     let sha_pure = out_pure
@@ -487,7 +491,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     let c7_bad_in = tmp.path().join("c7_bad_in.json");
     std::fs::write(&c7_bad_in, serde_json::to_vec_pretty(&c7_bad).unwrap()).unwrap();
     assert!(
-        compile_category_v2_bundle(&c7_bad_in, true, &tmp.path().join("c7_bad_out.json"))
+        realize_fixture(&c7_bad_in, true, &tmp.path().join("c7_bad_out.json"))
             .is_err(),
         "C7 witness: canonical dense Qwen3 with topology=None MUST reject OnePlusOffset"
     );
@@ -502,7 +506,7 @@ fn astra_b9_b10_b15_b16_c7_compiler_controls_and_attestation_invariants_hold() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &c7_q35_bad_in,
             true,
             &tmp.path().join("c7_q35_bad_out.json")
@@ -543,7 +547,7 @@ fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlie
         "Gram-whitened readout post-RMSNorm cosine to unscaled target must exceed 0.995, got {cos_to_true}"
     );
 
-    // Verify end-to-end `compile_category_v2_bundle` with `stock_pass_off_activations`,
+    // Verify end-to-end `realize_fixture` with `stock_pass_off_activations`,
     // `universal_positive_w_up_carrier`, and `norm_gram_whiten_lambda`:
     let tmp = tempfile::tempdir().unwrap();
     let stock_pass_rows = vec![
@@ -597,7 +601,7 @@ fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlie
     let in_path = tmp.path().join("wave_b_in.json");
     let out_path = tmp.path().join("wave_b_out.json");
     std::fs::write(&in_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
-    let out = compile_category_v2_bundle(&in_path, true, &out_path).unwrap();
+    let out = realize_fixture(&in_path, true, &out_path).unwrap();
     assert!(out.bisimulation_holds && out.exact_bf16_zero_verified);
     let entry = &out.manifest.permanent_static[&LayerIndex::new(2)][0];
     for s_row in &stock_pass_rows {

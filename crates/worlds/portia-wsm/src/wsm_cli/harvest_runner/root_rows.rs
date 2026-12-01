@@ -29,7 +29,9 @@ impl HarvestCapture<'_> {
         &self,
         worker: &mut StdioQwenWorkerClient,
         roots: usize,
+        partition: CategoryPartition,
     ) -> Result<HarvestRows> {
+        ensure!(partition.permits_primary_fit_or_dev_render(), "sealed roots cannot enter harvest");
         let Self {
             ref prompt_style,
             inspect_layer,
@@ -60,7 +62,7 @@ impl HarvestCapture<'_> {
             let (domain, pair, pick_right, world, world_id, user_prompt_text) = match world_source {
                 WsmWorldSource::Quantitative => {
                     let root_id = LatentRootId::new(
-                        CategoryPartition::CalibrationFit,
+                        partition,
                         CategoryDomainKind::Reduction,
                         seed,
                         root_idx as u64,
@@ -79,7 +81,7 @@ impl HarvestCapture<'_> {
                     };
                     let step = root_idx / 2;
                     let root_id = LatentRootId::new(
-                        CategoryPartition::CalibrationFit,
+                        partition,
                         domain,
                         seed,
                         root_idx as u64,
@@ -154,7 +156,7 @@ impl HarvestCapture<'_> {
                 }
             };
 
-            let world_sc_path = sidecar_dir.join(format!("root_{root_idx:04}.safetensors"));
+            let world_sc_path = sidecar_dir.join(format!("{partition}_root_{root_idx:04}.safetensors"));
             let max_new_tokens = 128usize;
             let req = QwenDeflatedSiblingsRequest {
                 qwen_turn: QwenSiblingTurnSpec {
@@ -229,7 +231,7 @@ impl HarvestCapture<'_> {
                 );
                 let v =
                     grader.grade_world(&world, &obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall);
-                if lane.stop_reason.is_censored() || v.termination != portia_worlds_extra::category::TerminationVerdict::CleanStop
+                if lane.emitted_token_ids.is_empty() || lane.stop_reason.is_censored() || v.termination != portia_worlds_extra::category::TerminationVerdict::CleanStop
                     || matches!(
                         v.scoreability,
                         Scoreability::CensoredAtCap | Scoreability::UnscoredOpenRoute
@@ -403,8 +405,20 @@ impl HarvestCapture<'_> {
                             groups.entry(mode).or_default().push(
                                 GateActivation { pre_mlp: rows.positive.clone(), residual: on_residual },
                                 GateActivation { pre_mlp: rows.negative.clone(), residual: off_residual },
-                                &pair.root_id, HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
+                                &pair.root_id, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
                         }
+                    }
+                    if partition == CategoryPartition::InternalDev {
+                        if let SiblingCapture::PreDecision(c) = wp.capture {
+                            wp.capture = SiblingCapture::DevGuard {
+                                offset: Some(c.offset),
+                                observations: portia_compiler::discovery::sibling_cov::GuardSideObservation::Both {
+                                    positive: c.positive,
+                                    negative: c.negative,
+                                },
+                            };
+                        }
+                        wp.post_means = None;
                     }
                     sibling_pairs.push(wp);
                 }

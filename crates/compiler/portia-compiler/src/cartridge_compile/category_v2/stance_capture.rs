@@ -1,5 +1,5 @@
 //! Content-bound sidecars from the normal SQL and quantitative calibration drivers.
-use super::spec::write_json_atomic;
+use portia_arch::report::write_json_atomic_persist;
 use crate::discovery::{
     epistemic::stance::{
         ContrastiveStanceCapture, StanceDomain, StanceFit, StanceGuardOutcomes, StancePair,
@@ -172,7 +172,7 @@ impl StanceCollector {
         let name = format!("{}.stance.safetensors", sidecar.raw_safetensors_sha256);
         tmp.persist(dir.join(&name))?;
         sidecar.sidecar_rel_path = name;
-        write_json_atomic(
+        write_json_atomic_persist(
             &self.spec.out_json,
             &serde_json::to_value(Fragment {
                 guard_outcomes: self.capture.guard_outcomes(),
@@ -286,3 +286,6 @@ impl StanceCaptureInput {
         }
     }
 }
+
+mod allocated;
+pub(super) use allocated::realize_allocated_stances;

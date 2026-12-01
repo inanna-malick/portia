@@ -655,9 +655,7 @@ fn export_qwen_input(checkpoint_dir:&Path,input:ExportInput<'_>,out_dir:&Path,in
         emitted_banks,
         source_compatibility: prov.compatibility_key.as_deref().cloned(),
         patch_receipt: staged.patch_receipt().clone(),
-        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
-            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
-            .transpose()?,
+        installed_substrate: super::staging::installed_substrate(&staged)?,
         physical_targets,
         qwen3_fim_rows_sha256_before: fim_before_opt,
         qwen3_fim_rows_sha256_after: fim_after_opt,

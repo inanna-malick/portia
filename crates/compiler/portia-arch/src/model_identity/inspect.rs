@@ -86,7 +86,19 @@ pub fn inspect_cartridge(
     cartridge: Option<&Path>,
     options: &super::WorkerLaunchOptions,
 ) -> Result<InspectedCartridge> {
-    inspect_cartridge_inner(model, cartridge, options, false)
+    let dtype = std::env::var("PORTIA_DTYPE").ok().filter(|s| !s.trim().is_empty())
+        .map(|s| ComputeDtype::parse_canonical(&s)).transpose()?.unwrap_or(ComputeDtype::Bfloat16);
+    inspect_cartridge_for_dtype(model, cartridge, options, dtype)
+}
+
+/// Inspect a candidate for an explicitly selected execution precision.
+pub fn inspect_cartridge_for_dtype(
+    model: &str,
+    cartridge: Option<&Path>,
+    options: &super::WorkerLaunchOptions,
+    dtype: ComputeDtype,
+) -> Result<InspectedCartridge> {
+    inspect_cartridge_inner(model, cartridge, options, dtype, false)
 }
 
 /// Read and validate archive declarations without selecting a checkpoint. The worker
@@ -94,10 +106,10 @@ pub fn inspect_cartridge(
 pub fn inspect_cartridge_declarations(path: &Path) -> Result<InspectedCartridge> {
     inspect_cartridge_inner("unverified", Some(path), &super::WorkerLaunchOptions {
         allow_cartridge_model_mismatch: true, ..Default::default()
-    }, true)
+    }, ComputeDtype::Bfloat16, true)
 }
 
-fn inspect_cartridge_inner(model: &str, cartridge: Option<&Path>, options: &super::WorkerLaunchOptions, declarations_only: bool) -> Result<InspectedCartridge> {
+fn inspect_cartridge_inner(model: &str, cartridge: Option<&Path>, options: &super::WorkerLaunchOptions, dtype: ComputeDtype, declarations_only: bool) -> Result<InspectedCartridge> {
     let family = resolve_model_family(model, options.model_family.as_deref())?;
     let model_path = Path::new(model);
     let local_revision = infer_snapshot_revision(model_path);
@@ -105,7 +117,7 @@ fn inspect_cartridge_inner(model: &str, cartridge: Option<&Path>, options: &supe
         compute_snapshot_compatibility_key(
             model_path,
             family.as_ref().map(portia_core::ModelFamily::canonical_id).as_deref(),
-            ComputeDtype::Bfloat16,
+            dtype,
             None,
         )
     });
@@ -183,6 +195,9 @@ fn inspect_cartridge_inner(model: &str, cartridge: Option<&Path>, options: &supe
             bail!("dynamic release cannot override its installed checkpoint identity");
         }
         if model_path.is_dir() {
+            if release.compute_dtype != dtype {
+                bail!("dynamic release requires compute dtype {}, requested {}", release.compute_dtype, dtype);
+            }
             release.installed_substrate.verify_at(model_path)?;
         }
     }

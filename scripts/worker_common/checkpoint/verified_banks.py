@@ -8,6 +8,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from worker_common.banks import requires_placement_evidence
+
 from .cli_binary import resolve_portia_cli_binary
 
 
@@ -26,12 +28,41 @@ class VerifiedBankRelease:
         raise ValueError(f"Missing or unreachable released bank {requested!r}")
 
 
+def recurrent_host(checkpoint, model_config=None):
+    attrs = model_config if isinstance(model_config, dict) else getattr(model_config, "__dict__", {})
+    loaded = attrs.get("portia_recurrent_host")
+    expected = loaded
+    if checkpoint and (Path(checkpoint) / "config.json").is_file():
+        config = json.loads((Path(checkpoint) / "config.json").read_bytes())
+        if "portia_recurrent_host" in config:
+            expected = config["portia_recurrent_host"]
+            if not isinstance(expected, dict):
+                raise ValueError("Invalid installed recurrent host")
+        elif loaded is not None:
+            raise ValueError("Resident recurrent host differs from installed config")
+    if expected is not None and (not isinstance(expected, dict) or
+            not isinstance(expected.get("pin_executable_sha256"), str) or
+            len(expected["pin_executable_sha256"]) != 64 or
+            (loaded is not None and expected != loaded)):
+        raise ValueError("Mismatched loaded recurrent host")
+    return expected
+
+
+def require_recurrent_release(raw, checkpoint, model_config=None):
+    host = recurrent_host(checkpoint, model_config)
+    release = (raw or {}).get("bank_release") or {}
+    witnessed = (release.get("installed_substrate") or {}).get("recurrent_host")
+    if host != witnessed or (host is not None) != (release.get("recurrent_shutters") is not None):
+        raise ValueError("Resident recurrent host requires its verified phase shutter")
+    return host
+
+
 def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, allow_mismatch=False, compute_dtype=None):
+    host = require_recurrent_release(raw, checkpoint)
     if raw is None:
         return None
     release = raw.get("bank_release")
     compiled = raw.get("compilation")
-    from worker_common.banks import requires_placement_evidence
     measured = requires_placement_evidence(raw)
     if release is None:
         if compiled is not None:
@@ -59,7 +90,10 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
     opened = Path(path).read_bytes()
     if hashlib.sha256(opened).hexdigest() != manifest_sha or json.loads(opened) != raw:
         raise ValueError("In-memory bank coefficients differ from opened manifest")
-    args = [str(resolve_portia_cli_binary()), "fingerprint", "--model", str(checkpoint), "--cartridge", str(path)]
+    args = [
+        str(resolve_portia_cli_binary()), "fingerprint", "--model", str(checkpoint),
+        "--cartridge", str(path), "--dtype", release["compute_dtype"],
+    ]
     proof_sha = None
     if measured and not rapid:
         evidence = os.environ.get("PORTIA_PLACEMENT_EVIDENCE_PATH")
@@ -76,6 +110,11 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
             or fingerprint["provenance"].get("cartridge_sha256") != manifest_sha):
         raise ValueError("Rust fingerprint differs from opened bank release")
     steered = frozenset(release["steered_banks"])
+    if host is not None:
+        measured = fingerprint.get("recurrent_shutter_sha256")
+        pinned = os.environ.get("PORTIA_RECURRENT_SHUTTER_SHA256")
+        if not isinstance(measured, str) or len(measured) != 64 or (pinned and pinned != measured):
+            raise ValueError("Released recurrent shutter differs from verified publication")
     if proof_sha is not None:
         proof = fingerprint.get("placement_custody") or {}
         mount = proof.get("mount") or {}

@@ -69,12 +69,12 @@ impl FittedPinReceiver {
         receipt: &super::fitting::CompilationReceipt,
     ) -> Result<(), V2CompilerError> {
         use super::fitting::FitDisposition;
-        let transaction=receipt.numerical.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("semantic PinIntent requires a numerical fit transaction".into()))?;
+        let numerical = receipt.numerical.as_ref().ok_or_else(|| V2CompilerError::WireIntegrity("semantic PinIntent requires a numerical fit transaction".into()))?;
         if self.plan_sha256 != receipt.plan_sha256
             || self.capture_sha256 != receipt.capture_sha256
-            || self.request_sha256 != transaction.request_sha256
-            || self.response_sha256 != transaction.response_sha256
-            || self.coefficients_sha256 != transaction.coefficients_sha256
+            || self.request_sha256 != numerical.request_sha256
+            || self.response_sha256 != numerical.response_sha256
+            || self.coefficients_sha256 != numerical.coefficients_sha256
             || self.slots.values().any(|s| {
                 !matches!(
                     receipt.stages.get(&s.stage_key),

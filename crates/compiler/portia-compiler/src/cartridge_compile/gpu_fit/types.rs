@@ -130,6 +130,9 @@ impl FitReceiver {
 /// Domain authoring metadata belongs to the serialized lowered circuit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitProgram {
+    /// Predeclared semantic duties remain visible even when a capture finds no target direction.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_stages: BTreeSet<String>,
     #[serde(default)]
     pub required_packs: BTreeSet<String>,
     #[serde(default)]
@@ -160,14 +163,28 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FitSiblingPair {
+    pub pair_id: String,
+    pub world_id: String,
+    /// Both normalized gate matrices have one row for this comparison at this index.
+    pub gate_row: usize,
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paired_midpoints: BTreeMap<String, Vec<FitSiblingPair>>,
     pub stages: BTreeMap<String, Vec<EvidenceRow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Independent token histories and phase interventions for the installed recurrent register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_request: Option<TensorFile>,
     /// Native token IDs, offsets, frames and other typed numerical operands bound by the capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operands: Option<TensorFile>,
@@ -208,6 +225,9 @@ pub struct FitRequest {
     pub source_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Independent token histories and phase interventions for the installed recurrent register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_request: Option<TensorFile>,
     pub checkpoint: FitCheckpoint,
     pub capture: CaptureFile,
     #[serde(skip_serializing_if = "Option::is_none")]

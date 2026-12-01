@@ -141,6 +141,8 @@ pub struct DynamicBankRelease {
     pub installed_substrate: InstalledSubstrate,
     pub widened_slots: usize,
     pub bank_payloads_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutters: Option<recurrent::VerifiedShutterReplay>,
     pub replay_sha256: String,
 }
 impl DynamicBankRelease {
@@ -162,25 +164,29 @@ impl DynamicBankRelease {
     }
 
     fn replay_digest(&self) -> Result<String, V2CompilerError> {
-        hash_record(
-            b"portia.dynamic_release.v1",
-            &(
-                self.routing.protocol,
-                self.widened_slots,
-                self.mode,
-                self.compute_dtype,
-                &self.routing.steered_banks,
-                &self.routing.declared_base_passthrough_banks,
-                &self.installed_substrate.sha256,
-                &self.bank_payloads_sha256,
-            ),
-        )
+        let overlay = hash_record(b"portia.dynamic_release.v1", &(
+            self.routing.protocol, self.widened_slots, self.mode, self.compute_dtype,
+            &self.routing.steered_banks, &self.routing.declared_base_passthrough_banks,
+            &self.installed_substrate.sha256, &self.bank_payloads_sha256))?;
+        match self.recurrent_shutter_sha256()? {
+            Some(sha) => hash_record(b"portia.dynamic_release.recurrent.v1", &(overlay, sha)),
+            None => Ok(overlay),
+        }
+    }
+
+    pub fn recurrent_shutter_sha256(&self) -> Result<Option<String>,V2CompilerError> {
+        self.recurrent_shutters.as_ref().map(|proof| hash_record(b"portia.recurrent.shutter.replay.v1",proof)).transpose()
     }
 
     /// Verify the worker-reported content commitment before admitting a remote mount.
     pub fn verify_commitment(&self) -> Result<(), V2CompilerError> {
         self.routing.validate()?;
         self.installed_substrate.validate()?;
+        match (&self.installed_substrate.recurrent_host,&self.recurrent_shutters) {
+            (Some(host), Some(proof)) => proof.validate(host,&self.routing,&self.installed_substrate.sha256,&self.bank_payloads_sha256)?,
+            (None,None) => (),
+            _ => return Err(invalid("resident recurrent host and verified shutter replay must be present together")),
+        }
         if !portia_core::provenance::is_valid_sha256_hex(&self.bank_payloads_sha256)
             || self.replay_digest()? != self.replay_sha256
         {
@@ -256,8 +262,41 @@ impl DynamicBankRelease {
                 "dynamic bank release width, executable or replay digest changed",
             ));
         }
+        if let Some(proof) = &self.recurrent_shutters {
+            verify_shutter_drivers(cart, proof)?;
+        }
         Ok(())
     }
+}
+
+/// Hash one physical dynamic-bank driver including its phase, layer and exact emitted slot matrix.
+pub fn shutter_driver_sha256(bank: CartridgeBank, layer: portia_core::LayerIndex, entry: &super::WireSlotEntryJson) -> Result<String,V2CompilerError> {
+    hash_record(b"portia.recurrent.shutter.driver.v1", &(bank, layer, entry))
+}
+
+fn verify_shutter_drivers<K: ManifestCoordKey>(cart: &WireCartridgeManifest<K>, proof: &recurrent::VerifiedShutterReplay) -> Result<(),V2CompilerError> {
+    let entries = |bank,layer| cart.banks.get(&portia_core::WireBankKey(bank)).into_iter()
+        .flat_map(move |layers| layers.iter().filter(move |(k,_)| k.as_layer_index()==Some(layer)).flat_map(|(_,values)|values));
+    for phase in &proof.probes {
+        if let Some(driver) = &phase.driver {
+            let mut matches = entries(phase.bank, driver.layer).filter(|e|e.slot_lo < driver.slot_hi && driver.slot_lo < e.slot_hi);
+            let entry = matches.next().ok_or_else(|| invalid("missing shutter bank driver"))?;
+            if matches.next().is_some() || entry.slot_lo != driver.slot_lo || entry.slot_hi != driver.slot_hi
+                || shutter_driver_sha256(phase.bank,driver.layer,entry)? != driver.coefficients_sha256 {
+                return Err(invalid("shutter driver differs from the actual phase bank coefficients"));
+            }
+            for peer in &proof.probes {
+                if peer.bank == phase.bank && peer.slot != phase.slot && peer.driver.as_ref().is_some_and(|d| d.layer == driver.layer && d.slot_lo < driver.slot_hi && driver.slot_lo < d.slot_hi) {
+                    return Err(invalid("independent shutter slots claim overlapping drivers"));
+                }
+                if peer.slot == phase.slot && peer.driver.is_none()
+                    && entries(peer.bank,driver.layer).any(|e|e.slot_lo < driver.slot_hi && driver.slot_lo < e.slot_hi) {
+                    return Err(invalid("off phase carries an active recurrent shutter slot"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
@@ -275,6 +314,14 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         routing: &BankRoutingPlan,
         installed_substrate: InstalledSubstrate,
     ) -> Result<(), V2CompilerError> {
+        self.bind_dynamic_bank_release_with_shutters(routing, installed_substrate, None)
+    }
+
+    /// Authenticate all reachable phases and the actual coefficients controlling a resident register.
+    pub fn bind_dynamic_bank_release_with_shutters(
+        &mut self, routing: &BankRoutingPlan, installed_substrate: InstalledSubstrate,
+        proof: Option<recurrent::VerifiedShutterReplay>,
+    ) -> Result<(), V2CompilerError> {
         let mut release = DynamicBankRelease {
             routing: routing.clone(),
             compute_dtype: self
@@ -290,6 +337,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             widened_slots: self.widened_slots,
             bank_payloads_sha256: self.physical_executable_sha256()?,
             replay_sha256: String::new(),
+            recurrent_shutters: proof,
         };
         release.replay_sha256 = release.replay_digest()?;
         release.validate(self)?;
