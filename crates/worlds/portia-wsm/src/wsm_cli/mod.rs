@@ -66,11 +66,11 @@ pub enum WsmSubcommand {
         #[arg(long, default_value = "dev")]
         partition: String,
         /// Procedural world generator source (`category` | `quantitative`).
-        #[arg(long, default_value = "category")]
-        world_source: String,
+        #[arg(long, default_value = "category", value_parser = parse_wsm_world_source)]
+        world_source: WsmWorldSource,
         /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
-        #[arg(long, default_value = "mixed")]
-        magnitude_band: String,
+        #[arg(long, default_value = "mixed", value_parser = parse_wsm_magnitude_band)]
+        magnitude_band: MagnitudeProfile,
         /// Explicit `CartridgeBank` override (otherwise auto-selected from mounted manifest).
         #[arg(long)]
         bank: Option<String>,
@@ -138,11 +138,11 @@ pub enum WsmSubcommand {
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
         /// Procedural world generator source (`category` | `quantitative`).
-        #[arg(long, default_value = "category")]
-        world_source: String,
+        #[arg(long, default_value = "category", value_parser = parse_wsm_world_source)]
+        world_source: WsmWorldSource,
         /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
-        #[arg(long, default_value = "mixed")]
-        magnitude_band: String,
+        #[arg(long, default_value = "mixed", value_parser = parse_wsm_magnitude_band)]
+        magnitude_band: MagnitudeProfile,
         /// Capture live `bf16` background prefixes into `"background_activations"` and require exact `bf16` zero (`z_neg <= -100.0`).
         #[arg(long, default_value_t = false)]
         exact_bf16_zero: bool,
@@ -224,11 +224,11 @@ pub enum WsmSubcommand {
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
         /// Procedural world generator source (`category` | `quantitative`).
-        #[arg(long, default_value = "category")]
-        world_source: String,
+        #[arg(long, default_value = "category", value_parser = parse_wsm_world_source)]
+        world_source: WsmWorldSource,
         /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
-        #[arg(long, default_value = "mixed")]
-        magnitude_band: String,
+        #[arg(long, default_value = "mixed", value_parser = parse_wsm_magnitude_band)]
+        magnitude_band: MagnitudeProfile,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -256,7 +256,7 @@ pub struct CustodyEvalConfig {
 }
 
 /// Parse `--world-source <category|quantitative>`.
-pub fn parse_wsm_world_source(raw: &str) -> Result<WsmWorldSource> {
+fn parse_wsm_world_source(raw: &str) -> Result<WsmWorldSource> {
     WsmWorldSource::from_cli_slug(raw).ok_or_else(|| {
         anyhow::anyhow!(
             "invalid --world-source {raw:?}; expected `category` or `quantitative`"
@@ -265,7 +265,7 @@ pub fn parse_wsm_world_source(raw: &str) -> Result<WsmWorldSource> {
 }
 
 /// Parse `--magnitude-band <standard|gsm-hard|mixed>`.
-pub fn parse_wsm_magnitude_band(raw: &str) -> Result<MagnitudeProfile> {
+fn parse_wsm_magnitude_band(raw: &str) -> Result<MagnitudeProfile> {
     MagnitudeProfile::from_cli_slug(raw).ok_or_else(|| {
         anyhow::anyhow!(
             "invalid --magnitude-band {raw:?}; expected `standard`, `gsm-hard`, or `mixed`"
@@ -366,8 +366,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             tensor_vm_bundle_dir,
         } => {
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
-            let parsed_world_source = parse_wsm_world_source(&world_source)?;
-            let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
             if parsed_partition == CategoryPartition::InternalFresh {
                 ensure!(
                     watch_cartridge.is_none(),
@@ -402,7 +400,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 watch_cartridge: watch_cartridge.clone(),
                 max_anchor_replays_per_epoch: effective_max_anchor_replays,
             };
-            parsed_world_source.validate_stream(&config)?;
+            world_source.validate_stream(&config)?;
             let mut executor = LiveQwenEpochExecutor::spawn_with_family(
                 &model,
                 model_family.as_deref(),
@@ -416,8 +414,8 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             .with_tensor_vm_bundle_dir(tensor_vm_bundle_dir)?;
             let transitions = run_unbounded_category_epoch_stream_with_source(
                 &config,
-                parsed_world_source,
-                parsed_magnitude_band,
+                world_source,
+                magnitude_band,
                 &mut executor,
             )?;
             println!("{}", serde_json::to_string_pretty(&transitions)?);
@@ -498,8 +496,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             protect_stock_pass_stems,
             equation_trigger_cursor,
         } => {
-            let parsed_world_source = parse_wsm_world_source(&world_source)?;
-            let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
             let metadata = run_wsm_harvest(WsmHarvestConfig {
                 guard_roots,
                 motor_turns,
@@ -510,8 +506,8 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 lanes,
                 inspect_layer,
                 seed,
-                world_source: parsed_world_source,
-                magnitude_band: parsed_magnitude_band,
+                world_source,
+                magnitude_band,
                 bf16_background_prefixes: exact_bf16_zero.then_some(num_background_prefixes),
                 protect_stock_pass_stems,
                 equation_trigger_cursor,
@@ -586,13 +582,11 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             magnitude_band,
             out_json,
         } => {
-            let parsed_world_source = parse_wsm_world_source(&world_source)?;
-            let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
             run_export_fit_bank_with_options(
                 pairs,
                 seed,
-                parsed_world_source,
-                parsed_magnitude_band,
+                world_source,
+                magnitude_band,
                 &out_json,
             )
         }

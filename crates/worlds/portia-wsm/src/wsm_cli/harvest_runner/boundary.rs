@@ -39,7 +39,7 @@ impl BoundaryRows {
             groups.entry(mode).or_default().push(
                 GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone(), stock_prefix:Some(edge.fail.evidence.prompt_token_ids.clone()) },
                 GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone(), stock_prefix:Some(edge.pass.evidence.prompt_token_ids.clone()) },
-                &edge.fail.seed.root, HarvestPack::Quantitative(edge.flipped_axis), HarvestFitWitness::Quantitative { boundary_row: i });
+                &edge.fail.seed.root, HarvestPack::Quantitative(edge.flipped_axis), HarvestFitWitness::Quantitative { boundary_row: i }, CorrectionObservation::Incoming);
         }
     }
     }
@@ -266,6 +266,7 @@ fn grade_boundary(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
     use portia_worlds_extra::category::reduction::quantitative::QuantitativeTwinFamily;
     use portia_worlds_extra::category::{
@@ -459,15 +460,25 @@ for line in sys.stdin:
         // One stochastic split must not consume the independent greedy label.
         let stochastic = HarvestSupervisionMode::StochasticRescue;
         let mut groups = BTreeMap::<_, GateRows>::new();
-        groups.entry(stochastic).or_default().push(GateActivation {stock_prefix:None, pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {stock_prefix:None, pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
-            HarvestFitWitness::Sibling { pair_id: "stochastic".into() });
+        groups.entry(stochastic).or_default().push(GateActivation {stock_prefix:None, pre_mlp:vec![-4.0], residual:vec![3.0]}, GateActivation {stock_prefix:None, pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
+            HarvestFitWitness::Sibling { pair_id: "stochastic".into() },
+            CorrectionObservation::BlockOutput { on: vec![-5.0], off: vec![3.0] });
         let mut held_out = pair.root_id.clone();
         held_out.partition = CategoryPartition::InternalDev;
         groups.get_mut(&stochastic).unwrap().push(
             GateActivation { stock_prefix: None, pre_mlp: vec![100.0], residual: vec![100.0] },
             GateActivation { stock_prefix: None, pre_mlp: vec![-100.0], residual: vec![-100.0] },
             &held_out, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: "guard".into() },
+            CorrectionObservation::BlockOutput { on: vec![900.0], off: vec![-900.0] },
         );
+        // Identical pre-normalization residuals cannot set the rescue readout. The two
+        // supervision modes can use this same measured block output with opposite polarity.
+        let observed = groups.get_mut(&stochastic).unwrap();
+        assert_eq!(observed.readout(stochastic, 1).unwrap(), [1.0]);
+        assert_eq!(observed.readout(HarvestSupervisionMode::EquationStyle, 1).unwrap(), [-1.0]);
+        std::mem::swap(&mut observed.on_block_outputs, &mut observed.off_block_outputs);
+        assert_eq!(observed.readout(stochastic, 1).unwrap(), [-1.0]);
+        std::mem::swap(&mut observed.on_block_outputs, &mut observed.off_block_outputs);
         measurements.add_gate_rows(&mut groups, false);
         let (circuit, obligations) = supervision::declare_subcones(&groups, supervision::HarvestHosts {inspect:1, sequence:None}, 1, false, false).unwrap();
         let stages = circuit.capture_plan().unwrap().stages;

@@ -159,7 +159,7 @@ def _register_site_hook(
     hook_point: str,
     transform_last_token_fn: Any,
 ) -> Any:
-    """Attach a forward or pre-forward hook on `layer_mod` according to `hook_point`."""
+    """Apply the intervention before observation hooks at the same site."""
     if hook_point == LayerHookPoint.PRE_MLP_NORMALIZED.value:
         norm_mod = getattr(layer_mod, "post_attention_layernorm", None)
         if norm_mod is None or not hasattr(norm_mod, "register_forward_hook"):
@@ -172,7 +172,7 @@ def _register_site_hook(
                 return out
             return (tc,) + out[1:] if isinstance(out, tuple) else tc
 
-        return norm_mod.register_forward_hook(_norm_hook)
+        return norm_mod.register_forward_hook(_norm_hook, prepend=True)
 
     if hook_point == LayerHookPoint.RESID_PRE.value:
         def _pre_hook(_mod: Any, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
@@ -193,7 +193,7 @@ def _register_site_hook(
             return out
         return (tc,) + out[1:] if isinstance(out, tuple) else tc
 
-    return layer_mod.register_forward_hook(_post_hook)
+    return layer_mod.register_forward_hook(_post_hook, prepend=True)
 
 
 def _register_multi_layer_capture_hooks(
@@ -201,6 +201,8 @@ def _register_multi_layer_capture_hooks(
     capture_layers: Sequence[int],
     capture_residual: bool,
     sink: dict[int, dict[str, torch.Tensor]],
+    *,
+    capture_block_output: bool = False,
 ) -> list[Any]:
     """Attach read-only `post_attention_layernorm` hooks storing `[B, D]` fp32 CPU snapshots per layer."""
     handles: list[Any] = []
@@ -229,6 +231,12 @@ def _register_multi_layer_capture_hooks(
 
         return _cap
 
+    def _block_output(lid: int) -> Any:
+        def _cap(_mod: Any, _inputs: Any, output: Any) -> None:
+            hidden = output[0] if isinstance(output, tuple) else output
+            sink[lid]["post_mlp_residual"] = hidden[:, -1, :].detach().to(device="cpu", dtype=torch.float32)
+        return _cap
+
     try:
         for lid in capture_layers:
             if not 0 <= int(lid) < len(layers):
@@ -243,6 +251,8 @@ def _register_multi_layer_capture_hooks(
                 handles.append(norm_mod.register_forward_hook(fn, with_kwargs=True))
             except TypeError:
                 handles.append(norm_mod.register_forward_hook(fn))
+            if capture_block_output:
+                handles.append(layers[lid].register_forward_hook(_block_output(lid)))
     except BaseException:
         for h in handles:
             h.remove()
@@ -260,8 +270,9 @@ def _extract_batch_row_layer_map(
         entry: dict[str, list[float]] = {
             "pre_mlp": [float(v) for v in rec["pre_mlp"][row_idx].tolist()]
         }
-        if "residual" in rec:
-            entry["residual"] = [float(v) for v in rec["residual"][row_idx].tolist()]
+        for name in ("residual", "post_mlp_residual"):
+            if name in rec:
+                entry[name] = [float(v) for v in rec[name][row_idx].tolist()]
         out[str(lid)] = entry
     return out
 

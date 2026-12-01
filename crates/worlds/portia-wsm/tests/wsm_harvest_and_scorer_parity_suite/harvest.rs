@@ -148,6 +148,30 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
         );
     }
 
+    let width_dir = tmp.path().join("wrong_width");
+    fs::create_dir(&width_dir).unwrap();
+    let wrong_width = Command::new(portia_lab_bin())
+        .current_dir(&width_dir)
+        .env("PORTIA_WORKER_SCRIPT", &mock_py)
+        .env("MOCK_RESOLVED_CKPT_DIR", &ckpt_dir)
+        .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path)
+        .env("MOCK_HELLO_DTYPE", "float16")
+        .env("MOCK_HELLO_MLP_WIDTH", "3072")
+        .args([
+            "harvest",
+            "--model", "fixture/tiny-qwen3-base",
+            "--roots", "2",
+            "--lanes", "2",
+            "--inspect-layer", "0",
+            "--out-spec-json", "spec.json",
+            "--out-sidecar-safetensors", "sc.safetensors",
+        ])
+        .output()
+        .expect("run harvest against mismatched worker width");
+    assert!(!wrong_width.status.success());
+    assert!(String::from_utf8_lossy(&wrong_width.stderr).contains("installed checkpoint width"));
+    assert!(!width_dir.join("sc.safetensors").exists());
+
     // `(a)(2)` `[witness]` Missing `model.norm.weight` OR missing snapshot `config.json` (even when
     // `measured_hello` is populated!) MUST fail closed rather than substituting `1.0`s or `"0".repeat(64)`:
     let ckpt_missing_norm = tmp.path().join("snap_missing_norm");
