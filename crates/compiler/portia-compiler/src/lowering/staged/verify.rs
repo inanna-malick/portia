@@ -303,21 +303,27 @@ pub fn verify_stage_interference(
     evidence: &[CapturedStageInputs<'_>],
     report: &StageInterferenceReport,
 ) -> Result<(), V2CompilerError> {
+    let count = allocation.coalesced_groups.len();
+    if count != report.allocated_groups || report.omitted_groups.iter().any(|&g| g >= count) {
+        return Err(invalid(
+            "report group census differs from registered allocation",
+        ));
+    }
+    let retained: BTreeSet<_> = (0..count)
+        .filter(|g| !report.omitted_groups.contains(g))
+        .collect();
     let measured = measure_stage_interference(
         circuit,
         allocation,
         manifest,
         evidence.len(),
-        None,
+        (!report.omitted_groups.is_empty()).then_some(&retained),
         |stage, all, sha| {
-            measure_stage(
-                stage,
-                all,
-                allocation,
-                manifest,
-                sha,
-                &evidence[stage.stage_index],
-            )
+            let ordinal = all
+                .iter()
+                .position(|s| s.stage_index == stage.stage_index)
+                .ok_or_else(|| invalid("unknown stage ordinal"))?;
+            measure_stage(stage, all, allocation, manifest, sha, &evidence[ordinal])
         },
     )?;
     if measured != *report {

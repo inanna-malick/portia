@@ -66,7 +66,6 @@ fn invalid(detail: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(detail.into())
 }
 
-type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
 
 impl ArchivedStagePass {
     /// Record the callback's measured receiver tensors, using the same order and token histories
