@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct SharedRewriteTransport {
     model_label: String,
+    seal_luna: bool,
     factory: Arc<dyn Fn() -> Box<dyn ChatCompletionTransport + Send> + Send + Sync>,
 }
 
@@ -60,6 +61,7 @@ impl SharedRewriteTransport {
         let shared = Arc::new(Mutex::new(transport));
         Self {
             model_label: label,
+            seal_luna: false,
             factory: Arc::new(move || {
                 let cloned = shared
                     .lock()
@@ -82,7 +84,10 @@ impl SharedRewriteTransport {
                     .model_override()
                     .unwrap_or(DEFAULT_CODEX_LUNA_MODEL)
                     .to_string();
-                Ok(Some(Self::new(transport, label)))
+                anyhow::ensure!(label == DEFAULT_CODEX_LUNA_MODEL, "Luna authoring requires {DEFAULT_CODEX_LUNA_MODEL}");
+                let mut rw = Self::new(transport, label);
+                rw.seal_luna = rw.model_label == DEFAULT_CODEX_LUNA_MODEL;
+                Ok(Some(rw))
             }
             NurserySynthMode::OpenAi => {
                 let transport = AutoOpenAiTransport::from_env(openai_model)?;
@@ -97,7 +102,9 @@ impl SharedRewriteTransport {
         &self.model_label
     }
 
-    fn spawn_instance(&self) -> Box<dyn ChatCompletionTransport + Send> {
+    pub(super) fn is_seal_luna(&self) -> bool { self.seal_luna }
+
+    pub(super) fn spawn_instance(&self) -> Box<dyn ChatCompletionTransport + Send> {
         (self.factory)()
     }
 }

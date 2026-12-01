@@ -108,6 +108,9 @@ pub enum LabCommands {
         /// Load a pre-verified `NurseryScenarioBankJson` from `<PATH>` for `--oracle-capture-out` (`CalibrationTrain`) or scenario-tree evaluation (`HeldOutEval`).
         #[arg(long)]
         load_bank_json: Option<PathBuf>,
+        /// Use the stored language-specific commissioning request or its verified Luna rewrite.
+        #[arg(long, value_enum, requires = "load_bank_json")]
+        prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,
         /// Optional paired canary `HeldOutEval` bank JSON spliced into `--save-bank-json` (`E1` rolling fresh + canary split).
         #[arg(long)]
         canary_bank_json: Option<PathBuf>,

@@ -1212,7 +1212,7 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
         partition: tree.world.spec.partition,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 42,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![bad_tree],
         canonical_intents_by_tree: std::collections::BTreeMap::new(),
     };

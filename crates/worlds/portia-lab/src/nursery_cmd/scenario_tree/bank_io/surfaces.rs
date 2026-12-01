@@ -1,0 +1,561 @@
+//! Immutable language-specific bank surfaces and resumable, public-input-only Luna authoring.
+use super::{
+    register::{persona_prompt, register, same_commission},
+    *,
+};
+use crate::synth_user::{ChatCompletionRequest, ChatMessage, DEFAULT_CODEX_LUNA_MODEL};
+use anyhow::{anyhow, ensure};
+use portia_nursery::procedural_sql::{PersonaCard, SqlPromptLexemeScanner};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+const PROTOCOL: &str = "sql-localized-commission-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredPromptSurface {
+    Canonical,
+    Luna,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LunaSeal {
+    protocol: String,
+    /// Each key is the digest of the complete request and the verbatim returned JSON.
+    batches: BTreeMap<String, BatchTranscript>,
+    /// A commission can appear in several physical worlds. One accepted response is authoritative.
+    accepted: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct BatchTranscript {
+    request: ChatCompletionRequest,
+    raw_response: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    id: String,
+    utterance: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answers {
+    answers: Vec<Answer>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Commission {
+    language: ScenarioLanguage,
+    persona: PersonaCard,
+    canonical: String,
+}
+
+impl Commission {
+    fn id(&self) -> Result<String> {
+        digest(&(PROTOCOL, DEFAULT_CODEX_LUNA_MODEL, self))
+    }
+}
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Choose register from the public session opening. Matched physical worlds with the
+/// same opening keep the same persona, including when the evidence later diverges.
+pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
+    trees: &mut [ScenarioBranchTree],
+) -> Result<()> {
+    for tree in trees {
+        if tree.channel.is_subagent() || tree.world.operational().is_none() {
+            continue;
+        }
+        let mut personas = BTreeMap::new();
+        for node in &mut tree.nodes {
+            let lang = node.language();
+            let reg = register(lang);
+            let body = super::register::remove_frame(&node.user_prompt, &reg);
+            let card = if let Some(parent) = node.parent_node_id() {
+                *personas.get(&parent).context("missing parent persona")?
+            } else {
+                let compatible: Vec<_> = PersonaCard::ALL
+                    .into_iter()
+                    .filter(|c| c.is_compatible_with_language(lang))
+                    .collect();
+                compatible[Sha256::digest(body.as_bytes())[0] as usize % compatible.len()]
+            };
+            personas.insert(node.node_id(), card);
+            node.session.actor.persona = card;
+            node.user_prompt = persona_prompt(body, lang, card);
+        }
+    }
+    Ok(())
+}
+
+fn validate_pair(
+    tree: &ScenarioBranchTree,
+    node: &ScenarioBranchNode,
+    canonical: &str,
+    natural: &str,
+) -> Result<()> {
+    ensure!(natural != canonical, "Luna copied the canonical surface");
+    ensure!(
+        same_commission(canonical, natural, node.language()),
+        "commission scope, polarity, facts or semantic operators changed"
+    );
+    for s in [canonical, natural] {
+        validate_rewritten_utterance(&tree.world, node, s)?;
+    }
+    SqlPromptLexemeScanner::verify_surface_literals(&node.prompt_contract, canonical, natural)
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+fn batch_request(
+    inputs: &BTreeMap<String, Commission>,
+    feedback: &str,
+) -> Result<ChatCompletionRequest> {
+    let languages: BTreeSet<_> = inputs.values().map(|r| r.language).collect();
+    let mut rules = BTreeMap::new();
+    for lang in languages {
+        let r = register(lang);
+        rules.insert(lang.iso_code(), serde_json::json!({"openings":r.openings,"closings":r.closings,"equivalent_phrases":r.equivalents}));
+    }
+    let system = format!("You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Rephrase the public commission using equivalent expressions from the locale's phrase groups; if applicable, rewrite the body, not only its salutation. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {}. {feedback}", serde_json::to_string(&rules)?);
+    Ok(ChatCompletionRequest {
+        model: DEFAULT_CODEX_LUNA_MODEL.to_owned(),
+        messages: vec![
+            ChatMessage::system(system),
+            ChatMessage::user(serde_json::to_string(inputs)?),
+        ],
+        temperature: None,
+        max_completion_tokens: 8192,
+    })
+}
+
+fn schema() -> serde_json::Value {
+    serde_json::json!({"type":"object","additionalProperties":false,"required":["answers"],"properties":{
+        "answers":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","utterance"],"properties":{
+            "id":{"type":"string"},"utterance":{"type":"string"}}}}}})
+}
+
+fn batch_answers(batch: &BatchTranscript) -> Result<BTreeMap<String, String>> {
+    let raw: serde_json::Value = portia_core::exo::tml_v0::deserialize_strict_json_value(
+        &mut serde_json::Deserializer::from_str(batch.raw_response.trim()),
+    )?;
+    let answers: Answers = serde_json::from_value(raw)?;
+    let mut outputs = BTreeMap::new();
+    for response in answers.answers {
+        ensure!(
+            outputs.insert(response.id, response.utterance).is_none(),
+            "duplicate Luna response ID"
+        );
+    }
+    let inputs: BTreeMap<String, Commission> = serde_json::from_str(
+        &batch
+            .request
+            .messages
+            .last()
+            .context("missing commission inputs")?
+            .content,
+    )?;
+    ensure!(
+        inputs.keys().eq(outputs.keys()),
+        "Luna response does not cover the complete submitted batch"
+    );
+    for (id, commission) in inputs {
+        ensure!(commission.id()? == id, "stale Luna request digest");
+    }
+    ensure!(
+        batch.request.model == DEFAULT_CODEX_LUNA_MODEL,
+        "unexpected Luna model"
+    );
+    Ok(outputs)
+}
+
+fn cache_dir() -> Result<PathBuf> {
+    let cache = std::env::var_os("PORTIA_LUNA_REWRITE_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME").map(|dir| PathBuf::from(dir).join("portia/luna"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".cache/portia/luna"))
+        })
+        .context("set PORTIA_LUNA_REWRITE_CACHE to a writable directory")?
+        .join(PROTOCOL);
+    std::fs::create_dir_all(cache.join("batches"))?;
+    std::fs::create_dir_all(cache.join("accepted"))?;
+    Ok(cache)
+}
+
+type Coordinates = BTreeMap<String, Vec<(usize, usize)>>;
+type AcceptedBatch = (BatchTranscript, BTreeMap<String, String>);
+
+fn verify_answer(
+    trees: &[ScenarioBranchTree],
+    coordinates: &Coordinates,
+    id: &str,
+    utterance: &str,
+) -> Result<()> {
+    for &(t, n) in &coordinates[id] {
+        let tree = &trees[t];
+        let node = &tree.nodes[n];
+        validate_pair(tree, node, &node.user_prompt, utterance)
+            .with_context(|| format!("tree {} node {n}", tree.tree_id))?;
+    }
+    Ok(())
+}
+
+fn submit_batch(
+    transport: &SharedRewriteTransport,
+    mut inputs: BTreeMap<String, Commission>,
+    trees: &[ScenarioBranchTree],
+    coordinates: &Coordinates,
+    cache: &Path,
+) -> Result<Vec<AcceptedBatch>> {
+    let mut accepted = Vec::new();
+    let mut feedback = String::new();
+    let mut chat = transport.spawn_instance();
+    for _ in 0..4 {
+        let request = batch_request(&inputs, &feedback)?;
+        let raw_response = chat.complete_chat_with_schema(&request, Some(&schema()))?;
+        let batch = BatchTranscript {
+            request,
+            raw_response,
+        };
+        let hash = digest(&batch)?;
+        crate::write_json_atomic_persist(
+            &cache.join("batches").join(format!("{hash}.json")),
+            &batch,
+        )?;
+        let answers = match batch_answers(&batch) {
+            Ok(answers) => answers,
+            Err(err) => {
+                feedback = format!("Last response rejected: {err}");
+                continue;
+            }
+        };
+        feedback.clear();
+        let mut ok = BTreeMap::new();
+        for (id, natural) in answers {
+            match verify_answer(trees, coordinates, &id, &natural) {
+                Ok(()) => {
+                    crate::write_json_atomic_persist(
+                        &cache.join("accepted").join(format!("{id}.json")),
+                        &hash,
+                    )?;
+                    inputs.remove(&id);
+                    ok.insert(id, natural);
+                }
+                Err(err) => {
+                    use std::fmt::Write;
+                    writeln!(feedback, "{id}: {err:#}")?;
+                }
+            }
+        }
+        if !ok.is_empty() {
+            accepted.push((batch, ok));
+        }
+        if inputs.is_empty() {
+            return Ok(accepted);
+        }
+    }
+    anyhow::bail!(
+        "Luna seal rejected after four attempts; raw batches retained at {}: {feedback}",
+        cache.display()
+    )
+}
+
+pub(super) fn seal_luna_bank(
+    partition: WorldPartition,
+    channel: InteractionChannel,
+    seed: u64,
+    mut trees: Vec<ScenarioBranchTree>,
+    rw: &SharedRewriteTransport,
+    concurrency: usize,
+) -> Result<NurseryScenarioBankJson> {
+    author_personas(&mut trees)?;
+    let cache = cache_dir()?;
+    // Different bank processes may share public commissions. Serialize the cache fill
+    // while each process submits independent model batches concurrently.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(cache.join("seal.lock"))?;
+    lock.lock()?;
+    let mut jobs = BTreeMap::new();
+    let mut coordinates = Coordinates::new();
+    let mut canonical = BTreeMap::new();
+    for (t, tree) in trees.iter().enumerate() {
+        let mut requests = BTreeMap::new();
+        for (n, node) in tree.nodes.iter().enumerate() {
+            let commission = Commission {
+                language: node.language(),
+                persona: node.persona(),
+                canonical: node.user_prompt.clone(),
+            };
+            let id = commission.id()?;
+            coordinates.entry(id.clone()).or_default().push((t, n));
+            jobs.insert(id, commission);
+            requests.insert(node.node_id(), node.user_prompt.clone());
+        }
+        canonical.insert(tree.tree_id.clone(), requests);
+    }
+    let mut seal = LunaSeal {
+        protocol: PROTOCOL.into(),
+        batches: BTreeMap::new(),
+        accepted: BTreeMap::new(),
+    };
+    let mut outputs = BTreeMap::new();
+    let mut pending = Vec::new();
+    for (id, job) in jobs {
+        let path = cache.join("accepted").join(format!("{id}.json"));
+        if path.try_exists()? {
+            let hash: String = serde_json::from_slice(&std::fs::read(path)?)?;
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid cached batch digest"
+            );
+            let batch: BatchTranscript = serde_json::from_slice(&std::fs::read(
+                cache.join("batches").join(format!("{hash}.json")),
+            )?)?;
+            ensure!(digest(&batch)? == hash, "cached Luna batch digest mismatch");
+            let natural = batch_answers(&batch)?
+                .remove(&id)
+                .context("cached batch lacks expected commission")?;
+            verify_answer(&trees, &coordinates, &id, &natural)?;
+            seal.batches.insert(hash.clone(), batch);
+            seal.accepted.insert(id.clone(), hash);
+            outputs.insert(id, natural);
+        } else {
+            pending.push((id, job));
+        }
+    }
+    let batches: Vec<BTreeMap<_, _>> = pending
+        .chunks(12)
+        .map(|s| s.iter().cloned().collect())
+        .collect();
+    eprintln!(
+        "Luna seal: {} cached, {} pending commissions in {} batches",
+        outputs.len(),
+        pending.len(),
+        batches.len()
+    );
+    let results: Vec<_> = std::thread::scope(|scope| -> Result<Vec<_>> {
+        // The transport already limits concurrent Codex subprocesses. Use bounded threads
+        // since a Codex call itself enters the shared lab Tokio runtime.
+        let mut all = Vec::new();
+        for chunk in batches.chunks(concurrency.clamp(1, 8)) {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|batch| {
+                    scope.spawn(|| submit_batch(rw, batch.clone(), &trees, &coordinates, &cache))
+                })
+                .collect();
+            for handle in handles {
+                all.extend(
+                    handle
+                        .join()
+                        .map_err(|_| anyhow!("Luna batch worker panicked"))??,
+                );
+            }
+        }
+        Ok(all)
+    })?;
+    for (batch, answers) in results {
+        let hash = digest(&batch)?;
+        for (id, natural) in answers {
+            seal.accepted.insert(id.clone(), hash.clone());
+            outputs.insert(id, natural);
+        }
+        seal.batches.insert(hash, batch);
+    }
+    for (id, where_used) in coordinates {
+        for (t, n) in where_used {
+            trees[t].nodes[n].user_prompt.clone_from(&outputs[&id]);
+        }
+    }
+    Ok(NurseryScenarioBankJson {
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+        partition,
+        channel,
+        seed,
+        rewriter_model: Some(DEFAULT_CODEX_LUNA_MODEL.into()),
+        luna_seal: Some(seal),
+        selected_prompt_surface: None,
+        surface: None,
+        trees,
+        canonical_intents_by_tree: canonical,
+    })
+}
+
+impl LunaSeal {
+    pub(super) fn verify(&self, bank: &NurseryScenarioBankJson) -> Result<()> {
+        ensure!(
+            self.protocol == PROTOCOL
+                && bank.rewriter_model.as_deref() == Some(DEFAULT_CODEX_LUNA_MODEL)
+                && !bank.channel.is_subagent(),
+            "invalid bank Luna seal"
+        );
+        let mut answers = BTreeMap::new();
+        for (hash, batch) in &self.batches {
+            ensure!(digest(batch)? == *hash, "Luna transcript digest mismatch");
+            answers.insert(hash, batch_answers(batch)?);
+        }
+        let mut used = BTreeSet::new();
+        for tree in &bank.trees {
+            let canonical = bank
+                .canonical_intents_by_tree
+                .get(&tree.tree_id)
+                .context("missing localized canonical surface")?;
+            for node in &tree.nodes {
+                let source = canonical
+                    .get(&node.node_id())
+                    .context("missing node canonical surface")?;
+                let id = Commission {
+                    language: node.language(),
+                    persona: node.persona(),
+                    canonical: source.clone(),
+                }
+                .id()?;
+                let hash = self
+                    .accepted
+                    .get(&id)
+                    .context("missing accepted Luna receipt")?;
+                let expected = answers
+                    .get(hash)
+                    .and_then(|a| a.get(&id))
+                    .context("missing Luna response")?;
+                ensure!(
+                    expected == &node.user_prompt,
+                    "issued Luna prompt differs from raw response"
+                );
+                validate_pair(tree, node, source, expected)?;
+                used.insert(id);
+            }
+        }
+        ensure!(
+            used.iter().eq(self.accepted.keys())
+                && self.batches.keys().collect::<BTreeSet<_>>() == self.accepted.values().collect(),
+            "unreferenced Luna receipt"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth_user::ChatCompletionTransport;
+    use portia_nursery::procedural_sql::tree::build_development_eval_portfolio_for_channel;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Clone)]
+    struct TestTransport(Arc<AtomicUsize>);
+
+    impl ChatCompletionTransport for TestTransport {
+        fn complete_chat(&mut self, request: &ChatCompletionRequest) -> Result<String> {
+            let jobs: BTreeMap<String, Commission> =
+                serde_json::from_str(&request.messages.last().unwrap().content)?;
+            let invalid = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+            let answers: Vec<_> = jobs
+                .into_iter()
+                .map(|(id, c)| {
+                    let utterance = if invalid {
+                        format!("{} Assume the answer is yes.", c.canonical)
+                    } else {
+                        format!("{} {}", c.canonical, register(c.language).closings[0])
+                    };
+                    Answer { id, utterance }
+                })
+                .collect();
+            Ok(serde_json::to_string(
+                &serde_json::json!({"answers":answers}),
+            )?)
+        }
+    }
+
+    #[test]
+    fn rejected_raw_response_is_retained_and_only_accepted_bytes_are_selectable() -> Result<()> {
+        let channel = InteractionChannel::HumanColleague;
+        let mut trees = build_development_eval_portfolio_for_channel(channel, 321);
+        trees.truncate(1);
+        author_personas(&mut trees)?;
+        let tree = &trees[0];
+        let mut jobs = BTreeMap::new();
+        let mut coords = Coordinates::new();
+        let mut canonical = BTreeMap::new();
+        for (n, node) in tree.nodes.iter().enumerate() {
+            let c = Commission {
+                language: node.language(),
+                persona: node.persona(),
+                canonical: node.user_prompt.clone(),
+            };
+            let id = c.id()?;
+            jobs.insert(id.clone(), c);
+            coords.entry(id).or_default().push((0, n));
+            canonical.insert(n, node.user_prompt.clone());
+        }
+        let cache = tempfile::tempdir()?;
+        for sub in ["accepted", "batches"] {
+            std::fs::create_dir(cache.path().join(sub))?;
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rw = SharedRewriteTransport::new(TestTransport(calls.clone()), "test fixture");
+        let result = submit_batch(&rw, jobs, &trees, &coords, cache.path())?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read_dir(cache.path().join("batches"))?.count(), 2);
+        let mut seal = LunaSeal {
+            protocol: PROTOCOL.into(),
+            batches: BTreeMap::new(),
+            accepted: BTreeMap::new(),
+        };
+        let tree_id = trees[0].tree_id.clone();
+        for (batch, answers) in result {
+            let hash = digest(&batch)?;
+            for (id, natural) in answers {
+                for &(t, n) in &coords[&id] {
+                    trees[t].nodes[n].user_prompt.clone_from(&natural);
+                }
+                seal.accepted.insert(id, hash.clone());
+            }
+            seal.batches.insert(hash, batch);
+        }
+        let mut bank = NurseryScenarioBankJson {
+            partition: WorldPartition::HeldOutEval,
+            channel,
+            seed: 321,
+            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
+            surface: None,
+            trees,
+            rewriter_model: Some(DEFAULT_CODEX_LUNA_MODEL.into()),
+            selected_prompt_surface: None,
+            luna_seal: Some(seal),
+            canonical_intents_by_tree: BTreeMap::from([(tree_id.clone(), canonical.clone())]),
+        };
+        let published = bank.content_identity()?;
+        for choice in [StoredPromptSurface::Canonical, StoredPromptSurface::Luna] {
+            bank.select_prompt_surface(Some(choice))?;
+            let (tree, _) = bank.prepare_tree(bank.trees[0].clone(), None, false, None, 1, None)?;
+            assert_eq!(
+                tree.nodes[0].user_prompt == canonical[&0],
+                choice == StoredPromptSurface::Canonical
+            );
+            assert_eq!(published, bank.content_identity()?);
+        }
+        bank.trees[0].nodes[0].user_prompt.push_str(" fabricated");
+        assert!(bank.content_identity().is_err());
+        Ok(())
+    }
+}

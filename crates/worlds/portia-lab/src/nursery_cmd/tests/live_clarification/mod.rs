@@ -172,7 +172,7 @@ pub(super) fn play_script(
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 7,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         partition: WorldPartition::HeldOutEval,
         trees: vec![tree.clone()],
         canonical_intents_by_tree: BTreeMap::new(),
