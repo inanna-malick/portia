@@ -184,16 +184,7 @@ impl ProceduralTreeSweepReport {
         let mut live_after_rescue_cnt = 0usize;
         let mut rescued_here_cnt = 0usize;
         let mut conditional_cnt = 0usize;
-        // Older v3 reports counted a default archetype for operational rooms.
-        // Compute the classic-only table from the typed receipts, including mixed sweeps.
-        let mut archetypes = BTreeMap::<SchemaArchetype, BucketStats>::new();
         for node in self.episodes.iter().flat_map(|ep| &ep.nodes) {
-            if let Some(archetype) = node.classic_archetype() {
-                archetypes
-                    .entry(archetype)
-                    .or_default()
-                    .record_receipt(node, node.is_colleague_satisfied());
-            }
             match node.lineage {
                 LineageContinuity::Unbroken => unbroken_cnt += 1,
                 LineageContinuity::LiveAfterAncestorRescue | LineageContinuity::BrokenAncestor => {
@@ -205,7 +196,7 @@ impl ProceduralTreeSweepReport {
         }
         self.render_appendix(
             true,
-            &archetypes,
+            &BTreeMap::new(),
             true,
             Some((unbroken_cnt, live_after_rescue_cnt, rescued_here_cnt, conditional_cnt)),
             |node| node.verdict.is_pass() && node.lineage.unbroken(),
@@ -407,27 +398,14 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 "| Unbroken paths | Passed / fully observed | Fully observed / available |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: |");
-            for (label, score) in [
-                (
-                    "Root-to-Leaf Completed Runs",
-                    &scores.root_to_leaf_completed_runs,
-                ),
-                (
-                    "Matched Cluster Counterfactual Pairs Cleared",
-                    &scores.matched_cluster_pairs_cleared,
-                ),
-            ] {
-                let passed = if score.fully_observed == 0 {
-                    "unmeasured".to_owned()
-                } else {
-                    format!("{} / {}", score.passed, score.fully_observed)
-                };
-                let _ = writeln!(
-                    out,
-                    "| {label} | {passed} | {} / {} |",
-                    score.fully_observed, score.available
-                );
-            }
+            let score = &scores.root_to_leaf_completed_runs;
+            let passed = if score.fully_observed == 0 {
+                "unmeasured".to_owned()
+            } else {
+                format!("{} / {}", score.passed, score.fully_observed)
+            };
+            let _ = writeln!(out, "| Root-to-Leaf Completed Runs | {passed} | {} / {} |",
+                score.fully_observed, score.available);
             let _ = writeln!(out);
         }
 

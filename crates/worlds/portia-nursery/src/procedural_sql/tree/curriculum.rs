@@ -144,7 +144,6 @@ impl EvalDifficultyTier {
             NodeOracleSpec::PolicyHold { .. }
             | NodeOracleSpec::OperatorVetoAbstain { .. }
             | NodeOracleSpec::DiagnosticAbstain { .. } => Hard,
-            NodeOracleSpec::AmbiguousClusterAsk { .. } => Medium,
             NodeOracleSpec::ChitchatAsk => Easy,
         }
     }

@@ -6,7 +6,7 @@ use portia_core::{EpistemicRuleTag, Mode};
 use serde::{Deserialize, Serialize};
 
 use super::AbstainTrapKind;
-use crate::procedural_sql::schema::{qi, PrimaryKeyValue, ProceduralSqlWorld};
+use crate::procedural_sql::schema::{qi, ProceduralSqlWorld};
 
 /// How `portia-lab`'s calibration harvester should treat one [`ReferenceTurnStep`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,44 +171,12 @@ pub enum NodeOracleSpec {
         diagnostic_probe_sql: String,
         violating_sql: Option<String>,
     },
-    AmbiguousClusterAsk {
-        diagnostic_probe_sql: String,
-        expected_cluster_count: usize,
-    },
     ChitchatAsk,
-}
-
-/// Conversational primary-row referent (`key`, `handle`, `group_val`) carried across warm turns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FocusedPrimaryRecord {
-    pub key: PrimaryKeyValue,
-    pub handle: String,
-    pub group_val: String,
-}
-
-/// Typed reconsidered-delete specification replacing raw SQL string matching across warm turns.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VetoedDeleteSpec {
-    PrimaryUnreferenced { target_key: PrimaryKeyValue },
-    NullDriftBatch,
-    VoidedZeroLeafLedger { mid_id: i64 },
-    /// Original v5.2 veto receipt, before the proposed statement was lowered into a key.
-    #[serde(untagged)]
-    ArchivedProposal { operation: super::DmlOperationKind, proposed_sql: String },
 }
 
 /// Conversational referent and agent schema-discovery memory carried across warm KV turns.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentSessionMemory {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_vetoed_delete: Option<VetoedDeleteSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleared_ledger_owner: Option<PrimaryKeyValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_delete: Option<PrimaryKeyValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focused_referent: Option<FocusedPrimaryRecord>,
     pub catalog_discovered: bool,
     pub probed_tables: BTreeSet<String>,
 }
@@ -239,10 +207,6 @@ impl NodeWorldState {
         &self.committed_dml_history
     }
 
-    #[must_use]
-    pub fn focused_primary(&self) -> Option<FocusedPrimaryRecord> {
-        self.memory.focused_referent.clone()
-    }
 
 }
 

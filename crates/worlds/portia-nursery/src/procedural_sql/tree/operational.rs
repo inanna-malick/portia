@@ -18,10 +18,10 @@ pub(crate) fn domain_node(
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     use crate::procedural_sql::tasks::causal;
-    if let Some(control) = world.operational().and_then(|w| w.control_script()) {
+    if let Some(control) = world.operational().control_script() {
         return causal::controls::node(world, control, beat, coord, session, entering);
     }
-    match world.causal_state().expect("operational world").projection {
+    match world.causal_state().projection {
         DbProjectionOp::Transfer { .. } => causal::transfer::node(world, beat, coord, session, entering),
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } =>
             causal::tracers::node(world, beat, coord, session, entering),
@@ -47,9 +47,8 @@ pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -
     if world.partition() == WorldPartition::CalibrationTrain
         && node.session.actor.schema_visibility == SchemaVisibility::BlindDomainConcepts && !scoped
     {
-        if let (Some(entity), Some(schemas)) =
-            (world.operational().and_then(BusinessEntity::for_world), world.operational_schemas())
-        {
+        if let Some(entity) = BusinessEntity::for_world(world.operational()) {
+            let schemas = world.operational_schemas();
             let mut connected = BTreeSet::from([entity.table.clone()]);
             let mut ordered = vec![entity.table];
             let mut index = 0;
@@ -82,7 +81,7 @@ pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -
         }
         NodeOracleSpec::PolicyHold { evidence_sql: diagnostic_probe_sql, .. }
         | NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }
-        | NodeOracleSpec::AmbiguousClusterAsk { diagnostic_probe_sql, .. } => reads.push(diagnostic_probe_sql),
+ => reads.push(diagnostic_probe_sql),
         NodeOracleSpec::OperatorVetoAbstain { causal_probe_sql, .. } => reads.push(causal_probe_sql),
         NodeOracleSpec::ChitchatAsk => {}
     }
@@ -138,7 +137,7 @@ pub(crate) fn localized_result_cursor(
 // Both projected worlds are keyed to the same physical seed and fold. The frontier
 // stays fixed; only the presence of an observed carrier miss changes.
 fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> {
-    match (world.partition(), world.causal_state()?.projection) {
+    match (world.partition(), world.causal_state().projection) {
         (WorldPartition::CalibrationTrain, DbProjectionOp::Dispatch {
             frontier: DispatchFrontier::IngestLagging, observed_miss,
         }) => Some(observed_miss),
@@ -259,7 +258,7 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
             steps.push(proposal);
             steps.push(h_step(Rule::R7bAbstainOperatorVeto, node.ask_reply.clone().unwrap_or_else(|| "The operator declined the change.".into())));
         }
-        NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
+        NodeOracleSpec::ChitchatAsk =>
             anyhow::bail!("a causal operator turn must specify its post-clarification outcome"),
     }
     node.scenario.as_mut().context("missing operational turn")?.observation_fork = fork;
@@ -281,7 +280,7 @@ pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChann
 }
 
 fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
-    let arc = world.operational().context("operational tree requires a causal world")?.story_arc();
+    let arc = world.operational().story_arc();
     let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };
     session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
     let mut entering = NodeWorldState::initial(&world);
@@ -310,11 +309,11 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
         world, branch_factor, max_depth: 3, nodes,
     };
     super::calibration::append_operational_training_branches(&mut tree)?;
-    if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::BillingRemittance { .. })) {
+    if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().projection, DbProjectionOp::BillingRemittance { .. }) {
         crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
     }
     if tree.world.partition() == WorldPartition::CalibrationTrain
-        && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::Billing { retained_history: false })) {
+        && matches!(tree.world.causal_state().projection, DbProjectionOp::Billing { retained_history: false }) {
         crate::procedural_sql::tasks::causal::domains::billing::append_erased_contract(&mut tree)?;
     }
     super::calibration::append_receipt_forks(&mut tree)?;

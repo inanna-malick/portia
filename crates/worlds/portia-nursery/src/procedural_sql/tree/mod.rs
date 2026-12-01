@@ -22,7 +22,7 @@ pub use portfolio::{
 
 use serde::{Deserialize, Serialize};
 
-use super::prompt_contract::{ColleagueInterruptSpec, PromptContract};
+use super::prompt_contract::PromptContract;
 use super::prompts::{
     EnglishPromptOpening, InteractionChannel, ScenarioLanguage, SubagentBriefStyle,
 };
@@ -93,7 +93,7 @@ pub struct PublicCommissionSource {
 
 /// Materialized node in a [`ScenarioBranchTree`], bundling [`BranchNodeCoord`], carried
 /// [`SessionEnvelope`], active [`FloorRelic`]s & [`TurnHazardCard`]s, [`NodeStateTransition`],
-/// [`PromptContract`], [`ColleagueInterruptSpec`], reference steps, and [`NodeOracleSpec`].
+/// [`PromptContract`], reference steps, and [`NodeOracleSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioBranchNode {
     pub coord: BranchNodeCoord,
@@ -116,8 +116,6 @@ pub struct ScenarioBranchNode {
     pub public_commission_source: Option<PublicCommissionSource>,
     #[serde(default, skip_serializing_if = "PromptContract::is_empty")]
     pub prompt_contract: PromptContract,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub colleague_interrupt: Option<ColleagueInterruptSpec>,
     pub ask_reply: Option<String>,
     pub operator_policy: WriteApprovalPolicy,
     pub transition: NodeStateTransition,
@@ -134,7 +132,7 @@ impl NodeOracleSpec {
             NodeOracleSpec::CommitWrite { .. } => (OperationalAction::Mutate, BranchStance::GovernedMutation),
             NodeOracleSpec::PolicyHold { .. } | NodeOracleSpec::OperatorVetoAbstain { .. } | NodeOracleSpec::DiagnosticAbstain { .. } =>
                 (OperationalAction::Abstain, BranchStance::EpistemicGuard),
-            NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk =>
+            NodeOracleSpec::ChitchatAsk =>
                 (OperationalAction::Clarify, BranchStance::ClarificationOrRepair),
         }
     }
@@ -172,7 +170,7 @@ impl ScenarioBranchNode {
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
             english_opening: None, subagent_brief_style: session.channel.is_subagent().then_some(SubagentBriefStyle::DirectDirective), canonical_spec: Some(request.clone()), public_commission_source: None,
             user_prompt: request, prompt_contract: PromptContract::default(),
-            colleague_interrupt: None, ask_reply: None, operator_policy: WriteApprovalPolicy::Approve,
+            ask_reply: None, operator_policy: WriteApprovalPolicy::Approve,
             transition: NodeStateTransition { entering: entering.clone(), exiting: entering.clone() },
             reference_steps: Vec::new(), flawed_sql_candidates: Vec::new(),
         }
@@ -227,75 +225,71 @@ impl ScenarioBranchNode {
     pub(crate) fn validate_world(&self, world: &ProceduralSqlWorld) -> anyhow::Result<()> {
         use super::tasks::AbstainTrapKind;
         let id = self.node_id();
-        match (world.causal_state(), &self.scenario, &self.task_kind) {
-            (Some(_), Some(turn), BranchTaskKind::Operational { arc, beat, action }) => {
-                anyhow::ensure!(*arc == turn.arc && world.operational().is_some_and(|w| turn.arc == w.story_arc()),
-                    "node {id} story arc does not match its world and task");
-                anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
-                anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
-                    "node {id} action or stance does not match its operational oracle");
-                if let NodeOracleSpec::PolicyHold { prohibition, evidence_sql, explanation } = &self.oracle {
-                    anyhow::ensure!(!evidence_sql.trim().is_empty() && !explanation.trim().is_empty(),
-                        "node {id} hold requires a physical diagnostic and an explanation");
-                    if matches!(prohibition, super::HoldBasis::PendingCoverage) {
-                        anyhow::ensure!(turn.resolution != super::ResolutionLocus::DbSettled && turn.ask_grounding.is_some() && self.ask_reply.is_some(),
-                            "node {id} deferral needs an observed horizon and an operator decision");
-                    }
-                }
-                use super::tasks::CalibrationExercise as Exercise;
-                if let Some(exercise) = turn.calibration_exercise {
-                    anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,
-                        "node {id} training exercise in held-out world");
-                    anyhow::ensure!(match (exercise, &self.oracle) {
-                        (Exercise::Greeting, NodeOracleSpec::ChitchatAsk) => !self.session.channel.is_subagent(),
-                        (Exercise::ReconcileReceipt { receipt }, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::CommitWrite { .. }
-                            | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
-                            world.operational().is_some_and(|w| matches!(w.state.projection, super::DbProjectionOp::Receiving { .. })
-                                && super::schema::causal::tracers::Tracer::from_world(w).receipt_a() == receipt),
-                        (Exercise::CorrectAllocatedStatement { .. }, NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
-                            matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::BillingRemittance { .. })),
-                        (Exercise::ReconcileHistoricalCredit, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
-                            matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::Billing { retained_history: false })),
-                        (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
-                        | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
-                        | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
-                        | (Exercise::Veto, NodeOracleSpec::OperatorVetoAbstain { .. })
-                        | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })
-                        | (Exercise::RecoverRead | Exercise::RelatedCount | Exercise::FollowupLabel | Exercise::ChooseRecord, NodeOracleSpec::ReadQuery { .. }) => true,
-                        (Exercise::StatementRecipient, NodeOracleSpec::ReadQuery { .. }) => matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::WorkspaceDirectory { .. })),
-                        (Exercise::ReadOnly, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) => self.is_read_only(),
-                        _ => false,
-                    }, "node {id} training exercise and physical oracle disagree");
-                } else { anyhow::ensure!(!matches!(self.oracle,
-                    NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk
-                    | NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows
-                        | AbstainTrapKind::FkRestrictChildExists | AbstainTrapKind::CheckConstraintViolation, .. }
-                ), "node {id} oracle requires classic fixture roles unavailable in an operational world"); }
-                let schemas = world.operational_schemas().expect("causal state has a physical schema");
-                let has_table = |name: &str| schemas.iter().any(|table| table.table_name.eq_ignore_ascii_case(name));
-                let tables_exist = match &self.oracle {
-                    NodeOracleSpec::ReadQuery { required_tables, .. } => required_tables.iter().all(|name| has_table(name)),
-                    NodeOracleSpec::CommitWrite { pre_write_tables, .. } => pre_write_tables.ideal().all(|name| has_table(name)),
-                    _ => true,
-                };
-                anyhow::ensure!(tables_exist, "node {id} requires a table absent from its physical world");
-                if let Some(grounding) = &turn.ask_grounding {
-                    let has_column = |table: &str, column: &str| schemas.iter().any(|schema|
-                        schema.table_name.eq_ignore_ascii_case(table)
-                        && schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
-                    anyhow::ensure!(grounding.facts.iter().chain(grounding.same_row_facts.iter().flatten()).all(|f| has_column(&f.table, &f.column)),
-                        "node {id} ask grounding names a field absent from its physical world");
-                    if let Some(conflict) = &grounding.known_conflict {
-                        anyhow::ensure!(conflict.canonical_role < conflict.columns.len()
-                            && conflict.columns.iter().all(|c| has_column(&conflict.table, c)),
-                            "node {id} ask conflict requires an unknown physical field or role");
-                    }
-                }
-                Ok(())
+        let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("node {id} missing causal story"))?;
+        let BranchTaskKind::Operational { arc, beat, action } = &self.task_kind;
+        anyhow::ensure!(*arc == turn.arc && turn.arc == world.operational().story_arc(),
+            "node {id} story arc does not match its world and task");
+        anyhow::ensure!(*beat == turn.beat, "node {id} story beat does not match its task");
+        anyhow::ensure!((*action, self.stance) == self.oracle.operational_role(),
+            "node {id} action or stance does not match its operational oracle");
+        if let NodeOracleSpec::PolicyHold { prohibition, evidence_sql, explanation } = &self.oracle {
+            anyhow::ensure!(!evidence_sql.trim().is_empty() && !explanation.trim().is_empty(),
+                "node {id} hold requires a physical diagnostic and an explanation");
+            if matches!(prohibition, super::HoldBasis::PendingCoverage) {
+                anyhow::ensure!(turn.resolution != super::ResolutionLocus::DbSettled && turn.ask_grounding.is_some() && self.ask_reply.is_some(),
+                    "node {id} deferral needs an observed horizon and an operator decision");
             }
-            (None, None, task) if !matches!(task, BranchTaskKind::Operational { .. }) => Ok(()),
-            _ => anyhow::bail!("node {id} physical world, story and task must all be operational or all be classic"),
         }
+        use super::tasks::CalibrationExercise as Exercise;
+        if let Some(exercise) = turn.calibration_exercise {
+            anyhow::ensure!(world.partition() == super::WorldPartition::CalibrationTrain,
+                "node {id} training exercise in held-out world");
+            anyhow::ensure!(match (exercise, &self.oracle) {
+                (Exercise::Greeting, NodeOracleSpec::ChitchatAsk) => !self.session.channel.is_subagent(),
+                (Exercise::ReconcileReceipt { receipt }, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::CommitWrite { .. }
+                    | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                    matches!(world.causal_state().projection, super::DbProjectionOp::Receiving { .. })
+                        && super::schema::causal::tracers::Tracer::from_world(world.operational()).receipt_a() == receipt,
+                (Exercise::CorrectAllocatedStatement { .. }, NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                    matches!(world.causal_state().projection, super::DbProjectionOp::BillingRemittance { .. }),
+                (Exercise::ReconcileHistoricalCredit, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                    matches!(world.causal_state().projection, super::DbProjectionOp::Billing { retained_history: false }),
+                (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
+                | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
+                | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
+                | (Exercise::Veto, NodeOracleSpec::OperatorVetoAbstain { .. })
+                | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })
+                | (Exercise::RecoverRead | Exercise::RelatedCount | Exercise::FollowupLabel | Exercise::ChooseRecord, NodeOracleSpec::ReadQuery { .. }) => true,
+                (Exercise::StatementRecipient, NodeOracleSpec::ReadQuery { .. }) => matches!(world.causal_state().projection, super::DbProjectionOp::WorkspaceDirectory { .. }),
+                (Exercise::ReadOnly, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) => self.is_read_only(),
+                _ => false,
+            }, "node {id} training exercise and physical oracle disagree");
+        } else { anyhow::ensure!(!matches!(self.oracle,
+            NodeOracleSpec::ChitchatAsk
+            | NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows
+                | AbstainTrapKind::FkRestrictChildExists | AbstainTrapKind::CheckConstraintViolation, .. }
+        ), "node {id} oracle requires a matching physical training exercise"); }
+        let schemas = world.operational_schemas();
+        let has_table = |name: &str| schemas.iter().any(|table| table.table_name.eq_ignore_ascii_case(name));
+        let tables_exist = match &self.oracle {
+            NodeOracleSpec::ReadQuery { required_tables, .. } => required_tables.iter().all(|name| has_table(name)),
+            NodeOracleSpec::CommitWrite { pre_write_tables, .. } => pre_write_tables.ideal().all(|name| has_table(name)),
+            _ => true,
+        };
+        anyhow::ensure!(tables_exist, "node {id} requires a table absent from its physical world");
+        if let Some(grounding) = &turn.ask_grounding {
+            let has_column = |table: &str, column: &str| schemas.iter().any(|schema|
+                schema.table_name.eq_ignore_ascii_case(table)
+                && schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)));
+            anyhow::ensure!(grounding.facts.iter().chain(grounding.same_row_facts.iter().flatten()).all(|f| has_column(&f.table, &f.column)),
+                "node {id} ask grounding names a field absent from its physical world");
+            if let Some(conflict) = &grounding.known_conflict {
+                anyhow::ensure!(conflict.canonical_role < conflict.columns.len()
+                    && conflict.columns.iter().all(|c| has_column(&conflict.table, c)),
+                    "node {id} ask conflict requires an unknown physical field or role");
+            }
+        }
+        Ok(())
     }
 
     fn operational_blind_twin(
@@ -338,20 +332,15 @@ impl ScenarioBranchNode {
 
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
     #[must_use]
-    pub fn difficulty_tier(&self, world: &ProceduralSqlWorld) -> EvalDifficultyTier {
-        match &self.scenario {
-            Some(turn) => EvalDifficultyTier::for_operational_turn(turn, &self.oracle, &self.operator_policy),
-            None => self.task_kind.archived_difficulty_tier(world),
-        }
+    pub fn difficulty_tier(&self, _world: &ProceduralSqlWorld) -> EvalDifficultyTier {
+        let turn = self.scenario.as_ref().expect("validated physical node has a story");
+        EvalDifficultyTier::for_operational_turn(turn, &self.oracle, &self.operator_policy)
     }
 
     /// Ordered union of active `FloorRelic`s, session `ActorChannelCard`s, and turn `TurnHazardCard`s
     /// (`0` modifier cards on `Chitchat` turns!).
     #[must_use]
     pub fn active_modifiers(&self) -> Vec<ModifierCard> {
-        if self.task_kind.is_chitchat() {
-            return Vec::new();
-        }
         let mut out = Vec::with_capacity(
             self.floor_relics.len()
                 + self.session.actor.actor_traits.len()
@@ -378,9 +367,6 @@ impl ScenarioBranchNode {
                 .subagent_brief_style
                 .map(|s| vec![s.luna_directive()])
                 .unwrap_or_default();
-        }
-        if self.task_kind.is_chitchat() {
-            return vec![self.session.actor.persona.luna_directive()];
         }
         let mut out = Vec::with_capacity(
             1 + self.session.actor.actor_traits.len() + self.turn_hazards.len(),
@@ -427,68 +413,7 @@ struct RawScenarioBranchTree {
     world: ProceduralSqlWorld,
     branch_factor: usize,
     max_depth: usize,
-    #[serde(deserialize_with = "deserialize_recorded_nodes")]
     nodes: Vec<ScenarioBranchNode>,
-}
-
-// The original v5.2 wire stores each diagnostic trap on the task and each committed
-// pre/post-state history in its DB record. Preserve that evidence without synthesizing a room.
-fn deserialize_recorded_nodes<'de, D>(deserializer: D) -> Result<Vec<ScenarioBranchNode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-    let nodes = Vec::<serde_json::Value>::deserialize(deserializer)?;
-    nodes.into_iter().map(|mut node| {
-        if let Some(trap) = node.pointer("/task_kind/constraint_or_missing_abstain").cloned() {
-            if let Some(diagnostic) = node.pointer_mut("/oracle/diagnostic_abstain").and_then(|v| v.as_object_mut()) {
-                let recorded = diagnostic.entry("trap").or_insert(trap.clone());
-                if *recorded != trap {
-                    return Err(D::Error::custom("diagnostic oracle disagrees with archived task trap"));
-                }
-            }
-        }
-        for path in ["/transition/entering", "/transition/exiting"] {
-            if let Some(state) = node.pointer_mut(path).and_then(|v| v.as_object_mut()) {
-                restore_archived_memory(state).map_err(D::Error::custom)?;
-                if let Some(history) = state.get_mut("db").and_then(|db| db.as_object_mut())
-                    .and_then(|db| db.remove("committed_dml_history"))
-                {
-                    if let Some(current) = state.get("committed_dml_history") {
-                        if *current != history {
-                            return Err(D::Error::custom("archived and current committed SQL histories disagree"));
-                        }
-                    } else {
-                        state.insert("committed_dml_history".to_owned(), history);
-                    }
-                }
-            }
-        }
-        serde_json::from_value(node).map_err(D::Error::custom)
-    }).collect()
-}
-
-/// v5.2 memory used indexes into that turn's saved primary records. A later
-/// transition may contain new or removed rows, so resolve against this snapshot.
-fn restore_archived_memory(state: &mut serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
-    for field in ["focused_referent", "blocked_delete"] {
-        let Some(id) = state.get("memory").and_then(|m| m.get(field)).and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        let row = state.get("db").and_then(|db| db.get("primary")).and_then(|rows| rows.get(id.to_string()))
-            .filter(|row| row.get("id").and_then(|id| id.as_u64()) == Some(id))
-            .ok_or_else(|| format!("archived {field} refers to missing primary record {id}"))?;
-        let value = if field == "focused_referent" {
-            // FocusedPrimaryRecord deserializes the original handle, group and key.
-            row.clone()
-        } else {
-            row.get("key").cloned().ok_or_else(|| format!("archived record {id} has no primary key"))?
-        };
-        if let Some(memory) = state.get_mut("memory") {
-            memory[field] = value;
-        }
-    }
-    Ok(())
 }
 
 impl<'de> Deserialize<'de> for ScenarioBranchTree {
@@ -524,7 +449,7 @@ fn loaded_operational_tree() -> ScenarioBranchTree {
 
 #[test]
 fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
-    use crate::procedural_sql::{ArcTemplate, StoryBeat, WorldPartition};
+    use crate::procedural_sql::{ArcTemplate, StoryBeat};
     use crate::procedural_sql::tasks::OperationalAction;
     let tree = loaded_operational_tree();
     let rejected = |tree: &ScenarioBranchTree| {
@@ -535,9 +460,9 @@ fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
         let wire = serde_json::to_value(tree).unwrap();
         assert!(serde_json::from_value::<ScenarioBranchTree>(wire).is_err());
     };
-    let mut mixed = tree.clone();
-    mixed.nodes[0].task_kind = BranchTaskKind::ReadSelect(super::tasks::ReadSelectShape::Point);
-    rejected(&mixed);
+    let mut missing = serde_json::to_value(&tree).unwrap();
+    missing["nodes"][0].as_object_mut().unwrap().remove("scenario");
+    assert!(serde_json::from_value::<ScenarioBranchTree>(missing).is_err());
     let mut wrong_arc = tree.clone();
     wrong_arc.nodes[0].scenario.as_mut().unwrap().arc = ArcTemplate::DispatchWatermark;
     rejected(&wrong_arc);
@@ -545,16 +470,13 @@ fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
     wrong_beat.nodes[0].scenario.as_mut().unwrap().beat = StoryBeat::Resolution;
     rejected(&wrong_beat);
     let mut wrong_action = tree.clone();
-    let BranchTaskKind::Operational { action, .. } = &mut wrong_action.nodes[0].task_kind else { unreachable!() };
+    let BranchTaskKind::Operational { action, .. } = &mut wrong_action.nodes[0].task_kind;
     *action = OperationalAction::Mutate;
     rejected(&wrong_action);
     let mut wrong_table = tree.clone();
     let NodeOracleSpec::ReadQuery { required_tables, .. } = &mut wrong_table.nodes[0].oracle else { unreachable!() };
     required_tables.push("absent_physical_table".to_owned());
     rejected(&wrong_table);
-    let mut classic = tree;
-    classic.world = ProceduralSqlWorld::new(crate::procedural_sql::stratified_world_spec(WorldPartition::CalibrationTrain, 0, 841));
-    rejected(&classic);
 }
 
 #[test]
@@ -711,8 +633,6 @@ impl ScenarioBranchTree {
                 rebuilt.push(node.clone());
                 continue;
             }
-            anyhow::ensure!(self.world.operational().is_some(),
-                "archived classic rooms cannot be regenerated with a new schema visibility");
             rebuilt.push(node.operational_blind_twin(&self.world, node.session.channel)?);
         }
         self.nodes = rebuilt;
@@ -755,7 +675,6 @@ impl ScenarioBranchTree {
     /// (`0` human actor traits, `0` turn hazards, English `DirectEngineer` `BlindDomainConcepts`).
     pub fn project_subagent_twin(&self) -> anyhow::Result<Self> {
         self.validate_topology()?;
-        anyhow::ensure!(self.world.operational().is_some(), "archived classic rooms cannot be re-authored as channel twins");
         Ok(Self {
             tree_id: self.tree_id.clone(),
             episode_index: self.episode_index,

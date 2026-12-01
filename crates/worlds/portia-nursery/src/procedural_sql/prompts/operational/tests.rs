@@ -56,7 +56,7 @@ fn operational_node(world: &ProceduralSqlWorld, beat: StoryBeat) -> ScenarioBran
     };
     let session = SessionEnvelope::default();
     let entering = NodeWorldState::default();
-    match world.operational().unwrap().state.projection {
+    match world.operational().state.projection {
         DbProjectionOp::Transfer { .. } => unreachable!("fixed English transfer sources are outside the multilingual synthetic decks"),
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
             causal::tracers::node(world, beat, coord, &session, &entering)
@@ -421,7 +421,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
         build_control_eval_portfolio_for_channel, OperationalWorldPurpose, ScenarioControl,
     };
     for tree in build_control_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 55) {
-        let OperationalWorldPurpose::Control(control) = tree.world.operational().unwrap().purpose
+        let OperationalWorldPurpose::Control(control) = tree.world.operational().purpose
         else {
             panic!("expected control")
         };
@@ -492,7 +492,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                 }
             }
             if control == ScenarioControl::ContextSwitchHygiene {
-                let b = domains::billing::names(tree.world.operational().unwrap());
+                let b = domains::billing::names(tree.world.operational());
                 assert!(node.user_prompt.contains(&format!("Peer {}", b.focal)));
             } else if let Some(conflict) = &node
                 .scenario
@@ -528,7 +528,7 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
     assert_eq!(bank.len(), twins.len());
     for (tree, twin) in bank.into_iter().zip(twins) {
         assert_eq!(tree.nodes.len(), twin.nodes.len());
-        let family = match tree.world.operational().unwrap().state.projection {
+        let family = match tree.world.operational().state.projection {
             DbProjectionOp::Dispatch { .. } => "dispatch",
             DbProjectionOp::Receiving { .. } => "receiving",
             DbProjectionOp::Billing { .. } => "billing",

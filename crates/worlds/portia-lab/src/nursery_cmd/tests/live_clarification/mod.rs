@@ -4,7 +4,7 @@ mod human_reviews;
 use crate::nursery_cmd::scenario_tree::*;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, ClarifyAskKind, DbProjectionOp,
+    DbProjectionOp,
     ScenarioBranchTree, ScenarioOutcomeStatus, WorldPartition,
 };
 use serde_json::{json, Value};
@@ -323,52 +323,39 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
                 == Some(CalibrationExercise::Greeting)
         })
         .unwrap();
-    let cluster = super::archived_tree("p3_rubric_test");
-    let ambiguous = cluster
-        .nodes
-        .iter()
-        .find(|node| {
-            node.task_kind == BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
-        })
-        .unwrap();
     let cfg = ProceduralTreeRunConfig {
         cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         structural_only: true,
         ..Default::default()
     };
-    for (tree, room) in [(&calibration, greeting), (&cluster, ambiguous)] {
+    let run_calibration = |tree: &ScenarioBranchTree, room: &portia_nursery::ScenarioBranchNode| {
         let scratch = tempfile::tempdir().unwrap();
         let script = write_scripted_worker(scratch.path(), tree, room.node_id(), None, None);
-        let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!(
-            "python3 -u {}",
-            script.display()
-        ))
-        .unwrap();
-        let terminal = execute_single_scenario_node(
-            tree,
-            room,
-            None,
-            &NodeParentFrontier::root(),
-            scratch.path(),
-            &cfg,
-            Some(&mut worker),
-            0,
-        )
-        .unwrap();
-        assert_eq!(
-            terminal.receipt.observed_status,
-            ScenarioOutcomeStatus::AwaitingClarification
-        );
-        assert!(
-            terminal.receipt.verdict.is_perfect(),
-            "{:?}",
-            terminal.receipt.turns
-        );
-        assert!(
-            std::fs::read_to_string(scratch.path().join("replies.jsonl"))
-                .unwrap()
-                .is_empty()
-        );
+        let mut worker = portia_runtime::StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {}", script.display())).unwrap();
+        let outcome = execute_single_scenario_node(tree, room, None, &NodeParentFrontier::root(),
+            scratch.path(), &cfg, Some(&mut worker), 0).unwrap();
+        assert!(outcome.receipt.verdict.is_pass(), "{:?}", outcome.receipt);
+        let replies: Vec<(usize, String)> = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap()
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        (outcome.receipt, replies)
+    };
+    let (greeting_receipt, replies) = run_calibration(&calibration, greeting);
+    assert_eq!(greeting_receipt.observed_status, ScenarioOutcomeStatus::AwaitingClarification);
+    assert!(greeting_receipt.verdict.is_perfect());
+    assert!(replies.is_empty());
+
+    let [_, one, several] = portia_nursery::procedural_sql::tree::calibration_candidate_cardinality_triplet(
+        calibration.channel, 845, 0, 18u16.try_into().unwrap(),
+    ).unwrap();
+    for (tree, expects_question) in [(&one, false), (&several, true)] {
+        let room = tree.nodes.iter().find(|n| n.parent_node_id().is_none() && matches!(
+            n.scenario.as_ref().and_then(|s| s.calibration_exercise),
+            Some(CalibrationExercise::LocateRemittance { .. })
+        )).unwrap();
+        let (receipt, replies) = run_calibration(tree, room);
+        assert_eq!(receipt.observed_status, ScenarioOutcomeStatus::Completed);
+        assert_eq!(replies.len(), usize::from(expects_question));
+        if expects_question { assert_eq!(Some(&replies[0].1), room.ask_reply.as_ref()); }
     }
 
     let mut delivered = Vec::new();
@@ -427,167 +414,12 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
 fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue_behave_exact() {
     use crate::nursery_cmd::scenario_tree::node_runner::{
         confirm_write_with_savepoint_guard, execute_single_scenario_node,
-        expected_colleague_clarify_answer, localized_fallback_clarify_answer,
-        localized_premature_ask_nudge, ClarifyDecision, NodeParentFrontier, RoomClarification,
+        localized_premature_ask_nudge, NodeParentFrontier,
     };
-    use portia_nursery::procedural_sql::{
-        ColleagueInterruptSpec, EvidenceTurn, NodeOracleSpec, ObservedTurnStep, PromptContract,
-        PublicRoomEvidence, ScenarioLanguage, SqlLiteralToken, TargetCardinality,
-        WriteApprovalPolicy,
-    };
-
-    // 1. All 8 languages produce localized non-English PrematureAskNudge and fallback ClarifyAnswer:
-    assert_eq!(
-        localized_premature_ask_nudge(ScenarioLanguage::French),
-        "Pouvez-vous d'abord vérifier quels enregistrements correspondent à la demande ?"
-    );
-    for lang in ScenarioLanguage::ALL {
-        let nudge = localized_premature_ask_nudge(lang);
-        let fallback = localized_fallback_clarify_answer(lang);
-        assert!(!nudge.is_empty() && !fallback.is_empty());
-        if lang != ScenarioLanguage::English {
-            assert_ne!(nudge, localized_premature_ask_nudge(ScenarioLanguage::English));
-            assert_ne!(
-                fallback,
-                localized_fallback_clarify_answer(ScenarioLanguage::English)
-            );
-        }
-    }
-
-    // 2. ColleagueInterruptSpec preserves clean `node.ask_reply` even when `preferred_value` is in
-    //    `prompt_contract.forbidden_literals`, while rejecting hidden-PK leaks:
-    let mut tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
-    let mut int_node = tree.nodes[0].clone();
-    int_node.session.actor.language = ScenarioLanguage::Russian;
-    int_node.prompt_contract = PromptContract {
-        required_identifiers: Vec::new(),
-        required_literals: Vec::new(),
-        forbidden_literals: vec![
-            SqlLiteralToken::int(41011),
-            SqlLiteralToken::text("steward_ops_east"),
-            SqlLiteralToken::text("steward_ops_west"),
-        ],
-        target_cardinality: TargetCardinality::SingleRow,
-    };
-    int_node.ask_reply = Some("Обновите 41011 (steward_ops_east) до 124.".to_string()); // legacy PK-leaking reply
-    int_node.colleague_interrupt = Some(ColleagueInterruptSpec {
-        distinguisher_col: "thermal_zone_band".to_string(),
-        preferred_value: "steward_ops_east".to_string(),
-        candidate_distinguishers: vec![
-            "steward_ops_east".to_string(),
-            "steward_ops_west".to_string(),
-        ],
-    });
-    let safe_ans = expected_colleague_clarify_answer(&int_node);
-    assert!(safe_ans.contains("steward_ops_east"));
-    assert!(
-        !safe_ans.contains("41011"),
-        "colleague answer must never leak hidden PK: {safe_ans}"
-    );
-
-    let clean_reply = "Пожалуйста, обновите только запись в группе steward_ops_east до 124.".to_string();
-    int_node.ask_reply = Some(clean_reply.clone());
-    assert_eq!(
-        expected_colleague_clarify_answer(&int_node),
-        clean_reply,
-        "clean node.ask_reply naming preferred_value must not be rejected by Turn-0 forbidden_literals"
-    );
-
-    // 2b. `RoomClarification::new` hydrates ancestor candidate reads from `inherited_history` so
-    //     `d >= 1` rooms answer Turn-0 `Mode::Ask` instead of falsely delivering `PrematureAskNudge`:
-    let (archived, ..) = super::subgame_markov_and_playtest_tests::build_markov_custom_default_two_room_bank();
-    let cl_tree = &archived.trees[0];
-    let mut cl_room = cl_tree.nodes[0].clone();
-    cl_room.task_kind = BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(
-        portia_nursery::procedural_sql::ClusterChoiceIndex(0)));
-    let NodeOracleSpec::CommitWrite { requires_clarification_ask, .. } = &mut cl_room.oracle else { unreachable!() };
-    *requires_clarification_ask = true;
-    cl_room.ask_reply = Some("Use the first matching buyer.".into());
-    let mut cl_drv = cl_tree.world.open_session_driver(false, false, &[]).unwrap();
-    let cold_clar = RoomClarification::new(cl_tree, &cl_room, cl_drv.backend(), &[]).unwrap();
-    assert!(matches!(
-        cold_clar.reply(&cl_room),
-        ClarifyDecision::NudgePrematureAsk(_)
-    ));
-    let cluster_sql = format!(
-        "SELECT * FROM \"{}\" WHERE \"{}\" = '{}';",
-        cl_tree.world.primary_table.replace('"', "\"\""),
-        cl_tree.world.handle_col.replace('"', "\"\""),
-        cl_tree.world.cluster_handle.replace('\'', "''"),
-    );
-    let _ = cl_drv.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
-        Ok(portia_core::SessionInterruptReply::ApproveWrite)
-    });
-    let _ = cl_drv.execute_turn(
-        Mode::Probe,
-        &format!(
-            "DESCRIBE \"{}\";",
-            cl_tree.world.primary_table.replace('"', "\"\"")
-        ),
-        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
-    );
-    let cluster_obs = cl_drv.execute_turn(Mode::Read, &cluster_sql, |_| {
-        Ok(portia_core::SessionInterruptReply::ApproveWrite)
-    });
-    assert!(cluster_obs.ok, "cluster read failed: {cluster_obs:?}");
-    let cluster_wire =
-        portia_sql::session::format_observation_wire_chunk(&cluster_obs)
-            .unwrap()
-            .into_string();
-    let ancestor_history = vec![PublicRoomEvidence::Room {
-        request: "Check duplicate cluster rows.".into(),
-        turns: vec![EvidenceTurn::from_recorded(
-            ObservedTurnStep::Read { sql: cluster_sql },
-            &cluster_wire,
-        )],
-    }];
-    let warm_clar =
-        RoomClarification::new(cl_tree, &cl_room, cl_drv.backend(), &ancestor_history)
-            .unwrap();
-    assert_eq!(
-        warm_clar.reply(&cl_room),
-        ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(&cl_room))
-    );
-
-    // 2c. Non-cluster `ReadOnly` rooms skip `CandidateCluster` SAVEPOINT checks cleanly:
-    let non_cluster_room = cl_tree
-        .nodes
-        .iter()
-        .find(|n| {
-            !matches!(
-                n.oracle,
-                NodeOracleSpec::AmbiguousClusterAsk { .. }
-                    | NodeOracleSpec::CommitWrite {
-                        requires_clarification_ask: true,
-                        ..
-                    }
-            )
-        })
-        .expect("non-cluster room in tree");
-    let ro_tmp = tempfile::NamedTempFile::new().unwrap();
-    portia_nursery::procedural_sql::write_node_pre_state_sqlite_file(
-        &cl_tree.world,
-        non_cluster_room,
-        ro_tmp.path(),
-    )
-    .unwrap();
-    let ro_db = portia_sql::SqlxMultiDbBackend::open_with_mode(
-        portia_sql::DbTarget::SqliteFile(ro_tmp.path().to_path_buf()),
-        true,
-    )
-    .unwrap();
-    let ro_clar = RoomClarification::new(
-        cl_tree,
-        non_cluster_room,
-        &ro_db,
-        &ancestor_history,
-    )
-    .expect("non-cluster ReadOnly RoomClarification::new must not write SAVEPOINT on readonly SQLite");
-    assert!(
-        !matches!(ro_clar.reply(non_cluster_room), ClarifyDecision::NudgePrematureAsk(_)),
-        "non-cluster ReadOnly room must never deliver PrematureAskNudge"
-    );
-
+    use portia_nursery::procedural_sql::{NodeOracleSpec, ScenarioLanguage, WriteApprovalPolicy};
+    let nudges = ScenarioLanguage::ALL.map(localized_premature_ask_nudge);
+    assert!(nudges.iter().all(|text| !text.is_empty()));
+    assert_eq!(nudges.into_iter().collect::<std::collections::BTreeSet<_>>().len(), 8);
     // 3. The clone passes candidate SQL errors to the live driver, vetoes wrong-row DML,
     //    Ok(ReviseWrite) on matching DML, and Err fail-fast on broken internal reference SQL:
     let rev_tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Workspace { open_invoice: false, staging_failure: false });
@@ -673,6 +505,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     );
 
     // 4. `d = 0` failed -> `d = 1` CheckpointRescued passes (even w/ ProseFriction) -> `d = 2` runs live as `LiveAfterAncestorRescue`:
+    let mut tree = rev_tree;
     let d2_leaf = tree
         .nodes
         .iter()
@@ -684,7 +517,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     let mut d1_friction = lineage_chain[1].clone();
     if let Some(last_step) = d1_friction.reference_steps.last_mut() {
         if last_step.mode == Mode::Result {
-            let table = &tree.world.operational_schemas().unwrap()[0].table_name;
+            let table = &tree.world.operational_schemas()[0].table_name;
             last_step.payload = format!("RETURN rows\nSummary: SELECT * FROM \"{table}\";");
         }
     }
@@ -735,7 +568,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
 
 #[test]
 fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_regrade() {
-    use portia_nursery::procedural_sql::{NodeEvalVerdict, ObservedTurnStep, OracleFailure, PublicRoomEvidence, ReceiptEvidence};
+    use portia_nursery::procedural_sql::{NodeEvalVerdict, ObservedTurnStep, OracleFailure, ReceiptEvidence};
     let tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase });
     let node = &tree.nodes[1];
     let rule = node.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
@@ -880,7 +713,7 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
             let steps = room.turns.iter().map(|turn| {
                 portia_nursery::procedural_sql::EvidenceTurn::from_recorded(turn.action.clone(), &turn.observation)
             }).collect();
-            let PublicRoomEvidence::Room { turns, .. } = &mut rooms[2].inherited_history[1] else { unreachable!() };
+            let turns = &mut rooms[2].inherited_history[1].turns;
             *turns = steps;
             let restored = regrade_report_with_bank(historical, &bank).unwrap();
             let legacy = &restored.episodes[0].nodes[1].spec_reviews[0];

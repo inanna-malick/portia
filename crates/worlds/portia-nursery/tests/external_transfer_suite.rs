@@ -51,8 +51,7 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
         ensure!(tree.project_subagent_twin()? == *twin, "native and projected IPC material must be identical");
         let db = tree
             .world
-            .operational()
-            .context("external source missing")?;
+            .operational();
         let DbProjectionOp::Transfer { fixture, case } = db.state.projection else {
             anyhow::bail!("non-transfer scenario")
         };
@@ -268,8 +267,7 @@ fn both_transfer_channels_enforce_the_strict_broadcast_cutoff_on_either_album() 
 fn transaction_commissions_distinguish_header_fanout_and_open_loans() -> Result<()> {
     let trees = build_transfer_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 0);
     for tree in trees {
-        let Some(DbProjectionOp::Transfer { fixture, case: ExternalTransferCase::CatalogB })
-            = tree.world.causal_state().map(|state| state.projection) else { continue };
+        let DbProjectionOp::Transfer { fixture, case: ExternalTransferCase::CatalogB } = tree.world.causal_state().projection else { continue };
         let db = tree.world.open_in_memory()?;
         match fixture {
             ExternalTransferFixture::Chinook => {

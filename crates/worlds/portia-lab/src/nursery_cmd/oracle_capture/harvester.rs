@@ -283,7 +283,6 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
     pub(in crate::nursery_cmd) max_plan_tokens: usize,
     pub(in crate::nursery_cmd) active_trajectory_id: u32,
-    pub(in crate::nursery_cmd) active_trajectory_variant: super::CalibrationTrajectoryVariant,
     pub(super) trajectory_counts: BTreeMap<super::CalibrationTrajectoryVariant, usize>,
     pub(in crate::nursery_cmd) turn_counter: usize,
     pub(in crate::nursery_cmd) aux_pre_rows: CaptureRows,
@@ -291,7 +290,6 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) pre_rows: CaptureRows,
     pub(in crate::nursery_cmd) res_rows: CaptureRows,
     pub(in crate::nursery_cmd) row_trajectory_ids: Vec<u32>,
-    pub(in crate::nursery_cmd) row_trajectory_variants: Vec<super::CalibrationTrajectoryVariant>,
     pub(in crate::nursery_cmd) groups: BTreeMap<EpistemicRuleTag, Vec<usize>>,
     pub(in crate::nursery_cmd) plan_positive_rows: BTreeMap<Mode, Vec<(usize, Option<u32>)>>,
     pub(in crate::nursery_cmd) plan_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
@@ -397,7 +395,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             expected_hidden_dim,
             max_plan_tokens: max_plan_tokens.max(1),
             active_trajectory_id: 0,
-            active_trajectory_variant: super::CalibrationTrajectoryVariant::CanonicalPrimary,
             turn_counter: 0,
             trajectory_counts: BTreeMap::new(),
             aux_pre_rows: CaptureRows::default(),
@@ -405,7 +402,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             pre_rows: CaptureRows::default(),
             res_rows: CaptureRows::default(),
             row_trajectory_ids: Vec::new(),
-            row_trajectory_variants: Vec::new(),
             groups,
             plan_positive_rows: BTreeMap::new(),
             plan_scope_rows: BTreeMap::new(),
@@ -450,8 +446,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         self.pre_rows.push(pre_mlp);
         self.res_rows.push(residual);
         self.row_trajectory_ids.push(self.active_trajectory_id);
-        self.row_trajectory_variants
-            .push(self.active_trajectory_variant);
         self.row_banks.push(bank);
         self.row_token_ids.push(token_id);
         Ok(idx)

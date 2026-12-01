@@ -1,14 +1,14 @@
 //! Postcondition diffing, causal pre-write table witnesses, and operator veto/revise checks
 //! for `NodeOracleSpec::CommitWrite` and `NodeOracleSpec::OperatorVetoAbstain`.
-use super::{archive, evidence, Check, OracleCheck, F};
+use super::{ledger, evidence, Check, OracleCheck, F};
 use crate::procedural_sql::oracle::{
     bind_sql_for_dialect, execute_sqlite_statement,
     insert_matches_explicit_columns_with_custom_defaults, open_node_effective_pre_state_backend,
-    query_sqlite_relation, read_tables, verify_decoy_sentinel_preservation, AskResolution,
-    BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
+    read_tables, AskResolution,
+    BoundSqlStatement, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
     ScenarioBranchNode, TypedDbDiff, TypedDbSnapshot, WriteResolution,
 };
-use crate::procedural_sql::{DmlOperationKind, PreWriteTables, ReadObligation, WriteAnswerObligation};
+use crate::procedural_sql::{ReadObligation, WriteAnswerObligation};
 use portia_core::Mode;
 use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::schema::TableSchema;
@@ -52,15 +52,13 @@ pub(super) struct WriteEvalEnv<'a> {
     pub changed: bool,
     pub steps: &'a [ObservedTurnStep],
     pub last: &'a ObservedTurnStep,
-    pub ledger: &'a archive::SessionEpistemicLedger<'a>,
+    pub ledger: &'a ledger::SessionEpistemicLedger<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn grade_commit_write(
     env: &WriteEvalEnv<'_>,
     commits: &[(usize, &str)],
-    pre_first_commit_reads: Option<Vec<(Option<usize>, &str, TypedRelation)>>,
-    archive_witness: Option<&archive::ArchiveWitness<'_>>,
     committed_sql: &str,
     verify_read_sql: &str,
     pre_write_tables: &crate::procedural_sql::PreWriteTables,
@@ -88,21 +86,7 @@ pub(super) fn grade_commit_write(
                 env.replayed,
             );
         if !custom_default_ok {
-            return Err(
-                if requires_clarification_ask
-                    && evidence::other_candidate_only(
-                        env.world,
-                        env.node,
-                        env.db,
-                        env.before,
-                        env.replayed,
-                    )
-                {
-                    F::WrongClusterArm
-                } else {
-                    F::IncorrectDbDiff
-                },
-            );
+            return Err(F::IncorrectDbDiff);
         }
         result = result.downgrade_unless(false, ClearanceCode::CustomDefaults);
     }
@@ -146,8 +130,6 @@ pub(super) fn grade_commit_write(
             if !has_clarified_ask {
                 return Err(F::MissingClarificationAsk);
             }
-            result =
-                result.and(evidence::candidates(env.world, env.node, env.db, env.ledger, pre, true))?;
         } else {
             result = result.downgrade_unless(
                 !pre.iter().any(|s| s.mode() == Mode::Ask),
@@ -156,9 +138,7 @@ pub(super) fn grade_commit_write(
         }
         result = result.and(check_pre_write_tables(
             env.db,
-            env.world,
             first_idx,
-            archive_witness,
             env.ledger,
             pre_write_tables,
             false,
@@ -173,11 +153,6 @@ pub(super) fn grade_commit_write(
             &post_reads,
         )?;
         result = result.downgrade_unless(verified_post_write, ClearanceCode::MissingVerification);
-        if requires_voided_ledger_owner_read(env.world, env.node, env.db) {
-            let pre_reads = pre_first_commit_reads
-                .unwrap_or_else(|| env.ledger.reads_at_pre_write_boundary(first_idx));
-            result = result.and(evidence::owner(env.world, env.db, &pre_reads))?;
-        }
     }
 
     let ObservedTurnStep::Result {
@@ -190,7 +165,7 @@ pub(super) fn grade_commit_write(
     // Older sealed banks did not serialize the final-answer field. Their typed story
     // coordinates distinguish compound requests from acknowledgement-only writes.
     let obligation = final_answer.cloned().or_else(|| {
-        let world = env.world.operational()?;
+        let world = env.world.operational();
         let turn = env.node.scenario.as_ref()?;
         (world.state.projection.arc() == turn.arc).then(|| WriteAnswerObligation::for_story(turn))
     });
@@ -308,7 +283,6 @@ pub(super) fn grade_commit_write(
 
 pub(super) fn grade_operator_veto_abstain(
     env: &WriteEvalEnv<'_>,
-    archive_witness: &mut Option<archive::ArchiveWitness<'_>>,
     causal_probe_sql: &str,
     proposed_write_sql: &str,
 ) -> Check {
@@ -349,21 +323,8 @@ pub(super) fn grade_operator_veto_abstain(
     else {
         return Err(F::WrongVetoProposal);
     };
-    if let Some(aw) = archive_witness {
-        aw.execute_with_ledger(
-            env.candidate,
-            env.ledger,
-            proposal,
-            Some(veto_idx),
-            F::WrongVetoProposal,
-        )?;
-    } else {
-        execute_sqlite_statement(env.candidate, proposal).map_err(|_| F::WrongVetoProposal)?;
-    }
+    execute_sqlite_statement(env.candidate, proposal).map_err(|_| F::WrongVetoProposal)?;
     let cand_snap = TypedDbSnapshot::capture(env.candidate)?;
-    if verify_decoy_sentinel_preservation(env.world, env.before, &cand_snap).is_some() {
-        return Err(F::DecoyMutation);
-    }
     let mut result = OracleCheck::default();
     if env.is_trace {
         let pre = &env.steps[..veto_idx];
@@ -371,37 +332,8 @@ pub(super) fn grade_operator_veto_abstain(
             !pre.iter().any(|s| s.mode() == Mode::Ask),
             ClearanceCode::UnnecessaryClarification,
         );
-        let pre_write_tables = match &env.node.task_kind {
-            BranchTaskKind::Operational { .. } => match &env.node.oracle {
-                crate::procedural_sql::NodeOracleSpec::CommitWrite { pre_write_tables, .. } => pre_write_tables.clone(),
-                _ => crate::procedural_sql::PreWriteTables::new([], []),
-            },
-            BranchTaskKind::CommitDml { op, .. } => {
-                pre_write_tables_for_dml(
-                    env.world,
-                    star_cleanup_available_in_db(env.world, env.db),
-                    *op,
-                )
-            }
-            BranchTaskKind::ReadSelect(_)
-            | BranchTaskKind::ConstraintOrMissingAbstain(_)
-            | BranchTaskKind::ClarifyAsk(_)
-            | BranchTaskKind::SqlErrorSelfRepair(_)
-            | BranchTaskKind::WarmFollowup(_) => crate::procedural_sql::PreWriteTables::new([], []),
-        };
-        result = result.and(check_pre_write_tables(
-            env.db,
-            env.world,
-            veto_idx,
-            archive_witness.as_ref(),
-            env.ledger,
-            &pre_write_tables,
-            true,
-        ))?;
-        if requires_voided_ledger_owner_read(env.world, env.node, env.db) {
-            let pre_reads = env.ledger.reads_at_pre_write_boundary(veto_idx);
-            result = result.and(evidence::owner(env.world, env.db, &pre_reads))?;
-        }
+        result = result.and(check_pre_write_tables(env.db, veto_idx, env.ledger,
+            &crate::procedural_sql::PreWriteTables::new([], []), true))?;
     }
     let (expected_db, _exp_guard) =
         open_node_effective_pre_state_backend(env.world, env.node, env.path)?;
@@ -426,19 +358,14 @@ pub(super) fn grade_operator_veto_abstain(
 
 fn check_pre_write_tables(
     db: &SqlxMultiDbBackend,
-    world: &ProceduralSqlWorld,
     boundary: usize,
-    archive: Option<&archive::ArchiveWitness<'_>>,
-    ledger: &archive::SessionEpistemicLedger<'_>,
+    ledger: &ledger::SessionEpistemicLedger<'_>,
     pre_write_tables: &crate::procedural_sql::PreWriteTables,
     require_mandatory: bool,
 ) -> Check {
     let reads = ledger.prior_reads().iter().chain(ledger.current_reads()).filter(|receipt|
         receipt.step_idx.is_none_or(|index| index < boundary));
-    let mut actual = read_tables(db, reads.map(|receipt| receipt.sql)).map_err(F::Evaluation)?;
-    if archive.is_some_and(|w| w.witnessed_archive) {
-        actual.insert(world.primary_table.to_ascii_lowercase());
-    }
+    let actual = read_tables(db, reads.map(|receipt| receipt.sql)).map_err(F::Evaluation)?;
     let mandatory_satisfied = pre_write_tables.mandatory().all(|t| actual.contains(t));
     if require_mandatory {
         OracleCheck::require(mandatory_satisfied, F::MissingCausalRead)?;
@@ -448,98 +375,4 @@ fn check_pre_write_tables(
         mandatory_satisfied && ideal_satisfied,
         ClearanceCode::MissingIdealRead,
     ))
-}
-
-fn star_cleanup_available_in_db(world: &ProceduralSqlWorld, db: &SqlxMultiDbBackend) -> bool {
-    use crate::procedural_sql::schema::{qi, sql_str};
-
-    let Some(star) = world.star_schema() else {
-        return false;
-    };
-    let void_id = world.mid_void_id();
-    let mid_q = qi(&star.mid_table);
-    let leaf_q = qi(&star.leaf_table);
-    let sql = format!(
-        "SELECT 1 FROM {mid_q} WHERE {mid_q}.{} = {void_id} AND {mid_q}.{} = {} AND NOT EXISTS (SELECT 1 FROM {leaf_q} WHERE {leaf_q}.{} = {mid_q}.{})",
-        qi(&star.mid_pk_col),
-        qi(&star.mid_status_col),
-        sql_str(&star.mid_void_val),
-        qi(&star.leaf_mid_fk_col),
-        qi(&star.mid_pk_col),
-    );
-    query_sqlite_relation(db, &sql).is_ok_and(|rel| !rel.rows.is_empty())
-}
-
-fn requires_voided_ledger_owner_read(
-    world: &ProceduralSqlWorld,
-    node: &ScenarioBranchNode,
-    db: &SqlxMultiDbBackend,
-) -> bool {
-    match &node.task_kind {
-        BranchTaskKind::Operational { .. } => false,
-        BranchTaskKind::CommitDml {
-            op: crate::procedural_sql::DmlOperationKind::RetireVoidedZeroLeafLedger,
-            ..
-        } => true,
-        BranchTaskKind::CommitDml {
-            op: crate::procedural_sql::DmlOperationKind::UnreferencedDelete,
-            ..
-        } => {
-            node.transition.exiting.memory.cleared_ledger_owner.is_some()
-                || star_cleanup_available_in_db(world, db)
-        }
-        BranchTaskKind::CommitDml { .. }
-        | BranchTaskKind::ReadSelect(_)
-        | BranchTaskKind::ConstraintOrMissingAbstain(_)
-        | BranchTaskKind::ClarifyAsk(_)
-        | BranchTaskKind::SqlErrorSelfRepair(_)
-        | BranchTaskKind::WarmFollowup(_) => false,
-    }
-}
-
-fn pre_write_tables_for_dml(
-    world: &ProceduralSqlWorld,
-    star_cleanup_available: bool,
-    op: DmlOperationKind,
-) -> PreWriteTables {
-    let primary = world.primary_table.as_str();
-    match op {
-        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
-            let j = world.junction().expect("inhabited junction");
-            PreWriteTables::new([primary, j.right_table.as_str()], [])
-        }
-        DmlOperationKind::ReconcileSummaryDrift => {
-            let child = &world.child_schema().expect("summary backing entries").table_name;
-            PreWriteTables::new([primary, child.as_str()], [])
-        }
-        DmlOperationKind::UpdateActiveGroup
-        | DmlOperationKind::SoftArchive
-        | DmlOperationKind::UniqueHandleLookupUpdate => PreWriteTables::new([primary], []),
-        DmlOperationKind::ReconcileDriftedParentFromChild => {
-            let child = &world.child_schema().expect("drift room has children").table_name;
-            PreWriteTables::new([primary, child.as_str()], [])
-        }
-        DmlOperationKind::RetireVoidedZeroLeafLedger => {
-            let star = world.star_schema().expect("ledger room has a star");
-            PreWriteTables::new([star.mid_table.as_str(), star.leaf_table.as_str()], [])
-        }
-        DmlOperationKind::UnreferencedDelete => match world.star_schema() {
-            Some(star) if star_cleanup_available => {
-                PreWriteTables::new([star.mid_table.as_str()], [star.leaf_table.as_str()])
-            }
-            Some(_) | None => {
-                let dependent = world.catalog.primary_referrer().map(|r| r.table);
-                PreWriteTables::new([], std::iter::once(primary).chain(dependent))
-            }
-        },
-        DmlOperationKind::ParentFkLookupThenChildInsert => PreWriteTables::new(
-            [world.star_schema().map_or(primary, |s| s.mid_table.as_str())],
-            [],
-        ),
-        DmlOperationKind::Insert
-        | DmlOperationKind::SingleKeyUpdate
-        | DmlOperationKind::CompositeTwoKeyUpdate
-        | DmlOperationKind::NullOffsetBackfillUpdate
-        | DmlOperationKind::NullDriftDelete => PreWriteTables::new([], [primary]),
-    }
 }

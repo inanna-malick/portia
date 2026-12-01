@@ -4,30 +4,17 @@
 //! 2. Graded SQLite lineage replay across all 216 scored operational rooms.
 //! 3. Independently sampled development rooms, paired IPC, and bounded calibration trees.
 
-use portia_nursery::procedural_sql::PrimaryEntityId;
 use portia_nursery::InteractionChannel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-
-use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
-use portia_core::{GrammarCartridgeSpec, Mode};
+use portia_core::domain::{BiasedScaleBand, CollisionLocus};
 use portia_nursery::procedural_sql::{
     arb_procedural_sql_world, arb_scenario_branch_tree, build_act_eval_suite,
-    build_three_act_eval_portfolio, domains_for_archetype, evaluate_node_submission,
-    execute_sqlite_statement, parse_scale_band_flexible, qi, query_sqlite_relation,
-    replay_lineage_on_live_driver, stratified_world_spec_for_band, BranchNodeCoord, BranchTaskKind,
-    DmlOperationKind, NodeSubmission, NurseryAct, ObservedTurnStep, PkStorageKind,
-    PrimaryKeyIsomorphism, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, ReadSelectShape,
-    RelationalTopology, RogueliteStressVector, ScenarioBranchTree, ScenarioLanguage,
-    SchemaArchetype, TraceSteps, WorldIdentifierInventory, WorldPartition, WriteApprovalPolicy,
-    XHardFlavor, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
+    build_three_act_eval_portfolio, evaluate_node_submission, parse_scale_band_flexible,
+    query_sqlite_relation, replay_lineage_on_live_driver, BranchNodeCoord, NodeSubmission, NurseryAct,
+    ScenarioBranchTree, ScenarioLanguage, TraceSteps, WorldIdentifierInventory, WorldPartition,
 };
-use portia_nursery::roguelite_lattice::char_hamming_distance;
-use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
-use portia_sql::relational_ast::RelationalSchemaGraph;
-use portia_sql::schema::TableSchema;
 use portia_sql::SqlxMultiDbBackend;
 use proptest::prelude::*;
 
@@ -46,7 +33,7 @@ fn ensure_shared_portfolio_audited() {
         let mut acts = BTreeMap::new();
         let mut seeds = BTreeSet::new();
         for tree in trees {
-            let physical = tree.world.operational().expect("scored world is physical");
+            let physical = tree.world.operational();
             assert_eq!(physical.purpose, OperationalWorldPurpose::Standard);
             assert!(seeds.insert(physical.seed));
             assert_eq!(tree.nodes.len(), 3);
@@ -89,7 +76,7 @@ fn ensure_shared_portfolio_audited() {
         );
         assert_eq!(dev.iter().map(|tree| tree.nodes.len()).sum::<usize>(), 12);
         for tree in dev {
-            let physical = tree.world.operational().unwrap();
+            let physical = tree.world.operational();
             assert_eq!(physical.purpose, OperationalWorldPurpose::Development);
             assert!(seeds.insert(physical.seed));
         }

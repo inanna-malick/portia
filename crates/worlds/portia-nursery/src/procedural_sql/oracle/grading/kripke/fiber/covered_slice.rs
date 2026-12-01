@@ -1,6 +1,6 @@
 //! Rebind a cutoff disclosed by the covered-slice directive to its authenticated prior read.
 use super::super::super::{
-    archive::SessionEpistemicLedger, evidence::observed_relation, WireVisiblePage,
+    ledger::SessionEpistemicLedger, evidence::observed_relation, WireVisiblePage,
 };
 use crate::procedural_sql::schema::causal::tracers::{DispatchReportPolicy, Tracer};
 use crate::procedural_sql::{
@@ -30,10 +30,8 @@ pub(in crate::procedural_sql::oracle::grading) fn is_directive(
                 ..
             })
         )
-        && world.operational().is_some_and(|w| {
-            matches!(w.state.projection, DbProjectionOp::Dispatch { .. })
-                && Tracer::from_world(w).dispatch_policy == DispatchReportPolicy::CoveredSlice
-        })
+        && matches!(world.causal_state().projection, DbProjectionOp::Dispatch { .. })
+        && Tracer::from_world(world.operational()).dispatch_policy == DispatchReportPolicy::CoveredSlice
 }
 
 pub(super) fn parsed(sql: &str) -> Option<Box<Query>> {

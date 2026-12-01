@@ -148,19 +148,19 @@ fn assert_capture(
                 .iter()
                 .find(|t| arms[arm]["episode_index"] == t.episode_index)
                 .unwrap();
-            let original_count = tree.world.operational_physical_rows().unwrap();
+            let original_count = tree.world.operational_physical_rows();
             let minimized = ProceduralSqlWorld::try_from_causal(
                 tree.world.partition(),
                 tree.world.seed(),
                 serde_json::from_value(shrunk["arms"][arm]["state"].clone()).unwrap(),
             )
             .unwrap();
-            let smaller_count = minimized.operational_physical_rows().unwrap();
+            let smaller_count = minimized.operational_physical_rows();
             assert_eq!(shrunk["original_physical_rows"][arm], original_count);
             assert_eq!(shrunk["arms"][arm]["physical_rows"], smaller_count);
             assert!(smaller_count < original_count);
             let reduced = &shrunk["arms"][arm];
-            assert!(minimized.causal_state().unwrap().disturbances.is_empty());
+            assert!(minimized.causal_state().disturbances.is_empty());
             assert_eq!(shrunk["original_sizes"][arm]["physical_rows"], original_count);
             for (axis, metric) in [
                 ("nullable_facet", "nullable_columns"),
@@ -262,7 +262,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
         for tree in &mut trees {
             // Select both independent disturbances explicitly so this test remains stable
             // as the ordinary training portfolio changes its sampled mix.
-            let mut state = *tree.world.causal_state().unwrap();
+            let mut state = *tree.world.causal_state();
             state.disturbances = OperationalDisturbances { nullable_facet: true, linked_history: true, ..Default::default() };
             let world = ProceduralSqlWorld::try_from_causal(tree.world.partition(), seed, state).unwrap();
             *tree = try_operational_tree(world, channel, tree.episode_index).unwrap();
@@ -407,14 +407,14 @@ fn assert_strict_remittance_arm(
 ) -> anyhow::Result<usize> {
     use portia_nursery::procedural_sql::{open_node_pre_state_backend, query_sqlite_relation};
     let reduced = &witness["arms"][index];
-    let original_state = tree.world.causal_state().unwrap();
+    let original_state = tree.world.causal_state();
     let state = serde_json::from_value(reduced["state"].clone())?;
     let world =
         ProceduralSqlWorld::try_from_causal(tree.world.partition(), tree.world.seed(), state)?;
     assert_eq!(state.projection, original_state.projection);
     assert!(state.operational_rows < original_state.operational_rows);
-    let source_count = tree.world.operational_physical_rows().unwrap();
-    let reduced_count = world.operational_physical_rows().unwrap();
+    let source_count = tree.world.operational_physical_rows();
+    let reduced_count = world.operational_physical_rows();
     assert_eq!(witness["original_physical_rows"][index], source_count);
     assert_eq!(reduced["physical_rows"], reduced_count);
     assert!(reduced_count < source_count);

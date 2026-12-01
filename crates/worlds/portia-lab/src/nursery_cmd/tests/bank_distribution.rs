@@ -15,7 +15,7 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
     let mut eval_vocabulary = WorldIdentifierInventory::default();
     let mut eval_projections = BTreeSet::new();
     for tree in &evaluation.trees {
-        let model = tree.world.operational().expect("scored world");
+        let model = tree.world.operational();
         assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
         eval_projections.insert(serde_json::to_string(&model.state.projection).unwrap());
         assert!((150..=600).contains(&model.state.operational_rows.get()));
@@ -53,7 +53,7 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
     let mut inherited = [0usize; 2];
     let mut histories = [BTreeMap::<&str,BTreeSet<_>>::new(), BTreeMap::new()];
     for tree in &calibration.trees {
-        let model = tree.world.operational().expect("calibration world");
+        let model = tree.world.operational();
         assert_eq!(model.purpose, OperationalWorldPurpose::Calibration);
         worlds.insert(model.seed);
         let fold = (WorldPartition::CalibrationTrain.operational_world_fold(model.seed) % 2) as usize;
@@ -172,7 +172,7 @@ fn r6_observations(
     }).collect();
     let (_, last, truncated, repeated) = reads.last().unwrap();
     let turn = node.scenario.as_ref().unwrap();
-    if turn.resolution == ResolutionLocus::OffDbLinkingWitness && matches!(tree.world.causal_state().unwrap().projection,
+    if turn.resolution == ResolutionLocus::OffDbLinkingWitness && matches!(tree.world.causal_state().projection,
         DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase }) {
         let known = |i| reads.iter().find(|(sql, ..)| **sql == turn.evidence_sql[i]).unwrap().1.as_slice();
         assert!(matches!(known(0), [a,b] if matches!((a.as_slice(),b.as_slice()),

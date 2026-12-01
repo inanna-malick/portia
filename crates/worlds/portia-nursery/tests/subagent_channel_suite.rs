@@ -23,7 +23,7 @@ fn subagent_standard_worlds_preserve_all_216_physical_turns() {
     assert_eq!(portfolio.len(), 72);
     for tree in portfolio {
         assert_eq!(
-            tree.world.operational().unwrap().purpose,
+            tree.world.operational().purpose,
             OperationalWorldPurpose::Standard
         );
         assert_eq!(tree.nodes.len(), 3);
@@ -54,7 +54,7 @@ fn subagent_calibration_pairs_are_distinct_from_scored_worlds() {
     assert!(corpus.len() > 24);
     let mut ids = BTreeSet::new();
     for tree in corpus {
-        let world = tree.world.operational().unwrap();
+        let world = tree.world.operational();
         assert_eq!(world.purpose, OperationalWorldPurpose::Calibration);
         assert_eq!(world.partition, WorldPartition::CalibrationTrain);
         assert!(ids.insert(tree.tree_id));
@@ -172,7 +172,7 @@ proptest! {
         for node in &tree.nodes {
             prop_assert_eq!(node.session.channel, InteractionChannel::SubagentIpc);
             prop_assert_eq!(node.language(), ScenarioLanguage::English);
-            prop_assert!(!node.task_kind.is_chitchat());
+            prop_assert!(!matches!(node.oracle, portia_nursery::NodeOracleSpec::ChitchatAsk));
             prop_assert!(node.session.actor.actor_traits.is_empty());
             prop_assert!(node.turn_hazards.is_empty());
             prop_assert!(node.scenario.is_some());

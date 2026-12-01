@@ -147,7 +147,7 @@ impl Commission {
 /// coordinates. Neither the answer, policy, SQLite contents nor channel selects it.
 pub(super) fn public_treatment(tree: &ScenarioBranchTree) -> Option<usize> {
     use portia_nursery::procedural_sql::{ArcTemplate, OperationalWorldPurpose};
-    let world = tree.world.operational()?;
+    let world = tree.world.operational();
     if tree.nodes.iter().any(|n| {
         n.scenario
             .as_ref()
@@ -213,9 +213,6 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
     trees: &mut [ScenarioBranchTree],
 ) -> Result<()> {
     for tree in trees {
-        if tree.world.operational().is_none() {
-            continue;
-        }
         let treatment = public_treatment(tree);
         let mut personas = BTreeMap::new();
         for node in &mut tree.nodes {
@@ -236,7 +233,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
             use portia_nursery::procedural_sql::{DbProjectionOp, ScenarioLanguage::*};
             let address_form = (!tree.channel.is_subagent()
                 && node.scenario.as_ref().is_some_and(|t| t.calibration_exercise.is_none())
-                && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::Rollup { .. }))
+                && matches!(tree.world.causal_state().projection, DbProjectionOp::Rollup { .. })
                 && matches!(lang, Spanish | Russian | German | French)).then(|| card.address_form());
             let variants =
                 portia_nursery::procedural_sql::prompts::operational_commission_variants(

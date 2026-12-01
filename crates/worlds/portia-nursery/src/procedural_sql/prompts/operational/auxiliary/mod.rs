@@ -53,8 +53,7 @@ pub(super) fn variants(
     let source = node.user_prompt.as_str();
     let ipc = node.session.channel.is_subagent();
     if matches!(
-        world.causal_state().map(|s| s.projection),
-        Some(DbProjectionOp::Transfer { .. })
+        world.causal_state().projection, DbProjectionOp::Transfer { .. }
     ) {
         custody::transfer(world, node)?;
         return transfer::catalog(source, ipc)
@@ -72,9 +71,7 @@ pub(super) fn variants(
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("unknown public calibration request {source:?}"));
     }
-    let Some(model) = world.operational() else {
-        return Ok(None);
-    };
+    let model = world.operational();
     let Some(control) = model.control_script() else {
         return Ok(None);
     };

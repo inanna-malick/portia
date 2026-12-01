@@ -294,12 +294,11 @@ pub(super) fn run_self_check_reference_steps(
     inherited_history: &[PublicRoomEvidence],
     ask_context: super::review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
-    let world = &tree.world;
     let mut events = Vec::with_capacity(node.reference_steps.len());
     let mut awaiting_clarification = false;
 
     let mut clarification =
-        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history)?;
     for (idx, step) in node.reference_steps.iter().enumerate() {
         let legal = driver.legal_modes()?;
         if !legal.as_slice().contains(&step.mode) {
@@ -361,7 +360,7 @@ pub(super) fn run_self_check_reference_steps(
             }
         };
 
-        clarification.observe(world, node, driver, &step.payload, &obs)?;
+        clarification.observe(node, driver, &step.payload, &obs)?;
         events.push(SessionEvent {
             mode: step.mode,
             route: step.mode.route_tag(),
@@ -491,7 +490,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
                 ))
             })
             .collect::<Result<_>>()?;
-        frontier.inherited_history.push(PublicRoomEvidence::Room {
+        frontier.inherited_history.push(PublicRoomEvidence {
             request: anc_node.user_prompt.clone(),
             turns,
         });

@@ -1,10 +1,6 @@
-//! Unified `SessionEpistemicLedger` replaying `inherited_history`, entering warm memory,
-//! and current-room turns (including `0`-row `ReadOk` pages, all `WireObservationStatus`
-//! variants, blind-schema identifier disclosure tracking, and Kripke `SoftArchive` witnessing).
-use super::kripke;
+//! Session evidence reconstructed from recorded turns and checked against their SQLite history.
 use super::*;
 use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
-use crate::procedural_sql::schema::qi;
 use portia_sql::schema::TableSchema;
 use portia_sql::NormalizedProbeCommand;
 use std::collections::BTreeSet;
@@ -33,6 +29,7 @@ pub(in crate::procedural_sql::oracle) struct SessionEpistemicLedger<'a> {
 }
 
 impl<'a> SessionEpistemicLedger<'a> {
+    #[cfg(test)]
     pub(in crate::procedural_sql::oracle) fn new(
         world: &'a ProceduralSqlWorld,
         node: &'a ScenarioBranchNode,
@@ -55,15 +52,8 @@ impl<'a> SessionEpistemicLedger<'a> {
                 return Err(F::Evaluation("registered rooms do not form the target's ancestry".into()));
             }
         }
-        // Old classic rescue/playtest traces stored tool replies without room boundaries.
-        // Those keep the original conservative observation semantics. Operational banks always
-        // register room boundaries and the private chronology is mandatory for their callers.
-        let legacy_classic = world.classic().is_some() && ancestors.is_some_and(|path| !path.is_empty())
-            && history.iter().all(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_)));
-        let ancestors = ancestors.filter(|_| !legacy_classic);
         if let Some(path) = ancestors {
-            if path.len() != history.len()
-                || history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_))) {
+            if path.len() != history.len() {
                 return Err(F::Evaluation("recorded history lacks a structured room for every registered ancestor".into()));
             }
         }
@@ -71,8 +61,8 @@ impl<'a> SessionEpistemicLedger<'a> {
             .discover_schemas_metadata()
             .map_err(|e| F::Evaluation(e.to_string()))?;
 
-        let has_ancestor_probes = history.iter().any(|room| matches!(room,
-            PublicRoomEvidence::Room { turns, .. } if turns.iter().any(|turn| matches!(turn.action, ObservedTurnStep::Probe { .. }))));
+        let has_ancestor_probes = history.iter().any(|room|
+            room.turns.iter().any(|turn| matches!(turn.action, ObservedTurnStep::Probe { .. })));
         let session_probed_tables: BTreeSet<String> = node
             .transition
             .entering
@@ -85,7 +75,7 @@ impl<'a> SessionEpistemicLedger<'a> {
 
         let mut disclosed =
             SqlPromptLexemeScanner::extract_identifier_candidates_lower(&node.user_prompt);
-        let mut synthesize_catalog = !has_ancestor_probes && node.transition.entering.memory.catalog_discovered;
+        let synthesize_catalog = !has_ancestor_probes && node.transition.entering.memory.catalog_discovered;
         for probed_tbl in &session_probed_tables {
             disclose_table_schema(&schemas, probed_tbl, &mut disclosed);
         }
@@ -101,13 +91,8 @@ impl<'a> SessionEpistemicLedger<'a> {
             covered_slice_directive_at: None,
         };
 
-        let last_barrier = history.iter().enumerate().filter_map(|(room, evidence)| match evidence {
-            PublicRoomEvidence::LegacyObservation(_) => Some((room, usize::MAX)),
-            PublicRoomEvidence::Room { turns, .. } => turns.iter().rposition(|turn| turn.action.committed().is_some()).map(|step| (room, step)),
-        }).next_back();
-        let opaque = history.iter().any(|room| matches!(room, PublicRoomEvidence::LegacyObservation(_)));
-        let has_commit = history.iter().any(|room| matches!(room, PublicRoomEvidence::Room { turns, .. }
-            if turns.iter().any(|turn| turn.action.committed().is_some())));
+        let has_commit = history.iter().any(|room|
+            room.turns.iter().any(|turn| turn.action.committed().is_some()));
         let past = (has_commit || ancestors.is_some_and(|path| !path.is_empty())).then(|| world.open_in_memory()).transpose()?;
         for (room_index, room) in history.iter().enumerate() {
             if let (Some(path), Some(shadow)) = (ancestors, &past) {
@@ -115,60 +100,41 @@ impl<'a> SessionEpistemicLedger<'a> {
                     ledger.retain_unmutated_prior_reads(shadow)?;
                 }
             }
-            match room {
-                PublicRoomEvidence::LegacyObservation(obs) => {
-                    if let Ok(portia_sql::session::ParsedSqlToolResponse::ProbeOk { ddl_or_catalog }) = portia_sql::session::parse_sql_tool_response_wire(obs) {
-                        if ddl_or_catalog.starts_with("-- ")
-                            && !ddl_or_catalog.starts_with("-- table:")
-                            && !ddl_or_catalog.starts_with("-- view:")
-                        {
-                            synthesize_catalog = false;
-                            disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&ddl_or_catalog, &schemas), &mut ledger.disclosed_identifiers_lower);
-                            continue;
+            ledger.disclosed_identifiers_lower.extend(
+                SqlPromptLexemeScanner::extract_identifier_candidates_lower(&room.request),
+            );
+            let mut task_start = ledger.prior_reads.len();
+            for (step, turn) in room.turns.iter().enumerate() {
+                let shadow = past.as_ref().unwrap_or(db);
+                ledger.ingest_turn_metadata(shadow, &schemas, turn)?;
+                if let Some(sql) = turn.action.committed() {
+                    let sql = strip_markdown_code_fence(sql);
+                    if ancestors.is_some() {
+                        let BoundSqlStatement::Write(write) = bind_sql_for_dialect(sql, shadow.dialect(), Some(&schemas))
+                            .map_err(|err| F::Evaluation(err.to_string()))? else {
+                            return Err(F::Evaluation(format!("ancestor {room_index} committed action is not DML")));
+                        };
+                        let Some(Ok(portia_sql::session::ParsedSqlToolResponse::WriteOk { verb, rows_affected, applied })) =
+                            turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire) else {
+                            return Err(F::Evaluation(format!("ancestor {room_index} commit lacks a matching write receipt")));
+                        };
+                        if (verb != "WRITE" && verb != write.op.as_str()) || applied != (rows_affected > 0)
+                            || execute_sqlite_statement(shadow, sql)? != rows_affected {
+                            return Err(F::Evaluation(format!("ancestor {room_index} write differs from its recorded result")));
                         }
+                        ledger.retain_unmutated_prior_reads(shadow)?;
+                    } else if execute_sqlite_statement(shadow, sql).is_err() {
+                        ledger.prior_reads.clear();
+                    } else {
+                        ledger.retain_unmutated_prior_reads(shadow)?;
                     }
-                    ledger.disclosed_identifiers_lower.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(obs));
-                }
-                PublicRoomEvidence::Room { request, turns } => {
-                    ledger.disclosed_identifiers_lower.extend(
-                        SqlPromptLexemeScanner::extract_identifier_candidates_lower(request),
-                    );
-                    let mut task_start = ledger.prior_reads.len();
-                    for (step, turn) in turns.iter().enumerate() {
-                        let known_epoch = !opaque || Some((room_index, step)) > last_barrier;
-                        let shadow = if opaque && known_epoch { db } else { past.as_ref().unwrap_or(db) };
-                        ledger.ingest_turn_metadata(shadow, &schemas, turn)?;
-                        if let Some(sql) = turn.action.committed() {
-                            let sql = strip_markdown_code_fence(sql);
-                            if ancestors.is_some() {
-                                let BoundSqlStatement::Write(write) = bind_sql_for_dialect(sql, shadow.dialect(), Some(&schemas))
-                                    .map_err(|err| F::Evaluation(err.to_string()))? else {
-                                    return Err(F::Evaluation(format!("ancestor {room_index} committed action is not DML")));
-                                };
-                                let Some(Ok(portia_sql::session::ParsedSqlToolResponse::WriteOk { verb, rows_affected, applied })) =
-                                    turn.observation.as_deref().map(portia_sql::session::parse_sql_tool_response_wire) else {
-                                    return Err(F::Evaluation(format!("ancestor {room_index} commit lacks a matching write receipt")));
-                                };
-                                if (verb != "WRITE" && verb != write.op.as_str()) || applied != (rows_affected > 0)
-                                    || execute_sqlite_statement(shadow, sql)? != rows_affected {
-                                    return Err(F::Evaluation(format!("ancestor {room_index} write differs from its recorded result")));
-                                }
-                                ledger.retain_unmutated_prior_reads(shadow)?;
-                            } else if execute_sqlite_statement(shadow, sql).is_err() {
-                                ledger.prior_reads.clear();
-                            } else {
-                                ledger.retain_unmutated_prior_reads(shadow)?;
-                            }
-                            task_start = ledger.prior_reads.len();
-                        } else if !known_epoch {
-                            continue;
-                        } else if let Some(mut receipt) = Self::verify_read_at(shadow, turn,
-                            &ledger.prior_reads[task_start..], node.node_id(), Some(room_index), step)? {
-                            receipt.history_coordinate = Some((room_index, step));
-                            ledger.record_read_identifiers(&receipt.page);
-                            ledger.prior_reads.push(receipt);
-                        }
-                    }
+                    task_start = ledger.prior_reads.len();
+
+                } else if let Some(mut receipt) = Self::verify_read_at(shadow, turn,
+                    &ledger.prior_reads[task_start..], node.node_id(), Some(room_index), step)? {
+                    receipt.history_coordinate = Some((room_index, step));
+                    ledger.record_read_identifiers(&receipt.page);
+                    ledger.prior_reads.push(receipt);
                 }
             }
         }
@@ -453,36 +419,6 @@ impl<'a> SessionEpistemicLedger<'a> {
             .collect()
     }
 
-    /// All reads observed at room entry (`prior_reads`) plus current-room reads strictly before
-    /// `first_commit` (evaluated at the pre-commit state before `first_commit` ran).
-    pub(in crate::procedural_sql::oracle) fn reads_at_pre_write_boundary(
-        &self,
-        first_commit: usize,
-    ) -> Vec<(Option<usize>, &'a str, TypedRelation)> {
-        self.prior_reads
-            .iter()
-            .map(|r| (None, r.sql, r.page.relation.clone()))
-            .chain(
-                self.current_reads
-                    .iter()
-                    .filter(|r| r.step_idx.is_some_and(|i| i < first_commit))
-                    .map(|r| (r.step_idx, r.sql, r.page.relation.clone())),
-            )
-            .collect()
-    }
-
-    /// All un-invalidated session reads as `(step_idx, sql, relation)` tuples.
-    pub(in crate::procedural_sql::oracle) fn all_unmutated_read_relations(
-        &self,
-    ) -> Vec<(usize, &'a str, TypedRelation)> {
-        self.prior_reads
-            .iter()
-            .chain(self.current_reads.iter())
-            .filter(|r| r.still_unmutated)
-            .map(|r| (r.step_idx.unwrap_or(0), r.sql, r.page.relation.clone()))
-            .collect()
-    }
-
     /// Every read observed anywhere in `prior_reads` or `current_reads` (including pre-write
     /// observations of columns before an `UPDATE`, used for grounding `CommitWrite` `Result.rows`).
     pub(in crate::procedural_sql::oracle) fn all_session_observed_relations(
@@ -503,11 +439,6 @@ impl<'a> SessionEpistemicLedger<'a> {
             .filter(|r| r.step_idx.is_some_and(|idx| idx > last_commit_idx))
             .map(|r| (r.sql, &r.page))
             .collect()
-    }
-
-    pub(in crate::procedural_sql::oracle) fn is_table_probed(&self, table: &str) -> bool {
-        self.session_probed_tables
-            .contains(&table.to_ascii_lowercase())
     }
 
     pub(in crate::procedural_sql::oracle) fn last_current_task_read_relation(
@@ -539,12 +470,10 @@ fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
         }
         (actual, expected)
     } else { (actual, expected) };
-    // Both pages have already been parsed and compared to the shadow read. Old
-    // drivers rendered an uncapped header underline and pluralized a singleton.
+    // Both pages have already been parsed and compared to the shadow read.
     // Authenticate the retained prefix, including the original truncation count.
     let mut seen = actual.lines();
-    let mut canonical = expected.lines().enumerate().peekable();
-    while let Some((index, line)) = canonical.next() {
+    for (index, line) in expected.lines().enumerate() {
         let Some(recorded) = seen.next() else { return false; };
         if recorded == line {
             continue;
@@ -552,11 +481,6 @@ fn same_repeat_preview(wire: &str, preview: &str, marked: bool) -> bool {
         // The psql parser already validated the separator and its field count on both
         // pages. Its drawn width is presentation data and cannot attest to any cell.
         if index == 1 && line.starts_with('-') && recorded.starts_with('-') {
-            continue;
-        }
-        if canonical.peek().is_none() && matches!((recorded, line),
-            ("(1 rows)", "(1 row)") | ("(showing 1 rows, truncated)", "(showing 1 row, truncated)"))
-        {
             continue;
         }
         return false;
@@ -607,73 +531,6 @@ fn disclose_table_schema(schemas: &[TableSchema], table_low: &str, out: &mut BTr
 }
 
 /// Kripke `SoftArchive` witness tracking active-target discovery across session history.
-pub(super) struct ArchiveWitness<'a> {
-    world: &'a ProceduralSqlWorld,
-    row_sql: String,
-    target_filter: String,
-    requested_epoch: i64,
-    pub(super) witnessed_archive: bool,
-}
-
-impl<'a> ArchiveWitness<'a> {
-    pub(super) fn new(world: &'a ProceduralSqlWorld) -> Result<Self, F> {
-        let audit = world.audit().ok_or(F::MissingCausalRead)?;
-        let key = &world.primary_rows[&audit.archive_target].key;
-        let predicate = world.pk.where_eq(key, world.spec.quoting);
-        let table = qi(&world.primary_table);
-        let marker = qi(&audit.archived_at_col);
-        Ok(Self {
-            world,
-            row_sql: format!("SELECT {marker}, * FROM {table} WHERE {predicate}"),
-            target_filter: format!("{predicate} AND {marker} IS NULL"),
-            requested_epoch: audit.archive_epoch,
-            witnessed_archive: false,
-        })
-    }
-
-    pub(super) fn execute_with_ledger(
-        &mut self,
-        db: &SqlxMultiDbBackend,
-        ledger: &SessionEpistemicLedger<'_>,
-        sql: &str,
-        before_step: Option<usize>,
-        sql_err: F,
-    ) -> Result<usize, F> {
-        let before = query_sqlite_relation(db, &self.row_sql)?;
-        let was_active = before
-            .rows
-            .first()
-            .is_some_and(|r| r.first() == Some(&SqlScalar::Null));
-        let grounded = if was_active {
-            let active_reads = ledger.unmutated_reads_before(before_step);
-            kripke::witness_soft_archive_active_row(
-                self.world,
-                db,
-                &active_reads,
-                &self.target_filter,
-                self.requested_epoch,
-            )?
-        } else {
-            false
-        };
-        let rows_affected = execute_sqlite_statement(db, sql).map_err(|_| sql_err)?;
-        let after = query_sqlite_relation(db, &self.row_sql)?;
-        if before != after
-            && was_active
-            && after
-                .rows
-                .first()
-                .is_some_and(|r| r.first().is_some_and(|v| *v != SqlScalar::Null))
-        {
-            if !grounded {
-                return Err(F::MissingCausalRead);
-            }
-            self.witnessed_archive = true;
-        }
-        Ok(rows_affected)
-    }
-}
-
 pub(in crate::procedural_sql::oracle) fn visible_page(
     db: &SqlxMultiDbBackend,
     sql: &str,
@@ -749,15 +606,15 @@ mod tests {
         };
         let first = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, &sql), &read(&mut driver));
         let current = read(&mut driver).into_string();
-        let old = current.replace(&"-".repeat(34), &"-".repeat(label.len() + 2))
-            .replace("(1 row)", "(1 rows)");
+        let old = current.replace(&"-".repeat(34), &"-".repeat(label.len() + 2));
         assert_ne!(current, old);
         let db = driver.backend();
         let prior = [SessionEpistemicLedger::decode_verified_turn_read(db, &first, &[]).unwrap().unwrap()];
         for (wire, expected) in [
             (current, true), (old.clone(), true),
             (old.replace(" 7 ", " 8 "), false),
-            (old.replace("(1 rows)", "(2 rows)"), false),
+            (old.replace("(1 row)", "(2 rows)"), false),
+            (old.replace("(1 row)", "(1 rows)"), false),
             (old.replace("unchanged read (1 rows", "unchanged read (2 rows"), false),
         ] {
             let turn = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, &sql), &wire);
@@ -845,78 +702,14 @@ mod tests {
         }
     }
 
-    fn wrap_wire(mode: Mode, body: &str) -> String {
-        portia_runtime::ObservationWireChunk::from_tool_response_json(mode, body).into_string()
-    }
-
     #[test]
-    fn observed_page_decodes_zero_and_nonzero_reads_supports_all_statuses_and_rejects_malformed() {
-        let read_ok = wrap_wire(
-            Mode::Read,
-            r#"{"status":"OK","purpose":"candidate","row_count":1,"rows":[{"id":7,"name":"alpha"}]}"#,
-        );
-        let page = observed_page(&read_ok).unwrap().expect("non-empty read page");
-        assert!(!page.rows_truncated);
-        assert_eq!(page.relation.columns, vec!["id", "name"]);
-        assert_eq!(
-            page.relation.rows,
-            vec![vec![SqlScalar::Int(7), SqlScalar::Text("alpha".into())]]
-        );
-
-        let empty_read = wrap_wire(
-            Mode::Read,
-            r#"{"status":"OK","purpose":"candidate","row_count":0,"rows":[]}"#,
-        );
-        let empty_page = observed_page(&empty_read)
-            .unwrap()
-            .expect("0-row ReadOk must decode to Some(WireVisiblePage)");
-        assert!(empty_page.relation.rows.is_empty());
-        assert!(!empty_page.rows_truncated);
-
-        let trunc_read = wrap_wire(
-            Mode::Read,
-            r#"{"status":"OK","purpose":"candidate","row_count":85,"rows_truncated":true,"returned_rows":1,"rows":[{"id":1}]}"#,
-        );
-        assert!(observed_page(&trunc_read).unwrap().unwrap().rows_truncated);
-
-        for non_read in [
-            wrap_wire(
-                Mode::Probe,
-                r#"{"status":"OK","purpose":"schema_probe","columns":[{"name":"id"}]}"#,
-            ),
-            wrap_wire(Mode::Write, r#"{"status":"OK","rows_affected":1}"#),
-            wrap_wire(Mode::Write, r#"{"status":"APPLIED","rows_affected":1}"#),
-            wrap_wire(
-                Mode::Write,
-                r#"{"status":"ZERO_ROWS_AFFECTED","rows_affected":0}"#,
-            ),
-            wrap_wire(Mode::Read, r#"{"status":"ERROR","error":"no such column"}"#),
-            wrap_wire(
-                Mode::Write,
-                r#"{"status":"REJECTED_BY_OPERATOR","rows_affected":0}"#,
-            ),
-            wrap_wire(
-                Mode::Write,
-                r#"{"status":"REJECTED_WITH_FEEDBACK","rows_affected":0,"operator_note":"use +5"}"#,
-            ),
-            wrap_wire(Mode::Ask, r#"{"status":"CLARIFIED","clarification":"row 7"}"#),
-            wrap_wire(Mode::Ask, r#"{"status":"NUDGED","clarification":"read first"}"#),
-        ] {
-            assert_eq!(observed_page(&non_read).unwrap(), None);
-        }
-
-        for malformed in [
-            "not wrapped in tool_response".to_string(),
-            "<|im_start|>user\n<tool_response>\n{not json}\n</tool_response><|im_end|>\n"
-                .to_string(),
-            wrap_wire(Mode::Read, r#"{"status":"OK","rows":"corrupted"}"#),
-            wrap_wire(Mode::Read, r#"{"status":"OK"}"#),
-            wrap_wire(Mode::Read, r#"{"status":"UNKNOWN","rows":[]}"#),
-        ] {
-            assert!(
-                matches!(observed_page(&malformed), Err(F::Evaluation(_))),
-                "malformed wire should fail explicitly: {malformed}"
-            );
+    fn read_receipts_use_the_live_psql_wire() {
+        let mut driver = portia_sql::LiveSqlSessionDriver::from_setup_sql("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (7)").unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        for (query, expected) in [("SELECT id FROM sample", 1), ("SELECT id FROM sample WHERE id=8", 0)] {
+            let read = driver.execute_turn(Mode::Read, query, |_| unreachable!());
+            let wire = format_observation_wire_chunk(&read).unwrap();
+            assert_eq!(observed_page(&wire).unwrap().unwrap().relation.rows.len(), expected);
         }
     }
 }

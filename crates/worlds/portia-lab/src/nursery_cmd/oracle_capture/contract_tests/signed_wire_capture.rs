@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
-    DbProjectionOp, PublicRoomEvidence, ScenarioBranchTree, StepHarvestRole,
+    DbProjectionOp, ScenarioBranchTree, StepHarvestRole,
 };
 use portia_runtime::{EpisodeWireSpan, StdioQwenWorkerClient};
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
@@ -77,14 +77,11 @@ pub(in crate::nursery_cmd) fn signed_attendance_tree(
     trees
         .iter()
         .find(|tree| {
-            tree.world.causal_state().is_some_and(|state| {
-                matches!(
-                    state.projection,
+            matches!(tree.world.causal_state().projection,
                     DbProjectionOp::CohortRollup {
                         window_scoped_cap: false
                     }
-                )
-            }) && tree.nodes.get(2).is_some_and(|node| {
+            ) && tree.nodes.get(2).is_some_and(|node| {
                 node.reference_steps.iter().any(|step| {
                     step.harvest_role
                         == StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates)
@@ -164,12 +161,7 @@ pub(in crate::nursery_cmd) fn run_signed_wire_capture(
         .iter()
         .map(|(&node, record)| (node, &record.evidence))
         .collect();
-    let PublicRoomEvidence::Room {
-        turns: observed, ..
-    } = rooms[&2]
-    else {
-        anyhow::bail!("attendance room has no paired action/reply evidence")
-    };
+    let observed = &rooms[&2].turns;
     let target = lineage[2];
     let ask = target
         .reference_steps

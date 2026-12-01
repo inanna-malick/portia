@@ -58,7 +58,7 @@ impl CausalTurn {
     /// Exercise the signed transfer query on independent, disposable edits of the
     /// SQLite catalog. The issued database, historical actions and prompts stay intact.
     pub(crate) fn with_transfer_read_boundaries(&self, world: &ProceduralSqlWorld) -> Cow<'_, Self> {
-        let Some(DbProjectionOp::Transfer { fixture, case }) = world.causal_state().map(|s| s.projection)
+        let DbProjectionOp::Transfer { fixture, case } = world.causal_state().projection
         else { return Cow::Borrowed(self) };
         let edits: Vec<_> = match (fixture, case, self.beat) {
             (ExternalTransferFixture::Chinook, Case::TimingA | Case::TimingB, StoryBeat::Resolution) => {
@@ -327,7 +327,7 @@ pub(crate) fn node(
     entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     let DbProjectionOp::Transfer { fixture, case } =
-        world.causal_state().expect("external world").projection
+        world.causal_state().projection
     else {
         unreachable!()
     };

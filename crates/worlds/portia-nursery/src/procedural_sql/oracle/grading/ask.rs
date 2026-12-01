@@ -1,6 +1,6 @@
 //! Verify an Ask against observations already on the wire, including their SQLite origins.
 
-use super::archive::{SessionEpistemicLedger, SessionReadReceipt};
+use super::ledger::{SessionEpistemicLedger, SessionReadReceipt};
 use super::{EvidenceTurn, PublicRoomEvidence, ScenarioBranchNode, SqlxMultiDbBackend};
 use crate::procedural_sql::{AskObservedFact, DisclosedColumnConflict, ResolutionLocus};
 use portia_sql::SqlScalar;
@@ -267,18 +267,10 @@ pub(super) fn assess_with_receipts(
     let mut coordinates = Vec::new();
     let mut schema_receipts = Vec::new();
     let schemas = std::cell::OnceCell::new();
-    for (prior_room, turns) in history.iter().enumerate().map(|(i, room)| {
-        (Some(i), match room {
-            PublicRoomEvidence::Room { turns, .. } => Some(turns.as_slice()),
-            PublicRoomEvidence::LegacyObservation(_) => None,
-        })
-    }).chain(std::iter::once((None, Some(prefix)))) {
-        let Some(turns) = turns else {
-            receipts.clear();
-            coordinates.clear();
-            schema_receipts.clear();
-            continue;
-        };
+    for (prior_room, turns) in history.iter().enumerate()
+        .map(|(index, room)| (Some(index), room.turns.as_slice()))
+        .chain(std::iter::once((None, prefix)))
+    {
         let mut epoch = receipts.len();
         for (i, turn) in turns.iter().enumerate() {
             if turn.action.committed().is_some() {

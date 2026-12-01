@@ -1,5 +1,5 @@
 //! Measure the SQLite cost of a reproducing world and isolate each removed input.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use portia_nursery::procedural_sql::{CausalWorldState, OperationalAnswerModifier, ProceduralSqlWorld};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,20 +22,17 @@ impl SqliteSize {
         hash.update(world.ddl_sql());
         hash.update([0]);
         hash.update(world.seed_sql());
-        if let Some(commit) = world.operational().and_then(|w| w.modifier_external_commit()) {
+        if let Some(commit) = world.operational().modifier_external_commit() {
             hash.update([0]);
             hash.update(commit);
         }
         let mut size = Self {
             materialized_state_sha256: hash.finalize().into(),
-            physical_rows: world
-                .operational_physical_rows()
-                .context("operational replay lacks exact row counts")?,
+            physical_rows: world.operational_physical_rows(),
             ..Default::default()
         };
         for table in world
             .operational_schemas()
-            .context("operational replay lacks a physical schema")?
             .iter()
             .filter(|t| t.relation_kind == portia_sql::schema::RelationKind::BaseTable)
         {
@@ -138,6 +135,7 @@ pub(super) fn measure_reduction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use portia_nursery::procedural_sql::{
         DbProjectionOp, OperationalDisturbances, StatementRecipientStorage, WorldPartition,
     };

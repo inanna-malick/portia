@@ -115,7 +115,6 @@ pub(crate) fn regrade_report(
         };
         let scratch = tempfile::tempdir()?;
         let mut snapshots = BTreeMap::<usize, PathBuf>::new();
-        let operational = tree.world.operational().is_some();
         let rescue_tree = ep.nodes.iter().any(|r| r.lineage == super::LineageContinuity::CheckpointRescued).then(|| {
             // The checkpoint driver ran against the issued surface. Runtime rewriting can
             // legitimately change these public requests on top of a sealed source bank.
@@ -145,18 +144,13 @@ pub(crate) fn regrade_report(
                 match parent {
                     Some(id) => {
                         let history = public_histories.get(&id).with_context(|| format!("{} lacks evidence for parent {id}", coordinate()))?;
-                        if !operational && rec.inherited_history.iter().all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_))) {
-                            rec.inherited_history.clone_from(history);
-                        } else if operational {
-                            ensure!(rec.inherited_history == *history, "{} inherited evidence differs from its recorded parent chain", coordinate());
-                        }
+                        ensure!(rec.inherited_history == *history, "{} inherited evidence differs from its recorded parent chain", coordinate());
                     }
-                    None if operational => ensure!(rec.inherited_history.is_empty(), "{} root reports inherited evidence", coordinate()),
-                    None => {}
+                    None => ensure!(rec.inherited_history.is_empty(), "{} root reports inherited evidence", coordinate()),
                 }
             }
             let mut child_history = rec.inherited_history.clone();
-            child_history.push(PublicRoomEvidence::Room { request: rec.user_prompt.clone(), turns: ev_turns.clone() });
+            child_history.push(PublicRoomEvidence { request: rec.user_prompt.clone(), turns: ev_turns.clone() });
             public_histories.insert(rec.node_id, child_history);
             let pre = match parent.filter(|_| !rescue) {
                 Some(id) => {
@@ -183,7 +177,7 @@ pub(crate) fn regrade_report(
                             &portia_core::relay::BankResolutionPolicy::default(),
                             rec.wire_style.unwrap_or_default(), Some(&path))
                             .with_context(coordinate)?;
-                        ensure!(!operational || rec.inherited_history == canonical.inherited_history,
+                        ensure!(rec.inherited_history == canonical.inherited_history,
                             "{} inherited evidence differs from its registered rescue checkpoint", coordinate());
                     } else {
                         write_node_pre_state_sqlite_file(&tree.world, node, &path).with_context(coordinate)?;
@@ -341,7 +335,7 @@ pub(crate) fn regrade_report(
         let mut ep_passed = 0usize;
         let mut ep_happy = 0usize;
         for (index, rec) in ep.nodes.iter_mut().enumerate() {
-            rec.schema_archetype = rec.classic_archetype();
+            rec.schema_archetype = None;
             if let NodeEvalVerdict::Failed { failure } = &rec.verdict {
                 if let Some(mut pkt) = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id)).cloned() {
                     pkt.failure = failure.clone();
@@ -392,7 +386,7 @@ pub(crate) fn regrade_report(
     report.overall = buckets.overall;
     report.by_act = buckets.by_act;
     report.by_act_flavor = buckets.by_act_flavor;
-    report.by_archetype = buckets.by_archetype;
+    report.by_archetype.clear();
     report.by_schema_trait = buckets.by_schema_trait;
     report.by_task_kind = buckets.by_task_kind;
     report.by_language = buckets.by_language;

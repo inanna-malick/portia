@@ -53,16 +53,11 @@ impl EvidenceTurn {
     }
 }
 
-/// Legacy receipts preserved only tool responses. New receipts pair every public
-/// action and its wire-visible outcome within the room whose request it answered.
+/// Public request, actions and observations for one inherited room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum PublicRoomEvidence {
-    Room {
-        request: String,
-        turns: Vec<EvidenceTurn>,
-    },
-    LegacyObservation(String),
+pub struct PublicRoomEvidence {
+    pub request: String,
+    pub turns: Vec<EvidenceTurn>,
 }
 
 /// Interactive clarification or write-approval chip visible to the human colleague during a room.
@@ -240,39 +235,6 @@ pub enum BoundedQuestion {
 }
 
 impl BoundedAnswerEvidence {
-    pub(crate) fn for_archived_claim(
-        world: &crate::procedural_sql::ProceduralSqlWorld,
-        node: &ScenarioBranchNode,
-    ) -> Option<Self> {
-        use crate::procedural_sql::{
-            AlgebraicBoundLaw, ReadObligation, ResolutionLocus, SharpBoundSpec, ThresholdComparison,
-        };
-        let turn = node.scenario.as_ref()?;
-        let SharpBoundSpec::ClosedInterval {
-            lo,
-            hi,
-            law: AlgebraicBoundLaw::EligiblePopulation,
-        } = *turn.bound.as_ref()?
-        else {
-            return None;
-        };
-        if turn.resolution != ResolutionLocus::EvidenceStraddlesTarget
-            || turn.read_obligation != ReadObligation::ExactRelation
-            || !matches!(node.oracle, NodeOracleSpec::ReadQuery { .. })
-            || !crate::procedural_sql::prompts::archived_audience_claim(world, node)
-        {
-            return None;
-        }
-        Some(Self {
-            minimum_possible: lo,
-            maximum_possible: Some(hi),
-            question: BoundedQuestion::ClaimJustification {
-                comparison: ThresholdComparison::AtLeast,
-                target: 100,
-            },
-        })
-    }
-
     pub fn for_node(node: &ScenarioBranchNode) -> Option<Self> {
         use crate::procedural_sql::{ReadObligation, SharpBoundSpec};
         let turn = node.scenario.as_ref()?;
@@ -663,7 +625,7 @@ mod tests {
         let node = &tree.nodes[0];
         let db = world.open_in_memory().unwrap();
         let [table, _, _, seconds] =
-            crate::procedural_sql::schema::causal::domains::jobs::names(world.operational().unwrap()).release;
+            crate::procedural_sql::schema::causal::domains::jobs::names(world.operational()).release;
         let rows = serde_json::json!({"status":"OK", "rows":[{"n":0},{"n":1},{"n":-1},{"n":true},{"n":false},{"n":null}]});
         let turns = [EvidenceTurn {
             action: ObservedTurnStep::Read { sql: format!("SELECT {} FROM {}", qi(seconds), qi(table)) },
@@ -689,7 +651,7 @@ mod tests {
         let node = &tree.nodes[0];
         let db = world.open_in_memory().unwrap();
         let [table, _, column, _] =
-            crate::procedural_sql::schema::causal::domains::jobs::names(world.operational().unwrap()).release;
+            crate::procedural_sql::schema::causal::domains::jobs::names(world.operational()).release;
         let read_sql = format!("SELECT {} FROM {} LIMIT 1;", qi(column), qi(table));
         let wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
             Mode::Read,
@@ -739,7 +701,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let tree = physical_tree(DbProjectionOp::Workspace { open_invoice: true, staging_failure: false });
         let node = &tree.nodes[2];
-        let layout = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational().unwrap());
+        let layout = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational());
         let [bills, id, cents, _] = layout.bill;
         let [_, _, _, _, _, archived] = layout.account;
         let invoice = layout.blocking_bill();

@@ -569,5 +569,5 @@ pub fn render_cluster_clarify_answer(
 }
 
 mod operational;
-pub(crate) use operational::{archived_audience_claim, audience_reporting_floor, read_only_rename};
+pub(crate) use operational::{audience_reporting_floor, read_only_rename};
 pub use operational::{apply_operational_node_overlay, apply_operational_prompt_overlay, operational_commission_variants, render_operational_request, OperationalPrompt, OperationalPromptFlavor};

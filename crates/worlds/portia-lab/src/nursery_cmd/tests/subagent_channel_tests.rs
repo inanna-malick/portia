@@ -356,10 +356,10 @@ impl ChatCompletionTransport for SubagentDelegationMock {
 
 #[test]
 fn twinned_main_game_keeps_ipc_canonical_and_rejects_unsealed_replacements() {
-    use crate::nursery_cmd::scenario_tree::twinned_bank::{same_twin_task, save_twinned_eval_banks};
+    use crate::nursery_cmd::scenario_tree::twinned_bank::save_twinned_eval_banks;
     let seed = 0x50BA_10AA;
     let tree = build_act_trees_for_filter(NurseryActFilter::Main, seed, true).remove(0);
-    assert!(tree.world.operational().is_some());
+
     let twin = tree.project_subagent_twin().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let human_path = dir.path().join("human.json");
@@ -376,7 +376,7 @@ fn twinned_main_game_keeps_ipc_canonical_and_rejects_unsealed_replacements() {
     assert_eq!(serde_json::to_vec(&left.world).unwrap(), serde_json::to_vec(&right.world).unwrap());
     for (node, peer) in left.nodes.iter().zip(&right.nodes) {
         assert_eq!(node.coord, peer.coord);
-        assert!(same_twin_task(&node.task_kind, &peer.task_kind));
+        assert_eq!(node.task_kind, peer.task_kind);
         assert_eq!(node.difficulty_tier(&left.world), peer.difficulty_tier(&right.world));
         assert!(peer.session.actor.actor_traits.is_empty() && peer.turn_hazards.is_empty());
     }

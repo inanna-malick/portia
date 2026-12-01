@@ -15,8 +15,6 @@ pub struct BankTreeInventory {
     pub episode_index: usize,
     pub domain_slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_dataset: Option<String>,
@@ -53,13 +51,12 @@ impl NurseryScenarioBankJson {
         checked: &mut BTreeSet<Vec<u8>>,
     ) -> Result<()> {
         for tree in &self.trees {
-            if let Some(world) = tree.world.operational() {
-                // The complete physical world recipe includes partition, seed, and projection choices.
-                if checked.insert(serde_json::to_vec(world)?) {
-                    tree.world.verify_witnesses().with_context(|| {
-                        format!("verifying physical witnesses for tree {}", tree.tree_id)
-                    })?;
-                }
+            let world = tree.world.operational();
+            // The complete physical world recipe includes partition, seed, and projection choices.
+            if checked.insert(serde_json::to_vec(world)?) {
+                tree.world.verify_witnesses().with_context(|| {
+                    format!("verifying physical witnesses for tree {}", tree.tree_id)
+                })?;
             }
         }
         Ok(())
@@ -87,7 +84,7 @@ impl NurseryScenarioBankJson {
     pub(super) fn inventory(&self) -> Result<BTreeMap<String, BankTreeInventory>> {
         ensure!(!self.trees.is_empty(), "scenario bank contains zero trees");
         if let Some(seal) = &self.luna_seal { seal.verify(self)?; }
-        if self.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()) {
+        if self.trees.iter().any(|t| t.world.operational().transfer_dataset().is_some()) {
             use portia_nursery::procedural_sql::tree::build_transfer_eval_portfolio_for_channel;
             use portia_nursery::{InteractionChannel, ScenarioBranchTree};
             use std::sync::OnceLock;
@@ -142,7 +139,6 @@ impl NurseryScenarioBankJson {
                 tree.tree_id
             );
             for node in &tree.nodes {
-                use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
                 super::validate_session_lineage(tree, node)?;
                 if let Some(source) = &node.public_commission_source {
                     ensure!(source.treatment == super::surfaces::public_treatment(tree) && source.canonical_body < source.available_bodies,
@@ -152,15 +148,6 @@ impl NurseryScenarioBankJson {
                         ensure!(node.canonical_spec.as_deref() == Some(node.user_prompt.as_str()),
                             "authored canonical spec and issued canonical prompt differ");
                     }
-                }
-                if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                {
-                    ensure!(
-                        node.transition.entering.focused_primary().is_some(),
-                        "tree {} anaphoric node {} requires a live primary referent",
-                        tree.tree_id,
-                        node.node_id()
-                    );
                 }
             }
             ensure!(
@@ -175,15 +162,11 @@ impl NurseryScenarioBankJson {
                         BankTreeInventory {
                             episode_index: tree.episode_index,
                             domain_slug: tree.world.domain_slug().to_owned(),
-                            domain_index: tree
-                                .world
-                                .classic()
-                                .map(|classic| classic.spec.domain_index),
-                            world_seed: tree.world.operational().map(|w| w.seed),
-                            transfer_dataset: tree.world.operational().and_then(|w| w.transfer_dataset()).map(|d| d.slug().to_owned()),
-                            purpose: tree.world.operational().map(|w| w.purpose),
-                            family: tree.world.operational().map(|w| w.story_arc()),
-                            disturbances: tree.world.causal_state().map(|s| s.disturbances).unwrap_or_default(),
+                            world_seed: Some(tree.world.seed()),
+                            transfer_dataset: tree.world.operational().transfer_dataset().map(|d| d.slug().to_owned()),
+                            purpose: Some(tree.world.operational().purpose),
+                            family: Some(tree.world.operational().story_arc()),
+                            disturbances: tree.world.causal_state().disturbances,
                             nodes: tree.nodes.iter().map(|n| n.coord).collect(),
                         }
                     )
@@ -385,15 +368,9 @@ impl ScenarioBankIdentity {
                     ensure!(bank.luna_seal.is_none(),"sealed bank report requires a prompt surface");
                 }
                 ensure!(
-                    super::super::twinned_bank::same_twin_task(&expected.task_kind, &rec.task_kind)
+                    expected.task_kind == rec.task_kind
                         && rec.act == material.act
-                        && match material.world.classic() {
-                            Some(_) => rec.schema_archetype == Some(material.schema_archetype),
-                            // Earlier v3 receipts persisted the source tree's placeholder here.
-                            None => rec
-                                .schema_archetype
-                                .is_none_or(|old| old == material.schema_archetype),
-                        },
+                        && rec.schema_archetype.is_none_or(|old| old == material.schema_archetype),
                     "mismatched report task {} node {}",
                     ep.tree_id,
                     rec.node_id
@@ -418,7 +395,7 @@ mod tests {
 
         let channel = InteractionChannel::HumanColleague;
         let mut tree = build_development_eval_portfolio_for_channel(channel, 17).remove(0);
-        let world = tree.world.operational().unwrap();
+        let world = tree.world.operational();
         let seed = world.seed;
         let mut state = world.state;
         state.disturbances = OperationalDisturbances { linked_history: true, nullable_facet: true, ..Default::default() };

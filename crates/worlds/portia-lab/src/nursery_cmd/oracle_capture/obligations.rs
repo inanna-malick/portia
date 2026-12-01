@@ -56,11 +56,7 @@ pub(super) fn assemble_oracle_obligations(
 ) -> Result<AssembledOracleObligations> {
     anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
     let targets = tier.harvest_targets();
-    // Classic manifests place the first payload and plan pairs immediately after R10.
-    let router_rules: Vec<_> = EpistemicRuleTag::ALL
-        .into_iter()
-        .filter(|rule| !harvester.evidence.has_classic || *rule != EpistemicRuleTag::R7dAbstainPolicyHold)
-        .collect();
+    let router_rules = EpistemicRuleTag::ALL;
     let payload_slot_base = 2 * router_rules.len();
     if payload_slot_base > widened_slots {
         bail!(
@@ -69,34 +65,27 @@ pub(super) fn assemble_oracle_obligations(
         );
     }
     let mut positive_router_rows = BTreeMap::new();
-    let targeted = !harvester.evidence.decisions.is_empty() && !harvester.evidence.has_classic;
+    let targeted = !harvester.evidence.decisions.is_empty();
     let mut obligations = Vec::with_capacity(router_rules.len() + 24);
     let mut rule_positive_counts = BTreeMap::new();
     let mut distinct_router_positives = 0usize;
     let mut distinct_payload_positives = 0usize;
     let router_bg = harvester.distinct_rows(harvester.router_background_rows.iter().copied());
 
-    // A warm prefix can admit several next modes (e.g. `CanonicalPrimary` `R3b` `Mode::Read` vs
-    // `WarmMemoryDirectCommit` `R8a` `Mode::Write`). Order captures with `CanonicalPrimary` rows
-    // first so `router_cursors` picks the canonical row index while `admissible_modes` retains
-    // all observed modes (keeping shared prefixes out of `neg_idx`), and assign multi-mode shared
-    // prefixes (`admissible_modes.len() > 1`) in `positive_prompt_indices` strictly to the
-    // canonical primary trajectory's mode so no vector `X[i*]` forces opposing gates open at once.
+    // The earliest capture supplies the positive when a cursor admits several next modes.
     let mut ordered_router_captures: Vec<_> = harvester
         .groups
         .iter()
         .flat_map(|(&rule, rows)| {
             rows.iter().map(move |&row| {
-                let is_alt = harvester.row_trajectory_variants.get(row).copied()
-                    != Some(super::CalibrationTrajectoryVariant::CanonicalPrimary);
-                (is_alt, row, rule, harvester.activation_key(row))
+                (row, rule, harvester.activation_key(row))
             })
         })
         .collect();
-    ordered_router_captures.sort_by_key(|a| (a.0, a.1, a.2));
+    ordered_router_captures.sort_by_key(|a| (a.0, a.1));
 
     let mut canonical_mode_by_key = BTreeMap::new();
-    for (_, _, rule, key) in &ordered_router_captures {
+    for (_, rule, key) in &ordered_router_captures {
         canonical_mode_by_key
             .entry(key.clone())
             .or_insert_with(|| rule.expected_mode());
@@ -104,7 +93,7 @@ pub(super) fn assemble_oracle_obligations(
     let router_cursors = admissible_router_cursors(
         ordered_router_captures
             .into_iter()
-            .map(|(_, row, rule, key)| (rule, row, key)),
+            .map(|(row, rule, key)| (rule, row, key)),
     );
 
     for (rule_idx, rule) in router_rules.into_iter().enumerate() {

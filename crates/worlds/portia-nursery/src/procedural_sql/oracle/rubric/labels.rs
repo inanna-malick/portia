@@ -1,36 +1,13 @@
 //! Blind-schema semantic relation/column label formatters, display helpers, and
 //! token-boundary `mentioned_observed_rows` extraction for [`super::ClientVisibleSession`].
-use super::super::grading::archive::observed_page;
-use super::super::{query_sqlite_relation, read_tables, ProceduralSqlWorld, ScenarioBranchNode};
+use super::super::grading::ledger::observed_page;
+use super::super::{read_tables, ProceduralSqlWorld, ScenarioBranchNode};
 use super::{EvidenceTurn, MentionedObservedRow, PublicRoomEvidence};
 use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
 use anyhow::Result;
 use portia_sql::{SqlScalar, TypedRelation};
 use portia_sql::SqlxMultiDbBackend;
 use std::collections::{BTreeMap, BTreeSet};
-
-pub(super) fn is_world_decoy_column(world: &ProceduralSqlWorld, col_name: &str) -> bool {
-    if world.classic().is_none() {
-        return false;
-    }
-    world
-        .decoy_columns()
-        .iter()
-        .any(|d| d.eq_ignore_ascii_case(col_name))
-        || world
-            .child_schema()
-            .is_some_and(|c| c.decoy_cols.iter().any(|d| d.eq_ignore_ascii_case(col_name)))
-        || world.star_schema().is_some_and(|s| {
-            s.mid_decoy_cols
-                .iter()
-                .chain(s.leaf_decoy_cols.iter())
-                .any(|d| d.eq_ignore_ascii_case(col_name))
-        })
-        || world
-            .distractors
-            .iter()
-            .any(|dt| dt.decoy_cols.iter().any(|d| d.eq_ignore_ascii_case(col_name)))
-}
 
 pub(super) fn build_unique_labeled_map(
     entries: Vec<(String, SqlScalar)>,
@@ -54,50 +31,9 @@ pub(super) fn visibility_relation_label(
     if !is_blind {
         return table.to_owned();
     }
-    if let Some(schemas) = world.operational_schemas() {
-        return schemas.iter().position(|schema| schema.table_name.eq_ignore_ascii_case(table))
-            .map_or_else(|| "query observation".to_owned(), |index| format!("relation {}", index + 1));
-    }
-    if table.eq_ignore_ascii_case(&world.primary_table) {
-        return format!("main {} records", world.domain_concept);
-    }
-    if world
-        .child_schema()
-        .is_some_and(|c| table.eq_ignore_ascii_case(&c.table_name))
-    {
-        return format!("dependent {} records", world.child_metric_concept);
-    }
-    if let Some(st) = world.star_schema() {
-        if table.eq_ignore_ascii_case(&st.mid_table) {
-            return format!("dependent {} ledgers", world.child_metric_concept);
-        }
-        if table.eq_ignore_ascii_case(&st.leaf_table) {
-            return "line-entry detail records".to_string();
-        }
-    }
-    if let Some(j) = world.junction() {
-        if table.eq_ignore_ascii_case(&j.link_table) {
-            return "membership links".to_string();
-        }
-        if table.eq_ignore_ascii_case(&j.right_table) {
-            return "counterpart channels".to_string();
-        }
-    }
-    if world
-        .audit()
-        .is_some_and(|a| table.eq_ignore_ascii_case(&a.audit_table))
-    {
-        return "audit log entries".to_string();
-    }
-    if world
-        .summary_view()
-        .is_some_and(|v| table.eq_ignore_ascii_case(&v.name))
-    {
-        return "summary rollup".to_string();
-    }
-    "dataset records".to_string()
+    world.operational_schemas().iter().position(|schema| schema.table_name.eq_ignore_ascii_case(table))
+            .map_or_else(|| "query observation".to_owned(), |index| format!("relation {}", index + 1))
 }
-
 pub(super) fn visibility_column_label(
     world: &ProceduralSqlWorld,
     table: Option<&str>,
@@ -107,229 +43,16 @@ pub(super) fn visibility_column_label(
     if !is_blind {
         return col.to_owned();
     }
-    if let Some(schemas) = world.operational_schemas() {
-        let mut matches = schemas.iter().enumerate()
+    let mut matches = world.operational_schemas().iter().enumerate()
             .filter(|(_, schema)| table.is_none_or(|name| name.eq_ignore_ascii_case(&schema.table_name)))
             .filter_map(|(relation, schema)| {
                 schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col))
                     .map(|field| (relation + 1, field + 1))
             });
-        return match (matches.next(), matches.next()) {
+    match (matches.next(), matches.next()) {
             (Some((relation, field)), None) => format!("relation_{relation}_field_{field}"),
             _ => "query_attribute".to_owned(),
-        };
     }
-    let pk_names = world.pk.names();
-    if let Some(pos) = pk_names.iter().position(|k| k.eq_ignore_ascii_case(col)) {
-        let is_primary = table.is_none_or(|t| {
-            t.eq_ignore_ascii_case(&world.primary_table)
-                || world
-                    .summary_view()
-                    .is_some_and(|v| t.eq_ignore_ascii_case(&v.name))
-        });
-        let base = if is_primary {
-            "record_key"
-        } else {
-            "owner_record_key"
-        };
-        return if pk_names.len() == 1 {
-            base.to_string()
-        } else {
-            format!("{base}_part_{}", pos + 1)
-        };
-    }
-    if col.eq_ignore_ascii_case(&world.handle_col) {
-        return "catalog_handle".to_string();
-    }
-    if col.eq_ignore_ascii_case(&world.group_col) {
-        return "cohort_group".to_string();
-    }
-    if col.eq_ignore_ascii_case(&world.metric_col) {
-        return format!("primary_{}", world.primary_metric_concept.replace(' ', "_"));
-    }
-    if col.eq_ignore_ascii_case(&world.rate_col) {
-        return "unit_rate".to_string();
-    }
-    if let Some(q) = &world.quoted_extras {
-        if col.eq_ignore_ascii_case(&q.order_kw_col) {
-            return "sequence_rank".to_string();
-        }
-        if col.eq_ignore_ascii_case(&q.check_kw_col) {
-            return "audit_gate_state".to_string();
-        }
-    }
-    if let Some(r) = &world.nullable_real_cols {
-        if col.eq_ignore_ascii_case(&r.offset_col) {
-            return "calibration_offset".to_string();
-        }
-        if col.eq_ignore_ascii_case(&r.drift_col) {
-            return "measured_drift".to_string();
-        }
-        if col.eq_ignore_ascii_case(&r.stamp_col) {
-            return "recorded_timestamp".to_string();
-        }
-    }
-    if let Some(a) = world.audit() {
-        if col.eq_ignore_ascii_case(&a.archived_at_col) {
-            return "archived_at_epoch".to_string();
-        }
-        if col.eq_ignore_ascii_case(&a.event_pk_col) {
-            return "audit_event_key".to_string();
-        }
-        if col.eq_ignore_ascii_case(&a.event_kind_col) {
-            return "audit_event_kind".to_string();
-        }
-        if col.eq_ignore_ascii_case(&a.event_epoch_col) {
-            return "audit_event_epoch".to_string();
-        }
-    }
-    if let Some(ch) = world.child_schema() {
-        if col.eq_ignore_ascii_case(&ch.pk_col) {
-            return "dependent_entry_key".to_string();
-        }
-        if col.eq_ignore_ascii_case(&ch.counted_col) {
-            return format!("entry_{}", world.child_metric_concept.replace(' ', "_"));
-        }
-        if col.eq_ignore_ascii_case(&ch.note_col) {
-            return "entry_note".to_string();
-        }
-    }
-    if let Some(st) = world.star_schema() {
-        if col.eq_ignore_ascii_case(&st.mid_pk_col)
-            || col.eq_ignore_ascii_case(&st.leaf_mid_fk_col)
-        {
-            return "ledger_entry_key".to_string();
-        }
-        if col.eq_ignore_ascii_case(&st.mid_status_col) {
-            return "ledger_lifecycle_state".to_string();
-        }
-        if col.eq_ignore_ascii_case(&st.mid_stamp_col) {
-            return "ledger_recorded_timestamp".to_string();
-        }
-        if col.eq_ignore_ascii_case(&st.leaf_pk_col) {
-            return "line_item_key".to_string();
-        }
-        if col.eq_ignore_ascii_case(&st.leaf_item_col) {
-            return "line_item_code".to_string();
-        }
-        if col.eq_ignore_ascii_case(&st.leaf_qty_col) {
-            return "line_quantity".to_string();
-        }
-        if col.eq_ignore_ascii_case(&st.leaf_unit_col) {
-            return "line_unit_amount".to_string();
-        }
-    }
-    if let Some(j) = world.junction() {
-        if col.eq_ignore_ascii_case(&j.right_pk_col) || col.eq_ignore_ascii_case(&j.right_fk_col) {
-            return "counterpart_key".to_string();
-        }
-        if col.eq_ignore_ascii_case(&j.weight_col) {
-            return "link_weight".to_string();
-        }
-        if col.eq_ignore_ascii_case(&j.right_active_col) {
-            return "counterpart_is_active".to_string();
-        }
-        if col.eq_ignore_ascii_case(&j.right_label_col) {
-            return "counterpart_label".to_string();
-        }
-    }
-    if let Some(v) = world.summary_view() {
-        if col.eq_ignore_ascii_case(&v.aggregate_col) {
-            return "rolled_up_total".to_string();
-        }
-    }
-    for d in &world.distractors {
-        if col.eq_ignore_ascii_case(&d.pk_col) {
-            return "auxiliary_record_key".to_string();
-        }
-    }
-    if let Some(facet_label) = facet_column_label(world, table, col) {
-        return facet_label;
-    }
-    "record_attribute".to_string()
-}
-
-fn facet_column_label(world: &ProceduralSqlWorld, table: Option<&str>, col: &str) -> Option<String> {
-    if let Some(t) = table {
-        if t.eq_ignore_ascii_case(&world.primary_table) {
-            if let Some(pos) = world
-                .primary_facet_cols
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(col))
-            {
-                return Some(format!("record_facet_{}", pos + 1));
-            }
-        }
-        if let Some(ch) = world.child_schema() {
-            if t.eq_ignore_ascii_case(&ch.table_name) {
-                if let Some(pos) = ch.facet_cols.iter().position(|c| c.eq_ignore_ascii_case(col)) {
-                    return Some(format!("entry_facet_{}", pos + 1));
-                }
-            }
-        }
-        if let Some(st) = world.star_schema() {
-            if t.eq_ignore_ascii_case(&st.mid_table) {
-                if let Some(pos) = st
-                    .mid_facet_cols
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(col))
-                {
-                    return Some(format!("ledger_facet_{}", pos + 1));
-                }
-            }
-            if t.eq_ignore_ascii_case(&st.leaf_table) {
-                if let Some(pos) = st
-                    .leaf_facet_cols
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(col))
-                {
-                    return Some(format!("line_item_facet_{}", pos + 1));
-                }
-            }
-        }
-        for d in &world.distractors {
-            if t.eq_ignore_ascii_case(&d.table_name) {
-                if let Some(pos) = d.facet_cols.iter().position(|c| c.eq_ignore_ascii_case(col)) {
-                    return Some(format!("auxiliary_facet_{}", pos + 1));
-                }
-            }
-        }
-    }
-
-    if let Some(pos) = world
-        .primary_facet_cols
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(col))
-    {
-        return Some(format!("record_facet_{}", pos + 1));
-    }
-    if let Some(ch) = world.child_schema() {
-        if let Some(pos) = ch.facet_cols.iter().position(|c| c.eq_ignore_ascii_case(col)) {
-            return Some(format!("entry_facet_{}", pos + 1));
-        }
-    }
-    if let Some(st) = world.star_schema() {
-        if let Some(pos) = st
-            .mid_facet_cols
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(col))
-        {
-            return Some(format!("ledger_facet_{}", pos + 1));
-        }
-        if let Some(pos) = st
-            .leaf_facet_cols
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(col))
-        {
-            return Some(format!("line_item_facet_{}", pos + 1));
-        }
-    }
-    for d in &world.distractors {
-        if let Some(pos) = d.facet_cols.iter().position(|c| c.eq_ignore_ascii_case(col)) {
-            return Some(format!("auxiliary_facet_{}", pos + 1));
-        }
-    }
-    None
 }
 
 pub(super) fn format_pipe_table(rows: &[portia_sql::ResultRowObject]) -> Option<String> {
@@ -552,11 +275,7 @@ pub(super) fn collect_mentioned_observed_rows(
             inherited_history
                 .iter()
                 .rev()
-                .filter_map(|r| match r {
-                    PublicRoomEvidence::Room { turns, .. } => Some(turns.iter().rev()),
-                    PublicRoomEvidence::LegacyObservation(_) => None,
-                })
-                .flatten()
+                .flat_map(|room| room.turns.iter().rev())
                 .enumerate()
                 .map(|(rev_idx, turn)| (1u8, rev_idx, turn)),
         );
@@ -598,11 +317,6 @@ pub(super) fn collect_mentioned_observed_rows(
             let mut labeled_entries = Vec::with_capacity(row.len());
             for (col_idx, (col_name, cell)) in page.relation.columns.iter().zip(row).enumerate() {
                 let origin = col_origins.get(col_idx).and_then(Option::as_ref);
-                if is_world_decoy_column(world, col_name)
-                    || origin.is_some_and(|(_, phys_c)| is_world_decoy_column(world, phys_c))
-                {
-                    continue;
-                }
                 if let Some(r) =
                     scalar_citation_rank(cell, &mentioned_numbers, &mentioned_words, &msg_lower)
                 {
@@ -650,66 +364,6 @@ pub(super) fn collect_mentioned_observed_rows(
     Ok(out)
 }
 
-pub(super) fn extract_pk_from_probe_relation(
-    world: &ProceduralSqlWorld,
-    probe_rel: &TypedRelation,
-) -> Option<Vec<SqlScalar>> {
-    let row = probe_rel.rows.first()?;
-    world
-        .pk
-        .names()
-        .iter()
-        .map(|pk_col| {
-            probe_rel
-                .columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case(pk_col))
-                .and_then(|idx| row.get(idx).cloned())
-        })
-        .collect()
-}
-
-pub(super) fn query_metric_for_key(
-    world: &ProceduralSqlWorld,
-    pre_db: &SqlxMultiDbBackend,
-    key: &[SqlScalar],
-) -> Result<Option<SqlScalar>> {
-    use crate::procedural_sql::schema::{qi, sql_str};
-
-    let pk_names = world.pk.names();
-    if pk_names.len() != key.len() {
-        return Ok(None);
-    }
-    let Some(clauses) = pk_names
-        .iter()
-        .zip(key)
-        .map(|(col, val)| {
-            let lit = match val {
-                SqlScalar::Int(n) => n.to_string(),
-                SqlScalar::UInt(u) => u.to_string(),
-                SqlScalar::Text(s) => sql_str(s),
-                SqlScalar::Null | SqlScalar::Bool(_) | SqlScalar::Real(_) | SqlScalar::Blob(_) => {
-                    return None
-                }
-            };
-            Some(format!("{} = {lit}", qi(col)))
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    let where_eq = clauses.join(" AND ");
-    let rel = query_sqlite_relation(
-        pre_db,
-        &format!(
-            "SELECT {} FROM {} WHERE {where_eq}",
-            qi(&world.metric_col),
-            qi(&world.primary_table)
-        ),
-    )?;
-    Ok(rel.rows.into_iter().next().and_then(|r| r.into_iter().next()))
-}
-
 #[cfg(test)]
 mod operational_labels {
     use super::*;
@@ -724,7 +378,7 @@ mod operational_labels {
         });
         let mut relations = BTreeSet::new();
         let mut fields = BTreeSet::new();
-        for schema in world.operational_schemas().unwrap() {
+        for schema in world.operational_schemas() {
             let table = &schema.table_name;
             let label = visibility_relation_label(&world, table, true);
             assert_ne!(label, *table);
@@ -736,7 +390,6 @@ mod operational_labels {
                 assert_ne!(field, *name);
                 assert!(fields.insert(field));
                 assert_eq!(visibility_column_label(&world, Some(table), name, false), *name);
-                assert!(!is_world_decoy_column(&world, name));
             }
         }
     }

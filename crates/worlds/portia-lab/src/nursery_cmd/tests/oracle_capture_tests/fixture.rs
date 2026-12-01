@@ -196,44 +196,39 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
 
     for tree in &trees {
         for node in &tree.nodes {
-            for (_, steps) in crate::nursery_cmd::oracle_capture::procedural::calibration_trajectories(&tree.world, node) {
-                let mut branch = tree.clone();
-                branch.nodes[node.node_id()].reference_steps = steps.into_owned();
-                let node = &branch.nodes[node.node_id()];
-                let receipt = replay_lineage_on_live_driver(&branch, node.node_id())
-                    .expect("procedural calibration lineage must replay");
-                let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
-                    .reference_steps
+            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
+                .expect("procedural calibration lineage must replay");
+            let harvested_payloads: Vec<(EpistemicRuleTag, &str)> = node
+                .reference_steps
+                .iter()
+                .filter_map(|s| match s.harvest_role {
+                    StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
+            for ((rule_a, prefix_wire, _), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
+                .iter()
+                .zip(harvested_payloads)
+            {
+                assert_eq!(rule_a, &rule_b);
+                payloads.insert((rule_b.expected_mode().as_str(), payload.trim_end_matches('\n').to_owned()));
+                let rule_idx = EpistemicRuleTag::ALL
                     .iter()
-                    .filter_map(|s| match s.harvest_role {
-                        StepHarvestRole::Harvest(rule) => Some((rule, s.payload.as_str())),
-                        _ => None,
-                    })
-                    .collect();
-                let tail_start = receipt.harvested_prefixes.len() - harvested_payloads.len();
-                for ((rule_a, prefix_wire, _), (rule_b, payload)) in receipt.harvested_prefixes[tail_start..]
-                    .iter()
-                    .zip(harvested_payloads)
-                {
-                    assert_eq!(rule_a, &rule_b);
-                    payloads.insert((rule_b.expected_mode().as_str(), payload.trim_end_matches('\n').to_owned()));
-                    let rule_idx = EpistemicRuleTag::ALL
-                        .iter()
-                        .position(|r| r == rule_a)
-                        .expect("known rule");
-                    let verb_dim = if rule_a.expected_mode() == Mode::Write {
-                        classify_dml_verb_dim(payload)
-                    } else {
-                        76
-                    };
-                    let key = normalize_plan_lines_in_wire(prefix_wire);
-                    // Identical prefixes yield identical model activations, even when
-                    // the oracle takes different admissible actions on each replay.
-                    let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
-                    rules.insert(rule_idx);
-                    if rule_a.expected_mode() == Mode::Write {
-                        *write_dim = verb_dim;
-                    }
+                    .position(|r| r == rule_a)
+                    .expect("known rule");
+                let verb_dim = if rule_a.expected_mode() == Mode::Write {
+                    classify_dml_verb_dim(payload)
+                } else {
+                    76
+                };
+                let key = normalize_plan_lines_in_wire(prefix_wire);
+                // Identical prefixes yield identical model activations, even when
+                // the oracle takes different admissible actions on each replay.
+                let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
+                rules.insert(rule_idx);
+                if rule_a.expected_mode() == Mode::Write {
+                    *write_dim = verb_dim;
                 }
             }
         }

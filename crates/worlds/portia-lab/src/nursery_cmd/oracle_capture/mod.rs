@@ -287,7 +287,7 @@ struct OracleCaptureBundleJson {
 
 fn capture_scope(
     harvester: &OnPolicyOracleHarvester<'_>, setup: &HarvestGeometrySetup,
-    config: &OracleCaptureHarvestConfig, units: &[procedural::ProceduralHarvestWorkUnit],
+    config: &OracleCaptureHarvestConfig,
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     sibling_pairs: &evidence::VerifiedPairs,
     support: &BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
@@ -296,14 +296,8 @@ fn capture_scope(
     let worlds = harvester.row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
     let fit_worlds = worlds.iter().filter(|world| *world % 2 == 0).count();
     let mut scope = CaptureScope { independent_worlds: worlds.len(), fit_worlds, guard_worlds: worlds.len() - fit_worlds, reasons: Vec::new() };
-    if units.iter().all(|unit| unit.tree.world.classic().is_some()) {
-        return scope;
-    }
     scope.reasons.extend(sibling_pairs.coverage_gaps());
     scope.reasons.extend(evidence::entry_coverage_gaps(support, config.channel));
-    if harvester.evidence.has_classic {
-        scope.reasons.push("mixed operational and classic calibration worlds".into());
-    }
     let tier = ModelScaleTier::resolve(Some(&setup.model_family), setup.expected_hidden_dim);
     let required = match (tier, setup.wire_style.is_post_think(), worlds.len()) {
         (ModelScaleTier::Sub1B, false, count) if count != 24 => Some("24"),
@@ -385,7 +379,7 @@ fn finalize_oracle_capture_harvest(
         )?;
     }
     let verified_observation_pairs = sibling_pairs.records.len();
-    let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs, &support);
+    let scope = capture_scope(&harvester, setup, config, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
     let sidecar_path = checkpoints.pending_sidecar();

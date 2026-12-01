@@ -12,8 +12,7 @@ pub(in crate::nursery_cmd) use self::interrupts::{
 };
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::interrupts::{
-    expected_colleague_clarify_answer, localized_fallback_clarify_answer,
-    localized_premature_ask_nudge, ClarifyDecision,
+    localized_premature_ask_nudge,
 };
 #[cfg(test)]
 pub(in crate::nursery_cmd) use self::lineage::synthesize_checkpoint_lineage;
@@ -65,7 +64,6 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     inherited_history: &[PublicRoomEvidence],
     turn_budget: usize, ask_context: review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
-    let world = &tree.world;
     let reset_model_session = effective_wire_history.is_empty();
     let max_tokens_per_turn = if worker.provenance().qwen_turn_wire_style().is_post_think() {
         8192
@@ -93,7 +91,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     let mut awaiting_clarification = false;
     let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
     let mut clarification =
-        RoomClarification::new(tree, node, driver.backend(), inherited_history)?;
+        RoomClarification::new(tree, node, inherited_history)?;
     let mut events_observed = 0;
     let mut model_abort_err: Option<anyhow::Error> = None;
 
@@ -144,7 +142,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         };
 
         for event in &machine.events()[events_observed..] {
-            clarification.observe(world, node, driver, &event.payload, &event.observation)?;
+            clarification.observe(node, driver, &event.payload, &event.observation)?;
         }
         events_observed = machine.events().len();
         match yielded {
@@ -498,7 +496,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
 
     let mut next_history = inherited_history.clone();
     if completed_with_usable_poststate {
-        next_history.push(PublicRoomEvidence::Room {
+        next_history.push(PublicRoomEvidence {
             request: node.user_prompt.clone(),
             turns: compact_turns
                 .iter()
@@ -516,7 +514,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         depth: node.depth(),
         act: tree.act,
         difficulty_tier: node.difficulty_tier(&tree.world),
-        schema_archetype: tree.world.classic().map(|_| tree.schema_archetype),
+        schema_archetype: None,
         persona: node.persona(),
         modifiers: node.active_modifiers(),
         stance: node.stance,

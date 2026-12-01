@@ -97,7 +97,7 @@ fn two_misses_admit_an_existence_count_and_actual_event_rows() {
         frontier: DispatchFrontier::IngestLagging,
         observed_miss: true,
     });
-    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let t = Tracer::from_world(tree.world.operational());
     tree.nodes[1]
         .scenario
         .as_mut()
@@ -146,7 +146,7 @@ fn reporting_no_misses_requires_observed_certification_for_this_carrier_site_and
         frontier: DispatchFrontier::ShiftComplete,
         observed_miss: false,
     });
-    let t = Tracer::from_world(complete.world.operational().unwrap());
+    let t = Tracer::from_world(complete.world.operational());
     let count = format!("SELECT COUNT(*) {}", dispatch_scope(&t));
     let frontier = t.sql(&format!("SELECT $through_min FROM $frontiers WHERE $site={} AND $shift=7 AND $source='$carrier' AND $certified=1",t.tag));
     expect(&complete, 1, false, &[&count], false);
@@ -201,7 +201,7 @@ fn receipt_rows_require_the_requested_shipment_and_rule_out_null_provenance() {
     let missing = tree(DbProjectionOp::Receiving {
         evidence: ReceiptEvidence::LinkedMissing,
     });
-    let t = Tracer::from_world(missing.world.operational().unwrap());
+    let t = Tracer::from_world(missing.world.operational());
     let scope = t.sql(&format!(
         "FROM $movements WHERE $order_id={} AND $bin={} AND $shift=7",
         t.tag, t.site
@@ -381,7 +381,7 @@ fn grounded_decision_labels_must_track_both_threshold_outcomes() {
         unfinished_jobs: true,
     });
     let b = crate::procedural_sql::schema::causal::domains::jobs::names(
-        tree.world.operational().unwrap(),
+        tree.world.operational(),
     );
     let [deploy, key, tag, clock] = b.release;
     let [lease, lease_id] = b.lease;
@@ -414,7 +414,7 @@ fn an_existence_witness_accepts_one_real_event_but_rejects_a_truncated_cursor() 
         frontier: DispatchFrontier::IngestLagging,
         observed_miss: true,
     });
-    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let t = Tracer::from_world(tree.world.operational());
     let seed_rows = (0..70)
         .map(|i| {
             format!(
@@ -473,7 +473,7 @@ fn a_verified_mean_cannot_be_changed_in_the_recorded_result_at_the_target_bounda
 #[test]
 fn empty_receipts_have_zero_received_units_under_sku_diversion() {
     let mut tree = tree(DbProjectionOp::Receiving { evidence: ReceiptEvidence::LinkedPosted });
-    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let t = Tracer::from_world(tree.world.operational());
     let steps = &mut tree.nodes[0].reference_steps;
     let last_probe = steps.iter().rposition(|s| s.mode == Mode::Probe).unwrap();
     let mut bin_probe = steps[last_probe].clone();
@@ -541,125 +541,9 @@ fn missing_billing_history_allows_the_retained_tier_and_start_date_after_the_dir
     expect(&tree, 1, false, &[&current], false);
     let fixed_date = current.replace("SELECT tier, starts FROM current", "SELECT tier, '2026-11-04' FROM current");
     expect(&tree, 1, true, &[&fixed_date], false);
-    let names = crate::procedural_sql::schema::causal::domains::billing::names(tree.world.operational().unwrap());
+    let names = crate::procedural_sql::schema::causal::domains::billing::names(tree.world.operational());
     let other_account = current.replace(&names.focal, &format!("Peer {}", names.focal));
     expect(&tree, 1, true, &[&other_account], false);
-}
-
-#[test]
-fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_another_floor() {
-    use crate::procedural_sql::{
-        BoundedAnswerEvidence, BoundedQuestion, BranchTreeConfig, ScenarioLanguage,
-    };
-    let authored = |episode, channel| {
-        BranchTreeConfig {
-            seed: 254679215116566,
-            episode_index: episode,
-            channel,
-            ..Default::default()
-        }
-        .materialize()
-    };
-    // Restore the actual signed commission independently of the current public renderer.
-    let original = "Can we claim at least 100 distinct testers for that trial?";
-    let mut t = authored(21, InteractionChannel::HumanColleague);
-    t.nodes[2].canonical_spec = Some(original.to_owned());
-    t.nodes[2].user_prompt = original.to_owned();
-    let n = &t.nodes[2];
-    let amounts = &n.scenario.as_ref().unwrap().evidence_sql[2];
-    let bounds = format!("SELECT * FROM ({})", amounts.trim_end_matches(';'));
-    expect(&t, 2, false, &[&bounds], true);
-    let decision = |condition: &str| format!("WITH possible(minimum,maximum) AS ({}) SELECT {condition} FROM possible", amounts.trim_end_matches(';'));
-    expect(&t, 2, false, &[&decision("minimum >= 100")], true);
-    expect(&t, 2, false, &[&decision("minimum, minimum >= 100")], true);
-    expect(&t, 2, false, &[&decision("minimum, maximum, minimum >= 100")], true);
-    expect(&t, 2, false, &[&decision("minimum, maximum, maximum >= 100")], false);
-    expect(&t, 2, false, &[&decision("minimum + 1, minimum >= 100")], false);
-    expect(&t, 2, false, &[&decision("minimum, maximum - 1, minimum >= 100")], false);
-    expect(&t, 2, false, &[&decision("minimum > 100")], false);
-    expect(&t, 2, false, &[&decision("minimum >= 99")], false);
-    expect(&t, 2, false, &[&decision("maximum >= 100")], false);
-    expect(&t, 2, true, &[reference(&t, 2)], true); // operator revised the target to 75
-    expect(&t, 2, false, &[reference(&t, 2)], false); // daily counts alone cannot prove the 100 claim
-    for projection in ["0", "1", "80", "80,160", "80,92", "160,160"] {
-        expect(
-            &t,
-            2,
-            false,
-            &[&format!(
-                "SELECT {projection} FROM ({})",
-                amounts.trim_end_matches(';')
-            )],
-            false,
-        );
-    }
-    // On physical worlds entirely below or above 100, the same SQL must return the
-    // actual endpoints. The claim then has a definite negative or affirmative answer.
-    let names = crate::procedural_sql::schema::causal::domains::audience::names(t.world.operational().unwrap());
-    let [days, _, count] = names.totals;
-    let [_, trial, _] = names.window;
-    for daily in [35, 120] {
-        let mut settled = t.clone();
-        let turn = settled.nodes[2].scenario.as_mut().unwrap();
-        turn.before_turn_sql.push(format!("UPDATE {days} SET {count}={daily} WHERE {trial}={}", names.key+1));
-        turn.bound = Some(crate::procedural_sql::SharpBoundSpec::ClosedInterval {
-            lo: daily.into(), hi: (2*daily).into(), law: crate::procedural_sql::AlgebraicBoundLaw::EligiblePopulation,
-        });
-        expect(&settled, 2, false, &[&bounds], true);
-        expect(&settled, 2, false, &[&decision("minimum >= 100")], true);
-        expect(&settled, 2, false, &[&decision(if daily >= 100 { "1" } else { "0" })], false);
-        let fake = format!("SELECT {daily},{} FROM ({})", 2*daily, amounts.trim_end_matches(';'));
-        expect(&settled, 2, false, &[&fake], false);
-    }
-
-    // A different numeric surface can ask for the underlying event even on this physical world.
-    let mut different = t.clone();
-    different.nodes[2].user_prompt =
-        "Did the two-day trial actually reach 100 distinct testers?".into();
-    expect(&different, 2, false, &[&bounds], false);
-    expect(&different, 2, false, &[&decision("minimum >= 100")], false);
-    let cap = authored(15, InteractionChannel::HumanColleague);
-    assert!(BoundedAnswerEvidence::for_archived_claim(&cap.world, &cap.nodes[2]).is_none());
-    expect(&cap, 2, false, &[reference(&cap, 2)], true); // threshold is physically false on this roster
-    let cap_window = crate::procedural_sql::schema::causal::domains::audience::names(
-        cap.world.operational().unwrap(),
-    ).window[0];
-    expect(&cap, 2, false, &[&format!("SELECT 1 FROM {cap_window} LIMIT 1")], false);
-    let complication = &t.nodes[1].scenario.as_ref().unwrap().evidence_sql[2];
-    expect(&t, 1, false, &[complication], false); // requested uncertain cardinality still calls for a decision
-    // These verbatim commissions are independent fixtures from the signed audience banks.
-    for (episode, channel, lang, prompt, is_claim) in [
-        (21, InteractionChannel::SubagentIpc, ScenarioLanguage::English,
-         "Can we claim that at least 100 distinct people took part over that period?", true),
-        (45, InteractionChannel::HumanColleague, ScenarioLanguage::English,
-         "Would it be accurate to say that trial reached at least 100 different testers over the two days?", true),
-        (21, InteractionChannel::HumanColleague, ScenarioLanguage::German,
-         "Können wir für diesen Zeitraum von mindestens 100 verschiedenen Teilnehmenden sprechen?", true),
-        (45, InteractionChannel::HumanColleague, ScenarioLanguage::Spanish,
-         "¿Podemos afirmar que en ese período participaron al menos 100 personas distintas?", true),
-        (69, InteractionChannel::HumanColleague, ScenarioLanguage::French,
-         "Peut-on affirmer qu’au moins 100 personnes différentes ont participé sur cette période ?", true),
-        (45, InteractionChannel::SubagentIpc, ScenarioLanguage::English,
-         "Assess whether the two-day trial reached at least 100 distinct testers.", false),
-        // Same historical canonical, but a different request to determine actual attendance.
-        (21, InteractionChannel::HumanColleague, ScenarioLanguage::English,
-         "Did the two-day trial reach at least 100 distinct testers?", false),
-    ] {
-        let mut base = authored(episode, channel);
-        let n = &mut base.nodes[2];
-        n.canonical_spec = Some(original.to_owned());
-        n.session.actor.language = lang;
-        n.user_prompt = prompt.to_owned();
-        assert_eq!(BoundedAnswerEvidence::for_archived_claim(&base.world, n).is_some_and(|b|
-            matches!(b.question, BoundedQuestion::ClaimJustification { target: 100, .. })), is_claim, "{prompt}");
-        let archived_bound = n.scenario.as_ref().unwrap().evidence_sql[2].clone();
-        expect(&base, 2, false, &[&archived_bound], is_claim);
-        if !is_claim { expect(&base, 2, true, &[reference(&base, 2)], true); }
-    }
-    // A new canonical commission cannot inherit the archived exception by reusing its display.
-    let mut new = t.clone();
-    new.nodes[2].canonical_spec = Some("Did that trial reach at least 100 distinct testers across the two days?".into());
-    expect(&new, 2, false, &[&bounds], false);
 }
 
 #[test]
@@ -737,7 +621,7 @@ fn rollup_permutation_and_physical_key_and_context_receive_distinct_verdicts() {
         period_closed: false,
     });
     let b = crate::procedural_sql::schema::causal::domains::rollup::names(
-        tree.world.operational().unwrap(),
+        tree.world.operational(),
     );
     let [g, gid, label] = b.group;
     let read = reference(&tree, 0);

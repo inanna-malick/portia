@@ -63,7 +63,7 @@ impl ScenarioPromptSurface {
     pub(super) fn tree_language(self, tree: &ScenarioBranchTree) -> Result<ScenarioLanguage> {
         use portia_nursery::procedural_sql::{ArcTemplate, OperationalWorldPurpose};
         if let SurfaceLanguage::Fixed(language) = self.language { return Ok(language); }
-        let world = tree.world.operational().context("multilingual requires an operational world")?;
+        let world = tree.world.operational();
         ensure!(world.purpose == OperationalWorldPurpose::Standard, "multilingual requires the standard portfolio");
         let families = ArcTemplate::REPORTED;
         let family = families.iter().position(|arc| *arc == world.story_arc()).context("unknown standard family")?;
@@ -106,7 +106,7 @@ fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode
     if read_only_exercise {
         ensure!(
             tree.world.partition() == WorldPartition::CalibrationTrain
-                && tree.world.operational().is_some_and(|world| world.purpose == OperationalWorldPurpose::Calibration)
+                && tree.world.operational().purpose == OperationalWorldPurpose::Calibration
                 && node.is_read_only()
                 && matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }),
             "invalid read-only calibration exercise in tree {} node {}", tree.tree_id, node.node_id()
@@ -146,7 +146,7 @@ impl NurseryScenarioBankJson {
         concurrency: usize,
         bank_path: Option<&Path>,
     ) -> Result<(ScenarioBranchTree, BTreeMap<usize, String>)> {
-        ensure!(rewriter.is_none() || tree.world.operational().and_then(|w| w.transfer_dataset()).is_none(),
+        ensure!(rewriter.is_none() || tree.world.operational().transfer_dataset().is_none(),
             "external transfer requests are frozen and cannot be rewritten");
         ensure!(self.luna_seal.is_none() && self.selected_prompt_surface.is_none() || rewriter.is_none(), "sealed surfaces require offline replay");
         let mut canonical = self
@@ -335,7 +335,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
             tree.channel,
             bank.channel
         );
-        let mut grammar = tree.world.operational().map(|_| grammar::ReferenceSqlGrammar::new()).transpose()?;
+        let mut grammar = grammar::ReferenceSqlGrammar::new()?;
         let rewritten_map = bank.canonical_intents_by_tree.get(&tree.tree_id);
         for node in &tree.nodes {
             let nid = node.node_id();
@@ -348,7 +348,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
             );
             if bank.channel.is_subagent() {
                 ensure!(
-                    !node.task_kind.is_chitchat(),
+                    !matches!(node.oracle, portia_nursery::NodeOracleSpec::ChitchatAsk),
                     "SubagentIpc bank tree {} node {nid} must not contain Chitchat",
                     tree.tree_id
                 );
@@ -366,11 +366,6 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                 ensure!(
                     node.turn_hazards.is_empty(),
                     "SubagentIpc bank tree {} node {nid} must have empty turn_hazards",
-                    tree.tree_id
-                );
-                ensure!(
-                    node.scenario.is_some() || node.subagent_brief_style.is_some(),
-                    "SubagentIpc bank tree {} node {nid} missing subagent_brief_style",
                     tree.tree_id
                 );
             }
@@ -401,9 +396,7 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
                 )?;
             }
             let replay = replay_lineage_checking_target_steps(tree, nid, |driver, index, step| {
-                if let Some(grammar) = &mut grammar {
-                    grammar.check(driver, step).with_context(|| format!("reference step {index}"))?;
-                }
+                grammar.check(driver, step).with_context(|| format!("reference step {index}"))?;
                 Ok(())
             }).with_context(|| {
                 format!(
@@ -480,13 +473,12 @@ pub(super) fn rewrite_trees_into_bank(
     luna_concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
     let mut trees = Vec::with_capacity(base_trees.len());
-    let operational = base_trees.iter().all(|t| t.world.operational().is_some());
-    let rewriter = rewriter.filter(|_| !operational || !channel.is_subagent());
-    if let Some(luna) = rewriter.filter(|rw| operational && rw.is_seal_luna()) {
+    let rewriter = rewriter.filter(|_| !channel.is_subagent());
+    if let Some(luna) = rewriter.filter(|rw| rw.is_seal_luna()) {
         return surfaces::seal_luna_bank(partition, channel, seed, base_trees, luna, luna_concurrency);
     }
     if rewriter.is_none() { surfaces::author_personas(&mut base_trees)?; }
-    ensure!(rewriter.is_none() || !base_trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()),
+    ensure!(rewriter.is_none() || !base_trees.iter().any(|t| t.world.operational().transfer_dataset().is_some()),
         "external transfer accepts its pinned commission or a verified Luna seal");
     let mut canonical_intents_by_tree = BTreeMap::new();
     if let Some(rw) = rewriter {
@@ -598,7 +590,7 @@ pub fn select_stratified_canary_trees(
     }
     let mut by_family = BTreeMap::new();
     for tree in matching {
-        let family = tree.world.operational().map(|world| world.story_arc());
+        let family = tree.world.operational().story_arc();
         by_family.entry(family).or_insert_with(Vec::new).push(tree);
     }
     let widest = by_family.values().map(Vec::len).max().unwrap_or(0);
@@ -709,7 +701,7 @@ pub fn build_eval_scenario_bank_for_channel(
             "--canary-bank-json requires a single-act filter or a custom set of episodes");
         let matching: Vec<_> = source.trees.iter().filter(|tree| {
             act_filter.is_none_or(|act| act.matches_tree(tree))
-                && tree.world.operational().is_some_and(|world| world.purpose == portia_nursery::procedural_sql::OperationalWorldPurpose::Standard)
+                && tree.world.operational().purpose == portia_nursery::procedural_sql::OperationalWorldPurpose::Standard
         }).cloned().collect();
         ensure!(canary_spec.canary_trees <= matching.len() && canary_spec.canary_trees <= base_trees.len(),
             "requested {} canary worlds, with {} matching source worlds and {} target slots",
@@ -718,9 +710,9 @@ pub fn build_eval_scenario_bank_for_channel(
         let mut fresh = base_trees;
         let mut preserved = Vec::with_capacity(canaries.len());
         for mut canary in canaries {
-            let world = canary.world.operational().expect("selected standard world");
+            let world = canary.world.operational();
             let slot = fresh.iter().position(|t| t.world.seed() == world.seed)
-                .or_else(|| fresh.iter().position(|t| t.world.operational().is_some_and(|w| w.story_arc() == world.story_arc())))
+                .or_else(|| fresh.iter().position(|t| t.world.operational().story_arc() == world.story_arc()))
                 .context("no fresh world of the same family is available for a canary")?;
             let replaced = fresh.remove(slot);
             ensure!(canary.nodes.len() == 3 && replaced.nodes.len() == 3, "canary splicing requires complete three-turn arcs");

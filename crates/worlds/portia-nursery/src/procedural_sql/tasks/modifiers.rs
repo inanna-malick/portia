@@ -2,10 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use crate::procedural_sql::tree::{NurseryAct, XHardFlavor};
-use crate::procedural_sql::schema::{ProceduralWorldSpec, RelationalTopology};
-use crate::roguelite_lattice::RogueliteDimension;
 
-/// World-level schema relic mutating [`ProceduralWorldSpec`] once and carried across all depths
+/// World-level schema relic carried across all depths
 /// `depth >= 0` on that database floor (`4` cards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,73 +70,6 @@ impl FloorRelic {
         }
     }
 
-    pub fn apply_to_world_spec(self, spec: &mut ProceduralWorldSpec) {
-        let act = spec.act;
-        let arch = spec.schema_archetype;
-        let mut target_topology = spec.topology;
-        let existing_relics = spec.floor_relics.clone();
-        let mut sv = spec.stress_vector;
-        let mut nullable_real = spec.nullable_real;
-        let mut changed = false;
-
-        match self {
-            Self::NullableTrap if act.tier_rank() >= 1 => {
-                if !nullable_real {
-                    nullable_real = true;
-                    changed = true;
-                }
-            }
-            Self::SoftDeletedGhosts if act.tier_rank() >= 1 => {
-                if !target_topology.has_ghost_rows() {
-                    target_topology = RelationalTopology::ThreeTableHierarchy;
-                    sv.fk_chain_depth = sv.fk_chain_depth.max(3);
-                    if sv.schema_graph_topology < 3 {
-                        sv = sv.with_dimension(RogueliteDimension::SchemaGraphTopology, 3);
-                    }
-                    changed = true;
-                }
-            }
-            Self::AmbiguousDisplayClusters if act.tier_rank() >= 1 => {
-                if sv.ambiguity_cluster_cardinality < 2 {
-                    sv = sv.with_dimension(RogueliteDimension::AmbiguityClusterCardinality, 2);
-                    changed = true;
-                }
-                if sv.identifier_swarm_collision < 12 {
-                    sv = sv.with_dimension(RogueliteDimension::IdentifierSwarmCollision, 12);
-                    changed = true;
-                }
-            }
-            Self::LegacyDeprecatedColCruft if act.tier_rank() >= 2 => {
-                if sv.deprecated_decoy_columns < 2 {
-                    sv.deprecated_decoy_columns = 2;
-                    changed = true;
-                }
-                if sv.column_width_arity < 16 {
-                    sv = sv.with_dimension(RogueliteDimension::ColumnWidthArity, 16);
-                    changed = true;
-                }
-            }
-            Self::NullableTrap
-            | Self::SoftDeletedGhosts
-            | Self::AmbiguousDisplayClusters
-            | Self::LegacyDeprecatedColCruft => {}
-        }
-
-        if changed {
-            *spec = ProceduralWorldSpec::from_stress_vector(
-                spec.partition,
-                spec.domain_index,
-                sv,
-                spec.pk_storage,
-                spec.quoting,
-                nullable_real,
-                spec.seed,
-            )
-            .with_act_and_archetype(act, arch)
-            .with_topology(target_topology);
-            spec.floor_relics = existing_relics;
-        }
-    }
 }
 
 /// Turn-specific prompt curveball rolled per turn (`15` active cards).

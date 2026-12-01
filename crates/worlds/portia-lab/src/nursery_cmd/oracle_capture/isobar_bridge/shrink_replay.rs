@@ -216,7 +216,7 @@ impl ReplayWorker<'_> {
                 && tree.channel == self.config.channel
                 && tree.episode_index == original.episode_index
                 && tree.world.seed() == original.seed
-                && tree.world.causal_state().copied() == Some(state),
+                && *tree.world.causal_state() == state,
             "isobar rebuild changed the requested world or channel"
         );
         let Some(node) = tree.nodes.get(original.node_id) else {
@@ -331,7 +331,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                 tree.episode_index == arm.episode_index
                     && tree.world.seed() == arm.seed
                     && tree.channel == config.channel
-                    && tree.world.causal_state() == Some(&arm.state)
+                    && tree.world.causal_state() == &arm.state
             });
             let found = matches
                 .next()

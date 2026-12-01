@@ -63,8 +63,6 @@ mod accounts;
 mod auxiliary;
 mod commission;
 pub use commission::operational_commission_variants;
-mod archived_audience;
-pub(crate) use archived_audience::archived_audience_claim;
 mod cohorts;
 mod governance;
 mod shipping;
@@ -114,7 +112,7 @@ pub fn render_operational_request(
     lang: ScenarioLanguage,
     flavor: OperationalPromptFlavor,
 ) -> Option<OperationalPrompt> {
-    let model = world.operational()?;
+    let model = world.operational();
     let turn = node.scenario.as_ref()?;
     let projection = model.state.projection;
     let ipc = channel == InteractionChannel::SubagentIpc;
