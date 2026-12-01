@@ -77,12 +77,20 @@ Category gate inputs can select obligation-scoped positive/negative sidecar matr
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
 
 `lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
+Physical stage capture in `lowering/staged/` mounts allocated predecessor groups, including their slots and inhibitors. The deployed arm reuses the same token/bank histories. Rust compares the signed BF16 receiver differences to the declared leaf bounds. For stored fitter results, `StageEvidenceArchive::measure` reopens the checksummed sidecars, reconstructs the actual mounted subsets of the published executable and verifies every receiver group.
+- `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+
+Loadable checkpoint exports record `installed_substrate` in the export receipt. Staging uses the surgeon’s existing streamed shard hashes and hashes the active tokenizer, config and index.
+
+`lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
+The same installed-rail verifier checks entire checkpoint custody and reads the producer's installed SwiGLU bytes for pre-MLP consumers. Paired cold/warm disarmed matrices have one ordered physical-vocabulary logit row per effective token at each prefix. The static semantic clipboard binds its fitted stages, BF16 coefficients, source substrate and exact native receiver; the stock fixture compares every named tensor to an independently constructed native register.
+`lowering/staged/calibration.rs` streams deferred target directions and margin readout vectors with the capture, and verifies identical readout coefficients, installed rail evidence and scalar thresholds between paired interventions.
 
 `cartridge_compile/gpu_fit/grammar.rs` compiles an explicit native grammar program against its installed substrate. The ordinary sealed compile path authenticates the protocol and every Base passthrough route, checks mode overrides with the installed BPE and emits a zero-parameter manifest.
-The same installed-rail verifier checks entire checkpoint custody and reads the producer's installed SwiGLU bytes for pre-MLP consumers. Paired cold/warm disarmed matrices have one ordered physical-vocabulary logit row per effective token at each prefix. The static semantic clipboard binds its fitted stages, BF16 coefficients, source substrate and exact native receiver; the stock fixture compares every named tensor to an independently constructed native register.
 
 `lowering/staged/calibration.rs` streams deferred target directions and margin readout vectors with the capture, and verifies identical readout coefficients, installed rail evidence and scalar thresholds between paired interventions.
 Native category realization returns typed coefficients, diagnostics and control documents in memory. Mixed builds use the global physical group IDs and allocated slots. Verified publication in `cartridge_compile/gpu_fit/publish/native.rs` stages every diagnostic control before exposing the positive manifest.
 
 
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Its Fisher inputs carry per-world row mass and a centered covariance from matched fit-only sibling suffixes when available. Python returns keyed tensors and measurements. Rust owns the executable.
+
