@@ -392,7 +392,7 @@ impl Circuit {
         let mut seen = std::collections::BTreeSet::new();
         let mut wires = Vec::new();
         for locus in loci {
-            if !seen.insert(locus.id()) {
+            if !seen.insert(locus) {
                 return Err(V2CompilerError::InvalidConfig {
                     context: "Circuit::try_subcone_union",
                     reason: format!(
@@ -436,7 +436,7 @@ impl Circuit {
             if name.trim().is_empty() || !seen_names.insert(name.clone()) {
                 return Err(V2CompilerError::DuplicateRuleName { rule: name });
             }
-            if !seen_loci.insert(locus.id()) {
+            if !seen_loci.insert(locus) {
                 return Err(V2CompilerError::InvalidConfig {
                     context: "Circuit::try_named_subcone_union",
                     reason: format!(

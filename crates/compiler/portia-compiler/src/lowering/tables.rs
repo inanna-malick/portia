@@ -18,18 +18,17 @@ use crate::solvers::mlp::control::ReflexClampAudit;
 use crate::wire::WireCartridgeManifestJson;
 use portia_core::LayerIndex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
 
-/// Linker table binding `(handle_id, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
+/// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
-    pub(crate) headwind: BTreeMap<(NonZeroU64, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
+    pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
-        BTreeMap<(NonZeroU64, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
+        BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
-    fibers: BTreeMap<(NonZeroU64, LayerIndex), RuleCaptureData>,
-    layers_by_id: BTreeMap<NonZeroU64, BTreeSet<usize>>,
-    key_spans: BTreeMap<(NonZeroU64, LayerIndex), KeySpanCapture>,
+    fibers: BTreeMap<(TriggerHandle, LayerIndex), RuleCaptureData>,
+    layers_by_trigger: BTreeMap<TriggerHandle, BTreeSet<usize>>,
+    key_spans: BTreeMap<(KeySpanLocus, LayerIndex), KeySpanCapture>,
 }
 
 impl CaptureRegistry {
@@ -39,7 +38,7 @@ impl CaptureRegistry {
     }
 
     pub fn bind_headwind(&mut self, trigger: TriggerHandle, layer: LayerIndex, capture: crate::solvers::mlp::headwind::HeadwindCapture) -> &mut Self {
-        self.headwind.insert((trigger.raw_id(),layer),capture);
+        self.headwind.insert((trigger, layer), capture);
         self
     }
 
@@ -49,8 +48,7 @@ impl CaptureRegistry {
         layer: LayerIndex,
         envelope: crate::solvers::mlp::margin::MarginAssistCapture,
     ) -> &mut Self {
-        self.margin_assists
-            .insert((trigger.raw_id(), layer), envelope);
+        self.margin_assists.insert((trigger, layer), envelope);
         self
     }
 
@@ -65,7 +63,7 @@ impl CaptureRegistry {
             solver_config: capture.solver_config,
             stage_provenance: capture.stage_provenance,
         };
-        self.insert_raw(locus.id(), capture.layer, data);
+        self.insert(locus.into(), capture.layer, data);
         self
     }
 
@@ -79,13 +77,13 @@ impl CaptureRegistry {
             solver_config: capture.solver_config,
             stage_provenance: capture.stage_provenance,
         };
-        self.insert_raw(axis.id(), capture.layer, data);
+        self.insert(axis.into(), capture.layer, data);
         self
     }
 
     pub fn bind_key_span(&mut self, key_span: KeySpanLocus, capture: KeySpanCapture) -> &mut Self {
         self.key_spans
-            .insert((key_span.id(), capture.gqa_layer), capture);
+            .insert((key_span, capture.gqa_layer), capture);
         self
     }
 
@@ -108,9 +106,12 @@ impl CaptureRegistry {
         Ok(self.bind_axis(axis, cap))
     }
 
-    fn insert_raw(&mut self, id: NonZeroU64, layer: LayerIndex, data: RuleCaptureData) {
-        self.fibers.insert((id, layer), data);
-        self.layers_by_id.entry(id).or_default().insert(layer.get());
+    fn insert(&mut self, trigger: TriggerHandle, layer: LayerIndex, data: RuleCaptureData) {
+        self.fibers.insert((trigger, layer), data);
+        self.layers_by_trigger
+            .entry(trigger)
+            .or_default()
+            .insert(layer.get());
     }
 
     pub(crate) fn stamp_stage_provenance_if_arrival(
@@ -122,7 +123,7 @@ impl CaptureRegistry {
         if upstream_layers.is_empty() {
             return;
         }
-        if let Some(cap) = self.fibers.get_mut(&(trigger.raw_id(), layer)) {
+        if let Some(cap) = self.fibers.get_mut(&(trigger, layer)) {
             if matches!(cap.stage_provenance, CaptureStageProvenance::TrunkOnArrival) {
                 cap.stage_provenance = CaptureStageProvenance::AfterUpstreamStages {
                     mounted_layers: upstream_layers.clone(),
@@ -136,11 +137,10 @@ impl CaptureRegistry {
         trigger: TriggerHandle,
         layer: LayerIndex,
     ) -> Result<&RuleCaptureData, V2CompilerError> {
-        let id = trigger.raw_id();
-        if let Some(cap) = self.fibers.get(&(id, layer)) {
+        if let Some(cap) = self.fibers.get(&(trigger, layer)) {
             return Ok(cap);
         }
-        if let Some(bound) = self.layers_by_id.get(&id) {
+        if let Some(bound) = self.layers_by_trigger.get(&trigger) {
             return Err(V2CompilerError::WrongLayerCapture {
                 trigger: trigger.to_string(),
                 requested_layer: layer.get(),
@@ -159,7 +159,7 @@ impl CaptureRegistry {
         gqa_layer: LayerIndex,
     ) -> Result<&KeySpanCapture, V2CompilerError> {
         self.key_spans
-            .get(&(key_span.id(), gqa_layer))
+            .get(&(key_span, gqa_layer))
             .ok_or_else(|| V2CompilerError::UnlinkedKeySpan {
                 key_span: key_span.to_string(),
                 gqa_layer: gqa_layer.get(),
