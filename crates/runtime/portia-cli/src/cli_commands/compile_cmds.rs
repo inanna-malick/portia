@@ -540,6 +540,7 @@ pub fn fingerprint_subcommand(
     dtype: &str,
     model_family: Option<&str>,
     allow_cartridge_model_mismatch: bool,
+    topology: bool,
 ) -> Result<()> {
     let receipt = run_fingerprint(
         model,
@@ -548,7 +549,17 @@ pub fn fingerprint_subcommand(
         model_family,
         allow_cartridge_model_mismatch,
     )?;
-    println!("{}", serde_json::to_string(&receipt)?);
+    if topology {
+        let FingerprintReceipt::Snapshot(key) = receipt else {
+            bail!("topology requires a local checkpoint");
+        };
+        let path = model.context("topology requires a local checkpoint")?;
+        let cfg = portia_compiler::QwenCheckpointConfig::from_checkpoint_dir(path)?;
+        let witness = portia_compiler::ir::PlanTopologyWitness::from_checkpoint_config(key, &cfg);
+        println!("{}", serde_json::to_string(&witness)?);
+    } else {
+        println!("{}", serde_json::to_string(&receipt)?);
+    }
     Ok(())
 }
 
