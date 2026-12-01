@@ -97,6 +97,7 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         fit_evidence: Default::default(),
+        slot_obligations: Vec::new(),
         capture_scope: None,
         placement_measurements: None,
         sibling_pairs: None,
