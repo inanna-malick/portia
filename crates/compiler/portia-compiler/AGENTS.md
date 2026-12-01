@@ -97,3 +97,5 @@ The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its 
 `gpu_fit/prepare/availability.rs` derives Rapid receiver eligibility from registered fit rows, complete physical inputs, joint numerical consumers and their causal predecessors. Rust verifies that the archive covers exactly these receivers on their original allocation.
 
 `gpu_fit/operations/guard.rs` replays co-mounted fitted rows at each held-out cursor. Its one-sided bounds use the worst signed write or OFF leak for each independent world. The order-statistic coverage assumes exchangeable new worlds.
+
+Staged physical histories in `lowering/staged/deflation.rs` carry the measured unit-deflation basis, its exclusive preceding-sibling count and predecision stem. Category harvest binds their complete row assignments to the activation sidecar. Stage workers verify the original F64 basis and replay it on both predecessor and deployment passes.

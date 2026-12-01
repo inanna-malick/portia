@@ -100,6 +100,7 @@ struct Event {
 impl Event {
     fn history(&self) -> CaptureHistory {
         CaptureHistory {
+            intervention: None,
             world_id: self.world.clone(),
             pack: "obligations".into(),
             fold: if self.fit {

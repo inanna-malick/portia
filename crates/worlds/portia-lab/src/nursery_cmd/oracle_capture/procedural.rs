@@ -77,7 +77,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.map(|spans| {
                         let index = evidence.physical_histories.tapes.len();
-                        evidence.physical_histories.tapes.push(portia_compiler::lowering::CaptureHistory {
+                        evidence.physical_histories.tapes.push(portia_compiler::lowering::CaptureHistory { intervention: None,
                             world_id:world_id.clone(), pack:pack.clone(), fold, role, spans,
                         });
                         index

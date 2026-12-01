@@ -200,6 +200,16 @@ pub struct PhysicalFitHistories {
 }
 
 impl PhysicalFitHistories {
+    /// Bind the complete observed row-to-tape assignment, including every
+    /// per-lane projection, into the same immutable sidecar as the measured gates.
+    pub fn deflation_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        if self.tapes.iter().all(|h| h.intervention.is_none()) { return Ok(None); }
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, self)?;
+        Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
+    }
+
     pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {

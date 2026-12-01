@@ -39,7 +39,7 @@ impl HarvestCapture<'_> {
                 residual: state
                     .residual
                     .context("stock twin prefill omitted residual")?,
-                stock_prefix: Some(token_ids),
+                cursor: Some(token_ids.into()),
             })
         };
         for pair in std::mem::take(&mut rows.twin_fallback_candidates) {
@@ -63,7 +63,7 @@ impl HarvestCapture<'_> {
             } else {
                 rows_l2_distinct(&on.pre_mlp, &off.pre_mlp)
             };
-            if distinct && on.stock_prefix != off.stock_prefix {
+            if distinct && on.cursor != off.cursor {
                 rows.groups
                     .entry(HarvestSupervisionMode::TargetLookalike)
                     .or_default()

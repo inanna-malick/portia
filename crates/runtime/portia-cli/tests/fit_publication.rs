@@ -302,6 +302,7 @@ fn rapid_rejects_an_archive_that_omits_a_physically_replayable_independent_group
         .iter()
         .map(|row| {
             Some(CaptureHistory {
+                intervention: None,
                 world_id: row.world_id.clone(),
                 pack: row.pack.clone(),
                 fold: row.fold,
