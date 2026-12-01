@@ -96,8 +96,8 @@ impl Fixture {
         let substrate = portia_arch::wire::deployment::InstalledSubstrate::read(d).unwrap();
         let plan = digest(b"plan");
         let request = digest(b"request");
-        m.compilation=Some(serde_json::from_value(json!({"mode":"release_sealed","plan_sha256":plan,"capture_sha256":digest(b"capture"),"request_sha256":request,
-            "response_sha256":digest(b"response"),"coefficients_sha256":digest(b"arrays"),"executable_sha256":m.physical_executable_sha256().unwrap(),"required_packs":["math"],"packs":{"math":worlds},"stages":{stage:{"status":"fitted","worlds":worlds}}})).unwrap());
+        m.compilation=Some(serde_json::from_value(json!({"mode":"release_sealed","plan_sha256":plan,"capture_sha256":digest(b"capture"),"numerical":{"request_sha256":request,
+            "response_sha256":digest(b"response"),"coefficients_sha256":digest(b"arrays")},"executable_sha256":m.physical_executable_sha256().unwrap(),"required_packs":["math"],"packs":{"math":worlds},"stages":{stage:{"status":"fitted","worlds":worlds}}})).unwrap());
         let rows:BTreeMap<_,_>=guard.iter().map(|id|(id,json!({"background":{"cursor_sha256":digest(format!("{id}.background").as_bytes()),"stock":0.1,"installed":0.1,"stock_outcome":"pass","installed_outcome":"pass"},
             "trials":[{"cursor_sha256":digest(id.as_bytes()),"target":target,"stock_margin":0.,"installed_margin":2.,"ablated_margin":0.,"sham_margin":0.,"grade":{"kind":"habit","scorer_sha256":digest(b"typed grader"),"stock_pass":false,"installed_pass":true}}]}))).collect();
         let evidence = json!({"schema":"portia.placement.confirmation.v2","candidate_sha256":candidate,"registration_sha256":reg,"checkpoint_revision":revision,

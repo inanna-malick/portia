@@ -1,13 +1,15 @@
 //! Bind named, checksummed activation tensors to the actual circuit before physical lowering.
 use super::native_replace::hydrate_native_blocks_and_base_inter;
 use super::spec::{
-    write_json_atomic, BoundCapture, CategoryCompileBundleOutput, CategoryCompileOptions,
+    BoundCapture, NativeRealization, CategoryCompileOptions,
 };
 use crate::ir::lowered_plan::{
     organ_tag, CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
     CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
-use crate::ir::{Circuit, Organ, TriggerHandle};
+use crate::ir::{regalloc::RegisterAllocationPlan, Circuit, Organ, TriggerHandle};
+use crate::cartridge_compile::gpu_fit::PreparedFit;
+use std::path::Path;
 use crate::lowering::{
     compile_circuit, AxisCapture, CaptureRegistry, LocusCapture, ModelGeometryTables,
 };
@@ -22,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 
 /// Matrix names in the bound activation sidecar, plus the actual precursor layers
@@ -32,6 +33,9 @@ use std::{
 pub struct CategoryCircuitEvidence {
     pub on_cursor_pre_mlp: String,
     pub pivot_residuals: String,
+    /// Name of a singleton direction matrix in the signed capture archive.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub target_direction: Option<String>,
     pub off_cursor_pre_mlp: String,
     pub captured_after_layers: BTreeSet<LayerIndex>,
     #[serde(default)]
@@ -59,6 +63,29 @@ pub(super) fn needs_physical(c: &Circuit) -> bool {
     }
 }
 
+/// Reuse the placement and exact group IDs from the complete mixed-fit program.
+pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &BTreeSet<usize>, installed: &Path) -> Result<NativeRealization> {
+    let source = std::fs::read_to_string(input)?;
+    ensure!(format!("{:x}", Sha256::digest(source.as_bytes())) == prepared.request.source_sha256, "native and numerical inputs differ");
+    let spec: super::CategoryV2CompileInputSpec = serde_json::from_str(&source)?;
+    let mut plan = spec.plan.lowered().clone();
+    super::verify_installed_category(&spec.options, &plan, installed)?;
+    let topology = plan.topology.as_ref().context("missing checkpoint topology")?;
+    ensure!(topology.compatibility == prepared.request.checkpoint.compatibility
+        && spec.options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
+        "mixed numerical and native checkpoint identities differ");
+    let model_family = Some(topology.compatibility.canonical_model_family().to_owned());
+    let capture = super::bind_sidecar_if_present(input, &spec.options, &plan)?.context("missing native physical sidecar")?;
+    ensure!(capture.receipt.logical_capture_sha256 == prepared.request.capture.logical_sha256
+        && capture.receipt.raw_safetensors_sha256 == prepared.request.capture.sha256,
+        "native and numerical sidecar bindings differ");
+    plan.circuit = Some(prepared.circuit.clone());
+    let mut candidate = emit(&source, &plan, &spec.options, Some(&capture), None, model_family, Some((&prepared.allocation, group_ids)))?;
+    candidate.source_sha256.clone_from(&prepared.request.source_sha256);
+    candidate.installed = true;
+    Ok(candidate)
+}
+
 pub(super) fn emit(
     source: &str,
     plan: &LoweredCircuitPlan,
@@ -66,8 +93,8 @@ pub(super) fn emit(
     capture: Option<&BoundCapture>,
     profile: Option<crate::ir::PlacementProfileReceipt>,
     model_family: Option<String>,
-    out: &Path,
-) -> Result<CategoryCompileBundleOutput> {
+    selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>)>,
+) -> Result<NativeRealization> {
     ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
         "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
     ensure!(
@@ -98,10 +125,19 @@ pub(super) fn emit(
         plan.capture_stages.is_empty() || plan.capture_stages == stages.stages,
         "declared capture stages disagree with physical circuit"
     );
-    let allocations = crate::ir::regalloc::allocate_neural_registers(circuit, usize::MAX)?;
+    let computed;
+    let allocations = if let Some((allocation, _)) = selected {
+        allocation
+    } else {
+        computed = crate::ir::regalloc::allocate_neural_registers(circuit, usize::MAX)?;
+        &computed
+    };
+    let selected_leaves = || stages.candidates.iter().zip(&allocations.allocated_wires)
+        .filter(|(_, a)| selected.is_none_or(|(_, groups)| groups.contains(&a.coalesce_group_id)));
     let supplied: BTreeMap<_, _> = options
         .slot_obligations
         .iter()
+        .filter(|ob| ob.physical_capture.is_some())
         .map(|ob| (ob.obligation_id.as_str(), ob))
         .collect();
     ensure!(
@@ -109,7 +145,7 @@ pub(super) fn emit(
         "capture and allocation disagree on circuit leaf count"
     );
     // Validate each leaf before reading any tensor or publishing an artifact.
-    for (candidate, alloc) in stages.candidates.iter().zip(&allocations.allocated_wires) {
+    for (candidate, alloc) in selected_leaves() {
         ensure!(
             candidate.trigger == alloc.wire.trigger()
                 && candidate.sites.len() == 1
@@ -124,8 +160,9 @@ pub(super) fn emit(
         );
     }
     ensure!(
-        supplied.len() == options.slot_obligations.len()
-            && supplied.len() == allocations.allocated_wires.len(),
+        supplied.len() == options.slot_obligations.iter().filter(|o|o.physical_capture.is_some()).count()
+            && (selected.is_some() || supplied.len() == options.slot_obligations.len())
+            && supplied.len() == selected_leaves().count(),
         "every declared circuit leaf must have one uniquely named physical obligation"
     );
     let bound = capture.context("physical circuit requires a checksummed activation sidecar")?;
@@ -163,7 +200,7 @@ pub(super) fn emit(
     let mut bound_sites = BTreeMap::new();
     let mut margin_by_site = BTreeMap::new();
     let mut width = None;
-    for (leaf, alloc) in stages.candidates.iter().zip(&allocations.allocated_wires) {
+    for (leaf, alloc) in selected_leaves() {
         let ob = supplied[leaf.rule.as_str()];
         let layer = LayerIndex::new(alloc.host_mlp_layer);
         let mount = ob
@@ -212,6 +249,13 @@ pub(super) fn emit(
             "physical tensor rows/widths differ for {}",
             leaf.rule
         );
+        if let Some(name) = &ev.target_direction {
+            ensure!(matches!(alloc.wire.organ(), Organ::ResidualRotation {..} | Organ::MarginAssist {..} | Organ::DampHeadwind {..}),
+                "unexpected delegated direction for {}",leaf.rule);
+            let target = matrix(name)?;
+            ensure!(target.nrows()==1 && target.hidden_dim()==d,"physical direction for {} must be a single checkpoint-width row",leaf.rule);
+            registry.bind_target_direction(&alloc.label,layer,target.row(0).to_vec())?;
+        }
         let expected_stage = stages.stages.iter()
             .find(|stage| stage.triggers.contains(&(alloc.wire.trigger(), layer)))
             .context("missing physical circuit capture stage")?;
@@ -305,7 +349,10 @@ pub(super) fn emit(
         ..Default::default()
     };
     registry.selected_placement=profile;
-    let mut manifest = compile_circuit(circuit, &registry, &geometry)?.manifest;
+    let mut manifest = match selected {
+        Some((plan, groups)) => crate::lowering::realize_allocated_native_groups(plan, groups, &registry, &geometry)?,
+        None => compile_circuit(circuit, &registry, &geometry)?,
+    }.manifest;
     manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
     if let Some(header) = &mut manifest.header {
         let mut digest = Sha256::new();
@@ -333,20 +380,20 @@ pub(super) fn emit(
             .bisimulation_receipt
             .as_ref()
             .is_some_and(|r| r.bisimulation_holds());
-    let mut artifact = serde_json::to_value(&manifest)?;
-    artifact["placement_kind"] = placement_kind.into();
-    write_json_atomic(out, &artifact)?;
-    Ok(CategoryCompileBundleOutput {
+    let mut annotations = serde_json::Map::new();
+    annotations.insert("placement_kind".into(), placement_kind.into());
+    Ok(NativeRealization {
         scaffold_guard_outcomes: BTreeMap::new(),
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
         model_family,
         placement_kind: placement_kind.into(),
         widened_slots: capacity,
         native_replaced_slots,
-        out_json: out.into(),
-        sham_c1_out_json: None,
-        label_permuted_out_json: None,
-        slot_ablation_out_jsons: vec![],
+        source_sha256: String::new(),
+        installed: false,
+        realized_groups: selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids)| ids.clone()),
+        annotations,
+        controls: vec![],
         bisimulation_holds,
         exact_bf16_zero_verified: false,
         dev_neg_max_gate_bf16: None,

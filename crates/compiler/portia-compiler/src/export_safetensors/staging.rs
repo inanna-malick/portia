@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) fn installed_substrate(
+    staged: &safetensors_surgeon::StagedCheckpointPublication,
+) -> Result<Option<portia_arch::wire::deployment::InstalledSubstrate>> {
+    if staged.stage_dir().join("tokenizer.json").try_exists()? {
+        Ok(Some(portia_arch::wire::deployment::InstalledSubstrate::from_staged(
+            staged.stage_dir(), staged.patch_receipt(),
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Export a pure `M -> M + widened_slots` zero-padded identity checkpoint (`zero-widen` control)
 /// without requiring a cartridge manifest, verified and published atomically under `R2-16`.
 pub fn export_zero_widen_checkpoint(
@@ -75,12 +87,14 @@ pub fn export_zero_widen_checkpoint_with_family(
     }
     write_exported_model_provenance(staged.stage_dir(), &prov, widened_slots.get(), &[])?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        clipboard_slots: Vec::new(),
         placement_custody: None,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: "zero_widen_identity".to_string(),
         emitted_banks: Vec::new(),
         source_compatibility,
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: installed_substrate(&staged)?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,
@@ -357,12 +371,14 @@ pub(super) fn export_inkling_3d_cartridge(
 
     write_exported_model_provenance(staged.stage_dir(), prov, added_experts, &emitted_banks)?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        clipboard_slots: Vec::new(),
         placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: "inkling_moe_3d".to_string(),
         emitted_banks,
         source_compatibility: prov.compatibility_key.as_deref().cloned(),
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: installed_substrate(&staged)?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,

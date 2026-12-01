@@ -75,10 +75,9 @@ fn find_cached_qwen35_08b() -> Option<PathBuf> {
 }
 
 #[test]
+#[ignore = "operator study using cached pretrained Qwen3.5 0.8B weights"]
 fn real_qwen35_08b_safetensors_compiles_all_six_isometric_organs_end_to_end() {
-    let Some(snap) = find_cached_qwen35_08b() else {
-        return;
-    };
+    let snap = find_cached_qwen35_08b().expect("requested 0.8B study requires a cached checkpoint");
     let gqa11: GqaPointerLayer = load_qwen35_gqa_pointer_layer(&snap, 11, 0.25).unwrap();
     let dn18 = load_qwen35_deltanet_layer(&snap, 18).unwrap();
     let mlp23 = load_qwen35_downstream_swiglu_block(&snap, 23).unwrap();
@@ -325,11 +324,11 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
     use portia_compiler::{
         apply_partial_rope_in_place, apply_qwen35_rmsnorm_1p_weight,
         extract_compiler_weight_geometry_from_checkpoint, extract_compiler_weight_geometry_with_options,
-        find_latest_hf_snapshot, load_qwen35_gqa_eval_block, load_selective_bf16_rows,
+        load_selective_bf16_rows,
         qwen35_rmsnorm_1p_scale, rms_norm_qwen35_1p, rotate_chordal_submerged,
         CheckpointGeometryOptions, LayerExtractionScope, Qwen35GatedDeltaNetLayer, Qwen35GqaEvalBlock,
     };
-    use portia_core::{Mode, WireBankKey};
+    use portia_core::WireBankKey;
     use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -545,31 +544,34 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
     let fwd = gqa3.eval_multi_candidate_forward(&[0.3; 8], 4, &[(1, vec![0.1; 8]), (2, vec![-0.2; 8])], &copy_h, &[&wu_row3[&3]]);
     assert!((fwd.mean_all_head_attn.iter().sum::<f64>() - 1.0).abs() < 1e-12);
 
-    // 4. Optional cached real `Qwen/Qwen3.5-0.8B-Base` extractor & evaluator check:
-    if let Some(snap) = find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") {
-        if snap.join("config.json").exists() {
-            assert_eq!(CheckpointGeometryOptions::new(None, &[]).gqa_layers, LayerExtractionScope::None);
-            let geom = extract_compiler_weight_geometry_with_options(
-                &snap,
-                &CheckpointGeometryOptions::new(None, &[4463, 63373]).with_all_schedule_layers(),
-            )
-            .unwrap();
-            assert_eq!((geom.d_model, geom.base_intermediate_size, geom.num_hidden_layers, geom.w_u_top_basis.rank()), (1024, 3584, 24, 96));
-            for mode in Mode::ALL {
-                assert_eq!(geom.named_token_unembeddings[&format!("{mode:?}")].len(), 1024);
-            }
-            let gqa15 = load_qwen35_gqa_eval_block(&snap, 15, 1024, 8, 2, 10_000_000.0).unwrap();
-            let (ch15, _, _) = gqa15.discover_ov_copy_and_distractor_heads(2, 2);
-            let fwd15 = gqa15.eval_multi_candidate_forward(
-                &vec![0.02; 1024],
-                8,
-                &[(2, vec![0.01; 1024]), (5, vec![-0.01; 1024])],
-                &ch15,
-                &[&geom.named_token_unembeddings["4463"]],
-            );
-            assert!(fwd15.candidate_logits[0].is_finite());
-        }
+    assert_eq!(CheckpointGeometryOptions::new(None, &[]).gqa_layers, LayerExtractionScope::None);
+}
+
+#[test]
+#[ignore = "operator study using cached pretrained Qwen3.5 0.8B Base weights"]
+fn pretrained_qwen35_base_geometry_and_attention_forward() {
+    use portia_compiler::{extract_compiler_weight_geometry_with_options, find_latest_hf_snapshot, load_qwen35_gqa_eval_block, CheckpointGeometryOptions};
+    use portia_core::Mode;
+    let snap = find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base").expect("requested Base study requires a cached checkpoint");
+    let geom = extract_compiler_weight_geometry_with_options(
+        &snap,
+        &CheckpointGeometryOptions::new(None, &[4463, 63373]).with_all_schedule_layers(),
+    )
+    .unwrap();
+    assert_eq!((geom.d_model, geom.base_intermediate_size, geom.num_hidden_layers, geom.w_u_top_basis.rank()), (1024, 3584, 24, 96));
+    for mode in Mode::ALL {
+        assert_eq!(geom.named_token_unembeddings[&format!("{mode:?}")].len(), 1024);
     }
+    let gqa15 = load_qwen35_gqa_eval_block(&snap, 15, 1024, 8, 2, 10_000_000.0).unwrap();
+    let (ch15, _, _) = gqa15.discover_ov_copy_and_distractor_heads(2, 2);
+    let fwd15 = gqa15.eval_multi_candidate_forward(
+        &vec![0.02; 1024],
+        8,
+        &[(2, vec![0.01; 1024]), (5, vec![-0.01; 1024])],
+        &ch15,
+        &[&geom.named_token_unembeddings["4463"]],
+    );
+    assert!(fwd15.candidate_logits[0].is_finite());
 }
 
 #[test]
@@ -1087,7 +1089,7 @@ fn qwen3_direct_weight_rectangular_gqa_untied_guard_tool_tokens_and_r2_16_export
     base_vocab.insert("<|fim_prefix|>".into(), row);
     std::fs::write(tok_collide_dir.join("tokenizer.json"), serde_json::to_vec(&collision).unwrap()).unwrap();
     let error = verify_qwen3_tool_and_stop_tokens(&tok_collide_dir, &layout).unwrap_err();
-    assert!(error.to_string().contains("conflicts with added token bindings"), "{error}");
+    assert!(error.to_string().contains(r#"model token "<|fim_prefix|>" conflicts with added token ID 151659"#), "{error}");
 
     // `static_only == true` with non-empty `include_banks` & `NativeSlotReplace` with `include_banks` fail closed:
     assert!(export_cartridge_to_safetensors_dir_with_receipt(

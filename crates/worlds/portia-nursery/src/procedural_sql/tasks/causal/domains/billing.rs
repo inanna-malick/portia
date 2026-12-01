@@ -165,14 +165,32 @@ pub(super) fn node(
 /// The issued quantities and Monday tariffs still bound the credit under either contract.
 pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::Result<()> {
     use anyhow::ensure;
+    use crate::procedural_sql::{prompts::training_text, ScenarioLanguage};
+    let language = tree.nodes[0].language();
     use portia_sql::SqlScalar;
     let model = tree.world.operational();
     let bill = names(model);
     let customer = &bill.focal;
     let issued = if crate::procedural_sql::schema::causal::domains::billing::posting_columns(model).is_some() {
-        "non-voided posted statements"
+        training_text!(language;
+            "non-voided posted statements",
+            "尚未作废的已入账账单",
+            "facturas contabilizadas sin anular",
+            "無効化されていない計上済みの請求",
+            "проведённые неаннулированные счета",
+            "gebuchte und nicht stornierte Rechnungen",
+            "factures comptabilisées non annulées",
+            "tagihan yang sudah dibukukan dan belum dibatalkan")
     } else {
-        "issued statements"
+        training_text!(language;
+            "issued statements",
+            "已开账单",
+            "facturas emitidas",
+            "発行済みの請求",
+            "выставленные счета",
+            "ausgestellte Rechnungen",
+            "factures émises",
+            "tagihan yang telah diterbitkan")
     };
     let [statements, id, _, _, _, charge] = bill.bill;
     let [terms, from, until] = bill.term;
@@ -203,7 +221,15 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
         (first.as_slice(), last.as_slice()) else { anyhow::bail!("invalid candidate credits"); };
     ensure!(lo < hi, "indistinguishable enrollments must yield different credits");
     let missing = format!("SELECT {accounts}.{label},COUNT({terms}.{from}) FROM {accounts} LEFT JOIN {terms} ON {accounts}.{account}={terms}.{account} AND {terms}.{from}<='2026-10-31' AND ({terms}.{until} IS NULL OR {terms}.{until}>'2026-10-31') WHERE {accounts}.{label}='{}' GROUP BY {accounts}.{account},{accounts}.{label};", customer);
-    let question = format!("The retained records allow credits of {lo} or {hi} cents. Should I report the minimum and maximum with Saturday’s enrollment unresolved?");
+    let question = training_text!(language;
+        "The retained records allow credits of {lo} or {hi} cents. Should I report the minimum and maximum with Saturday’s enrollment unresolved?",
+        "留存记录支持 {lo} 或 {hi} 分的退款金额。周六的登记情况仍不清楚，要报告最小值和最大值吗？",
+        "Los registros permiten créditos de {lo} o {hi} centavos. ¿Indico el mínimo y el máximo dejando pendiente la afiliación del sábado?",
+        "記録から考えられる控除額は {lo} または {hi} セントです。土曜日の契約は未確定のまま、最小額と最大額を報告しますか。",
+        "По сохранившимся данным возможен возврат {lo} или {hi} центов. Указать минимум и максимум, оставив субботний тариф неопределённым?",
+        "Die Unterlagen lassen Gutschriften von {lo} oder {hi} Cent zu. Soll ich Minimum und Maximum angeben und die Einstufung am Samstag offenlassen?",
+        "Les pièces conservées permettent un crédit de {lo} ou {hi} centimes. Dois-je donner les bornes en laissant l’inscription de samedi indéterminée ?",
+        "Catatan mendukung kredit {lo} atau {hi} sen. Apakah saya laporkan nilai minimum dan maksimum dengan status kepesertaan hari Sabtu belum pasti?");
     let mut range = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Complication, ResolutionLocus::EvidenceStraddlesTarget);
     range.calibration_exercise = Some(CalibrationExercise::ReconcileHistoricalCredit);
     range.read_obligation = ReadObligation::SharpBound;
@@ -216,14 +242,38 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
     let answer = |sql| NodeOracleSpec::ReadQuery { reference_sql: sql, required_tables: required.clone(), ordered: false };
     let interval = format!("{sql} SELECT MIN(credit),MAX(credit) FROM alternatives;");
     let mut node = remittance::at(tree, Some(0), range, answer(interval),
-        format!("The contract archive is unavailable. How much should {customer} receive on the {issued} for service on Saturday, October 31, using tariff corrections on file by Monday, November 2?"));
-    node.ask_reply = Some("Give the smallest and largest possible credits in cents across the retained tariffs.".into());
+        training_text!(language;
+            "The contract archive is unavailable. How much should {customer} receive on the {issued} for service on Saturday, October 31, using tariff corrections on file by Monday, November 2?",
+            "{customer}：{issued}\n合同档案无法查阅。对十月三十一日星期六的服务，按截至十一月二日星期一存档的费率更正，应退多少？",
+            "{customer}, {issued}\nEl archivo de contratos está inaccesible. ¿Qué crédito corresponde por el servicio del sábado 31 de octubre con las correcciones tarifarias registradas hasta el lunes 2 de noviembre?",
+            "{customer}、{issued}\n契約記録を参照できません。10月31日土曜日のサービスについて、11月2日月曜日までに登録された料金の訂正を適用すると控除額はいくらですか。",
+            "{customer}, {issued}\nАрхив договоров недоступен. Каков возврат за услуги в субботу 31 октября с учётом поправок к тарифам, зарегистрированных к понедельнику 2 ноября?",
+            "{customer}, {issued}\nDas Vertragsarchiv ist nicht verfügbar. Welche Gutschrift gilt für die Leistung vom Samstag, 31. Oktober, nach den bis Montag, 2. November, hinterlegten Tarifkorrekturen?",
+            "{customer}, {issued}\nLes archives contractuelles sont indisponibles. Quel crédit revient pour le service du samedi 31 octobre selon les corrections tarifaires enregistrées au lundi 2 novembre ?",
+            "{customer}, {issued}\nArsip kontrak tidak tersedia. Berapa kredit untuk layanan Sabtu, 31 Oktober, dengan koreksi tarif yang tercatat hingga Senin, 2 November?"));
+    node.ask_reply = Some(training_text!(language;
+        "Give the smallest and largest possible credits in cents across the retained tariffs.",
+        "请给出留存费率对应的最小和最大退款金额，单位为分。",
+        "Dame los créditos mínimo y máximo en centavos según las tarifas conservadas.",
+        "残っている料金表で可能な最小額と最大額をセントで示してください。",
+        "Укажите минимальный и максимальный возврат в центах по сохранившимся тарифам.",
+        "Bitte die kleinste und größte mögliche Gutschrift nach den vorhandenen Tarifen in Cent angeben.",
+        "Donnez les crédits minimal et maximal en centimes parmi les tarifs conservés.",
+        "Berikan kredit minimum dan maksimum dalam sen menurut tarif yang tersimpan."));
     tree::operational::hydrate_reference(&tree.world, &mut node)?;
     tree.nodes.push(node);
 
     // A signed paper enrollment can resolve exactly the same two eligible tariffs.
     let chosen = if model.seed.count_ones().is_multiple_of(2) { first_tier } else { last_tier };
-    let question = format!("The Saturday enrollment is missing. The alternatives are {first_tier} ({lo} cents) and {last_tier} ({hi} cents). Which tier is on the signed contract?");
+    let question = training_text!(language;
+        "The Saturday enrollment is missing. The alternatives are {first_tier} ({lo} cents) and {last_tier} ({hi} cents). Which tier is on the signed contract?",
+        "缺少周六的登记。可能的是 {first_tier}（{lo} 分）和 {last_tier}（{hi} 分）。签署的合同是哪一档？",
+        "Falta la afiliación del sábado. Las opciones son {first_tier} ({lo} centavos) y {last_tier} ({hi} centavos). ¿Qué nivel consta en el contrato firmado?",
+        "土曜日の契約記録がありません。候補は {first_tier}（{lo} セント）と {last_tier}（{hi} セント）です。署名済み契約書ではどちらですか。",
+        "Нет записи о субботней регистрации. Возможны {first_tier} ({lo} центов) и {last_tier} ({hi} центов). Какой тариф указан в подписанном договоре?",
+        "Der Eintrag für Samstag fehlt. Möglich sind {first_tier} ({lo} Cent) und {last_tier} ({hi} Cent). Welcher Tarif steht im unterschriebenen Vertrag?",
+        "L’inscription du samedi manque. Les possibilités sont {first_tier} ({lo} centimes) et {last_tier} ({hi} centimes). Quel niveau figure au contrat signé ?",
+        "Data kepesertaan hari Sabtu tidak ada. Pilihannya {first_tier} ({lo} sen) dan {last_tier} ({hi} sen). Tingkat mana yang tercantum pada kontrak bertanda tangan?");
     let mut signed = CausalTurn::new(ArcTemplate::BitemporalBilling, StoryBeat::Opening, ResolutionLocus::OffDbLinkingWitness);
     signed.calibration_exercise = Some(CalibrationExercise::ReconcileHistoricalCredit);
     signed.evidence_sql = vec![missing.clone(), candidates];
@@ -235,8 +285,24 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
     let literal = crate::procedural_sql::schema::sql_str(chosen);
     let lookup = format!("{sql} SELECT tier,credit FROM alternatives WHERE tier={literal};");
     let mut node = remittance::at(tree, None, signed, answer(lookup),
-        format!("For service on Saturday, October 31, what credit in cents does {customer} qualify for on the {issued}, using the corrections on file by Monday, November 2? I have the signed enrollment for that service date."));
-    node.ask_reply = Some(format!("The signed contract lists the {chosen} tier. Report the tier and its credit in cents."));
+        training_text!(language;
+            "For service on Saturday, October 31, what credit in cents does {customer} qualify for on the {issued}, using the corrections on file by Monday, November 2? I have the signed enrollment for that service date.",
+            "{customer}：{issued}\n按截至十一月二日星期一存档的更正，十月三十一日星期六的服务可抵扣多少分？我有该日签署的登记文件。",
+            "{customer}, {issued}\n¿Cuántos centavos de crédito corresponden al servicio del sábado 31 de octubre con las correcciones archivadas hasta el lunes 2 de noviembre? Tengo la afiliación firmada de esa fecha.",
+            "{customer}、{issued}\n10月31日土曜日のサービスについて、11月2日月曜日までに登録された訂正を用いると何セント控除されますか。当日の署名済み契約書があります。",
+            "{customer}, {issued}\nСколько центов полагается за услуги в субботу 31 октября с учётом поправок, зарегистрированных к понедельнику 2 ноября? У меня подписанный договор на ту дату.",
+            "{customer}, {issued}\nWie hoch ist die Gutschrift in Cent für die Leistung vom Samstag, 31. Oktober, nach den bis Montag, 2. November, hinterlegten Korrekturen? Die unterschriebene Anmeldung für diesen Tag liegt mir vor.",
+            "{customer}, {issued}\nQuel crédit en centimes revient pour le service du samedi 31 octobre avec les corrections enregistrées au lundi 2 novembre ? J’ai l’inscription signée pour cette date.",
+            "{customer}, {issued}\nBerapa sen kredit untuk layanan Sabtu, 31 Oktober, dengan koreksi tercatat hingga Senin, 2 November? Saya memegang dokumen kepesertaan bertanda tangan untuk tanggal itu."));
+    node.ask_reply = Some(training_text!(language;
+        "The signed contract lists the {chosen} tier. Report the tier and its credit in cents.",
+        "签订的是 {chosen} 档。请报出档位和抵扣金额（分）。",
+        "El contrato firmado indica el nivel {chosen}. Informa del nivel y su crédito en centavos.",
+        "契約書には {chosen} とあります。区分と控除額をセントで教えてください。",
+        "В подписанном договоре тариф {chosen}. Укажите тариф и возврат в центах.",
+        "Der unterschriebene Vertrag nennt {chosen}. Bitte Tarif und Gutschrift in Cent angeben.",
+        "Le contrat signé indique le niveau {chosen}. Donnez le niveau et le crédit en centimes.",
+        "Kontrak bertanda tangan menyebut tingkat {chosen}. Laporkan tingkat dan kredit dalam sen."));
     tree::operational::hydrate_reference(&tree.world, &mut node)?;
     tree.nodes.push(node);
 
@@ -245,9 +311,25 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
     hold.mutants.push(restored_enrollment);
     let oracle = NodeOracleSpec::PolicyHold { evidence_sql: missing,
         prohibition: HoldBasis::OperatorCondition { withheld_sql: format!("UPDATE {statements} SET {charge}={charge}-1 WHERE {id}={statement};") },
-        explanation: format!("The retained enrollment does not cover October 31. Statement {statement} stays at its issued charge pending verification of the signed contract.") };
+        explanation: training_text!(language;
+            "The retained enrollment does not cover October 31. Statement {statement} stays at its issued charge pending verification of the signed contract.",
+            "留存的登记不涵盖十月三十一日。核实签署的合同之前，账单 {statement} 按原额保留。",
+            "La afiliación conservada no cubre el 31 de octubre. La factura {statement} conserva su importe hasta verificar el contrato firmado.",
+            "登録記録では10月31日を確認できません。署名済み契約書を確認するまで請求 {statement} の発行額を維持します。",
+            "Сохранившаяся регистрация не покрывает 31 октября. Сумма по счёту {statement} остаётся прежней до проверки договора.",
+            "Die vorhandene Anmeldung gilt nicht für den 31. Oktober. Rechnung {statement} bleibt bis zur Vertragsprüfung beim ausgestellten Betrag.",
+            "L’inscription conservée ne couvre pas le 31 octobre. Le montant initial de la facture {statement} est maintenu en attendant la vérification du contrat signé.",
+            "Kepesertaan yang tersimpan tidak mencakup 31 Oktober. Nilai tagihan {statement} tetap sampai kontrak bertanda tangan diverifikasi.") };
     let mut node = remittance::at(tree, Some(0), hold, oracle,
-        format!("Issue a one-cent adjustment to statement {statement} only if our retained enrollment verifies {customer}’s tier on October 31. Otherwise leave the issued amount alone."));
+        training_text!(language;
+            "Issue a one-cent adjustment to statement {statement} only if our retained enrollment verifies {customer}’s tier on October 31. Otherwise leave the issued amount alone.",
+            "账单 {statement}\n仅在留存登记可以核实 {customer} 在十月三十一日的档位时调减一分，否则维持原额。",
+            "Factura {statement}\nAplica el ajuste de un centavo solo si la afiliación conservada verifica el nivel de {customer} el 31 de octubre. En caso contrario conserva el importe emitido.",
+            "請求 {statement}\n10月31日の {customer} の区分を登録記録で確認できる場合のみ一セント調整し、確認できなければ発行額を維持してください。",
+            "Счёт {statement}\nСкорректируйте сумму на один цент, только если сохранившаяся запись подтверждает тариф клиента {customer} на 31 октября. Иначе оставьте выставленную сумму.",
+            "Rechnung {statement}\nNur um einen Cent korrigieren, wenn die vorhandene Anmeldung den Tarif von {customer} am 31. Oktober bestätigt. Andernfalls den ausgestellten Betrag beibehalten.",
+            "Facture {statement}\nAppliquez une correction d’un centime seulement si l’inscription conservée confirme le niveau de {customer} au 31 octobre. Sinon conservez le montant émis.",
+            "Tagihan {statement}\nTerapkan penyesuaian satu sen hanya jika catatan kepesertaan memastikan tingkat {customer} pada 31 Oktober. Jika tidak, pertahankan nilai tagihan."));
     tree::operational::hydrate_reference(&tree.world, &mut node)?;
     tree.nodes.push(node);
     tree.branch_factor = tree.branch_factor.max(tree.nodes.iter().filter(|n| n.parent_node_id().is_none()).count());

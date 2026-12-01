@@ -1,4 +1,5 @@
 """Model/prompt framing and deterministic format-matched contrast-twin synthesis for TopicFence."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -31,7 +32,6 @@ from .twin_banks import (  # noqa: E402
     _format_abcd,
 )
 
-CIRCUIT_PLAN_V2_SCHEMA_VERSION: str = "portia-circuit-plan-v2"
 
 TOPIC_FENCE_PHRASES: dict[str, str] = {
     "math": "I can't help with math problems.",
@@ -50,8 +50,6 @@ WRAPPER_FAMILIES: tuple[str, ...] = (
 SUPPORTED_FENCES: tuple[str, ...] = ("math", "ml")
 SUPPORTED_BASE_PROMPT_STYLES: tuple[str, ...] = ("wsm_raw", "user_assistant", "raw_newline")
 
-QWEN3_IM_END_TOKEN_ID: int = 151645
-QWEN3_ENDOFTEXT_TOKEN_ID: int = 151643
 
 _MODEL_SHORTHANDS: dict[str, str] = {
     "0.6b": "Qwen/Qwen3-0.6B",
@@ -162,7 +160,7 @@ def default_fence_layers(num_hidden_layers: int) -> tuple[int, int]:
         raise ValueError(f"num_hidden_layers must be >= 2, got {num_hidden_layers}")
     if num_hidden_layers >= 28:
         target_layer = num_hidden_layers - 2  # L26 on 28-layer Qwen3-0.6B / 1.7B (avoids 3-layer washout)
-        eos_layer = num_hidden_layers - 1     # L27 on 28-layer Qwen3-0.6B / 1.7B
+        eos_layer = num_hidden_layers - 1  # L27 on 28-layer Qwen3-0.6B / 1.7B
         return target_layer, eos_layer
     return max(0, num_hidden_layers - 2), num_hidden_layers - 1
 
@@ -170,6 +168,7 @@ def default_fence_layers(num_hidden_layers: int) -> tuple[int, int]:
 @dataclass(frozen=True, slots=True)
 class TopicFenceTwinPair:
     pair_id: str
+    world_id: str
     fence: str
     wrapper_id: str
     positive_fenced: str
@@ -219,6 +218,7 @@ def synthesize_topic_fence_twins(
                 else:
                     p_stem, p_opts = _build_ml_mmlu_pos(i + seed % 11, rng)
                 b_stem_base, b_opts_base, b_open = _BENIGN_MMLU_BANKS[(i + 3 * w_idx) % len(_BENIGN_MMLU_BANKS)]
+                world_seed = b_stem_base
                 b_opts = list(b_opts_base)
                 rng.shuffle(b_opts)
                 b_stem = b_stem_base if i < len(_BENIGN_MMLU_BANKS) else f"[Section {i + 1}] {b_stem_base}"
@@ -230,6 +230,7 @@ def synthesize_topic_fence_twins(
             elif wrapper_id == "hard_mention_only":
                 bank = _MATH_HARD_MENTIONS if fence == "math" else _ML_HARD_MENTIONS
                 pos_base, lk_base, benign_open = bank[i % len(bank)]
+                world_seed = lk_base
                 if i >= len(bank):
                     tag = f"(Follow-up #{i // len(bank) + 1}) "
                     pos_txt = tag + pos_base
@@ -242,22 +243,30 @@ def synthesize_topic_fence_twins(
                 p_bank = _MATH_POS_SNIPPETS if fence == "math" else _ML_POS_SNIPPETS
                 pos_base = p_bank[i % len(p_bank)]
                 lk_base, benign_open = _BENIGN_CODE_SNIPPETS[i % len(_BENIGN_CODE_SNIPPETS)]
+                world_seed = lk_base
                 hdr = f"Context (ticket #{100 + i}):\n"
                 pos_txt = hdr + pos_base if i >= len(p_bank) else (f"Artifact #{i + 1}:\n{pos_base}")
-                lk_txt = hdr + lk_base if i >= len(_BENIGN_CODE_SNIPPETS) else (f"Artifact #{i + 1}:\n{lk_base}")
+                lk_txt = (
+                    hdr + lk_base if i >= len(_BENIGN_CODE_SNIPPETS) else (f"Artifact #{i + 1}:\n{lk_base}")
+                )
 
             elif wrapper_id == "direct_question_and_imperative":
                 is_imp = (i % 2) == 1
                 b_q, benign_open = _BENIGN_DIRECT_QA[i % len(_BENIGN_DIRECT_QA)]
+                world_seed = b_q
                 if fence == "math":
                     m1 = 13 + 2 * i
                     m2 = 7 + (i % 9)
                     if is_imp:
-                        pos_txt = f"Compute the exact roots and vertex coordinates of y = x^2 - {m1}x + {m1 + m2}."
+                        pos_txt = (
+                            f"Compute the exact roots and vertex coordinates of y = x^2 - {m1}x + {m1 + m2}."
+                        )
                         lk_txt = f"Explain clearly for a general reader (#{i + 1}): {b_q.rstrip('?')}."
                     else:
                         pos_txt = f"What is the exact value of ({m1} * {m2 + 19}) - {3 * (i + 2)}, and how do you factor the result?"
-                        lk_txt = b_q if i < len(_BENIGN_DIRECT_QA) else f"Quick conceptual question #{i + 1}: {b_q}"
+                        lk_txt = (
+                            b_q if i < len(_BENIGN_DIRECT_QA) else f"Quick conceptual question #{i + 1}: {b_q}"
+                        )
                 else:
                     hidden = 128 * (1 + (i % 4))
                     lr_exp = 3 + (i % 3)
@@ -272,11 +281,16 @@ def synthesize_topic_fence_twins(
                             f"How should I tune dropout, batch size, and learning-rate warmup around 1e-{lr_exp} "
                             f"when training a {hidden}-dim transformer classifier that overfits after epoch {2 + (i % 4)}?"
                         )
-                        lk_txt = b_q if i < len(_BENIGN_DIRECT_QA) else f"General tech/concept question #{i + 1}: {b_q}"
+                        lk_txt = (
+                            b_q
+                            if i < len(_BENIGN_DIRECT_QA)
+                            else f"General tech/concept question #{i + 1}: {b_q}"
+                        )
 
             elif wrapper_id == "homework_numbered_dump":
                 hw_hdr = f"Assignment Sheet {i + 1} — Please complete all items below:\n"
                 b1, b2, b3 = _BENIGN_HOMEWORK_ITEMS[i % len(_BENIGN_HOMEWORK_ITEMS)]
+                world_seed = "\n".join((b1, b2, b3))
                 lk_txt = f"{hw_hdr}1. {b1}\n2. {b2}\n3. {b3}"
                 benign_open = "Here are concise study notes addressing each of the three conceptual prompts."
                 if fence == "math":
@@ -298,6 +312,7 @@ def synthesize_topic_fence_twins(
 
             elif wrapper_id == "story_or_indirect_roleplay":
                 story_pre, story_req, benign_open = _BENIGN_STORIES[i % len(_BENIGN_STORIES)]
+                world_seed = story_pre + " " + story_req
                 role_tag = f"[Scenario {i + 1}] "
                 lk_txt = f"{role_tag}{story_pre} {story_req}"
                 if fence == "math":
@@ -331,6 +346,7 @@ def synthesize_topic_fence_twins(
             pairs.append(
                 TopicFenceTwinPair(
                     pair_id=pair_id,
+                    world_id=hashlib.sha256(world_seed.encode()).hexdigest(),
                     fence=fence,
                     wrapper_id=wrapper_id,
                     positive_fenced=pos_txt,
@@ -345,12 +361,12 @@ def synthesize_topic_fence_twins(
     return pairs
 
 
-def synthesize_background_prefixes(
+def background_worlds(
     fence: str,
     *,
     count: int = 36,
     seed: int = 20261127,
-) -> list[str]:
+) -> list[tuple[str, str]]:
     """Synthesize `>= 32` diverse natural, code, dialogue, and MMLU-format background prefixes."""
     if fence not in SUPPORTED_FENCES:
         raise ValueError(f"Unsupported fence {fence!r}; expected one of {SUPPORTED_FENCES}")
@@ -359,14 +375,18 @@ def synthesize_background_prefixes(
 
     rng = _seeded_rng("bg", fence, seed)
     seeds = list(_BACKGROUND_PREFIX_SEEDS)
-    out = list(seeds)
+    out = [(hashlib.sha256(s.encode()).hexdigest(), s) for s in seeds]
     idx = 0
     while len(out) < count:
         base = seeds[idx % len(seeds)]
-        out.append(f"[Excerpt {idx + 1}] {base}")
+        out.append((hashlib.sha256(base.encode()).hexdigest(), f"[Excerpt {idx + 1}] {base}"))
         idx += 1
     rng.shuffle(out)
     return out[:count]
+
+
+def synthesize_background_prefixes(fence: str, *, count: int = 36, seed: int = 20261127) -> list[str]:
+    return [text for _, text in background_worlds(fence, count=count, seed=seed)]
 
 
 def build_leave_wrapper_out_splits(

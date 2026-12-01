@@ -53,3 +53,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-core && CARGO_BUILD_JOB
 Bank keys everywhere use the exact spelling from `CartridgeBank::wire_key`. Manifest mount policies serialize as `"PermanentStatic"` or an object containing one `DynamicBank` key with a canonical bank string. Role fields use bare snake-case `ExoRoleStance` labels.
 
 `RelayMachine::mode_label_grammar` supplies the exact literal set for both the live routing cursor and archived pre-action SQL grammar evidence.
+
+`BankResolutionPolicy::Released` resolves the declared phase bank and binds the ordered effective-bank/token prefix digest to the installed release for KV replay.

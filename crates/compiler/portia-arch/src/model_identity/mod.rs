@@ -8,7 +8,7 @@ mod chat_template;
 pub use chat_template::{checkpoint_chat_template, ChatMessage, CheckpointChatTemplate};
 mod inspect;
 pub mod provenance;
-pub use inspect::{inspect_cartridge, inspect_runtime_provenance, verify_measured_worker_hello, InspectedCartridge};
+pub use inspect::{inspect_cartridge, inspect_cartridge_declarations, inspect_cartridge_for_dtype, inspect_runtime_provenance, verify_measured_worker_hello, InspectedCartridge};
 mod shard_hash;
 mod tokenizer;
 pub use tokenizer::{EffectiveTokenizer, ResolvedStopProfile, RoleBoundaryRequirement};

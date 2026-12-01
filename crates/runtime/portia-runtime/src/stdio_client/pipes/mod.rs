@@ -16,8 +16,7 @@ use super::protocol::{
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
-use portia_arch::model_identity::WorkerLaunchOptions;
-use portia_arch::model_identity::{inspect_cartridge, InspectedCartridge};
+use portia_arch::model_identity::{inspect_cartridge_declarations, InspectedCartridge};
 use portia_core::coords::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
@@ -34,7 +33,7 @@ use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, Mode,
     NormalizedWireChunk, PenOwner,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command};
@@ -185,12 +184,7 @@ pub(super) fn apply_runtime_ld_library_path(cmd: &mut Command) {
     }
 }
 
-pub(super) fn load_manifest_mode_grammars_and_banks(
-    cartridge_path: &Path,
-) -> Result<(
-    BTreeMap<Mode, GrammarCartridgeSpec>,
-    BTreeSet<CartridgeBank>,
-)> {
+pub(super) fn load_inspected_manifest(cartridge_path: &Path) -> Result<InspectedCartridge> {
     if !cartridge_path.exists() {
         return Err(WorkerLaunchError::CartridgeNotFound {
             path: cartridge_path.to_path_buf(),
@@ -203,13 +197,7 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
         }
         .into());
     }
-    let inspect_opts = WorkerLaunchOptions {
-        model_family: None,
-        allow_cartridge_model_mismatch: true,
-        trace_jsonl: None,
-    };
-    let inspected =
-        inspect_cartridge("unverified", Some(cartridge_path), &inspect_opts).map_err(|err| {
+    inspect_cartridge_declarations(cartridge_path).map_err(|err| {
             let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
             while let Some(cause) = cur {
                 if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
@@ -224,18 +212,7 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
                 path: cartridge_path.to_path_buf(),
                 detail: format!("{err:#}"),
             }
-        })?;
-    match inspected {
-        InspectedCartridge::UnpatchedBase { .. } => Ok((BTreeMap::new(), BTreeSet::new())),
-        InspectedCartridge::Layer { manifest, .. } => {
-            let banks = manifest.banks.keys().map(|k| k.bank()).collect();
-            Ok((manifest.mode_grammars, banks))
-        }
-        InspectedCartridge::Site { manifest, .. } => {
-            let banks = manifest.banks.keys().map(|k| k.bank()).collect();
-            Ok((manifest.mode_grammars, banks))
-        }
-    }
+        }).map_err(Into::into)
 }
 
 pub(super) fn spawn_stdout_line_reader(stdout: ChildStdout) -> Receiver<std::io::Result<String>> {
@@ -308,10 +285,7 @@ pub struct SharedStdioWorkerHandle {
     kv_slot: String,
     owned_kv_slots: BTreeSet<String>,
     default_capture: CaptureRequest,
-    mounted_cartridge: MountedCartridgeState,
-    manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     slot_closed: bool,
-    pub provenance: RuntimeProvenance,
 }
 
 impl Drop for SharedStdioWorkerHandle {
@@ -322,16 +296,6 @@ impl Drop for SharedStdioWorkerHandle {
 
 impl SharedStdioWorkerHandle {
     pub fn new(inner: Arc<Mutex<StdioQwenWorkerClient>>, kv_slot: impl Into<String>) -> Self {
-        let (mounted_cartridge, manifest_mode_grammars, provenance) = {
-            let g = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                g.mounted_cartridge().clone(),
-                g.manifest_mode_grammars().clone(),
-                g.provenance.clone(),
-            )
-        };
         let initial_slot = kv_slot.into();
         let mut owned_kv_slots = BTreeSet::new();
         owned_kv_slots.insert(initial_slot.clone());
@@ -340,10 +304,7 @@ impl SharedStdioWorkerHandle {
             kv_slot: initial_slot,
             owned_kv_slots,
             default_capture: CaptureRequest::none(),
-            mounted_cartridge,
-            manifest_mode_grammars,
             slot_closed: false,
-            provenance,
         }
     }
 
@@ -360,8 +321,11 @@ impl SharedStdioWorkerHandle {
         Arc::downgrade(&self.inner)
     }
     #[must_use]
-    pub const fn mounted_cartridge(&self) -> &MountedCartridgeState {
-        &self.mounted_cartridge
+    pub fn mounted_cartridge(&self) -> MountedCartridgeState {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mounted_cartridge().clone()
+    }
+    pub fn provenance(&self) -> RuntimeProvenance {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).provenance.clone()
     }
     pub fn is_worker_healthy(&self) -> bool {
         self.inner

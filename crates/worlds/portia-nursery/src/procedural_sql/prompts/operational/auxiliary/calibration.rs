@@ -1,3 +1,5 @@
+pub(super) mod localized;
+pub(crate) use localized::directory_training_copy;
 pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
     forms!(
         source,

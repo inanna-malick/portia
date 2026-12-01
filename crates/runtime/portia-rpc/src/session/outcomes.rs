@@ -208,7 +208,7 @@ impl ManagedSqlSession {
             format!("task failed after {} committed write(s) (db_version {} -> {}; committed changes remain durable): {err:#}",
                 receipt.writes_committed, task.db_version_before, db_ver_after)
         };
-        receipt.provenance = self.worker.provenance.clone();
+        receipt.provenance = self.worker.provenance();
         #[derive(serde::Serialize)]
         struct FailureData<'a> {
             #[serde(flatten)]

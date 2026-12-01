@@ -9,7 +9,7 @@ from worker_common.banks import (
     _GPT2_UNICODE_TO_BYTE,
     _clone_past_key_values,
     _normalize_kv_slot_id,
-    token_pair_wire_bytes,
+    token_pair_wire_bytes, bind_replay_prefix,
 )
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
@@ -61,7 +61,7 @@ class _KvSlotState:
             self._prefix_hash.update(token_pair_wire_bytes(self.session_token_banks[i], self.session_token_ids[i]))
             self._hashed_tokens += 1
 
-    def resident_prefix_sha256(self, mounted_banks_sha256: str | None) -> str | None:
+    def resident_prefix_sha256(self, mounted_banks_sha256: str | None, verified_release=None) -> str | None:
         if (self.phase != "idle_committed" or self.past_key_values is None or self.last_logits is None
                 or self.mux_spec_sha256 is not None or self.kv_banks_sha256 != mounted_banks_sha256
                 or not self.session_token_ids or len(self.session_token_ids) != len(self.session_token_banks)
@@ -70,7 +70,7 @@ class _KvSlotState:
         self._extend_prefix_hash()
         digest = self._prefix_hash.copy()
         digest.update(token_pair_wire_bytes(self.session_token_banks[-1], self.session_token_ids[-1]))
-        return digest.hexdigest()
+        return bind_replay_prefix(digest.hexdigest(), verified_release)
 
     def fail_span(self, reason: str) -> RuntimeError:
         self.span_error = reason

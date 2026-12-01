@@ -265,14 +265,17 @@ mod tests {
         let program = pivot.drives(Organ::MarginAssist {
             layer,
             angle: ChordalAngleRad::new(4.0_f64.to_radians()),
-            target_dir: vec![0., 0., 0., 1.],
-        });
+            target_dir: Vec::new(),
+        }).named("margin");
         let geom = ModelGeometryTables {
             model_id: "Qwen/Qwen3-0.6B-Base".into(),
             base_intermediate_size: 8,
             widened_slot_capacity: 2,
             ..Default::default()
         };
+        assert!(compile_circuit(&program, &registry, &geom).unwrap_err().to_string().contains("missing or inconsistent measured target"));
+        registry.bind_target_direction("margin",layer,vec![0.,0.,0.,1.]).unwrap();
+        assert!(registry.bind_target_direction("margin",layer,vec![0.,0.,0.,-1.]).is_err());
         let out = compile_circuit(&program, &registry, &geom).unwrap();
         let slot = &out.manifest.permanent_static[&layer][0];
         let saturated = slot.eval_delta_h(on.row(0)).unwrap()[3];

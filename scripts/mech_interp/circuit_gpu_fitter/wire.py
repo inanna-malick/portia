@@ -112,10 +112,12 @@ class Stage:
 @dataclass(frozen=True)
 class FitRequest:
     raw_sha256: str
+    installed_substrate_sha256: str | None
     mode: str
     checkpoint: dict
     capture: Sidecar
     supplemental: Sidecar | None
+    operands: Sidecar | None
     stages: tuple[Stage, ...]
 
     @classmethod
@@ -125,7 +127,7 @@ class FitRequest:
         members(
             root,
             {"schema_version", "compilation_mode", "plan_sha256", "checkpoint", "capture", "stages"},
-            {"supplemental", "source_sha256"},
+            {"supplemental", "operands", "source_sha256", "installed_substrate_sha256"},
         )
         root.get("schema_version").one_of({"portia-circuit-fit-request-v1"})
         mode = root.get("compilation_mode").one_of({"wind_tunnel_rapid", "release_sealed"})
@@ -146,6 +148,15 @@ class FitRequest:
         sha256(compat.get("tokenizer_sha256"))
         compat.get("compute_dtype").one_of({"float32", "float16", "bfloat16"})
         stages = tuple(Stage.read(f) for f in root.get("stages").items())
+        installed = (
+            sha256(root.get("installed_substrate_sha256"))
+            if "installed_substrate_sha256" in root.obj()
+            else None
+        )
+        if installed is None and any(
+            s.kernel.get("kind").value in {"laminar_transport", "nope_relational_bridge"} for s in stages
+        ):
+            root.fail("checkpoint-consuming fit requires installed_substrate_sha256")
         keys = [s.key for s in stages]
         names = [name for s in stages for name in s.outputs.values()]
         if not stages or len(set(keys)) != len(keys) or len(set(names)) != len(names):
@@ -153,9 +164,11 @@ class FitRequest:
         extra = root.get("supplemental", None)
         return cls(
             hashlib.sha256(raw).hexdigest(),
+            installed,
             mode,
             checkpoint.obj(),
             Sidecar.read(root.get("capture"), capture=True),
             None if extra.value is None else Sidecar.read(extra, capture=False),
+            Sidecar.read(root.get("operands"), capture=False) if "operands" in root.obj() else None,
             stages,
         )

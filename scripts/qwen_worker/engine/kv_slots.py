@@ -131,7 +131,7 @@ class _KvSlotLifecycle:
                 "existed": usable,
                 "reprefilled": False,
                 "seq_len": len(src.session_token_ids) if usable else 0,
-                "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None)) if usable else None,
+                "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None), getattr(self, "_verified_release", None)) if usable else None,
             }
         if src is not None:
             self._assert_slot_not_poisoned(src, src_id)
@@ -153,7 +153,7 @@ class _KvSlotLifecycle:
         resolved_dst = (
             resolved_src
             if dst_role_bank is None
-            else _pkg.resolve_fallback_bank_key(dst_role_bank, getattr(self, "cartridges", {}))
+            else _pkg.resolve_fallback_bank_key(dst_role_bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
         )
 
         carts = getattr(self, "cartridges", {})
@@ -173,7 +173,7 @@ class _KvSlotLifecycle:
                     eff_b = (
                         resolved_dst
                         if norm_b.startswith("ExoRole:")
-                        else _pkg.resolve_fallback_bank_key(norm_b, carts)
+                        else _pkg.resolve_fallback_bank_key(norm_b, carts, getattr(self, "_verified_release", None))
                     )
                 for tid in raw_tids or ():
                     tid_i = int(tid)
@@ -288,7 +288,7 @@ class _KvSlotLifecycle:
                 eff_b = (
                     resolved_dst
                     if (norm_b.startswith("ExoRole:") or (resolved_src != "Base" and old_b == resolved_src))
-                    else _pkg.resolve_fallback_bank_key(norm_b, carts)
+                    else _pkg.resolve_fallback_bank_key(norm_b, carts, getattr(self, "_verified_release", None))
                 )
                 pairs.append((eff_b, int(tid)))
 

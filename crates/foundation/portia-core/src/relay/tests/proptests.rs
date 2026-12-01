@@ -1,4 +1,3 @@
-use crate::bpe::canonical_mode_header_tokens_under_orient;
 use crate::relay::*;
 use crate::{CartridgeBank, Mode};
 use proptest::prelude::*;
@@ -17,13 +16,12 @@ proptest! {
         let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
         relay.flush_harness_prefill(|_| vec![58, 22098, 25]).unwrap();
 
-        let header_ids = canonical_mode_header_tokens_under_orient(mode);
         let mode_str = if use_leading_space {
             format!(" {}]", mode.as_str())
         } else {
             format!("{}]", mode.as_str())
         };
-        let m_span = relay.step_trunk_token(header_ids[0], &mode_str).unwrap();
+        let m_span = relay.step_trunk_token(100, &mode_str).unwrap();
         prop_assert_eq!(m_span.consumer_bank, CartridgeBank::OrientTrunk);
 
         let post_mode = relay.flush_harness_prefill(|_| vec![198, 19860, 25]).unwrap().unwrap();

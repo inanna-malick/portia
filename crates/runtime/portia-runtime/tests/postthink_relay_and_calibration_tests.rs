@@ -4,10 +4,8 @@
 
 mod common;
 
-use portia_core::bpe::{
-    QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE,
-    TOKEN_SPACE_PRO, TOKEN_THINK_CLOSE,
-};
+use portia_core::bpe::{QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_THINK_CLOSE};
+use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PRO};
 use portia_core::coords::LayerMap;
 use portia_core::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GenerateRawTokensReply,
@@ -922,7 +920,7 @@ proptest! {
             .unwrap();
         relay.flush_harness_prefill(|_| vec![3]).unwrap();
         relay
-            .step_trunk_token(mode.qwen35_first_token_id(), &format!(" {}]", mode.as_str()))
+            .step_trunk_token(100, &format!(" {}]", mode.as_str()))
             .unwrap();
         relay.flush_harness_prefill(|_| vec![4]).unwrap();
         relay

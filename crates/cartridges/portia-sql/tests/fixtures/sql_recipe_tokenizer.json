@@ -245,6 +245,24 @@
       "rstrip": false,
       "normalized": false,
       "special": false
+    },
+    {
+      "id": 28,
+      "content": "<|im_end|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 29,
+      "content": "</think>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
     }
   ],
   "normalizer": null,
@@ -283,7 +301,9 @@
       " Proceed": 24,
       " Abst": 25,
       "Abst": 26,
-      "RETURN": 27
+      "RETURN": 27,
+      "<|im_end|>": 28,
+      "</think>": 29
     },
     "unk_token": "[UNK]"
   }

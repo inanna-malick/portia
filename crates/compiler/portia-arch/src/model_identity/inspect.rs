@@ -42,6 +42,14 @@ pub enum InspectedCartridge {
 }
 
 impl InspectedCartridge {
+    pub fn bank_release(&self) -> Option<&crate::wire::deployment::DynamicBankRelease> {
+        match self {
+            Self::UnpatchedBase { .. } => None,
+            Self::Layer { manifest, .. } => manifest.bank_release.as_ref(),
+            Self::Site { manifest, .. } => manifest.bank_release.as_ref(),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn provenance(&self) -> &RuntimeProvenance {
@@ -78,6 +86,30 @@ pub fn inspect_cartridge(
     cartridge: Option<&Path>,
     options: &super::WorkerLaunchOptions,
 ) -> Result<InspectedCartridge> {
+    let dtype = std::env::var("PORTIA_DTYPE").ok().filter(|s| !s.trim().is_empty())
+        .map(|s| ComputeDtype::parse_canonical(&s)).transpose()?.unwrap_or(ComputeDtype::Bfloat16);
+    inspect_cartridge_for_dtype(model, cartridge, options, dtype)
+}
+
+/// Inspect a candidate for an explicitly selected execution precision.
+pub fn inspect_cartridge_for_dtype(
+    model: &str,
+    cartridge: Option<&Path>,
+    options: &super::WorkerLaunchOptions,
+    dtype: ComputeDtype,
+) -> Result<InspectedCartridge> {
+    inspect_cartridge_inner(model, cartridge, options, dtype, false)
+}
+
+/// Read and validate archive declarations without selecting a checkpoint. The worker
+/// handshake compares the pinned result against its measured checkpoint and mount.
+pub fn inspect_cartridge_declarations(path: &Path) -> Result<InspectedCartridge> {
+    inspect_cartridge_inner("unverified", Some(path), &super::WorkerLaunchOptions {
+        allow_cartridge_model_mismatch: true, ..Default::default()
+    }, ComputeDtype::Bfloat16, true)
+}
+
+fn inspect_cartridge_inner(model: &str, cartridge: Option<&Path>, options: &super::WorkerLaunchOptions, dtype: ComputeDtype, declarations_only: bool) -> Result<InspectedCartridge> {
     let family = resolve_model_family(model, options.model_family.as_deref())?;
     let model_path = Path::new(model);
     let local_revision = infer_snapshot_revision(model_path);
@@ -85,7 +117,7 @@ pub fn inspect_cartridge(
         compute_snapshot_compatibility_key(
             model_path,
             family.as_ref().map(portia_core::ModelFamily::canonical_id).as_deref(),
-            ComputeDtype::Bfloat16,
+            dtype,
             None,
         )
     });
@@ -158,10 +190,14 @@ pub fn inspect_cartridge(
         ParsedManifestKind::Site(cart) => cart.bank_release.as_ref(),
     };
     if let Some(release) = release {
-        if options.allow_cartridge_model_mismatch {
+        result.bank_release = Some(Box::new(release.clone()));
+        if options.allow_cartridge_model_mismatch && !declarations_only {
             bail!("dynamic release cannot override its installed checkpoint identity");
         }
         if model_path.is_dir() {
+            if release.compute_dtype != dtype {
+                bail!("dynamic release requires compute dtype {}, requested {}", release.compute_dtype, dtype);
+            }
             release.installed_substrate.verify_at(model_path)?;
         }
     }

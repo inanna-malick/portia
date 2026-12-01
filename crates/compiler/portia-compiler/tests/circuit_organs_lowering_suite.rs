@@ -10,11 +10,11 @@ use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::ir::{
     Axis, Circuit, CircuitFrame, DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget,
     EpistemicBus, GqaWindow, HostSpan, KeySpanLocus, Locus, NonEmptyHeads, Organ, PointerActuation,
-    WireSymbolTable,
+    IrDocument,
 };
 use portia_compiler::lowering::{
     compile_circuit, compile_circuit_staged_with_profile, AxisCapture, CaptureRegistry, KeySpanCapture,
-    CaptureBankSpan, InputHistories, StageReplay, StagePass,
+    CaptureBankSpan, CaptureHistory, InputHistories, StageReplay, StagePass,
     ModelGeometryTables, RuleCaptureData,
 };
 use portia_compiler::numerics::sod::{ChordalAngleRad, SubmergedFiberFrame};
@@ -43,10 +43,13 @@ fn basis_vec(d: usize, idx: usize, val: f64) -> Vec<f64> {
 
 fn stage_replay(
     stage: &portia_compiler::ir::CaptureStageSpec,
+    allocation: &portia_compiler::ir::regalloc::RegisterAllocationPlan,
     manifest: Option<&WireCartridgeManifestJson>,
-    registry: &CaptureRegistry,
+    registry: &mut CaptureRegistry,
     tokens: &[(CartridgeBank, u32)],
 ) -> StageReplay {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use portia_compiler::lowering::ReceiverInput;
     let mut spans: Vec<CaptureBankSpan> = Vec::new();
     for &(bank, id) in tokens {
         if let Some(last) = spans.last_mut().filter(|last| last.bank == bank) {
@@ -58,15 +61,27 @@ fn stage_replay(
             });
         }
     }
+    for &(trigger, layer) in &stage.triggers {
+        let off = &registry.resolve(trigger, layer).unwrap().off_cursor_pre_mlp;
+        let native = (0..off.nrows()).map(|_| basis_vec(off.hidden_dim(), 1, 7.5)).collect::<Vec<_>>();
+        registry.bind_off_residuals(trigger, layer, StateMatrix::from_rows("negative native", &native).unwrap());
+    }
     StageReplay {
         executable_sha256: manifest.map(|p| p.physical_executable_sha256().unwrap()),
         histories: stage
-            .input_shapes(registry)
+            .input_shapes(registry, allocation)
             .unwrap()
             .into_iter()
             .map(|(input, n)| InputHistories {
                 input,
-                rows: vec![spans.clone(); n],
+                rows: (0..n).map(|i| {
+                    let mut path = spans.clone();
+                    let role = if matches!(input, ReceiverInput::Off(..) | ReceiverInput::OffResidual(..) | ReceiverInput::BackgroundKey(..)) {
+                        *path.last_mut().unwrap().token_ids.last_mut().unwrap() += 1000;
+                        EvidenceRole::Negative
+                    } else { EvidenceRole::Positive };
+                    CaptureHistory { world_id: format!("world-{i}"), pack: "synthetic".into(), fold: EvidenceFold::Fit, role, spans: path }
+                }).collect(),
             })
             .collect(),
     }
@@ -710,11 +725,11 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
         .and(bus_g0_b.read(EpistemicAxis::Provenance, b, ChordalAngleRad::new(0.25)));
     assert!(matches!(compile_circuit(&collide, &reg_empty, &geom), Err(V2CompilerError::EpistemicBusChannelCollision { kv_head: 0, .. })));
 
-    // 4. Scoped `WireSymbolTable` & `compile_circuit_staged`:
+    // 4. Scoped `IrDocument` & `compile_circuit_staged`:
     let (l1, l2) = (Locus::new(), Locus::new());
     let c1 = l1.drives(Organ::ResidualRotation { layer: LayerIndex::new(10), target_dir: basis_vec(d, 130, 1.0), angle: ChordalAngleRad::new(0.25) }).named("leaf_a");
     let c2 = l2.drives(Organ::ResidualRotation { layer: LayerIndex::new(22), target_dir: basis_vec(d, 131, 1.0), angle: ChordalAngleRad::new(0.25) }).named("leaf_b");
-    let mut sym = WireSymbolTable::new();
+    let mut sym = IrDocument::new();
     let wire_json = sym.serialize_circuit_json(&c1.then(c2).scoped("pkg")).unwrap();
     let round = sym.deserialize_circuit_json(&wire_json).unwrap();
     assert_eq!(round.capture_plan().unwrap().stages.len(), 2);
@@ -763,7 +778,7 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
         } else {
             r_acc.bind_locus_slice(l2, LayerIndex::new(22), mk(122, &[LayerIndex::new(10)]));
         }
-        Ok(stage_replay(stage,partial,r_acc,&[(CartridgeBank::Base,1)]))
+        Ok(stage_replay(stage,request.allocation,partial,r_acc,&[(CartridgeBank::Base,1)]))
     })
     .unwrap();
     assert_eq!(observed_stages, vec![(0, LayerIndex::new(10), false), (1, LayerIndex::new(22), true)]);
@@ -1003,9 +1018,7 @@ fn six_organ_bipolar_axis_deltanet_shield_scrub_and_sign_fixed_reflex_clamp() {
 #[test]
 fn scoped_locus_names_distinguish_numeric_recipes_from_local_handles_in_either_order() {
     let local = Locus::new();
-    let recipe = Locus::deterministic_wire(local.id());
-    let numeric_key = format!("locus#{}", local.id());
-    let local_key = format!("locus#local:{}", local.id());
+    let recipe = Locus::deterministic_wire(local.id().symbol());
     assert_ne!(recipe, local);
     let organ = Organ::ResidualRotation {
         layer: LayerIndex::new(3),
@@ -1023,66 +1036,50 @@ fn scoped_locus_names_distinguish_numeric_recipes_from_local_handles_in_either_o
     }
     assert!(Circuit::try_subcone_union([local, local], organ.clone()).is_err());
     assert!(Circuit::try_named_subcone_union([(recipe, "a"), (recipe, "b")], organ).is_err());
+    let organ = Organ::ResidualRotation {
+        layer: LayerIndex::new(1),
+        target_dir: vec![1.],
+        angle: ChordalAngleRad::new(0.05),
+    };
     for pair in [[local, recipe], [recipe, local]] {
-        let mut symbols = WireSymbolTable::new();
-        // An input may already use the local handle's proposed wire spelling.
-        let authored = symbols.locus_for_key(&local_key);
-        let handles = [pair[0], authored, pair[1], authored];
-        let encoded = symbols
-            .with_scope(|| serde_json::to_value(handles))
-            .unwrap();
-        let names: Vec<String> = serde_json::from_value(encoded.clone()).unwrap();
-        assert_eq!(names[1], local_key);
-        assert_eq!(names[1], names[3]);
-        assert!(names.contains(&numeric_key));
-        assert_ne!(names[0], names[1]);
-        assert_ne!(names[1], names[2]);
-        assert_ne!(names[2], names[0]);
-        let decoded: [Locus; 4] = symbols
-            .with_scope(|| serde_json::from_value(encoded.clone()))
-            .unwrap();
-        assert_eq!(decoded, handles);
-
-        let mut fresh = WireSymbolTable::new();
-        let decoded: [Locus; 4] = fresh
-            .with_scope(|| serde_json::from_value(encoded.clone()))
-            .unwrap();
-        assert_eq!(decoded[1], decoded[3]);
-        assert_ne!(decoded[0], decoded[1]);
-        assert_ne!(decoded[0], decoded[2]);
-        assert_ne!(decoded[1], decoded[2]);
-        assert_eq!(fresh.locus_for_key(&numeric_key), recipe);
+        let make = |[a, b]: [Locus; 2]| {
+            a.drives(organ.clone())
+                .and(b.drives(organ.clone()))
+                .and(a.drives(organ.clone()))
+        };
+        let original = make(pair);
+        let wire = serde_json::to_value(&original).unwrap();
         assert_eq!(
-            fresh.with_scope(|| serde_json::to_value(decoded)).unwrap(),
-            encoded
+            wire,
+            serde_json::to_value(make([Locus::new(), Locus::new()])).unwrap()
         );
+        let first: Circuit = serde_json::from_value(wire.clone()).unwrap();
+        let second: Circuit = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(wire, serde_json::to_value(&first).unwrap());
+        let ids: Vec<_> = first.leaves().iter().map(|w| w.trigger()).collect();
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(first.leaves()[0].trigger(), second.leaves()[0].trigger());
     }
-
-    // The full numeric domain remains usable independently of the process allocator.
     let max = Locus::deterministic_wire(std::num::NonZeroU64::MAX);
     let canonical = format!("locus#{}", u64::MAX);
-    let user_alias = format!("locus#0{}", u64::MAX);
-    for names in [[&user_alias, &canonical], [&canonical, &user_alias]] {
-        let mut symbols = WireSymbolTable::new();
-        let handles = names.map(|key| symbols.locus_for_key(key));
-        assert_ne!(handles[0], handles[1]);
-        assert_eq!(symbols.locus_for_key(&canonical), max);
-        assert_eq!(
-            symbols
-                .with_scope(|| serde_json::to_value(handles))
-                .unwrap(),
-            serde_json::to_value(names).unwrap()
-        );
-    }
+    assert_eq!(serde_json::to_value(max).unwrap(), canonical);
+    assert_eq!(
+        serde_json::from_value::<Locus>(serde_json::json!(canonical)).unwrap(),
+        max
+    );
+    assert_ne!(
+        serde_json::from_value::<Locus>(serde_json::json!(format!("locus#0{}", u64::MAX))).unwrap(),
+        max
+    );
 }
 
 #[test]
 fn capture_registry_links_each_trigger_kind_and_namespace_to_its_own_rows() {
-    let mut symbols = WireSymbolTable::new();
-    let axis = symbols.axis_for_key("signed reader");
-    let axis_number = symbols.locus_for_key(&format!("locus#{}", axis.id()));
-    let local = symbols.locus_for_key("local reader");
-    let local_number = symbols.locus_for_key(&format!("locus#{}", local.id()));
+    let axis = Axis::new();
+    let axis_number = Locus::deterministic_wire(axis.id().symbol());
+    let local = Locus::new();
+    let local_number = Locus::deterministic_wire(local.id().symbol());
     let layer = LayerIndex::new(3);
     let other_layer = LayerIndex::new(4);
     let data = |value: f64| {
@@ -1153,10 +1150,12 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
     let write = CartridgeBank::ModePayload(Mode::Write);
     let base = CartridgeBank::Base;
     let d = 24;
-    let mut gs = ModelGeometryTables::default();
-    gs.model_id = "fixture".into();
-    gs.widened_slot_capacity = 32;
-    gs.base_intermediate_size = 64;
+    let gs = ModelGeometryTables {
+        model_id: "fixture".into(),
+        widened_slot_capacity: 32,
+        base_intermediate_size: 64,
+        ..Default::default()
+    };
     let handles: Vec<_> = (0..6).map(|_| Locus::new()).collect();
     let leaf = |i: usize, layer: usize, name: &str| {
         handles[i]
@@ -1245,7 +1244,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                         ),
                     );
                 }
-                let mut receipt = stage_replay(stage, manifest, registry, &[(bank, 11)]);
+                let mut receipt = stage_replay(stage, request.allocation, manifest, registry, &[(bank, 11)]);
                 if forge && pass == StagePass::Deployed {
                     receipt.executable_sha256 = Some("0".repeat(64));
                 }
@@ -1271,78 +1270,21 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         // Reopen a serialized fitter result with one hash-bound sidecar per pass. The producer
         // gets array positions from the allocation; the archive contains no process-local handles.
         use portia_compiler::lowering::{
-            ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, ReceiverInput,
+            ArchivedStage, ArchivedStagePass, ReceiverInput,
             StageEvidenceArchive,
         };
-        use portia_compiler::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
         let tmp = tempfile::tempdir().unwrap();
         let schedule = circuit.capture_plan().unwrap();
         let mut tapes = Vec::new();
-        let mut encode = |stage: &portia_compiler::ir::CaptureStageSpec,
-                          p: bool,
-                          r: &CaptureRegistry,
-                          t: &StageReplay| {
-            let mut tensors = BTreeMap::new();
-            let mut inputs = Vec::new();
-            for (idx, key) in stage.receiver_inputs(&alloc).into_iter().enumerate() {
-                let mat = match key {
-                    ReceiverInput::On(t, l) => &r.resolve(t, l).unwrap().on_cursor_pre_mlp,
-                    ReceiverInput::Residual(t, l) => &r.resolve(t, l).unwrap().pos_residuals,
-                    ReceiverInput::Off(t, l) => &r.resolve(t, l).unwrap().off_cursor_pre_mlp,
-                    _ => unreachable!(),
-                };
-                let name = format!("receiver.{idx}");
-                tensors.insert(
-                    name.clone(),
-                    (0..mat.nrows())
-                        .map(|n| mat.row(n).to_vec())
-                        .collect::<Vec<_>>(),
-                );
-                let history = t.histories.iter().find(|h| h.input == key).unwrap();
-                let rows = history
-                    .rows
-                    .iter()
-                    .map(|h| {
-                        if let Some(i) = tapes.iter().position(|t| t == h) {
-                            i
-                        } else {
-                            let id = tapes.len();
-                            tapes.push(h.clone());
-                            id
-                        }
-                    })
-                    .collect();
-                inputs.push(ArchivedReceiverRows {
-                    tensor: name,
-                    history_indices: rows,
-                    polarities: Vec::new(),
-                });
-            }
-            let file = tmp
-                .path()
-                .join(format!("stage-{}-{p}.safetensors", stage.stage_index));
-            write_f64_row_matrices_sidecar(
-                &file,
-                &tensors
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.as_slice()))
-                    .collect(),
-            )
-            .unwrap();
-            let (binding, _) =
-                portia_compiler::ir::bind_and_verify_activation_sidecar(&file, None, None).unwrap();
-            ArchivedStagePass {
-                executable_sha256: t.executable_sha256.clone(),
-                sidecar: binding,
-                inputs,
-            }
+        let mut encode = |stage: &portia_compiler::ir::CaptureStageSpec, r: &CaptureRegistry, t: &StageReplay| {
+            ArchivedStagePass::record(stage, &alloc, r, t, &mut tapes, tmp.path()).unwrap()
         };
         let mut archive_stages = Vec::new();
         for (stage, obs) in schedule.stages.iter().zip(&evidence) {
             archive_stages.push(ArchivedStage {
                 receiver_groups: stage.receiver_groups.clone(),
-                predecessor: encode(stage, false, obs.predecessor.0, obs.predecessor.1),
-                deployed: obs.deployed.map(|(r, t)| encode(stage, true, r, t)),
+                predecessor: encode(stage, obs.predecessor.0, obs.predecessor.1),
+                deployed: obs.deployed.map(|(r, t)| encode(stage, r, t)),
             });
         }
         let plan_sha = "a".repeat(64);
@@ -1369,6 +1311,19 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                 .unwrap(),
             *report
         );
+        let read_fit = |a: &StageEvidenceArchive| a.predecessor_fit_rows(&circuit, &alloc, id["orient_exit"], tmp.path(), &plan_sha, &checkpoint_sha);
+        let paired = read_fit(&reopened).unwrap();
+        assert_eq!((paired.on[0].world_id.as_str(), paired.on[0].pack.as_str()), ("world-0", "synthetic"));
+        assert_ne!(paired.on[0].history_index, paired.off[0].history_index);
+        assert_eq!(paired.off[0].residual, basis_vec(d, 1, 7.5));
+        assert_ne!(paired.off[0].pre_mlp, paired.off[0].residual);
+        let mut switched = reopened.clone();
+        let group_stage = schedule.stages.iter().find(|s| s.receiver_groups.contains(&id["orient_exit"])).unwrap();
+        let group = &alloc.coalesced_groups[id["orient_exit"]];
+        let key = ReceiverInput::OffResidual(group.trigger, group.host_mlp_layer.into());
+        let ord = group_stage.receiver_inputs(&alloc).iter().position(|&v| v == key).unwrap();
+        switched.stages[group_stage.stage_index].predecessor.inputs[ord].history_indices[0] = paired.on[0].history_index;
+        assert!(read_fit(&switched).unwrap_err().to_string().contains("physical cursors"));
         reopened.stages[0]
             .predecessor
             .sidecar
@@ -1514,7 +1469,7 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
                 (true, 3, StagePass::Deployed) => vec![(pre, 9), (route, 2)], // mismatched paired history
                 _ => vec![(pre, 1), (route, 2)],
             };
-            Ok(stage_replay(stage, manifest, r, &tape))
+            Ok(stage_replay(stage, request.allocation, manifest, r, &tape))
         })
     };
     let out = run(0).unwrap();
@@ -1539,4 +1494,77 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
     ] {
         assert!(run(bad).unwrap_err().to_string().contains(expected));
     }
+}
+
+#[test]
+fn detached_capture_references_bind_canonical_plan_and_fragment_instantiation_is_explicit() {
+    use portia_compiler::ir::{
+        CircuitDomainSpec, CircuitPlacementKind, IrBindings, LoweredCircuitPlan,
+        CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    };
+    let make = || {
+        let reader = Locus::new();
+        let writer = Axis::new();
+        let c = reader
+            .rotates_to(LayerIndex::new(1), vec![1., 0.], ChordalAngleRad::new(0.1))
+            .named("reader")
+            .then(
+                writer
+                    .forks(LayerIndex::new(3), vec![0., 1.], ChordalAngleRad::new(0.1))
+                    .named("writer"),
+            );
+        let stages = c.capture_plan().unwrap().stages;
+        (
+            reader,
+            writer,
+            LoweredCircuitPlan {
+                fitting: None,
+                bank_routing: None,
+                schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+                placement: CircuitPlacementKind::DynamicRuntimeSpan,
+                topology: None,
+                domain_spec: CircuitDomainSpec::Custom {
+                    domain_name: "hygiene".into(),
+                    metadata: Default::default(),
+                },
+                circuit: Some(c),
+                capture_stages: stages,
+                sidecar_bindings: Vec::new(),
+            },
+        )
+    };
+    let (reader, writer, original) = make();
+    let (other_reader, _, same_plan) = make();
+    let reference = original.publish_symbol(reader.id()).unwrap();
+    assert_eq!(
+        same_plan.resolve_symbol(&reference).unwrap(),
+        other_reader.id()
+    );
+    let bytes = serde_json::to_vec(&original).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&same_plan).unwrap());
+    let imported: LoweredCircuitPlan = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&imported).unwrap(), bytes);
+    let imported_id = imported.resolve_symbol(&reference).unwrap();
+    assert_ne!(imported_id, reader.id());
+    assert!(imported.capture_stages[0]
+        .triggers
+        .contains(&(Locus::from_id(imported_id).into(), LayerIndex::new(1))));
+    let mut changed = imported.clone();
+    changed.schema_version.push_str("-other");
+    assert!(changed.resolve_symbol(&reference).is_err());
+    let mut bad = serde_json::to_value(&original).unwrap();
+    bad["capture_stages"][0]["triggers"][0][0]["Locus"] = serde_json::json!("locus#local:999");
+    assert!(serde_json::from_value::<LoweredCircuitPlan>(bad).is_err());
+    let c = original.circuit.as_ref().unwrap();
+    let independent = IrBindings::default().instantiate(c).unwrap();
+    assert_ne!(independent.leaves()[0].trigger(), reader.into());
+    let mut bindings = IrBindings::default();
+    bindings.bind(reader.id(), other_reader.id()).unwrap();
+    let shared = bindings.instantiate(c).unwrap();
+    assert_eq!(shared.leaves()[0].trigger(), other_reader.into());
+    assert_ne!(shared.leaves()[1].trigger(), writer.into());
+    let mut missing = IrBindings::default();
+    missing.bind(Locus::new().id(),other_reader.id()).unwrap();
+    assert!(missing.instantiate(c).is_err());
+    assert!(bindings.bind(reader.id(), Locus::new().id()).is_err());
 }

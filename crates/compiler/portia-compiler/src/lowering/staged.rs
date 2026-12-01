@@ -9,7 +9,9 @@ use crate::ir::regalloc::{
 };
 use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
-pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive};
+pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
+mod native;
+pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};
 mod replay;
 mod verify;
 use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
@@ -21,15 +23,15 @@ use crate::wire::layer::LayerMap;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 pub use replay::{
-    CaptureBankSpan, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
+    CaptureBankSpan, CaptureHistory, InputHistories, ReceiverInput, StageCaptureRequest, StageInterferenceReceipt,
     StageInterferenceReport, StagePass, StageReplay,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 pub use verify::{verify_stage_interference, CapturedStageInputs};
 
 pub(crate) type PrebuiltBusMap = BTreeMap<
-    NonZeroU64,
+    EpistemicBusId,
     (
         EpistemicBus,
         PrebuiltBusCodebook,
@@ -42,7 +44,7 @@ pub(crate) fn prebuild_bus_codebooks(
     plan: &RegisterAllocationPlan,
     geom: &ModelGeometryTables,
 ) -> Result<PrebuiltBusMap, V2CompilerError> {
-    let mut buses: BTreeMap<NonZeroU64, (EpistemicBus, BTreeSet<EpistemicAxis>, usize)> =
+    let mut buses: BTreeMap<EpistemicBusId, (EpistemicBus, BTreeSet<EpistemicAxis>, usize)> =
         BTreeMap::new();
     for w in &plan.allocated_wires {
         match w.wire.organ() {
@@ -122,6 +124,7 @@ pub(crate) fn prebuild_bus_codebooks(
 fn build_partial_stage_manifest<'a>(
     artifact: impl Fn(usize) -> Option<&'a CompiledGroupArtifact>,
     groups: &BTreeSet<usize>,
+    symbols: &crate::ir::IrDocument,
     geom: &ModelGeometryTables,
 ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
     if groups.is_empty() {
@@ -182,13 +185,14 @@ fn build_partial_stage_manifest<'a>(
             .iter()
             .filter_map(|a| a.native_replacement.clone())
             .collect(),
-        pin_intents: arts.iter().filter_map(|a| a.pin_intent.clone()).collect(),
+        pin_intents: arts.iter().filter_map(|a| a.pin_intent.clone())
+            .map(|pin| symbols.published_clipboard(pin)).collect::<Result<_, _>>()?,
         banks,
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
-        bank_release: None,
         mode_grammars: gram,
+        bank_release: None,
         bisimulation_receipt: None,
     }))
 }
@@ -196,13 +200,14 @@ fn build_partial_stage_manifest<'a>(
 pub(super) fn verify_compiled_placement(
     receipt: &crate::ir::PlacementProfileReceipt,
     plan: &RegisterAllocationPlan,
-    artifacts: &[CompiledGroupArtifact],
+    artifacts: &BTreeMap<usize, CompiledGroupArtifact>,
     geom: &ModelGeometryTables,
 ) -> Result<(), V2CompilerError> {
     crate::ir::placement::verify_selected_allocation(receipt, plan)?;
+    let symbols = crate::ir::IrDocument::from_allocation(plan);
     for g in &plan.coalesced_groups {
         let partial =
-            build_partial_stage_manifest(|id| artifacts.get(id), &g.predecessor_groups, geom)?;
+            build_partial_stage_manifest(|id| artifacts.get(&id), &g.predecessor_groups, &symbols, geom)?;
         let sha = partial
             .as_ref()
             .map(|p| p.physical_executable_sha256())
@@ -265,18 +270,19 @@ where
         Some(&kv_groups),
     )?;
     let bus_meta = prebuild_bus_codebooks(&reg_plan, geom)?;
-    let codebooks_only: BTreeMap<NonZeroU64, PrebuiltBusCodebook> = bus_meta
+    let codebooks_only: BTreeMap<EpistemicBusId, PrebuiltBusCodebook> = bus_meta
         .iter()
         .map(|(&id, (_, pre, _, _))| (id, pre.clone()))
         .collect();
 
     let allocation_sha256 = reg_plan.physical_sha256()?;
+    let symbols = crate::ir::IrDocument::from_allocation(&reg_plan);
     let mut artifacts = BTreeMap::new();
     let mut inputs = Vec::new();
     let mut group_stage = BTreeMap::new();
     for stage in &cap_plan.stages {
         let mut partial =
-            build_partial_stage_manifest(|id| artifacts.get(&id), &stage.predecessor_groups, geom)?;
+            build_partial_stage_manifest(|id| artifacts.get(&id), &stage.predecessor_groups, &symbols, geom)?;
         if let Some(p) = &mut partial {
             p.placement_profile = receipt.clone();
         }
@@ -350,7 +356,7 @@ where
                 &allocation_sha256,
             )?
         } else {
-            let partial = build_partial_stage_manifest(|id| artifacts.get(&id), &groups, geom)?;
+            let partial = build_partial_stage_manifest(|id| artifacts.get(&id), &groups, &symbols, geom)?;
             let sha = partial
                 .as_ref()
                 .map(|p| p.physical_executable_sha256())
@@ -385,16 +391,12 @@ where
         };
         checks.push(check);
     }
-    let ordered = (0..reg_plan.coalesced_groups.len())
-        .map(|id| {
-            artifacts.remove(&id).ok_or_else(|| {
-                V2CompilerError::WireIntegrity(format!("missing compiled group {id}"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    if !(0..reg_plan.coalesced_groups.len()).all(|id| artifacts.contains_key(&id)) {
+        return Err(V2CompilerError::WireIntegrity("missing compiled stage group".into()));
+    }
     let mut result = assemble_compiled_circuit(
         reg_plan,
-        ordered,
+        artifacts,
         bus_meta,
         |id, t, l| inputs[group_stage[&id]].1.resolve(t, l),
         geom,

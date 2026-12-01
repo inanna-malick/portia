@@ -13,7 +13,7 @@ mod tests;
 
 pub use crate::lowering::bisimulation::{self, verify_wire_cartridge_bisimulation};
 pub use category_v2::{
-    compile_category_v2_bundle, is_category_v2_compile_input, CategoryCompileBundleOutput,
+    realize_native_category, is_category_v2_compile_input, NativeRealization, NativeControlArtifact,
 };
 pub use input_specs::{
     default_mean_natural_token_norm, BackgroundActivationsSpec, CaptureStatus,

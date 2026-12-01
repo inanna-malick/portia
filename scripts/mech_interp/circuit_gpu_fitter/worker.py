@@ -67,7 +67,7 @@ def _atomic_write(path: Path, contents: bytes):
 def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None, device=None):
     request_path, response_path = Path(request_path).resolve(), Path(response_path).resolve()
     request = FitRequest.open(request_path)
-    files = [request.capture] + ([request.supplemental] if request.supplemental is not None else [])
+    files = [f for f in (request.capture, request.supplemental, request.operands) if f is not None]
     protected = {request_path, *(file.path.resolve() for file in files)}
     if response_path in protected:
         raise ValueError("a fitter output path aliases the request or a measured sidecar")
@@ -93,6 +93,14 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
     physical = any(
         s.kernel.get("kind").value in {"laminar_transport", "nope_relational_bridge"} for s in request.stages
     )
+    if physical:
+        from worker_common.checkpoint import compute_installed_substrate_sha256
+
+        if (
+            checkpoint_path is None
+            or compute_installed_substrate_sha256(checkpoint_path) != request.installed_substrate_sha256
+        ):
+            raise ValueError("complete installed checkpoint differs from the physical fit request")
     model = _load_model(checkpoint_path, request.checkpoint, device) if physical else None
     coefficients, measurements = {}, {}
     with torch.no_grad(), torch.device(device):
@@ -113,6 +121,8 @@ def fit_request(request_path: Path, response_path: Path, *, checkpoint_path=None
                 coefficients[name] = tensor.detach().to(device="cpu").contiguous().clone()
             measurements[stage.key] = {name: float(value) for name, value in metrics.items()}
 
+    if physical and compute_installed_substrate_sha256(checkpoint_path) != request.installed_substrate_sha256:
+        raise ValueError("complete installed checkpoint changed during physical fitting")
     binary = save(coefficients)
     digest = hashlib.sha256(binary).hexdigest()
     path = response_path.parent / f"coefficients-{digest}.safetensors"

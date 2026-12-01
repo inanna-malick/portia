@@ -30,6 +30,7 @@ class VisitStepSidecarBank(_ManifestLoader):
         gate_cap: float = 4.0,
         up_cap: float = 25.0,
     ) -> None:
+        self.verified_release = None
         self.topology = topology
         self.gate_cap = float(gate_cap)
         self.up_cap = float(up_cap)
@@ -72,12 +73,14 @@ class VisitStepSidecarBank(_ManifestLoader):
 
     @property
     def is_mounted(self) -> bool:
-        return bool(self._by_bank or self._permanent_static or self._vocab_patches)
+        return bool(self.verified_release or self._by_bank or self._permanent_static or self._vocab_patches)
 
     def resolve_bank_key(self, bank: Any) -> str:
         if bank is None:
             return "Base"
         key = _pkg.canonical_manifest_bank(bank)
+        if self.verified_release is not None:
+            return self.verified_release.resolve(key, self._by_bank)
         if key == "Base" or not self.is_mounted:
             return "Base"
         if key in self._by_bank:

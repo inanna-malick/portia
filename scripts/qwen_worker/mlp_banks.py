@@ -119,7 +119,7 @@ class _MlpBankAndDeviceMixin:
             self._widen_mlp_layers_once(base_m, added_slots)
 
     def _stage_validated_bundle_maps(
-        self, raw_bundle: dict[str, Any]
+        self, raw_bundle: dict[str, Any], verified_release=None
     ) -> tuple[
         dict[str, dict[str, list[dict[str, Any]]]],
         dict[str, list[dict[str, Any]]],
@@ -128,7 +128,8 @@ class _MlpBankAndDeviceMixin:
         int,
     ]:
         validate_mlp_bundle_tensors(
-            {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)},
+            raw_bundle if verified_release is not None else {**raw_bundle, "widened_slots": raw_bundle.get("widened_slots", 128)},
+            verified_release=verified_release,
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
             num_layers=len(unwrap_text_backbone(self.model).layers),
@@ -158,8 +159,12 @@ class _MlpBankAndDeviceMixin:
                 new_mode_grammars[key] = gspec
         return new_cartridges, new_perm_static, new_mode_grammars, new_mod_layers, max_hi
 
-    def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any]) -> None:
-        new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle)
+    def _load_and_widen_cartridge_bundle(self, raw_bundle: dict[str, Any], verified_release=None) -> None:
+        new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, verified_release)
+        if (verified_release is not None or getattr(self, "_verified_release", None) is not None) and (
+                self.cartridges or self.permanent_static_layers or getattr(self, "_verified_release", None)):
+            raise ValueError("A sealed bank release cannot be merged with an existing overlay")
+        self._verified_release = verified_release
         def merged(existing, incoming):
             return {**existing, **{layer: [*existing.get(layer, []), *entries] for layer, entries in incoming.items()}}
 
@@ -180,6 +185,8 @@ class _MlpBankAndDeviceMixin:
             torch_mod=self.torch,
             compute_dtype=getattr(self, "load_dtype", None),
         )
+        if verified_release is not None:
+            self._mounted_banks_sha256 = verified_release.replay_sha256
         prov = getattr(self, "runtime_provenance", None)
         if isinstance(prov, dict) and isinstance(prov.get("measured_hello"), dict):
             if isinstance(self._mounted_banks_sha256, str) and len(self._mounted_banks_sha256) == 64:
@@ -261,7 +268,7 @@ class _MlpBankAndDeviceMixin:
             raise RuntimeError(
                 f"worker_poisoned: {getattr(self, '_worker_poison_reason', 'unrecoverable bank mount failure')}"
             )
-        bank_key = resolve_fallback_bank_key(bank, self.cartridges)
+        bank_key = resolve_fallback_bank_key(bank, self.cartridges, getattr(self, "_verified_release", None))
         if bank_key == self.active_bank:
             return
         self.active_bank = "Uninitialized"
@@ -312,6 +319,9 @@ class _MlpBankAndDeviceMixin:
     @contextlib.contextmanager
     def mux_scope(self, banks: Sequence[str], flags: Any) -> Iterator[None]:
         """Mount `Base` (retaining `permanent_static` only) and gate candidate bank MLP deltas with exact binary masking."""
+        release = getattr(self, "_verified_release", None)
+        if release is not None and release.manifest["compilation"]["mode"] == "release_sealed":
+            raise ValueError("A sealed cartridge must execute its declared single phase bank")
         if bool(getattr(self, "_in_mux_scope", False)):
             raise RuntimeError("Nested mux_scope is forbidden; detach outer mux_scope first")
         bank_list = list(banks)

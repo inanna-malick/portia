@@ -129,47 +129,42 @@ impl StdioQwenWorkerClient {
         cartridge_path: Option<&Path>,
         expected_sha256: Option<&str>,
     ) -> Result<ReloadCartridgeReply> {
+        let inspected = cartridge_path.map(pipes::load_inspected_manifest).transpose()?;
+        let actual_sha = inspected.as_ref().and_then(|c| c.provenance().cartridge_sha256.as_deref());
+        if expected_sha256.is_some() && actual_sha != expected_sha256 {
+            return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
+        }
+        let expected_mount = inspected.as_ref().map(MountedCartridgeState::from_inspected)
+            .unwrap_or(MountedCartridgeState::UnpatchedBaseTrunk);
         let req = WorkerRequest::ReloadCartridge {
             request: ReloadCartridgeRequest {
                 cartridge_path: cartridge_path.map(Path::to_path_buf),
-                expected_sha256: expected_sha256.map(str::to_owned),
+                expected_sha256: actual_sha.map(str::to_owned),
             },
         };
         match self.query_stdio_worker_on_slot(None, &req)? {
             WorkerResponse::ReloadedCartridge { reply } => {
-                if reply.cartridge_mounted {
-                    let available_banks = reply
-                        .available_banks
-                        .iter()
-                        .filter_map(|k| CartridgeBank::from_wire_key(k))
-                        .filter(|&b| b != CartridgeBank::Base)
-                        .collect();
-                    if !matches!(
-                        self.mounted_cartridge,
-                        MountedCartridgeState::ShellWorkerAllBanks
-                    ) {
-                        self.mounted_cartridge =
-                            MountedCartridgeState::LoadedManifest { available_banks };
-                    }
-                    self.provenance.cartridge_sha256 = reply
-                        .cartridge_sha256
-                        .clone()
-                        .or_else(|| expected_sha256.map(str::to_owned));
-                    if let Some(ref mut mh) = self.provenance.measured_hello {
-                        mh.mounted_banks_sha256 = reply.mounted_banks_sha256.clone();
-                    }
-                } else {
-                    if !matches!(
-                        self.mounted_cartridge,
-                        MountedCartridgeState::ShellWorkerAllBanks
-                    ) {
-                        self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
-                    }
-                    self.provenance.cartridge_sha256 = None;
-                    if let Some(ref mut mh) = self.provenance.measured_hello {
-                        mh.mounted_banks_sha256 = None;
-                    }
+                let banks: std::collections::BTreeSet<_> = reply.available_banks.iter().map(|key|
+                    CartridgeBank::from_wire_key(key).ok_or_else(|| WorkerFatalError::ProtocolMismatch(format!("unknown bank {key}")))
+                ).collect::<std::result::Result<_, _>>()?;
+                let mut provenance = self.provenance.clone();
+                provenance.bank_release = inspected.as_ref().and_then(|c| c.provenance().bank_release.clone());
+                provenance.cartridge_mounted = reply.cartridge_mounted;
+                provenance.cartridge_sha256 = reply.cartridge_sha256.clone();
+                provenance.cartridge_path = cartridge_path.map(|p| p.display().to_string());
+                if let Some(hello) = &mut provenance.measured_hello { hello.mounted_banks_sha256 = reply.mounted_banks_sha256.clone(); }
+                if reply.cartridge_sha256.as_deref() != actual_sha || (cartridge_path.is_none() && reply.cartridge_mounted) {
+                    self.mark_unhealthy_poisoned();
+                    return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
                 }
+                self.mounted_cartridge = expected_mount.observe(&provenance, banks).inspect_err(|_| self.mark_unhealthy_poisoned())?;
+                self.manifest_mode_grammars = match inspected {
+                    Some(portia_arch::model_identity::InspectedCartridge::Layer { manifest, .. }) => manifest.mode_grammars,
+                    Some(portia_arch::model_identity::InspectedCartridge::Site { manifest, .. }) => manifest.mode_grammars,
+                    _ => Default::default(),
+                };
+                self.expected_handshake_cartridge = Some((reply.cartridge_mounted, reply.cartridge_sha256.clone()));
+                self.provenance = provenance;
                 Ok(reply)
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(

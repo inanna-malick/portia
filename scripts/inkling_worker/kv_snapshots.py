@@ -15,7 +15,7 @@ from worker_common.banks import (
     BASE_BANK,
     INKLING_2_MINI_3PASS,
     RecurrentLoopTopology,
-    token_pair_wire_bytes,
+    token_pair_wire_bytes, bind_replay_prefix,
     visit_to_cache_idx,
 )
 from worker_common.inkling_loop_pass import (
@@ -876,10 +876,10 @@ def coalesce_bank_token_pairs(pairs: list[tuple[str, int]]) -> list[tuple[str, l
     return out
 
 
-def compute_token_pair_prefix_sha256(pairs: Sequence[tuple[Any, int]]) -> str:
+def compute_token_pair_prefix_sha256(pairs: Sequence[tuple[Any, int]], verified_release=None) -> str:
     """Compute the canonical 64-char lowercase hex SHA-256 over `(bank, token_id)` pairs using
     UTF-8 `"<canonical_bank_key>\\t<token_id_decimal>\\n"` line framing (`[]` -> `sha256(b"")`)."""
     hasher = hashlib.sha256()
     for raw_bank, raw_tid in pairs:
         hasher.update(token_pair_wire_bytes(raw_bank, raw_tid))
-    return hasher.hexdigest()
+    return bind_replay_prefix(hasher.hexdigest(), verified_release)

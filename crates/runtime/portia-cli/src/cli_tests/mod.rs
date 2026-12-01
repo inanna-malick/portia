@@ -17,7 +17,7 @@ pub(super) fn spawn_test_stdio_worker_for_turns(
 ) -> StdioQwenWorkerClient {
     let mut py_turns = Vec::with_capacity(turns.len());
     for (mode, plan, payload) in turns {
-        let mode_tid = mode.qwen35_first_token_id();
+        let mode_tid = 100;
         let mode_piece = format!(" {}", mode.as_str());
         let plan_piece = format!("{}\n", plan.trim());
         let close_tag = mode.route_tag().close_tag();

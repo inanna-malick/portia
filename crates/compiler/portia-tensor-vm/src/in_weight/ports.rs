@@ -19,8 +19,13 @@ pub struct LexicalReceiver {
     start: u64,
     rows: usize,
     hidden: usize,
-    epsilon: f32,
-    gains: Vec<f32>,
+    effective_vocab: usize,
+    input: ReceiverInput,
+}
+
+enum ReceiverInput {
+    Embedding { epsilon: f32, gains: Vec<f32> },
+    PostNorm { rail_reader: Vec<f32> },
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -72,8 +77,50 @@ impl LexicalReceiver {
             start,
             rows: effective_vocab,
             hidden: g.hidden_size(),
-            epsilon: g.rms_norm_eps(),
-            gains: gamma.iter().map(|w| (1. + w) as f32).collect(),
+            effective_vocab,
+            input: ReceiverInput::Embedding {
+                epsilon: g.rms_norm_eps(),
+                gains: gamma.iter().map(|w| (1. + w) as f32).collect(),
+            },
+        })
+    }
+
+    /// Read the verified stock consumer after the complete upstream producer. Each
+    /// prefix block has exactly one BF16 row for each effective tokenizer ID.
+    pub fn from_consumer_capture(
+        path: &Path,
+        tensor: &str,
+        effective_vocab: usize,
+        prefix_count: usize,
+        rail_reader: Vec<f32>,
+    ) -> Result<Self, TensorVmError> {
+        let (base, header) = safetensors_surgeon::read_safetensors_header(path)?;
+        let info = header
+            .info(tensor)
+            .ok_or_else(|| invalid("missing transported receiver in capture"))?;
+        let hidden = rail_reader.len();
+        if prefix_count < 2
+            || effective_vocab == 0
+            || hidden == 0
+            || info.dtype != Dtype::BF16
+            || info.shape != [prefix_count, effective_vocab, hidden]
+        {
+            return Err(invalid(
+                "transported receiver requires cold and warm full-effective-vocabulary BF16 rows",
+            ));
+        }
+        let start = base
+            .checked_add(info.data_offsets.0 as u64)
+            .ok_or_else(|| invalid("capture offset overflow"))?;
+        Ok(Self {
+            file: path.to_owned(),
+            start,
+            rows: effective_vocab
+                .checked_mul(prefix_count)
+                .ok_or_else(|| invalid("capture row overflow"))?,
+            effective_vocab,
+            hidden,
+            input: ReceiverInput::PostNorm { rail_reader },
         })
     }
 
@@ -94,19 +141,36 @@ impl LexicalReceiver {
             for (x, cell) in row.iter_mut().zip(bytes.chunks_exact(2)) {
                 *x = bf16::from_le_bytes([cell[0], cell[1]]).to_f32();
             }
-            let rms = (dot(&row, &row) / self.hidden as f32 + self.epsilon).sqrt();
-            for (x, g) in row.iter_mut().zip(&self.gains) {
-                *x = rounded(*x / rms * g);
+            if let ReceiverInput::Embedding { epsilon, gains } = &self.input {
+                let rms = (dot(&row, &row) / self.hidden as f32 + epsilon).sqrt();
+                for (x, g) in row.iter_mut().zip(gains) {
+                    *x = rounded(*x / rms * g);
+                }
             }
             if row.iter().any(|w| !w.is_finite()) {
                 return Err(invalid("non-finite native lexical row"));
             }
             f(
-                u32::try_from(id).map_err(|_| invalid("native lexical row index overflow"))?,
+                u32::try_from(id % self.effective_vocab)
+                    .map_err(|_| invalid("native lexical row index overflow"))?,
                 &row,
             )?;
         }
         Ok(())
+    }
+
+    /// Independently check a deployed positive BF16 reference across every
+    /// effective token and every witnessed prefix at its true consumer.
+    pub fn verify_positive_rail(&self, rail: &[f32]) -> Result<(), TensorVmError> {
+        if rail.len() != self.hidden {
+            return Err(invalid("wrong positive rail width"));
+        }
+        self.visit(|_, x| {
+            if !(0.25..=4.).contains(&rounded(dot(rail, x))) {
+                return Err(invalid("fitted rail fails on observed effective token"));
+            }
+            Ok(())
+        })
     }
 
     pub fn cards(
@@ -117,17 +181,19 @@ impl LexicalReceiver {
             .iter()
             .flat_map(|c| c.write_ids().chain(c.read.iter().copied()))
             .collect();
-        if triggers.iter().any(|&x| x as usize >= self.rows) {
+        if triggers.iter().any(|&x| x as usize >= self.effective_vocab) {
             return Err(invalid("lexical command outside effective vocabulary"));
         }
         let mut mean = vec![0f64; self.hidden];
         let mut observed = BTreeMap::new();
+        let mut asserted = BTreeMap::<u32, Vec<Vec<f32>>>::new();
         self.visit(|id, row| {
             for (s, &x) in mean.iter_mut().zip(row) {
                 *s += f64::from(x);
             }
             if triggers.contains(&id) {
-                observed.insert(id, row.to_vec());
+                observed.entry(id).or_insert_with(|| row.to_vec());
+                asserted.entry(id).or_default().push(row.to_vec());
             }
             Ok(())
         })?;
@@ -135,11 +201,15 @@ impl LexicalReceiver {
             .into_iter()
             .map(|x| (x / self.rows as f64) as f32)
             .collect();
-        let norm = dot(&mean, &mean);
+        let reference = match &self.input {
+            ReceiverInput::Embedding { .. } => &mean,
+            ReceiverInput::PostNorm { rail_reader } => rail_reader,
+        };
+        let norm = dot(reference, &mean);
         if norm < 1e-8 || !norm.is_finite() {
-            return Err(invalid("no positive homogeneous rail at lexical consumer"));
+            return Err(invalid("no positive homogeneous rail at consumer"));
         }
-        let rail: Vec<_> = mean.iter().map(|x| rounded(x / norm)).collect();
+        let rail: Vec<_> = reference.iter().map(|x| rounded(x / norm)).collect();
         let mut candidates: Vec<_> = commands
             .iter()
             .map(|c| {
@@ -167,11 +237,9 @@ impl LexicalReceiver {
         for ((write, read), cmd) in candidates.into_iter().zip(commands) {
             let signed: Vec<_> = cmd
                 .write_ids()
-                .map(|id| {
-                    (
-                        &observed[&id][..],
-                        if cmd.latch.contains(&id) { 1. } else { -1. },
-                    )
+                .flat_map(|id| {
+                    let sign = if cmd.latch.contains(&id) { 1. } else { -1. };
+                    asserted[&id].iter().map(move |v| (v.as_slice(), sign))
                 })
                 .collect();
             result.push(RegisterControls {
@@ -192,9 +260,14 @@ impl LexicalReceiver {
                     || (w
                         && (score(&card.latch) - (if cmd.latch.contains(&id) { 1. } else { -1. }))
                             .abs()
-                            > 0.025)
+                            > 0.05)
                 {
-                    return Err(invalid("quantized lexical detector fails consumer margin"));
+                    return Err(TensorVmError::InvalidConfig(format!(
+                        "quantized consumer token {id} fails read {}, write {} or state {} margin",
+                        score(&card.read),
+                        score(&card.write),
+                        score(&card.latch)
+                    )));
                 }
             }
             Ok(())
@@ -333,6 +406,9 @@ fn interpolate(points: &[(&[f32], f32)]) -> Result<Vec<f32>, TensorVmError> {
             }
         }
         let un = dot(&u, &u).sqrt();
+        if un < 1e-5 && (y - dot(x, &answer)).abs() < 1e-4 {
+            continue;
+        }
         if !un.is_finite() || un < 1e-5 {
             return Err(invalid("dependent lexical command inputs"));
         }

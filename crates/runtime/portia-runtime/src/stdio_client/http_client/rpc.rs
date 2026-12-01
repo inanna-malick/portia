@@ -139,7 +139,7 @@ fn infer_cancel_target_for_request(
 }
 
 impl HttpWorkerSharedCore {
-    fn record_poison(&self, message: &str) -> WorkerFatalError {
+    pub(super) fn record_poison(&self, message: &str) -> WorkerFatalError {
         let reason = self.poisoned_reason.get_or_init(|| message.to_owned());
         self.heartbeat_cancel.cancel();
         WorkerFatalError::WorkerPoisoned {
@@ -214,6 +214,7 @@ impl HttpInklingWorkerClient {
         let base_timeout =
             effective_timeout_for_request(self.rpc_timeout, self.rpc_timeout_explicit, req);
         let episode_deadline = self.episode_deadline;
+        let release = self.provenance.bank_release.as_ref().map_or("unreleased", |r| r.replay_sha256.as_str()).to_owned();
         let cancel_tok = self.cancel_token.clone();
         let cancel_target = infer_cancel_target_for_request(kv_slot, req);
 
@@ -242,6 +243,7 @@ impl HttpInklingWorkerClient {
                 let c = client.clone();
                 let tok = cancel_tok.clone();
                 let core = &core;
+                let release = &release;
                 async move {
                     (|| {
                         let c_inner = c.clone();
@@ -261,6 +263,7 @@ impl HttpInklingWorkerClient {
                             let resp = c_inner
                                 .post(&u_inner)
                                 .header("Content-Type", "application/json")
+                                .header("X-Portia-Bank-Release", release.as_str())
                                 .header("Idempotency-Key", &rid_inner)
                                 .header("X-Portia-Request-Id", &rid_inner)
                                 .timeout(attempt_to)

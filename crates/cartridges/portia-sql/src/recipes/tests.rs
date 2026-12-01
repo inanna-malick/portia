@@ -66,8 +66,8 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
     // Shared epistemic core invariants hold across all 4 model tiers:
     for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
         assert_eq!(
-            p.causal_stage_count, 2,
-            "expected 2 causal capture stages (aux >> target)"
+            p.causal_stage_count, 3,
+            "reader followed by two measured actuator sites"
         );
         assert_eq!(p.ribbon_bridge.wires.len(), 14);
         assert_eq!(
@@ -182,10 +182,10 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
         legacy["domain_spec"]["orient_router"]["min_guard_margin"] = 0.into();
         assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(legacy).is_err());
         let cap_plan = decoded.circuit.capture_plan().unwrap();
-        assert_eq!(cap_plan.causal_depth, 2);
-        assert!(cap_plan.stages.len() >= cap_plan.causal_depth);
-        assert_eq!(cap_plan.epistemic_buses.len(), 1);
-        assert_eq!(cap_plan.epistemic_buses[0].reader_count, 1);
+        assert_eq!(cap_plan.causal_depth, 3);
+        assert!(cap_plan.requires_binding);
+        assert!(cap_plan.candidates.iter().any(|leaf| leaf.rule.contains("read_full_select_schema_epistemic_bus")));
+        assert_eq!(cap_plan.candidates.iter().filter(|leaf| leaf.rule.contains("/turn_")).count(),2);
         assert!(p_2b.deltanet_observation.as_ref().unwrap().enabled);
         assert!(p_2b.relational_epistemic_bridge.as_ref().unwrap().full_select_span_from_pos0);
         assert!(
@@ -218,7 +218,7 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
     let raw: serde_json::Value = serde_json::from_str(&json).expect("parse raw JSON");
     assert!(
         raw.get("circuit").is_none(),
-        "dense `unit_axis` Circuit tree must be omitted from JSON wire"
+        "derived SQL circuit must be omitted from JSON wire"
     );
     let disp_obj = raw["domain_spec"]["gqa_habit_unblend"]["rules_by_disposition"]
         .as_object()
@@ -229,7 +229,7 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
     let roundtrip: LoweredSqlCircuitPlan =
         serde_json::from_str(&json).expect("reconstruct LoweredSqlCircuitPlan");
     assert_eq!(roundtrip, plan);
-    assert_eq!(roundtrip.circuit.capture_plan().unwrap().causal_depth, 2);
+    assert_eq!(roundtrip.circuit.capture_plan().unwrap().causal_depth, 3);
 }
 
 #[test]
@@ -409,8 +409,7 @@ fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligatio
     let dir=tempfile::tempdir().unwrap();
     let path=dir.path().join("uncaptured.json");
     std::fs::write(&path,serde_json::to_vec(&serde_json::json!({"lowered_circuit_plan":sql})).unwrap()).unwrap();
-    let err = read_sql_capture(&path).unwrap_err();
-    assert!(format!("{err:#}").contains("missing measured margin-assist obligation"));
+    read_sql_capture(&path).expect("a raw Rapid capture may lack motor profiles");
     use portia_compiler::cartridge_compile::{compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy};
     let manifest = dir.path().join("manifest.json");
     let err = compile_cartridge_with_plan_validator(&path, CompileSessionMutability::ReadWrite,
@@ -460,5 +459,29 @@ fn result_fork_uses_the_first_divergent_native_token_and_its_byte_interval() {
         let result=shared_payload_span_diode_plan(&tokens).result_array_open_diode.unwrap();
         assert_eq!(result.fork_token_offset,expected_offset);
         assert_eq!(result.promote_token_id.get(),tokenizer.encode("RETURN rows\n",false).unwrap().get_ids()[expected_offset]);
+    }
+}
+
+#[test]
+fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
+    use portia_compiler::ir::OrganRole;
+    let post = test_plan(Some("Qwen/Qwen3.5-0.8B"), 8, Some(3), 7, None).unwrap();
+    let base = test_plan(Some("Qwen/Qwen3.5-0.8B-Base"), 8, Some(3), 7, None).unwrap();
+    for (plan, post_think) in [(&post, true), (&base, false)] {
+        let routing = plan.lowered().bank_routing.as_ref().unwrap();
+        assert_eq!(routing.steered_banks.contains(&CartridgeBank::ThinkingStance), post_think);
+        let stance = plan.stance.as_ref().unwrap();
+        let card = stance.clipboard.as_ref().unwrap();
+        assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));
+        assert_eq!(card.slots.len(),2);
+        let probes=plan.circuit.placement_measurement_requests(stance.sensor_band.topology,256,None).unwrap();
+        let sensors:Vec<_>=probes.probes.iter().filter(|probe|probe.role==OrganRole::Readability).collect();
+        let motors:Vec<_>=probes.probes.iter().filter(|probe|probe.role==OrganRole::ActuatorTransmission).collect();
+        assert!(sensors.iter().any(|p|p.rule.ends_with("read_only_latch")));
+        assert!(sensors.iter().any(|p|p.rule.ends_with("fk_restrict_read")));
+        assert!(sensors.iter().any(|p|p.rule.ends_with("assistant_payload_close")));
+        assert!(motors.iter().any(|p|p.rule.ends_with("turn_1") && !p.predecessor_groups.is_empty()));
+        assert_eq!(motors.iter().any(|p|p.rule.contains("emit_think_close")),post_think);
+        assert_eq!(sensors.iter().any(|p|p.rule.contains("recognize_completed_thought")),post_think);
     }
 }

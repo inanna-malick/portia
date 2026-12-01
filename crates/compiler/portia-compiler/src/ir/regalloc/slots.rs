@@ -77,18 +77,15 @@ impl LayerSlotBook {
     }
 }
 
-fn compose_scoped_base(w: &PendingWire) -> (String, bool) {
+fn scoped_label(w: &PendingWire, leaf_index: usize) -> String {
     let mut prefix = String::new();
-    for seg in w.scope_segments_rev.iter().rev() {
-        prefix.push_str(seg);
+    for segment in w.scope_segments_rev.iter().rev() {
+        prefix.push_str(segment);
         prefix.push('/');
     }
     match &w.wire.leaf_name {
-        Some(name) => (format!("{prefix}{name}"), true),
-        None => (
-            format!("{prefix}{}@L{}", w.wire.trigger(), w.host_layer),
-            false,
-        ),
+        Some(name) => format!("{prefix}{name}"),
+        None => format!("{prefix}#{leaf_index}"),
     }
 }
 
@@ -137,34 +134,15 @@ pub(super) fn finalize_register_plan(
     widened_slot_capacity: usize,
     kv_group_sizes_by_gqa: Option<&BTreeMap<usize, usize>>,
 ) -> Result<RegisterAllocationPlan, V2CompilerError> {
-    let mut auto_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for w in &summary.wires {
-        let (base, is_explicit) = compose_scoped_base(w);
-        if !is_explicit {
-            *auto_counts.entry(base).or_insert(0) += 1;
-        }
-    }
-
-    let mut auto_seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut global_labels = BTreeSet::new();
     let mut uid_meta: BTreeMap<usize, (String, MountPolicy, TriggerHandle, LayerIndex)> =
         BTreeMap::new();
     let mut labels_and_spans = Vec::with_capacity(summary.wires.len());
 
-    for w in &summary.wires {
+    for (leaf_index, w) in summary.wires.iter().enumerate() {
         let layer_idx = w.host_layer;
         let span = w.span.clone().unwrap_or_default();
-        let (base, is_explicit) = compose_scoped_base(w);
-        let label = if is_explicit {
-            base
-        } else if auto_counts.get(&base).copied().unwrap_or(0) > 1 {
-            let k = auto_seen.entry(base.clone()).or_insert(0);
-            let lbl = format!("{base}#{k}");
-            *k += 1;
-            lbl
-        } else {
-            base
-        };
+        let label = scoped_label(w, leaf_index);
         if !global_labels.insert(label.clone()) {
             return Err(V2CompilerError::DuplicateRuleName { rule: label });
         }
