@@ -354,6 +354,26 @@ class CompilerSeams(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'conflicts'):
                 _verify_preloaded_bundle_provenance(capture, dict(meta, activations_safetensors_sha256=other), tensors)
 
+    def test_explicit_plan_reconciles_logical_sidecar_witness_in_capture_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            capture, explicit = directory / 'capture.json', directory / 'selected.json'
+            binding = dict(sidecar_rel_path='acts.st', raw_safetensors_sha256='1' * 64, logical_capture_sha256='2' * 64)
+            different = dict(binding, sidecar_rel_path='calibration/other.st', logical_capture_sha256='3' * 64)
+            original = as_sql_plan({}, sidecar_bindings=[different, binding])
+            meta = dict(lowered_circuit_plan=original, activations_safetensors='acts.st', _opened_sidecar_bytes_sha256='1' * 64)
+            selected = dict(original, sidecar_bindings=[dict(binding, sidecar_rel_path='./acts.st')])
+            explicit.write_text(json.dumps(selected))
+            self.assertEqual(resolve_lowered_circuit_plan(capture, meta, explicit), selected)
+            selected['sidecar_bindings'][0]['logical_capture_sha256'] = '4' * 64
+            explicit.write_text(json.dumps(selected))
+            with self.assertRaisesRegex(ValueError, 'logical sidecar SHA-256 conflicts'):
+                resolve_lowered_circuit_plan(capture, meta, explicit)
+            del selected['sidecar_bindings'][0]['logical_capture_sha256']
+            explicit.write_text(json.dumps(selected))
+            with self.assertRaisesRegex(ValueError, 'logical_capture_sha256'):
+                resolve_lowered_circuit_plan(capture, {}, explicit)
+
     def test_path_aware_capture_readers_agree_on_second_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'

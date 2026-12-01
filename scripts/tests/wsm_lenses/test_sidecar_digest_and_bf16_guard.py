@@ -7,10 +7,11 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
-from types import SimpleNamespace
 
 from safetensors.torch import save_file
 import torch
@@ -343,7 +344,10 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
             meta = {"lowered_circuit_plan": v2_plan}
             cpath.write_text(json.dumps(meta), encoding="utf-8")
             resolved = resolve_lowered_circuit_plan(cpath, meta)
-            self.assertEqual(resolved["schema_version"], "portia-circuit-plan-v2")
+            self.assertEqual(resolved, v2_plan)
+            with patch("mech_interp.fisher_compiler.try_resolve_portia_cli_binary", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "fresh SQL recipe requires"):
+                    resolve_lowered_circuit_plan(cpath, meta, prefer_fresh_rust_plan=True)
 
         tensors = {
             "sibling_pairs.post_pos_mean.18": torch.tensor([[3.0, 1.0], [1.0, 5.0]], dtype=torch.float32),

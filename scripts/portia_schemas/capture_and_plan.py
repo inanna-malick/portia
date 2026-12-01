@@ -87,6 +87,14 @@ def sql_recipe(data: object) -> dict:
     for obsolete in ("legacy_sql_plan", "schema_version", "circuit", "activations_safetensors_sha256", "sidecar_bytes_sha256", "sidecar_bindings"):
         if obsolete in domain.obj():
             domain.get(obsolete).fail("expected the canonical SQL recipe body")
+    for receipt in root.get("sidecar_bindings", []).items():
+        if not receipt.get("sidecar_rel_path").text().strip():
+            receipt.fail("expected a nonempty sidecar path")
+        for name in ("raw_safetensors_sha256", "logical_capture_sha256"):
+            field = receipt.get(name)
+            digest = field.text()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                field.fail("expected a canonical SHA-256 digest")
     return domain.obj()
 
 
@@ -103,10 +111,10 @@ def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
         target = base_dir / name
     if target is not None:
         target = target.resolve()
-    fields = []
+    fields = {'raw': [], 'logical': []}
     inferred_target = None
     for node in nodes:
-        fields.extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
+        fields['raw'].extend(node.get(key, None) for key in ("sidecar_bytes_sha256", "activations_safetensors_sha256"))
         bindings = node.get("sidecar_bindings", [])
         matched = False
         for receipt in bindings.items():
@@ -124,24 +132,26 @@ def resolved_sidecar_sha256(data: object, *, opened_sidecar: Path | None = None,
             raw = receipt.get("raw_safetensors_sha256")
             if not raw.text().strip():
                 raw.fail("missing raw sidecar SHA-256")
-            fields.append(raw)
+            fields['raw'].append(raw)
+            fields['logical'].append(receipt.get('logical_capture_sha256', None))
             matched = True
         if bindings.value and not matched:
             bindings.fail(f"no receipt matches activation sidecar {target}")
-    previous = None
-    witness_path = None
-    for field in fields:
-        if field.value is None:
-            continue
-        digest = field.text().strip().lower()
-        if not digest:
-            continue
-        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            field.fail("expected a 64-digit hexadecimal raw sidecar SHA-256")
-        if previous is not None and previous != digest:
-            field.fail(f"raw sidecar SHA-256 conflicts with {witness_path}")
-        previous, witness_path = digest, field.path
-    return previous
+    resolved = {}
+    for kind, witnesses in fields.items():
+        witness_path = None
+        for field in witnesses:
+            if field.value is None:
+                continue
+            digest = field.text().strip().lower()
+            if not digest:
+                continue
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                field.fail(f"expected a 64-digit hexadecimal {kind} sidecar SHA-256")
+            if kind in resolved and resolved[kind] != digest:
+                field.fail(f"{kind} sidecar SHA-256 conflicts with {witness_path}")
+            resolved[kind], witness_path = digest, field.path
+    return resolved.get('raw')
 
 
 @dataclass(frozen=True)

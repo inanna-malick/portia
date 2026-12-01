@@ -41,6 +41,15 @@ def _try_peek_sql_circuit_plan(plan: object) -> dict:
     return {} if plan is None else sql_recipe(plan)
 
 
+def verify_sql_plan_selection(selected, recorded, opened_sha, *, opened_sidecar, base_dir):
+    if recorded is not None and selected["topology"] != recorded["topology"]:
+        raise ValueError("selected SQL plan checkpoint topology differs from the captured plan")
+    witnesses = {"lowered_circuit_plan": selected, "sidecar_bindings": (recorded or {}).get("sidecar_bindings", [])}
+    expected = resolved_sidecar_sha256(witnesses, opened_sidecar=opened_sidecar, base_dir=base_dir)
+    if opened_sha is not None and expected is not None and expected != opened_sha:
+        raise ValueError("selected SQL plan sidecar SHA-256 differs from the opened capture")
+
+
 def resolve_lowered_circuit_plan(
     capture_json_path: Path,
     meta: Dict[str, Any],
@@ -55,21 +64,16 @@ def resolve_lowered_circuit_plan(
     if circuit_plan_path is not None:
         plan = read_json_object(circuit_plan_path)
         sql_recipe(plan)
-        if recorded is not None and plan["topology"] != recorded["topology"]:
-            raise ValueError("selected SQL plan checkpoint topology differs from the captured plan")
-        opened_sha = meta.get("_opened_sidecar_bytes_sha256")
-        if opened_sha:
-            expected = resolved_sidecar_sha256(plan, opened_sidecar=capture_sidecar_path(capture_json_path, meta),
-                                               base_dir=capture_json_path.parent)
-            if expected is not None and expected != opened_sha:
-                raise ValueError("selected SQL plan sidecar SHA-256 differs from the opened capture")
+        verify_sql_plan_selection(plan, recorded, meta.get("_opened_sidecar_bytes_sha256"),
+                                  opened_sidecar=capture_sidecar_path(capture_json_path, meta),
+                                  base_dir=capture_json_path.parent)
         return plan
     if recorded is not None and not prefer_fresh_rust_plan:
         return recorded
     cli_bin = _pkg.try_resolve_portia_cli_binary()
     if cli_bin is None:
-        if recorded is not None:
-            return recorded
+        if prefer_fresh_rust_plan:
+            raise RuntimeError(f"{capture_json_path}: fresh SQL recipe requires a portia-cli emitter")
         raise RuntimeError(f"{capture_json_path}: missing lowered plan; supply circuit_plan_path or portia-cli")
     with _pkg.tempfile.TemporaryDirectory() as tmp:
         plan_out = Path(tmp) / "plan.json"
@@ -82,8 +86,9 @@ def resolve_lowered_circuit_plan(
                             stdout=_pkg.subprocess.DEVNULL)
         emitted = read_json_object(plan_out)
     sql_recipe(emitted)
-    if recorded is not None and emitted["topology"] != recorded["topology"]:
-        raise ValueError("fresh Rust plan checkpoint topology differs from the captured plan")
+    verify_sql_plan_selection(emitted, recorded, meta.get("_opened_sidecar_bytes_sha256"),
+                              opened_sidecar=capture_sidecar_path(capture_json_path, meta),
+                              base_dir=capture_json_path.parent)
     return emitted
 
 

@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from mech_interp import CartridgeBankMounter
 from mech_interp.fisher_compiler import _unwrap_sql_circuit_plan, verify_deployed_bf16_bank_guard
+from mech_interp.fisher_compiler.capture import verify_sql_plan_selection
 from mech_interp.fisher_compiler.router import project_auxiliary_rows
 from mech_interp.workbench.payload import compute_payload_and_plan_cursor_silence
 from portia_schemas._json import read_json_object
@@ -75,8 +76,8 @@ def freeze_plan(source, capture, meta, path):
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
             raw = read_json_object(emitted)
         fresh = _unwrap_sql_circuit_plan(raw, **sidecar)
-        if raw["topology"] != embedded["topology"]:
-            raise ValueError("fresh Rust plan checkpoint topology differs from harvest")
+        verify_sql_plan_selection(raw, embedded, meta.get("_opened_sidecar_bytes_sha256"),
+                                  opened_sidecar=Path(opened) if opened else None, base_dir=Path(capture).parent)
         for key in ('scale_tier', 'd_model', 'target_layer', 'aux_layer'):
             expected, actual = original.get(key), fresh.get(key)
             if (key != 'aux_layer' and expected is None) or type(actual) is not type(expected) or actual != expected:
