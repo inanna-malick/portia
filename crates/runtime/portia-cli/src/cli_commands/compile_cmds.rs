@@ -182,7 +182,7 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
                 else { portia_sql::recipes::CaptureRecipeSelection::Recorded })?,
             portia_sql::recipes::SqlPlanSource::Model(model) => {
                 let (plan, path) = plan_for_model(model, tokenizer.as_deref())?;
-                (plan, portia_sql::recipes::SqlPlanTokenizer::Checkpoint(path))
+                (plan, portia_sql::recipes::SqlPlanTokenizer::checkpoint(path))
             }
         };
         if let Some(explicit) = tokenizer.as_deref().filter(|path| *path != checkpoint_tokenizer.path()) {
