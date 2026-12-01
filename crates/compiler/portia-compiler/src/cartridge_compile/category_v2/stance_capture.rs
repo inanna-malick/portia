@@ -93,6 +93,8 @@ impl StanceCollector {
         })
     }
 
+    pub fn scaffold(&self) -> &str { &self.spec.scaffold }
+
     pub fn habit(&self) -> CognitiveHabit {
         self.spec.habit
     }
