@@ -386,6 +386,7 @@ class TestDarkAtlasScope(unittest.TestCase):
                 {
                     "episode_index": 0,
                     "tree_id": "eval_atlas_test_000",
+                    "wire_style": "pre_think_with_plan",
                     "nodes": [
                         {
                             "node_id": 0,

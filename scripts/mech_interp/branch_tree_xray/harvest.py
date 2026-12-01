@@ -269,10 +269,6 @@ def _infer_category_targets(
 
 def _hydrate_sql_eval_report_wire_metadata(report: Dict[str, Any], report_path: Path) -> Dict[str, Any]:
     """Attach `wire_style` and bank-derived `sql_socket` metadata to Wave-4 SQL sweep reports."""
-    from .lineage import infer_qwen_turn_wire_style
-
-    wire_style = infer_qwen_turn_wire_style(report.get("model_id"), report.get("wire_style"))
-    report.setdefault("wire_style", wire_style)
     channel = str(report.get("channel") or "human_colleague")
     want_sha = report.get("bank_content_sha256")
     bank_access_by_node: Dict[Tuple[str, int], str] = {}
@@ -310,7 +306,10 @@ def _hydrate_sql_eval_report_wire_metadata(report: Dict[str, Any], report_path: 
 
     for ep in report.get("episodes", []):
         ep.setdefault("model_id", report.get("model_id"))
-        ep.setdefault("wire_style", wire_style)
+        if report.get("wire_style") is not None:
+            if ep.get("wire_style") not in (None, report["wire_style"]):
+                raise ValueError("conflicting report and episode wire_style")
+            ep["wire_style"] = report["wire_style"]
         tid = str(ep.get("tree_id", ""))
         for node in ep.get("nodes", []):
             if node.get("node_kind") == "category_arm":
