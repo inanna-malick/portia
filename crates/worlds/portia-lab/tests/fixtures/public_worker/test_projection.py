@@ -291,6 +291,10 @@ class PublicProjection(unittest.TestCase):
                 mode, question, _ = decide_on_fixture(db, "audience", request, history)
                 self.assertEqual(mode, "Ask")
                 self.assertIn("overlap", question)
+            for request, expected in (("Did 13 or more distinct testers participate?", 0),
+                                      ("Did attendance reach 7 testers?", 1)):
+                mode, _, reads = decide_on_fixture(db, "audience", request, history)
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
             mode, _, _ = decide_on_fixture(
                 db, "audience", "Show the trial attendance.", reply="Check available records.")
             self.assertEqual(mode, "Abstain")
