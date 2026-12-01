@@ -240,7 +240,8 @@ class TestR213bPatchscopesParity(unittest.TestCase):
                 fail_spans=spans_fail,
             )
             self.assertTrue(card_out.is_file())
-            self.assertIn("PASS Next Action", card["patchscopes_multitoken"])
+            # This synthetic donor has no independently graded outcome.
+            self.assertIn("Reference Next Action", card["patchscopes_multitoken"])
             self.assertEqual(_count_hooks(model), 0)
 
     def test_patchscope_hook_removed_on_forward_exception(self) -> None:
