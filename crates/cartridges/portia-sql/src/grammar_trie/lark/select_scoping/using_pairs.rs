@@ -94,8 +94,29 @@ pub(super) fn emit_subquery_join_clause(
     let sub = format!("{prefix}subq_");
     let constraint = format!("{prefix}join_constraint");
     let _ = writeln!(out, "{sub}jhop: join_operator table_or_subquery {constraint}\n{sub}jhop_opt1: ( {sub}jhop )?\n{sub}jhop_opt2: ( {sub}jhop {sub}jhop_opt1 )?");
-    let mut branches = vec![format!("table_or_subquery ( {sub}jhop {sub}jhop_opt2 )?")];
-    if let Some(shared) = typed_shared {
+    let mut branches = if (2..=u64::BITS as usize).contains(&rel_specs.len()) {
+        use super::analytical::joins::{Chain, RequiredAlias, Sources};
+        let bare = Sources { bare: true, other: None };
+        let named = format!("{sub}bare_joined");
+        Chain { first: bare, later: bare, alias: RequiredAlias::None, constraint: &constraint, cross: false, max: 3 }
+            .emit(out, &named, rel_specs);
+        vec!["table_or_subquery".to_owned(), named]
+    } else if rel_specs.len() == 1 {
+        vec!["table_or_subquery".to_owned()]
+    } else {
+        vec![format!("table_or_subquery ( {sub}jhop {sub}jhop_opt2 )?")]
+    };
+    if let Some(shared) = typed_shared.filter(|_| (2..=u64::BITS as usize).contains(&rel_specs.len())) {
+        use super::analytical::joins::{Chain, RequiredAlias, Sources};
+        let bare = Sources { bare: true, other: None };
+        let count = if shared.cols.len() == 1 { (rel_specs.len() - 1).min(3) } else { 1 };
+        for prefix_len in 1..=count {
+            let name = format!("{sub}shared_{prefix_len}");
+            Chain { first: bare, later: bare, alias: RequiredAlias::None, constraint: &constraint, cross: false, max: 3 }
+                .emit_with_prefix(out, &name, rel_specs, prefix_len, &shared.using_clause);
+            branches.push(name);
+        }
+    } else if let Some(shared) = typed_shared {
         let _ = writeln!(
             out,
             "{sub}all_uhop\t: join_operator table_or_subquery {}",
@@ -483,6 +504,12 @@ pub(super) fn emit_shared_using_pair_rules(
                 }
                 let _ = writeln!(out, "join_using_all_clause\t: {}", all_b.join(" | "));
             }
+        } else if rel_specs.len() <= u64::BITS as usize {
+            use super::analytical::joins::{Chain, RequiredAlias, Sources};
+            let base = Sources { bare: true, other: analytical_aliases.then_some("anal_aliased_rel") };
+            let max = if shared.cols.len() == 1 { 3 } else { 1 };
+            Chain { first: base, later: base, alias: RequiredAlias::None, constraint: u_sh, cross: false, max }
+                .emit(out, "join_using_all_clause", rel_specs);
         } else if shared.cols.len() == 1 {
             let _ = writeln!(
                 out,

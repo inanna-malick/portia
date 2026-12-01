@@ -431,6 +431,52 @@ fn analytical_join_hops_are_bounded_per_select_scope() {
 }
 
 #[test]
+fn material_join_sources_reject_repeated_physical_names() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier::*};
+
+    let schemas = ["t", "u"].map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]));
+    for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
+        let spec = specialize_portable_lark_for_schemas_with_tier(
+            &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+        );
+        let verifier = build_sql_verifier(spec);
+        let mut cases = vec![
+            ("SELECT * FROM t JOIN t ON 1=1;", false),
+            (r#"SELECT * FROM "T" JOIN t ON 1=1;"#, false),
+            ("SELECT id FROM t JOIN t USING (id);", false),
+            ("SELECT id FROM t JOIN u USING (id);", true),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN t ON 1=1);", false),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN t USING (id));", false),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN u USING (id));", true),
+            ("SELECT COUNT(*) FROM t JOIN u ON 1=1 JOIN t ON 1=1;", false),
+            ("SELECT * FROM t JOIN u ON 1=1;", true),
+        ];
+        if tier == AnalyticalWithCteAndAliases {
+            cases.extend([
+                ("SELECT a.id FROM t a JOIN t b ON a.id=b.id;", true),
+                ("SELECT a.id FROM u AS a JOIN t ON 1=1 JOIN t ON 1=1;", false),
+                ("SELECT a.id FROM u AS a JOIN t ON 1=1 JOIN t AS x ON 1=1;", true),
+                ("WITH q(k) AS (SELECT COUNT(*) FROM t JOIN t ON 1=1) SELECT q.k FROM q;", false),
+                ("WITH q(k) AS (SELECT COUNT(*) FROM t JOIN u ON 1=1 JOIN t ON 1=1) SELECT q.k FROM q;", false),
+                ("WITH q(k) AS (SELECT COUNT(*) FROM t JOIN t AS a ON 1=1) SELECT q.k FROM q;", true),
+                ("WITH t AS (SELECT id FROM u) SELECT t.id FROM t;", true),
+                ("WITH t AS (SELECT id FROM u) SELECT * FROM t JOIN u ON 1=1;", true),
+            ]);
+        }
+        for (sql, valid) in cases {
+            let bound = crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas));
+            if valid {
+                assert!(bound.is_ok(), "{sql}: {bound:?}");
+            } else {
+                assert!(bound.unwrap_err().to_string().contains("Duplicate correlation name"), "{sql}");
+            }
+            let verdict = verifier.verify_string_greedy(sql).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
+            assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
 fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     let schemas = vec![
         TableSchema::new(

@@ -61,6 +61,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
 
     let bounded = scoped_read && (2..=super::MAX_SCOPED_QUALIFIER_RELATIONS).contains(&rel_specs.len());
     let allow_unqualified_unique = !unique_columns.is_empty();
+    let sources = bounded.then(|| physical::Sources::build(rel_specs, discovered_pairs, all_schemas_using, dialect));
 
     let cross_sets = partition_columns_by_homonym(
         dedup_schemas.iter().flat_map(|sc| sc.columns.iter()),
@@ -384,7 +385,15 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 }
             }
         } else {
-            join_clause_branches.push("table_or_subquery jn_hop_1to3".to_string());
+            if sources.is_none() && rel_specs.len() <= u64::BITS as usize {
+                use super::analytical::joins::{Chain, RequiredAlias, Sources};
+                let bare = Sources { bare: true, other: None };
+                Chain { first: bare, later: bare, alias: RequiredAlias::None, constraint: "jn_join_constraint", cross: false, max: 3 }
+                    .emit(out, "jn_bare_source", rel_specs);
+                join_clause_branches.push("jn_bare_source".to_owned());
+            } else {
+                join_clause_branches.push("table_or_subquery jn_hop_1to3".to_owned());
+            }
             if let Some(shared) = typed_shared {
                 if shared.cols.len() == 1 {
                     join_clause_branches.push(
@@ -445,6 +454,12 @@ pub(super) fn emit_homonym_qualified_join_rules(
         _ => "K_ON jn_sc_expr".to_string(),
     };
 
+    // The small-catalog source witness already records each legal unaliased
+    // ON/USING hop, including the closed self-FK aliases. Share its source
+    // with unqualified projections so their broader head cannot evade it.
+    if let Some(physical) = sources.as_ref().filter(|_| !require_unread_in_join) {
+        join_clause_branches = physical.joined_sources(rel_specs);
+    }
     let _ = writeln!(
         out,
         concat!(
@@ -476,8 +491,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     if !separate_join {
         return;
     }
-    if bounded {
-        let sources = physical::Sources::build(rel_specs, discovered_pairs, all_schemas_using, dialect);
+    if let Some(sources) = sources {
         sources.emit_reads(out, terminal_defs, dedup_schemas, rel_specs, dialect, analytical_aliases);
     }
     let using_groups = emit_shared_using_pair_rules(
