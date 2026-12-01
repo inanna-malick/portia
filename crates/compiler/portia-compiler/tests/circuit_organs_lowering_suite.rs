@@ -43,6 +43,7 @@ fn basis_vec(d: usize, idx: usize, val: f64) -> Vec<f64> {
 
 fn stage_replay(
     stage: &portia_compiler::ir::CaptureStageSpec,
+    allocation: &portia_compiler::ir::regalloc::RegisterAllocationPlan,
     manifest: Option<&WireCartridgeManifestJson>,
     registry: &mut CaptureRegistry,
     tokens: &[(CartridgeBank, u32)],
@@ -68,7 +69,7 @@ fn stage_replay(
     StageReplay {
         executable_sha256: manifest.map(|p| p.physical_executable_sha256().unwrap()),
         histories: stage
-            .input_shapes(registry)
+            .input_shapes(registry, allocation)
             .unwrap()
             .into_iter()
             .map(|(input, n)| InputHistories {
@@ -777,7 +778,7 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
         } else {
             r_acc.bind_locus_slice(l2, LayerIndex::new(22), mk(122, &[LayerIndex::new(10)]));
         }
-        Ok(stage_replay(stage,partial,r_acc,&[(CartridgeBank::Base,1)]))
+        Ok(stage_replay(stage,request.allocation,partial,r_acc,&[(CartridgeBank::Base,1)]))
     })
     .unwrap();
     assert_eq!(observed_stages, vec![(0, LayerIndex::new(10), false), (1, LayerIndex::new(22), true)]);
@@ -1243,7 +1244,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
                         ),
                     );
                 }
-                let mut receipt = stage_replay(stage, manifest, registry, &[(bank, 11)]);
+                let mut receipt = stage_replay(stage, request.allocation, manifest, registry, &[(bank, 11)]);
                 if forge && pass == StagePass::Deployed {
                     receipt.executable_sha256 = Some("0".repeat(64));
                 }
@@ -1468,7 +1469,7 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
                 (true, 3, StagePass::Deployed) => vec![(pre, 9), (route, 2)], // mismatched paired history
                 _ => vec![(pre, 1), (route, 2)],
             };
-            Ok(stage_replay(stage, manifest, r, &tape))
+            Ok(stage_replay(stage, request.allocation, manifest, r, &tape))
         })
     };
     let out = run(0).unwrap();

@@ -1,0 +1,287 @@
+//! Native receiver operands in an allocated clipboard. The role determines the physical HF hook.
+use portia_arch::ir_id::{ClipboardSlotId, LocusId};
+use portia_arch::wire::{PinIntentSpec, PinReadout, PulseDriver};
+use portia_core::LayerIndex;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinCapturePort {
+    SpanClose,
+    Latch(ClipboardSlotId),
+    Discharge(ClipboardSlotId),
+    Read(ClipboardSlotId),
+    Readout(ClipboardSlotId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinReceiver {
+    pub group: usize,
+    pub port: PinCapturePort,
+    pub locus: LocusId,
+    pub layer: LayerIndex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinCaptureHook {
+    RecurrentInputAfterLayerNorm,
+    ResidualAfterAttention,
+}
+
+impl PinReceiver {
+    pub fn hook(self) -> PinCaptureHook {
+        match self.port {
+            PinCapturePort::Readout(_) => PinCaptureHook::ResidualAfterAttention,
+            PinCapturePort::SpanClose
+            | PinCapturePort::Latch(_)
+            | PinCapturePort::Discharge(_)
+            | PinCapturePort::Read(_) => PinCaptureHook::RecurrentInputAfterLayerNorm,
+        }
+    }
+    pub(super) fn declarations(group: usize, pin: &PinIntentSpec) -> Vec<Self> {
+        let at = |port, locus| Self {
+            group,
+            port,
+            locus,
+            layer: pin.layer,
+        };
+        let semantic = |port, driver: &PulseDriver| match driver {
+            PulseDriver::SemanticTwinDiode { locus } => Some(at(port, *locus)),
+            PulseDriver::Layer0Lexical { .. } => None,
+        };
+        let mut out: Vec<Self> = semantic(PinCapturePort::SpanClose, &pin.span_close)
+            .into_iter()
+            .collect();
+        for s in &pin.slots {
+            out.extend(semantic(PinCapturePort::Latch(s.id), &s.latch));
+            out.extend(semantic(PinCapturePort::Discharge(s.id), &s.discharge));
+            out.extend(semantic(PinCapturePort::Read(s.id), &s.read));
+            if let PinReadout::CapturedLocus { locus } = &s.readout {
+                out.push(at(PinCapturePort::Readout(s.id), *locus));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadwindGuard {
+    Failed,
+    Passed,
+    Background,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use crate::ir::{regalloc::allocate_neural_registers, IrDocument, Locus, Organ};
+    use crate::lowering::{
+        ArchivedStage, ArchivedStagePass, CaptureBankSpan, CaptureHistory, CaptureRegistry,
+        InputHistories, ReceiverInput, RuleCaptureData, StageEvidenceArchive, StageReplay,
+    };
+    use crate::numerics::StateMatrix;
+    use crate::solvers::mlp::headwind::{HeadwindEvidence, HeadwindWorldRow};
+    use portia_arch::wire::{PinIntentSlot, RailInitPolicy};
+    use portia_core::CartridgeBank;
+
+    fn matrix(value: f64) -> StateMatrix {
+        StateMatrix::from_rows("native fixture", &[vec![value, -value]]).unwrap()
+    }
+
+    #[test]
+    fn actual_semantic_ports_keep_slot_identity_and_use_distinct_native_hooks() {
+        let declaration = Locus::new();
+        let sensor = Locus::new();
+        let readout = Locus::new();
+        let lexical = |id| PulseDriver::Layer0Lexical {
+            tokens: [(format!("p{id}"), id)].into(),
+        };
+        let slot = |a| PinIntentSlot {
+            id: ClipboardSlotId::new_local(),
+            latch: PulseDriver::SemanticTwinDiode { locus: sensor.id() },
+            discharge: lexical(a),
+            read: lexical(a + 1),
+            readout: PinReadout::CapturedLocus {
+                locus: readout.id(),
+            },
+        };
+        let pin = PinIntentSpec {
+            layer: 2.into(),
+            rail_init: RailInitPolicy::Token0SwiGlu,
+            span_close: PulseDriver::SemanticTwinDiode {
+                locus: Locus::new().id(),
+            },
+            slots: vec![slot(1), slot(3)],
+        };
+        let program = declaration
+            .drives(Organ::PinIntent {
+                clipboard: pin.clone(),
+            })
+            .named("clipboard");
+        let allocation = allocate_neural_registers(&program, 16).unwrap();
+        let stage = program.capture_plan().unwrap().stages.remove(0);
+        let receivers: Vec<_> = stage
+            .receiver_inputs(&allocation)
+            .into_iter()
+            .filter_map(|k| match k {
+                ReceiverInput::Pin(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(receivers.len(), 5);
+        assert_eq!(receivers[0].port, PinCapturePort::SpanClose);
+        assert_eq!(receivers[1].port, PinCapturePort::Latch(pin.slots[0].id));
+        assert_eq!(receivers[3].port, PinCapturePort::Latch(pin.slots[1].id));
+        assert_eq!(receivers[1].locus, sensor.id());
+        assert_eq!(receivers[2].locus, readout.id());
+        assert_eq!(
+            receivers[1].hook(),
+            PinCaptureHook::RecurrentInputAfterLayerNorm
+        );
+        assert_eq!(receivers[2].hook(), PinCaptureHook::ResidualAfterAttention);
+        let mut registry = CaptureRegistry::new();
+        registry.bind_pin_receiver(receivers[1], matrix(3.));
+        assert!(registry.pin_receiver(receivers[3]).is_err());
+        assert!(registry.pin_receiver(receivers[2]).is_err());
+        let mut document = IrDocument::new();
+        let json = document.serialize_circuit_json(&program).unwrap();
+        let other = IrDocument::new().deserialize_circuit_json(&json).unwrap();
+        let other_allocation = allocate_neural_registers(&other, 16).unwrap();
+        assert_eq!(
+            allocation.physical_sha256().unwrap(),
+            other_allocation.physical_sha256().unwrap()
+        );
+    }
+
+    #[test]
+    fn headwind_guard_states_reopen_from_heldout_worlds_and_reject_a_relabelled_history() {
+        let failed = Locus::new();
+        let passed = Locus::new();
+        let layer = LayerIndex::new(2);
+        let axis = vec![1., -1.];
+        let program = failed
+            .drives(Organ::DampHeadwind {
+                layer,
+                passed_twin: passed,
+                wrong_minus_right: axis.clone(),
+                max_channels: 1,
+                epsilon_bg: 0.01,
+            })
+            .named("brake");
+        let allocation = allocate_neural_registers(&program, 8).unwrap();
+        let stage = program.capture_plan().unwrap().stages.remove(0);
+        let mut registry = CaptureRegistry::new();
+        for (t, v) in [(failed, 1.), (passed, 2.)] {
+            registry.bind_locus_slice(
+                t,
+                layer,
+                RuleCaptureData::standard_positive(
+                    matrix(v),
+                    matrix(8.),
+                    matrix(3.),
+                    Default::default(),
+                ),
+            );
+            registry.bind_off_residuals(t.into(), layer, matrix(9.));
+        }
+        let world = |name: &str, v| vec![HeadwindWorldRow::measure(name.into(), matrix(v).row(0))];
+        let source = HeadwindEvidence {
+            wrong_minus_right_sha256: HeadwindWorldRow::digest(&axis),
+            fit_failed: world("fit", 1.),
+            fit_passed: world("fit", 2.),
+            fit_background: world("fit_bg", 3.),
+            guard_failed: world("guard", 4.),
+            guard_passed: world("guard", 5.),
+            guard_background: world("guard_bg", 6.),
+        };
+        let bound = source
+            .bind_rows(matrix(4.), matrix(5.), matrix(6.))
+            .unwrap();
+        registry.bind_headwind(failed.into(), layer, bound);
+        let tape = StageReplay {
+            executable_sha256: None,
+            histories: stage
+                .receiver_inputs(&allocation)
+                .into_iter()
+                .map(|input| {
+                    let (id, fold, role, token) = match input {
+                        ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed) => {
+                            ("guard", EvidenceFold::Guard, EvidenceRole::Positive, 4)
+                        }
+                        ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Passed) => {
+                            ("guard", EvidenceFold::Guard, EvidenceRole::Negative, 5)
+                        }
+                        ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Background) => {
+                            ("guard_bg", EvidenceFold::Guard, EvidenceRole::Background, 6)
+                        }
+                        ReceiverInput::Off(..) | ReceiverInput::OffResidual(..) => {
+                            ("fit_bg", EvidenceFold::Fit, EvidenceRole::Background, 3)
+                        }
+                        ReceiverInput::On(t, _) | ReceiverInput::Residual(t, _) => (
+                            "fit",
+                            EvidenceFold::Fit,
+                            EvidenceRole::Positive,
+                            if t == failed.into() { 1 } else { 2 },
+                        ),
+                        _ => unreachable!(),
+                    };
+                    InputHistories {
+                        input,
+                        rows: vec![CaptureHistory {
+                            world_id: id.into(),
+                            fold,
+                            role,
+                            pack: "brake".into(),
+                            spans: vec![CaptureBankSpan {
+                                bank: CartridgeBank::Base,
+                                token_ids: vec![token],
+                            }],
+                        }],
+                    }
+                })
+                .collect(),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut histories = vec![];
+        let arm = ArchivedStagePass::record(
+            &stage,
+            &allocation,
+            &registry,
+            &tape,
+            &mut histories,
+            tmp.path(),
+        )
+        .unwrap();
+        let mut archive = StageEvidenceArchive {
+            plan_sha256: "a".repeat(64),
+            checkpoint_config_sha256: "b".repeat(64),
+            allocation_sha256: allocation.physical_sha256().unwrap(),
+            histories,
+            stages: vec![ArchivedStage {
+                receiver_groups: stage.receiver_groups.clone(),
+                predecessor: arm,
+                deployed: None,
+            }],
+        };
+        let read = |a: &StageEvidenceArchive| {
+            a.predecessor_fit_rows(
+                &program,
+                &allocation,
+                0,
+                tmp.path(),
+                &a.plan_sha256,
+                &a.checkpoint_config_sha256,
+            )
+        };
+        let rows = read(&archive).unwrap();
+        let off = &rows.native
+            [&ReceiverInput::HeadwindGuard(failed.into(), layer, HeadwindGuard::Background)][0];
+        assert_eq!(off.values, matrix(6.).row(0));
+        archive.histories[off.history_index].world_id = "alien".into();
+        assert!(read(&archive).is_err());
+    }
+}

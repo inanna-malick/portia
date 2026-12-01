@@ -74,3 +74,5 @@ Physical stage capture in `lowering/staged/` mounts allocated predecessor groups
 
 Category gate inputs can select obligation-scoped positive/negative sidecar matrices and a checked subset of sibling IDs. Missing halves, duplicate IDs and mismatched layers fail before solving.
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+
+`lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
