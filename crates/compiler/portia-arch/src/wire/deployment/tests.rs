@@ -571,7 +571,10 @@ fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs
     signed.measurements.insert(
         "phase".into(),
         BTreeMap::from([
-            ("guard_owned_lower_signed_write".into(), 0.026177325581395346),
+            (
+                "guard_owned_lower_signed_write".into(),
+                0.026177325581395346,
+            ),
             ("guard_lower_signed_write".into(), 0.3125787590123457),
         ]),
     );
@@ -622,13 +625,10 @@ fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs
         ),
         ("/compilation/numerical/request_sha256", edited_sha.clone()),
         ("/compilation/numerical/response_sha256", edited_sha.clone()),
+        ("/compilation/numerical/coefficients_sha256", edited_sha),
         (
-            "/compilation/numerical/coefficients_sha256",
-            edited_sha.clone(),
-        ),
-        (
-            "/compilation/interference/stages/0/predecessor_inputs_sha256",
-            edited_sha,
+            "/compilation/interference/stages/0/receiver_bound",
+            0.01.into(),
         ),
     ] {
         let mut edited: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -644,6 +644,28 @@ fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs
             "{pointer}"
         );
     }
+
+    let mut report = cart
+        .compilation
+        .as_ref()
+        .unwrap()
+        .interference
+        .clone()
+        .unwrap();
+    let stage = &mut report.stages[0];
+    stage.predecessor_inputs_sha256 = "9".repeat(64);
+    assert!(
+        report
+            .verify(&report.executable_sha256, &report.allocation_sha256)
+            .is_err()
+    );
+    // A distinct deployed mount can physically produce a different receiver matrix.
+    let stage = &mut report.stages[0];
+    stage.deployed_groups.insert(0);
+    stage.deployed_executable_sha256 = Some(report.executable_sha256.clone());
+    report
+        .verify(&report.executable_sha256, &report.allocation_sha256)
+        .unwrap();
 
     let mut malformed = cart.bank_release.clone().unwrap();
     malformed.headwind_audits_sha256 = Some("invalid".into());
