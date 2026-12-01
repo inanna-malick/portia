@@ -1053,6 +1053,7 @@ class ReqGenerateDeflatedSiblings(StrictBase):
 
 class ReqGenerateRawTokens(StrictBase):
     op: Literal["generate_raw_tokens"]
+    phase: Literal["ThinkingBody"] | None = None
     kv_slot: StrictStr | None = None
     slot_id: StrictStr | None = None
     prompt_token_ids: list[StrictInt] = Field(default_factory=list)
@@ -1076,6 +1077,8 @@ class ReqGenerateRawTokens(StrictBase):
             "stop_token_ids": [int(t) for t in self.stop_token_ids],
             "bank": _parse_and_reemit_bank(self.bank),
         }
+        if self.phase is not None:
+            out["phase"] = self.phase
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
         if self.slot_id is not None:
@@ -3107,10 +3110,11 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
                 }),
             }
         });
-    let gen_raw = proptest::collection::vec(0u32..151_936, 1..=5).prop_map(|prompt_token_ids| {
+    let gen_raw = (proptest::collection::vec(0u32..151_936, 1..=5), prop::option::of(Just(RelayPhase::ThinkingBody)))
+        .prop_map(|(prompt_token_ids, phase)| {
         WorkerRequest::GenerateRawTokens {
             request: GenerateRawTokensRequest {
-                phase: None,
+                phase,
                 slot_id: None,
                 prompt_token_ids,
                 prefix_slot_id: None,
