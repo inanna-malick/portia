@@ -187,11 +187,22 @@ impl ArchivedStagePass {
         if !file.starts_with(dir) {
             return Err(invalid("stage capture sidecar outside archive directory"));
         }
-        let (_, mut tensors) = bind_and_verify_activation_sidecar(
+        let (_, tensors) = bind_and_verify_activation_sidecar(
             &file,
             Some(&self.sidecar.raw_safetensors_sha256),
             Some(&self.sidecar.logical_capture_sha256),
         )?;
+        self.registry_from_tensors(stage, allocation, tapes, tensors, None)
+    }
+
+    pub(super) fn registry_from_tensors(
+        &self,
+        stage: &CaptureStageSpec,
+        allocation: &RegisterAllocationPlan,
+        tapes: &[CaptureHistory],
+        mut tensors: BTreeMap<String, Vec<Vec<f64>>>,
+        online: Option<&mut dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError>>,
+    ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let order = stage.receiver_inputs(allocation);
         if order.len() != self.inputs.len() {
             return Err(invalid(
@@ -234,6 +245,11 @@ impl ArchivedStagePass {
             match (key, &entry.headwind) {
                 (ReceiverInput::HeadwindGuard(t, l, HeadwindGuard::Failed), Some(source)) => {
                     headwind.insert((t, l), source.clone());
+                }
+                (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
+                    if online.is_some() =>
+                {
+                    ()
                 }
                 (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
                 | (_, Some(_)) => {
@@ -316,13 +332,70 @@ impl ArchivedStagePass {
                 )?,
             );
         }
-        super::calibration::Calibration::restore(
-            stage,
-            allocation,
-            &mut data,
-            tensors,
-            self.margin_calibration.clone(),
-        )?;
+        if let Some(bind) = online {
+            if !tensors.is_empty() {
+                return Err(invalid("unrequested tensors from physical stage worker"));
+            }
+            bind(&mut data)?;
+            use crate::solvers::mlp::headwind::HeadwindWorldRow as W;
+            for &id in &stage.receiver_groups {
+                let group = &allocation.coalesced_groups[id];
+                let leaf = &allocation.allocated_wires[group.member_wire_indices[0]];
+                let crate::ir::Organ::DampHeadwind {
+                    passed_twin,
+                    wrong_minus_right,
+                    ..
+                } = leaf.wire.organ()
+                else {
+                    continue;
+                };
+                let t = group.trigger;
+                let l = portia_core::LayerIndex::new(group.host_mlp_layer);
+                let cap = data.resolve(t, l)?;
+                let axis = data.target_direction(
+                    &leaf.label,
+                    l,
+                    wrong_minus_right,
+                    cap.on_cursor_pre_mlp.hidden_dim(),
+                )?;
+                let labels = |key, matrix: &StateMatrix| -> Result<Vec<W>, V2CompilerError> {
+                    let h = histories
+                        .iter()
+                        .find(|h| h.input == key)
+                        .ok_or_else(|| invalid("missing live headwind history"))?;
+                    Ok(h.rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| W::measure(r.world_id.clone(), matrix.row(i)))
+                        .collect())
+                };
+                let guard = |r| ReceiverInput::HeadwindGuard(t, l, r);
+                let failed = pop(guard(HeadwindGuard::Failed))?;
+                let passed = pop(guard(HeadwindGuard::Passed))?;
+                let background = pop(guard(HeadwindGuard::Background))?;
+                let source = HeadwindEvidence {
+                    wrong_minus_right_sha256: W::digest(axis),
+                    fit_failed: labels(ReceiverInput::On(t, l), &cap.on_cursor_pre_mlp)?,
+                    fit_passed: labels(
+                        ReceiverInput::On((*passed_twin).into(), l),
+                        &data.resolve((*passed_twin).into(), l)?.on_cursor_pre_mlp,
+                    )?,
+                    fit_background: labels(ReceiverInput::Off(t, l), &cap.off_cursor_pre_mlp)?,
+                    guard_failed: labels(guard(HeadwindGuard::Failed), &failed)?,
+                    guard_passed: labels(guard(HeadwindGuard::Passed), &passed)?,
+                    guard_background: labels(guard(HeadwindGuard::Background), &background)?,
+                };
+                data.bind_headwind(t, l, source.bind_rows(failed, passed, background)?);
+            }
+        } else {
+            super::calibration::Calibration::restore(
+                stage,
+                allocation,
+                &mut data,
+                tensors,
+                self.margin_calibration.clone(),
+            )?;
+        }
         Ok((
             data,
             StageReplay {
