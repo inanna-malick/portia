@@ -77,6 +77,29 @@ impl RelayMachine<QwenChatMlProtocol> {
         Self { state: QwenRelayState::with_wire_style(bank_resolution, wire_style, thinking_tokens, inside_data_literal) }
     }
 
+    /// Plan a payload from the acknowledged route opener to its close. Each token passes
+    /// through the same literal-aware boundary and bank transition as a live sampled token.
+    pub fn payload_token_schedule<'a>(
+        mode: Mode,
+        bank_resolution: BankResolutionPolicy,
+        tokens: impl IntoIterator<Item = (u32, &'a str)>,
+        inside_data_literal: fn(&str) -> bool,
+    ) -> Result<Vec<PenSpanRecord>, CoreProtocolError> {
+        let mut machine = Self::with_bank_resolution(bank_resolution, inside_data_literal);
+        machine.state.phase = RelayPhase::PayloadBody;
+        machine.state.selected_mode = Some(mode);
+        machine.state.pending_harness_prefill.clear();
+        for (id, piece) in tokens {
+            machine.step_trunk_token(id, piece)?;
+        }
+        if machine.phase() != RelayPhase::TurnComplete {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "payload token stream did not close its route".to_owned(),
+            ));
+        }
+        Ok(machine.state.spans)
+    }
+
     /// Return the active [`QwenTurnWireStyle`] bound onto this turn relay.
     #[must_use]
     pub const fn wire_style(&self) -> QwenTurnWireStyle {

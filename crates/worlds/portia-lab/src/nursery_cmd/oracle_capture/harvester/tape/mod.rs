@@ -12,7 +12,7 @@ mod observation;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct Cursor {
     span: usize,
     token: usize,
@@ -35,10 +35,6 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     router: Cursor,
     payload: SpanRange,
     result_fork: Option<Cursor>,
-    // Needed until verification maps the original worker byte to its BPE cursor.
-    // Finalized public tapes expose only result_fork.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    result_selector_byte: Option<usize>,
     sql: Option<sql::BoundSqlTape>,
     capture_positions: CapturePositions,
     pub(super) driver_reply: Option<observation::ToolOutcome>,
@@ -119,6 +115,7 @@ impl OperationalTape {
     pub(in crate::nursery_cmd) fn record(
         &mut self,
         capture: &CalibrationTurnCapture,
+        result_fork_offset: Option<usize>,
         observations: &HistoryObservations,
         bindings: Option<&sql::BoundSource>,
         warranted: bool,
@@ -221,20 +218,6 @@ impl OperationalTape {
             .text
             .get(capture.payload_bytes.clone())
             .context("invalid recorded payload byte range")?;
-        // Only the SQL RETURN envelope has a typed rows/empty selector. Explicit result JSON
-        // uses its own wire grammar. Map the first *distinguishing byte* to the recorded BPE
-        // during verification; leading space or the entire directive can share that token.
-        let result_selector_byte = if capture.oracle_mode == Mode::Result {
-            match portia_sql::ResultPayload::parse_wire_commit(body)? {
-                portia_sql::ResultWireCommit::Explicit(_) => None,
-                portia_sql::ResultWireCommit::ReturnRows { .. }
-                | portia_sql::ResultWireCommit::ReturnEmpty { .. } => Some(
-                    payload.bytes[0] + (body.len() - body.trim_start().len()) + "RETURN ".len(),
-                ),
-            }
-        } else {
-            None
-        };
         Ok(DecisionTape {
             history,
             history_sha256,
@@ -246,8 +229,9 @@ impl OperationalTape {
                 token,
             },
             payload,
-            result_fork: None,
-            result_selector_byte,
+            result_fork: result_fork_offset.map(|offset| Cursor {
+                span: payload.span, token: payload.tokens[0] + offset,
+            }),
             driver_reply: None,
             capture_positions: CapturePositions {
                 router_background_count: if warranted {
@@ -401,7 +385,20 @@ impl OperationalTape {
                     "payload token range differs from measured payload bytes on row {}",
                     d.router_row
                 );
-                t.project_result_selector(off)?;
+                let span = &self.spans[t.payload.span];
+                let body = span.text.get(t.payload.bytes[0]..t.payload.bytes[1]).context("invalid payload byte range")?;
+                t.verify_result_selector(d.expected_mode, body, off)?;
+                ensure!(d.result_selector.is_some() == (d.warranted && t.result_fork.is_some()),
+                    "warranted Result selector lacks a captured activation row");
+                if let (Some(fork), Some(selector)) = (&t.result_fork, &d.result_selector) {
+                    let offset = fork.token - t.payload.tokens[0];
+                    let saved = t.capture_positions.payload_offsets.binary_search(&offset)
+                        .ok().context("Result selector is absent from the sparse capture")?;
+                    let row = d.router_row + d.capture_row_count - t.capture_positions.payload_offsets.len() + saved;
+                    ensure!(row == selector.result_payload_row && row_tokens[row] == selector.target_token_id
+                        && span.token_ids[t.payload.tokens[0]..fork.token] == selector.return_prefix_token_ids,
+                        "Result selector witness disagrees with activation rows or physical prefix");
+                }
                 if let Some(sql) = &mut t.sql {
                     sql.project(off)?;
                 }
@@ -412,18 +409,35 @@ impl OperationalTape {
 }
 
 impl DecisionTape {
-    fn project_result_selector(&mut self, offsets: &[usize]) -> Result<()> {
-        if let Some(byte) = self.result_selector_byte {
-            ensure!(
-                self.payload.bytes[0] <= byte && byte < self.payload.bytes[1],
-                "result selector falls outside payload"
-            );
-            self.result_fork = Some(Cursor {
-                span: self.payload.span,
-                token: offsets.partition_point(|&end| end <= byte) - 1,
-            });
-            self.result_selector_byte = None;
+    pub(super) fn result_fork_offset(capture: &CalibrationTurnCapture, tokenizer: &TokenizerHarness) -> Result<Option<usize>> {
+        if capture.oracle_mode != Mode::Result { return Ok(None) }
+        let span = &capture.spans[2];
+        let body = span.text.get(capture.payload_bytes.clone()).context("invalid Result body bytes")?;
+        let Some(byte) = portia_sql::ResultPayload::selector_byte(body) else { return Ok(None) };
+        let ids = span.token_ids.get(capture.payload_tokens.clone()).context("invalid Result body tokens")?;
+        let trie = tokenizer.tok_env().tok_trie();
+        ensure!(ids.iter().all(|&id| (id as usize) < trie.vocab_size()) &&
+            trie.decode(ids) == body.as_bytes(), "Result worker tokens differ from its payload bytes");
+        let mut total = 0;
+        let mut offsets = vec![total];
+        for &id in ids {
+            total += trie.decode(&[id]).len();
+            offsets.push(total);
         }
+        Ok(Some(Self::project_byte(&offsets, byte)?))
+    }
+
+    fn project_byte(offsets: &[usize], byte: usize) -> Result<usize> {
+        ensure!(offsets.first() == Some(&0) && offsets.last().is_some_and(|&end| byte < end),
+            "Result selector byte outside token partition");
+        Ok(offsets.partition_point(|&end| end <= byte) - 1)
+    }
+
+    fn verify_result_selector(&self, mode: Mode, body: &str, offsets: &[usize]) -> Result<()> {
+        let expected = (mode == Mode::Result).then(|| portia_sql::ResultPayload::selector_byte(body)).flatten()
+            .map(|byte| Self::project_byte(offsets, self.payload.bytes[0] + byte)
+                .map(|token| Cursor { span: self.payload.span, token })).transpose()?;
+        ensure!(self.result_fork == expected, "saved Result selector differs from the worker token partition");
         Ok(())
     }
 
@@ -464,23 +478,20 @@ mod shard_metadata_tests {
     use serde_json::json;
 
     #[test]
-    fn restore_selector_before_projecting_the_original_bpe_and_keep_final_public_shape() -> Result<()> {
+    fn restored_selector_must_still_cover_the_original_branch_byte() -> Result<()> {
         let recorded = json!({
             "history": 0, "history_sha256": "h", "entry_prompt_sha256": "p",
             "entry_prompt_turn": 0, "turn": [1, 2, 3, 4], "router": {"span": 1, "token": 1},
             "payload": {"span": 3, "bytes": [0, 11], "tokens": [0, 2]},
-            "result_selector_byte": 7, "result_fork": null, "sql": null,
+            "result_fork": {"span": 3, "token": 1}, "sql": null,
             "capture_positions": {"router_background_count": 1, "plan_tokens": null, "payload_offsets": [1]},
             "driver_reply": null
         });
         let mut restored: DecisionTape = serde_json::from_value(recorded.clone())?;
         assert_eq!(serde_json::to_value(&restored)?, recorded);
-        // The second worker BPE spells " rows", crossing the distinguishing byte.
-        restored.project_result_selector(&[0, 6, 11])?;
-        let mut public = recorded;
-        public.as_object_mut().unwrap().remove("result_selector_byte");
-        public["result_fork"] = json!({"span": 3, "token": 1});
-        assert_eq!(serde_json::to_value(&restored)?, public);
+        restored.verify_result_selector(Mode::Result, "RETURN rows", &[0, 6, 11])?;
+        restored.result_fork.as_mut().unwrap().token = 0;
+        assert!(restored.verify_result_selector(Mode::Result, "RETURN rows", &[0, 6, 11]).is_err());
         Ok(())
     }
 

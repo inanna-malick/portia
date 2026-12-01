@@ -12,9 +12,60 @@ use std::{
 };
 
 pub(in crate::nursery_cmd::oracle_capture) struct CaptureTokenizer {
-    bytes: Vec<u8>,
+    pub(in crate::nursery_cmd::oracle_capture) bytes: Vec<u8>,
     pub(in crate::nursery_cmd::oracle_capture) sha256: String,
     pub(in crate::nursery_cmd::oracle_capture) harness: TokenizerHarness,
+}
+
+/// Decode a mode only when the ranked token's actual bytes identify exactly one legal
+/// spelling at the mode cursor. A shared prefix (including a space by itself) gives no choice.
+pub(in crate::nursery_cmd) fn mode_first_tokens(
+    harness: &TokenizerHarness,
+) -> std::collections::BTreeMap<u32, portia_core::Mode> {
+    use portia_core::Mode;
+    let trie = harness.tok_env().tok_trie();
+    (0..trie.info().vocab_size)
+        .filter_map(|id| {
+            let raw = trie.token(id);
+            let spelling = raw.strip_prefix(b" ").unwrap_or(raw);
+            if spelling.is_empty() || spelling.len() > "ABSTAIN]\n".len() {
+                return None;
+            }
+            let mut matches = Mode::ALL.into_iter().filter(|mode| {
+                let label = mode.as_str().as_bytes();
+                label.starts_with(spelling)
+                    || matches!(spelling.strip_prefix(label), Some(b"]" | b"]\n"))
+            });
+            let mode = matches.next()?;
+            matches.next().is_none().then_some((id, mode))
+        })
+        .collect()
+}
+
+/// Use the checkpoint's byte vocabulary to partition one physical span. Incomplete UTF-8
+/// pieces remain empty until the worker could emit the whole scalar at its last token.
+pub(in crate::nursery_cmd) fn encode_span(
+    harness: &TokenizerHarness, text: &str,
+) -> Result<Vec<(u32, String)>> {
+    let ids = harness.tokenize_str(text);
+    let trie = harness.tok_env().tok_trie();
+    ensure!(!ids.is_empty() && trie.decode(&ids) == text.as_bytes(), "tokenizer cannot reproduce capture span {text:?}");
+    let mut consumed = 0;
+    let mut emitted = 0;
+    let mut tokens = Vec::with_capacity(ids.len());
+    for id in ids {
+        consumed += trie.decode(&[id]).len();
+        let piece = if text.is_char_boundary(consumed) {
+            let piece = text.get(emitted..consumed).context("invalid decoded token extent")?;
+            emitted = consumed;
+            piece
+        } else {
+            ""
+        };
+        tokens.push((id, piece.to_owned()));
+    }
+    ensure!(emitted == text.len(), "capture token partition ended within a UTF-8 scalar");
+    Ok(tokens)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,6 +184,36 @@ mod tests {
                 "lstrip":false,"rstrip":false,"normalized":false}],
             "model": {"type":"BPE","vocab":{token:0},"merges":[]},
         }))?)
+    }
+
+    #[test]
+    #[ignore = "requires cached Qwen3 and Qwen3.5 checkpoint tokenizers"]
+    fn both_checkpoint_families_bind_physical_header_and_result_readouts() -> Result<()> {
+        use portia_core::Mode;
+        let mut result_ids = Vec::new();
+        for model in ["Qwen/Qwen3-0.6B-Base", "Qwen/Qwen3.5-0.8B-Base"] {
+            let path = portia_compiler::find_latest_hf_snapshot(model).context("missing requested snapshot")?;
+            let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&path)?;
+            let modes = mode_first_tokens(&tokenizer);
+            for mode in Mode::ALL {
+                let header = encode_span(&tokenizer, &format!(" {}]", mode.as_str()))?;
+                assert_eq!(modes.get(&header[0].0), Some(&mode));
+            }
+            let trie = tokenizer.tok_env().tok_trie();
+            let ids: Vec<_> = ["rows", "empty"].into_iter().map(|branch| {
+                let body = format!("RETURN {branch}\n");
+                let byte = portia_sql::ResultPayload::selector_byte(&body).unwrap();
+                let mut end = 0;
+                tokenizer.tokenize_str(&body).into_iter().find(|id| {
+                    end += trie.decode(&[*id]).len();
+                    end > byte
+                }).unwrap()
+            }).collect();
+            assert_ne!(ids[0], ids[1]);
+            result_ids.push(ids);
+        }
+        assert_ne!(result_ids[0], result_ids[1]);
+        Ok(())
     }
 
     #[test]

@@ -30,14 +30,14 @@ pub(in crate::nursery_cmd) fn write_scripted_checkpoint_worker(
     std::fs::create_dir_all(dir)?;
     let script = dir.join("checkpoint-worker.py");
     std::fs::write(&script, include_str!("checkpoint_worker.py"))?;
+    let tokenizer = lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(tokenizer_json)?;
     let turns: Vec<_> = decisions
         .iter()
         .map(|turn| {
             json!({
                 "mode": turn.mode.as_str(), "plan": turn.plan, "payload": turn.payload,
                 "close": turn.mode.route_tag().close_tag(),
-                "header_ids": portia_runtime::canonical_mode_header_tokens_with_pieces(turn.mode, None)
-                    .into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                "header_ids": tokenizer.tokenize_str(&format!(" {}]", turn.mode.as_str())),
             })
         })
         .collect();

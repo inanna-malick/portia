@@ -328,12 +328,12 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     assert!(shrink_replay::same_model_failure(&source, &reduced));
     use super::super::harvester::evidence::ObservedRouterChoice as Choice;
     let mut other = source.clone();
-    other.observed_choice = Choice::from_ranking(&[42]);
+    other.observed_choice = Choice::from_ranking(&[42], &Default::default());
     other.model_mode = None;
-    reduced.observed_choice = Choice::from_ranking(&[42, 11]);
+    reduced.observed_choice = Choice::from_ranking(&[42, 11], &Default::default());
     assert!(shrink_replay::same_model_failure(&other, &reduced));
     for ranking in [vec![43], vec![]] {
-        reduced.observed_choice = Choice::from_ranking(&ranking);
+        reduced.observed_choice = Choice::from_ranking(&ranking, &Default::default());
         assert!(!shrink_replay::same_model_failure(&other, &reduced));
     }
     reduced.observed_choice = Choice::Mode(Mode::Probe);

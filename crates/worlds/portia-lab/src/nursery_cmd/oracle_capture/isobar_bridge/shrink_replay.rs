@@ -86,7 +86,7 @@ pub(in crate::nursery_cmd) type SqlBoundaryTwin =
 
 impl ReplayArm {
     fn decision_grade(self) -> Result<BoundaryGrade<MeasuredDecision>> {
-        let agreement = match self.replayed_result_selector {
+        let agreement = match &self.replayed_result_selector {
             Some(s) => s.unmasked_top_token_id.map(|observed| observed == s.target_token_id),
             None if self.original_result_selector.is_none() => self.replayed_choice.agrees(self.warrant.0),
             None => None,
@@ -128,16 +128,16 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         || original.sql != regenerated.sql
         || original.next_sql_payload.as_ref().map(|p| &p.sql) != regenerated.next_sql_payload.as_ref().map(|p| &p.sql)
         || original.rule != regenerated.rule
-        || original.result_selector.map(|s| (s.return_token_id, s.target_token_id))
-            != regenerated.result_selector.map(|s| (s.return_token_id, s.target_token_id))
+        || original.result_selector.as_ref().map(|s| (&s.return_prefix_token_ids, s.target_token_id))
+            != regenerated.result_selector.as_ref().map(|s| (&s.return_prefix_token_ids, s.target_token_id))
         || original.warrant != regenerated.warrant
     {
         return false;
     }
     if original.state == regenerated.state {
         return original.target_sql_step == regenerated.target_sql_step
-            && original.result_selector.map(|s| (s.unmasked_top_token_id, s.target_token_id, s.return_token_id)) ==
-                regenerated.result_selector.map(|s| (s.unmasked_top_token_id, s.target_token_id, s.return_token_id))
+            && original.result_selector.as_ref().map(|s| (s.unmasked_top_token_id, s.target_token_id, &s.return_prefix_token_ids)) ==
+                regenerated.result_selector.as_ref().map(|s| (s.unmasked_top_token_id, s.target_token_id, &s.return_prefix_token_ids))
             && original.observed_choice == regenerated.observed_choice
             && original.history_spans.len() == regenerated.history_spans.len()
             && original
@@ -159,7 +159,7 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
 }
 
 fn model_failure(arm: &ObservationArm) -> bool {
-    if let Some(selector) = arm.result_selector {
+    if let Some(selector) = &arm.result_selector {
         selector.unmasked_top_token_id.is_some_and(|choice| choice != selector.target_token_id)
     } else {
         arm.observed_choice.agrees(arm.warrant.0) == Some(false)
@@ -168,9 +168,9 @@ fn model_failure(arm: &ObservationArm) -> bool {
 
 pub(super) fn same_model_failure(original: &ObservationArm, replayed: &ObservationArm) -> bool {
     model_failure(original)
-        && match (original.result_selector, replayed.result_selector) {
-            (Some(a), Some(b)) => (a.unmasked_top_token_id, a.target_token_id, a.return_token_id) ==
-                (b.unmasked_top_token_id, b.target_token_id, b.return_token_id),
+        && match (&original.result_selector, &replayed.result_selector) {
+            (Some(a), Some(b)) => (a.unmasked_top_token_id, a.target_token_id, &a.return_prefix_token_ids) ==
+                (b.unmasked_top_token_id, b.target_token_id, &b.return_prefix_token_ids),
             (None, None) => original.observed_choice == replayed.observed_choice,
             _ => false,
         }
@@ -281,7 +281,7 @@ impl ReplayWorker<'_> {
             return Ok(None);
         }
         let mut sink = OnPolicyOracleHarvester::new_with_aux_layer(
-            self.worker,
+            &self.setup.tokenizer.harness, self.worker,
             self.setup.aux_layer,
             self.setup.resolved_layer,
             self.setup.expected_hidden_dim,
@@ -317,7 +317,7 @@ impl ReplayWorker<'_> {
             return Ok(None);
         }
         let original_failure_reproduced = same_model_failure(original, &arm);
-        let row = arm.result_selector.map_or(arm.router_row, |s| s.result_payload_row);
+        let row = arm.result_selector.as_ref().map_or(arm.router_row, |s| s.result_payload_row);
         let mut layers = portia_core::LayerMap::new();
         let mut record = |layer, pre: &portia_compiler::CaptureRows, residual: &portia_compiler::CaptureRows| -> Result<()> {
             ensure!(row < pre.len() && row < residual.len(), "missing measured boundary cursor at layer {layer}, row {row}");
@@ -343,7 +343,7 @@ impl ReplayWorker<'_> {
             next_sql_payload: arm.next_sql_payload,
             rule: arm.rule,
             warrant: arm.warrant,
-            original_result_selector: original.result_selector,
+            original_result_selector: original.result_selector.clone(),
             replayed_result_selector: arm.result_selector,
             original_choice: original.observed_choice,
             replayed_choice: arm.observed_choice,

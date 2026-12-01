@@ -4216,6 +4216,7 @@ dependencies = [
  "shlex 1.3.0",
  "sqlparser",
  "tempfile",
+ "tokenizers",
  "tokio",
 ]
 
@@ -4347,6 +4348,7 @@ dependencies = [
  "libsqlite3-sys",
  "llguidance",
  "percent-encoding",
+ "portia-arch",
  "portia-compiler",
  "portia-core",
  "portia-runtime",

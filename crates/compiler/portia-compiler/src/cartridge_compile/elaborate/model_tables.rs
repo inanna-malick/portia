@@ -74,13 +74,8 @@ pub(crate) fn populate_model_geometry_tables(
         .filter(|ob| is_orient_trunk(ob.mount.policy()))
         .map(|ob| ob.layer.get())
         .max()
-        .unwrap_or_else(|| {
-            prep.obligations
-                .iter()
-                .map(|ob| ob.layer.get())
-                .max()
-                .unwrap_or(22)
-        });
+        .or_else(|| prep.obligations.iter().map(|ob|ob.layer.get()).max())
+        .ok_or_else(|| anyhow::anyhow!("cannot place router geometry without a measured obligation layer"))?;
 
     let mut geom = ModelGeometryTables {
         model_id: prep.model_family.clone(),

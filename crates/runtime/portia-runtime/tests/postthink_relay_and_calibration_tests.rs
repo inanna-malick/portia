@@ -443,9 +443,9 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         Some(&mut cache),
         0,
         &hist_t0,
-        Mode::Probe,
+        common::calibration_header(Mode::Probe),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 48 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(701, "SHOW TABLES;".to_string())],
             close_tag_tokens: vec![
                 (TOKEN_NEWLINE, "\n".to_string()),
@@ -505,9 +505,9 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         Some(&mut cache),
         1,
         &hist_t1,
-        Mode::Result,
+        common::calibration_header(Mode::Result),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 48 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(801, r#"{"rows":[],"summary":"Zero."}"#.to_string())],
             close_tag_tokens: vec![
                 (TOKEN_NEWLINE, "\n".to_string()),
@@ -561,9 +561,9 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         &mut mock_fallback,
         0,
         &hist_t0,
-        Mode::Read,
+        common::calibration_header(Mode::Read),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![
                 (910, "SELECT".into()),
                 (912, " country".into()),
@@ -705,7 +705,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
             &mut worker,
             0,
             &history,
-            Mode::Probe,
+            common::calibration_header(Mode::Probe),
             CalibrationPlanMode::OnPolicy { max_plan_tokens },
             probe_payload(),
             &CaptureRequest::none(),
@@ -724,7 +724,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
         &mut worker,
         0,
         &history,
-        Mode::Probe,
+        common::calibration_header(Mode::Probe),
         CalibrationPlanMode::TeacherForced {
             plan_line: "\n".into(),
             plan_tokens: vec![],
@@ -747,7 +747,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
 }
 
 fn probe_payload() -> ForcedPayloadSpec {
-    ForcedPayloadSpec::PreTokenized {
+    ForcedPayloadSpec {
         body_tokens: vec![(601, "SHOW TABLES;".into())],
         close_tag_tokens: vec![(602, "\n</sql>".into())],
     }
@@ -759,7 +759,7 @@ fn calibration_rejects_crossing_before_prefill_or_consume() {
         let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Unsupported);
         let plan = CalibrationPlanMode::TeacherForced { plan_line: "note".into(), plan_tokens: tokens.into_iter().map(|(id, piece)| (id, piece.into())).collect() };
         let err = drive_teacher_forced_or_on_policy_capture_turn(&mut worker, 0, &[CalibrationHistoryEntry::UserPrompt("Inspect".into())],
-            Mode::Probe, plan, probe_payload(), &CaptureRequest::none()).unwrap_err();
+            common::calibration_header(Mode::Probe), plan, probe_payload(), &CaptureRequest::none()).unwrap_err();
         assert!(matches!(err.downcast_ref::<CoreProtocolError>(), Some(CoreProtocolError::BoundaryViolation(_))));
         assert!(worker.consumes.is_empty());
     }
@@ -773,7 +773,7 @@ fn calibration_rejects_crossing_before_prefill_or_consume() {
             let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Unsupported);
             worker.sampled_queue.push_back((RelayPhase::ThinkingBody, 301, crossing.clone()));
             let err = drive_teacher_forced_or_on_policy_capture_turn(&mut worker, 0,
-                &[CalibrationHistoryEntry::UserPrompt("Inspect".into())], Mode::Probe, plan_mode, probe_payload(), &CaptureRequest::none()).unwrap_err();
+                &[CalibrationHistoryEntry::UserPrompt("Inspect".into())], common::calibration_header(Mode::Probe), plan_mode, probe_payload(), &CaptureRequest::none()).unwrap_err();
             assert!(matches!(err.downcast_ref::<CoreProtocolError>(), Some(CoreProtocolError::BoundaryViolation(_))));
             assert!(worker.consumes.is_empty());
             assert!(worker.prefills.iter().all(|(bank, _, text, _)| *bank != CartridgeBank::OrientTrunk && !text.contains("note")));
@@ -788,7 +788,7 @@ fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
     }));
     let mut history = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into())];
     let capture = |worker: &mut PostThinkMockWorker, history: &[CalibrationHistoryEntry]| drive_teacher_forced_or_on_policy_capture_turn(worker,
-        history.len() / 2, history, Mode::Probe, CalibrationPlanMode::OnPolicy { max_plan_tokens: 1 }, probe_payload(), &CaptureRequest::none()).unwrap();
+        history.len() / 2, history, common::calibration_header(Mode::Probe), CalibrationPlanMode::OnPolicy { max_plan_tokens: 1 }, probe_payload(), &CaptureRequest::none()).unwrap();
     let first = capture(&mut worker, &history);
     history.extend([CalibrationHistoryEntry::AssistantTurn { mode: Mode::Probe, plan: first.generated_plan_line, payload: "SHOW TABLES;".into() },
         CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"))]);
@@ -821,7 +821,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             &mut worker,
             0,
             &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
-            Mode::Probe,
+            common::calibration_header(Mode::Probe),
             CalibrationPlanMode::OnPolicy { max_plan_tokens: budget },
             probe_payload(),
             &CaptureRequest::none(),
@@ -1046,7 +1046,7 @@ fn on_policy_capture_uses_the_same_repaired_plan_ids_and_bytes_as_the_relay() {
             &mut worker,
             0,
             &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
-            Mode::Probe,
+            common::calibration_header(Mode::Probe),
             CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 },
             probe_payload(),
             &CaptureRequest::none(),

@@ -11,7 +11,6 @@ pub use portia_runtime::validate_alternating_chatml_roles;
 
 use super::is_compiled_structural_payload_boundary;
 use anyhow::{bail, Context, Result};
-use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::domain::ResultRowPresence;
 use portia_core::{
     CartridgeBank, LayerIndex, Mode, QwenTurnWireStyle, SessionInterruptReply, WireBankKey,
@@ -239,6 +238,8 @@ pub(super) struct RecordedRoom {
 }
 
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
+    tokenizer: lark_bpe_proptest::TokenizerHarness,
+    pub(super) mode_first: BTreeMap<u32, Mode>,
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
@@ -267,13 +268,14 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(in crate::nursery_cmd) row_banks: Vec<WireBankKey>,
     pub(in crate::nursery_cmd) row_token_ids: Vec<u32>,
-    pub(in crate::nursery_cmd) empty_result_pos2_indices: Vec<usize>,
-    pub(in crate::nursery_cmd) nonempty_result_pos2_indices: Vec<usize>,
+    pub(in crate::nursery_cmd) empty_result_fork_rows: Vec<usize>,
+    pub(in crate::nursery_cmd) nonempty_result_fork_rows: Vec<usize>,
     pub(in crate::nursery_cmd) router_background_rows: Vec<usize>,
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) fn new_with_aux_layer(
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
         worker: &'a mut StdioQwenWorkerClient,
         aux_layer: Option<usize>,
         target_layer: usize,
@@ -282,6 +284,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     ) -> Self {
         let wire_style = worker.provenance.qwen_turn_wire_style();
         Self::build_internal(
+            tokenizer,
             Some(worker),
             wire_style,
             aux_layer,
@@ -292,12 +295,14 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     }
 
     pub(in crate::nursery_cmd) fn new_merge_sink(
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
         aux_layer: Option<usize>,
         target_layer: usize,
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
     ) -> Self {
         Self::build_internal(
+            tokenizer,
             None,
             QwenTurnWireStyle::PreThinkWithPlan,
             aux_layer,
@@ -317,6 +322,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     }
 
     fn build_internal(
+        tokenizer: &lark_bpe_proptest::TokenizerHarness,
         worker: Option<&'a mut StdioQwenWorkerClient>,
         wire_style: QwenTurnWireStyle,
         aux_layer: Option<usize>,
@@ -327,6 +333,8 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let aux_clean = aux_layer.filter(|&l| l != target_layer);
         let groups = EpistemicRuleTag::ALL.into_iter().map(|r| (r, Vec::new())).collect();
         Self {
+            mode_first: super::checkpoint::mode_first_tokens(tokenizer),
+            tokenizer: tokenizer.clone(),
             worker,
             wire_style,
             prefix_cache: CalibrationPrefixSlotCache::new(),
@@ -355,8 +363,8 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             payload_scope_rows: BTreeMap::new(),
             row_banks: Vec::new(),
             row_token_ids: Vec::new(),
-            empty_result_pos2_indices: Vec::new(),
-            nonempty_result_pos2_indices: Vec::new(),
+            empty_result_fork_rows: Vec::new(),
+            nonempty_result_fork_rows: Vec::new(),
             router_background_rows: Vec::new(),
         }
     }
@@ -424,6 +432,19 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let plan_mode = CalibrationPlanMode::OnPolicy {
             max_plan_tokens: generation_token_limit(self.wire_style, self.max_plan_tokens),
         };
+        let newline = super::checkpoint::encode_span(&self.tokenizer, "\n")?;
+        let [(newline_id, _)] = newline.as_slice() else {
+            bail!("effective tokenizer has no single forced plan delimiter");
+        };
+        let header = super::checkpoint::encode_span(&self.tokenizer, &format!(" {}]", oracle_mode.as_str()))?;
+        let turn_tokens = portia_runtime::CalibrationTurnTokens::new(oracle_mode, header, *newline_id)?;
+        let (_, close) = portia_core::relay::format_assistant_turn_payload_framing_with_style(
+            "", oracle_mode, "", self.wire_style,
+        );
+        let forced_payload = ForcedPayloadSpec {
+            body_tokens: super::checkpoint::encode_span(&self.tokenizer, payload_body)?,
+            close_tag_tokens: super::checkpoint::encode_span(&self.tokenizer, &close)?,
+        };
         let worker_ref = self
             .worker
             .as_deref_mut()
@@ -433,11 +454,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             Some(&mut self.prefix_cache),
             turn_idx,
             history,
-            oracle_mode,
+            turn_tokens,
             plan_mode,
-            ForcedPayloadSpec::WireText {
-                payload_body: payload_body.to_string(),
-            },
+            forced_payload,
             &capture_req,
         )
         .with_context(|| format!("failed dumb-tensor calibration capture for {rule}"))?;
@@ -445,13 +464,14 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let decision_tok_id = turn_cap
             .router_background
             .first()
-            .map_or(0, |s| s.token_id);
+            .context("worker did not return a forced router token")?.token_id;
         let row_idx = self.push_captured_state(
             &turn_cap.router_decision_layers,
             WireBankKey(CartridgeBank::OrientTrunk),
             decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
+        let result_fork_pos = tape::DecisionTape::result_fork_offset(&turn_cap, &self.tokenizer)?;
         let finish = |harvester: &mut Self, mut turn: CalibrationTurnCapture, selector| -> Result<_> {
             if let Some(source) = source {
                 let presence = match validated_payload {
@@ -459,7 +479,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                     ValidatedCalibrationPayload::VoidSql => None,
                 };
                 let rows = row_idx..harvester.pre_rows.len();
-                harvester.evidence.record(source, rule, rows, presence, selector, &mut turn)?;
+                harvester.evidence.record(source, rule, rows, presence, selector, result_fork_pos, &harvester.mode_first, &mut turn)?;
             }
             Ok(turn.into_history_entry())
         };
@@ -508,13 +528,16 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                 .trim_end_matches(' ')
                 .ends_with(['.', '。', '!', '?', '！', '？']);
             if row.is_close_boundary
-                && row.target_token_id == TOKEN_NEWLINE
+                && row.target_token_id == *newline_id
                 && plan_ended_complete_sentence(&raw_plan_prefix)
             {
                 self.plan_scope_rows.entry(oracle_mode).or_default().insert(idx);
                 let competitor = row.top_token_ids.iter().copied()
                     .chain(std::iter::once(row.sampled_token_id))
-                    .find(|id| !portia_core::bpe::PLAN_NEWLINE_FAMILY.contains(id));
+                    .find(|&id| {
+                        let trie = self.tokenizer.tok_env().tok_trie();
+                        (id as usize) < trie.vocab_size() && !trie.token(id).contains(&b'\n')
+                    });
                 self.plan_positive_rows.entry(oracle_mode).or_default().push((idx, competitor));
             } else if !row.is_close_boundary
                 && !after_sentence_punct
@@ -526,11 +549,6 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         }
 
         let mut selector = None;
-        let result_fork_pos = if turn_cap.full_turn_wire.contains("<result>\nRETURN ") {
-            1usize
-        } else {
-            2usize
-        };
         let payload_bank = WireBankKey(CartridgeBank::ModePayload(oracle_mode));
         for row in &turn_cap.payload_rows {
             let idx = self.push_captured_state(
@@ -542,18 +560,23 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             match validated_payload {
                 ValidatedCalibrationPayload::VoidSql => {}
                 ValidatedCalibrationPayload::Result(presence) => {
-                    if row.position == result_fork_pos
-                        && !matches!(row.boundary, CaptureBoundary::CloseTag { .. })
-                    {
-                        if row.position == 1 {
-                            selector = turn_cap.payload_rows.first().filter(|first| first.position == 0).map(|first|
-                                evidence::ResultSelector { result_payload_row: idx, return_token_id: first.target_token_id,
-                                    target_token_id: row.target_token_id, unmasked_top_token_id: row.unmasked_top_token_id });
-                        }
+                    if Some(row.position) == result_fork_pos {
+                        anyhow::ensure!(row.boundary == CaptureBoundary::Field && selector.is_none(), "Result selector must identify one physical field row");
+                        let start = turn_cap.payload_tokens.start;
+                        let tokens = &turn_cap.spans[2].token_ids;
+                        anyhow::ensure!(tokens.get(start + row.position) == Some(&row.target_token_id),
+                            "Result activation label differs from the consumed fork token");
+                        selector = Some(evidence::ResultSelector {
+                            result_payload_row: idx,
+                            presence,
+                            return_prefix_token_ids: tokens[start..start + row.position].to_vec(),
+                            target_token_id: row.target_token_id,
+                            unmasked_top_token_id: row.unmasked_top_token_id,
+                        });
                         match presence {
-                            ResultRowPresence::Empty => self.empty_result_pos2_indices.push(idx),
+                            ResultRowPresence::Empty => self.empty_result_fork_rows.push(idx),
                             ResultRowPresence::NonEmpty => {
-                                self.nonempty_result_pos2_indices.push(idx);
+                                self.nonempty_result_fork_rows.push(idx);
                             }
                         }
                     }
@@ -571,6 +594,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             }
         }
 
+        anyhow::ensure!(result_fork_pos.is_some() == selector.is_some(), "missing physical activation row at verified Result fork");
         finish(self, turn_cap, selector)
     }
 }

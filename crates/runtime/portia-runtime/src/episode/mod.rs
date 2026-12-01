@@ -31,7 +31,7 @@ pub use types::{
 
 use crate::calibration::{
     drive_teacher_forced_or_on_policy_capture_turn, CalibrationHistoryEntry, CalibrationPlanMode,
-    CalibrationTurnCapture, ForcedPayloadSpec,
+    CalibrationTurnCapture, CalibrationTurnTokens, ForcedPayloadSpec,
 };
 use crate::env::{AskWidgetKind, EpistemicDomainEnv, EpisodeObservation};
 use crate::error::{BoxedEnvError, Result, RuntimeError};
@@ -163,7 +163,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         worker: &mut W,
         turn_index: usize,
         history: &[CalibrationHistoryEntry],
-        oracle_mode: Mode,
+        mode_header: CalibrationTurnTokens,
         plan_mode: CalibrationPlanMode,
         forced_payload: ForcedPayloadSpec,
         capture: &CaptureRequest,
@@ -172,7 +172,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             worker,
             turn_index,
             history,
-            oracle_mode,
+            mode_header,
             plan_mode,
             forced_payload,
             capture,

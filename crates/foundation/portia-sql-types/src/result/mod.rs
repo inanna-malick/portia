@@ -177,6 +177,15 @@ fn validate_row_keys(rows: &[ResultRowObject]) -> Result<(), ResultPayloadError>
 }
 
 impl ResultPayload {
+    /// Offset of the first differing byte in a cursor-based Result directive.
+    /// Explicit row JSON has no rows/empty branch.
+    pub fn selector_byte(raw: &str) -> Option<usize> {
+        let body = raw.trim_start();
+        let line = body.lines().next()?;
+        matches!(line, "RETURN rows" | "RETURN empty")
+            .then_some(raw.len() - body.len() + "RETURN ".len())
+    }
+
     pub fn validate_row_keys(&self) -> Result<(), ResultPayloadError> {
         validate_row_keys(&self.rows)
     }

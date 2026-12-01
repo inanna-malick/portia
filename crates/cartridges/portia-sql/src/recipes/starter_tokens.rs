@@ -1,211 +1,226 @@
-//! Token readouts authored for Qwen SQL recipes. Spaces and newlines are part of a piece.
-
+//! Lexical SQL readouts, resolved at the generated BPE cursor of the loaded checkpoint.
 use super::LoweredSqlCircuitPlan;
 use anyhow::{anyhow, ensure, Context, Result};
-use portia_core::{bpe::PLAN_NEWLINE_FAMILY, TokenId};
+use portia_core::TokenId;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-#[derive(Clone, Copy)]
-pub(super) struct Piece {
-    pub id: TokenId,
-    text: &'static str,
-}
-
-const fn piece(id: u32, text: &'static str) -> Piece {
-    Piece {
-        id: TokenId::new(id),
-        text,
-    }
-}
-
+#[derive(Debug, Clone)]
 pub(super) struct Contrast {
-    pub promote: Piece,
-    suppress: &'static [Piece],
+    pub promote: TokenId,
+    pub suppress: Vec<TokenId>,
 }
 
-impl Contrast {
-    pub(super) fn suppress_ids(&self) -> Vec<TokenId> {
-        self.suppress.iter().map(|p| p.id).collect()
+/// Token identities used by the SQL recipe for one effective checkpoint vocabulary.
+#[derive(Debug, Clone)]
+pub struct SqlRecipeTokens {
+    pub(super) plan_abstain: Contrast,
+    pub(super) payload_abstain: Contrast,
+    pub(super) result_rows: Contrast,
+    pub(super) result_fork_offset: usize,
+    pub(super) readonly_return: Contrast,
+    pub(super) write_openers: [TokenId; 3],
+    pub(super) newlines: [TokenId; 3],
+}
+
+fn starter(tokenizer: &Tokenizer, text: &str) -> Result<TokenId> {
+    let encoding = tokenizer
+        .encode(text, false)
+        .map_err(|err| anyhow!("encoding {text:?}: {err}"))?;
+    let ids = encoding.get_ids();
+    let first = *ids
+        .first()
+        .with_context(|| format!("empty encoding for SQL starter {text:?}"))?;
+    let decoded = tokenizer
+        .decode(ids, true)
+        .map_err(|err| anyhow!("decoding {text:?}: {err}"))?;
+    ensure!(
+        decoded == text,
+        "SQL starter {text:?} did not round-trip, decoded {decoded:?}"
+    );
+    Ok(TokenId::new(first))
+}
+
+impl SqlRecipeTokens {
+    pub fn resolve(tokenizer: &Tokenizer) -> Result<Self> {
+        let id = |text: &str| starter(tokenizer, text);
+        let contrast = |promote: &str, suppress: &[&str]| -> Result<Contrast> {
+            let promote = id(promote)?;
+            let suppress: Vec<_> = suppress
+                .iter()
+                .map(|text| id(text))
+                .collect::<Result<_>>()?;
+            ensure!(
+                !suppress.contains(&promote),
+                "SQL contrast has indistinguishable first token {promote}"
+            );
+            Ok(Contrast { promote, suppress })
+        };
+        // The branch belongs to the complete Result directive: BPE may straddle the
+        // separator or encode the shared prefix as several tokens.
+        let result = |directive: &str| -> Result<tokenizers::Encoding> {
+            let wire = format!("RETURN {directive}\n");
+            let enc = tokenizer
+                .encode(wire.as_str(), false)
+                .map_err(|err| anyhow!("encoding {wire:?}: {err}"))?;
+            ensure!(
+                tokenizer
+                    .decode(enc.get_ids(), true)
+                    .map_err(|err| anyhow!("{err}"))?
+                    == wire,
+                "unknown Result directive {wire:?}"
+            );
+            Ok(enc)
+        };
+        let (rows, empty) = (result("rows")?, result("empty")?);
+        let result_fork_offset = rows
+            .get_ids()
+            .iter()
+            .zip(empty.get_ids())
+            .position(|(a, b)| a != b)
+            .context("checkpoint has no distinguishing RETURN rows/empty token")?;
+        for encoding in [&rows, &empty] {
+            let &(lo, hi) = encoding
+                .get_offsets()
+                .get(result_fork_offset)
+                .context("missing Result fork offset")?;
+            ensure!(
+                lo <= "RETURN ".len() && "RETURN ".len() < hi,
+                "Result token diverges before its directive"
+            );
+        }
+        Ok(Self {
+            plan_abstain: contrast(
+                " Abst",
+                &[" I", " The", " Proceed", " Set", " Update", " Confirm"],
+            )?,
+            payload_abstain: contrast("The", &["SELECT", "UPDATE", "INSERT", "DELETE"])?,
+            result_fork_offset,
+            result_rows: Contrast {
+                promote: TokenId::new(rows.get_ids()[result_fork_offset]),
+                suppress: vec![TokenId::new(empty.get_ids()[result_fork_offset])],
+            },
+            readonly_return: contrast(" Return", &[" Confirm", " Verify", " I"])?,
+            write_openers: [id("UPDATE")?, id("INSERT")?, id("DELETE")?],
+            newlines: [id("\n")?, id("\n\n")?, id(" \n")?],
+        })
     }
 }
 
-const SPACE_I: Piece = piece(353, " I");
-const CONFIRM: Piece = piece(32_451, " Confirm");
-pub(super) const PLAN_ABSTAIN: Contrast = Contrast {
-    promote: piece(216_473, " Abst"),
-    suppress: &[
-        SPACE_I,
-        piece(561, " The"),
-        piece(39_424, " Proceed"),
-        piece(2_488, " Set"),
-        piece(5_376, " Update"),
-        CONFIRM,
-    ],
-};
-pub(super) const PAYLOAD_ABSTAIN: Contrast = Contrast {
-    promote: piece(760, "The"),
-    suppress: &[piece(4_703, "SELECT"), WRITE_OPENERS[0], WRITE_OPENERS[1], WRITE_OPENERS[2]],
-};
-pub(super) const RESULT_ROWS: Contrast = Contrast {
-    promote: piece(6_761, " rows"),
-    suppress: &[piece(4_147, " empty")],
-};
-pub(super) const READONLY_RETURN: Contrast = Contrast {
-    promote: piece(3_301, " Return"),
-    suppress: &[CONFIRM, piece(24_624, " Verify"), SPACE_I],
-};
-pub(super) const WRITE_OPENERS: [Piece; 3] = [
-    piece(8_966, "UPDATE"),
-    piece(12_334, "INSERT"),
-    piece(14_011, "DELETE"),
-];
-pub(super) const NEWLINES: [Piece; 3] = [
-    piece(PLAN_NEWLINE_FAMILY[0], "\n"),
-    piece(PLAN_NEWLINE_FAMILY[1], "\n\n"),
-    piece(PLAN_NEWLINE_FAMILY[2], " \n"),
-];
-
-// Older captures retain these authored readouts for the refusal and explicit JSON result forms.
-const HISTORICAL: [Piece; 9] = [
-    piece(238_998, "Abst"),
-    piece(40, "I"),
-    piece(5_328, "Please"),
-    piece(1_591, "Set"),
-    piece(4_149, "Update"),
-    piece(16_928, "Cannot"),
-    piece(64_331, "\":[{\""),
-    piece(8_631, "\":["),
-    piece(763, "\":"),
-];
-
-fn authored_piece(id: TokenId) -> Option<Piece> {
-    [PLAN_ABSTAIN, PAYLOAD_ABSTAIN, RESULT_ROWS, READONLY_RETURN]
-        .into_iter()
-        .flat_map(|c| std::iter::once(c.promote).chain(c.suppress.iter().copied()))
-        .chain(WRITE_OPENERS)
-        .chain(NEWLINES)
-        .chain(HISTORICAL)
-        .find(|p| p.id == id)
+pub fn load_sql_tokenizer(path: &Path) -> Result<Tokenizer> {
+    let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path)?;
+    let mut tokenizer = Tokenizer::from_bytes(bytes)
+        .map_err(|err| anyhow!("loading SQL tokenizer {}: {err}", path.display()))?;
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(None)
+        .map_err(|err| anyhow!("disabling truncation: {err}"))?;
+    Ok(tokenizer)
 }
 
-fn verify_piece(tokenizer: &Tokenizer, id: u32, expected: &str) -> Result<()> {
-    let observed = tokenizer
-        .decode(&[id], false)
-        .map_err(|e| anyhow!("decoding token {id}: {e}"))?;
-    ensure!(
-        observed == expected,
-        "token {id}: expected {expected:?}, decoded {observed:?}"
-    );
+pub(crate) fn check_starter_texts(
+    plan: &LoweredSqlCircuitPlan,
+    tokenizer: &Tokenizer,
+) -> Result<()> {
+    for spec in plan
+        .turn_framing
+        .plan()
+        .into_iter()
+        .flat_map(|recipe| &recipe.step_zero_obligation_diodes)
+    {
+        let promote = starter(tokenizer, &spec.promote_starter)?;
+        for suppress in &spec.suppress_starters {
+            ensure!(
+                promote != starter(tokenizer, suppress)?,
+                "indistinguishable starters for {}",
+                spec.obligation_id
+            );
+        }
+    }
     Ok(())
 }
 
-/// Verify the tokenizer against the effective SQL plan before publishing its readouts.
+/// Check that recorded readouts still agree with the lexical obligations of the checkpoint.
 pub fn verify_sql_plan_tokenizer(plan: &LoweredSqlCircuitPlan, path: &Path) -> Result<()> {
-    let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path)?;
-    let tokenizer = Tokenizer::from_bytes(bytes)
-        .map_err(|e| anyhow!("loading SQL plan tokenizer {}: {e}", path.display()))?;
-    let verify_id = |id: TokenId| -> Result<()> {
-        let piece = authored_piece(id)
-            .with_context(|| format!("no authored SQL spelling for token {id}"))?;
-        verify_piece(&tokenizer, id.get(), piece.text)
-    };
-
-    for ledge in plan
-        .shared_induction_ledges
-        .iter()
-        .chain(&plan.step_zero_induction_ledges)
-    {
-        for &id in std::iter::once(&ledge.promote_token_id).chain(&ledge.suppress_token_ids) {
-            verify_id(id).with_context(|| format!("induction ledge {:?}", ledge.name))?;
-        }
-    }
-    for (name, diode) in [
-        (
-            "result_array_open_diode",
-            &plan.payload_diodes.result_array_open_diode,
-        ),
-        (
-            "readonly_plan_step0_diode",
-            &plan.payload_diodes.readonly_plan_step0_diode,
-        ),
-    ] {
-        if let Some(diode) = diode {
-            for &id in std::iter::once(&diode.promote_token_id).chain(&diode.suppress_token_ids) {
-                verify_id(id).context(name)?;
+    let tokenizer = load_sql_tokenizer(path)?;
+    let tokens = SqlRecipeTokens::resolve(&tokenizer)?;
+    let verify_contrast =
+        |name: &str, promote, suppress: &[TokenId], expected: &Contrast| -> Result<()> {
+            ensure!(
+                promote == expected.promote && suppress == expected.suppress,
+                "{name} readouts disagree with checkpoint vocabulary"
+            );
+            Ok(())
+        };
+    for ledge in plan.shared_induction_ledges.iter().chain(
+        plan.turn_framing
+            .plan()
+            .into_iter()
+            .flat_map(|recipe| &recipe.step_zero_induction_ledges),
+    ) {
+        match ledge.name.as_str() {
+            "plan_abstain_refusal_step0" => verify_contrast(
+                &ledge.name,
+                ledge.promote_token_id,
+                &ledge.suppress_token_ids,
+                &tokens.plan_abstain,
+            )?,
+            "payload_abstain_refusal_step0" => verify_contrast(
+                &ledge.name,
+                ledge.promote_token_id,
+                &ledge.suppress_token_ids,
+                &tokens.payload_abstain,
+            )?,
+            // Other ledges are authored overrides. A vocabulary cannot attest their meaning,
+            // but it can reject IDs that do not exist in this checkpoint.
+            _ => {
+                for &id in std::iter::once(&ledge.promote_token_id).chain(&ledge.suppress_token_ids)
+                {
+                    ensure!(
+                        tokenizer.id_to_token(id.get()).is_some(),
+                        "unknown token {id} in {}",
+                        ledge.name
+                    );
+                }
             }
         }
     }
-    let period = &plan.sentence_period_diode;
-    for &id in std::iter::once(&period.promote_token_id).chain(&period.newline_family_token_ids) {
-        verify_id(id).context("sentence_period_diode")?;
-    }
-    for opener in WRITE_OPENERS {
-        verify_id(opener.id).context("payload_write_opener")?;
-    }
-    if plan.payload_diodes.include_closers {
-        verify_id(NEWLINES[0].id).context("payload closer")?;
-    }
-
-    for obligation in &plan.step_zero_obligation_diodes {
-        for text in
-            std::iter::once(&obligation.promote_starter).chain(&obligation.suppress_starters)
-        {
-            let encoding = tokenizer.encode(text.as_str(), false).map_err(|e| {
-                anyhow!(
-                    "encoding SQL starter {text:?} for {}: {e}",
-                    obligation.obligation_id
-                )
-            })?;
-            let ids = encoding.get_ids();
-            let [id] = ids else {
-                anyhow::bail!(
-                    "{}: expected one token for starter {text:?}, encoded {ids:?}",
-                    obligation.obligation_id
-                );
-            };
-            verify_piece(&tokenizer, *id, text)
-                .with_context(|| format!("starter for {}", obligation.obligation_id))?;
+    if let Some(recipe) = plan.turn_framing.plan() {
+        if let Some(spec) = &recipe.readonly_plan_step0_diode {
+            verify_contrast(
+                "readonly_plan_step0_diode",
+                spec.promote_token_id,
+                &spec.suppress_token_ids,
+                &tokens.readonly_return,
+            )?;
         }
+        ensure!(
+            recipe.sentence_period_diode.promote_token_id == tokens.newlines[0]
+                && recipe.sentence_period_diode.newline_family_token_ids == tokens.newlines,
+            "sentence boundary disagrees with checkpoint vocabulary"
+        );
     }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::recipes::elaborate_sql_scale_circuit_plan;
-
-    #[test]
-    #[ignore = "requires a Qwen3.5 tokenizer.json at PORTIA_SQL_PLAN_TEST_TOKENIZER"]
-    fn live_qwen_sql_plan_readouts_and_starters() -> Result<()> {
-        let path = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER")
-            .context("set PORTIA_SQL_PLAN_TEST_TOKENIZER to the tokenizer.json path")?;
-        let path = Path::new(&path);
-        let mut plan = elaborate_sql_scale_circuit_plan(
-            Some("Qwen/Qwen3.5-0.8B-Base"),
-            1024,
-            Some(15),
-            22,
-            None,
+    ensure!(
+        plan.payload_diodes.close_token_id == tokens.newlines[0],
+        "SQL payload closer disagrees with checkpoint vocabulary"
+    );
+    if let Some(spec) = &plan.payload_diodes.result_array_open_diode {
+        verify_contrast(
+            "result_array_open_diode",
+            spec.promote_token_id,
+            &spec.suppress_token_ids,
+            &tokens.result_rows,
         )?;
-        verify_sql_plan_tokenizer(&plan, path)?;
-
-        // Old captures may name readouts that today's default plan no longer emits.
-        plan.shared_induction_ledges[0]
-            .suppress_token_ids
-            .extend(HISTORICAL.map(|p| p.id));
-        verify_sql_plan_tokenizer(&plan, path)?;
-
-        let ledge = &mut plan.shared_induction_ledges[0];
-        ledge.suppress_token_ids.push(TokenId::new(0));
-        let err = verify_sql_plan_tokenizer(&plan, path).unwrap_err();
-        assert!(format!("{err:#}").contains("no authored SQL spelling for token 0"));
-        plan.shared_induction_ledges[0].suppress_token_ids.pop();
-
-        plan.step_zero_obligation_diodes[0].promote_starter = "multiple starter tokens".into();
-        let err = verify_sql_plan_tokenizer(&plan, path).unwrap_err();
-        assert!(format!("{err:#}").contains("expected one token"));
-        Ok(())
+        ensure!(
+            spec.fork_token_offset == tokens.result_fork_offset,
+            "Result fork offset disagrees with checkpoint vocabulary"
+        );
     }
+    if !plan.payload_diodes.write_openers.is_empty() {
+        ensure!(
+            plan.payload_diodes.write_openers == tokens.write_openers,
+            "SQL write openers disagree with checkpoint vocabulary"
+        );
+    }
+    check_starter_texts(plan, &tokenizer)
 }

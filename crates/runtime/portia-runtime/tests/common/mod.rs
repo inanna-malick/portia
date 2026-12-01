@@ -374,3 +374,9 @@ impl EpistemicDomainEnv for MockDomainEnv {
         }
     }
 }
+
+
+pub fn calibration_header(mode: Mode) -> portia_runtime::CalibrationTurnTokens {
+    portia_runtime::CalibrationTurnTokens::new(mode, mode_tokens(mode).into_iter()
+        .map(|(id, piece)| (id, piece.to_owned())).collect(), portia_core::bpe::TOKEN_NEWLINE).unwrap()
+}

@@ -8,9 +8,19 @@ use portia_compiler::wire::{ResidualSource, WireCartridgeManifestJson, TOTAL_RES
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
 use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
 
-const TOKENIZER: &[u8] = include_bytes!("../../../tests/fixtures/sql_recipe_tokenizer.json");
+const TOKENIZER: &[u8] = include_bytes!("../../../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json");
 
 const DENSE_4B: &str = r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"qwen3_5","text_config":{"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9216}}"#;
+
+// Keep alias resolution and checkpoint lowering offline under deterministic, contiguous vocabularies.
+fn fixture_checkpoint(dir: &std::path::Path, family: &str, width: usize, layers: usize, intermediate: usize) {
+    let schedule: Vec<_> = (0..layers).map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }).collect();
+    let cfg=serde_json::json!({"_name_or_path":family,"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","dtype":"bfloat16","hidden_size":width,"num_hidden_layers":layers,"intermediate_size":intermediate,"layer_types":schedule}});
+    std::fs::write(dir.join("config.json"),cfg.to_string()).unwrap();
+    // A valid empty safetensors file binds this offline fixture's weight metadata.
+    std::fs::write(dir.join("model.safetensors"), [8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', 32, 32, 32, 32, 32, 32]).unwrap();
+    std::fs::write(dir.join("tokenizer.json"),TOKENIZER).unwrap();
+}
 
 fn run_compile(out: &std::path::Path, flags: &[&str]) -> anyhow::Result<()> {
     use clap::Parser;
@@ -25,6 +35,18 @@ fn run_compile(out: &std::path::Path, flags: &[&str]) -> anyhow::Result<()> {
     let Commands::Compile(args) = cli.command else {
         unreachable!()
     };
+    let mut args = args;
+    let fixture = tempfile::tempdir()?;
+    if let Some(model) = &args.model {
+        if !std::path::Path::new(model).exists() && args.tokenizer.is_none() {
+            if let Ok(portia_core::ModelFamily::Qwen3_5 { .. }) = portia_core::ModelFamily::parse_flexible(model) {
+                let family = portia_core::ModelFamily::parse_flexible(model)?.canonical_id();
+                let geometry = portia_rpc::resolve_qwen_scale_band(&family).unwrap().geometry();
+                fixture_checkpoint(fixture.path(), &family, geometry.hidden_dim, geometry.num_layers, geometry.base_intermediate_size);
+                args.tokenizer = Some(fixture.path().join("tokenizer.json"));
+            }
+        }
+    }
     crate::cli_commands::compile_subcommand(&args)
 }
 
@@ -49,8 +71,10 @@ fn compile_standalone_sql_plans_from_catalog() {
             .iter()
             .find(|ledge| ledge["name"] == "payload_abstain_refusal_step0")
             .unwrap();
-        assert_eq!(abstain["promote_token_id"], 760);
-        assert_eq!(abstain["suppress_token_ids"], serde_json::json!([4703, 8966, 12334, 14011]));
+        let vocab: serde_json::Value = serde_json::from_slice(TOKENIZER).unwrap();
+        let vocab = &vocab["model"]["vocab"];
+        assert_eq!(abstain["promote_token_id"], vocab["The"]);
+        assert_eq!(abstain["suppress_token_ids"], serde_json::json!([vocab["SELECT"],vocab["UPDATE"],vocab["INSERT"],vocab["DELETE"]]));
         assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
         let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
             serde_json::from_value(json.clone()).unwrap();
@@ -63,7 +87,8 @@ fn standalone_local_snapshot_and_catalog_plans_match() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().to_str().unwrap();
     let out = dir.path().join("plan.json");
-    let mut dense: serde_json::Value = serde_json::from_str(DENSE_4B).unwrap();
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-4B-Base", 2560, 32, 9216);
+    let mut dense: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
     dense["text_config"]["model_type"] = "qwen3_5_text".into();
     std::fs::write(dir.path().join("config.json"), dense.to_string()).unwrap();
     std::fs::write(dir.path().join("tokenizer.json"), TOKENIZER).unwrap();
@@ -118,12 +143,10 @@ fn standalone_plan_never_replaces_a_snapshot_input_or_an_alias() {
     let root = dir.path();
     let snapshot = root.join("snapshot");
     fs::create_dir(&snapshot).unwrap();
-    fs::write(
-        root.join("config-blob"),
-        DENSE_4B.replace("qwen3_5", "qwen3_5_text"),
-    )
-    .unwrap();
+    fixture_checkpoint(&snapshot, "Qwen/Qwen3.5-4B-Base", 2560, 32, 9216);
+    fs::rename(snapshot.join("config.json"), root.join("config-blob")).unwrap();
     symlink("../config-blob", snapshot.join("config.json")).unwrap();
+    fs::write(snapshot.join("tokenizer.json"), TOKENIZER).unwrap();
     let flags = ["--emit-circuit-plan", "--model", snapshot.to_str().unwrap()];
     run_compile(&root.join("plan.json"), &flags).unwrap();
     let provenance = snapshot.join("portia_model_provenance.json");
@@ -216,6 +239,7 @@ fn compile_plan_from_capture_preserves_geometry() {
     let expected = dir.path().join("expected.json");
     let capture_path = capture.to_str().unwrap();
     let flags = ["--input-json", capture_path, "--emit-circuit-plan"];
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-4B-Base", 2, 8, 16);
     let mut header = serde_json::json!({"activations":{"6":[[0.25, 0.5]]}});
     for family in [None, Some("Qwen/Qwen3.5-4B-Base")] {
         if let Some(family) = family {
@@ -236,6 +260,7 @@ fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
     let capture = dir.path().join("capture.json");
     fs::write(&capture, r#"{"activations":{"6":[[0.25,0.5]]}}"#).unwrap();
     let tokenizer = dir.path().join("tokenizer.json");
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 2, 8, 16);
     let original = TOKENIZER;
     fs::write(&tokenizer, original).unwrap();
     let hard = dir.path().join("hard.json");
@@ -273,6 +298,7 @@ fn capture_publication_protects_each_input_alias_and_existing_readers() {
     use std::{fs, io::Read, os::unix::fs::symlink};
     let dir = tempfile::tempdir().unwrap();
     let capture = dir.path().join("capture.json");
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 2, 8, 16);
     let bytes = br#"{"activations":{"6":[[0.25,0.5]]}}"#;
     fs::write(&capture, bytes).unwrap();
     let hard = dir.path().join("hard.json");
@@ -301,7 +327,7 @@ fn capture_publication_protects_each_input_alias_and_existing_readers() {
     let mut previous = String::new();
     existing.read_to_string(&mut previous).unwrap();
     assert_eq!(previous, "previous");
-    let plan = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture).unwrap();
+    let (plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture, None).unwrap();
     assert_eq!(
         fs::read(out).unwrap(),
         serde_json::to_vec_pretty(&plan).unwrap()
@@ -316,6 +342,7 @@ fn capture_export_preserves_the_recorded_router_selection() {
     let out = dir.path().join("plan.json");
     run_compile(&out, &["--emit-circuit-plan", "--model", "2b-base"]).unwrap();
     let mut recorded: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
     let selection = "exit_speaker_boost_rules";
     let defaults = recorded["orient_router"][selection].clone();
     for rules in [
@@ -362,6 +389,7 @@ fn tokenizer_mismatches_leave_the_prior_export_intact() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("plan.json");
     let tokenizer = dir.path().join("tokenizer.json");
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 1024, 24, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE);
     let flags = [
         "--emit-circuit-plan",
         "--model",
@@ -378,6 +406,9 @@ fn tokenizer_mismatches_leave_the_prior_export_intact() {
         let vocab = spec["model"]["vocab"].as_object_mut().unwrap();
         let id = vocab.remove(piece).unwrap();
         vocab.insert("wrong".into(), id);
+        for token in spec["added_tokens"].as_array_mut().unwrap() {
+            if token["content"] == piece { token["content"] = "wrong".into(); }
+        }
         fs::write(&tokenizer, spec.to_string()).unwrap();
         let error = run_compile(&out, &flags).unwrap_err();
         assert!(format!("{error:#}").contains("tokenizer.json"), "{error:#}");
@@ -422,14 +453,16 @@ fn compile_cartridge_preserves_original_plan_capture_sha256() {
         compile_cartridge_with_plan_validator, compute_canonical_capture_sha256,
         CompileSessionMutability,
     };
-    use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, validate_sql_plan};
+    use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, validate_sql_plan, SqlRecipeSnapshot};
 
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("capture.json");
     write_test_capture_json(&input);
     let mut capture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
-    let plan = elaborate_sql_scale_circuit_plan(None, 16, None, 6, None).unwrap();
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 16, 8, 32);
+    let checkpoint = SqlRecipeSnapshot::open(dir.path(), Some("Qwen/Qwen3.5-0.8B-Base")).unwrap();
+    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, 16, None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
     let mut wire = serde_json::to_value(plan).unwrap();
     wire["aux_layer"] = serde_json::Value::Null;
     wire["width_scale"] = serde_json::json!(1);
