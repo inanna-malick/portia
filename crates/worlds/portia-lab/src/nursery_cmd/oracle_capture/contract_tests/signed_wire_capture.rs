@@ -368,16 +368,12 @@ fn release_signed_native_capture() -> Result<()> {
                         .all(|s| !s.text.contains("<|im_start|>system\n"))
             );
             if label == "post" {
-                let turn =
-                    &spans[d["tape"]["turn"][0].as_u64().context("missing turn span")? as usize];
-                ensure!(
-                    turn.text.starts_with("<|im_start|>assistant\n<think>\n")
-                        && turn.text.contains("</think>\n\n[MODE:")
-                        && turn
-                            .token_ids
-                            .windows(5)
-                            .any(|ids| ids == [248069, 271, 58, 22098, 25])
-                );
+                let turn = &d["tape"]["turn"];
+                let thought = &spans[turn[0].as_u64().context("missing thought span")? as usize];
+                let router = &spans[turn[1].as_u64().context("missing router span")? as usize];
+                ensure!(thought.text.starts_with("<|im_start|>assistant\n<think>\n")
+                    && thought.text.ends_with("</think>") && thought.token_ids.last() == Some(&248069)
+                    && router.text.starts_with("\n\n[MODE:") && router.token_ids.starts_with(&[271, 58, 22098, 25]));
             }
         }
         fs::write(
