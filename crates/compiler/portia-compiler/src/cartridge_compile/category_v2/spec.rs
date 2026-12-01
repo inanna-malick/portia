@@ -66,7 +66,9 @@ pub struct NativeRealization {
     pub controls: Vec<NativeControlArtifact>,
     pub bisimulation_holds: bool,
     pub exact_bf16_zero_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_neg_max_gate_bf16: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_neg_exact_zero_fraction: Option<f64>,
     pub manifest: WireCartridgeManifestJson,
     #[serde(skip)]
