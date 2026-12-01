@@ -48,6 +48,16 @@ pub fn read_sql_fit_capture(
         Ok(())
     })?;
     let plan = plan.context("missing authored SQL fit plan")?;
+    for rule in plan.orient_router.margin_assists.keys() {
+        if let Some(ob) = spec.obligations.iter().flatten().find(|ob| ob.obligation_id == rule.as_str()) {
+            ensure!(
+                ob.mount.policy() == portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::OrientTrunk)
+                    && ob.expected_mode == Some(rule.expected_mode())
+                    && ob.layer.get() == plan.target_layer,
+                "source mode, bank or pivot layer differs from the declared SQL margin decision for {rule}"
+            );
+        }
+    }
     spec.hydrate_fit_readouts(path, installed)?;
     project_decision_readouts(&plan, &mut spec.fit_evidence)?;
     Ok(spec)
