@@ -11,6 +11,7 @@ mod native_replace;
 mod physical;
 pub mod stance_capture;
 pub use physical::CategoryCircuitEvidence;
+mod scoped;
 mod slot_fit;
 mod spec;
 
@@ -437,6 +438,7 @@ pub fn compile_category_v2_bundle(
     });
 
     let mut capture = bind_sidecar_if_present(input_json, &spec, plan)?;
+    spec.validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
 
     if spec.slot_obligations.iter().any(|ob| ob.contrastive_stance.is_some()) {
         anyhow::ensure!(matches!(plan.placement, CircuitPlacementKind::StaticHfSafetensors {

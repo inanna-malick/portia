@@ -97,7 +97,7 @@ pub struct CategoryNativeMlpBlockSpec {
 pub enum GateRowSource {
     #[default]
     Inherited,
-    ScopedSidecar { sibling_pair_ids: std::collections::BTreeSet<String> },
+    ScopedSidecar { sibling_rows: BTreeMap<String, usize> },
 }
 
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].
