@@ -68,3 +68,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 `export_safetensors/qwen/certified.rs` verifies each audited native or widened BF16 gate, up and down triplet in the staged checkpoint before publication. Certified exports require the full measured bank set and reject additional export-only edits.
 
 Static placement candidates use `export_safetensors/receipt/placement/` to verify the exact manifest and checkpoint against a pinned operator result. The verifier recalculates the registered static SQL writer's held-out mode repairs, bilateral gains, background and ablation gates on the original and COUNT projections. `--placement-diagnostic` enables export to collect this evidence. Read the typed `placement_custody` in the export receipt to distinguish supervised release from a diagnostic checkpoint.
+
+`export_safetensors/pin_intent.rs` lowers checked lexical events into grouped DeltaNet heads and verifies source/staged checkpoint vocabulary and norm operands. Its stock oracle is `pin_intent_stock_hf_export_latches_independently_until_discharge_or_close`.

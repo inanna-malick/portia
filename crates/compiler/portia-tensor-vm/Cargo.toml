@@ -8,6 +8,7 @@ description = "Portia's tensor-register VM table compiler and reference evaluato
 
 [dependencies]
 bytemuck.workspace = true
+half.workspace = true
 safetensors-surgeon.workspace = true
 safetensors.workspace = true
 serde.workspace = true

@@ -1,352 +1,349 @@
-//! Stream and verify calibrated native Qwen residual, lexical, and readout ports.
+//! Bind a lexical register directly to a private first-layer head. All
+//! effective rows are checked at their stock BF16 input-RMSNorm boundary.
+use super::{invalid, RegisterControls};
 use crate::TensorVmError;
+use half::bf16;
 use safetensors::Dtype;
 use safetensors_surgeon::{
-    discover_checkpoint_shards, read_safetensors_header, Qwen35GeometryWitness,
+    read_checkpoint_tensor_f64, resolve_checkpoint_tensor_shard, Qwen35GeometryWitness,
 };
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
-pub(super) fn invalid(reason: impl Into<String>) -> TensorVmError {
-    TensorVmError::InvalidConfig(reason.into())
-}
-
-pub(super) fn io(path: &Path, source: std::io::Error) -> TensorVmError {
-    TensorVmError::Io {
-        path: path.to_owned(),
-        source,
-    }
-}
-
-pub(super) fn config(path: &Path) -> Result<Value, TensorVmError> {
-    let file = File::open(path).map_err(|e| io(path, e))?;
-    serde_json::from_reader(file).map_err(|source| TensorVmError::Json {
-        context: path.display().to_string(),
-        source,
-    })
-}
-
-fn verify_cells(
-    file: &mut File,
-    path: &Path,
+pub struct LexicalReceiver {
+    file: PathBuf,
     start: u64,
-    bytes: usize,
-    name: &str,
-    mut accepts: impl FnMut(usize, f32) -> bool,
-) -> Result<(), TensorVmError> {
-    visit_cells(file, path, name, start, bytes, Dtype::F32, |i, value| {
-        if accepts(i, value) {
-            Ok(())
-        } else {
-            Err(invalid(format!(
-                "uncalibrated native port {name}[{i}]: unexpected value {value}"
-            )))
-        }
-    })
+    rows: usize,
+    hidden: usize,
+    epsilon: f32,
+    gains: Vec<f32>,
 }
 
-fn visit_cells(
-    file: &mut File,
-    path: &Path,
-    name: &str,
-    start: u64,
-    bytes: usize,
-    dtype: Dtype,
-    mut visit: impl FnMut(usize, f32) -> Result<(), TensorVmError>,
-) -> Result<(), TensorVmError> {
-    let stride = if dtype == Dtype::F32 {
-        4
-    } else if dtype == Dtype::BF16 {
-        2
-    } else {
-        return Err(invalid(format!(
-            "unsupported native port dtype {dtype:?} in {name}"
-        )));
-    };
-    if !bytes.is_multiple_of(stride) {
-        return Err(invalid("partial native port cell"));
-    }
-    file.seek(SeekFrom::Start(start)).map_err(|e| io(path, e))?;
-    let mut buffer = [0; 16 * 1024];
-    let mut cell = 0;
-    let mut left = bytes;
-    while left > 0 {
-        let size = left.min(buffer.len());
-        file.read_exact(&mut buffer[..size])
-            .map_err(|e| io(path, e))?;
-        for word in buffer[..size].chunks_exact(stride) {
-            let value = if stride == 4 {
-                f32::from_le_bytes([word[0], word[1], word[2], word[3]])
-            } else {
-                f32::from_bits(u32::from(u16::from_le_bytes([word[0], word[1]])) << 16)
-            };
-            if !value.is_finite() {
-                return Err(invalid(format!("non-finite native port {name}[{cell}]")));
-            }
-            visit(cell, value)?;
-            cell += 1;
-        }
-        left -= size;
-    }
-    Ok(())
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+fn rounded(x: f32) -> f32 {
+    bf16::from_f32(x).to_f32()
 }
 
-/// Verify every coordinate of the caller's declared lexical basis and readout,
-/// the host norm scales, and the inert native residual writers. The source
-/// checkpoint must be immutable throughout validation and patch application.
-pub fn verify_calibrated_fp32_bus(
-    source: &Path,
-    geometry: &Qwen35GeometryWitness,
-    vocab_size: usize,
-    mut accepts_embedding: impl FnMut(usize, usize, f32) -> bool,
-    mut accepts_unembedding: impl FnMut(usize, usize, f32) -> bool,
-) -> Result<(), TensorVmError> {
-    let cfg = config(&source.join("config.json"))?;
-    let text = cfg.get("text_config").unwrap_or(&cfg);
-    if text.get("attention_bias").and_then(Value::as_bool) == Some(true) {
-        return Err(invalid(
-            "biased attention output ports are unsupported by the calibrated FP32 backend",
-        ));
-    }
-    if text.get("tie_word_embeddings").and_then(Value::as_bool) != Some(false) {
-        return Err(invalid(
-            "native bus requires an independent, untied lm_head",
-        ));
-    }
-    let width = geometry.hidden_size();
-    let shards = discover_checkpoint_shards(source)?;
-    let mut required = BTreeSet::from([
-        "lm_head.weight".to_string(),
-        "model.embed_tokens.weight".into(),
-        "model.norm.weight".into(),
-    ]);
-    for layer in 0..geometry.num_hidden_layers() {
-        let prefix = format!("model.layers.{layer}");
-        for suffix in [
-            "input_layernorm.weight",
-            "post_attention_layernorm.weight",
-            "mlp.down_proj.weight",
-        ] {
-            required.insert(format!("{prefix}.{suffix}"));
+impl LexicalReceiver {
+    pub fn open(
+        source: &Path,
+        g: &Qwen35GeometryWitness,
+        effective_vocab: usize,
+    ) -> Result<Self, TensorVmError> {
+        let candidates = [
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.llm.embed_tokens.weight",
+        ];
+        let (file, name, base, info) = resolve_checkpoint_tensor_shard(source, &candidates)?;
+        if info.dtype != Dtype::BF16
+            || info.shape.len() != 2
+            || info.shape[1] != g.hidden_size()
+            || effective_vocab == 0
+            || effective_vocab > info.shape[0]
+        {
+            return Err(invalid("native lexical receiver requires a BF16 checkpoint embedding spanning the effective vocabulary"));
         }
-        match geometry.layer_type(layer) {
-            Some(safetensors_surgeon::Qwen35LayerType::LinearAttention) => {
-                required.insert(format!("{prefix}.linear_attn.out_proj.weight"));
-                required.insert(format!("{prefix}.linear_attn.norm.weight"));
-            }
-            Some(safetensors_surgeon::Qwen35LayerType::FullAttention) => {
-                required.insert(format!("{prefix}.self_attn.o_proj.weight"));
-            }
-            None => return Err(invalid("missing attention layer when binding native ports")),
+        let prefix = name.trim_end_matches("embed_tokens.weight");
+        let (shape, gamma) = read_checkpoint_tensor_f64(
+            source,
+            &[format!("{prefix}layers.0.input_layernorm.weight")],
+        )?;
+        if shape != [g.hidden_size()]
+            || gamma
+                .iter()
+                .any(|w| !w.is_finite() || (1. + w).abs() < 1e-6)
+        {
+            return Err(invalid(
+                "invalid Qwen input RMSNorm gain at the lexical receiver",
+            ));
         }
-    }
-    for shard in shards.shard_filenames {
-        let path = source.join(shard);
-        let (base, metadata) = read_safetensors_header(&path)?;
-        let mut file = File::open(&path).map_err(|e| io(&path, e))?;
-        for (physical, info) in metadata.tensors() {
-            let name = physical.replace("model.language_model.", "model.");
-            if !required.remove(&name) {
-                continue;
-            }
-            if info.dtype != Dtype::F32 {
-                return Err(invalid(format!(
-                    "native lowering requires FP32 checkpoint ports; {name} is {:?}",
-                    info.dtype
-                )));
-            }
-            let (offset, end) = info.data_offsets;
-            let start = base
-                .checked_add(offset as u64)
-                .ok_or_else(|| invalid("native port tensor offset overflow"))?;
-            let bytes = end - offset;
-            if name == "model.embed_tokens.weight" || name == "lm_head.weight" {
-                if info.shape != [vocab_size, width] {
-                    return Err(invalid(format!(
-                        "calibrated {name} shape disagrees with lexer and residual width"
-                    )));
-                }
-                let accepts: &mut dyn FnMut(usize, usize, f32) -> bool = if name == "lm_head.weight"
-                {
-                    &mut accepts_unembedding
-                } else {
-                    &mut accepts_embedding
-                };
-                verify_cells(&mut file, &path, start, bytes, &name, |i, value| {
-                    accepts(i / width, i % width, value)
-                })?;
-            } else {
-                // Qwen residual RMSNorm uses (weight + 1). DeltaNet's value
-                // norm instead uses the literal weight. A disabled base writer
-                // preserves the certified lexical/constant/workspace axes.
-                let expected = f32::from(name.ends_with(".linear_attn.norm.weight"));
-                verify_cells(&mut file, &path, start, bytes, &name, |_, value| {
-                    value == expected
-                })?;
-            }
-        }
-    }
-    if let Some(missing) = required.first() {
-        return Err(invalid(format!("missing native port tensor {missing}")));
-    }
-    Ok(())
-}
-
-/// Prove a set of token-triggered unit pulses at a stock Qwen3.5 DeltaNet input.
-/// Per-token embeddings are exhaustive, including rows beyond the tokenizer vocabulary.
-/// For a later host, an inert residual prefix preserves both coordinates and their RMS.
-pub fn verify_token_pulse_ports(
-    source: &Path,
-    geometry: &Qwen35GeometryWitness,
-    layer: usize,
-    tokenizer_rows: usize,
-    controls: &BTreeMap<usize, BTreeSet<u32>>,
-) -> Result<(), TensorVmError> {
-    use safetensors_surgeon::{
-        load_checkpoint_headers, resolve_checkpoint_tensor_shard, Qwen35LayerType,
-    };
-
-    let width = geometry.hidden_size();
-    if controls.is_empty()
-        || controls.iter().any(|(wire, ids)| {
-            *wire >= width || ids.is_empty() || ids.iter().any(|id| *id as usize >= tokenizer_rows)
-        })
-    {
-        return Err(invalid(
-            "invalid native token pulse wires or effective tokenizer rows",
-        ));
-    }
-    if geometry.layer_type(layer) != Some(Qwen35LayerType::LinearAttention) {
-        return Err(invalid(
-            "native pulse receiver must be a Qwen3.5 DeltaNet layer",
-        ));
-    }
-    let cfg = config(&source.join("config.json"))?;
-    let cfg = cfg.get("text_config").unwrap_or(&cfg);
-    let vocab = cfg["vocab_size"]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|v| *v >= tokenizer_rows)
-        .ok_or_else(|| invalid("invalid checkpoint vocabulary for native pulses"))?;
-    let headers = load_checkpoint_headers(source)?;
-    let mut embeddings = [
-        "model.embed_tokens.weight",
-        "model.language_model.embed_tokens.weight",
-        "model.llm.embed_tokens.weight",
-    ]
-    .into_iter()
-    .filter(|name| headers.contains_key(*name));
-    let embedding = embeddings
-        .next()
-        .ok_or_else(|| invalid("missing native pulse embedding tensor"))?;
-    if embeddings.next().is_some() {
-        return Err(invalid("ambiguous native pulse embedding tensors"));
-    }
-    let prefix = embedding.trim_end_matches("embed_tokens.weight");
-    let visit = |name: &str, action: &mut dyn FnMut(usize, f32) -> Result<(), TensorVmError>| {
-        let (path, _, base, info) = resolve_checkpoint_tensor_shard(source, &[name])?;
-        let (offset, end) = info.data_offsets;
         let start = base
-            .checked_add(offset as u64)
-            .ok_or_else(|| invalid("native pulse tensor offset overflow"))?;
-        let mut file = File::open(&path).map_err(|e| io(&path, e))?;
-        visit_cells(
-            &mut file,
-            &path,
-            name,
+            .checked_add(info.data_offsets.0 as u64)
+            .ok_or_else(|| invalid("embedding offset overflow"))?;
+        Ok(Self {
+            file,
             start,
-            end - offset,
-            info.dtype,
-            action,
-        )
-    };
-    // A nonzero earlier attention or MLP output can alter the row energy even when its
-    // write lies outside the control coordinates. In that case the command amplitude
-    // depends on the live prefix and the embedding no longer proves a unit pulse.
-    if layer > 0 && (cfg["attention_bias"] == true || cfg["mlp_bias"] == true) {
-        return Err(invalid("cannot certify a biased native pulse prefix"));
+            rows: effective_vocab,
+            hidden: g.hidden_size(),
+            epsilon: g.rms_norm_eps(),
+            gains: gamma.iter().map(|w| (1. + w) as f32).collect(),
+        })
     }
-    for i in 0..layer {
-        let attention = match geometry.layer_type(i) {
-            Some(Qwen35LayerType::LinearAttention) => "linear_attn.out_proj",
-            Some(Qwen35LayerType::FullAttention) => "self_attn.o_proj",
-            None => return Err(invalid("missing layer in native pulse prefix")),
+
+    fn visit(
+        &self,
+        mut f: impl FnMut(u32, &[f32]) -> Result<(), TensorVmError>,
+    ) -> Result<(), TensorVmError> {
+        let io = |source| TensorVmError::Io {
+            path: self.file.clone(),
+            source,
         };
-        for writer in [attention, "mlp.down_proj"] {
-            let tensor = format!("{prefix}layers.{i}.{writer}.weight");
-            let info = headers
-                .get(&tensor)
-                .ok_or_else(|| invalid(format!("missing native pulse prefix writer {tensor}")))?;
-            if info.shape.len() != 2 || info.shape[0] != width || info.shape[1] == 0 {
-                return Err(invalid(format!(
-                    "invalid native pulse prefix writer {tensor}"
-                )));
+        let mut stream = BufReader::with_capacity(256 * 1024, File::open(&self.file).map_err(io)?);
+        stream.seek(SeekFrom::Start(self.start)).map_err(io)?;
+        let mut bytes = vec![0; 2 * self.hidden];
+        let mut row = vec![0.; self.hidden];
+        for id in 0..self.rows {
+            stream.read_exact(&mut bytes).map_err(io)?;
+            for (x, cell) in row.iter_mut().zip(bytes.chunks_exact(2)) {
+                *x = bf16::from_le_bytes([cell[0], cell[1]]).to_f32();
             }
-            let mut zero = |cell: usize, value| {
-                if value == 0. {
-                    Ok(())
-                } else {
-                    Err(invalid(format!(
-                        "live upstream writer {tensor}[{cell}] prevents unit pulse verification"
-                    )))
+            let rms = (dot(&row, &row) / self.hidden as f32 + self.epsilon).sqrt();
+            for (x, g) in row.iter_mut().zip(&self.gains) {
+                *x = rounded(*x / rms * g);
+            }
+            if row.iter().any(|w| !w.is_finite()) {
+                return Err(invalid("non-finite native lexical row"));
+            }
+            f(
+                u32::try_from(id).map_err(|_| invalid("native lexical row index overflow"))?,
+                &row,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn cards(
+        &self,
+        commands: &[LexicalCommands],
+    ) -> Result<Vec<RegisterControls>, TensorVmError> {
+        let triggers: BTreeSet<_> = commands
+            .iter()
+            .flat_map(|c| c.write_ids().chain(c.read.iter().copied()))
+            .collect();
+        if triggers.iter().any(|&x| x as usize >= self.rows) {
+            return Err(invalid("lexical command outside effective vocabulary"));
+        }
+        let mut mean = vec![0f64; self.hidden];
+        let mut observed = BTreeMap::new();
+        self.visit(|id, row| {
+            for (s, &x) in mean.iter_mut().zip(row) {
+                *s += f64::from(x);
+            }
+            if triggers.contains(&id) {
+                observed.insert(id, row.to_vec());
+            }
+            Ok(())
+        })?;
+        let mean: Vec<f32> = mean
+            .into_iter()
+            .map(|x| (x / self.rows as f64) as f32)
+            .collect();
+        let norm = dot(&mean, &mean);
+        if norm < 1e-8 || !norm.is_finite() {
+            return Err(invalid("no positive homogeneous rail at lexical consumer"));
+        }
+        let rail: Vec<_> = mean.iter().map(|x| rounded(x / norm)).collect();
+        let mut candidates: Vec<_> = commands
+            .iter()
+            .map(|c| {
+                let writes = c.write_ids().collect::<BTreeSet<_>>();
+                Ok((
+                    Cap::new(writes, &observed, &rail)?,
+                    Cap::new(c.read.clone(), &observed, &rail)?,
+                ))
+            })
+            .collect::<Result<_, TensorVmError>>()?;
+        self.visit(|id, row| {
+            let r = dot(&rail, row);
+            if !(0.25..=4.).contains(&r) {
+                return Err(invalid(
+                    "homogeneous positive rail fails at an effective token",
+                ));
+            }
+            for (w, q) in &mut candidates {
+                w.observe(id, row, r);
+                q.observe(id, row, r);
+            }
+            Ok(())
+        })?;
+        let mut result = Vec::with_capacity(commands.len());
+        for ((write, read), cmd) in candidates.into_iter().zip(commands) {
+            let signed: Vec<_> = cmd
+                .write_ids()
+                .map(|id| {
+                    (
+                        &observed[&id][..],
+                        if cmd.latch.contains(&id) { 1. } else { -1. },
+                    )
+                })
+                .collect();
+            result.push(RegisterControls {
+                write: write.finish(&rail, self)?,
+                read: read.finish(&rail, self)?,
+                rail: rail.clone(),
+                latch: interpolate(&signed)?,
+            });
+        }
+        // Verify the *quantized* projection of every active and dormant control at its physical source.
+        self.visit(|id, row| {
+            for (card, cmd) in result.iter().zip(commands) {
+                let w = cmd.latch.contains(&id) || cmd.clear.contains(&id);
+                let q = cmd.read.contains(&id);
+                let score = |v: &[f32]| rounded(dot(v, row));
+                if score(&card.write) * (if w { 1. } else { -1. }) < 1.
+                    || score(&card.read) * (if q { 1. } else { -1. }) < 1.
+                    || (w
+                        && (score(&card.latch) - (if cmd.latch.contains(&id) { 1. } else { -1. }))
+                            .abs()
+                            > 0.025)
+                {
+                    return Err(invalid("quantized lexical detector fails consumer margin"));
                 }
-            };
-            visit(&tensor, &mut zero)?;
-            let bias = format!("{prefix}layers.{i}.{writer}.bias");
-            if headers.contains_key(&bias) {
-                visit(&bias, &mut zero)?;
             }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+}
+
+pub struct LexicalCommands {
+    pub latch: BTreeSet<u32>,
+    pub clear: BTreeSet<u32>,
+    pub read: BTreeSet<u32>,
+}
+
+impl LexicalCommands {
+    fn write_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.latch.union(&self.clear).copied()
+    }
+}
+
+struct Cap {
+    active: BTreeSet<u32>,
+    normal: Vec<f32>,
+    active_min: f32,
+    background_max: f32,
+}
+
+impl Cap {
+    fn new(
+        ids: BTreeSet<u32>,
+        rows: &BTreeMap<u32, Vec<f32>>,
+        rail: &[f32],
+    ) -> Result<Self, TensorVmError> {
+        // Remove common-mode energy before constructing the spherical cap. This
+        // keeps the exhaustive negative margin independent of the reference rail.
+        let r2 = dot(rail, rail);
+        let centered: Vec<Vec<_>> = ids
+            .iter()
+            .map(|id| {
+                let row = &rows[id];
+                let a = dot(row, rail) / r2;
+                row.iter().zip(rail).map(|(x, r)| x - a * r).collect()
+            })
+            .collect();
+        let target: Vec<_> = centered
+            .iter()
+            .zip(&ids)
+            .map(|(c, id)| (c.as_slice(), dot(&rows[id], rail)))
+            .collect();
+        Ok(Self {
+            normal: interpolate(&target)?,
+            active: ids,
+            active_min: f32::INFINITY,
+            background_max: f32::NEG_INFINITY,
+        })
+    }
+    fn observe(&mut self, id: u32, row: &[f32], r: f32) {
+        let hit = dot(&self.normal, row) / r;
+        if self.active.contains(&id) {
+            self.active_min = self.active_min.min(hit);
+        } else {
+            self.background_max = self.background_max.max(hit);
         }
     }
-    let norm = format!("{prefix}layers.{layer}.input_layernorm.weight");
-    if headers.get(&norm).is_none_or(|t| t.shape != [width])
-        || headers[embedding].shape != [vocab, width]
-    {
-        return Err(invalid(
-            "native pulse embedding or input RMSNorm shape mismatch",
-        ));
-    }
-    let mut gains = vec![0.; width];
-    visit(&norm, &mut |i, w| {
-        gains[i] = 1.0 + w;
-        Ok(())
-    })?;
-    let dtype = headers[embedding].dtype;
-    let mut row = vec![0.; width];
-    visit(embedding, &mut |i, value| {
-        let col = i % width;
-        row[col] = value;
-        if col + 1 != width {
-            return Ok(());
+    fn finish(&self, rail: &[f32], receiver: &LexicalReceiver) -> Result<Vec<f32>, TensorVmError> {
+        let gap = self.active_min - self.background_max;
+        if !gap.is_finite() {
+            return Err(invalid("lexical cap needs positive and negative support"));
         }
-        let token = i / width;
-        let mut row_rms = None;
-        for (&wire, triggers) in controls {
-            let active = u32::try_from(token).is_ok_and(|t| triggers.contains(&t));
-            let correct = if active {
-                let rms = *row_rms.get_or_insert_with(|| {
-                    let sum: f64 = row.iter().map(|&x| f64::from(x).powi(2)).sum();
-                    if sum > f64::from(f32::MAX) {
-                        f64::INFINITY
-                    } else {
-                        (sum / width as f64 + f64::from(geometry.rms_norm_eps())).sqrt()
+        if gap < 0.04 {
+            // A union of several command rows can need a different hyperplane
+            // than their centroid. Project onto the actual linear inequalities.
+            // Keep only one candidate vector regardless of vocabulary size.
+            let rr = dot(rail, rail);
+            let mut normal = self.normal.clone();
+            let mut intercept = -self.active_min;
+            for _ in 0..128 {
+                let mut changes = 0;
+                receiver.visit(|id, row| {
+                    let r = dot(rail, row);
+                    let sign = if self.active.contains(&id) { 1. } else { -1. };
+                    // Project in centered coordinates with a separately scaled affine
+                    // intercept; a strong checkpoint mean otherwise hides the controls.
+                    let norm2 = (dot(row, row) / (r * r) - 1. / rr).max(0.) + 1.;
+                    let response = dot(&normal, row) / r - dot(&normal, rail) / rr + intercept;
+                    let slack = 2. / r - sign * response;
+                    if slack > 0.01 {
+                        let step = sign * (slack + 0.1) / norm2;
+                        for ((w, x), u) in normal.iter_mut().zip(row).zip(rail) {
+                            *w += step * (x / r - u / rr);
+                        }
+                        intercept += step;
+                        changes += 1;
                     }
-                });
-                let amplitude = f64::from(row[wire]) * f64::from(gains[wire]) / rms;
-                // Strict interior of the BF16 rounding interval for 1.0, leaving room
-                // for the stock FP32 reduction. F32 sources use a small arithmetic tolerance.
-                let tolerance = if dtype == Dtype::BF16 { 0.0019 } else { 1e-6 };
-                (amplitude - 1.0).abs() < tolerance
-            } else {
-                row[wire] == 0.
-            };
-            if !correct {
-                return Err(invalid(format!("unverified PinIntent pulse at layer {layer}, token {token}, residual {wire} (command={active})")));
+                    Ok(())
+                })?;
+                if changes == 0 {
+                    let bias = intercept - dot(&normal, rail) / rr;
+                    return Ok(normal
+                        .iter()
+                        .zip(rail)
+                        .map(|(x, r)| rounded(x + bias * r))
+                        .collect());
+                }
+            }
+            return Err(invalid(
+                "no separated lexical detector across effective rows",
+            ));
+        }
+        let midpoint = (self.active_min + self.background_max) * 0.5;
+        Ok(self
+            .normal
+            .iter()
+            .zip(rail)
+            .map(|(n, r)| rounded(8.5 / gap * (n - midpoint * r)))
+            .collect())
+    }
+}
+
+/// Modified Gram-Schmidt fits the small group of asserted lexical rows. It
+/// holds O(commands * hidden), regardless of the checkpoint word-table size.
+fn interpolate(points: &[(&[f32], f32)]) -> Result<Vec<f32>, TensorVmError> {
+    let h = points
+        .first()
+        .ok_or_else(|| invalid("empty lexical command set"))?
+        .0
+        .len();
+    let mut answer = vec![0.; h];
+    let mut basis: Vec<Vec<f32>> = Vec::new();
+    for &(x, y) in points {
+        let mut u = x.to_vec();
+        for b in &basis {
+            let p = dot(&u, b);
+            for (a, s) in u.iter_mut().zip(b) {
+                *a -= p * s;
             }
         }
-        Ok(())
-    })
+        let un = dot(&u, &u).sqrt();
+        if !un.is_finite() || un < 1e-5 {
+            return Err(invalid("dependent lexical command inputs"));
+        }
+        for e in &mut u {
+            *e /= un;
+        }
+        let gain = (y - dot(x, &answer)) / dot(x, &u);
+        for (a, v) in answer.iter_mut().zip(&u) {
+            *a += gain * v;
+        }
+        basis.push(u);
+    }
+    Ok(answer.into_iter().map(rounded).collect())
 }
