@@ -166,7 +166,12 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
                     db.execute_raw_setup("ROLLBACK TO bound; RELEASE bound;")
                         .unwrap();
                 }
-                assert_eq!(both.len(), 2, "constant Boolean survives {projection:?}");
+                let mut expected = std::collections::BTreeSet::from(["0".to_owned(), "1".to_owned()]);
+                if projection == (DbProjectionOp::Cohort { unfinished_jobs: false }) {
+                    // A pending member at the exact threshold allows either future outcome.
+                    expected.insert("null".to_owned());
+                }
+                assert_eq!(both, expected, "incorrect bounded decisions for {projection:?}");
             }
         }
     }
