@@ -87,6 +87,7 @@ fn tensor_name(leaf: usize) -> String {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct NativeMarginTrace {
+    pub pass: crate::lowering::StagePass,
     pub contrast: NativeContrast,
     pub logits: Vec<f64>,
     pub pivot: Vec<CaptureHistory>,
@@ -97,7 +98,7 @@ impl NativeMarginTrace {
         &'a self,
         cap: &'a crate::lowering::RuleCaptureData,
     ) -> Result<MarginRows<'a>, V2CompilerError> {
-        MarginRows::from_capture(cap, &self.logits, &self.pivot, &self.release)
+        MarginRows::from_capture(self.pass, cap, &self.logits, &self.pivot, &self.release)
     }
     pub(crate) fn tensor_name(leaf: usize) -> String {
         tensor_name(leaf)
@@ -111,6 +112,7 @@ pub(in crate::lowering::staged) fn restore(
     contrasts: &BTreeMap<usize, NativeContrast>,
     tensors: &mut BTreeMap<String, Vec<Vec<f64>>>,
     from_worker: bool,
+    pass: crate::lowering::StagePass,
 ) -> Result<(), V2CompilerError> {
     for (&index, contrast) in contrasts {
         let w = allocation
@@ -148,6 +150,7 @@ pub(in crate::lowering::staged) fn restore(
             logits
         };
         let trace = NativeMarginTrace {
+            pass,
             contrast: contrast.clone(),
             logits,
             pivot,

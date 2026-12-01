@@ -118,48 +118,69 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
     }
     let plan_sha = digest(&serde_json::to_vec(&circuit)?);
     let empty = BTreeSet::new();
-    let request = StageForwardRequest::new(
-        &plan_sha,
-        &checkpoint,
-        &substrate.sha256,
-        &allocation,
-        stage,
-        stage,
-        StagePass::Predecessors,
-        &empty,
-        None,
-        &evidence,
-        None,
-    )?;
-    let req = root.join("request.json");
-    let rsp = root.join("response.json");
-    let bytes = serde_json::to_vec(&request)?;
-    fs::write(&req, &bytes)?;
-    success(
-        py().env("PORTIA_CLI_BIN", env!("CARGO_BIN_EXE_portia-cli"))
-            .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
-            .arg(&req)
-            .arg("--response")
-            .arg(&rsp)
-            .arg("--checkpoint")
-            .arg(&installed)
-            .args(["--device", "cpu"])
-            .output()?,
-    )?;
-    let response: StageForwardResponse = serde_json::from_slice(&fs::read(rsp)?)?;
     let input = root.join("calibration.json");
     fs::write(&input, b"{}")?;
-    let (reg, replay) = request.accept(
-        response,
-        &digest(&bytes),
-        root,
-        &schedule,
-        &allocation,
-        &mut |reg| {
-            bind_stage_calibration(&input, None, &allocation, stage, reg, &installed, &evidence)
+    let capture = |name: &str,
+                   pass: StagePass,
+                   groups: &BTreeSet<usize>,
+                   manifest: Option<&WireCartridgeManifestJson>,
+                   frozen: Option<&CaptureRegistry>|
+     -> Result<(CaptureRegistry, StageReplay)> {
+        let work = root.join(name);
+        fs::create_dir(&work)?;
+        let request = StageForwardRequest::new(
+            &plan_sha,
+            &checkpoint,
+            &substrate.sha256,
+            &allocation,
+            stage,
+            stage,
+            pass,
+            groups,
+            manifest,
+            &evidence,
+            None,
+        )?;
+        let req = work.join("request.json");
+        let rsp = work.join("response.json");
+        let bytes = serde_json::to_vec(&request)?;
+        fs::write(&req, &bytes)?;
+        success(
+            py().env("PORTIA_CLI_BIN", env!("CARGO_BIN_EXE_portia-cli"))
+                .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
+                .arg(&req)
+                .arg("--response")
+                .arg(&rsp)
+                .arg("--checkpoint")
+                .arg(&installed)
+                .args(["--device", "cpu"])
+                .output()?,
+        )?;
+        let response: StageForwardResponse = serde_json::from_slice(&fs::read(rsp)?)?;
+        Ok(request.accept(
+            response,
+            &digest(&bytes),
+            &work,
+            &schedule,
+            &allocation,
+            &mut |registry| {
+                if let Some(prior) = frozen {
+                    registry.accept_calibration_operands(prior.calibration_operands());
+                }
+                bind_stage_calibration(
+                    &input,
+                    None,
+                    &allocation,
+                    stage,
+                    registry,
+                    &installed,
+                    &evidence,
+                )
                 .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(format!("{e:#}")))
-        },
-    )?;
+            },
+        )?)
+    };
+    let (reg, replay) = capture("native", StagePass::Predecessors, &empty, None, None)?;
     let geom = ModelGeometryTables {
         base_intermediate_size: substrate.base_intermediate_size,
         widened_slot_capacity: 2,
@@ -170,6 +191,24 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
     let mut histories = vec![];
     let predecessor =
         ArchivedStagePass::record(stage, &allocation, &reg, &replay, &mut histories, root)?;
+    let all = BTreeSet::from([0]);
+    let projected = project_stage_manifest(&compiled.manifest, &allocation, &all)?
+        .context("missing compiled active margin")?;
+    let (treated, treated_replay) = capture(
+        "active",
+        StagePass::Deployed,
+        &all,
+        Some(&projected),
+        Some(&reg),
+    )?;
+    let deployed = ArchivedStagePass::record(
+        stage,
+        &allocation,
+        &treated,
+        &treated_replay,
+        &mut histories,
+        root,
+    )?;
     let mut archive = StageEvidenceArchive {
         plan_sha256: plan_sha.clone(),
         checkpoint_config_sha256: checkpoint.compatibility.checkpoint_config_sha256().into(),
@@ -179,9 +218,20 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         stages: vec![ArchivedStage {
             receiver_groups: [0].into(),
             predecessor,
-            deployed: None,
+            deployed: Some(deployed),
         }],
     };
+    let verify = |archive: &StageEvidenceArchive| {
+        archive.measure(
+            &circuit,
+            &allocation,
+            &compiled.manifest,
+            root,
+            &plan_sha,
+            checkpoint.compatibility.checkpoint_config_sha256(),
+        )
+    };
+    verify(&archive)?;
     let reopen = |a: &StageEvidenceArchive| {
         a.predecessor_fit_rows(
             &circuit,
@@ -214,6 +264,18 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         Some(&sidecar.raw_safetensors_sha256),
         Some(&sidecar.logical_capture_sha256),
     )?;
+    let after = &archive.stages[0]
+        .deployed
+        .as_ref()
+        .context("missing treated pass")?
+        .sidecar;
+    let (_, active) = bind_and_verify_activation_sidecar(
+        &root.join(&after.sidecar_rel_path),
+        Some(&after.raw_safetensors_sha256),
+        Some(&after.logical_capture_sha256),
+    )?;
+    ensure!(rows.on.iter().enumerate().filter(|(_,r)|r.fold==EvidenceFold::Guard).any(|(i,_)| matrices["observed_margin.0"][0][i]<0. && active["observed_margin.0"][0][i]>matrices["observed_margin.0"][0][i]),
+        "registered treatment did not move a deficient held-out output toward the intended decision");
     let guard = rows
         .on
         .iter()
@@ -224,16 +286,50 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         .context("no raw native margins")?;
     ensure!(report[0][guard] != 0., "degenerate guard contrast");
     report[0][guard] *= -1.;
-    let forged = root.join("changed-guard.safetensors");
-    portia_compiler::numerics::activation_sidecar::write_f64_row_matrices_sidecar(
-        &forged,
-        &matrices
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_slice()))
-            .collect(),
-    )?;
-    let (mut changed, _) = bind_and_verify_activation_sidecar(&forged, None, None)?;
-    changed.sidecar_rel_path = "changed-guard.safetensors".into();
+    let rewrite = |name: &str,
+                   rows: &BTreeMap<String, Vec<Vec<f64>>>|
+     -> Result<portia_compiler::ir::SidecarBindingReceipt> {
+        let path = root.join(name);
+        portia_compiler::numerics::activation_sidecar::write_f64_row_matrices_sidecar(
+            &path,
+            &rows
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_slice()))
+                .collect(),
+        )?;
+        let (mut receipt, _) = bind_and_verify_activation_sidecar(&path, None, None)?;
+        receipt.sidecar_rel_path = name.into();
+        Ok(receipt)
+    };
+    let mut stripped = active.clone();
+    stripped.remove("observed_margin.0");
+    let mut missing = archive.clone();
+    let absent = missing.stages[0]
+        .deployed
+        .as_mut()
+        .context("missing active arm")?;
+    absent.observed_margins.clear();
+    absent.sidecar = rewrite("stripped.safetensors", &stripped)?;
+    ensure!(
+        verify(&missing).is_err_and(|e| e.to_string().contains("counterfactual omitted")),
+        "accepted a self-consistent archive without treated output observations"
+    );
+    let mut reversed = active.clone();
+    reversed
+        .get_mut("observed_margin.0")
+        .context("missing active raw margin")?[0][guard] =
+        -10. - matrices["observed_margin.0"][0][guard].abs();
+    let mut regressed = archive.clone();
+    regressed.stages[0]
+        .deployed
+        .as_mut()
+        .context("no active margin")?
+        .sidecar = rewrite("regressed.safetensors", &reversed)?;
+    ensure!(
+        verify(&regressed).is_err_and(|e| e.to_string().contains("regressed the observed")),
+        "accepted a rehashed archive with harmful treated output"
+    );
+    let changed = rewrite("changed-guard.safetensors", &matrices)?;
     let mut altered = archive.clone();
     altered.stages[0].predecessor.sidecar = changed;
     ensure!(

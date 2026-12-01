@@ -41,6 +41,7 @@ impl MarginAssistCapture {
     }
 }
 pub(crate) struct MarginRows<'a> {
+    pass: crate::lowering::StagePass,
     pub pivot: &'a StateMatrix,
     pub residuals: &'a StateMatrix,
     pub released: &'a StateMatrix,
@@ -51,12 +52,14 @@ pub(crate) struct MarginRows<'a> {
 
 impl<'a> MarginRows<'a> {
     pub fn from_capture(
+        pass: crate::lowering::StagePass,
         capture: &'a RuleCaptureData,
         logits: &'a [f64],
         pivot: &'a [CaptureHistory],
         released: &'a [CaptureHistory],
     ) -> Result<Self, V2CompilerError> {
         let result = Self {
+            pass,
             pivot: &capture.on_cursor_pre_mlp,
             residuals: &capture.pos_residuals,
             released: &capture.off_cursor_pre_mlp,
@@ -99,6 +102,11 @@ impl<'a> MarginRows<'a> {
         rail: &RailConsumerWitness,
         reader: Vec<f64>,
     ) -> Result<MarginAssistCapture, V2CompilerError> {
+        if self.pass != crate::lowering::StagePass::Predecessors {
+            return Err(invalid(
+                "post-treatment logits cannot fit a native margin reader",
+            ));
+        }
         if reader.len() != self.pivot.hidden_dim() || !reader.iter().all(|v| v.is_finite()) {
             return Err(invalid("invalid installed pre-MLP rail reader"));
         }
@@ -196,8 +204,9 @@ impl<'a> MarginRows<'a> {
                 || !predicted.is_finite()
                 || !commitment.is_finite()
                 || (commitment - 1.).abs() > 0.02
-                || (predicted - observed).abs() > 0.02 * env.saturation_deficit
-                || (observed != 0. && predicted.signum() != observed.signum())
+                || self.pass == crate::lowering::StagePass::Predecessors
+                    && ((predicted - observed).abs() > 0.02 * env.saturation_deficit
+                        || observed != 0. && predicted.signum() != observed.signum())
             {
                 return Err(invalid("fit or guard pivot fails its actual signed logit margin, homogeneous reference or commitment"));
             }

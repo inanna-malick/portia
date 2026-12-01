@@ -524,7 +524,7 @@ impl StageForwardRequest<'_> {
             margin_calibration: Default::default(),
         };
         let (registry, mut replay) =
-            arm.registry_from_tensors(stage, allocation, &response.histories, tensors, Some(bind))?;
+            arm.registry_from_tensors(stage, allocation, &response.histories, tensors, Some(bind), self.pass)?;
         replay.verify(
             self.executable_sha256.as_deref(),
             &installed_banks,
