@@ -403,7 +403,8 @@ proptest! {
         let t0 = Instant::now();
         let (tape_env, tape_receipt, tape_spans) =
             replay_episode_from_tape(initial_step.clone(), &tape).expect("tape replay");
-        prop_assert!(t0.elapsed() < Duration::from_millis(2));
+        let replay_elapsed = t0.elapsed();
+        prop_assert!(replay_elapsed < Duration::from_millis(2), "Qwen replay took {:?}", replay_elapsed);
         prop_assert_eq!(&tape_env, &sync_env);
         prop_assert_eq!(&tape_receipt, &sync_receipt);
         prop_assert_eq!(&tape_spans, &sync_spans);
