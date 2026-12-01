@@ -192,7 +192,10 @@ pub(crate) fn validate(
                 data_offsets: (0, length),
             })
         }
-        TensorEdit::SpliceAxis0Bands { bands } => {
+        TensorEdit::SpliceAxis0Bands {
+            bands,
+            trailing_copy_rows,
+        } => {
             require_float_dtype(name, info.dtype)?;
             let Some((&base_rows, trailing)) = info.shape.split_first() else {
                 return Err(invalid(
@@ -210,9 +213,14 @@ pub(crate) fn validate(
                 .ok_or_else(overflow)?;
             let mut input_rows = 0usize;
             let mut output_rows = 0usize;
-            for (original, fill) in bands {
-                input_rows = input_rows.checked_add(*original).ok_or_else(overflow)?;
-                let start = output_rows.checked_add(*original).ok_or_else(overflow)?;
+            for band in bands {
+                let fill = &band.insert;
+                input_rows = input_rows
+                    .checked_add(band.copy_rows_before)
+                    .ok_or_else(overflow)?;
+                let start = output_rows
+                    .checked_add(band.copy_rows_before)
+                    .ok_or_else(overflow)?;
                 output_rows = start
                     .checked_add(fill.added_rows().get())
                     .ok_or_else(overflow)?;
@@ -233,13 +241,16 @@ pub(crate) fn validate(
                     }
                 }
             }
-            if bands.is_empty() || input_rows != base_rows {
+            if bands.is_empty() || input_rows.checked_add(*trailing_copy_rows) != Some(base_rows) {
                 return Err(invalid(
                     path,
                     name,
-                    "bands must partition the entire input axis",
+                    "bands and trailing copy must partition the entire input axis",
                 ));
             }
+            let output_rows = output_rows
+                .checked_add(*trailing_copy_rows)
+                .ok_or_else(overflow)?;
             let length = output_rows
                 .checked_mul(stride)
                 .and_then(|n| n.checked_mul(info.dtype.bitsize() / 8))
