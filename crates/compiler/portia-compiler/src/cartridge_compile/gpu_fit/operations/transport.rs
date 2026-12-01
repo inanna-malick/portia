@@ -174,6 +174,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn verify(
     inputs: &BTreeMap<String, Array>,
     archive: &SafeTensors<'_>,
     obligations: &mut BTreeMap<String, PipeSlotObligationSpec>,
+    partial:bool,
 ) -> Result<BTreeMap<String, f64>> {
     let FitKernel::LaminarTransport {
         channels,
@@ -290,6 +291,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn verify(
         } else {
             &basis[*column]
         };
+        if partial && !obligations.contains_key(leaf){continue;}
         let ob = obligations
             .get_mut(leaf)
             .with_context(|| format!("S1 fitted channel missing actual receiver {leaf}"))?;
