@@ -90,7 +90,7 @@ pub(crate) fn validate_buses_and_inject_self_inhibition(
             Organ::ResidualRotation { .. }
             | Organ::SubmergedPointer { .. }
             | Organ::DeltaNetControl { .. }
-            | Organ::DampHeadwind { .. } | Organ::PinIntent { .. } | Organ::MarginAssist { .. } | Organ::ReflexGateClamp { .. } => {}
+            | Organ::DampHeadwind { .. } | Organ::PinIntent { .. } | Organ::PhaseCarrier { .. } | Organ::MarginAssist { .. } | Organ::ReflexGateClamp { .. } => {}
         }
     }
 
