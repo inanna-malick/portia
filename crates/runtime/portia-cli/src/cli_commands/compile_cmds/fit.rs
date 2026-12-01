@@ -46,8 +46,12 @@ pub struct FitArgs {
     pub fit_device: Option<String>,
 }
 
-fn prepare(path: &Path, mode: CompilationMode, dir: &Path) -> Result<PreparedFit> {
-    use portia_compiler::cartridge_compile::is_category_v2_compile_input;
+fn prepare(
+    path: &Path,
+    mode: CompilationMode,
+    dir: &Path,
+    category: Option<&CategoryV2CompileInputSpec>,
+) -> Result<PreparedFit> {
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
     {
@@ -68,8 +72,7 @@ fn prepare(path: &Path, mode: CompilationMode, dir: &Path) -> Result<PreparedFit
             dir,
         );
     }
-    if is_category_v2_compile_input(path)? {
-        let spec: CategoryV2CompileInputSpec = serde_json::from_slice(&std::fs::read(path)?)?;
+    if let Some(spec) = category {
         let plan = spec.plan.lowered();
         let options = &spec.options;
         return prepare_fit(
@@ -139,8 +142,57 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode) -
             "fit output overwrites the source capture"
         );
     }
+    let category = if portia_compiler::cartridge_compile::is_category_v2_compile_input(input)? {
+        let source = std::fs::read(input)?;
+        let spec: CategoryV2CompileInputSpec = serde_json::from_slice(&source)?;
+        if spec
+            .plan
+            .lowered()
+            .fitting
+            .as_ref()
+            .is_some_and(|p| p.grammar_only.is_some())
+        {
+            ensure!(
+                !args.emit_fit_request
+                    && args.fit_request.is_none()
+                    && args.fit_response.is_none()
+                    && args.fit_device.is_none(),
+                "grammar-only release has no numerical fit request, response or device"
+            );
+            let installed = args
+                .installed_checkpoint
+                .as_deref()
+                .context("grammar-only release requires the installed checkpoint")?;
+            let manifest = portia_compiler::cartridge_compile::gpu_fit::compile_grammar(
+                &source,
+                &spec,
+                installed,
+                mode.into(),
+            )?;
+            if out.exists() {
+                let dest = out.canonicalize()?;
+                let substrate = &manifest
+                    .bank_release
+                    .as_ref()
+                    .context("missing installed grammar binding")?
+                    .installed_substrate;
+                for name in substrate.files.keys() {
+                    ensure!(
+                        installed.join(name).canonicalize()? != dest,
+                        "grammar output overwrites its native checkpoint"
+                    );
+                }
+            }
+            write_json(out, &manifest)?;
+            println!("{}", serde_json::to_string(&manifest.compilation)?);
+            return Ok(());
+        }
+        Some(spec)
+    } else {
+        None
+    };
     if args.emit_fit_request {
-        let prepared = prepare(input, mode.into(), dir)?;
+        let prepared = prepare(input, mode.into(), dir, category.as_ref())?;
         return write_json(out, &prepared.request);
     }
     let saved;
@@ -154,6 +206,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode) -
                 r.parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
+                category.as_ref(),
             )?,
         ),
         _ => {
@@ -171,7 +224,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode) -
                 .keep();
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
-            let prepared = prepare(input, mode.into(), &saved)?;
+            let prepared = prepare(input, mode.into(), &saved, category.as_ref())?;
             write_json(&req, &prepared.request)?;
             let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
             let mut worker = Command::new(python);

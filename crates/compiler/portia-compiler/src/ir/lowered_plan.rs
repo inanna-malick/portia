@@ -408,6 +408,32 @@ impl<D: PlanDomain> LoweredCircuitPlan<D> {
         const CTX: &str = "LoweredCircuitPlan::validate_v2";
         self.validate_topology_and_placement()?;
 
+        if let Some(program) = self.fitting.as_ref().filter(|p| p.grammar_only.is_some()) {
+            let invalid = |reason: &str| V2CompilerError::InvalidConfig {
+                context: CTX,
+                reason: reason.into(),
+            };
+            let routes = self.bank_routing.as_ref().ok_or_else(|| {
+                invalid("grammar-only deployment requires a declared bank protocol")
+            })?;
+            routes.validate()?;
+            if self.placement != CircuitPlacementKind::DynamicRuntimeSpan
+                || self.topology.is_none()
+                || self.circuit.is_some()
+                || self.domain_spec.embedded_circuit().is_some()
+                || !self.capture_stages.is_empty()
+                || !self.sidecar_bindings.is_empty()
+                || !program.kernels.is_empty()
+                || !program.required_packs.is_empty()
+                || !routes.steered_banks.is_empty()
+                || has_explicit_obligations
+                || allow_synthetic_fixture_targets
+            {
+                return Err(invalid("grammar-only deployment requires a checkpoint and a pure native all-base program"));
+            }
+            return Ok(());
+        }
+
         let is_zero_widen = match &self.placement {
             CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots },

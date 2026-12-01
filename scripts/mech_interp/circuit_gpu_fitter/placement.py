@@ -456,7 +456,7 @@ def confirmation_from_runs(capture_path):
         "registration_sha256": _digest(registration_bytes),
         "stages": stages,
         "plan_sha256": manifest["compilation"]["plan_sha256"],
-        "request_sha256": manifest["compilation"]["request_sha256"],
+        "request_sha256": manifest["compilation"]["numerical"]["request_sha256"],
         **{
             k: installed[k]
             for k in (

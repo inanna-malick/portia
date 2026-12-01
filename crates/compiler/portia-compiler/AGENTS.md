@@ -71,3 +71,5 @@ Physical placement uses the allocator's signed profile and a sealed compilation 
 
 Physical stage capture in `lowering/staged/` mounts allocated predecessor groups, including their slots and inhibitors. The deployed arm reuses the same token/bank histories. Rust compares the signed BF16 receiver differences to the declared leaf bounds. For stored fitter results, `StageEvidenceArchive::measure` reopens the checksummed sidecars, reconstructs the actual mounted subsets of the published executable and verifies every receiver group.
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+
+`cartridge_compile/gpu_fit/grammar.rs` compiles an explicit native grammar program against its installed substrate. The ordinary sealed compile path authenticates the protocol and every Base passthrough route, checks mode overrides with the installed BPE and emits a zero-parameter manifest.

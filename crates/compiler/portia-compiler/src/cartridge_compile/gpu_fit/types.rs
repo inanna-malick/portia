@@ -87,11 +87,12 @@ pub struct PlannedKernel {
 /// Domain authoring metadata belongs to the serialized lowered circuit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitProgram {
+    #[serde(default)]
     pub required_packs: BTreeSet<String>,
     #[serde(default)]
     pub kernels: Vec<PlannedKernel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grammar_only: Option<String>,
+    pub grammar_only: Option<super::NativeGrammarProgram>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

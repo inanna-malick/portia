@@ -4049,6 +4049,7 @@ dependencies = [
  "clarabel",
  "faer",
  "half",
+ "lark-bpe-proptest",
  "memmap2",
  "portia-arch",
  "portia-compiler-inkling",
