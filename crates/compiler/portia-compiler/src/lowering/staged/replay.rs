@@ -90,6 +90,29 @@ impl CaptureHistory {
                 .all(|(a, b)| a.requested_bank == b.requested_bank && a.token_ids == b.token_ids)
     }
 
+    /// A causal shutter arm changes only the bank of the final armed interval.
+    /// Span lengths can differ when the control continues its preceding bank.
+    fn same_shutter_input(&self, disarmed: &Self) -> bool {
+        let Some((active, before)) = self.spans.split_last() else { return false };
+        let Some(control_bank) = disarmed.spans.last().map(|s| s.requested_bank) else { return false };
+        if self.intervention != disarmed.intervention {
+            return false;
+        }
+        let mut control = disarmed.spans.iter().flat_map(|s| {
+            s.token_ids.iter().map(move |&id| (s.requested_bank, s.bank, id))
+        });
+        for span in before {
+            for &id in &span.token_ids {
+                if control.next() != Some((span.requested_bank, span.bank, id)) {
+                    return false;
+                }
+            }
+        }
+        active.token_ids.iter().all(|&id| {
+            control.next().is_some_and(|(bank, _, token)| bank == control_bank && token == id)
+        }) && control.next().is_none()
+    }
+
     pub(crate) fn verify_requested_banks(
         &self,
         routing: &portia_arch::wire::deployment::BankRoutingPlan,
@@ -191,6 +214,45 @@ impl ReceiverCursor {
 }
 
 impl CaptureStageSpec {
+    /// Only a signed disarmed arm with the same physical prefix certifies shutter isolation.
+    /// Background observations remain available without contributing a causal pair.
+    pub(super) fn verify_carrier_controls<'a>(
+        &self,
+        alloc: &RegisterAllocationPlan,
+        mut rows: impl FnMut(ReceiverInput) -> Option<Vec<&'a CaptureHistory>>,
+    ) -> Result<(), V2CompilerError> {
+        for &id in &self.receiver_groups {
+            let g = &alloc.coalesced_groups[id];
+            if !matches!(alloc.allocated_wires[g.member_wire_indices[0]].wire.organ(), crate::ir::Organ::PhaseCarrier { .. }) {
+                continue;
+            }
+            let layer = LayerIndex::new(g.host_mlp_layer);
+            let armed = rows(ReceiverInput::On(g.trigger, layer)).ok_or_else(|| err("missing armed carrier rows"))?;
+            let disarmed = rows(ReceiverInput::Off(g.trigger, layer)).ok_or_else(|| err("missing disarmed carrier rows"))?;
+            let mut cohorts: BTreeMap<_, (Vec<_>, Vec<_>)> = BTreeMap::new();
+            for h in armed {
+                if h.role != EvidenceRole::Positive {
+                    return Err(err("armed carrier cursor lacks positive source supervision"));
+                }
+                cohorts.entry((&h.pack, &h.world_id, h.fold)).or_default().0.push(h);
+            }
+            for h in disarmed {
+                match h.role {
+                    EvidenceRole::Negative => cohorts.entry((&h.pack, &h.world_id, h.fold)).or_default().1.push(h),
+                    EvidenceRole::Background => {}
+                    EvidenceRole::Positive => return Err(err("disarmed carrier cursor has positive source supervision")),
+                }
+            }
+            if cohorts.is_empty() || cohorts.values().any(|(on, off)| {
+                on.iter().any(|a| !off.iter().any(|b| a.same_shutter_input(b)))
+                    || off.iter().any(|b| !on.iter().any(|a| a.same_shutter_input(b)))
+            }) {
+                return Err(err("carrier controls require paired BPE prefixes and identical physical history before the shutter switch"));
+            }
+        }
+        Ok(())
+    }
+
     fn visit_receivers(&self, alloc: &RegisterAllocationPlan, mut record: impl FnMut(ReceiverInput, ReceiverCursor)) {
         for &id in &self.receiver_groups {
             let g = &alloc.coalesced_groups[id];
@@ -486,6 +548,7 @@ impl StageReplay {
                 }
             }
         }
+        stage.verify_carrier_controls(alloc, |input| by_input.get(&input).map(|rows| rows.iter().collect()))?;
         Ok(())
     }
 
@@ -680,4 +743,33 @@ pub(super) fn compare(
         max_bf16_input_delta: max_delta,
         receiver_bound: bound,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_carrier_replay_matches_tokens_across_a_coalesced_disarmed_interval() {
+        let base = CartridgeBank::Base;
+        let armed = CartridgeBank::ThinkingStance;
+        let span = |requested_bank, bank, ids: &[u32]| CaptureBankSpan {
+            requested_bank, bank, token_ids: ids.to_vec(),
+        };
+        let history = |role, spans| CaptureHistory {
+            world_id: "one".into(), pack: "shutter".into(), fold: EvidenceFold::Guard,
+            role, spans, intervention: None,
+        };
+        let active = history(EvidenceRole::Positive, vec![
+            span(base, base, &[7, 9]), span(armed, armed, &[5, 4])
+        ]);
+        let mut control = history(EvidenceRole::Negative, vec![span(base, base, &[7, 9, 5, 4])]);
+        assert!(active.same_shutter_input(&control));
+        control.spans[0].token_ids[3] = 6;
+        assert!(!active.same_shutter_input(&control));
+        control.spans = vec![span(base, armed, &[7, 9]), span(CartridgeBank::OrientTrunk, base, &[5, 4])];
+        assert!(!active.same_shutter_input(&control));
+        control.spans[0].bank = base;
+        assert!(active.same_shutter_input(&control));
+    }
 }

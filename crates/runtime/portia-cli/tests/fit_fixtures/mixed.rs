@@ -739,6 +739,27 @@ pub(super) fn overlay(
         .unwrap()["requested_bank"] = json!(CartridgeBank::ModePlan(Mode::Read));
     reject(unreachable, "outside the registered protocol")?;
 
+    for change_token in [true, false] {
+        let mut forged = original_input.clone();
+        let histories = forged["fit_evidence"]["stage_replay"]["histories"]
+            .as_array_mut()
+            .unwrap();
+        let negative = histories
+            .iter_mut()
+            .find(|h| h["role"] == "negative")
+            .unwrap();
+        let spans = negative["spans"].as_array_mut().unwrap();
+        if change_token {
+            *spans.last_mut().unwrap()["token_ids"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap() = json!(22);
+        } else {
+            spans[0]["requested_bank"] = json!(CartridgeBank::OrientTrunk);
+        }
+        reject(forged, "paired BPE prefixes")?;
+    }
     let mut missing = original_input.clone();
     let rows = missing["fit_evidence"]["stages"]["read-carrier"]
         .as_array_mut()
