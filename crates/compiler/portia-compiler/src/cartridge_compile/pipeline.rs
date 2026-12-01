@@ -2,7 +2,7 @@
 //! (`cartridge_compile::pipeline`).
 
 use super::{
-    elaborate, prepare, verify_wire_cartridge_bisimulation, CompileProvenanceReceipt,
+    elaborate, prepare, verify_wire_cartridge_bisimulation, CompileCartridgeInputSpec, CompileProvenanceReceipt,
     CompileSessionMutability, PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy,
 };
 use crate::ir::regalloc::AllocatedWireLeaf;
@@ -14,14 +14,16 @@ use portia_core::{CartridgeBank, MountPolicy, SpanGrammarSource};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Realize a domain-validated native capture in memory. Relative sidecars resolve
-/// against the original capture path. Publication belongs to the fitting pipeline.
+/// Read the capture, validate its embedded plan and realize the native leaves in memory.
+/// Relative sidecars resolve beside the input. The receipt hashes the validated capture
+/// and its hydrated matrices. Publication belongs to the fitting pipeline.
 pub fn realize_native_leaves(
-    spec: super::CompileCartridgeInputSpec,
     input_json: &Path,
     mutability: CompileSessionMutability,
     target_policy: TargetReadoutPolicy,
+    validate_plan: impl FnOnce(&serde_json::value::RawValue, &CompileCartridgeInputSpec) -> Result<()>,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
+    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, validate_plan)?;
     let gaps = spec.capture_scope.as_ref().map_or(&[][..], |scope| scope.reasons.as_slice());
     if !gaps.is_empty() {
         anyhow::bail!("targeted diagnostic capture lacks required calibration coverage: {}", gaps.join("; "));

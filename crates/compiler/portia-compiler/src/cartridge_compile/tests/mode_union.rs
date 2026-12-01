@@ -239,16 +239,13 @@ fn orient_trunk_xor_parity_square_and_five_subcone_read_union_achieve_exact_non_
 
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &in_path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("XOR parity + 5-subcone Read OrientTrunk cartridge must compile cleanly");
+    let (cartridge, prov) = realize_native_leaves(
+        &in_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("XOR parity + 5-subcone Read OrientTrunk cartridge must compile cleanly");
 
     assert!(prov.bisim.bisimulation_holds());
     assert!(prov.bisim.mode_decode.is_exact());
@@ -393,16 +390,13 @@ fn orient_trunk_overlapping_same_mode_subcones_partition_into_safe_non_trough_ba
 
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &in_path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("Tier-2 safe-band fallback must compile overlapping same-mode sub-cones cleanly");
+    let (cartridge, prov) = realize_native_leaves(
+        &in_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("Tier-2 safe-band fallback must compile overlapping same-mode sub-cones cleanly");
     assert!(prov.bisim.bisimulation_holds());
     assert!(prov.bisim.mode_decode.is_exact());
 

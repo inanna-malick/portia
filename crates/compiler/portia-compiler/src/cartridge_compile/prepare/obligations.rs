@@ -54,7 +54,8 @@ impl CompileCartridgeInputSpec {
         Self::read_with_plan_validator(input_json, Self::reject_embedded_plan)
     }
 
-    pub(crate) fn reject_embedded_plan(_: &serde_json::value::RawValue, _: &Self) -> Result<()> {
+    /// Validator for a native capture with no domain plan.
+    pub fn reject_embedded_plan(_: &serde_json::value::RawValue, _: &Self) -> Result<()> {
         bail!("embedded lowered_circuit_plan requires an explicit domain plan validator")
     }
 

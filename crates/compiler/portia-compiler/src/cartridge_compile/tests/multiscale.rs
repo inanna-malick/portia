@@ -15,16 +15,13 @@ fn native_multiscale_candidate_reverifies_after_a_wire_roundtrip() {
         spec.base_intermediate_size = Some(base_inter);
         let in_path = super::scale::write_spec(tmp.path(), "multiscale.json", &spec);
 
-        let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
-            .and_then(|capture| {
-                realize_native_leaves(
-                    capture,
-                    &in_path,
-                    CompileSessionMutability::ReadWrite,
-                    TargetReadoutPolicy::ProductionCheckpointOnly,
-                )
-            })
-            .unwrap_or_else(|e| panic!("d = {d} episode must compile: {e}"));
+        let (cartridge, prov) = realize_native_leaves(
+            &in_path,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+            CompileCartridgeInputSpec::reject_embedded_plan,
+        )
+        .unwrap_or_else(|e| panic!("d = {d} episode must compile: {e}"));
 
         assert!(prov.bisim.bisimulation_holds(), "d = {d} bisimulation failed");
         assert_eq!(prov.hidden_dim, d);
@@ -85,16 +82,13 @@ fn compile_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
     let mut wide = super::scale::episode_spec(2048, 8);
     wide.base_intermediate_size = None;
     let wide_path = super::scale::write_spec(tmp.path(), "wide_no_base_inter.json", &wide);
-    let err = CompileCartridgeInputSpec::read(&wide_path)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &wide_path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect_err("omitted base_intermediate_size at d = 2048 must fail closed");
+    let err = realize_native_leaves(
+        &wide_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect_err("omitted base_intermediate_size at d = 2048 must fail closed");
     assert!(
         err.to_string().contains("base_intermediate_size"),
         "unexpected error: {err}"
@@ -103,16 +97,13 @@ fn compile_fails_closed_when_a_wide_capture_omits_base_intermediate_size() {
     let mut narrow = super::scale::episode_spec(1024, 8);
     narrow.base_intermediate_size = None;
     let narrow_path = super::scale::write_spec(tmp.path(), "narrow_no_base_inter.json", &narrow);
-    let (cartridge, prov) = CompileCartridgeInputSpec::read(&narrow_path)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &narrow_path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("d = 1024 may use the 0.8B default tables");
+    let (cartridge, prov) = realize_native_leaves(
+        &narrow_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("d = 1024 may use the 0.8B default tables");
     assert_eq!(cartridge.base_intermediate_size, 3584);
     assert!(prov.bisim.bisimulation_holds());
 }
