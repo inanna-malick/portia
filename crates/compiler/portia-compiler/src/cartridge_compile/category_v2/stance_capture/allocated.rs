@@ -280,7 +280,8 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         dev_neg_max_gate_bf16: dev_neg.map(|(g, _, _)| g),
         dev_neg_exact_zero_fraction: dev_neg.map(|(_, f, _)| f),
         manifest,
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         source_sha256: prepared.request.source_sha256.clone(),
         realized_groups: groups.clone(),
     })

@@ -219,7 +219,7 @@ fn registered_thinking_entry_realizes_an_audited_banked_slot_and_rejects_fragmen
 fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     use crate::{
         cartridge_compile::{
-            category_v2::{realize_native_groups, CategoryV2CompileInputSpec, PlanInput},
+            category_v2::{realize_native_groups, CategoryV2CompileInputSpec, NativeControlArtifact, NativeRealization, PlanInput},
             gpu_fit::{
                 prepare_fit_with_native, EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence,
                 FitProgram, FitSource,
@@ -458,6 +458,20 @@ fn mixed_stance(routed: bool) -> anyhow::Result<()> {
     }
     let groups = BTreeSet::from([1]);
     let realized = realize_native_groups(&input, &fitted, &groups, &checkpoint)?;
+    realized.verify_installed()?;
+    let changed = |edit: fn(&mut NativeRealization)| {
+        let mut copy = realized.clone();
+        edit(&mut copy);
+        assert!(copy.verify_installed().is_err());
+    };
+    changed(|copy| copy.manifest.bisimulation_receipt.as_mut().unwrap().positive_rows_checked += 1);
+    changed(|copy| copy.realized_groups.clear());
+    changed(|copy| copy.source_sha256.clear());
+    changed(|copy| copy.scaffold_guard_outcomes.clear());
+    changed(|copy| copy.annotations.clear());
+    changed(|copy| copy.controls.push(NativeControlArtifact::new(
+        "unmeasured.json", serde_json::Value::Null,
+    )));
     assert_eq!(realized.realized_groups, groups);
     assert!(realized.exact_bf16_zero_verified);
     assert!(realized
