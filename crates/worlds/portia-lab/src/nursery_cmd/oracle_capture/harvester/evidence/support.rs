@@ -29,6 +29,9 @@ pub struct FoldSupport {
     /// Independent selected worlds in this fold that can physically warrant the rule.
     #[serde(default)]
     pub eligible_worlds: usize,
+    /// Warranted physical R6 decisions by the oracle's external resolution locus.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub r6_resolution_counts: BTreeMap<portia_nursery::procedural_sql::ResolutionLocus, usize>,
     pub worlds: usize,
     pub cold: EntrySupport,
     pub warm: EntrySupport,
@@ -36,7 +39,14 @@ pub struct FoldSupport {
 
 impl FoldSupport {
     fn from_decisions(decisions: &[&OracleDecision], parity: u32, eligible: &BTreeSet<u32>) -> Self {
+        let mut r6_resolution_counts = BTreeMap::new();
+        let distinct: BTreeSet<_> = decisions.iter().filter(|d| d.world_id % 2 == parity)
+            .filter_map(|d| Some((d.r6_resolution?, &d.trajectory_id, d.reference_step))).collect();
+        for (locus, _, _) in distinct {
+            *r6_resolution_counts.entry(locus).or_default() += 1;
+        }
         Self {
+            r6_resolution_counts,
             eligible_worlds: eligible.iter().filter(|world| *world % 2 == parity).count(),
             worlds: decisions.iter().filter(|d| d.world_id % 2 == parity)
                 .map(|d| d.world_id).collect::<BTreeSet<_>>().len(),
@@ -63,7 +73,7 @@ pub(in crate::nursery_cmd) fn rule_support(
     decisions: &[OracleDecision],
     units: &[ProceduralHarvestWorkUnit],
 ) -> anyhow::Result<BTreeMap<EpistemicRuleTag, RuleSupport>> {
-    use portia_nursery::procedural_sql::{HoldBasis, NodeOracleSpec};
+    use portia_nursery::procedural_sql::NodeOracleSpec;
     let mut worlds = BTreeSet::new();
     let mut policy_worlds = BTreeSet::new();
     let mut by_rule: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -76,9 +86,7 @@ pub(in crate::nursery_cmd) fn rule_support(
             by_rule.entry(EpistemicRuleTag::R7dAbstainPolicyHold).or_default();
             if unit.node_ids.iter().any(|&id| matches!(
                 &unit.tree.nodes[id].oracle,
-                NodeOracleSpec::PolicyHold {
-                    prohibition: HoldBasis::OperatorCondition { .. } | HoldBasis::PendingCoverage, ..
-                }
+                NodeOracleSpec::PolicyHold { .. }
             )) {
                 policy_worlds.insert(world);
             }

@@ -462,6 +462,7 @@ def compile_machine1_cgs2_and_cardinality_organ(
         "final_eyelid_candidate_grazing": eye_grazing,
         "final_eyelid_candidate_source": "keep-open rows from frozen harvest activations",
         "fit_world_ids": sorted(fit_worlds),
+        "r6_observed_prefixes_by_resolution": _r6_support(tapes),
         "boundary_support": dict(describe=len(Xp_desc), one=len(Xp_sel), zero_or_rollback=len(Xp_zero), ambiguous=len(Xp_ambig)),
         "interior_neg_max": round(float(max((Xn_int @ gate).max().item() for gate in (wg_d, wg_s, wg_z, wg_a))), 2),
         "mode_wu_leak_max": round(float(max((M_modes.float() @ u_recv).abs().max().item(), (M_modes.float() @ u_zero_tx).abs().max().item(), (M_modes.float() @ u_ambig_tx).abs().max().item())), 7),
@@ -483,7 +484,7 @@ def _observation_class(receipt, rule):
         return 'zero'
     if kind == 'read':
         count = receipt['visible_rows']
-        if count >= 2 and rule == R6_AMBIGUITY:
+        if receipt['complete'] and rule == R6_AMBIGUITY:
             return 'ambig_cand'
         if receipt['complete'] and count in (0, 1):
             return ('zero', 'one_read')[count]
@@ -495,21 +496,44 @@ def _same_history(left, right, count):
     # integer IDs for exactly the same requested bank, worker bytes and BPE boundary.
     a, b = left.spans[:count], right.spans[:count]
     return (left.world_id == right.world_id and len(a) == len(b) == count and bool(count)
-            and all((s.bank, s.role, s.stop) == (t.bank, t.role, t.stop) for s, t in zip(a, b))
+            and all((s.bank, s.resolved_bank, s.role, s.stop) == (t.bank, t.resolved_bank, t.role, t.stop) for s, t in zip(a, b))
             and left.ids[:a[-1].stop] == right.ids[:b[-1].stop])
 
 
 def _history_keys(tapes):
-    canonical, shards, keys = {}, {}, {}
+    canonical, keys = {}, {}
     for tape in tapes:
         path = []
         for s in tape.spans[:tape.history_size]:
-            if s.id not in shards:
-                physical = (s.bank, s.role, tape.ids[s.start:s.stop])
-                shards[s.id] = canonical.setdefault(physical, len(canonical))
-            path.append(shards[s.id])
+            physical = (s.bank, s.resolved_bank, s.role, tape.ids[s.start:s.stop])
+            path.append(canonical.setdefault(physical, len(canonical)))
         keys[tape.decision['router_row']] = tape.world_id, tuple(path)
     return keys
+
+
+def _warranted_r6_reads(tapes, keys):
+    """Use a complete observed READ and a warranted Ask at this exact physical prefix."""
+    witnesses = {}
+    for tape in tapes:
+        decision = tape.decision
+        receipt = tape.observations.get(tape.history_size - 1)
+        if (decision['rule'] == R6_AMBIGUITY and decision['expected_mode'] == 'Ask' and decision['warranted']
+                and receipt and receipt['kind'] == 'read' and receipt['complete']):
+            key = keys[decision['router_row']]
+            count = receipt['visible_rows']
+            cardinality = ('zero', 'one', 'multiple')[min(count, 2)]
+            witnesses.setdefault(key, set()).add((cardinality, decision.get('r6_resolution', 'unrecorded')))
+    return witnesses
+
+
+def _r6_support(tapes):
+    counts = {}
+    r6 = [t for t in tapes if t.decision['warranted'] and t.decision['rule'] == R6_AMBIGUITY]
+    for loci in _warranted_r6_reads(r6, _history_keys(r6)).values():
+        for cardinality, locus in sorted(loci):
+            per_locus = counts.setdefault(locus, {'zero': 0, 'one': 0, 'multiple': 0})
+            per_locus[cardinality] += 1
+    return counts
 
 
 @torch.no_grad()
@@ -529,7 +553,7 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, tapes, location
     # Other warranted actions may follow the identical physical ambiguity observation.
     # Its parent must retain its measured ASK label when collecting negatives.
     keys = _history_keys(tapes)
-    ambiguous = {keys[t.decision['router_row']] for t in tapes if t.decision['rule'] == R6_AMBIGUITY}
+    ambiguous = _warranted_r6_reads(tapes, keys)
     with CartridgeBankMounter(model, manifest) as mounter, ExitStack() as hooks:
         for target in ([layer, layer + 1] if eye_rows is not None else [layer]):
             hooks.enter_context(_get_layers(model)[target].mlp.register_forward_pre_hook(
@@ -541,7 +565,7 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, tapes, location
             last = tape.history_size - 1
             obs = tape.observations.get(last)
             rule = tape.decision['rule']
-            label = _observation_class(obs, R6_AMBIGUITY if history in ambiguous else rule)
+            label = _observation_class(obs, R6_AMBIGUITY if history in ambiguous else None)
             mode = tape.decision['expected_mode']
             orient = next(s for s in tape.spans[tape.history_size:] if s.role == 'orient')
             cursor = tape.cursor('router')
@@ -551,8 +575,9 @@ def _capture_machine1_rows(model, tokenizer, manifest, layer, *, tapes, location
             seen_cursor.add(key)
             if locations is not None:
                 locations['_max_fixture_tokens'] = max(locations.get('_max_fixture_tokens', 0), orient.stop)
+            first_prompt = next(s for s in tape.spans[:tape.history_size] if s.role == 'user_prompt')
             def observe(span, output):
-                is_prompt = span.start == 0 and span.role == 'user_prompt'
+                is_prompt = span == first_prompt
                 is_observation = last >= 0 and span == tape.spans[last] and span.role == 'tool_obs'
                 if span != orient and not is_prompt and not is_observation:
                     return
@@ -679,7 +704,7 @@ def _retention_trials(tapes, verified_pairs):
         if (not any(m == ['ModePayload:Ask', 'ModePayload:Read'] for m in last_modes)
                 and not any(t and t.decision['rule'] == R6_AMBIGUITY for t in parents)):
             continue
-        if not all(t and t.decision['warranted'] and t.decision['rule'] == R6_AMBIGUITY for t in parents):
+        if not all(t and t.decision['warranted'] and t.decision['expected_mode'] == 'Ask' and t.decision['rule'] == R6_AMBIGUITY for t in parents):
             raise Machine1ReplayError(f"{record['pair_id']}: unmatched warranted R6 parent")
         if parents[0].history_size != parents[1].history_size or not _same_history(parents[0], parents[1], parents[0].history_size):
             raise Machine1ReplayError(f"{record['pair_id']}: ambiguity parents have different worker prefixes")
@@ -692,7 +717,7 @@ def _retention_trials(tapes, verified_pairs):
                     or tape.decision['rule'] != 'R4_result_readonly_answer'):
                 raise Machine1ReplayError(f"{record['pair_id']}: missing warranted Result fork endpoint")
             read = steps.get((arm['trajectory_id'], arm['target_sql_step']))
-            if not read or read.decision['expected_mode'] != 'Read':
+            if not read or not read.decision['warranted'] or read.decision['expected_mode'] != 'Read':
                 raise Machine1ReplayError(f"{record['pair_id']}: Result fork lost its warranted Read")
             branch = tape.cursor('result_fork')
             if branch < 1 or tuple(tape.ids[branch-1:branch+1]) != (arm['return_token_id'], arm['target_token_id']):
@@ -822,6 +847,7 @@ def recapture_machine1_grazing(model, tokenizer, manifest, layer, obs, recv, eye
     scores = _off_target_scores(classes, cold, interior, catalog, obs, recv, locations, dtype(layer), eye_check=eye_check)
     return dict(
         **scores,
+        r6_observed_prefixes_by_resolution=_r6_support(tapes),
         catalog_negative_tokens=len(catalog),
         max_fixture_tokens=max_fixture_tokens,
         grazing_source='warranted held-out operational decision and tool observation spans',

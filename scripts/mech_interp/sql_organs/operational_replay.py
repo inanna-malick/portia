@@ -41,6 +41,7 @@ class ReplaySpan:
     stop: int
     marker: int | None
     byte_edges: tuple[int, ...]
+    resolved_bank: str | None = None
 
     def token_at_byte(self, offset):
         _index(offset, self.byte_edges[-1], 'byte offset in recorded span')
@@ -76,6 +77,8 @@ class OperationalTape:
 
 def _span_role(raw):
     kind, = raw['kind']
+    if kind == 'EnvironmentSocket':
+        return 'socket'
     if kind == 'ToolObservation':
         return 'tool_obs'
     if kind == 'UserPromptSegment':
@@ -125,7 +128,31 @@ def _decode_spans(raw_spans, tokenizer):
         role = _span_role(raw)
         if not raw.get('requested_bank') or not raw.get('resolved_bank') or not raw.get('pen'):
             raise ValueError(f'span {index} lacks worker bank or pen provenance')
-        span = ReplaySpan(index, raw['requested_bank'], role, text, 0, len(ids), None, tuple(edges))
+        if role == 'socket':
+            fields = raw['kind']['EnvironmentSocket']
+            socket = fields['socket']
+            dialects = {'sqlite': 'sqlite3', 'mysql': 'mysql', 'postgres': 'postgres'}
+            callers = {'human_colleague': 'colleague session', 'subagent_ipc': 'subagent IPC'}
+            if (set(socket) != {'dialect', 'caller', 'access'} or socket.get('dialect') not in dialects
+                    or socket.get('caller') not in callers or socket.get('access') not in ('read_only', 'read_write')):
+                raise ValueError(f'span {index}: invalid environment socket')
+            expected = (f"<|im_start|>system\nenv: {dialects[socket['dialect']]}, {socket['access'].replace('_', '-')}, "
+                        f"{callers[socket['caller']]} (schema undisclosed).<|im_end|>\n")
+            if (fields.get('turn_index') != 0 or text != expected or raw['pen'] != 'HarnessPen'
+                    or raw['requested_bank'] != 'Base' or raw['resolved_bank'] != 'Base'
+                    or raw.get('producer_bank') is not None or raw.get('inferred_mode') is not None):
+                raise ValueError(f'span {index}: socket provenance or bytes differ from its typed environment')
+        if role == 'user_prompt':
+            fields = raw['kind']['UserPromptSegment']
+            change = fields.get('access_change')
+            prefix = '<|im_start|>user\nenv: access changed to '
+            if change is not None:
+                if (change not in ('read_only', 'read_write') or fields['segment'] != 'User'
+                        or raw['pen'] != 'HarnessPen' or not text.startswith(prefix + change.replace('_', '-') + '.\n')):
+                    raise ValueError(f'span {index}: invalid typed access transition')
+            elif text.startswith(prefix):
+                raise ValueError(f'span {index}: access notice lacks its typed transition')
+        span = ReplaySpan(index, raw['requested_bank'], role, text, 0, len(ids), None, tuple(edges), raw['resolved_bank'])
         marker = None
         if role == 'orient':
             colon = text.encode().rindex(b'[MODE:') + len(b'[MODE:') - 1
@@ -271,10 +298,12 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
     intern, identities = {}, []
     for source, (span, tokens) in zip(raw['spans'], decoded, strict=True):
         kind, = source['kind']
-        identity = (kind, tuple(sorted((k, v) for k, v in source['kind'][kind].items() if k != 'turn_index')),
+        fields = {k: v for k, v in source['kind'][kind].items() if k != 'turn_index'}
+        identity = (kind, json.dumps(fields, sort_keys=True, separators=(',', ':')),
                     span.bank, source['resolved_bank'], source['pen'], span.text, tokens)
         identities.append(intern.setdefault(identity, len(intern)))
 
+    has_socket = raw.get('requires_environment_socket', False) or any(span.role == 'socket' for span, _ in decoded)
     trajectory_steps, trajectory_worlds, entry_sources, histories = {}, {}, {}, []
     for decision in decisions:
         record = decision['tape']
@@ -290,10 +319,22 @@ def _verify_native_chronology(raw, decoded, paths, decisions):
         if type(step) is not int or step < 0:
             raise ValueError(f'row {row}: invalid physical reference step {step!r}')
         rooms, i = [], 0
+        access = None
+        if has_socket:
+            if roles[:1] != ['socket'] or roles.count('socket') != 1:
+                raise ValueError(f'row {row}: each SQL history requires exactly one cold environment socket')
+            access = raw['spans'][ids[0]]['kind']['EnvironmentSocket']['socket']['access']
+            i = 1
         while i < len(ids):
             if roles[i] != 'user_prompt':
                 raise ValueError(f'row {row}: each room needs a physical user prompt')
+            prompt_start = i
             while i < len(ids) and roles[i] == 'user_prompt':
+                change = raw['spans'][ids[i]]['kind']['UserPromptSegment'].get('access_change')
+                if change is not None:
+                    if access is None or not rooms or i != prompt_start or access == change:
+                        raise ValueError(f'row {row}: access transition lacks a changed warm room')
+                    access = change
                 i += 1
             prompt_end = i
             turns = []
@@ -418,7 +459,7 @@ def load_operational_tapes(meta, tokenizer):
         paths.append(prior + ((span_id, receipt),))
 
     decisions = meta['oracle_decisions']
-    if version == 2 or 'capture_scope' in meta or any('capture_positions' in d['tape'] for d in decisions):
+    if version == 2 or raw.get('requires_environment_socket') or any(s.role == 'socket' for s, _ in decoded) or 'capture_scope' in meta or any('capture_positions' in d['tape'] for d in decisions):
         _verify_native_chronology(raw, decoded, paths, decisions)
     tapes = []
     for decision in decisions:
