@@ -96,11 +96,17 @@ pub struct CategoryNativeMlpBlockSpec {
 /// corrective writer may read different sites in the same token's forward pass.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ResidualContrastSite { PreMlpResidual, PostMlpResidual }
+pub enum ResidualContrastSite {
+    PreMlpResidual,
+    PostMlpResidual,
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CorrectionTarget { GateOn, GateOff }
+pub enum CorrectionTarget {
+    GateOn,
+    GateOff,
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScopedReadout {
@@ -115,7 +121,10 @@ pub struct ScopedReadout {
 pub enum GateRowSource {
     #[default]
     Inherited,
-    ScopedSidecar { sibling_rows: BTreeMap<String, usize>, readout: ScopedReadout },
+    ScopedSidecar {
+        sibling_rows: BTreeMap<String, usize>,
+        readout: ScopedReadout,
+    },
 }
 
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].

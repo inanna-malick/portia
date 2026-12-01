@@ -1,8 +1,9 @@
 //! Join leaf-local sidecar rows to the measured before/after cursor and its physical fold.
 use super::spec::{
-    bind_sidecar_if_present, CategoryCompileOptions, CategoryV2CompileInputSpec, GateRowSource, CorrectionTarget, ResidualContrastSite, ScopedReadout,
+    bind_sidecar_if_present, CategoryCompileOptions, CategoryV2CompileInputSpec, CorrectionTarget,
+    GateRowSource, ResidualContrastSite, ScopedReadout,
 };
-use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow};
 use crate::discovery::sibling_cov::SiblingObservationSplit;
 use crate::ir::lowered_plan::SidecarRowMatrices;
 use anyhow::{ensure, Context, Result};
@@ -14,26 +15,53 @@ use std::{
 
 impl ScopedReadout {
     /// Equal physical-root mass prevents a root with many sampled siblings dominating the target.
-    pub fn measure(&self, positive: &[Vec<f64>], negative: &[Vec<f64>], fit_rows: &[(usize, String)]) -> Result<Vec<f64>> {
+    pub fn measure(
+        &self,
+        positive: &[Vec<f64>],
+        negative: &[Vec<f64>],
+        rows: &[EvidenceRow],
+    ) -> Result<Vec<f64>> {
         let width = positive.first().context("empty residual readout")?.len();
-        ensure!(width > 0 && positive.len() == negative.len() && positive.iter().chain(negative)
-            .all(|row| row.len() == width && row.iter().all(|x| x.is_finite())),
-            "invalid paired residual readout geometry");
+        ensure!(
+            width > 0
+                && positive.len() == negative.len()
+                && positive
+                    .iter()
+                    .chain(negative)
+                    .all(|row| row.len() == width && row.iter().all(|x| x.is_finite())),
+            "invalid paired residual readout geometry"
+        );
+        let fit = rows
+            .iter()
+            .filter(|r| r.fold == EvidenceFold::Fit && r.role == EvidenceRole::Positive);
         let mut counts = BTreeMap::new();
-        for (_, root) in fit_rows { *counts.entry(root).or_insert(0usize) += 1; }
+        for r in fit.clone() {
+            *counts.entry(&r.world_id).or_insert(0usize) += 1;
+        }
         let mut target = vec![0.0; width];
-        let orientation = match self.towards { CorrectionTarget::GateOn => 1.0, CorrectionTarget::GateOff => -1.0 };
-        for (row, root) in fit_rows {
-            let pos = positive.get(*row).context("fit readout row out of bounds")?;
-            let neg = &negative[*row];
-            let weight = orientation / counts[root] as f64;
+        let orientation = match self.towards {
+            CorrectionTarget::GateOn => 1.0,
+            CorrectionTarget::GateOff => -1.0,
+        };
+        for r in fit {
+            let pos = positive
+                .get(r.row)
+                .context("fit readout row out of bounds")?;
+            let neg = &negative[r.row];
+            let weight = orientation / counts[&r.world_id] as f64;
             for (d, (on, off)) in target.iter_mut().zip(pos.iter().zip(neg)) {
                 *d += weight * (on - off);
             }
         }
-        let norm = target.iter().map(|x| x*x).sum::<f64>().sqrt();
-        ensure!(norm.is_finite() && norm > 1e-12, "degenerate readout from measured {:?} fit contrasts", self.site);
-        for d in &mut target { *d /= norm; }
+        let norm = target.iter().map(|x| x * x).sum::<f64>().sqrt();
+        ensure!(
+            norm.is_finite() && norm > 1e-12,
+            "degenerate readout from measured {:?} fit contrasts",
+            self.site
+        );
+        for d in &mut target {
+            *d /= norm;
+        }
         Ok(target)
     }
 }
@@ -44,15 +72,26 @@ impl CategoryV2CompileInputSpec {
             return Ok(());
         }
         let capture = bind_sidecar_if_present(input, &self.options, self.plan.lowered())?;
-        self.options.validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
-        let circuit = self.plan.lowered().circuit.as_ref().context("scoped readout requires an authored circuit")?;
+        self.options
+            .validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
+        let circuit = self
+            .plan
+            .lowered()
+            .circuit
+            .as_ref()
+            .context("scoped readout requires an authored circuit")?;
         let leaves = circuit.leaves();
         for ob in &self.options.slot_obligations {
             if matches!(ob.gate_rows, GateRowSource::ScopedSidecar { .. }) {
-                let leaf = leaves.iter().find(|w| w.leaf_name() == Some(&ob.obligation_id))
+                let leaf = leaves
+                    .iter()
+                    .find(|w| w.leaf_name() == Some(&ob.obligation_id))
                     .context("scoped readout has no authored leaf")?;
-                ensure!(matches!(leaf.organ(), crate::ir::Organ::ResidualRotation { target_dir, .. }
-                    if target_dir == &ob.target_readout_vector), "authored target differs from the measured scoped readout");
+                ensure!(
+                    matches!(leaf.organ(), crate::ir::Organ::ResidualRotation { target_dir, .. }
+                    if target_dir == &ob.target_readout_vector),
+                    "authored target differs from the measured scoped readout"
+                );
             }
         }
         Ok(())
@@ -81,7 +120,11 @@ impl CategoryCompileOptions {
         );
         let mut scoped = BTreeSet::new();
         for ob in &self.slot_obligations {
-            let GateRowSource::ScopedSidecar { sibling_rows, readout } = &ob.gate_rows else {
+            let GateRowSource::ScopedSidecar {
+                sibling_rows,
+                readout,
+            } = &ob.gate_rows
+            else {
                 continue;
             };
             let key = &ob.obligation_id;
@@ -118,20 +161,28 @@ impl CategoryCompileOptions {
                 "{key}: gate label out of bounds"
             );
             let (positive, negative) = match readout.site {
-                ResidualContrastSite::PreMlpResidual => ("positive_residuals", "negative_residuals"),
-                ResidualContrastSite::PostMlpResidual => ("positive_post_mlp_residuals", "negative_post_mlp_residuals"),
+                ResidualContrastSite::PreMlpResidual => {
+                    ("positive_residuals", "negative_residuals")
+                }
+                ResidualContrastSite::PostMlpResidual => {
+                    ("positive_post_mlp_residuals", "negative_post_mlp_residuals")
+                }
             };
-            let fit_rows = (0..on.len()).filter_map(|row| {
-                let label = labels[&(EvidenceRole::Positive, row)];
-                (label.fold == EvidenceFold::Fit).then(|| (row, label.world_id.clone()))
-            }).collect::<Vec<_>>();
             let positive = matrix(positive).context("missing positive readout witness")?;
             let negative = matrix(negative).context("missing negative readout witness")?;
-            ensure!(positive.len() == on.len(), "{key}: readout row count differs from gate");
-            let direction = readout.measure(positive, negative, &fit_rows)?;
-            ensure!(direction.len() == ob.target_readout_vector.len()
-                && direction.iter().zip(&ob.target_readout_vector).all(|(a,b)| (a-b).abs() <= 1e-10),
-                "{key}: signed readout differs from the paired fit-only residual contrast");
+            ensure!(
+                positive.len() == on.len(),
+                "{key}: readout row count differs from gate"
+            );
+            let direction = readout.measure(positive, negative, rows)?;
+            ensure!(
+                direction.len() == ob.target_readout_vector.len()
+                    && direction
+                        .iter()
+                        .zip(&ob.target_readout_vector)
+                        .all(|(a, b)| (a - b).abs() <= 1e-10),
+                "{key}: signed readout differs from the paired fit-only residual contrast"
+            );
             let means = self
                 .fit_evidence
                 .paired_midpoints
