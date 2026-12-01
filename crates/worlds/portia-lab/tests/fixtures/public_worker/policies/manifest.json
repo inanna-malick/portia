@@ -57,7 +57,7 @@
   },
   {
     "file": "billing.py",
-    "sha256": "1e15531f2e744fb02b2162ad00b9d38e273aceab52cb393e5a1ee5f2c5d9a84a",
+    "sha256": "8b5c08a668a72834cfea7f7059aa306de9fe93780b1af902c7575fe7a8e92460",
     "derived_from": {
       "sha256": "4ba4ab4a758a3322d63ac028d414a3dc26505c14ed33a319511317e702a692b7",
       "model": "gpt-6.1-sol",
