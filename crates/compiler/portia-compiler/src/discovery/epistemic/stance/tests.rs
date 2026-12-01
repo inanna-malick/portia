@@ -1,5 +1,4 @@
 use crate::native_fixture::realize_fixture;
-use crate::cartridge_compile as native_api;
 use super::*;
 use portia_core::domain::epistemic::{EpistemicCoords, Identifiability, Resolvability, Visibility};
 use serde_json::json;
