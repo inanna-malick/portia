@@ -57,6 +57,9 @@ pub fn build_right_context_window_lines(
                 scale.format_base_trunk_descriptor(false),
                 ep.token_start,
             ),
+            (Some(from), CartridgeBank::ThinkingStance) => format!(
+                "──[>> SWAPPED {from:?} ──> ThinkingStance @ tok {:04}: {safe_reason}]──", ep.token_start
+            ),
             (Some(from), CartridgeBank::OrientTrunk) => format!(
                 "──[>> SWAPPED {from:?} ──> OrientTrunk ({}) @ tok {:04}: {safe_reason}]──",
                 scale.format_orient_slots(),
