@@ -1,5 +1,6 @@
 //! Fit and verify each physical DeltaNet clipboard slot on its declared recurrent-input hook.
 mod cursors;
+pub(in crate::cartridge_compile::gpu_fit) mod precursor;
 mod rail;
 use super::super::{operands::Array, *};
 use crate::ir::{
@@ -83,6 +84,39 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
     Ok(Some(FitDisposition::Fitted { worlds: joined }))
 }
 
+/// A routed stage may privately install a fitted recurrent host before its switched drivers
+/// are captured. A standalone runtime overlay must bind the already installed, replayed host.
+pub(in crate::cartridge_compile::gpu_fit) fn check_placement(
+    wire: &AllocatedWireLeaf,
+    placement: &crate::ir::CircuitPlacementKind,
+    routing: Option<&portia_arch::wire::deployment::BankRoutingPlan>,
+    partial: bool,
+) -> Result<()> {
+    use crate::ir::CircuitPlacementKind;
+    use portia_core::CartridgeBank;
+    let Organ::PinIntent { clipboard } = wire.wire.organ() else {
+        anyhow::bail!("expected a recurrent receiver")
+    };
+    for slot in &clipboard.slots {
+        let roles = &slot.phase_roles;
+        if !roles.is_empty() {
+            ensure!(clipboard.layer.get()>0 && !roles.contains_key(&CartridgeBank::Base)
+                && roles.values().any(|r|r.write()) && roles.values().any(|r|r.read()),
+                "a switchable native slot requires an upstream writer and an active write and read phase");
+        }
+    }
+    match placement {
+        CircuitPlacementKind::StaticHfSafetensors{..}=>Ok(()),
+        CircuitPlacementKind::DynamicRuntimeSpan if partial=>{
+            let routing=routing.context("mixed native PIN precursor requires exhaustive phase routing")?;
+            ensure!(clipboard.slots.iter().all(|s|!s.phase_roles.is_empty() && s.phase_roles.keys().all(|b|routing.steered_banks.contains(b))),
+                "native PIN requests a phase without its declared switched driver");
+            Ok(())
+        }
+        _=>anyhow::bail!("a final native PIN requires a physical static checkpoint; runtime overlays require separately installed and replayed recurrent registers")
+    }
+}
+
 pub(in crate::cartridge_compile::gpu_fit) struct Publication<'a> {
     pub prepared: &'a PreparedFit,
     pub response: &'a NumericalFitTransaction,
@@ -127,7 +161,7 @@ impl Publication<'_> {
                 &prepared.circuit,
                 &prepared.allocation,
                 wire.coalesce_group_id,
-                &prepared.source_directory,
+                &prepared.stage_directory,
                 &request.plan_sha256,
                 request.checkpoint.compatibility.checkpoint_config_sha256(),
             )?;
@@ -210,6 +244,7 @@ impl Publication<'_> {
                     FittedPinSlot {
                         stage_key: op.key.clone(),
                         controls: [c.write, c.latch, c.read, c.rail],
+                        phase_roles: clipboard.slots[ix].phase_roles.clone(),
                         control_sha256: check.control_sha256,
                         frame_sha256: super::super::prepare::digest(
                             &f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),

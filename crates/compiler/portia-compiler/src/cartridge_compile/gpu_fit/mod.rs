@@ -16,13 +16,13 @@ impl FitEvidence {
     }
 }
 mod prepare;
-pub use prepare::{prepare_fit, prepare_fit_with_native, FitSource};
+pub use prepare::{prepare_fit, prepare_fit_at,prepare_fit_with_native, FitSource};
 mod publish;
+pub use operations::semantic::precursor::{check_pin_projection, materialize_pin_precursor, CheckedPinProjection, PinProjectionSource, PinProjectionRecord, PIN_PROJECTION_RECORD};
 pub use publish::{publish_fit, realize_fitted_coefficients, write_json, FittedCandidate};
 
 mod operands;
 mod operations;
 
-mod relational;
+use operations::{relational,transport};
 
-mod transport;
