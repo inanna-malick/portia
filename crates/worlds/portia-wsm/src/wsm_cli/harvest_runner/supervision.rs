@@ -204,7 +204,7 @@ pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) 
         }).collect();
         (mode.obligation().into(), rows)
     }).collect();
-    FitEvidence { stages }
+    FitEvidence { stages, ..Default::default() }
 }
 
 /// A one-site category diagnostic or the consecutive actuators of a quantitative assist.
