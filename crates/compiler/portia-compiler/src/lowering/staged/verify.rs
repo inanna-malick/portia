@@ -7,7 +7,7 @@ use crate::ir::{CaptureStageSpec, Circuit, Organ};
 use crate::lowering::tables::CaptureRegistry;
 use crate::wire::WireCartridgeManifestJson;
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Both tensors and replay observations are hydrated from the bound immutable capture sidecars.
 pub struct CapturedStageInputs<'a> {
@@ -38,6 +38,11 @@ pub fn project_stage_manifest(
         widened_slots: manifest.widened_slots,
         ..Default::default()
     };
+    // Allocation selects members. A stage must preserve the serialized order of the
+    // measured executable inside each physical scope, including mixed native/fitter rows.
+    let mut slots = BTreeMap::<_, BTreeMap<usize, _>>::new();
+    let mut pins = BTreeMap::new();
+    let mut replacements = BTreeMap::new();
     for &id in groups {
         let g = allocation
             .coalesced_groups
@@ -58,7 +63,7 @@ pub fn project_stage_manifest(
             Organ::PinIntent { clipboard } => {
                 let canonical = symbols.published_clipboard(clipboard.clone())?;
                 use crate::wire::RailInitPolicy as Rail;
-                let mut realized = manifest.pin_intents.iter().filter(|p| {
+                let mut realized = manifest.pin_intents.iter().enumerate().filter(|(_, p)| {
                     p.layer == canonical.layer
                         && p.slots == canonical.slots
                         && p.span_close == canonical.span_close
@@ -84,7 +89,7 @@ pub fn project_stage_manifest(
                                 _ => false,
                             })
                 });
-                let pin = realized
+                let (index, pin) = realized
                     .next()
                     .ok_or_else(|| invalid("allocated clipboard is absent from the executable"))?;
                 if realized.next().is_some() {
@@ -92,17 +97,21 @@ pub fn project_stage_manifest(
                         "ambiguous physical realization of an allocated clipboard",
                     ));
                 }
-                projection.pin_intents.push(pin.clone());
+                if pins.insert(index, pin.clone()).is_some() {
+                    return Err(invalid("two groups selected the same native clipboard"));
+                }
             }
             Organ::DampHeadwind { .. } if g.mount_policy == MountPolicy::PermanentStatic => {
                 let native = manifest
                     .native_slot_replacements
                     .iter()
-                    .filter(|s| s.layer_index == g.host_mlp_layer)
+                    .enumerate().filter(|(_, s)| s.layer_index == g.host_mlp_layer)
                     .collect::<Vec<_>>();
                 match native.as_slice() {
-                    [edit] => {
-                        projection.native_slot_replacements.push((*edit).clone())
+                    [(index, edit)] => {
+                        if replacements.insert(*index, (*edit).clone()).is_some() {
+                            return Err(invalid("two groups selected the same native slot replacement"));
+                        }
                     }
                     [] if lo == hi => {
                         // Conditional brake is the unique spare pair after all allocated MLP rows.
@@ -133,18 +142,16 @@ pub fn project_stage_manifest(
             let mut matches = source
                 .into_iter()
                 .flatten()
-                .filter(|e| e.slot_lo == start && e.slot_hi == end);
-            let entry = matches
+                .enumerate().filter(|(_, e)| e.slot_lo == start && e.slot_hi == end);
+            let (index, entry) = matches
                 .next()
                 .ok_or_else(|| invalid("missing allocated group in executable"))?;
             if matches.next().is_some() {
                 return Err(invalid("ambiguous group slot range"));
             }
-            let dest = match g.mount_policy {
-                MountPolicy::PermanentStatic => &mut projection.permanent_static,
-                MountPolicy::DynamicBank(b) => projection.banks.entry(WireBankKey(b)).or_default(),
-            };
-            dest.entry(layer).or_default().push(entry.clone());
+            if slots.entry((g.mount_policy, layer)).or_default().insert(index, entry.clone()).is_some() {
+                return Err(invalid("two groups selected the same physical slot range"));
+            }
         }
         for &i in &g.member_wire_indices {
             if let Some(b) = &allocation.allocated_wires[i].span.mode_grammar {
@@ -155,6 +162,15 @@ pub fn project_stage_manifest(
             }
         }
     }
+    for ((mount, layer), selected) in slots {
+        let dest = match mount {
+            MountPolicy::PermanentStatic => &mut projection.permanent_static,
+            MountPolicy::DynamicBank(b) => projection.banks.entry(WireBankKey(b)).or_default(),
+        };
+        dest.insert(layer, selected.into_values().collect());
+    }
+    projection.pin_intents = pins.into_values().collect();
+    projection.native_slot_replacements = replacements.into_values().collect();
     Ok(Some(projection))
 }
 
