@@ -762,6 +762,8 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
             loaded_bank: Some(bank.clone()), cartridge: journal_cartridge(scratch.path()),
             structural_only: true, jobs: 1, worker_cmd: Some(format!("python3 -u {}", worker.display())), ..Default::default()
         }).unwrap();
+        assert!(raw.episodes[0].nodes.iter().all(|room|
+            room.wire_style == Some(portia_core::QwenTurnWireStyle::PreThinkWithPlan)));
         let journal = assert_parent_kv_replay(scratch.path(), &actual);
         let replies = std::fs::read_to_string(scratch.path().join("replies.jsonl")).unwrap();
         assert!(replies.lines().filter_map(|line| serde_json::from_str::<(usize,String)>(line).ok())
@@ -827,6 +829,7 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
             let (checked, descendant) = (&graded.episodes[0].nodes[1], &graded.episodes[0].nodes[2]);
             assert_eq!(checked.spec_reviews[0].grading_decision(), allowed);
             assert_eq!(checked.spec_reviews[0].evidence, frame.evidence);
+            assert_eq!(checked.wire_style, parent.wire_style);
             assert_eq!(checked.turns, parent.turns);
             assert_eq!(checked.inherited_history, parent.inherited_history);
             assert_eq!(descendant.turns, child.turns);

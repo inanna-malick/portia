@@ -355,6 +355,9 @@ pub struct ScenarioNodeReceipt {
     pub lineage: LineageContinuity,
     pub turns_executed: usize,
     pub worker_slot: usize,
+    /// Assistant-turn framing used by the worker that generated this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_style: Option<portia_core::QwenTurnWireStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_entry: Option<ParentKvEntry>,
     pub elapsed_ms: u64,
