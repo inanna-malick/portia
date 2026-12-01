@@ -385,13 +385,15 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                         let id=origins[ordinal].context("unregistered native source sample")?;
                         let origin=source.evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
                         ensure!(origin.world_id==row.world_id && origin.fold==row.fold && origin.pack==row.pack && origin.role==row.role,"native observation changed its physical supervision");
-                        let native = staged.native.values().flatten().filter(|_| !is_carrier);
-                        let candidate = staged.on.iter().chain(&staged.off).chain(native)
-                            .find(|r| archive.histories.get(r.history_index)
-                                .is_some_and(|h| h.same_requested_cursor(origin)))
-                            .context("native physical source was not present in the mounted predecessor pass")?;
-                        if is_carrier {
-                            registered.push((candidate, &archive.histories[candidate.history_index]));
+                        let matches = |index| archive.histories.get(index)
+                            .is_some_and(|history: &crate::lowering::CaptureHistory| history.same_requested_cursor(origin));
+                        if let Some(candidate) = staged.on.iter().chain(&staged.off).find(|r| matches(r.history_index)) {
+                            if is_carrier {
+                                registered.push((candidate, &archive.histories[candidate.history_index]));
+                            }
+                        } else {
+                            ensure!(!is_carrier && staged.native.values().flatten().any(|r| matches(r.history_index)),
+                                "native physical source was not present in the mounted predecessor pass");
                         }
                         continue;
                     }

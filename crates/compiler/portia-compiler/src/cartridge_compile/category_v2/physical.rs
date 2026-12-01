@@ -492,7 +492,7 @@ fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCi
         native_replaced_slots,
         source_sha256: String::new(),
         installed: false,
-        realized_groups: realized_groups,
+        realized_groups,
         annotations,
         controls: vec![],
         bisimulation_holds,

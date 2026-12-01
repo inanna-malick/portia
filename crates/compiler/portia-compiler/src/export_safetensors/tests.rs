@@ -1043,7 +1043,7 @@ fn verify_transport_case(prepare: &str) {
     moved_prefix.consumer_prefixes.reverse();
     assert!(receiver_rail_capture_layer(dir,&moved_prefix).is_err());
     let mut swapped_source=original.clone();
-    swapped_source.source_files.clear();
+    std::mem::swap(&mut swapped_source.producer, &mut swapped_source.baseline);
     assert!(receiver_rail_capture_layer(dir,&swapped_source).is_err());
     let checkpoint=dir.join("producer");
     if prepare == "prepare_rail" {
