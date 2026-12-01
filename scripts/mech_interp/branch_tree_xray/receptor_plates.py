@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
+from .harvest import comparison_labels
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -99,7 +100,8 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     layers = _pkg._get_layers(model)
     n_layers = len(layers)
     base_m = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
-    has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
+    reference_label, target_label, _ = comparison_labels(pair_meta)
+    has_reference = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
     fail_tok_spans = _pkg._resolve_token_spans(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1536, cursor_bank=active_bank
     )
@@ -107,7 +109,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         _pkg._resolve_token_spans(
             tokenizer, pass_wire_text, pass_spans, max_tokens=1536, cursor_bank=active_bank
         )
-        if has_pass_sibling and pass_wire_text is not None
+        if has_reference and pass_wire_text is not None
         else fail_tok_spans
     )
 
@@ -239,7 +241,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
 
     with _pkg.CartridgeBankMounter(model, manifest) as mounter:
         m_tot_width = max((int(blk.mlp.gate_proj.weight.shape[0]) for blk in layers), default=0)
-        arm_a_manifest = manifest if has_pass_sibling else None
+        arm_a_manifest = manifest if has_reference else None
         if arm_a_manifest is None and manifest is not None:
             mounter.mount_stock_w0()
         da_p, ga_p, am_p, gm_p, m_pass = _fb_fork(mounter, arm_a_manifest, pass_tok_spans, m_tot_width)
@@ -296,8 +298,8 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         h_pass = _capture_last_hidden(mounter, arm_a_manifest, pass_tok_spans)
         h_fail = _capture_last_hidden(mounter, manifest, fail_tok_spans)
 
-    arm_a_tag = "PASS" if has_pass_sibling else "FAIL Base W_0"
-    arm_b_tag = "FAIL" if has_pass_sibling else "FAIL Cartridge"
+    arm_a_tag = reference_label if has_reference else "FAIL Base W_0"
+    arm_b_tag = "FAIL" if has_reference else "FAIL Cartridge"
     # Decode Patchscopes on unmounted Base W_0 so inspection prompt generation stays fluent:
     if _pkg._is_category_pair_meta(pair_meta):
         next_action_prompt = _pkg._CATEGORY_NEXT_ACTION_PATCHSCOPE_PROMPT
@@ -358,9 +360,9 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     axes[0].set_xticklabels([f"L{i:02d}\n({b})" for i, b in enumerate(btypes)], fontsize=7.2)
     axes[0].set_ylabel(f"AtP* ({pair_meta['pos_mode']} - {pair_meta['neg_mode']})")
     p1_hdr = (
-        f"1. Trapezoidal Attribution Patching (`AtP*`): Sibling FAIL (n={pair_meta['fail_node_id']}, margin={m_fail:+.2f}) "
-        f"vs Sibling PASS (n={pair_meta['pass_node_id']}, margin={m_pass:+.2f})"
-        if has_pass_sibling
+        f"1. Trapezoidal Attribution Patching (`AtP*`): {target_label} (n={pair_meta['fail_node_id']}, margin={m_fail:+.2f}) "
+        f"vs {reference_label} (n={pair_meta['pass_node_id']}, margin={m_pass:+.2f})"
+        if has_reference
         else (
             f"1. Trapezoidal Attribution Patching (`AtP*`): FAIL Cartridge (n={pair_meta['fail_node_id']}, margin={m_fail:+.2f}) "
             f"vs FAIL Base W_0 (n={pair_meta['fail_node_id']}, margin={m_pass:+.2f})"
@@ -398,7 +400,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     tbl.auto_set_font_size(False)
     tbl.set_fontsize(7.8)
     tbl.scale(1.0, 2.05)
-    p3_cmp = "Sibling PASS vs Sibling FAIL" if has_pass_sibling else "FAIL Base W_0 vs FAIL Cartridge"
+    p3_cmp = f"{reference_label} vs {target_label}" if has_reference else "FAIL Base W_0 vs FAIL Cartridge"
     axes[2].set_title(
         f"3. Open-Ended Multi-Token `Patchscopes` (6-Token Readout Across Layers: {p3_cmp})",
         fontsize=10,

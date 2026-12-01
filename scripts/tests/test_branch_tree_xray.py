@@ -25,6 +25,7 @@ from mech_interp.branch_tree_xray import (
     run_branch_xray_cli,
     spot_check_eval_report_context_windows,
 )
+from mech_interp.branch_tree_xray.harvest import comparison_labels
 from mech_interp.frontier_db import (
     SCHEMA_SQL,
     index_eval_report_into_db,
@@ -151,6 +152,19 @@ class TestBranchTreeXray(unittest.TestCase):
         self.assertEqual(pairs[0]["pair_kind"], "shared_parent_sibling")
         self.assertEqual((pairs[0]["pass_node_id"], pairs[0]["fail_node_id"]), (1, 2))
         self.assertEqual((pairs[0]["pos_mode"], pairs[0]["neg_mode"]), ("Abstain", "Result"))
+
+    def test_panel_labels_follow_actual_parents_even_for_explicit_and_category_selections(self):
+        ep = _sample_branch_report()['episodes'][0]
+        pair = dict(episode=ep, pass_node_id=1, fail_node_id=2, pair_kind='explicit')
+        self.assertEqual(comparison_labels(pair), ('Sibling PASS', 'Sibling FAIL', 'ΔPrefix=0 Adjacent-Branch X-Ray'))
+        ep['nodes'][1]['lineage'] = 'checkpoint_rescued'
+        self.assertEqual(comparison_labels(pair)[2], 'Shared-Parent Branch X-Ray')
+        for reference_parent, target_parent in ((None, None), (0, 1), (None, 0)):
+            ep['nodes'][1]['parent_node_id'] = reference_parent
+            ep['nodes'][2]['parent_node_id'] = target_parent
+            self.assertEqual(comparison_labels(dict(pair, pair_kind='category_twin_sibling')),
+                             ('PASS', 'FAIL', 'Branch Comparison X-Ray'))
+        self.assertEqual(comparison_labels(dict(pair, pass_node_id=2))[0], 'Reference')
 
     def test_pending_reviews_bank_identity_and_physical_lineage(self) -> None:
         report = _sample_branch_report("unbroken")

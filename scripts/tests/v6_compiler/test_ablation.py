@@ -23,6 +23,8 @@ from mech_interp.v6_compiler import (  # noqa: E402
     evaluate_and_prune_organ_slices,
 )
 
+from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
+
 D_MODEL = 16
 AUX_LAYER = 2
 TARGET_LAYER = 4
@@ -179,6 +181,16 @@ class TestOrganSliceAblation(unittest.TestCase):
         self.assertEqual(report.pruned_manifest["widened_slots"], 4)
         pruned_l4 = report.pruned_manifest["banks"]["OrientTrunk"][str(TARGET_LAYER)]
         self.assertEqual([(e["slot_lo"], e["slot_hi"]) for e in pruned_l4], [(64, 66), (66, 68)])
+
+    def test_s3_crossfire_ignores_rules_without_support_in_the_selected_fold(self):
+        meta, tensors, worlds, _ = _build_two_rule_capture_fixture()
+        slots = [
+            _make_slot_entry(64, 66, _gate_vec(2), _unit_vec(2), _unit_vec(0), 'R1_read'),
+            _make_slot_entry(66, 68, _gate_vec(3), _unit_vec(3), _unit_vec(1), 'R4_result'),
+        ]
+        manifest = dict(banks={'OrientTrunk': {str(TARGET_LAYER): slots}})
+        scores = compute_ribbon_crossfire_and_tail_margins(manifest, meta, tensors, worlds, {0})
+        self.assertEqual(set(scores['rule_margin_tails']), {'R1_read'})
 
     def test_codependent_backup_pair_removes_at_most_one_half(self) -> None:
         meta, tensors, traj_ids, guard_trajs = _build_two_rule_capture_fixture()

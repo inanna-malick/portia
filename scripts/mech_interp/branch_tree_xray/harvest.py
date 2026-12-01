@@ -424,6 +424,21 @@ def load_xray_eval_source(path: str | Path) -> Dict[str, Any]:
     return _pkg._load_xray_eval_source_impl(path, fail_closed_capture=True)
 
 
+def comparison_labels(pair):
+    """Derive PASS and shared-prefix claims from the two actual nodes, including explicit CLI selections."""
+    nodes = {int(n['node_id']): n for n in (pair.get('episode') or {}).get('nodes', [])}
+    reference = nodes.get(pair.get('pass_node_id'), {})
+    target = nodes.get(pair.get('fail_node_id'), {})
+    passed = bool(reference) and _pkg._is_pass_verdict(reference.get('verdict'))
+    parent = target.get('parent_node_id')
+    if (passed and parent in nodes and reference is not target and reference.get('parent_node_id') == parent
+            and _pkg._is_failed_verdict(target.get('verdict'))):
+        same_prefix = reference.get('lineage') == target.get('lineage') == 'unbroken'
+        title = "ΔPrefix=0 Adjacent-Branch X-Ray" if same_prefix else "Shared-Parent Branch X-Ray"
+        return "Sibling PASS", "Sibling FAIL", title
+    return ("PASS" if passed else "Reference"), "FAIL", "Branch Comparison X-Ray"
+
+
 def discover_differential_branch_pairs(
     report: Dict[str, Any], *, top_k: int = 4
 ) -> List[Dict[str, Any]]:
@@ -506,7 +521,7 @@ def discover_differential_branch_pairs(
                     "raw_stop_token_id": fc.get("raw_stop_token_id"),
                     "decision_cursor_pos": fc.get("decision_cursor_pos"),
                 }
-                if pid is not None:
+                if passed_c and pid is not None:
                     sibling_pairs.append(entry)
                 else:
                     root_pairs.append(entry)
