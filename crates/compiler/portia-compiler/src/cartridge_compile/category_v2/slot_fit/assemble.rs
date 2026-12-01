@@ -229,6 +229,7 @@ pub(in super::super) fn compile_obligation_records(
         } else {
             geom.base_guard_neg_rows.clone()
         };
+        ob_dev_neg_rows.extend(ob.protected_stance_rows.iter().cloned());
         for sp in &ob_pairs {
             if let SiblingCapture::DevGuard { observations, .. } = &sp.capture {
                 let (positive, negative) = observations.rows();
@@ -369,7 +370,7 @@ pub(in super::super) fn compile_obligation_records(
                 rule: ob.obligation_id.clone(),
                 norm: 0.0,
             })?;
-        let conditioned_dir = if spec.sibling_cov_gamma > 0.0 && !ob_fit_pairs.is_empty() {
+        let mut conditioned_dir = if spec.sibling_cov_gamma > 0.0 && !ob_fit_pairs.is_empty() {
             condition_readout_with_sibling_cov(
                 &raw_dir,
                 &ob_fit_pairs,
@@ -382,11 +383,17 @@ pub(in super::super) fn compile_obligation_records(
             raw_dir
         };
         let req_exact_zero = ob.require_exact_bf16_zero.unwrap_or(dom_exact_zero);
-        let write_scale = if ob.write_scale > 0.0 {
-            ob.write_scale
-        } else {
-            default_write_scale()
-        };
+        anyhow::ensure!(
+            ob.write_scale.is_finite() && ob.write_scale != 0.0,
+            "obligation {} has an invalid zero or nonfinite write scale",
+            ob.obligation_id
+        );
+        let write_scale = ob.write_scale.abs();
+        if ob.write_scale.is_sign_negative() {
+            for component in &mut conditioned_dir {
+                *component = -*component;
+            }
+        }
         let solver_opts = build_obligation_solver_options(
             spec,
             ob,

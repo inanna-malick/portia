@@ -744,3 +744,165 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         "expected verify_wire_cartridge_bisimulation to reject cancelling entry in same bank/layer"
     );
 }
+
+#[test]
+fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
+    use portia_compiler::ir::lowered_plan::{
+        bind_and_verify_activation_sidecar, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    };
+    use portia_compiler::ir::{Circuit, Locus, Organ, WireLeaf};
+    use portia_compiler::numerics::{
+        activation_sidecar::write_f64_row_matrices_sidecar, sod::ChordalAngleRad,
+    };
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let side = temp.path().join("capture.safetensors");
+    let axis = |i: usize, x: f64| {
+        let mut v = vec![0.; 8];
+        v[i] = x;
+        v
+    };
+    let on = vec![axis(0, 5.)];
+    let off = vec![axis(1, 5.)];
+    let residual = vec![axis(3, 20.)];
+    let mut deficient = axis(0, 1.);
+    deficient[2] = 1.;
+    let mut clear = deficient.clone();
+    clear[1] = 1.5;
+    let choices = vec![deficient, clear];
+    let pivot_res = vec![axis(3, 20.); 2];
+    let next = vec![axis(0, 1.)];
+    let tensors = std::collections::BTreeMap::from([
+        ("rotate.on".into(), on.as_slice()),
+        ("rotate.off".into(), off.as_slice()),
+        ("rotate.res".into(), residual.as_slice()),
+        ("pivot.on".into(), choices.as_slice()),
+        ("pivot.off".into(), next.as_slice()),
+        ("pivot.res".into(), pivot_res.as_slice()),
+    ]);
+    write_f64_row_matrices_sidecar(&side, &tensors).unwrap();
+    let (mut binding, _) = bind_and_verify_activation_sidecar(&side, None, None).unwrap();
+    binding.sidecar_rel_path = "capture.safetensors".into();
+    let input = temp.path().join("case.json");
+    let output = temp.path().join("out.json");
+    let mut spec = json!({
+        "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION, "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":2}},
+        "domain_spec":{"domain":"custom","domain_name":"mixed","metadata":{}},
+        "model_family":"Qwen/Qwen3-0.6B-Base","base_intermediate_size":8,
+        "activations_safetensors":"capture.safetensors","sidecar_bindings":[binding],
+        "slot_obligations":[
+            {"obligation_id":"reader","layer_idx":0,"physical_capture":{"on_cursor_pre_mlp":"rotate.on","off_cursor_pre_mlp":"rotate.off","pivot_residuals":"rotate.res","captured_after_layers":[]}},
+            {"obligation_id":"pivot","layer_idx":1,"physical_capture":{"on_cursor_pre_mlp":"pivot.on","off_cursor_pre_mlp":"pivot.off","pivot_residuals":"pivot.res","captured_after_layers":[0],
+                "margin_assist":{"native_margin_readout":axis(1,1.),"unit_bias_readout":axis(0,1.),"commitment_readout":axis(2,1.),"target_margin":1.,"saturation_deficit":1.}}}
+        ]
+    });
+    let flags = [
+        "--input-json",
+        input.to_str().unwrap(),
+        "--allow-synthetic-fixture-targets",
+    ];
+    let mut writes = Vec::new();
+    for theta in [0.03, -0.03, 0.015] {
+        let first = Circuit::wire(
+            WireLeaf::new(
+                Locus::new().into(),
+                Organ::ResidualRotation {
+                    layer: LayerIndex::new(0),
+                    angle: ChordalAngleRad::new(theta),
+                    target_dir: axis(4, 1.),
+                },
+            )
+            .with_name("reader"),
+        );
+        let last = Circuit::wire(
+            WireLeaf::new(
+                Locus::new().into(),
+                Organ::MarginAssist {
+                    layer: LayerIndex::new(1),
+                    angle: ChordalAngleRad::new(4.0_f64.to_radians()),
+                    target_dir: axis(5, 1.),
+                },
+            )
+            .with_name("pivot"),
+        );
+        spec["circuit"] = serde_json::to_value(first.then(last)).unwrap();
+        std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
+        run_compile(&output, &flags).unwrap();
+        let manifest =
+            WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&output).unwrap())
+                .unwrap();
+        let receipt = manifest.bisimulation_receipt.as_ref().unwrap();
+        assert_eq!(receipt.total_leaves_verified, 2);
+        assert_eq!(receipt.margin_assists.len(), 1);
+        assert!(receipt.bisimulation_holds());
+        let tangent = manifest.permanent_static[&LayerIndex::new(0)][0]
+            .eval_delta_h(&on[0])
+            .unwrap()[4];
+        writes.push(tangent);
+        let assist = &manifest.permanent_static[&LayerIndex::new(1)][0];
+        assert!(assist.eval_delta_h(&choices[0]).unwrap()[5] > 0.8);
+        assert_eq!(assist.eval_delta_h(&next[0]).unwrap(), vec![0.; 8]);
+    }
+    assert!(writes[0] > 0.3 && writes[1] < -0.3);
+    assert!((writes[1] / writes[0] + 1.).abs() < 0.03);
+    assert!((writes[2] / writes[0] - 0.5).abs() < 0.03);
+    let before = std::fs::read(&output).unwrap();
+    let mut missing_precursor = spec.clone();
+    missing_precursor["slot_obligations"][1]["physical_capture"]["captured_after_layers"] = json!([]);
+    std::fs::write(&input, serde_json::to_vec(&missing_precursor).unwrap()).unwrap();
+    assert!(run_compile(&output, &flags).is_err(), "downstream site accepted an uncaptured predecessor");
+    assert_eq!(std::fs::read(&output).unwrap(), before);
+    let mut conflicting = spec.clone();
+    conflicting["slot_obligations"][1]["target_readout_vector"] = json!(axis(4, 1.));
+    std::fs::write(&input, serde_json::to_vec(&conflicting).unwrap()).unwrap();
+    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err()).contains("single-slot category inputs"));
+    assert_eq!(std::fs::read(&output).unwrap(), before);
+    for remaining in [1, 0] {
+        spec["slot_obligations"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(remaining);
+        std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
+        assert!(
+            format!("{:#}", run_compile(&output, &flags).unwrap_err()).contains("physical_capture")
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), before);
+    }
+    // The single-slot category backend has the same signed scale contract.
+    let mut legacy = json!({
+        "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+        "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":1}},
+        "domain_spec":{"domain":"custom","domain_name":"single","metadata":{}},
+        "base_intermediate_size":8,"model_family":"Qwen/Qwen3-0.6B-Base",
+        "rmsnorm_convention":"direct_weight","norm_weight":vec![1.;8],
+        "positive_activations":on,"negative_activations":off,"background_activations":off
+    });
+    let mut writes = Vec::new();
+    for theta in [0.03, -0.03, 0.015] {
+        let reader = Circuit::wire(
+            WireLeaf::new(
+                Locus::new().into(),
+                Organ::ResidualRotation {
+                    layer: LayerIndex::new(0),
+                    angle: ChordalAngleRad::new(theta),
+                    target_dir: axis(4, 1.),
+                },
+            )
+            .with_name("reader"),
+        );
+        legacy["circuit"] = serde_json::to_value(reader).unwrap();
+        std::fs::write(&input, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        run_compile(&output, &flags).unwrap();
+        let cartridge =
+            WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&output).unwrap())
+                .unwrap();
+        writes.push(
+            cartridge.permanent_static[&LayerIndex::new(0)][0]
+                .eval_delta_h(&on[0])
+                .unwrap()[4],
+        );
+    }
+    assert!(writes[0] > 0. && writes[1] < 0.);
+    assert!((writes[1] / writes[0] + 1.).abs() < 0.03);
+    assert!((writes[2] / writes[0] - 0.5).abs() < 0.03);
+}

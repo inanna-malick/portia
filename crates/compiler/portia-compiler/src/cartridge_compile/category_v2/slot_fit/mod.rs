@@ -2,7 +2,7 @@
 //! [`CompiledObligationRecord`], and [`NativeSlotDeltaNorm`] (`cartridge_compile::category_v2::slot_fit`).
 
 use super::spec::{
-    default_write_scale, CategoryCompileOptions, CategorySlotObligationSpec,
+    CategoryCompileOptions, CategorySlotObligationSpec,
     HydratedTopLevelGeometry,
 };
 use crate::concolic::label_permuted::TwinFamilyFitGroup;

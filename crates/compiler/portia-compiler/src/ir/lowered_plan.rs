@@ -109,7 +109,7 @@ pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
     pub sidecar_bindings: Vec<SidecarBindingReceipt>,
 }
 
-const fn organ_tag(organ: &Organ) -> &'static str {
+pub(crate) const fn organ_tag(organ: &Organ) -> &'static str {
     match organ {
         Organ::DampHeadwind { .. } => "DampHeadwind",
         Organ::MarginAssist { .. } => "MarginAssist",

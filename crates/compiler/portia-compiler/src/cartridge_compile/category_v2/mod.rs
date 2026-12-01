@@ -6,9 +6,11 @@
 //! [`crate::concolic::label_permuted`], and [`crate::solvers::swiglu::slot_ablation`] into a
 //! verified `WireCartridgeManifestJson` bundle (including `"native_slot_replacements"`).
 
-pub mod stance_capture;
 mod controls;
 mod native_replace;
+mod physical;
+pub mod stance_capture;
+pub use physical::CategoryCircuitEvidence;
 mod slot_fit;
 mod spec;
 
@@ -92,6 +94,7 @@ fn emit_zero_widen_identity_bundle(
     out_val["placement_kind"] = serde_json::Value::String("zero_widen_identity".into());
     write_json_atomic(out_json, &out_val)?;
     Ok(CategoryCompileBundleOutput {
+        scaffold_guard_outcomes: BTreeMap::new(),
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
         model_family,
         placement_kind: "zero_widen_identity".into(),
@@ -443,7 +446,33 @@ pub fn compile_category_v2_bundle(
         CircuitDomainSpec::Custom { .. } => (None, false),
     };
 
+    if let Some(circuit) = &plan.circuit {
+        if physical::needs_physical(circuit)
+            || spec
+                .slot_obligations
+                .iter()
+                .any(|o| o.physical_capture.is_some())
+        {
+            anyhow::ensure!(stratum_filter.is_none() && !dom_exact_zero, "physical circuit requires all declared leaves and cannot certify the DC slot exact-zero policy");
+            return physical::emit(
+                circuit,
+                plan,
+                &spec,
+                capture.as_ref(),
+                placement_profile,
+                model_family,
+                out_json,
+            );
+        }
+    } else if spec
+        .slot_obligations
+        .iter()
+        .any(|o| o.physical_capture.is_some())
+    {
+        bail!("physical captures require a declared circuit");
+    }
     let mut obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;
+    let mut scaffold_guard_outcomes = BTreeMap::new();
     for ob in &mut obligations {
         if let Some(stance) = &ob.contrastive_stance {
             anyhow::ensure!(ob.mount.as_ref().is_none_or(|m| m.policy() == MountPolicy::PermanentStatic),
@@ -460,7 +489,9 @@ pub fn compile_category_v2_bundle(
             hash.update(b"portia_stance_v1");
             hash.update(sidecar.receipt.logical_capture_sha256.as_bytes());
             hash.update(stance_digest.as_bytes());
-            sidecar.receipt.logical_capture_sha256 = format!("{:x}",hash.finalize());
+            sidecar.receipt.logical_capture_sha256 = format!("{:x}", hash.finalize());
+            ob.protected_stance_rows = fit.protected_gate_rows;
+            scaffold_guard_outcomes.insert(ob.obligation_id.clone(), fit.guard_outcomes);
             ob.positive_activations = fit.raw_fit_rows;
             ob.target_readout_vector = fit.direction;
         }
@@ -513,14 +544,9 @@ pub fn compile_category_v2_bundle(
             .iter()
             .all(|c| c.off_mat.is_some() || c.dev_neg_mat.is_some()))
     .then(|| build_bisimulation_receipt(geom.hidden_dim, &audits, neg_rows_checked));
-    let bisim_ok = bisim_opt.as_ref().map_or_else(
-        || {
-            compiled.iter().all(|c| {
-                c.audit.min_pos_gate_bf16 >= 0.5 && c.audit.min_pos_chordal_cos_bf16 >= 0.5
-            })
-        },
-        WireBisimulationReceipt::bisimulation_holds,
-    );
+    let bisim_ok = bisim_opt
+        .as_ref()
+        .is_some_and(WireBisimulationReceipt::bisimulation_holds);
 
     let (
         manifest,
@@ -615,6 +641,7 @@ pub fn compile_category_v2_bundle(
     };
 
     Ok(CategoryCompileBundleOutput {
+        scaffold_guard_outcomes,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
         model_family,
         placement_kind: placement_kind.into(),

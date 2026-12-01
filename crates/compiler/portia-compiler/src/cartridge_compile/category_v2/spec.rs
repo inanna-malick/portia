@@ -41,6 +41,15 @@ const fn default_control_seed() -> u64 {
 /// Summary receipt returned by [`super::compile_category_v2_bundle`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileBundleOutput {
+    /// Outcomes under raw and scaffolded calibration prompts, grouped by obligation and domain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scaffold_guard_outcomes: BTreeMap<
+        String,
+        BTreeMap<
+            crate::discovery::epistemic::stance::StanceDomain,
+            crate::discovery::epistemic::stance::StanceGuardOutcomes,
+        >,
+    >,
     pub schema_version: String,
     pub model_family: Option<String>,
     pub placement_kind: String,
@@ -86,6 +95,10 @@ pub struct CategoryNativeMlpBlockSpec {
 pub struct CategorySlotObligationSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contrastive_stance: Option<super::stance_capture::StanceCaptureInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_capture: Option<super::physical::CategoryCircuitEvidence>,
+    #[serde(skip)]
+    pub protected_stance_rows: Vec<Vec<f64>>,
     pub obligation_id: String,
     pub layer_idx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +155,8 @@ impl Default for CategorySlotObligationSpec {
     fn default() -> Self {
         Self {
             contrastive_stance: None,
+            physical_capture: None,
+            protected_stance_rows: Vec::new(),
             obligation_id: String::new(),
             layer_idx: 0,
             mount: None,
@@ -428,18 +443,22 @@ pub(super) fn collect_rot_obs(
                     layer_idx: layer.get(),
                     mount: Some(MountTarget::resolved(span.mount)),
                     target_readout_vector: target_dir.clone(),
-                    write_scale: angle.radians().abs().max(0.05),
+                    write_scale: angle.radians(),
                     ..Default::default()
                 });
+            } else {
+                bail!(
+                    "category diode lowering requires physical capture for {}",
+                    crate::ir::lowered_plan::organ_tag(leaf.organ())
+                );
             }
         }
-        Circuit::Parallel(a, b) | Circuit::Seq(a, b) => {
+        Circuit::Seq(_, _) | Circuit::Inhibit { .. } => {
+            bail!("causal and inhibited circuits require physical circuit captures")
+        }
+        Circuit::Parallel(a, b) => {
             collect_rot_obs(a, span, out)?;
             collect_rot_obs(b, span, out)?;
-        }
-        Circuit::Inhibit { high, low } => {
-            collect_rot_obs(high, span, out)?;
-            collect_rot_obs(low, span, out)?;
         }
         Circuit::Mounted { span: s, inner } => collect_rot_obs(inner, s, out)?,
         Circuit::Scoped { inner, .. } => collect_rot_obs(inner, span, out)?,
@@ -697,15 +716,70 @@ pub(super) fn resolve_filtered_obligations(
     plan: &LoweredCircuitPlan,
     stratum_filter: Option<&str>,
 ) -> Result<Vec<CategorySlotObligationSpec>> {
-    let mut obligations = if !spec.slot_obligations.is_empty() {
-        spec.slot_obligations.clone()
-    } else if let Some(ref c) = plan.circuit {
-        let mut ex = Vec::new();
-        collect_rot_obs(c, &HostSpan::permanent_static(), &mut ex)?;
-        if ex.is_empty() {
-            bail!("plan.circuit contains no ResidualRotation organs and `slot_obligations` is empty");
+    let mut obligations = if let Some(circuit) = &plan.circuit {
+        let mut declared = Vec::new();
+        collect_rot_obs(circuit, &HostSpan::permanent_static(), &mut declared)?;
+        let candidates = circuit.capture_plan()?.candidates;
+        for (ob, leaf) in declared.iter_mut().zip(&candidates) {
+            ob.obligation_id.clone_from(&leaf.rule);
         }
-        ex
+        if spec.slot_obligations.is_empty() {
+            declared
+        } else {
+            let mut explicit = spec.slot_obligations.clone();
+            anyhow::ensure!(
+                explicit.len() == declared.len(),
+                "explicit obligations must cover all {} declared circuit leaves, got {}",
+                declared.len(),
+                explicit.len()
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for ob in &mut explicit {
+                let mount = ob
+                    .mount
+                    .as_ref()
+                    .map_or(MountPolicy::PermanentStatic, MountTarget::policy);
+                let named = declared
+                    .iter()
+                    .position(|leaf| leaf.obligation_id == ob.obligation_id);
+                let idx = named
+                    .or_else(|| {
+                        declared.iter().enumerate().position(|(i, leaf)| {
+                            let local = leaf.obligation_id.rsplit('/').next().unwrap_or_default();
+                            !seen.contains(&i)
+                                && local == format!("#{i}")
+                                && leaf.layer_idx == ob.layer_idx
+                                && leaf.mount.as_ref().is_some_and(|m| m.policy() == mount)
+                        })
+                    })
+                    .with_context(|| {
+                        format!(
+                            "obligation {} has no matching declared circuit leaf",
+                            ob.obligation_id
+                        )
+                    })?;
+                let leaf = &declared[idx];
+                anyhow::ensure!(
+                    seen.insert(idx)
+                        && ob.layer_idx == leaf.layer_idx
+                        && leaf.mount.as_ref().is_some_and(|m| m.policy() == mount),
+                    "duplicate or physically mismatched declared circuit obligation {}",
+                    ob.obligation_id
+                );
+                ob.write_scale = leaf.write_scale;
+                if ob.contrastive_stance.is_none()
+                    && ob.target_readout_vector.is_empty()
+                    && ob.promote_unembed.is_none()
+                    && spec.promote_unembed.is_none()
+                {
+                    ob.target_readout_vector
+                        .clone_from(&leaf.target_readout_vector);
+                }
+            }
+            explicit
+        }
+    } else if !spec.slot_obligations.is_empty() {
+        spec.slot_obligations.clone()
     } else {
         vec![CategorySlotObligationSpec {
             obligation_id: "category_v2_slot_0".into(),
@@ -781,6 +855,62 @@ fn is_canonical_qwen3_5_family(raw: &str) -> bool {
         || lower.starts_with("qwen/qwen3.5-")
         || lower.starts_with("qwen3.5-")
         || lower.contains("models--qwen--qwen3.5-")
+}
+
+pub(super) fn resolve_rmsnorm_convention(
+    spec: &CategoryCompileOptions,
+    plan: &LoweredCircuitPlan,
+    model_family: Option<&str>,
+) -> Result<RmsNormWeightConvention> {
+    if let (Some(exp_c), Some(topo)) = (spec.rmsnorm_convention, plan.topology.as_ref()) {
+        if exp_c != topo.rmsnorm_convention {
+            bail!(
+                "rmsnorm_convention ({exp_c:?}) contradicts topology ({:?})",
+                topo.rmsnorm_convention
+            );
+        }
+    }
+    if let Some(fam) = model_family {
+        if is_canonical_dense_qwen3_family(fam) {
+            if spec.rmsnorm_convention == Some(RmsNormWeightConvention::OnePlusOffset) {
+                bail!(
+                    "rmsnorm_convention (OnePlusOffset) contradicts canonical dense Qwen3 model_family {fam:?} (requires DirectWeight)"
+                );
+            }
+            if let Some(topo) = plan.topology.as_ref() {
+                if topo.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
+                    bail!(
+                        "topology rmsnorm_convention ({:?}) contradicts canonical dense Qwen3 model_family {fam:?}",
+                        topo.rmsnorm_convention
+                    );
+                }
+            }
+        } else if is_canonical_qwen3_5_family(fam) {
+            if spec.rmsnorm_convention == Some(RmsNormWeightConvention::DirectWeight) {
+                bail!(
+                    "rmsnorm_convention (DirectWeight) contradicts canonical Qwen3.5 model_family {fam:?} (requires OnePlusOffset)"
+                );
+            }
+            if let Some(topo) = plan.topology.as_ref() {
+                if topo.rmsnorm_convention != RmsNormWeightConvention::OnePlusOffset {
+                    bail!(
+                        "topology rmsnorm_convention ({:?}) contradicts canonical Qwen3.5 model_family {fam:?}",
+                        topo.rmsnorm_convention
+                    );
+                }
+            }
+        }
+    }
+    Ok(spec
+        .rmsnorm_convention
+        .or_else(|| plan.topology.as_ref().map(|t| t.rmsnorm_convention))
+        .unwrap_or_else(|| {
+            if model_family.is_some_and(is_canonical_dense_qwen3_family) {
+                RmsNormWeightConvention::DirectWeight
+            } else {
+                RmsNormWeightConvention::OnePlusOffset
+            }
+        }))
 }
 
 pub(super) fn hydrate_top_level_geometry(
@@ -895,55 +1025,7 @@ pub(super) fn hydrate_top_level_geometry(
         .into());
     }
 
-    if let (Some(exp_c), Some(topo)) = (spec.rmsnorm_convention, plan.topology.as_ref()) {
-        if exp_c != topo.rmsnorm_convention {
-            bail!(
-                "rmsnorm_convention ({exp_c:?}) contradicts topology ({:?})",
-                topo.rmsnorm_convention
-            );
-        }
-    }
-    if let Some(fam) = model_family {
-        if is_canonical_dense_qwen3_family(fam) {
-            if spec.rmsnorm_convention == Some(RmsNormWeightConvention::OnePlusOffset) {
-                bail!(
-                    "rmsnorm_convention (OnePlusOffset) contradicts canonical dense Qwen3 model_family {fam:?} (requires DirectWeight)"
-                );
-            }
-            if let Some(topo) = plan.topology.as_ref() {
-                if topo.rmsnorm_convention != RmsNormWeightConvention::DirectWeight {
-                    bail!(
-                        "topology rmsnorm_convention ({:?}) contradicts canonical dense Qwen3 model_family {fam:?}",
-                        topo.rmsnorm_convention
-                    );
-                }
-            }
-        } else if is_canonical_qwen3_5_family(fam) {
-            if spec.rmsnorm_convention == Some(RmsNormWeightConvention::DirectWeight) {
-                bail!(
-                    "rmsnorm_convention (DirectWeight) contradicts canonical Qwen3.5 model_family {fam:?} (requires OnePlusOffset)"
-                );
-            }
-            if let Some(topo) = plan.topology.as_ref() {
-                if topo.rmsnorm_convention != RmsNormWeightConvention::OnePlusOffset {
-                    bail!(
-                        "topology rmsnorm_convention ({:?}) contradicts canonical Qwen3.5 model_family {fam:?}",
-                        topo.rmsnorm_convention
-                    );
-                }
-            }
-        }
-    }
-    let convention = spec
-        .rmsnorm_convention
-        .or_else(|| plan.topology.as_ref().map(|t| t.rmsnorm_convention))
-        .unwrap_or_else(|| {
-            if model_family.is_some_and(is_canonical_dense_qwen3_family) {
-                RmsNormWeightConvention::DirectWeight
-            } else {
-                RmsNormWeightConvention::OnePlusOffset
-            }
-        });
+    let convention = resolve_rmsnorm_convention(spec, plan, model_family)?;
     if raw_norm.is_empty() && !allow_synthetic {
         bail!("production category_v2 compile requires `norm_weight` unless allow_synthetic_fixture_targets=true");
     }
