@@ -20,7 +20,7 @@ use super::ScopedColumnTyping;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EpochReadScope {
     unscoped_wildcard_tables: BTreeSet<TableName>,
-    required_unread_tables: Option<BTreeSet<TableName>>,
+    pub(super) required_unread_tables: Option<BTreeSet<TableName>>,
 }
 
 impl EpochReadScope {

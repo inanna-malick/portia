@@ -40,8 +40,13 @@ pub(super) struct SessionGrammarCache {
 
 struct CachedTurn {
     key: TurnKey,
-    read_scope: Option<crate::grammar_trie::EpochReadScope>,
+    read: Option<CachedRead>,
     specs: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+struct CachedRead {
+    scope: crate::grammar_trie::EpochReadScope,
+    grammar: GrammarCartridgeSpec,
 }
 
 impl SessionGrammarCache {
@@ -98,7 +103,11 @@ impl SessionGrammarCache {
             if self.turns.len() == MAX_TURNS {
                 self.turns.pop_back();
             }
-            self.turns.push_front(CachedTurn { key, read_scope: None, specs: BTreeMap::new() });
+            self.turns.push_front(CachedTurn {
+                key,
+                read: None,
+                specs: BTreeMap::new(),
+            });
             0
         };
         self.turns.make_contiguous()[..=index].rotate_right(1);
@@ -116,27 +125,38 @@ pub(super) struct TurnGrammars<'cache, 'state> {
 
 impl TurnGrammars<'_, '_> {
     pub(super) fn spec(&mut self, mode: Mode) -> Result<GrammarCartridgeSpec> {
-        if let Some(spec) = self.turns[0].specs.get(&mode) {
-            return Ok(spec.clone());
-        }
-        let spec = if mode == Mode::Read {
-            // Validate the current turn even when the same emitted grammar was
-            // used in an earlier turn. Consent and saturation can close Read.
+        if mode == Mode::Read {
+            if let Some(read) = &self.turns[0].read {
+                return Ok(read.grammar.clone());
+            }
+            // Consent and saturation still apply to the active turn when the
+            // catalog and its effective grammar restrictions match a prior turn.
             let scope = self.cart.read_grammar_scope()?;
             let key = &self.turns[0].key;
-            let previous = self.turns.iter().skip(1).find_map(|turn| {
-                (turn.key.dialect == key.dialect && turn.key.catalog == key.catalog
-                    && turn.read_scope.as_ref() == Some(&scope))
-                    .then(|| turn.specs.get(&mode)).flatten()
+            let previous = self
+                .turns
+                .iter()
+                .skip(1)
+                .filter(|turn| turn.key.dialect == key.dialect && turn.key.catalog == key.catalog)
+                .filter_map(|turn| turn.read.as_ref())
+                .find(|read| read.scope == scope);
+            let grammar = previous.map_or_else(
+                || self.cart.compile_scoped_read(&scope),
+                |read| read.grammar.clone(),
+            );
+            self.turns[0].read = Some(CachedRead {
+                scope,
+                grammar: grammar.clone(),
             });
-            let source = previous.cloned().unwrap_or_else(|| self.cart.compile_scoped_read(&scope));
-            self.turns[0].read_scope = Some(scope);
-            source
-        } else {
-            compile_epistemic_span_grammar(self.cart, mode)?
-        };
-        self.turns[0].specs.insert(mode, spec.clone());
-        Ok(spec)
+            return Ok(grammar);
+        }
+        let grammars = &mut self.turns[0].specs;
+        if let Some(spec) = grammars.get(&mode) {
+            return Ok(spec.clone());
+        }
+        let grammar = compile_epistemic_span_grammar(self.cart, mode)?;
+        grammars.insert(mode, grammar.clone());
+        Ok(grammar)
     }
 }
 
@@ -197,6 +217,21 @@ mod tests {
             assert_eq!(&cache.at(cart)?.spec(Mode::Read)?, before);
             Ok(())
         })??;
+        let read =
+            driver.execute_turn(Mode::Read, "SELECT name FROM accounts;", |_| unreachable!());
+        assert!(read.ok);
+        let after_scalar = driver.payload_grammar_spec(Mode::Read)?;
+        let (
+            GrammarCartridgeSpec::LarkGrammar(first),
+            GrammarCartridgeSpec::LarkGrammar(after_scalar),
+        ) = (&before, &after_scalar)
+        else {
+            panic!("expected Lark");
+        };
+        assert!(
+            std::sync::Arc::ptr_eq(first, after_scalar),
+            "a scalar read leaves the SELECT wildcard fence unchanged"
+        );
         let read = driver.execute_turn(Mode::Read, "SELECT * FROM accounts;", |_| unreachable!());
         assert!(read.ok);
         let after = driver.payload_grammar_spec(Mode::Read)?;
