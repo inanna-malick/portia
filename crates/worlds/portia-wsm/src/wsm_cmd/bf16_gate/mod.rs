@@ -114,10 +114,20 @@ pub struct Bf16SilenceBankSummary {
     pub bank_holds: bool,
 }
 
+/// Independent worker that actually loaded the native checkpoint and mounted the bank manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeOverlayMountReceipt {
+    pub worker_pid: u32,
+    pub installed_sha256: String,
+    pub overlay_sha256: String,
+}
+
 /// Live-worker `bf16` silence gate report across `>= 16` background prefixes (`Brick 2C5` / `2D5`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bf16SilenceGateReport {
     pub worker_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_overlay_mount: Option<NativeOverlayMountReceipt>,
     pub cartridge_sha256: String,
     pub active_bank: CartridgeBank,
     #[serde(default)]

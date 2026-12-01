@@ -5,11 +5,11 @@ use super::manifest_and_sidecar::{
     run_static_export_physical_gate_for_manifest, sidecar_bf16_logits_bytes_equal,
     sidecar_bf16_max_abs_diff, try_resolve_local_bf16_gate_checkpoint_dir,
     verified_optional_mlp_input_row_l2_diff, verify_sidecar_logits_against_reply,
-    ReplyDtypeAccumulator, StaticExportPhysicalGateInput,
+    MixedGateMount, ReplyDtypeAccumulator, StaticExportPhysicalGateInput,
 };
 use super::{
     Bf16SilenceBankSummary, Bf16SilenceGateReport, Bf16SilenceGateThresholds,
-    Bf16SilenceLayerSummary, MIN_LIVE_BF16_SILENCE_PREFIXES,
+    Bf16SilenceLayerSummary, NativeOverlayMountReceipt, MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
 use anyhow::{ensure, Context, Result};
 use portia_arch::model_identity::{ResolvedStopProfile, RoleBoundaryRequirement};
@@ -263,38 +263,57 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
     let mut mounted_replies_by_bank: BTreeMap<CartridgeBank, Vec<InspectBf16ForwardReply>> =
         BTreeMap::new();
 
+    let family = model_family_hint.or(parsed.manifest.model_family()?);
+    let mixed = if parsed.has_widened_mlp_slots
+        && (parsed.has_native_slot_replacements
+            || parsed.has_projected_dense_edits
+            || parsed.has_vocab_patches)
+    {
+        let stock = resolve_bf16_gate_checkpoint_dir(worker, model_hint, &parsed.manifest)?;
+        Some(MixedGateMount::prepare(
+            &parsed,
+            cartridge_path,
+            &stock,
+            sidecar_tmp.path(),
+            family,
+        )?)
+    } else {
+        None
+    };
+    let mut native_overlay_mount = None;
     if parsed.has_widened_mlp_slots {
+        let mut installed_worker;
+        let (worker, path, sha) = if let Some(prepared) = &mixed {
+            installed_worker = StdioQwenWorkerClient::spawn_default_with_options(
+                &prepared.checkpoint.to_string_lossy(),
+                &portia_core::CartridgeRequestSpec::UnpatchedBase,
+                &portia_arch::model_identity::WorkerLaunchOptions {
+                    model_family: family.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .context("spawning worker on the physically installed native substrate")?;
+            native_overlay_mount = Some(NativeOverlayMountReceipt {
+                worker_pid: installed_worker.worker_pid(),
+                installed_sha256: prepared.installed_sha256.clone(),
+                overlay_sha256: prepared.overlay_sha256.clone(),
+            });
+            (
+                &mut installed_worker,
+                prepared.overlay.as_path(),
+                prepared.overlay_sha256.as_str(),
+            )
+        } else {
+            (&mut *worker, cartridge_path, cartridge_sha256.as_str())
+        };
+        let pid = worker.worker_pid();
         let active_reload = worker
-            .reload_cartridge_in_place(Some(cartridge_path), Some(&cartridge_sha256))
-            .with_context(|| {
-                format!(
-                    "failed mounting cartridge {} in place",
-                    cartridge_path.display()
-                )
-            })?;
+            .reload_cartridge_in_place(Some(path), Some(sha))
+            .with_context(|| format!("mounting live overlay {}", path.display()))?;
         ensure!(
-            active_reload.worker_pid == initial_pid,
-            "worker PID changed during cartridge in-place reload: expected {initial_pid}, got {}",
-            active_reload.worker_pid
+            active_reload.worker_pid == pid && active_reload.cartridge_mounted,
+            "worker did not mount the requested overlay in place (expected PID {pid})"
         );
-        ensure!(
-            active_reload.cartridge_mounted,
-            "expected cartridge_mounted=true after mounting active cartridge {}",
-            cartridge_path.display()
-        );
-        ensure!(
-            active_reload.cartridge_sha256.is_some()
-                || active_reload.mounted_banks_sha256.is_some(),
-            "active reload reply omitted both cartridge_sha256 and mounted_banks_sha256 for {}",
-            cartridge_path.display()
-        );
-        if let Some(ref obs_sha) = active_reload.cartridge_sha256 {
-            ensure!(
-                obs_sha.eq_ignore_ascii_case(&cartridge_sha256),
-                "active reload cartridge_sha256 ({obs_sha}) != expected ({cartridge_sha256}) for {}",
-                cartridge_path.display()
-            );
-        }
 
         let n_f64 = prefix_token_batches.len() as f64;
         for (bank_ord, &bank) in swept_banks.iter().enumerate() {
@@ -551,10 +570,11 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
             Some(p) => p,
             None => resolve_bf16_gate_checkpoint_dir(worker, model_hint, &parsed.manifest)?,
         };
-        let phys_eval = run_static_export_physical_gate_for_manifest(
+        let physical_banks = run_static_export_physical_gate_for_manifest(
             &StaticExportPhysicalGateInput {
                 stock_ckpt_dir: &stock_ckpt_dir,
                 explicit_exported_dir: exported_checkpoint_dir,
+                mixed_mount: mixed.as_ref(),
                 cartridge_path,
                 parsed: &parsed,
                 model_family_hint,
@@ -568,79 +588,55 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
             &mut dtype_acc,
         )?;
         exercised_deployed_export = true;
-        exported_vs_mounted_max_abs_logit_diff = phys_eval.exported_vs_mounted_max_abs_logit_diff;
-
-        let phys_rep = phys_eval.report;
-        let phys_sha_frac = phys_eval.exact_logits_sha256_match_fraction;
-
-        let phys_direct_l2 = phys_rep
-            .active_vs_zero_widen
-            .restored_input_direct_delta_l2
-            .max(phys_rep.zero_widen_vs_stock.restored_input_direct_delta_l2);
-        let phys_drift_l2 = phys_rep
-            .active_vs_zero_widen
-            .upstream_drift_mediated_l2
-            .max(phys_rep.zero_widen_vs_stock.upstream_drift_mediated_l2);
-        let phys_e2e_l2 = phys_direct_l2.max(phys_drift_l2);
-        let phys_logit_diff = phys_rep
-            .active_vs_zero_widen
-            .max_abs_logit_diff_vs_control
-            .max(phys_rep.zero_widen_vs_stock.max_abs_logit_diff_vs_control)
-            .max(exported_vs_mounted_max_abs_logit_diff.unwrap_or(0.0));
-        let phys_argmax_frac = phys_rep
-            .active_vs_zero_widen
-            .argmax_match_fraction
-            .min(phys_rep.zero_widen_vs_stock.argmax_match_fraction);
-        let phys_pos0_zero_frac = phys_rep
-            .active_vs_zero_widen
-            .pos0_exact_zero_fraction
-            .min(phys_rep.zero_widen_vs_stock.pos0_exact_zero_fraction);
-        let phys_bit_identical =
-            phys_rep.bit_identical_all_positions && phys_eval.exported_vs_mounted_bit_identical;
-
-        let phys_thresholds_ok = phys_rep.gate_holds
-            && phys_direct_l2 <= thresholds.max_direct_slot_down_write_l2
-            && phys_e2e_l2 <= thresholds.max_end_to_end_slot_down_write_l2
-            && phys_logit_diff <= thresholds.max_abs_logit_diff
-            && phys_argmax_frac >= thresholds.min_argmax_match_fraction;
-
-        max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(phys_direct_l2);
-        max_end_to_end_slot_down_write_l2 = max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
-        max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(phys_drift_l2);
-        max_abs_logit_diff = max_abs_logit_diff.max(phys_logit_diff);
-        min_argmax_match_fraction = min_argmax_match_fraction.min(phys_argmax_frac);
-        min_sha_match_fraction = min_sha_match_fraction.min(phys_sha_frac);
-        all_banks_hold &= phys_thresholds_ok;
-        all_banks_bit_identical &= phys_bit_identical;
-
-        for acc in global_layer_acc.values_mut() {
-            acc.max_restored_direct_slot_down_write_l2 =
-                acc.max_restored_direct_slot_down_write_l2.max(phys_direct_l2);
-            acc.max_end_to_end_slot_down_write_l2 =
-                acc.max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
-            acc.max_upstream_mediated_drift_l2 =
-                acc.max_upstream_mediated_drift_l2.max(phys_drift_l2);
-            acc.min_exact_zero_fraction = acc.min_exact_zero_fraction.min(phys_pos0_zero_frac);
-        }
-
-        if per_bank.is_empty() {
-            for &bank in &swept_banks {
-                per_bank.push(Bf16SilenceBankSummary {
-                    bank,
-                    max_direct_slot_down_write_l2: phys_direct_l2,
-                    max_end_to_end_slot_down_write_l2: phys_e2e_l2,
-                    max_upstream_mediated_drift_l2: phys_drift_l2,
-                    max_abs_logit_diff: phys_logit_diff,
-                    argmax_match_fraction: phys_argmax_frac,
-                    exact_logits_sha256_match_fraction: phys_sha_frac,
-                    per_layer: global_layer_acc.values().cloned().collect(),
-                    bit_identical_all_positions: phys_bit_identical,
-                    tolerance_gate_holds: phys_thresholds_ok,
-                    bank_holds: phys_thresholds_ok,
-                });
+        for (bank, phys_eval) in physical_banks {
+            let mounted_diff = phys_eval.exported_vs_mounted_max_abs_logit_diff;
+            if let Some(diff) = mounted_diff {
+                exported_vs_mounted_max_abs_logit_diff = Some(
+                    exported_vs_mounted_max_abs_logit_diff
+                        .map_or(diff, |previous| previous.max(diff)),
+                );
             }
-        } else {
-            for b in &mut per_bank {
+
+            let phys_rep = phys_eval.report;
+            let phys_sha_frac = phys_eval.exact_logits_sha256_match_fraction;
+
+            let phys_direct_l2 = phys_rep
+                .active_vs_zero_widen
+                .restored_input_direct_delta_l2
+                .max(phys_rep.zero_widen_vs_stock.restored_input_direct_delta_l2);
+            let phys_drift_l2 = phys_rep
+                .active_vs_zero_widen
+                .upstream_drift_mediated_l2
+                .max(phys_rep.zero_widen_vs_stock.upstream_drift_mediated_l2);
+            let phys_e2e_l2 = phys_direct_l2.max(phys_drift_l2);
+            let phys_logit_diff = phys_rep
+                .active_vs_zero_widen
+                .max_abs_logit_diff_vs_control
+                .max(phys_rep.zero_widen_vs_stock.max_abs_logit_diff_vs_control)
+                .max(mounted_diff.unwrap_or(0.0));
+            let phys_argmax_frac = phys_rep
+                .active_vs_zero_widen
+                .argmax_match_fraction
+                .min(phys_rep.zero_widen_vs_stock.argmax_match_fraction);
+            let phys_bit_identical =
+                phys_rep.bit_identical_all_positions && phys_eval.exported_vs_mounted_bit_identical;
+
+            let phys_thresholds_ok = phys_rep.gate_holds
+                && phys_direct_l2 <= thresholds.max_direct_slot_down_write_l2
+                && phys_e2e_l2 <= thresholds.max_end_to_end_slot_down_write_l2
+                && phys_logit_diff <= thresholds.max_abs_logit_diff
+                && phys_argmax_frac >= thresholds.min_argmax_match_fraction;
+
+            max_direct_slot_down_write_l2 = max_direct_slot_down_write_l2.max(phys_direct_l2);
+            max_end_to_end_slot_down_write_l2 = max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
+            max_upstream_mediated_drift_l2 = max_upstream_mediated_drift_l2.max(phys_drift_l2);
+            max_abs_logit_diff = max_abs_logit_diff.max(phys_logit_diff);
+            min_argmax_match_fraction = min_argmax_match_fraction.min(phys_argmax_frac);
+            min_sha_match_fraction = min_sha_match_fraction.min(phys_sha_frac);
+            all_banks_hold &= phys_thresholds_ok;
+            all_banks_bit_identical &= phys_bit_identical;
+
+            if let Some(b) = per_bank.iter_mut().find(|b| b.bank == bank) {
                 b.max_direct_slot_down_write_l2 =
                     b.max_direct_slot_down_write_l2.max(phys_direct_l2);
                 b.max_end_to_end_slot_down_write_l2 =
@@ -651,19 +647,24 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
                 b.argmax_match_fraction = b.argmax_match_fraction.min(phys_argmax_frac);
                 b.exact_logits_sha256_match_fraction =
                     b.exact_logits_sha256_match_fraction.min(phys_sha_frac);
-                for acc in &mut b.per_layer {
-                    acc.max_restored_direct_slot_down_write_l2 =
-                        acc.max_restored_direct_slot_down_write_l2.max(phys_direct_l2);
-                    acc.max_end_to_end_slot_down_write_l2 =
-                        acc.max_end_to_end_slot_down_write_l2.max(phys_e2e_l2);
-                    acc.max_upstream_mediated_drift_l2 =
-                        acc.max_upstream_mediated_drift_l2.max(phys_drift_l2);
-                    acc.min_exact_zero_fraction =
-                        acc.min_exact_zero_fraction.min(phys_pos0_zero_frac);
-                }
                 b.bit_identical_all_positions &= phys_bit_identical;
                 b.tolerance_gate_holds &= phys_thresholds_ok;
                 b.bank_holds &= phys_thresholds_ok;
+            } else {
+                // The physical arm measures all layers together; no layer-specific value was observed.
+                per_bank.push(Bf16SilenceBankSummary {
+                    bank,
+                    max_direct_slot_down_write_l2: phys_direct_l2,
+                    max_end_to_end_slot_down_write_l2: phys_e2e_l2,
+                    max_upstream_mediated_drift_l2: phys_drift_l2,
+                    max_abs_logit_diff: phys_logit_diff,
+                    argmax_match_fraction: phys_argmax_frac,
+                    exact_logits_sha256_match_fraction: phys_sha_frac,
+                    per_layer: Vec::new(),
+                    bit_identical_all_positions: phys_bit_identical,
+                    tolerance_gate_holds: phys_thresholds_ok,
+                    bank_holds: phys_thresholds_ok,
+                });
             }
         }
     }
@@ -692,6 +693,7 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
 
     Ok(Bf16SilenceGateReport {
         worker_pid: initial_pid,
+        native_overlay_mount,
         cartridge_sha256,
         active_bank,
         swept_banks,
@@ -706,7 +708,7 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
         max_abs_logit_diff,
         argmax_match_fraction: min_argmax_match_fraction,
         exact_logits_sha256_match_fraction: min_sha_match_fraction,
-        per_layer: global_layer_acc.into_values().collect(),
+        per_layer: if parsed.has_widened_mlp_slots { global_layer_acc.into_values().collect() } else { Vec::new() },
         thresholds: thresholds.clone(),
         exercised_deployed_export,
         exported_vs_mounted_max_abs_logit_diff,

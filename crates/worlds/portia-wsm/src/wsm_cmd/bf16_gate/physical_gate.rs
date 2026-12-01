@@ -26,10 +26,45 @@ use std::fs;
 use std::path::Path;
 
 pub(super) struct PhysicalGateWithSha {
+    emitted_banks: Option<Vec<String>>,
     pub report: Bf16PhysicalGateReport,
     pub exact_logits_sha256_match_fraction: f64,
     pub exported_vs_mounted_max_abs_logit_diff: Option<f64>,
     pub exported_vs_mounted_bit_identical: bool,
+}
+
+impl PhysicalGateWithSha {
+    pub(super) fn export_bank(
+        &self,
+        expected: &[portia_core::CartridgeBank],
+    ) -> Result<portia_core::CartridgeBank> {
+        use portia_core::CartridgeBank;
+        let bank = match self.emitted_banks.as_deref() {
+            Some(emitted) => {
+                let mut banks = emitted
+                    .iter()
+                    .filter_map(|key| CartridgeBank::from_wire_key(key));
+                let bank = banks.next().unwrap_or(CartridgeBank::Base);
+                ensure!(
+                    banks.next().is_none(),
+                    "export combines multiple switchable banks"
+                );
+                bank
+            }
+            None => {
+                let [only] = expected else {
+                    bail!("an explicit checkpoint for a multibank gate requires an export receipt declaring its bank");
+                };
+                *only
+            }
+        };
+        ensure!(
+            expected.contains(&bank),
+            "exported bank {} is absent from the source manifest",
+            bank.wire_key()
+        );
+        Ok(bank)
+    }
 }
 
 struct PhysicalArmEval {
@@ -499,7 +534,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
 ) -> Result<PhysicalGateWithSha> {
     verify_optional_export_receipt(stock_dir, None)?;
     verify_optional_export_receipt(zero_widen_dir, Some("zero_widen"))?;
-    verify_optional_export_receipt(active_dir, None)?;
+    let active_receipt = verify_optional_export_receipt(active_dir, None)?;
     if let Some(sd) = sham_dir {
         verify_optional_export_receipt(sd, None)?;
     }
@@ -609,6 +644,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
             .is_none_or(|s| s.bit_identical_all_positions);
 
     Ok(PhysicalGateWithSha {
+        emitted_banks: active_receipt.map(|receipt| receipt.emitted_banks),
         report: Bf16PhysicalGateReport {
             prefixes_checked: prefixes.len(),
             zero_widen_vs_stock,

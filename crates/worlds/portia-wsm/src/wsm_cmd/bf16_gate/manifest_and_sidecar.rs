@@ -8,7 +8,7 @@ pub(super) use sidecar_logits::{
 };
 mod static_export;
 pub(super) use static_export::{
-    run_static_export_physical_gate_for_manifest, StaticExportPhysicalGateInput,
+    run_static_export_physical_gate_for_manifest, MixedGateMount, StaticExportPhysicalGateInput,
 };
 
 use super::physical_gate::{run_bf16_physical_gate_with_sha_fraction, PhysicalGateWithSha};

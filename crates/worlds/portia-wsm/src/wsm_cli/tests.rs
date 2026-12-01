@@ -165,20 +165,25 @@ fn single_pid_hot_reload_single_prefill_and_continuation_only_cue_falsifier() {
     let mock_py = tmp.path().join("mock_wsm_worker.py");
     fs::write(
         &mock_py,
-        r#"import json, os, sys
+        r#"import hashlib, json, os, sys
+from pathlib import Path
 prefills = 0
 for line in sys.stdin:
     req = json.loads(line)
     op = req.get("op")
     if op == "reload_cartridge":
         cp = req.get("cartridge_path")
+        raw = Path(cp).read_bytes() if cp else None
+        sha = hashlib.sha256(raw).hexdigest() if raw is not None else None
+        assert sha == req.get("expected_sha256")
+        manifest = json.loads(raw) if raw is not None else {}
         resp = {
             "status": "reloaded_cartridge",
             "worker_pid": os.getpid(),
-            "cartridge_mounted": bool(cp),
-            "mounted_banks_sha256": req.get("expected_sha256") if cp else None,
-            "available_banks": [],
-            "has_permanent_static": bool(cp),
+            "cartridge_mounted": bool(manifest.get("banks") or manifest.get("permanent_static")),
+            "cartridge_sha256": sha,
+            "available_banks": list(manifest.get("banks", {})),
+            "has_permanent_static": bool(manifest.get("permanent_static")),
         }
     elif op == "prefill":
         prefills += 1
@@ -219,6 +224,17 @@ for line in sys.stdin:
         model_id: Some("Qwen/Qwen3-0.6B".into()),
         base_intermediate_size: 16,
         widened_slots: 2,
+        permanent_static: BTreeMap::from([(
+            LayerIndex::new(0),
+            vec![WireSlotEntryJson {
+                slot_lo: 16,
+                slot_hi: 17,
+                w_gate: vec![vec![1.0; 4]],
+                w_up: vec![vec![1.0; 4]],
+                w_down: vec![vec![0.25]; 4],
+                ..Default::default()
+            }],
+        )]),
         ..Default::default()
     };
     let cart_v0_bytes = cart_v0.to_json_compact().unwrap().into_bytes();
@@ -242,7 +258,7 @@ for line in sys.stdin:
         CartridgeBank::Base,
         None,
         None,
-        Some(sha_v0.clone()),
+        None,
         worker,
     ).unwrap();
     exec.hot_mount_cartridge(&cart_v0_path, &sha_v0).unwrap();
