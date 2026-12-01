@@ -167,10 +167,32 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+/// Catalog-witnessed matching identifier and same-declaration controls. Indices
+/// refer to complete token histories, never to synthetic hidden-state rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelationalCursors {
+    pub table: String,
+    pub column: String,
+    pub key: usize,
+    pub query: usize,
+    pub decoys: Vec<usize>,
+    pub key_off: usize,
+    pub key_background: usize,
+    pub query_off: usize,
+    pub background: usize,
+}
+
 /// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalFitHistories {
+    /// Complete physical prefixes for registered semantic duties, before the
+    /// allocator chooses the layers at which to measure their actual rows.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub native_cursors: BTreeMap<String, Vec<usize>>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub relational: BTreeMap<String, Vec<RelationalCursors>>,
     /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
@@ -179,7 +201,7 @@ pub struct PhysicalFitHistories {
 }
 
 impl PhysicalFitHistories {
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();

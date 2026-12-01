@@ -33,7 +33,7 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 
 `wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail.
 
-A marked installed checkpoint carries its resident register inventory in `config.json.portia_recurrent_host`. Its published source commitment covers the original checkpoint, raw static manifest, complete fitting receipt and stage assignment of every fitted register. Private intermediate stages carry a separate measurement-only source tag. Its bank release covers the coefficients and independent activity, isolation and off-phase measurements for every reachable phase.
+A marked installed checkpoint carries its resident register inventory in `config.json.portia_recurrent_host`. The source commitment records the original checkpoint, raw static manifest, fitting receipt and stage assignment for each register. Each phase-restricted slot records its physical layer, grouped heads, address and allowed latch, clear or read roles. The bank release records activity, isolation and off-phase measurements, including effects on armed `protected_siblings`. Private intermediate stages carry a measurement-only source tag.
 
 
 `wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail. The executable digest binds the installed substrate and each scoped native slot's actual coefficients. Independent stage receipts bind acquisition/fit provenance without feeding later observations back into a precursor identity.

@@ -4211,6 +4211,7 @@ dependencies = [
  "portia-wsm",
  "proptest",
  "reqwest",
+ "safetensors",
  "safetensors-surgeon",
  "serde",
  "serde_json",

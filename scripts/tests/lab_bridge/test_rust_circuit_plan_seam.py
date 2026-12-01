@@ -26,6 +26,7 @@ def write_recipe_snapshot(directory, family, width, intermediate_size, layers):
     directory.mkdir(parents=True, exist_ok=True)
     section = {"model_type": "qwen3_5_text", "dtype": "bfloat16", "hidden_size": width,
                "num_hidden_layers": layers, "intermediate_size": intermediate_size,
+               "num_attention_heads": 4, "num_key_value_heads": 2,
                "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(layers)]}
     (directory / "config.json").write_text(json.dumps({"_name_or_path": family, "model_type": "qwen3_5", "text_config": section}))
     fixture = Path(__file__).resolve().parents[3] / "crates/cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"

@@ -1,4 +1,5 @@
 //! Execute physically staged fits in dependency order and archive each mounted readback.
+mod relational;
 use super::FitArgs;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::{
@@ -346,7 +347,7 @@ pub(super) fn run(
         .iter()
         .map(|s| (&s.receiver_groups, s.stage_index))
         .collect();
-    let batches: Vec<Vec<usize>> = run.stages.iter().map(|s| vec![s.stage_index]).collect();
+    let batches = relational::batches(&layout, &run.stages, &retained)?;
     for batch in batches {
         let first = *batch.first().context("empty physical fit batch")?;
         let predecessors = &by_index[&first].predecessor_groups;
@@ -384,6 +385,7 @@ pub(super) fn run(
         archive
             .stages
             .sort_by_key(|s| by_groups[&s.receiver_groups]);
+        relational::observe(&run, &batch, projected.as_ref(), &completed, &mut archive)?;
         let dir = work.join(format!("fit-{first}"));
         std::fs::create_dir(&dir)?;
         let prepared = run.prepare(

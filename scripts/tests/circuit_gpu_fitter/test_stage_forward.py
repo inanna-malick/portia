@@ -152,6 +152,21 @@ class StageForwardTests(unittest.TestCase):
         for rows in states.values():
             self.assertGreater(rows[0, catalog], rows[1, catalog])
             self.assertGreater(rows[1, nonempty], rows[0, nonempty])
+        # An L1 write while thinking enters the L2 value cache. Read the same
+        # ordinary mode cursor after switching away from the writer bank.
+        from mech_interp.circuit_gpu_fitter.stage_forward.mount import checked_stage_mount
+        source_axis, receiver_axis = metadata["stage_transport"]["write_axis"], metadata["stage_transport"]["read_axis"]
+        axis = lambda i: [float(n == i) for n in range(metadata["hidden_size"])]
+        stock = states["2"][:, receiver_axis]
+        self.assertTrue(torch.equal(stock, torch.zeros_like(stock)))
+        for sign in (1., -1.):
+            entry = {"slot_lo": 64, "slot_hi": 65, "w_gate": [axis(0)], "w_up": [axis(0)],
+                     "w_down": [[sign * x] for x in axis(source_axis)]}
+            cart = {"base_intermediate_size": 64, "widened_slots": 1, "banks": {"ThinkingStance": {"1": [entry]}}}
+            with checked_stage_mount(model, cart) as (activate, _):
+                _, writing = capture_receivers(model, lambda b: activate(b if b == "ThinkingStance" else "Base"), fields, test_rows)
+            signed_change = sign * (writing["2"][:, receiver_axis] - stock)
+            self.assertTrue(torch.all(signed_change > 0), signed_change)
         self.verify_sql_worker_wire(installed)
 
     def verify_sql_worker_wire(self, checkpoint):
@@ -353,12 +368,24 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None):
             kv_head, column = divmod(i, 8)
             attn.v_proj.weight[kv_head * 8 + column, i + 2] = 1.
             attn.o_proj.weight[14 + i, 2 * kv_head * 8 + column] = 1.
+        # The mode cursor's colon reads the preceding thinking-close token via
+        # stock GQA. Only an installed L1 writer can put a value on axis 28.
+        colon, = tokenizer.encode(":", add_special_tokens=False)
+        emb[colon, 26] = 1.
+        emb[ids["</think>"][0], 27] = 1.
+        router_attention = model.model.layers[2].self_attn
+        router_attention.q_proj.weight[7, 26] = 2.
+        router_attention.k_proj.weight[7, 27] = 2.
+        router_attention.q_norm.weight[7] = 3.
+        router_attention.k_norm.weight[7] = 3.
+        router_attention.v_proj.weight[0, 28] = 1.
+        router_attention.o_proj.weight[30, 0] = 1.
         # Give the stock model a deterministic thinking delimiter, then separate mode reads.
         model.lm_head.weight[ids["</think>"][0], 0] = 20.
         newline, = tokenizer.encode("\n", add_special_tokens=False)
         period, = tokenizer.encode(".", add_special_tokens=False)
-        emb[newline, 30] = 2.
-        model.lm_head.weight[period, 30] = 32.
+        emb[newline, 31] = 2.
+        model.lm_head.weight[period, 31] = 32.
         for mode, marker in [(" PROBE]", user), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
                              (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
             model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
@@ -369,6 +396,8 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None):
         "wire_style": "post_think_direct", "compute_dtype": "bfloat16",
         "token_ids": ids, "registered_qwen_tokenizer": True, "tokenizer_source": "fixture" if tokenizer_snapshot is None else "snapshot",
         "observation_features": {s: 14 + i for i, s in enumerate(markers)},
+        "stage_transport": {"write_layer": 1, "write_axis": 28, "read_layer": 2, "read_axis": 30,
+                            "query_token": colon, "key_token": ids["</think>"][0]},
         "compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B", "compute_dtype": "bfloat16",
                           "checkpoint_config_sha256": compute_rust_parity_checkpoint_config_sha256(path),
                           "tokenizer_sha256": compute_framed_tokenizer_sha256(path)},

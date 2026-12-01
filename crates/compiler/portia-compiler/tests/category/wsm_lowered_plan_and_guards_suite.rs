@@ -335,6 +335,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         fit_evidence: Default::default(),
+        slot_obligations: Vec::new(),
         capture_scope: None,
         placement_measurements: None,
         sibling_pairs: None,
