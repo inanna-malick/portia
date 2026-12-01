@@ -215,6 +215,16 @@ impl Organ {
         }
     }
 
+    pub(crate) fn upstream_of(&self) -> Option<LayerIndex> {
+        match self {
+            Self::ResidualRotation { .. } => None,
+            Self::SubmergedPointer { window, .. } => Some(window.target_gqa()),
+            Self::EpistemicStamp {bus,..} | Self::EpistemicRead {bus,..} => Some(bus.window().target_gqa()),
+            Self::DeltaNetControl {window,..} => Some(window.target_deltanet()),
+            Self::ReflexGateClamp {target,..} => Some(target.target_mlp()),
+        }
+    }
+
     pub(crate) fn at_layer(&self, host: LayerIndex) -> Result<Self, V2CompilerError> {
         let mut organ = self.clone();
         match &mut organ {

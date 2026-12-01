@@ -46,6 +46,8 @@ pub struct CapturePlan {
     /// Full primary capture sweep; concrete register counts become available after binding.
     pub candidates: Vec<placement::CandidateCapture>,
     pub requires_binding: bool,
+    /// Longest causal path before binding, or number of concrete capture stages afterwards.
+    pub causal_depth: usize,
     pub stages: Vec<CaptureStageSpec>,
     pub all_triggers: BTreeSet<(TriggerHandle, LayerIndex)>,
     pub key_spans: BTreeSet<(KeySpanLocus, GqaWindow)>,
@@ -74,7 +76,13 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
     });
     if needs_binding {
         let all_triggers = candidates.iter().flat_map(|c|c.sites.iter().filter(|s|s.visit.get()==0).map(|s|(c.trigger,s.layer))).collect();
-        return Ok(CapturePlan { candidates, requires_binding: true, stages: Vec::new(), all_triggers, key_spans: BTreeSet::new(), benign_contrasts: BTreeSet::new(), epistemic_buses: Vec::new(), coalesced_slot_groups: 0, max_widened_slots_used: 0 });
+        let causal_depth=circuit.collapse_frames(|f:CircuitFrame<usize>| match f {
+            CircuitFrame::Wire(_)=>1,
+            CircuitFrame::Seq(a,b)=>a+b,
+            CircuitFrame::Parallel(a,b)|CircuitFrame::Inhibit{high:a,low:b}=>a.max(b),
+            CircuitFrame::Scoped{inner,..}|CircuitFrame::Mounted{inner,..}=>inner
+        });
+        return Ok(CapturePlan { candidates, requires_binding: true, causal_depth, stages: Vec::new(), all_triggers, key_spans: BTreeSet::new(), benign_contrasts: BTreeSet::new(), epistemic_buses: Vec::new(), coalesced_slot_groups: 0, max_widened_slots_used: 0 });
     }
     let reg_plan = allocate_neural_registers(circuit, usize::MAX)?;
 
@@ -268,6 +276,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
     Ok(CapturePlan {
         candidates,
         requires_binding: false,
+        causal_depth: stages.len(),
         stages,
         all_triggers,
         key_spans,
