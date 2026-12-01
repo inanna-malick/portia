@@ -22,7 +22,7 @@ pub enum PlacementIntervention {
 /// Position in a group of consecutive execution steps, counted from a common unknown start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsecutiveStep {
-    pub group: std::num::NonZeroU64,
+    pub group: crate::ir_id::ConsecutiveGroupId,
     pub offset: u8,
     pub length: u8,
 }
@@ -93,6 +93,9 @@ impl StageBand {
     pub fn at_sensor(mut self, anchor: crate::ir_id::LocusId) -> Self {
         self.sensor_anchor = Some(anchor);
         self
+    }
+    pub fn remap_sequence(&mut self, f: impl FnOnce(crate::ir_id::ConsecutiveGroupId)->crate::ir_id::ConsecutiveGroupId) {
+        if let Some(step)=self.consecutive.as_mut(){step.group=f(step.group);}
     }
     pub fn consecutive(self) -> Option<ConsecutiveStep> {
         self.consecutive

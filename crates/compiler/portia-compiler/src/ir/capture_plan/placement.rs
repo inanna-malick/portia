@@ -10,7 +10,7 @@ use crate::wire::placement::{
 use portia_arch::ir_id::EpistemicBusId;
 use portia_core::{LoopSiteCoord, MountPolicy, RecurrentLoopTopology, VisitStepIndex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use portia_arch::ir_id::ConsecutiveGroupId;
 
 pub(crate) fn error(reason: impl Into<String>) -> V2CompilerError {
     V2CompilerError::InvalidConfig {
@@ -165,7 +165,7 @@ struct State {
     mounts: BTreeSet<(usize, MountPolicy)>,
     buses: BTreeMap<EpistemicBusId, usize>,
     sensors: BTreeMap<portia_arch::ir_id::LocusId, usize>,
-    consecutive: BTreeMap<NonZeroU64, usize>,
+    consecutive: BTreeMap<ConsecutiveGroupId, usize>,
 }
 
 fn compatible<K: Ord>(a: &BTreeMap<K, usize>, b: &BTreeMap<K, usize>) -> bool {

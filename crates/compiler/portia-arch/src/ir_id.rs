@@ -90,7 +90,8 @@ tags!(
     (AxisTag, AxisId, "axis"),
     (KeySpanTag, KeySpanId, "keyspan"),
     (EpistemicBusTag, EpistemicBusId, "bus"),
-    (ClipboardSlotTag, ClipboardSlotId, "clipboard")
+    (ClipboardSlotTag, ClipboardSlotId, "clipboard"),
+    (ConsecutiveGroupTag, ConsecutiveGroupId, "sequence")
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -298,7 +298,7 @@ pub(super) fn build_sql_scale_circuit(
             }
             let group=NonZeroU64::new(i as u64+1).expect("one-based rule");
             let handoff = portia_compiler::cartridge_compile::input_specs::margin_assist::margin_assist_chain(
-                assist,group,mint_det_locus(),rule.as_str())?;
+                assist,portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(group),mint_det_locus(),rule.as_str())?;
             orient_l22_leaves.push(handoff);
         } else {
             let org=Organ::ResidualRotation{layer:dst_l,target_dir:Vec::new(),angle:theta_orient};

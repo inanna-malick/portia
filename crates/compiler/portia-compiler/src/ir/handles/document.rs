@@ -33,26 +33,14 @@ impl Symbol {
 
 /// Placement names become document-owned together with their associated triggers.
 pub trait PlacementSymbols {
-    fn remap_sensor(
-        &mut self,
-        f: impl FnOnce(portia_arch::ir_id::LocusId) -> portia_arch::ir_id::LocusId,
-    );
+    fn sensor_band(&mut self) -> Option<&mut crate::ir::StageBand>;
 }
 impl PlacementSymbols for portia_core::LoopSiteCoord {
-    fn remap_sensor(
-        &mut self,
-        _: impl FnOnce(portia_arch::ir_id::LocusId) -> portia_arch::ir_id::LocusId,
-    ) {
-    }
+    fn sensor_band(&mut self) -> Option<&mut crate::ir::StageBand> { None }
 }
 impl PlacementSymbols for crate::ir::StagePlacement {
-    fn remap_sensor(
-        &mut self,
-        f: impl FnOnce(portia_arch::ir_id::LocusId) -> portia_arch::ir_id::LocusId,
-    ) {
-        if let Self::ProfileGuided { constraint, .. } = self {
-            constraint.sensor_anchor = constraint.sensor_anchor.map(f);
-        }
+    fn sensor_band(&mut self) -> Option<&mut crate::ir::StageBand> {
+        match self { Self::ProfileGuided{constraint,..}=>Some(constraint), Self::Fixed{..}=>None }
     }
 }
 
@@ -336,7 +324,10 @@ fn visit_circuit<P: PlacementSymbols>(c: &mut Circuit<P>, map: &mut impl Remap) 
     match c {
         Circuit::Wire(w) => {
             w.trigger = map.trigger(w.trigger);
-            w.placement.remap_sensor(|l| map.id(l));
+            if let Some(band)=w.placement.sensor_band(){
+                band.sensor_anchor=band.sensor_anchor.map(|id|map.id(id));
+                band.remap_sequence(|id|map.id(id));
+            }
             match &mut w.organ {
                 Organ::EpistemicRead { bus, .. } | Organ::EpistemicStamp { bus, .. } => {
                     bus.id = map.id(bus.id())

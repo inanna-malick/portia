@@ -236,7 +236,7 @@ impl SqlStanceRecipe {
         };
         let handoff = chain(
             self.motor,
-            NonZeroU64::new(THINKING).unwrap(),
+            portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(NonZeroU64::new(THINKING).unwrap()),
             locus(THINKING + 3),
             "emit_think_close",
         )?;
