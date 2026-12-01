@@ -20,7 +20,7 @@ from worker_common.checkpoint import compute_framed_tokenizer_sha256, compute_ru
 
 def history(name, banks):
     return {"world_id": name, "pack": "fixture", "fold": "guard", "role": "positive",
-            "spans": [{"bank": b, "token_ids": tokens} for b, tokens in banks]}
+            "spans": [{"requested_bank": b, "bank": "Base", "token_ids": tokens} for b, tokens in banks]}
 
 
 def receiver(name, layer, hook, indices):
@@ -41,14 +41,14 @@ class StageForwardTests(unittest.TestCase):
         self.model.save_pretrained(self.ckpt)
         (self.ckpt / "tokenizer.json").write_text("{}")
         self.histories = [
-            history("a", [("OrientTrunk", [2, 3]), ("Base", [4])]),
+            history("a", [("ThinkingStance", [2, 3]), ("Base", [4])]),
             history("b", [("Base", [2, 3, 4])]),
             history("c", [("Base", [4])]),
         ]
         self.inputs = [receiver(f"receiver.{i}", 1, hook, [0, 1, 2]) for i, hook in enumerate(
             ["pre_mlp_normalized", "residual_after_attention", "resid_pre", "resid_post"])]
         self.manifest = {"base_intermediate_size": 32, "widened_slots": 2,
-                         "banks": {"OrientTrunk": {"0": [{
+                         "banks": {"ThinkingStance": {"0": [{
                              "slot_lo": 32, "slot_hi": 33,
                              "w_gate": [[1.] * 16], "w_up": [[1.] * 16], "w_down": [[12.]] + [[0.]] * 15,
                          }]}}, "permanent_static": {}, "mode_grammars": {}}
@@ -61,10 +61,15 @@ class StageForwardTests(unittest.TestCase):
                 "checkpoint": {"revision": "fixture", "compatibility": {"canonical_model_family": "Qwen/Qwen3-0.6B-Base",
                                 "compute_dtype": "bfloat16", "tokenizer_sha256": compute_framed_tokenizer_sha256(self.ckpt),
                                 "checkpoint_config_sha256": measured}}, "manifest": self.manifest,
+                "bank_routing_plan": {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
+                                      "declared_base_passthrough_banks": ["Base", "OrientTrunk", "Prefill:User", "Prefill:Schema", "Prefill:ToolObs",
+                                                                      *[f"ModePayload:{s}" for s in ("Probe","Read","Write","Ask","Result","Abstain")]]},
                 "histories": self.histories, "inputs": self.inputs}
 
     def assert_observations(self, response):
-        self.assertEqual(response["histories"], self.histories)
+        projected = json.loads(json.dumps(self.histories))
+        projected[0]["spans"][0]["bank"] = "ThinkingStance"
+        self.assertEqual(response["histories"], projected)
         sidecar = self.root / response["sidecar"]["path"]
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), response["sidecar"]["sha256"])
         rows = load_file(sidecar)
@@ -95,6 +100,11 @@ class StageForwardTests(unittest.TestCase):
             result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
             self.assert_observations(result)
             before = dest.read_bytes()
+            req["histories"][0]["spans"][0]["bank"] = "ThinkingStance"
+            src.write_text(json.dumps(req))
+            with self.assertRaisesRegex(ValueError, "stock worker resolver"):
+                measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+            req["histories"][0]["spans"][0]["bank"] = "Base"
             req["inputs"][0]["hook"] = "recurrent_input_after_layer_norm"
             src.write_text(json.dumps(req))
             with self.assertRaisesRegex(ValueError, "no recurrent attention"):
@@ -113,7 +123,7 @@ class StageForwardTests(unittest.TestCase):
                                 layer_types=["linear_attention", "full_attention"])
         model = Qwen3_5ForCausalLM(cfg).eval()
         fields = [receiver("recurrent", 0, "recurrent_input_after_layer_norm", [0])]
-        _, rows = capture_receivers(model, lambda bank: bank, fields, [self.histories[0]])
+        _, rows = capture_receivers(model, lambda _bank: "Base", fields, [self.histories[0]])
         expected = model.model.layers[0].input_layernorm(model.get_input_embeddings()(torch.tensor([4]))).double()
         torch.testing.assert_close(rows["recurrent"], expected, atol=0, rtol=0)
 
@@ -135,7 +145,7 @@ class StageForwardTests(unittest.TestCase):
         test_rows = [history(name, [seed, ("Prefill:ToolObs", encode("<tool_response>" + obs + "</tool_response>")), thinking, cursor])
                      for name, obs in observations.items()]
         fields = [receiver(str(i), i, "pre_mlp_normalized", [0, 1]) for i in metadata["candidate_layers"]]
-        replayed, states = capture_receivers(model, lambda bank: bank, fields, test_rows)
+        replayed, states = capture_receivers(model, lambda _bank: "Base", fields, test_rows)
         self.assertEqual(replayed, test_rows)
         catalog = metadata["observation_features"]["CREATE TABLE"]
         nonempty = metadata["observation_features"][" row)"]
@@ -284,6 +294,7 @@ def verify_worker_history(checkpoint, cartridge, history_path):
     """Run a supplied physical history through the normal released Qwen bank resolver and KV slot."""
     from qwen_worker.engine import LiveQwen35Engine
     from qwen_worker.protocol import handle_worker_request
+    from worker_common.banks import resolve_fallback_bank_key
 
     history = json.loads(Path(history_path).read_bytes())
     engine = LiveQwen35Engine(str(checkpoint), str(cartridge), model_family="Qwen/Qwen3.5-0.8B")
@@ -293,11 +304,12 @@ def verify_worker_history(checkpoint, cartridge, history_path):
             raise ValueError("fixture requires a verified steered ThinkingStance")
         expected_ids, expected_banks = [], []
         for i, span in enumerate(history["spans"]):
-            bank, tokens = span["bank"], span["token_ids"]
-            if not tokens:
-                raise ValueError("empty registered span")
+            requested, tokens = span["requested_bank"], span["token_ids"]
+            if not tokens or span["bank"] != resolve_fallback_bank_key(requested, {}):
+                raise ValueError("invalid measured stock history")
+            bank = resolve_fallback_bank_key(requested, engine.cartridges, release)
             reply = handle_worker_request(engine, {
-                "op": "prefill", "bank": bank, "pen": "HarnessPen", "token_batches": [tokens], "reset_kv": i == 0,
+                "op": "prefill", "bank": requested, "pen": "HarnessPen", "token_batches": [tokens], "reset_kv": i == 0,
             })
             if reply["token_ids"] != tokens:
                 raise ValueError("worker consumed different tokens")
