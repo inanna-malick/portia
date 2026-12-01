@@ -16,7 +16,7 @@ mod structure_and_turn;
 mod tables;
 
 pub(crate) use mask_and_rescue::EOS_RESCUE_DYN_KW_ROW;
-pub(crate) use prompt_latch::{prompt_rules_for_bits, BBH_RULE_BOOLEAN_BIT, BBH_RULE_DYCK_BIT};
+pub(crate) use prompt_latch::{BBH_RULE_BOOLEAN_BIT, BBH_RULE_DYCK_BIT};
 pub use tables::compile_mealy_automaton;
 
 use serde::{Deserialize, Serialize};

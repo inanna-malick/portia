@@ -43,61 +43,7 @@ pub(super) fn min_pos(cur: i32, cap: i32) -> i32 {
     }
 }
 
-/// Finite projection of the prompt register file for monotone word and sentence
-/// minima. The compiler supplies a cap strictly above every attainable answer
-/// count within the physical sequence horizon.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PromptCountCapture {
-    layout: i32,
-    integer: i32,
-    accumulator: i32,
-    last: i32,
-    distance: i32,
-    comparison: i32,
-}
-
 impl ReferenceTensorVm {
-    /// Run the very same prompt transition used during reference execution. Only
-    /// call this projection after proving all reachable rule IDs belong to the
-    /// monotone count fragment. Other captures are outside that projection.
-    pub(crate) fn project_count_token(
-        &mut self,
-        source: PromptCountCapture,
-        minima: [i32; 2],
-        latch: usize,
-        token: u32,
-        cap: i32,
-    ) -> (PromptCountCapture, [i32; 2]) {
-        self.struct_state[0] = 0;
-        self.p_star_div_cnt[0] = 0;
-        self.p_layout_state[0] = source.layout;
-        self.prompt_int_state[0] = source.integer;
-        self.prompt_digit_acc[0] = source.accumulator;
-        self.last_prompt_int[0] = source.last;
-        self.p_word_idx[0] = source.distance;
-        self.p_num_word_idx[0] = 0;
-        self.p_cmp_kind[0] = source.comparison;
-        self.prompt_latch_state[0] = latch as i32;
-        self.dyn_min_words[0] = minima[0];
-        self.dyn_min_sentences[0] = minima[1];
-        self.step_ifeval_prompt_token(0, token);
-        // A unit binds only within three words of its number. All older
-        // distances are equivalent until the next numerical capture.
-        let distance = (self.p_word_idx[0] - self.p_num_word_idx[0]).min(4);
-        let last = if distance == 4 { 0 } else { self.last_prompt_int[0].min(cap) };
-        (
-            PromptCountCapture {
-                layout: self.p_layout_state[0],
-                integer: self.prompt_int_state[0],
-                accumulator: self.prompt_digit_acc[0].min(cap),
-                last,
-                distance: if last == 0 { 4 } else { distance },
-                comparison: self.p_cmp_kind[0],
-            },
-            [self.dyn_min_words[0].min(cap), self.dyn_min_sentences[0].min(cap)],
-        )
-    }
-
     pub(super) fn flush_pending_prompt_captures(&mut self, b: usize) {
         if self.p_forbid_mode[b] == 3 && self.p_cur_word_hash[b] > 0 {
             let h = self.p_cur_word_hash[b];
