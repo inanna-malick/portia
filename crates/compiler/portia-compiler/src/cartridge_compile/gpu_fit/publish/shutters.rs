@@ -6,7 +6,7 @@ use crate::{
         WireCartridgeManifestJson,
     },
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
 impl FitRequest {
@@ -39,15 +39,32 @@ impl FitRequest {
             (None, None) => None,
             (Some(_), Some(request)) => {
                 if output.exists() {
-                    ensure!(output.canonicalize()? != request.path.canonicalize()?, "publication overwrites the recurrent shutter request");
+                    ensure!(
+                        output.canonicalize()? != request.path.canonicalize()?,
+                        "publication overwrites the recurrent shutter request"
+                    );
                 }
-                let proof = crate::export_safetensors::shutter_probe::replay(checkpoint, manifest, routing, &request.path, &request.sha256)
-                    .context("independent recurrent shutter replay")?;
-                ensure!(proof.request_sha256 == request.sha256, "recurrent replay returned another request");
+                let proof = crate::export_safetensors::shutter_probe::replay(
+                    checkpoint,
+                    manifest,
+                    routing,
+                    &request.path,
+                    &request.sha256,
+                )
+                .context("independent recurrent shutter replay")?;
+                ensure!(
+                    proof.request_sha256 == request.sha256,
+                    "recurrent replay returned another request"
+                );
                 installed.verify_at(checkpoint)?;
                 Some(proof)
             }
-            _ => bail!("resident registers and an independently pinned shutter replay request are required together"),
+            (Some(_), None) => {
+                anyhow::bail!("resident recurrent registers require a pinned shutter request")
+            }
+            (None, Some(_)) => {
+                anyhow::bail!("a shutter request requires installed recurrent registers")
+            }
         };
         manifest.bind_dynamic_bank_release_with_shutters(routing, installed, shutters)?;
         Ok(())

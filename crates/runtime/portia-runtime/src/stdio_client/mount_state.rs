@@ -80,8 +80,15 @@ impl MountedCartridgeState {
                 return Err(mismatch("worker reported a different dynamic bank release").into());
             }
         }
-        let resident_pin = provenance.measured_hello.as_ref().and_then(|h|h.resident_pin_sha256.as_ref());
-        let expected_pin = provenance.bank_release.as_ref().and_then(|r|r.installed_substrate.recurrent_host.as_ref()).map(|h|&h.pin_executable_sha256);
+        let resident_pin = provenance
+            .measured_hello
+            .as_ref()
+            .and_then(|hello| hello.resident_pin_sha256.as_ref());
+        let expected_pin = provenance
+            .bank_release
+            .as_ref()
+            .and_then(|release| release.installed_substrate.recurrent_host.as_ref())
+            .map(|host| &host.pin_executable_sha256);
         if resident_pin != expected_pin {
             return Err(mismatch("resident recurrent pins require their verified shutter release").into());
         }

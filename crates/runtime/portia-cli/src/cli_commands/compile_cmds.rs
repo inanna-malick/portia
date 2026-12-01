@@ -482,6 +482,14 @@ fn fingerprint_with_evidence(
                 InspectedCartridge::UnpatchedBase { .. } => bail!("placement proof requires an installed candidate"),
             })
         } else { None };
+        let installed_release = explicit_model
+            .filter(|model| model.is_dir())
+            .and(inspected.bank_release());
+        let bank_release_sha256 = installed_release.map(|release| release.replay_sha256.clone());
+        let recurrent_shutter_sha256 = installed_release
+            .map(|release| release.recurrent_shutter_sha256())
+            .transpose()?
+            .flatten();
         let summary = match inspected {
             InspectedCartridge::UnpatchedBase { provenance } => CartridgeFingerprintSummary {
                 manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
@@ -511,8 +519,8 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Layer,
                     placement_custody,
-                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
-                    bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
+                    recurrent_shutter_sha256,
+                    bank_release_sha256,
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
                     widened_slots: manifest.widened_slots,
@@ -540,8 +548,8 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Site,
                     placement_custody,
-                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
-                    bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
+                    recurrent_shutter_sha256,
+                    bank_release_sha256,
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
                     widened_slots: manifest.widened_slots,
