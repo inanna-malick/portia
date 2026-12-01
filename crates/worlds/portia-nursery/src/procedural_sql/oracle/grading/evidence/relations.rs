@@ -381,6 +381,7 @@ fn observed_query(
     let Some(required) = bind(reference) else {
         return Ok(false);
     };
+    let disclosed = filtered::disclosed_null_columns(db, turn, reads, &required)?;
     let width = select(&syntax).map_or(0, |s| s.projection.len());
     let mut requirements = Vec::new();
     for index in 0..width {
@@ -417,6 +418,7 @@ fn observed_query(
                         (c.is_none() && bound.referenced_tables.contains(t))
                             || bound.column_refs.contains(&(t.clone(), c.clone()))
                             || bound.column_refs.contains(&(t.clone(), None))
+                            || c.as_ref().is_some_and(|name| disclosed.contains(&(t.as_str().to_ascii_lowercase(), name.to_ascii_lowercase())))
                     })
             })
             .collect();
