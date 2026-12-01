@@ -433,7 +433,9 @@ def comparison_labels(pair):
     parent = target.get('parent_node_id')
     if (passed and parent in nodes and reference is not target and reference.get('parent_node_id') == parent
             and _pkg._is_failed_verdict(target.get('verdict'))):
-        same_prefix = reference.get('lineage') == target.get('lineage') == 'unbroken'
+        inherited = reference.get('inherited_history')
+        same_prefix = (reference.get('lineage') == target.get('lineage') == 'unbroken'
+                       and bool(inherited) and inherited == target.get('inherited_history'))
         title = "ΔPrefix=0 Adjacent-Branch X-Ray" if same_prefix else "Shared-Parent Branch X-Ray"
         return "Sibling PASS", "Sibling FAIL", title
     return ("PASS" if passed else "Reference"), "FAIL", "Branch Comparison X-Ray"
