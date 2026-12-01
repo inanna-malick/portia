@@ -23,6 +23,7 @@ pub enum StagePass {
 /// backend replays the exact cursor histories captured on the isolated intervention.
 #[derive(Debug)]
 pub struct StageCaptureRequest<'a> {
+    pub resident: &'a super::StageResident,
     pub pass: StagePass,
     pub stage: &'a CaptureStageSpec,
     pub allocation: &'a RegisterAllocationPlan,
@@ -516,6 +517,10 @@ pub(super) fn receiver_inputs_digest(
     let mut hash = Sha256::new();
     let parameters = super::calibration::Calibration::read(stage, allocation, registry)?;
     serde_json::to_writer(&mut hash, &parameters).map_err(|e| err(e.to_string()))?;
+    for (index, observation) in &registry.observed_margins {
+        serde_json::to_writer(&mut hash, &(index, &observation.contrast, observation.logits.len())).map_err(|e|err(e.to_string()))?;
+        for value in &observation.logits {hash.update(value.to_le_bytes());}
+    }
     for (index, history) in replay.histories.iter().enumerate() {
         let matrix = history.input.matrix(registry)?;
         serde_json::to_writer(&mut hash,&(index,matrix.nrows(),matrix.hidden_dim())).map_err(|e| err(e.to_string()))?;
@@ -567,6 +572,22 @@ pub(super) fn compare(
         return Err(err(
             "physical fit direction, margin readouts or rail changed between interventions",
         ));
+    }
+    if isolated.observed_margins.keys().ne(physical.observed_margins.keys()) {
+        return Err(err("counterfactual omitted a native margin observation"));
+    }
+    for (index,before) in &isolated.observed_margins {
+        let after=&physical.observed_margins[index];
+        if before.contrast!=after.contrast || before.logits.len()!=after.logits.len() {
+            return Err(err("counterfactual substituted a native output contrast or pivot"));
+        }
+        // Compare actual end-of-backbone decisions across the complete physical
+        // interventions. A sufficient native decision must remain sufficient;
+        // a deficient one must not move farther from the declared target.
+        for (&native,&treated) in before.logits.iter().zip(&after.logits) {
+            if treated<native.min(0.) {return Err(err("mounted intervention regressed the observed native decision margin"));}
+        }
+
     }
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;

@@ -337,3 +337,163 @@ fn rapid_rejects_an_archive_that_omits_a_physically_replayable_independent_group
     assert!(!out.exists());
     Ok(())
 }
+
+/// Two antagonistic static writers, measured on the same dense tied BF16 substrate that HF reloads.
+#[test]
+fn typed_static_writers_flip_both_completed_modes_on_reloaded_hf() -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use portia_compiler::model_identity::compute_snapshot_compatibility_key;
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Score {
+        labels: [String; 2],
+        abstain_minus_write: f64,
+    }
+    #[derive(Deserialize)]
+    struct Observation {
+        direction: Vec<f64>,
+        results: [Score; 2],
+    }
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let checkpoint = dir.join("models--Qwen--Qwen3.5-0.8B-Base/snapshots/signed");
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../scripts/tests/mech_interp/test_compiled_writer_workbench.py");
+    let observe = |phase: &str, ckpt: &Path| -> anyhow::Result<Observation> {
+        let path = dir.join(format!("{phase}.json"));
+        let run =
+            Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()))
+                .arg(&helper)
+                .arg(format!("--{phase}-mode-fixture"))
+                .arg(ckpt)
+                .arg(&path)
+                .env("CUDA_VISIBLE_DEVICES", "")
+                .env("OMP_NUM_THREADS", "1")
+                .output()?;
+        ensure!(
+            run.status.success(),
+            "HF {phase}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    };
+    let stock = observe("prepare", &checkpoint)?;
+    let mut stages = BTreeMap::new();
+    let mut leaf = |name: &str, positive_row: usize, sign: f64| {
+        stages.insert(
+            name.to_owned(),
+            [0, 1]
+                .into_iter()
+                .map(|row| EvidenceRow {
+                    world_id: "opposed-cursors".into(),
+                    pack: "tied-readout".into(),
+                    row,
+                    fold: EvidenceFold::Fit,
+                    role: if row == positive_row {
+                        EvidenceRole::Positive
+                    } else {
+                        EvidenceRole::Negative
+                    },
+                })
+                .collect(),
+        );
+        Locus::new()
+            .drives(Organ::ResidualRotation {
+                layer: 0.into(),
+                target_dir: stock.direction.iter().map(|x| x * sign).collect(),
+                angle: ChordalAngleRad::try_new(4.0_f64.to_radians()).unwrap(),
+            })
+            .named(name)
+    };
+    let circuit = leaf("toward_abstain", 0, 1.).and(leaf("toward_write", 1, -1.));
+    let config = portia_compiler::QwenCheckpointConfig::from_checkpoint_dir(&checkpoint)?;
+    let compatibility = compute_snapshot_compatibility_key(
+        &checkpoint,
+        Some("Qwen/Qwen3.5-0.8B-Base"),
+        ComputeDtype::Bfloat16,
+        None,
+    )?;
+    let sidecar = dir.join("capture.safetensors");
+    let (mut binding, _) =
+        portia_compiler::ir::bind_and_verify_activation_sidecar(&sidecar, None, None)?;
+    binding.sidecar_rel_path = "capture.safetensors".into();
+    let plan = LoweredCircuitPlan {
+        schema_version: portia_compiler::ir::CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+        fitting: Some(FitProgram {
+            required_packs: ["tied-readout".into()].into(),
+            ..Default::default()
+        }),
+        bank_routing: None,
+        placement: CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 4 },
+        },
+        topology: Some(PlanTopologyWitness::from_checkpoint_config(
+            compatibility,
+            &config,
+        )),
+        domain_spec: CircuitDomainSpec::DomainIndependent,
+        capture_stages: circuit.capture_plan()?.stages,
+        sidecar_bindings: vec![binding],
+        circuit: Some(circuit),
+    };
+    let input = dir.join("input.json");
+    let evidence = FitEvidence {
+        stages,
+        ..Default::default()
+    };
+    std::fs::write(
+        &input,
+        serde_json::to_vec(&json!({
+            "lowered_circuit_plan_v2": plan, "fit_evidence": evidence,
+            "base_intermediate_size": config.base_intermediate_size, "checkpoint_revision": "signed",
+            "activations_safetensors": "capture.safetensors",
+        }))?,
+    )?;
+    let manifest = dir.join("candidate.json");
+    let run = compile(&input, &manifest, "wind-tunnel-rapid", &[]);
+    ensure!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let candidate = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&manifest)?)?;
+    let compiled = candidate
+        .compilation
+        .context("missing typed compilation receipt")?;
+    for leaf in ["toward_abstain", "toward_write"] {
+        ensure!(
+            matches!(
+                compiled.stages.get(leaf),
+                Some(FitDisposition::Fitted { .. })
+            ),
+            "missing fitted {leaf}"
+        );
+    }
+    let exported = dir.join("static-hf");
+    let run = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+        .args(["export-safetensors", "--checkpoint-dir"])
+        .arg(&checkpoint)
+        .arg("--cartridge-json")
+        .arg(&manifest)
+        .arg("--out-dir")
+        .arg(&exported)
+        .args(["--static-only", "--copy-unmodified-shards"])
+        .output()?;
+    ensure!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let installed = observe("observe", &exported)?;
+    ensure!(
+        installed.direction == stock.direction,
+        "tied output head changed during widening"
+    );
+    for (i, before, after, sign) in [(0, "WRITE", "ABSTAIN", 1.), (1, "ABSTAIN", "WRITE", -1.)] {
+        let (stock, installed) = (&stock.results[i], &installed.results[i]);
+        assert_eq!(stock.labels, [before; 2]);
+        assert_eq!(installed.labels, [after; 2]);
+        assert!(sign * stock.abstain_minus_write < 0. && sign * installed.abstain_minus_write > 0.);
+    }
+    Ok(())
+}

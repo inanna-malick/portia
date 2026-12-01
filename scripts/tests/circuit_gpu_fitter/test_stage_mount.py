@@ -11,6 +11,7 @@ from torch import nn
 from mech_interp.circuit_gpu_fitter.stage_forward import _projected_resolver
 from mech_interp.circuit_gpu_fitter.stage_forward.mount import checked_exported_stage_mount, checked_stage_mount
 from mech_interp.model_hooks import CartridgeBankMounter
+from portia_schemas._json import Field
 from worker_common.banks import copy_qwen_mlp_slot_entries
 
 
@@ -56,8 +57,8 @@ class StageMount(unittest.TestCase):
         plan = {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
                 "declared_base_passthrough_banks": ["Base", "OrientTrunk"]}
         cart = {"banks": {"ThinkingStance": {"1": []}, "OrientTrunk": {}}}
-        for routing in (None, plan):
-            resolve = _projected_resolver(cart, routing)
+        for placement in ({"kind": "permanent_static"}, {"kind": "routed", "bank_routing_plan": plan}):
+            resolve = _projected_resolver(cart, Field(placement))
             self.assertEqual(resolve("ThinkingStance"), "Base")
             self.assertEqual(resolve("OrientTrunk"), "Base")
 

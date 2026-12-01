@@ -237,7 +237,9 @@ def capture_overlay(root, installed, manifest):
                     {
                         "requested_bank": route,
                         "bank": active if positive else "Base",
-                        "token_ids": [token],
+                        # Exercise an earlier cursor in the same physical bank so
+                        # the replay must measure its possible effect through the cache.
+                        "token_ids": [23, token],
                     },
                 ]
                 rows.append(

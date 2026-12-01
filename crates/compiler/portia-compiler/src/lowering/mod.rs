@@ -13,7 +13,7 @@ pub mod tables;
 pub use audit::chordal::min_positive_chordal_push_cosine;
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use extract::coalesce::build_union_forbidden_subspace;
-pub use staged::{StageDriver, StageObservation, StageTraversal, project_stage_manifest, HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort, ArchivedStage, ArchivedStagePass, ArchivedReceiverRows, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive, verify_stage_interference, CapturedStageInputs, compile_circuit_staged, compile_circuit_staged_with_profile, CaptureBankSpan, CaptureHistory, InputHistories,
+pub use staged::{StageDriver, StageObservation, StageResident, StageTraversal, project_stage_manifest, HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort, ArchivedStage, ArchivedStagePass, ArchivedReceiverRows, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive, verify_stage_interference, CapturedStageInputs, compile_circuit_staged, compile_circuit_staged_with_profile, CaptureBankSpan, CaptureHistory, InputHistories,
     ReceiverInput, StagePass, StageReplay, StageCaptureRequest, StageInterferenceReceipt, StageInterferenceReport};
 pub use tables::{
     AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,

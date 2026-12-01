@@ -213,6 +213,7 @@ mod tests {
 
         let env = MarginAssistCapture {
             native_margin_readout: vec![0., 1., 0., 0.],
+            fit_scale: None,
             homogeneous_rail: None,
             unit_bias_readout: vec![1., 0., 0., 0.],
             commitment_readout: vec![0., 0., 1., 0.],

@@ -259,7 +259,15 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
             .all(crate::wire::audit::deltanet::DeltaNetControlAudit::passed),
         margin_assists_ok: r.margin_assists.iter().all(|audit| {
             valid_sha(&audit.executable_sha256)
-                && (3.0..=5.0).contains(&audit.microturn_degrees)
+                && (3.0..=5.0).contains(&audit.requested_microturn_degrees)
+                && audit.saturated_turns.is_none_or(|turns| {
+                    turns.pivots.get() <= audit.deficient_pivots
+                        && (3.0..=5.0).contains(&turns.min_degrees)
+                        && (turns.min_degrees..=5.0).contains(&turns.max_degrees)
+                })
+                && (0.0..=5.0).contains(&audit.max_unsaturated_turn_degrees)
+                && (0.0..=audit.max_unsaturated_turn_degrees)
+                    .contains(&audit.max_unsaturated_overshoot_degrees)
                 && audit.clear_pivots > 0
                 && audit.deficient_pivots > 0
                 && audit.released_rows > 0

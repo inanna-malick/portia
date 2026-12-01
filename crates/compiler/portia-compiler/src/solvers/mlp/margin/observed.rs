@@ -1,6 +1,6 @@
 //! Fit a local homogeneous decision readout against observed final logits at a
 //! registered pivot. Each independent fit world has the same total weight.
-use super::MarginAssistCapture;
+use super::{MarginAssistCapture, MarginFitScale};
 use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
 use crate::lowering::{CaptureHistory, RuleCaptureData};
 use crate::numerics::{dot_f64, StateMatrix};
@@ -25,6 +25,14 @@ impl MarginAssistCapture {
                     .all(|(a, b)| (a - b).abs() <= 1e-11 * (1. + a.abs()))
         };
         self.homogeneous_rail == other.homogeneous_rail
+            && match (&self.fit_scale, &other.fit_scale) {
+                (Some(a), Some(b)) => same(
+                    &[a.reference_floor, a.mean_pivot_radius],
+                    &[b.reference_floor, b.mean_pivot_radius],
+                ),
+                (None, None) => true,
+                _ => false,
+            }
             && self.target_margin == other.target_margin
             && same(&[self.saturation_deficit], &[other.saturation_deficit])
             && same(&self.unit_bias_readout, &other.unit_bias_readout)
@@ -33,7 +41,9 @@ impl MarginAssistCapture {
     }
 }
 pub(crate) struct MarginRows<'a> {
+    pass: crate::lowering::StagePass,
     pub pivot: &'a StateMatrix,
+    pub residuals: &'a StateMatrix,
     pub released: &'a StateMatrix,
     pub native_logits: &'a [f64],
     pub pivot_histories: &'a [CaptureHistory],
@@ -42,19 +52,24 @@ pub(crate) struct MarginRows<'a> {
 
 impl<'a> MarginRows<'a> {
     pub fn from_capture(
+        pass: crate::lowering::StagePass,
         capture: &'a RuleCaptureData,
         logits: &'a [f64],
         pivot: &'a [CaptureHistory],
         released: &'a [CaptureHistory],
     ) -> Result<Self, V2CompilerError> {
         let result = Self {
+            pass,
             pivot: &capture.on_cursor_pre_mlp,
+            residuals: &capture.pos_residuals,
             released: &capture.off_cursor_pre_mlp,
             native_logits: logits,
             pivot_histories: pivot,
             released_histories: released,
         };
-        if result.pivot.nrows() != pivot.len()
+        if result.residuals.nrows() != pivot.len()
+            || result.residuals.hidden_dim() != result.pivot.hidden_dim()
+            || result.pivot.nrows() != pivot.len()
             || logits.len() != pivot.len()
             || result.released.nrows() != released.len()
             || !logits.iter().all(|v| v.is_finite())
@@ -87,6 +102,11 @@ impl<'a> MarginRows<'a> {
         rail: &RailConsumerWitness,
         reader: Vec<f64>,
     ) -> Result<MarginAssistCapture, V2CompilerError> {
+        if self.pass != crate::lowering::StagePass::Predecessors {
+            return Err(invalid(
+                "post-treatment logits cannot fit a native margin reader",
+            ));
+        }
         if reader.len() != self.pivot.hidden_dim() || !reader.iter().all(|v| v.is_finite()) {
             return Err(invalid("invalid installed pre-MLP rail reader"));
         }
@@ -94,6 +114,8 @@ impl<'a> MarginRows<'a> {
         let mut commitment = Vec::new();
         let mut losing_by_world = BTreeMap::<&str, f64>::new();
         let mut clear = false;
+        let mut floor = f64::INFINITY;
+        let mut radii = BTreeMap::<&str, (f64, usize)>::new();
         for (i, h) in self
             .pivot_histories
             .iter()
@@ -107,6 +129,10 @@ impl<'a> MarginRows<'a> {
                     "native producer does not supply a positive rail at the fit pivot",
                 ));
             }
+            floor = floor.min(r);
+            let radius = radii.entry(&h.world_id).or_default();
+            radius.0 += crate::numerics::l2_norm(self.residuals.row(i));
+            radius.1 += 1;
             let y = self.native_logits[i];
             native.push((h.world_id.as_str(), x, y * r));
             commitment.push((h.world_id.as_str(), x, 1. / r));
@@ -131,12 +157,19 @@ impl<'a> MarginRows<'a> {
         for (i, h) in off {
             commitment.push((h.world_id.as_str(), self.released.row(i), 0.));
         }
+        // A tie is the physical decision boundary. Saturation uses the lower
+        // median of independent losing worlds’ worst fit deficits.
         let mut deficits = losing_by_world.into_values().collect::<Vec<_>>();
         deficits.sort_by(f64::total_cmp);
         let envelope = MarginAssistCapture {
             native_margin_readout: solve(&native)?,
             commitment_readout: solve(&commitment)?,
             unit_bias_readout: reader,
+            fit_scale: Some(MarginFitScale {
+                reference_floor: floor,
+                mean_pivot_radius: radii.values().map(|(r, n)| r / (*n as f64)).sum::<f64>()
+                    / (radii.len() as f64),
+            }),
             homogeneous_rail: Some(Box::new(rail.clone())),
             target_margin: 0.,
             saturation_deficit: deficits[(deficits.len() - 1) / 2],
@@ -171,8 +204,9 @@ impl<'a> MarginRows<'a> {
                 || !predicted.is_finite()
                 || !commitment.is_finite()
                 || (commitment - 1.).abs() > 0.02
-                || (predicted - observed).abs() > 0.02 * env.saturation_deficit
-                || (observed != 0. && predicted.signum() != observed.signum())
+                || self.pass == crate::lowering::StagePass::Predecessors
+                    && ((predicted - observed).abs() > 0.02 * env.saturation_deficit
+                        || observed != 0. && predicted.signum() != observed.signum())
             {
                 return Err(invalid("fit or guard pivot fails its actual signed logit margin, homogeneous reference or commitment"));
             }

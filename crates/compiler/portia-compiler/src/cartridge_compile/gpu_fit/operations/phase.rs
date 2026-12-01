@@ -183,6 +183,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn install(
             &m.rail,
             slot.layer,
             span.clone(),
+            Some(*installed_slot),
         )?;
         let entry = crate::export_safetensors::phase_carrier_entry(
             dir,

@@ -162,21 +162,16 @@ pub fn bind_stage_calibration(
         let Some(ob) = declared.get(leaf.label.as_str()) else {
             if matches!(leaf.wire.organ(), Organ::MarginAssist { .. }) {
                 let rail = evidence.receiver_rails.get(&leaf.label).context("missing rail for the scoped pre-MLP receiver")?;
+                let source_dir=input.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                ensure!(crate::export_safetensors::receiver_rail_capture_layer(source_dir,rail)?==layer,
+                    "{}: measured rail consumer and placed margin layer differ",leaf.label);
                 let index = allocation.allocated_wires.iter().position(|w| w.label==leaf.label).context("unallocated margin receiver")?;
                 let trace = registry.observed_margins.get(&index).context("missing actual final-logit observations at the registered pivot")?;
                 let contrast = evidence.measured_sql_readout(leaf)?.and_then(|r|r.contrast.as_ref()).context("missing physical token contrast")?;
                 ensure!(trace.contrast==crate::lowering::online::margin::NativeContrast::from_readout(contrast)?,"archived output token contrast differs from registered SQL target");
                 let key=(leaf.wire.trigger(),layer);
                 let rows=trace.rows(registry.resolve(key.0,key.1)?)?;
-                let envelope=if let Some(frozen)=state.margin_assists.get(&key) {
-                    ensure!(frozen.homogeneous_rail.as_deref()==Some(rail),"counterfactual substituted another margin rail");
-                    rows.verify(frozen)?;
-                    frozen.clone()
-                } else {
-                    let reader=CaptureRegistry::installed_margin_reader(installed,layer,rail)?;
-                    rows.fit(rail,reader.into_iter().map(f64::from).collect())?
-                };
-                state.bind_installed_margin_assist(key.0,key.1,envelope,installed)?;
+                state.fit_installed_margin(key.0,key.1,installed,rail,&rows)?;
             }
             if let Some(axis) = declared_axis {
                 let width = registry

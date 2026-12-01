@@ -2,17 +2,69 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 import hashlib
 import struct
 
 import torch
 
+from portia_schemas._json import Field
+from ..wire import identifier, members, sha256
 from mech_interp.model_hooks import CartridgeBankMounter, _get_layers
 from worker_common.banks import (
     canonical_manifest_bank,
     copy_qwen_mlp_slot_entries,
     validate_mlp_bundle_tensors,
 )
+
+
+@dataclass(frozen=True)
+class Substrate:
+    """Replay the original checkpoint without mounting a projected group."""
+
+
+@dataclass(frozen=True)
+class InstalledNative:
+    path: Path
+    installed_substrate_sha256: str
+
+
+@dataclass(frozen=True)
+class Overlay:
+    groups: tuple[int, ...]
+    executable_sha256: str
+    manifest: dict
+    realization: Literal["runtime"] | InstalledNative
+
+
+def read_mount(field: Field) -> Substrate | Overlay:
+    kind = field.get("kind").one_of({"substrate", "overlay"})
+    if kind == "substrate":
+        members(field, {"kind"})
+        return Substrate()
+    members(field, {"kind", "groups", "executable_sha256", "manifest", "realization"})
+    groups = tuple(group.uint() for group in field.get("groups").items())
+    if not groups or groups != tuple(sorted(set(groups))):
+        field.get("groups").fail("overlay requires nonempty, strictly increasing group IDs")
+    executable = sha256(field.get("executable_sha256"))
+    manifest = field.get("manifest")
+    pins = [pin.obj() for pin in manifest.get("pin_intents", []).items()]
+    arm = field.get("realization")
+    kind = arm.get("kind").one_of({"runtime", "installed_native"})
+    if kind == "runtime":
+        members(arm, {"kind"})
+        if pins:
+            arm.fail("PIN projection requires an installed native checkpoint")
+        realization = "runtime"
+    else:
+        members(arm, {"kind", "path", "installed_substrate_sha256"})
+        path = Path(identifier(arm.get("path")))
+        if not path.is_absolute() or not pins:
+            arm.fail("installed_native requires an absolute checkpoint path and a PIN projection")
+        realization = InstalledNative(path, sha256(arm.get("installed_substrate_sha256")))
+    return Overlay(groups, executable, manifest.obj(), realization)
 
 
 def _triplet(mlp, slots):

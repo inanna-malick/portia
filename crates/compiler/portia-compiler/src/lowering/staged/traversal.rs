@@ -18,6 +18,20 @@ fn invalid(message: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(message.into())
 }
 
+/// Physical base for all causal and deployed projections in this session.
+#[derive(Debug)]
+pub enum StageResident {
+    /// In-process geometry supplied by the caller, without file-checkpoint custody.
+    Stock,
+    Installed(super::online::SubstrateMount),
+}
+
+impl StageResident {
+    pub fn installed(&self) -> Option<&super::online::SubstrateMount> {
+        match self { Self::Stock => None, Self::Installed(source) => Some(source) }
+    }
+}
+
 pub struct StageObservation {
     pub registry: CaptureRegistry,
     pub replay: StageReplay,
@@ -50,6 +64,7 @@ pub trait StageDriver {
 
 /// The original allocation ordinals survive Rapid pruning and cross-bank atomic fits.
 pub struct StageTraversal<'a> {
+    resident: StageResident,
     allocation: &'a RegisterAllocationPlan,
     original: Vec<CaptureStageSpec>,
     stages: Vec<CaptureStageSpec>,
@@ -63,7 +78,9 @@ impl<'a> StageTraversal<'a> {
     pub fn for_online(
         layout: &'a super::online::OnlineLayout,
         mode: CompilationMode,
+        resident: super::online::SubstrateMount,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(layout.evidence.installed_substrate_sha256.as_deref() == Some(resident.sha256()), "installed checkpoint differs from capture");
         let missing = layout.evidence.uninhabited_groups(
             &layout.program,
             &layout.circuit,
@@ -85,6 +102,7 @@ impl<'a> StageTraversal<'a> {
             },
             None,
         )?;
+        session.resident = StageResident::Installed(resident);
         session.batches = super::online::relational::atomic_stage_batches(
             layout,
             &session.stages,
@@ -111,6 +129,7 @@ impl<'a> StageTraversal<'a> {
         let stages = circuit.capture_plan_for_groups(Some(&retained))?.stages;
         let batches = stages.iter().map(|s| vec![s.stage_index]).collect();
         Ok(Self {
+            resident: StageResident::Stock,
             allocation,
             original,
             stages,
@@ -120,6 +139,8 @@ impl<'a> StageTraversal<'a> {
             placement,
         })
     }
+
+    pub fn resident(&self) -> &StageResident { &self.resident }
 
     pub fn original_stages(&self) -> &[CaptureStageSpec] {
         &self.original
@@ -195,6 +216,7 @@ impl<'a> StageTraversal<'a> {
                     }
                 }
                 let request = StageCaptureRequest {
+                    resident: &self.resident,
                     pass: StagePass::Predecessors,
                     stage,
                     allocation: self.allocation,
@@ -274,6 +296,7 @@ impl<'a> StageTraversal<'a> {
             let observed = if visible != stage.predecessor_groups {
                 let projected = self.project(&fitted, &visible)?;
                 let request = StageCaptureRequest {
+                    resident: &self.resident,
                     pass: StagePass::Deployed,
                     stage,
                     allocation: self.allocation,

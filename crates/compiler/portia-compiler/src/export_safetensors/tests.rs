@@ -1044,7 +1044,7 @@ fn verify_transport_case(prepare: &str) {
     };
     export(&manifest, "base", "producer").unwrap();
     let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
-        baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
+        guard: Default::default(), baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
         layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
     },dir).unwrap();
     std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
@@ -1063,7 +1063,7 @@ fn verify_transport_case(prepare: &str) {
     moved_prefix.consumer_prefixes.reverse();
     assert!(receiver_rail_capture_layer(dir,&moved_prefix).is_err());
     let mut swapped_source=original.clone();
-    swapped_source.producer.sha256.clear();
+    std::mem::swap(&mut swapped_source.producer, &mut swapped_source.baseline);
     assert!(receiver_rail_capture_layer(dir,&swapped_source).is_err());
     let checkpoint=dir.join("producer");
     if prepare == "prepare_rail" {
@@ -1082,7 +1082,7 @@ fn verify_transport_case(prepare: &str) {
     let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
         "model.layers.1.post_attention_layernorm.weight").unwrap();
     let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
-    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{homogeneous_rail:Some(Box::new(original.clone())),
+    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(original.clone())),
         unit_bias_readout:row.into_iter().map(f64::from).collect(),native_margin_readout:vec![0.;gamma.len()],
         commitment_readout:vec![0.;gamma.len()],target_margin:1.,saturation_deficit:1.};
     let mut registry=crate::lowering::CaptureRegistry::new();

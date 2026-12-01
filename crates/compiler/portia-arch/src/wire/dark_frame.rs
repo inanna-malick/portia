@@ -121,12 +121,32 @@ impl OmegaDarkFrame {
     }
 }
 
+/// Which physical output is excluded from the paired carrier-only leakage probe.
+/// The full release replay always observes the unmodified live readout.
+#[derive(Copy, Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RailGuard {
+    #[default]
+    WholeModel,
+    DisarmInstalledReadout { slot: crate::ir_id::ClipboardSlotId },
+}
+
+impl RailGuard {
+    pub fn admits(self, installed_slot: Option<crate::ir_id::ClipboardSlotId>) -> bool {
+        match self {
+            Self::WholeModel => true,
+            Self::DisarmInstalledReadout { slot } => Some(slot) == installed_slot,
+        }
+    }
+}
+
 /// A CPU-verified precursor archive and the location of the producer slots in it.
 /// The stock measurement records are content-addressed separately from the
 /// distributed patched checkpoint. The live model needs no capture tables.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RailConsumerWitness {
+    pub guard: RailGuard,
     pub frame: OmegaDarkFrame,
     pub producer_slot_lo: usize,
     pub probe_count: usize,
@@ -176,6 +196,8 @@ mod tests {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RailCapturePlan {
+    #[serde(default)]
+    pub guard: RailGuard,
     pub baseline_checkpoint: std::path::PathBuf,
     pub producer_checkpoint: std::path::PathBuf,
     pub layer: usize,
@@ -187,6 +209,7 @@ pub struct RailCapturePlan {
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RailCaptureRequest {
+    pub guard: RailGuard,
     pub schema_version:&'static str,
     pub baseline:super::deployment::InstalledSubstrate,
     pub producer:super::deployment::InstalledSubstrate,

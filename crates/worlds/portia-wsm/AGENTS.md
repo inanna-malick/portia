@@ -23,7 +23,7 @@ Epoch and custody workers use `portia_core::NormalizedWireChunk` for wire input;
 
 Quantitative harvest declares two consecutive four-degree actuators by default. `--motor-turns 2..4` selects their count. The placement request binds candidate sites, slots, and predecessor groups. Scoped residuals and normalized gate inputs share a physical cursor. Initial unpatched rows can supervise only the first actuator. Each downstream actuator reuses the physical token/bank prefix and receives fresh activations after mounting its predecessors. Perturbed stochastic lanes carry an unavailable stock replay. Category lookalikes use two reset Base prefills and neutral controls bind each consumed prefix.
 
-`tests/placement_study/` holds the frozen SQL writer pilot registration, archive reader and bounded physical regression fixtures.
+`tests/placement_study/` holds the frozen SQL writer pilot registration, archive reader and complete-label grammar reader. The CLI `fit_publication` regression exercises signed physical writes through its regular compiler and static HF exporter.
 
 `--guard-roots N` acquires separate InternalDev roots. The compiler derives the signed correction strictly from CalibrationFit and measures both polarities on the guard fold. A root keeps its native domain or quantitative intervention pack across all of its observable obligations.
 

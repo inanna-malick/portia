@@ -387,12 +387,15 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                         let id=origins[ordinal].context("unregistered native source sample")?;
                         let origin=source.evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
                         ensure!(origin.world_id==row.world_id && origin.fold==row.fold && origin.pack==row.pack && origin.role==row.role,"native observation changed its physical supervision");
-                        ensure!(staged.on.iter().chain(&staged.off).map(|r|r.history_index).chain(staged.native.values().flatten().map(|r|r.history_index))
-                            .any(|n| archive.histories[n].same_requested_cursor(origin)), "native physical source was not present in the mounted predecessor pass");
-                        if is_carrier {
-                            let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
-                            let found=table.iter().find(|r|archive.histories[r.history_index].same_requested_cursor(origin)).context("carrier lacks its scoped physical pivot or released cursor")?;
-                            registered.push((found,&archive.histories[found.history_index]));
+                        let matches = |index| archive.histories.get(index)
+                            .is_some_and(|history: &crate::lowering::CaptureHistory| history.same_requested_cursor(origin));
+                        if let Some(candidate) = staged.on.iter().chain(&staged.off).find(|r| matches(r.history_index)) {
+                            if is_carrier {
+                                registered.push((candidate, &archive.histories[candidate.history_index]));
+                            }
+                        } else {
+                            ensure!(!is_carrier && staged.native.values().flatten().any(|r| matches(r.history_index)),
+                                "native physical source was not present in the mounted predecessor pass");
                         }
                         continue;
                     }
