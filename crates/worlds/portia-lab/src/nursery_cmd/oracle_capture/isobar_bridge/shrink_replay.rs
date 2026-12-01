@@ -75,6 +75,7 @@ pub(in crate::nursery_cmd) struct MeasuredDecision {
     result_selector: Option<ResultSelector>,
     physical_size: SqliteSize,
     history_sha256: String,
+    tool_observations_sha256: String,
     // Row in boundary.{pass,fail}.{activations,residuals}.L for every captured layer L.
     activation_row: usize,
     #[serde(skip)]
@@ -96,6 +97,14 @@ impl ReplayArm {
             Some(false) if self.original_failure_reproduced => false,
             _ => return Ok(BoundaryGrade::Inapplicable),
         };
+        let mut history = Sha256::new();
+        let mut observations = Sha256::new();
+        for span in &self.history_spans {
+            span.hash_consumed_tokens(&mut history).context("boundary history lacks consumed BPE IDs")?;
+            if matches!(span.kind, EpisodeSpanKind::ToolObservation { .. }) {
+                span.hash_consumed_tokens(&mut observations).context("boundary ToolObs lacks consumed BPE IDs")?;
+            }
+        }
         let measured = MeasuredDecision {
             rule: self.rule,
             warrant: self.warrant,
@@ -103,7 +112,8 @@ impl ReplayArm {
             result_selector: self.replayed_result_selector,
             physical_size: self.size,
             activation_row: 0, layers: self.layers,
-            history_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&self.history_spans)?)),
+            history_sha256: format!("{:x}", history.finalize()),
+            tool_observations_sha256: format!("{:x}", observations.finalize()),
         };
         Ok(if passed { BoundaryGrade::Pass(measured) } else { BoundaryGrade::Fail(measured) })
     }
@@ -461,7 +471,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                         return Ok(BoundaryGrade::Inapplicable);
                     };
                     replay.decision_grade()
-                }, |fail, pass| fail.physical_size != pass.physical_size && fail.history_sha256 != pass.history_sha256)?;
+                }, |fail: &MeasuredDecision, pass| fail.physical_size != pass.physical_size && fail.tool_observations_sha256 != pass.tool_observations_sha256)?;
             }
             if result.worlds == original {
                 continue;

@@ -215,6 +215,7 @@ fn assert_capture(
                 assert_eq!(pass["evidence"]["warrant"], fail["evidence"]["warrant"]);
                 assert_eq!(pass["seed"]["projection"], fail["seed"]["projection"]);
                 assert_ne!(pass["evidence"]["history_sha256"], fail["evidence"]["history_sha256"]);
+                assert_ne!(pass["evidence"]["tool_observations_sha256"], fail["evidence"]["tool_observations_sha256"]);
                 assert_ne!(pass["evidence"]["observed"], fail["evidence"]["observed"]);
                 let pass_row = pass["evidence"]["activation_row"].as_u64().unwrap() as usize;
                 let fail_row = fail["evidence"]["activation_row"].as_u64().unwrap() as usize;
