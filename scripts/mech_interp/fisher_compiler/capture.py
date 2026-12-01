@@ -49,15 +49,23 @@ def resolve_lowered_circuit_plan(
     prefer_fresh_rust_plan: bool = False,
 ) -> dict:
     """Honor an explicit or recorded SQL plan. Obtain a requested fresh plan from Rust."""
-    if circuit_plan_path is not None:
-        plan = read_json_object(circuit_plan_path)
-        sql_recipe(plan)
-        return plan
     recorded = meta.get("lowered_circuit_plan")
     if recorded is not None:
         sql_recipe(recorded)
-        if not prefer_fresh_rust_plan:
-            return recorded
+    if circuit_plan_path is not None:
+        plan = read_json_object(circuit_plan_path)
+        sql_recipe(plan)
+        if recorded is not None and plan["topology"] != recorded["topology"]:
+            raise ValueError("selected SQL plan checkpoint topology differs from the captured plan")
+        opened_sha = meta.get("_opened_sidecar_bytes_sha256")
+        if opened_sha:
+            expected = resolved_sidecar_sha256(plan, opened_sidecar=capture_sidecar_path(capture_json_path, meta),
+                                               base_dir=capture_json_path.parent)
+            if expected is not None and expected != opened_sha:
+                raise ValueError("selected SQL plan sidecar SHA-256 differs from the opened capture")
+        return plan
+    if recorded is not None and not prefer_fresh_rust_plan:
+        return recorded
     cli_bin = _pkg.try_resolve_portia_cli_binary()
     if cli_bin is None:
         if recorded is not None:
@@ -67,11 +75,15 @@ def resolve_lowered_circuit_plan(
         plan_out = Path(tmp) / "plan.json"
         tokenizer = capture_json_path.parent / "tokenizer.json"
         flags = ["--tokenizer", str(tokenizer)] if tokenizer.is_file() else []
+        if prefer_fresh_rust_plan and recorded is not None:
+            flags.append("--refresh-sql-recipe")
         _pkg.subprocess.run([str(cli_bin), "compile", "--emit-circuit-plan", "--input-json",
                              str(capture_json_path), "--out-json", str(plan_out), *flags], check=True,
                             stdout=_pkg.subprocess.DEVNULL)
         emitted = read_json_object(plan_out)
     sql_recipe(emitted)
+    if recorded is not None and emitted["topology"] != recorded["topology"]:
+        raise ValueError("fresh Rust plan checkpoint topology differs from the captured plan")
     return emitted
 
 

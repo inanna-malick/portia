@@ -277,14 +277,14 @@ def probe_result_and_abstain_cursor_shadowing(
     capture_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate held-out, worker-recorded Result selectors and English refusal openings."""
-    from ..fisher_compiler.capture import _unwrap_sql_circuit_plan
+    from portia_schemas.capture_and_plan import sql_recipe
     from ..sql_organs.diagnostics_and_rails import measure_payload_shadow
     from ..sql_organs.operational_replay import load_operational_tapes
     from ..sql_organs.wire_templates import result_contract
 
     if not capture_meta or not capture_meta.get('operational_tape') or not capture_meta.get('lowered_circuit_plan'):
         return {'skipped': 'The capture has no operational tapes and frozen SQL plan for the shadow probe.'}
-    plan = _unwrap_sql_circuit_plan(capture_meta['lowered_circuit_plan'])
+    plan = sql_recipe(capture_meta['lowered_circuit_plan'])
     fork = result_contract(plan, tokenizer)
     abstain, = [s for s in plan['shared_induction_ledges'] if s['name'] == 'payload_abstain_refusal_step0']
     guard = [t for t in load_operational_tapes(capture_meta, tokenizer) if t.world_id % 2 == 1]

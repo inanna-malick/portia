@@ -71,11 +71,6 @@ class _SolveGeometry:
             circuit_plan_path=self.circuit_plan_path,
             prefer_fresh_rust_plan=self.prefer_fresh_rust_plan,
         )
-        recorded = self.meta.get("lowered_circuit_plan")
-        if recorded is not None and raw_plan is not recorded:
-            _pkg._try_peek_sql_circuit_plan(recorded)
-            if raw_plan["topology"] != recorded["topology"]:
-                raise ValueError("selected SQL plan checkpoint topology differs from the captured plan")
         opened_path = self.meta.get("_opened_sidecar_path") or capture_sidecar_path(cpath, self.meta)
         self.plan = _pkg._unwrap_sql_circuit_plan(raw_plan, opened_sidecar=_pkg.Path(opened_path), base_dir=cpath.parent)
         plan_expected_sidecar_sha = self.plan.get("activations_safetensors_sha256")

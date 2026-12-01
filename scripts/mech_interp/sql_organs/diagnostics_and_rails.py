@@ -71,7 +71,7 @@ def freeze_plan(source, capture, meta, path):
         binary = resolve_portia_cli_binary()
         with tempfile.TemporaryDirectory() as tmp:
             emitted = Path(tmp) / 'plan.json'
-            subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--input-json', str(capture),
+            subprocess.run([str(binary), 'compile', '--emit-circuit-plan', '--refresh-sql-recipe', '--input-json', str(capture),
                             '--out-json', str(emitted)], check=True, stdout=subprocess.DEVNULL)
             raw = read_json_object(emitted)
         fresh = _unwrap_sql_circuit_plan(raw, **sidecar)

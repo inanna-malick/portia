@@ -747,6 +747,7 @@ class GateTests(unittest.TestCase):
         fresh = as_sql_plan(dict(recipe, ribbon_bridge={'wires': ['new']}), sidecar_bindings=[binding])
         meta = dict(lowered_circuit_plan=original, _opened_sidecar_bytes_sha256=digest)
         def emit(args, **_):
+            self.assertIn("--refresh-sql-recipe", args)
             Path(args[-1]).write_text(json.dumps(emitted))
         with tempfile.TemporaryDirectory() as tmp, patch.object(rails, 'resolve_portia_cli_binary', return_value='cli'), \
                 patch.object(rails.subprocess, 'run', side_effect=emit):

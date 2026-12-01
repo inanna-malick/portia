@@ -141,6 +141,25 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "topology differs"):
                 compile_fisher_cartridge_from_captures(capture, circuit_plan_path=explicit)
 
+    def test_refresh_reelaborates_recipe_at_recorded_topology(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            capture = directory / "capture.json"
+            bundle = _synthetic_capture_bundle(directory, 32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            capture.write_text(json.dumps(bundle))
+            recorded = resolve_lowered_circuit_plan(capture, bundle)
+            router = recorded["domain_spec"]["orient_router"]
+            expected = router["exit_speaker_boost_rules"]
+            self.assertTrue(expected)
+            router["exit_speaker_boost_rules"] = []
+            bundle["lowered_circuit_plan"] = recorded
+            capture.write_text(json.dumps(bundle))
+            self.assertEqual(resolve_lowered_circuit_plan(capture, bundle), recorded)
+            fresh = resolve_lowered_circuit_plan(capture, bundle, prefer_fresh_rust_plan=True)
+            self.assertEqual(fresh["domain_spec"]["orient_router"]["exit_speaker_boost_rules"], expected)
+            self.assertEqual(fresh["topology"], recorded["topology"])
+            self.assertEqual(json.loads(capture.read_bytes()), bundle)
+
     def test_router_decision_starts_episode_without_splitting_preceding_world(self):
         meta = {"obligations": [{"obligation_id": "R1_probe_catalog_initial",
                                  "positive_prompt_indices": [14, 27]}]}
