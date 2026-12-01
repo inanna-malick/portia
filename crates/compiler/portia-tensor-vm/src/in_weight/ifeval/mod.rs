@@ -11,7 +11,7 @@ use crate::{
     vm::PromptCountCapture,
     ReferenceTensorVm, TensorVmBundle, TensorVmError,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod cascade;
 mod layout;
@@ -36,17 +36,48 @@ pub struct NativeIfevalProgram {
     token_class: Vec<usize>,
     next: Vec<Vec<usize>>,
     mask: Vec<u8>,
+    emitted: Vec<Option<u32>>,
+    rescue_tokens: Vec<u32>,
     token_mask: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct State {
     layout: layout::LayoutState,
+    drain: Option<Drain>,
     capture: PromptCountCapture,
     minima: Minima,
     turn: usize,
     latch: usize,
     flags: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Drain {
+    row: usize,
+    index: usize,
+}
+
+impl Drain {
+    fn new(t: &CompiledMealyTables, row: usize, index: usize) -> Option<Self> {
+        let start = row.checked_mul(crate::lexer::EMIT_ROW_WIDTH)?;
+        let length = usize::try_from(*t.ifeval_emit_prefixes.get(start)?)
+            .ok()?
+            .min(4);
+        (index < length).then_some(Self { row, index })
+    }
+
+    fn token(self, t: &CompiledMealyTables) -> u32 {
+        t.ifeval_emit_prefixes[self.row * crate::lexer::EMIT_ROW_WIDTH + 1 + self.index] as u32
+    }
+
+    fn advance(self, t: &CompiledMealyTables, token: u32) -> Option<Self> {
+        if self.token(t) == token {
+            Self::new(t, self.row, self.index + 1)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,16 +140,28 @@ impl State {
         if !prompt(self.turn) || !prompt(turn) || tables.turn_events[turn_idx] != TURN_EVT_NONE {
             // Once assistant generation starts the prompt rule machine is disarmed.
             let mut layout = self.layout;
-            if tables.turn_state_flags[turn] & TURN_FLAG_IN_ASSISTANT != 0
-                && tables.turn_events[turn_idx] == TURN_EVT_NONE
-            {
-                if let Minima::Counts(minima) = self.minima {
+            let mut drain = None;
+            if tables.turn_state_flags[turn] & TURN_FLAG_IN_ASSISTANT != 0 {
+                let minima = match self.minima {
+                    Minima::Counts(m) => m,
+                    Minima::OutsideContext => [0; 2],
+                };
+                if tables.turn_events[turn_idx] == TURN_EVT_NONE {
                     layout.step(tables, cfg, self.flags, minima, c.layout, c.aux);
+                    drain = self.drain.and_then(|d| d.advance(tables, c.token));
+                } else {
+                    layout = Default::default();
+                }
+                if drain.is_none() && self.flags & layout::POSTSCRIPT != 0 {
+                    drain = layout
+                        .rescue(tables, cfg, self.flags, minima)
+                        .and_then(|row| Drain::new(tables, row, 0));
                 }
             } else {
                 layout = Default::default();
             }
             return Ok(Self {
+                drain,
                 layout,
                 capture: Default::default(),
                 minima: self.minima,
@@ -139,10 +182,13 @@ impl State {
             | PromptRuleId::UnitWord.bit()
             | PromptRuleId::UnitSentence.bit();
         if hits & !supported != 0 {
-            return Err(invalid(format!(
-                "lexical IFEval lowering cannot realize reachable prompt rule bits {:#x}",
-                hits & !supported
-            )));
+            let bits = hits & !supported;
+            return Err(TensorVmError::UnsupportedNativeIfeval {
+                rules: crate::automaton::prompt_rules_for_bits(bits),
+                bits,
+                state: self.latch,
+                token: c.token,
+            });
         }
         let mut flags = self.flags;
         if hits & PromptRuleId::NoComma.bit() != 0 {
@@ -169,6 +215,7 @@ impl State {
             _ => (Default::default(), self.minima),
         };
         Ok(Self {
+            drain: None,
             capture,
             minima,
             layout: Default::default(),
@@ -185,6 +232,13 @@ impl NativeIfevalProgram {
     }
     pub fn state_masks(&self) -> &[u8] {
         &self.mask
+    }
+    /// Correction token selected at each state when the verified raw source winner is EOS.
+    pub fn emitted_tokens(&self) -> &[Option<u32>] {
+        &self.emitted
+    }
+    pub fn rescue_tokens(&self) -> &[u32] {
+        &self.rescue_tokens
     }
     pub fn token_masks(&self) -> &[u8] {
         &self.token_mask
@@ -237,6 +291,11 @@ impl NativeIfevalProgram {
             .max()
             .unwrap_or(0) as usize;
 
+        let possible_rescue: BTreeSet<_> = (2..=5)
+            .flat_map(|r| {
+                (0..4).filter_map(move |i| Drain::new(tables, r, i).map(|d| d.token(tables)))
+            })
+            .collect();
         let mut class_ids = BTreeMap::new();
         let mut classes = Vec::new();
         let initial_classes = tables
@@ -261,6 +320,7 @@ impl NativeIfevalProgram {
                     tables.tok_layout_class[tid] as usize,
                     ((row[0] >> 15) & 0x7fff) as usize,
                     integer,
+                    possible_rescue.get(&(tid as u32)).copied(),
                 );
                 *class_ids.entry(class).or_insert_with(|| {
                     classes.push(InputClass {
@@ -278,6 +338,7 @@ impl NativeIfevalProgram {
         let mut depths = vec![0usize];
         let mut ids = BTreeMap::from([(State::default(), 0)]);
         let mut mask = Vec::new();
+        let mut emitted = Vec::new();
         let mut next = Vec::new();
         while next.len() < states.len() {
             if states.len().saturating_mul(classes.len()) > 2_000_000 {
@@ -287,6 +348,7 @@ impl NativeIfevalProgram {
             }
             let s = states[next.len()];
             let depth = depths[next.len()];
+            emitted.push(s.drain.map(|d| d.token(tables)));
             let max_future = horizon
                 .saturating_sub(depth + 1)
                 .saturating_mul(per_token)
@@ -335,21 +397,26 @@ impl NativeIfevalProgram {
             }
             next.push(row);
         }
-        let (partition, representatives) = minimize_with_horizon(&next, &mask, &depths, horizon);
+        let (partition, representatives) =
+            minimize_with_horizon(&next, &mask, &emitted, &depths, horizon);
         let mut compact = representatives
             .iter()
             .map(|&s| next[s].iter().map(|&t| partition[t]).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let masks = representatives.iter().map(|&s| mask[s]).collect::<Vec<_>>();
-        let mut cascade = cascade::Cascade::prove(
-            tables,
-            &classes
-                .iter()
-                .map(|v| (v.turn, v.latch))
-                .collect::<Vec<_>>(),
-            &compact,
-            &masks,
-        );
+        let mut cascade = if emitted.iter().any(Option::is_some) {
+            None
+        } else {
+            cascade::Cascade::prove(
+                tables,
+                &classes
+                    .iter()
+                    .map(|v| (v.turn, v.latch))
+                    .collect::<Vec<_>>(),
+                &compact,
+                &masks,
+            )
+        };
         // Merge columns only when both the observable program and all native
         // switch inputs agree. Physically indistinguishable tokens share a port.
         let mut seen = BTreeMap::new();
@@ -388,6 +455,14 @@ impl NativeIfevalProgram {
             token_class: initial_classes.iter().map(|&c| remap[c]).collect(),
             mask: representatives.iter().map(|&s| mask[s]).collect(),
             next: compact,
+            rescue_tokens: emitted
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            emitted: representatives.iter().map(|&s| emitted[s]).collect(),
             token_mask: tables
                 .tok_constraint_bits
                 .iter()
@@ -408,18 +483,31 @@ impl NativeIfevalProgram {
 fn minimize_with_horizon(
     next: &[Vec<usize>],
     mask: &[u8],
+    emitted: &[Option<u32>],
     depths: &[usize],
     horizon: usize,
 ) -> (Vec<usize>, Vec<usize>) {
     let states = next.len();
-    let mut levels = vec![mask.iter().map(|&m| usize::from(m)).collect::<Vec<_>>()];
+    let outputs = mask
+        .iter()
+        .copied()
+        .zip(emitted.iter().copied())
+        .collect::<Vec<_>>();
+    let mut ids = BTreeMap::new();
+    let mut levels = vec![outputs
+        .iter()
+        .map(|k| {
+            let id = ids.len();
+            *ids.entry(k).or_insert(id)
+        })
+        .collect::<Vec<_>>()];
     while levels.len() <= horizon {
         let last = levels.last().expect("output partition");
         let mut keys = BTreeMap::new();
         let refined = (0..states)
             .map(|i| {
                 let k = (
-                    mask[i],
+                    outputs[i],
                     next[i].iter().map(|&d| last[d]).collect::<Vec<_>>(),
                 );
                 let id = keys.len();

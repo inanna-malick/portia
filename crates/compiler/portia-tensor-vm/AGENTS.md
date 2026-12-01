@@ -29,6 +29,23 @@ The in-weight backend lowers native head payloads through safetensors-surgeon. T
   physical dtype and supported sequence length. Unsupported prompt-rule
   transitions, incompatible residual ports and larger declared contexts fail during export.
   `tests/stock_ifeval.rs` compares raw-prompt reference masks with stock Hugging Face generation.
+  The native English instruction vocabulary consists of the reference latches
+  `NoComma`, `LowercaseEnglish`, `UppercaseEnglish`, `Postscript`, `PostscriptPps`,
+  `CmpGe`, `CmpGt`, `UnitWord`, and `UnitSentence`. A word minimum requires a
+  comparison cue (such as “at least” or “more than”). A sentence unit also binds
+  a bare number. The reference integer lexer accepts positive decimal numbers
+  across BPE boundaries and its registered English number words. The unit
+  binds within three prompt words of the number. Decimal accumulation saturates
+  at 99,999. A lower bound beyond the remaining physical context keeps EOS
+  blocked. Neutral text follows ordinary table transitions. A reachable
+  instruction outside this set rejects the entire program during export and
+  reports its rule name, prompt state and token ID.
+  For a postscript correction, the compiler resolves the reference prefix row
+  against the physical vocabulary. The calibrated source has a constant raw
+  vocabulary ranking. A verified EOS-first source activates the native drain
+  and checks each sampled BPE token before advancing. A continue-first source
+  uses ordinary constrained decoding. The CPU gate checks both raw rankings
+  and complete stock generation of the correction and EOS.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
 - `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
   decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`

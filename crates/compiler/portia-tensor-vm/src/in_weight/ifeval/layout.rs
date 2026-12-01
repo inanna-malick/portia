@@ -62,21 +62,11 @@ impl LayoutState {
             self.ps + self.pps + self.postscripts
         }
     }
-    pub fn mask(
+    fn reference_state(
         self,
-        t: &CompiledMealyTables,
-        cfg: &ConstraintSpec,
         flags: u8,
         minima: [i32; 2],
-    ) -> Result<u8, TensorVmError> {
-        let mut out = (flags & 7) | u8::from(cfg.ban_commas);
-        if minima == [0, 0]
-            && flags & POSTSCRIPT == 0
-            && cfg.min_words_before_stop.is_none()
-            && cfg.min_sentences_before_stop.is_none()
-        {
-            return Ok(out);
-        }
+    ) -> ([i32; NUM_LAYOUT_COUNTERS], DynamicLaneConstraints) {
         let mut counts = [0; NUM_LAYOUT_COUNTERS];
         for (i, v) in [
             (CounterIndex::Words, self.words),
@@ -106,6 +96,43 @@ impl LayoutState {
             latch_flags,
             ..Default::default()
         };
+        (counts, dyn_c)
+    }
+
+    pub fn rescue(
+        self,
+        t: &CompiledMealyTables,
+        cfg: &ConstraintSpec,
+        flags: u8,
+        minima: [i32; 2],
+    ) -> Option<usize> {
+        let (counts, dyn_c) = self.reference_state(flags, minima);
+        usize::try_from(t.evaluate_lane_eos_rescue_row(
+            self.layout as i32,
+            &counts,
+            &[],
+            cfg,
+            &dyn_c,
+        ))
+        .ok()
+    }
+
+    pub fn mask(
+        self,
+        t: &CompiledMealyTables,
+        cfg: &ConstraintSpec,
+        flags: u8,
+        minima: [i32; 2],
+    ) -> Result<u8, TensorVmError> {
+        let mut out = (flags & 7) | u8::from(cfg.ban_commas);
+        if minima == [0, 0]
+            && flags & POSTSCRIPT == 0
+            && cfg.min_words_before_stop.is_none()
+            && cfg.min_sentences_before_stop.is_none()
+        {
+            return Ok(out);
+        }
+        let (counts, dyn_c) = self.reference_state(flags, minima);
         let allowed = t.evaluate_lane_constraint_mask_with_latches(
             self.layout as i32,
             &counts,

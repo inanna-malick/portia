@@ -38,6 +38,8 @@ def prepare():
         embed[t, 1 + c] = abi["ports"]["unit"]
         for bit in range(abi["readouts"]):
             lm[t, readout + bit] = -256 if abi["token_mask"][t] & (1 << bit) else 0
+    for i, t in enumerate(abi["rescue_tokens"]):
+        lm[t, readout + abi["readouts"] + i] = 4096
     for i, t in enumerate(abi["ranking"]):
         lm[t, 0] = (len(abi["ranking"]) - i) / (h**.5)
     model.save_pretrained(base)
@@ -58,14 +60,17 @@ def verify():
         actual = patched(x, use_cache=False).logits[0, -1]
         allowed = torch.tensor(case["allowed"])
         for t in range(len(allowed)):
-            if allowed[t]:
+            if t == case["forced"]:
+                assert actual[t] > base_logits.max() + 4., (case["text"], t, actual[t])
+            elif allowed[t]:
                 assert abs(actual[t] - base_logits[t]) < .03, (case["text"], t, actual[t], base_logits[t])
             else:
                 assert actual[t] < base_logits[t] - 4., (case["text"], t, actual[t], base_logits[t])
         expected = case["expected"]
-        assert expected[0] == base_logits.masked_fill(~allowed, -torch.inf).argmax().item()
+        if case["forced"] is None:
+            assert expected[0] == base_logits.masked_fill(~allowed, -torch.inf).argmax().item()
         for use_cache in (True, False):
-            generated = patched.generate(x, attention_mask=torch.ones_like(x), do_sample=False, max_new_tokens=2, use_cache=use_cache)[0, x.shape[1]:].tolist()
+            generated = patched.generate(x, attention_mask=torch.ones_like(x), do_sample=False, max_new_tokens=case["budget"], use_cache=use_cache)[0, x.shape[1]:].tolist()
             assert generated == expected, (use_cache, case["text"], generated, expected)
 
 
