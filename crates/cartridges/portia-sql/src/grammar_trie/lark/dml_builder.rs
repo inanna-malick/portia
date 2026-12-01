@@ -723,11 +723,7 @@ fn emit_per_table_write_dml_rules(
             TableInsertSpec::UntypedAny => {
                 let _ = writeln!(
                     out,
-                    concat!(
-                        "insert_t{i}::_\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES untyped_val_tuple ( \",\" \"(\" untyped_val_tuple )*{select_source} )"
-                    ),
-                    i = i,
-                    tbl = tbl, select_source = select_source,
+                    "insert_t{i}::_\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES untyped_val_tuple ( \",\" \"(\" untyped_val_tuple )*{select_source} )"
                 );
             }
             TableInsertSpec::Typed {

@@ -52,8 +52,10 @@ pub(super) fn emit_analytical_select(
         "anal_aliased_rel: table_name anal_alias\n",
         "CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
         "anal_cte_cols: \"(\" any_name ( \",\" any_name )* \")\"\n",
-        "anal_first_cte: CTE_NAME ( CTE_AS_OPEN anal_first_stmt | anal_cte_cols CTE_AS_OPEN anal_named_stmt ) \")\"\n",
-        "anal_cte: CTE_NAME ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
+        "anal_first_cte: CTE_NAME anal_first_cte_body\n",
+        "anal_first_cte_body: ( CTE_AS_OPEN anal_first_stmt | anal_cte_cols CTE_AS_OPEN anal_named_stmt ) \")\"\n",
+        "anal_cte: CTE_NAME anal_cte_body\n",
+        "anal_cte_body: ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
         "anal_col: any_name | qualifier_dot any_name\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
@@ -69,10 +71,7 @@ pub(super) fn emit_analytical_select(
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT ( K_DISTINCT | K_ALL )?\n",
-            "anal_inner_scalar: anal_inner_head ( anal_inner_value col_alias_opt anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg col_alias_opt anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? ) limit_tail?\n",
-            "anal_inner_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} anal_inner_from\n",
             "anal_inner_item: anal_inner_value | \"*\" | qualifier_dot \"*\"\n",
-            "anal_inner_from: K_FROM anal_inner_source ( K_WHERE anal_inner_pred )?\n",
             "anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_source JOIN_OP (anal_base_rel | anal_derived_rel) ( K_ON anal_inner_pred | anal_using ) | table_name JOIN_OP anal_aliased_rel ( K_ON anal_inner_pred | anal_using )\n",
             "anal_inner_pred: anal_inner_term ( ( K_AND | K_OR ) anal_inner_term )*\n",
             "anal_inner_term: K_NOT? ( anal_inner_cmp | EXISTS_OPEN anal_inner_exists \")\" | \"(\" anal_inner_pred \")\" )\n",
@@ -85,6 +84,14 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
+        // In a catalog-only outer query, an unaliased inner source must use the
+        // typed catalog branch. An aliased outer relation may also be referenced
+        // by an inner query that leaves its own relation unaliased.
+        for (scope, source) in [("anal_inner", "( table_name | anal_inner_source )"), ("anal_alias_inner", "anal_inner_source")] {
+            let _ = writeln!(out, "{scope}_from: K_FROM {source} ( K_WHERE anal_inner_pred )?");
+            let _ = writeln!(out, "{scope}_scalar: anal_inner_head ( anal_inner_value col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? ) limit_tail?");
+            let _ = writeln!(out, "{scope}_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){{0,5}} {scope}_from");
+        }
         out.push_str("anal_inner_cmp: anal_inner_value ( cmp_op anal_inner_value | IS_PRED | LIKE_OP anal_inner_value | BETWEEN_OP anal_inner_value K_AND anal_inner_value | IN_OP ( anal_inner_scalar | anal_inner_value ( \",\" anal_inner_value )* ) \")\" )?\n");
     }
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
@@ -113,8 +120,8 @@ pub(super) fn emit_analytical_select(
             seen_names.push(name);
             let ident = format!("SHADOW_CTE_{index}");
             let _ = writeln!(out, "{ident}: CTE_NAME & /(?{case}:{name})/");
-            let first = format!("{ident} CTE_AS_OPEN anal_first_stmt \")\"");
-            let later = format!("{ident} CTE_AS_OPEN anal_def_stmt \")\"");
+            let first = format!("{ident} anal_first_cte_body");
+            let later = format!("{ident} anal_cte_body");
             let _ = writeln!(out, "anal_declares_{index}: {first} ( \",\" anal_cte ){{0,2}} | anal_first_cte \",\" ( {later} ( \",\" anal_cte )? | anal_cte \",\" {later} )");
             with_bodies.push(format!("anal_declares_{index} anal_shadow_projection ({ident} | {}) anal_alias? anal_body_end", rel.tbl_term_name));
         }

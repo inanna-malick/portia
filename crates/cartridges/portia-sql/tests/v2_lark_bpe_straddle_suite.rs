@@ -52,6 +52,8 @@ fn hex_sqlite_lark_grammar_accepts_valid_join_and_rejects_hallucinated_think_col
     let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark.clone())).unwrap();
 
     let must_accept = vec![
+        "SELECT IFNULL(c_88d, 0) FROM t_9f2;".to_string(),
+        "SELECT * FROM (SELECT * FROM t_9f2);".to_string(),
         "SELECT SUM(t_9f2.c_88d) FROM t_9f2 JOIN t_4c1 ON t_9f2.c_19a = t_4c1.c_77b WHERE t_9f2.is_live = TRUE AND t_9f2.is_live IS NOT FALSE;".to_string(),
         "SELECT \"c_88d\" FROM \"t_9f2\" WHERE \"is_live\" = FALSE LIMIT 5 OFFSET 1;".to_string(),
     ];
@@ -75,7 +77,6 @@ fn hex_sqlite_lark_grammar_accepts_valid_join_and_rejects_hallucinated_think_col
                 .to_string(),
             "SELECT `c_88d` FROM `t_9f2`;".to_string(),
             "SELECT c_88d FROM t_9f2 WHERE c_19a == 1;".to_string(),
-            "SELECT IFNULL(c_88d, 0) FROM t_9f2;".to_string(),
             "SELECT c_88d FROM t_9f2 WHERE c_19a = ?1;".to_string(),
             "VALUES (1);".to_string(),
             "PRAGMA table_info(t_9f2);".to_string(),
@@ -86,13 +87,12 @@ fn hex_sqlite_lark_grammar_accepts_valid_join_and_rejects_hallucinated_think_col
             "SELECT * FROM t_9f2\nORDERBY;".to_string(),
             "SELECT * FROM t_9f2 LIMIT100;".to_string(),
             "SELECT net_read.c_88d FROM t_9f2;".to_string(),
-            "SELECT * FROM (SELECT * FROM t_9f2);".to_string(),
         ],
         max_step_micros_budget: 250_000,
     };
     let receipt = verifier.verify_batch_suite(&suite).unwrap();
-    assert_eq!(receipt.accepted_verified, 2);
-    assert_eq!(receipt.rejected_verified, 15);
+    assert_eq!(receipt.accepted_verified, 4);
+    assert_eq!(receipt.rejected_verified, 13);
 }
 
 proptest! {
@@ -128,131 +128,6 @@ fn parse_describe_target(sql: &str) -> Option<String> {
     } else {
         Some(rest.to_string())
     }
-}
-
-/// Desugar legacy `FROM <table> [AS] <alias>` -> `<table>.<col>` on frozen nursery bank JSON
-/// strings using `sqlparser`'s AST so locked SHA-256 bank files stay untouched on disk while
-/// verifying 100% under the Full-Cut context-free `.lark` grammar.
-fn desugar_legacy_table_aliases(sql: &str) -> String {
-    use std::ops::ControlFlow;
-    use sqlparser::ast::{
-        Expr, Ident, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Visit, VisitMut,
-        Visitor, VisitorMut,
-    };
-
-    let Ok(mut stmts) =
-        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, sql)
-    else {
-        return sql.to_string();
-    };
-    if stmts.len() != 1 {
-        return sql.to_string();
-    }
-
-    struct HasTableAlias(bool);
-    impl Visitor for HasTableAlias {
-        type Break = ();
-        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<Self::Break> {
-            if matches!(tf, TableFactor::Table { alias: Some(_), .. }) {
-                self.0 = true;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let mut detector = HasTableAlias(false);
-    let _ = stmts[0].visit(&mut detector);
-    if !detector.0 {
-        return sql.to_string();
-    }
-
-    fn collect_tf_alias(tf: &mut TableFactor, scope: &mut BTreeMap<String, Ident>) {
-        match tf {
-            TableFactor::Table { name, alias, .. } => {
-                if let (Some(tbl_ident), Some(tbl_alias)) = (name.0.last(), alias.as_ref()) {
-                    let key = tbl_alias.name.value.to_ascii_lowercase();
-                    if key != "self_a" && key != "self_b" {
-                        scope.insert(key, tbl_ident.clone());
-                        *alias = None;
-                    }
-                }
-            }
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => collect_twj_aliases(table_with_joins, scope),
-            _ => {}
-        }
-    }
-
-    fn collect_twj_aliases(twj: &mut TableWithJoins, scope: &mut BTreeMap<String, Ident>) {
-        collect_tf_alias(&mut twj.relation, scope);
-        for join in &mut twj.joins {
-            collect_tf_alias(&mut join.relation, scope);
-        }
-    }
-
-    struct LegacyAliasRewriter {
-        scopes: Vec<BTreeMap<String, Ident>>,
-    }
-    impl LegacyAliasRewriter {
-        fn resolve(&self, alias_ident: &Ident) -> Option<Ident> {
-            if alias_ident.quote_style.is_some() {
-                return None;
-            }
-            let key = alias_ident.value.to_ascii_lowercase();
-            self.scopes.iter().rev().find_map(|s| s.get(&key)).cloned()
-        }
-    }
-    impl VisitorMut for LegacyAliasRewriter {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-            let mut scope = BTreeMap::new();
-            if let SetExpr::Select(sel) = query.body.as_mut() {
-                for twj in &mut sel.from {
-                    collect_twj_aliases(twj, &mut scope);
-                }
-            }
-            self.scopes.push(scope);
-            if let SetExpr::Select(sel) = query.body.as_mut() {
-                for item in &mut sel.projection {
-                    if let SelectItem::QualifiedWildcard(obj_name, _) = item {
-                        if obj_name.0.len() == 1 {
-                            if let Some(tbl_ident) = self.resolve(&obj_name.0[0]) {
-                                obj_name.0[0] = tbl_ident;
-                            }
-                        }
-                    }
-                }
-            }
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-            self.scopes.pop();
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-            if let Expr::CompoundIdentifier(idents) = expr {
-                if idents.len() == 2 {
-                    if let Some(tbl_ident) = self.resolve(&idents[0]) {
-                        idents[0] = tbl_ident;
-                    }
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
-
-    let mut rewriter = LegacyAliasRewriter { scopes: Vec::new() };
-    let _ = VisitMut::visit(&mut stmts[0], &mut rewriter);
-    let had_semi = sql.trim_end().ends_with(';');
-    let mut rendered = stmts[0].to_string();
-    if had_semi && !rendered.ends_with(';') {
-        rendered.push(';');
-    }
-    rendered
 }
 
 fn verify_tree_slice(
@@ -415,11 +290,7 @@ fn verify_tree_slice(
                         });
                         let is_injected_read_err =
                             mode_str == "Read" && step["harvest_role"].get("injected_sql_error").is_some();
-                        let effective_sql = if mode_str == "Read" && !is_injected_read_err {
-                            desugar_legacy_table_aliases(payload.trim_end())
-                        } else {
-                            payload.trim_end().to_string()
-                        };
+                        let effective_sql = payload.trim_end();
                         let framed = format!("{effective_sql}\n</sql>");
                         let verdict = verifier.verify_string_greedy(&framed).unwrap();
                         if is_injected_read_err {
@@ -461,17 +332,16 @@ fn verify_tree_slice(
                     aux_sql_ok += 1;
                     return;
                 }
-                let norm = desugar_legacy_table_aliases(s);
                 let verifier = if upper.starts_with("SELECT") || upper.starts_with("WITH") {
                     &full_read_verifier
                 } else {
                     &full_write_verifier
                 };
-                let verdict = verifier.verify_string_greedy(&norm).unwrap();
+                let verdict = verifier.verify_string_greedy(s).unwrap();
                 if verdict.is_accepted() {
                     aux_sql_ok += 1;
                 } else {
-                    failures.push(format!("{tree_id}[{node_idx}] {label} rejected `{norm}` (orig=`{s}`)"));
+                    failures.push(format!("{tree_id}[{node_idx}] {label} rejected `{s}`"));
                 }
             };
 

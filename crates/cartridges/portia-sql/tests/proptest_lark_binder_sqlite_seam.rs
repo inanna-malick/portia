@@ -514,7 +514,7 @@ fn regression_mysql_mixed_case_numeric_collision_falls_back_untyped_and_binder_c
 }
 
 #[test]
-fn self_fk_three_recognizer_congruence_and_non_self_fk_rejection() {
+fn self_join_aliases_bind_and_execute_without_a_declared_foreign_key() {
     let conn = SqlxMultiDbBackend::open_in_memory().expect("open sqlite");
     conn.execute_raw_setup(
         "PRAGMA foreign_keys = ON;
@@ -559,18 +559,18 @@ fn self_fk_three_recognizer_congruence_and_non_self_fk_rejection() {
         .expect("live SQLite must execute self_a / self_b self-join");
     assert_eq!(rows.rows.len(), 1);
 
-    // Stripping the self-FK closes the `self_a` / `self_b` escape hatch at H = 0:
     let mut no_fk_schemas = schemas;
     no_fk_schemas[0].foreign_keys.clear();
-    let no_fk_lark = lark_for(&no_fk_schemas, Mode::Read);
-    let no_fk_verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(no_fk_lark)).unwrap();
-    assert!(
-        !no_fk_verifier
-            .verify_string_greedy(self_join_sql)
-            .unwrap()
-            .is_accepted(),
-        "`self_a` / `self_b` must be rejected when no self-referencing FK exists"
-    );
+    for (tier, expected) in [
+        (portia_sql::ReadGrammarTier::StrictContextFree, false),
+        (portia_sql::ReadGrammarTier::AnalyticalWithCteAndAliases, true),
+    ] {
+        let verifier = analytical_verifier_with_harness(
+            &no_fk_schemas, SqlDialectKind::Sqlite, tier, harness.clone(),
+        );
+        assert_eq!(verifier.verify_string_greedy(self_join_sql).unwrap().is_accepted(), expected, "{tier:?}");
+    }
+    bind_sql_for_dialect(self_join_sql, SqlDialectKind::Sqlite, Some(&no_fk_schemas)).unwrap();
 }
 
 #[test]
