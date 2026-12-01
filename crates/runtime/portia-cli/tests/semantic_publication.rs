@@ -290,7 +290,7 @@ fn verify_registered_projection(
     slots[0].inputs.insert("frame".into(), foreign);
     let mut relabeled = evidence.clone();
     relabeled.stage_replay.as_mut().unwrap().plan_sha256 = digest(&serde_json::to_vec(&swapped_plan)?);
-    let swapped = FitSource { plan: &swapped_plan, evidence: &relabeled, ..source };
+    let swapped = FitSource { plan: &swapped_plan, evidence: &relabeled, scoped_gates: source.scoped_gates.clone(), ..source };
     ensure!(prepare_fit(&swapped, CompilationMode::WindTunnelRapid, root)
         .err().is_some_and(|e| format!("{e:#}").contains("reader frame differs from its registered operand")),
         "swapping the two slot-local reader frames survived a newly hashed plan");
