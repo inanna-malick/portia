@@ -50,6 +50,32 @@ def observed_result(world, start, count, row, target, prefix, presence):
 
 
 class WireTests(unittest.TestCase):
+    def test_null_elimination_receipt_survives_other_read_trailers(self):
+        from hashlib import sha256
+        from mech_interp.sql_organs.operational_replay import _verify_observation
+        from mech_interp.sql_organs.wire_templates import (
+            OBS_OPEN, OBS_CLOSE, NULL_ELIMINATION_WARNING, psql_read_count, sql_read_lines,
+        )
+
+        table = "\n".join((f'"{NULL_ELIMINATION_WARNING}"', "---", f"'{NULL_ELIMINATION_WARNING}'", "(1 row)"))
+        body = (f"-- repeated unchanged read (1 rows)\n{table}\n{NULL_ELIMINATION_WARNING}\n"
+                "-- session_tx: committed UPDATE t (1 row(s) affected)\n"
+                "-- session_access: READ_ONLY (writes disabled)")
+        packet = OBS_OPEN + body + OBS_CLOSE
+        receipt = dict(kind="read", visible_rows=1, rows_affected=1, complete=True,
+                       read_completeness=dict(status="complete_rows", count=1),
+                       null_elimination="eliminated", wire_sha256=sha256(packet.encode()).hexdigest())
+        _verify_observation(packet, receipt)
+        lines, eliminated = sql_read_lines(body)
+        self.assertTrue(eliminated)
+        self.assertEqual(psql_read_count(lines), (1, 1, False))
+        self.assertFalse(sql_read_lines(table)[1])
+        self.assertIsNone(psql_read_count(sql_read_lines(body.replace(
+            NULL_ELIMINATION_WARNING + "\n-- session_tx", NULL_ELIMINATION_WARNING + "\n"
+            + NULL_ELIMINATION_WARNING + "\n-- session_tx"))[0]))
+        with self.assertRaisesRegex(ValueError, "SQLSTATE"):
+            _verify_observation(packet, dict(receipt, null_elimination="no_null_seen"))
+
     def test_real_wire_byte_spelling(self):
         for value, literal in [(-0.0, b'0.0'), (0.0, b'0.0'), (-1.5, b'-1.5'), (12.5, b'12.5'), (1000000., b'1000000.0')]:
             self.assertEqual(wire.psql_rows(('v',), [(value,)]).encode(), b' v \n---\n ' + literal + b' \n(1 rows)')

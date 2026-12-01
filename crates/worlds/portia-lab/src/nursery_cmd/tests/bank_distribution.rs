@@ -166,7 +166,7 @@ fn r6_observations(
     assert!(matches!(prior.last().map(|s| &s.action), Some(ObservedTurnStep::Read { .. })));
     let reads: Vec<_> = prior.iter().filter_map(|s| {
         let ObservedTurnStep::Read { sql } = &s.action else { return None };
-        let Ok(ParsedSqlToolResponse::ReadOk { relation, rows_truncated, repeated_unchanged }) =
+        let Ok(ParsedSqlToolResponse::ReadOk { relation, rows_truncated, repeated_unchanged, .. }) =
             parse_sql_tool_response_wire(s.observation.as_deref().unwrap()) else { panic!("missing physical R6 read receipt") };
         Some((sql, relation.rows, rows_truncated, repeated_unchanged))
     }).collect();

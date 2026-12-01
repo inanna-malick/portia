@@ -267,7 +267,7 @@ impl SqlxMultiDbBackend {
                         .await?;
                     let res = {
                         let mut tx = conn.begin().await?;
-                        let step = super::sqlite_read::read_in_transaction(&mut tx, sql, budget, cancel_flag).await;
+                        let step = super::sqlite_read::query_sqlite_readonly_in_transaction(&mut tx, sql, budget, cancel_flag).await;
                         tx.rollback().await?;
                         step
                     };
@@ -276,7 +276,7 @@ impl SqlxMultiDbBackend {
                             .execute(&mut *conn)
                             .await;
                     }
-                    res?
+                    return res;
                 }
                 LiveSqlxPool::Postgres(pool) => {
                     let mut tx = pool.begin_with("BEGIN TRANSACTION READ ONLY").await?;
@@ -407,6 +407,7 @@ impl SqlxMultiDbBackend {
                 }
             };
             Ok(ReadonlyQueryOutcome {
+                null_elimination: crate::NullElimination::Unobserved,
                 columns,
                 rows,
                 referenced_tables,

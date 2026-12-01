@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..sql_organs.wire_templates import OBS_CLOSE, OBS_OPEN, psql_read_count, sql_read_lines
 from .receipts import (
     _confirmed_defect,
     _expected_mode_from_status,
@@ -309,6 +310,7 @@ def index_eval_report_into_db(
                     turns = n.get("turns") or []
                     t_modes: List[str] = []
                     p_cnt = r_cnt_t = w_cnt = a_cnt = rej_cnt = rb_w = z_reads = ne_reads = 0
+                    saw_null_elimination = False
                     probed_set = set()
                     cur_anc = p_node
                     while cur_anc is not None:
@@ -349,18 +351,25 @@ def index_eval_report_into_db(
                                 probed_set.add(sp[9:].strip().strip('"').lower())
                         elif canon_m == "Read":
                             r_cnt_t += 1
-                            if (
-                                '"row_count":0' in obs_txt
-                                or '"row_count": 0' in obs_txt
-                                or re.search(r"(?m)^-- \(0 rows\)\r?$", obs_txt)
-                                or "\n-- (showing 0 " in obs_txt
-                            ):
-                                z_reads += 1
-                            elif (
-                                '"row_count":' in obs_txt
-                                or re.search(r"\n-- \((?:showing )?[1-9][0-9]* rows?", obs_txt) is not None
-                            ):
-                                ne_reads += 1
+                            body = obs_txt.removeprefix(OBS_OPEN).removesuffix(OBS_CLOSE)
+                            lines, eliminated = sql_read_lines(body)
+                            receipt = psql_read_count(lines)
+                            if receipt is not None:
+                                count = receipt[0]
+                                saw_null_elimination |= eliminated
+                            elif lines and lines[0].startswith("-- ABORTED_BEFORE_FIRST_ROW"):
+                                count = None
+                                saw_null_elimination |= eliminated
+                            else:
+                                # Historical JSON observations carry their own typed count.
+                                try:
+                                    decoded = json.loads(body)
+                                except (ValueError, TypeError):
+                                    decoded = None
+                                count = decoded.get("row_count") if isinstance(decoded, dict) else None
+                            if type(count) is int:
+                                z_reads += int(count == 0)
+                                ne_reads += int(count > 0)
                             for wt in world_tbls:
                                 if wt not in probed_set and wt in plan_l:
                                     unprobed_in_plan = 1
@@ -388,6 +397,8 @@ def index_eval_report_into_db(
 
                     # Build normalized queryable `room_tags`:
                     tags: List[Tuple[str, str]] = []
+                    if saw_null_elimination:
+                        tags.append(("sqlstate", "sqlstate:01003"))
                     for m in mods:
                         tags.append(("modifier", f"modifier:{m}"))
                     for r in relics:

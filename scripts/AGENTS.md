@@ -4,6 +4,8 @@
 
 ---
 
+The SQL wire reader and frontier index consume the ordered aggregate-warning, transaction and access trailers. The frontier room tag `sqlstate:01003` records a disclosed NULL-elimination warning on an actual read.
+
 SQL Fisher fits consume worker-recorded token spans, physical SQL observations, and resolved banks. The Result payload forks at token 1, after `RETURN` and before ` rows` or ` empty`.
 
 `mech_interp/activation_sidecar.py` reads Fisher activation tensors from the opened sidecar in bounded slices. It verifies the raw file SHA-256 and the shape, dtype and contents of the hydrated tensors.

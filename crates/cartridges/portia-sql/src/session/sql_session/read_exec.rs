@@ -131,7 +131,7 @@ impl LiveSqlSessionDriver {
         };
         let dialect = self.backend.dialect();
         let cursor_rows = project_wire_read_cells(&outcome.columns, &outcome.rows, MAX_WIRE_OBSERVATION_ROWS,
-            outcome.rows.len(), outcome.limit_hit.is_some()).unwrap_or_else(|required| {
+            outcome.rows.len(), outcome.limit_hit.is_some(), outcome.null_elimination).unwrap_or_else(|required| {
             outcome.rows.clear();
             outcome.limit_hit = Some(crate::SqlStreamLimitHit::MaxBytes { limit_bytes: MAX_WIRE_OBSERVATION_BYTES, materialized_bytes: required });
             Vec::new()
@@ -142,6 +142,7 @@ impl LiveSqlSessionDriver {
             rows,
             referenced_tables,
             limit_hit,
+            null_elimination,
         } = outcome;
         // A view names a logical relation while SQLite opens its backing tables.
         // Only physical reads can discharge a pending write on a base table.
@@ -194,7 +195,7 @@ impl LiveSqlSessionDriver {
         // mark `already_observed_unchanged` or suppress rows even after a no-op write.
         let signature = limit_hit_obs.is_none().then(|| {
             let mut hash = Sha256::new();
-            serde_json::to_writer(&mut hash, &(&columns, &rows))
+            serde_json::to_writer(&mut hash, &(&columns, &rows, null_elimination))
                 .expect("serializing JSON cells into a digest cannot fail");
             hash.finalize().into()
         });
@@ -269,6 +270,7 @@ impl LiveSqlSessionDriver {
             read_operation,
             self.task.write_confirm,
         )
+        .with_null_elimination(null_elimination)
         .with_message(exec_limit_msg);
         let repeat = repeated.then(|| {
             let unread_probed_tables: Vec<String> = self

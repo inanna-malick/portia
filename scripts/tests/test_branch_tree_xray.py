@@ -121,6 +121,24 @@ def _archive_frontier(db: Path, archive: Path, *, legacy_outcomes: bool) -> None
 
 
 class TestBranchTreeXray(unittest.TestCase):
+    def test_01003_frontier_tags_only_a_disclosed_aggregate_warning(self):
+        from mech_interp.sql_organs.wire_templates import OBS_CLOSE, OBS_OPEN, NULL_ELIMINATION_WARNING
+        report = _sample_branch_report()
+        nodes = report["episodes"][0]["nodes"]
+        observed = nodes[0]["turns"][1]
+        observed["observation"] = OBS_OPEN + "n\n---\n2\n(1 row)\n" + NULL_ELIMINATION_WARNING + OBS_CLOSE
+        literal = nodes[2]["turns"][0]
+        literal["observation"] = OBS_OPEN + "note\n----\n'" + NULL_ELIMINATION_WARNING + "'\n(1 row)" + OBS_CLOSE
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            path = folder / "eval.json"
+            path.write_text(json.dumps(report))
+            database = folder / "frontier.sqlite"
+            index_eval_report_into_db(database, round_tag="a3", scale_tag="2b", eval_json_path=path)
+            with sqlite3.connect(database) as db:
+                self.assertEqual(db.execute("SELECT node_id FROM room_tags WHERE tag='sqlstate:01003'").fetchall(), [(0,)])
+                self.assertEqual(db.execute("SELECT nonempty_reads FROM room_runs WHERE node_id IN (0,2) ORDER BY node_id").fetchall(), [(1,), (1,)])
+
     def test_lineage_framing_requires_phase_banks_or_typed_witness(self):
         ep = _sample_branch_report()["episodes"][0]
         ep.pop("wire_style")

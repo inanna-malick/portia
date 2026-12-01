@@ -103,12 +103,15 @@ pub fn format_psql_read_body(
     aborted_before_first_row: bool,
     repeated: Option<&RepeatedRead>,
     abort_msg: Option<&str>,
+    null_elimination: crate::NullElimination,
 ) -> String {
     if aborted_before_first_row {
-        return match abort_msg.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut body = match abort_msg.map(str::trim).filter(|s| !s.is_empty()) {
             Some(msg) => format!("-- ABORTED_BEFORE_FIRST_ROW: {}", msg.chars().take(256).collect::<String>().replace(['\n', '\r'], " ")),
             None => "-- ABORTED_BEFORE_FIRST_ROW".to_string(),
         };
+        if let Some(line) = null_elimination.wire_line() { body.push('\n'); body.push_str(line); }
+        return body;
     }
 
     let mut lines: Vec<String> = Vec::with_capacity(kept_cells.len() + 4);
@@ -119,6 +122,7 @@ pub fn format_psql_read_body(
 
     let footer = psql_footer(kept_cells.len(), total_rows, rows_truncated);
     lines.push(if columns.is_empty() { format!("-- {footer}") } else { footer });
+    if let Some(line) = null_elimination.wire_line() { lines.push(line.to_owned()); }
     let body = lines.join("\n");
     if let Some(rep) = repeated {
         let remaining = super::wire::MAX_WIRE_OBSERVATION_BYTES.saturating_sub(super::wire::framed_size(&body) + 1);
@@ -144,9 +148,11 @@ pub enum ParsedSqlToolResponse {
         ddl_or_catalog: String,
     },
     ReadAbortedBeforeFirstRow {
+        null_elimination: crate::NullElimination,
         message: Option<String>,
     },
     ReadOk {
+        null_elimination: crate::NullElimination,
         relation: TypedRelation,
         rows_truncated: bool,
         repeated_unchanged: bool,
@@ -417,17 +423,28 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         }
     }
 
-    if let Some(rest) = body_trimmed.strip_prefix("-- ABORTED_BEFORE_FIRST_ROW") {
+    let probe_body = strip_read_only_trailer(&body).unwrap_or(&body);
+    let data_body = probe_body.rsplit_once('\n').filter(|(_, line)| line.starts_with("-- session_tx: committed "))
+        .map_or(probe_body, |(prefix, _)| prefix);
+    let (data_body, null_elimination) = match data_body.rsplit_once('\n') {
+        Some((data, crate::NullElimination::WARNING)) => (data, crate::NullElimination::Eliminated),
+        _ => (data_body, crate::NullElimination::Unobserved),
+    };
+    if let Some(rest) = data_body.strip_prefix("-- ABORTED_BEFORE_FIRST_ROW") {
+        if rest.contains('\n') || !(rest.is_empty() || rest.starts_with(':')) {
+            return Err("malformed aborted read receipt".into());
+        }
         let msg = rest
             .strip_prefix(':')
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        return Ok(ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { message: msg });
+        return Ok(ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { message: msg, null_elimination });
     }
 
-    let probe_body = strip_read_only_trailer(&body).unwrap_or(&body);
-    let data_body = probe_body.rsplit_once('\n').filter(|(_, line)| line.starts_with("-- session_tx: committed "))
-        .map_or(probe_body, |(prefix, _)| prefix);
+    if null_elimination == crate::NullElimination::Eliminated
+        && data_body.ends_with(crate::NullElimination::WARNING) {
+        return Err("duplicate SQLSTATE 01003 trailer".into());
+    }
     let lines: Vec<&str> = data_body.lines().collect();
     let mut idx = 0usize;
     let mut repeated_unchanged = false;
@@ -443,6 +460,7 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         let cur = lines[idx].trim();
         if cur == "-- (0 rows)" && idx + 1 == lines.len() {
             return Ok(ParsedSqlToolResponse::ReadOk {
+                null_elimination,
                 relation: TypedRelation::default(),
                 rows_truncated: false,
                 repeated_unchanged,
@@ -453,6 +471,7 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
             && idx + 1 == lines.len()
         {
             return Ok(ParsedSqlToolResponse::ReadOk {
+                null_elimination,
                 relation: TypedRelation::default(),
                 rows_truncated: true,
                 repeated_unchanged,
@@ -497,6 +516,7 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
                     rows.push(cells);
                 }
                 return Ok(ParsedSqlToolResponse::ReadOk {
+                    null_elimination,
                     relation: TypedRelation { columns, rows },
                     rows_truncated,
                     repeated_unchanged,

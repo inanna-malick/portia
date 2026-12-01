@@ -132,6 +132,7 @@ fn verify_attendance_disclosure(
             relation,
             rows_truncated: false,
             repeated_unchanged: false,
+            ..
         } = parse_sql_tool_response_wire(&span.text).map_err(anyhow::Error::msg)?
         {
             days_seen |= relation.rows.len() == 2

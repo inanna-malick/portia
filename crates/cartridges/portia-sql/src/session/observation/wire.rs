@@ -22,8 +22,9 @@ pub const MAX_REPEATED_READ_INLINE_ROWS: usize = 16;
 pub(super) const READ_ONLY_TRAILER: &str = "-- session_access: READ_ONLY (writes disabled)";
 
 pub(super) fn probe_ends_with_reserved_line(body: &str) -> bool {
-    body.rsplit('\n').next().and_then(|last| last.strip_prefix(READ_ONLY_TRAILER))
-        .is_some_and(|suffix| suffix.bytes().all(|ch| ch == b'\\'))
+    body.rsplit('\n').next().is_some_and(|last| matches!(
+        last.trim_end_matches('\\'), READ_ONLY_TRAILER | crate::NullElimination::WARNING
+    ))
 }
 
 pub(super) fn append_if_fits(body: &mut String, line: &str, budget: usize) {
@@ -83,10 +84,11 @@ pub fn project_wire_read_cells(
     row_cap: usize,
     total_rows: usize,
     truncated: bool,
+    null_elimination: crate::NullElimination,
 ) -> Result<Vec<Vec<serde_json::Value>>, usize> {
     let candidate_rows = &raw_rows[..raw_rows.len().min(row_cap)];
     let mut kept_cells = Vec::with_capacity(candidate_rows.len());
-    let mut used_bytes = framed_size(&psql_header(columns)) + 1;
+    let mut used_bytes = framed_size(&psql_header(columns)) + 1 + null_elimination.wire_line().map_or(0, |line| 1 + line.len());
     let mut visible = 0;
     let mut required = used_bytes + psql_footer(0, total_rows, truncated).len();
     if required > MAX_WIRE_OBSERVATION_BYTES && candidate_rows.is_empty() { return Err(required); }
@@ -124,6 +126,7 @@ pub fn wire_visible_read_rows(obs: &DriverObservation) -> Vec<Vec<serde_json::Va
         row_cap,
         obs.repeated_read.as_ref().map_or(obs.rows.len(), |rep| rep.prior_row_count),
         obs.execution_limit_hit.is_some(),
+        obs.null_elimination.unwrap_or_default(),
     ).unwrap_or_default()
 }
 
@@ -166,11 +169,12 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                 } else {
                     MAX_WIRE_OBSERVATION_ROWS
                 };
+                let warning = obs.null_elimination.unwrap_or_default();
                 let projected = project_wire_read_cells(
                     &obs.columns,
                     &obs.rows,
                     row_cap,
-                    total_rows, obs.execution_limit_hit.is_some(),
+                    total_rows, obs.execution_limit_hit.is_some(), warning,
                 );
                 let wire_abort = projected.is_err();
                 let kept_cells = projected.unwrap_or_default();
@@ -192,6 +196,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     aborted_before_first_row,
                     obs.repeated_read.as_deref(),
                     obs.message.as_deref(),
+                    warning,
                 );
                 if !aborted_before_first_row {
                     if let Some(receipts) = obs.task_committed_writes() {

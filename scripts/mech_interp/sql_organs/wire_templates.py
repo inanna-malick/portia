@@ -11,6 +11,51 @@ OBS_OPEN = "<|im_start|>user\n<tool_response>\n"
 OBS_CLOSE = "\n</tool_response><|im_end|>\n"
 
 
+NULL_ELIMINATION_WARNING = "-- sqlstate 01003: null value(s) eliminated in set function"
+
+
+def sql_read_lines(body):
+    """Split the public table and its ordered, free-standing SQL read trailers."""
+    lines = body.split("\n")
+    if lines[-1] == "-- session_access: READ_ONLY (writes disabled)":
+        lines.pop()
+    if lines and lines[-1].startswith("-- session_tx: committed "):
+        lines.pop()
+    eliminated = bool(lines and lines[-1] == NULL_ELIMINATION_WARNING)
+    if eliminated:
+        lines.pop()
+    if lines and lines[0].startswith("-- repeated unchanged read ("):
+        lines.pop(0)
+    return lines, eliminated
+
+
+def psql_read_count(lines):
+    if not lines:
+        return None
+    headerless = len(lines) == 1 and lines[0].startswith("-- (")
+    if not headerless and (len(lines) < 3 or not re.fullmatch(r"-+(?:\+-+)*", lines[1])):
+        return None
+    footer = lines[-1].removeprefix("-- ") if headerless else lines[-1]
+    normal = re.fullmatch(r"\(([0-9]+) (row|rows)\)", footer)
+    limited = re.fullmatch(r"\(showing ([0-9]+)(?: of ([0-9]+))? (row|rows), truncated\)", footer)
+    if normal:
+        count = int(normal[1])
+        if (count == 1) != (normal[2] == "row"):
+            return None
+        total, truncated = count, False
+    elif limited:
+        count = int(limited[1])
+        total = int(limited[2]) if limited[2] is not None else None
+        if total is not None and total <= count or ((total or count) == 1) != (limited[3] == "row"):
+            return None
+        truncated = True
+    else:
+        return None
+    if count != max(0, len(lines) - 3):
+        return None
+    return count, total, truncated
+
+
 def valid_warm_thought(text):
     return isinstance(text, str) and bool(text.strip()) and not any(
         marker in text.lower() for marker in (*QWEN_STOP_MARKERS, '<think', '</think', '\0'))

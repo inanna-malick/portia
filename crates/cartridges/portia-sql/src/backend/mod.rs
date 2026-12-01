@@ -19,6 +19,8 @@ use sqlparser::tokenizer::Token;
 
 use crate::engine::SqlWriteOp;
 
+pub use execution::sqlite_read::query_sqlite_readonly_in_transaction;
+
 pub(crate) mod connection;
 pub(crate) mod discovery;
 pub(crate) mod execution;
@@ -98,9 +100,34 @@ impl SqlStreamLimitHit {
     }
 }
 
+/// Aggregate argument evidence available from this execution. A silent backend or
+/// an unsupported statement cannot attest that all aggregate inputs were non-NULL.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NullElimination {
+    #[default]
+    Unobserved,
+    NoNullSeen,
+    Eliminated,
+}
+
+impl NullElimination {
+    pub const WARNING: &str = "-- sqlstate 01003: null value(s) eliminated in set function";
+
+    /// A missing SQLSTATE line leaves the consumer without a positive observation.
+    pub fn on_wire(self) -> Self {
+        if self == Self::Eliminated { self } else { Self::Unobserved }
+    }
+
+    pub(crate) fn wire_line(self) -> Option<&'static str> {
+        (self == Self::Eliminated).then_some(Self::WARNING)
+    }
+}
+
 /// Completed or budget-truncated read-only query result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadonlyQueryOutcome {
+    pub null_elimination: NullElimination,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     pub referenced_tables: BTreeSet<String>,
