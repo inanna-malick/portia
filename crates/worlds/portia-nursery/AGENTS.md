@@ -75,6 +75,8 @@ SQL scenario sampling, calibration and shadow-database grading live in `src/proc
   - `oracle/grading/kripke/fiber/{projections,event_rows}.rs` checks scalar and interval projections and the actual scoped rows that prove existence. Counts need both empty and nonempty counterfactuals. For a count and Boolean pair, SQLite retains the original non-distinct COUNT operand and projects distinct count and decision values through the submitted SQL at counts zero, one and two. Both outputs must agree with the scoped events in each physical world. A displayed scope literal requires a public physical row carrying its bound fields together, as checked in `fiber/event_context.rs`. A co-returned certified frontier, including a direct physical column, must match its declared guard on each mutant and exhibit a changing, non-Boolean value. Additional computed fields without a verified role cannot supply a scalar shortcut. A negative dispatch result must establish the certified horizon.
 - `tests/`: SQL generation, consent, grading, channel, pointer and WSM plumbing integration suites.
 
+`prompts/operational/commission/` renders seven public colleague forms per reported family and beat in eight languages. The original wording and six domain-authored alternatives bind the same public business scope and requested action. The attendance-event and records-support forms remain distinct, as do reporting-only and mutation permissions. The renderer preserves an explicit shift handoff in every alternative.
+
 ---
 
 ## Key Invariants & Verification

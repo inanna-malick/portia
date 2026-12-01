@@ -39,6 +39,9 @@ macro_rules! say {
 }
 
 mod accounts;
+mod auxiliary;
+mod commission;
+pub use commission::operational_commission_variants;
 mod archived_audience;
 pub(crate) use archived_audience::archived_audience_claim;
 mod cohorts;
