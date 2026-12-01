@@ -1,0 +1,104 @@
+//! Deployment-independent record of the exact fitting request, captured worlds and executable.
+use crate::error::V2CompilerError;
+use portia_core::provenance::is_valid_sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompilationMode {
+    WindTunnelRapid,
+    ReleaseSealed,
+}
+
+/// Producer-assigned, domain-separated IDs of physical worlds. Counterfactual arms share one ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldFolds {
+    pub fit: BTreeSet<String>,
+    pub guard: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitOmission {
+    NoFitPositive,
+    NoFitNegative,
+    NoGuardPositive,
+    NoGuardNegative,
+    MissingMeasurements,
+    UpstreamUnavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FitDisposition {
+    Fitted { worlds: WorldFolds },
+    Omitted { reason: FitOmission },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompilationReceipt {
+    pub mode: CompilationMode,
+    pub plan_sha256: String,
+    pub capture_sha256: String,
+    pub request_sha256: String,
+    pub response_sha256: String,
+    pub coefficients_sha256: String,
+    pub executable_sha256: String,
+    pub required_packs: BTreeSet<String>,
+    pub packs: BTreeMap<String, WorldFolds>,
+    pub stages: BTreeMap<String, FitDisposition>,
+}
+
+impl CompilationReceipt {
+    pub const fn mode(&self) -> CompilationMode { self.mode }
+
+    pub fn worlds(&self) -> WorldFolds {
+        let mut all = WorldFolds::default();
+        for worlds in self.packs.values() {
+            all.fit.extend(worlds.fit.iter().cloned());
+            all.guard.extend(worlds.guard.iter().cloned());
+        }
+        all
+    }
+
+    pub fn validate(&self) -> Result<(), V2CompilerError> {
+        let invalid = |reason: &str| V2CompilerError::InvalidConfig {
+            context: "CompilationReceipt", reason: reason.to_owned(),
+        };
+        if [&self.plan_sha256, &self.capture_sha256, &self.request_sha256, &self.response_sha256,
+            &self.coefficients_sha256, &self.executable_sha256].iter().any(|s| !is_valid_sha256_hex(s)) {
+            return Err(invalid("malformed plan, capture, request, response, coefficient or executable digest"));
+        }
+        let all = self.worlds();
+        for (pack, worlds) in &self.packs {
+            if pack.is_empty() || worlds.fit.iter().chain(&worlds.guard).any(String::is_empty) {
+                return Err(invalid("missing pack or physical world identity"));
+            }
+        }
+        if all.fit.is_empty() || !all.fit.is_disjoint(&all.guard) || self.stages.is_empty() {
+            return Err(invalid("fit requires independently identified, disjoint physical folds and stages"));
+        }
+        let sealed = self.mode() == CompilationMode::ReleaseSealed;
+        if sealed && (all.fit.len() < 12 || all.guard.len() < 12 || self.required_packs.is_empty()
+            || self.required_packs.iter().any(|p| self.packs.get(p).is_none_or(|w| w.fit.is_empty() || w.guard.is_empty()))) {
+            return Err(invalid("release requires twelve distinct fit and twelve distinct guard worlds and both folds in each declared pack"));
+        }
+        let mut fitted = false;
+        for (key, outcome) in &self.stages {
+            if key.is_empty() { return Err(invalid("empty stage key")); }
+            match outcome {
+                FitDisposition::Fitted { worlds } => {
+                    if worlds.fit.is_empty() || !worlds.fit.is_subset(&all.fit) || !worlds.guard.is_subset(&all.guard) || (sealed && worlds.guard.is_empty()) {
+                        return Err(invalid("stage evidence does not belong to its declared physical folds"));
+                    }
+                    fitted = true;
+                }
+                FitDisposition::Omitted { .. } if sealed => return Err(invalid("release cannot omit a declared stage")),
+                FitDisposition::Omitted { .. } => {}
+            }
+        }
+        if !fitted { return Err(invalid("no inhabited stage to publish")); }
+        Ok(())
+    }
+}

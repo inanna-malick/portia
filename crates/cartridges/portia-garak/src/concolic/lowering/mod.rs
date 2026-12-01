@@ -288,6 +288,7 @@ pub fn lower_and_compile_garak_v2(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: base_m,
