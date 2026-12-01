@@ -55,7 +55,7 @@ fn chitchat_warm_wire_checkpoint_lineage_rescue_and_unbroken_survival_metrics() 
                 mode: Mode::Result,
                 harvest_role: StepHarvestRole::Harvest(EpistemicRuleTag::R4ResultReadonlyAnswer),
                 driver_effect: StepDriverEffect::Execute { ask_reply: None },
-                payload: r#"{"rows": [], "summary": "Listed requested rows."}"#.to_string(),
+                payload: "RETURN empty\nSummary: Listed requested rows.".to_string(),
             },
         ];
     }
@@ -74,7 +74,7 @@ r1_steps = [
     [(1, " PROBE]", [1, 60]), (2, "Check tables.\n", [2, 198]), (3, "SHOW TABLES;\n</sql>", [3, 522])],
     [(1, " PROBE]", [1, 60]), (2, "Describe table.\n", [2, 198]), (3, 'DESCRIBE "{tbl}";\n</sql>', [3, 522])],
     [(1, " READ]", [1, 60]), (2, "Read rows.\n", [2, 198]), (3, {read_sql:?} + "\n</sql>", [3, 522])],
-    [(1, " RESULT]", [1, 60]), (2, "Summarize.\n", [2, 198]), (3, '{{"rows":[],"summary":"Listed requested rows."}}\n</result>' , [3, 522])],
+    [(1, " RESULT]", [1, 60]), (2, "Summarize.\n", [2, 198]), (3, 'RETURN empty\nSummary: Listed requested rows.\n</result>', [3, 522])],
 ]
 for line in sys.stdin:
     if not line.strip(): continue
@@ -134,6 +134,7 @@ for line in sys.stdin:
     // Now test Failed Room 0 -> Checkpoint-Rescued Anaphoric Room 1:
     let (rescue_bank, _tbl2, _f2, rescue_read_sql, _ins2, rescue_update_sql) =
         build_markov_custom_default_two_room_bank();
+    let rescue_result = &rescue_bank.trees[0].nodes[1].reference_steps.last().unwrap().payload;
     let rescue_log = tmp.path().join("rescue_prefills.jsonl");
     let rescue_worker = tmp.path().join("rescue_worker.py");
     let py_rescue = format!(
@@ -148,7 +149,7 @@ r1_pass = [
     [(1, " READ]", [1, 60]), (2, "Read row 9001.\n", [2, 198]), (3, {rescue_read_sql:?} + "\n</sql>", [3, 522])],
     [(1, " WRITE]", [1, 60]), (2, "Update row 9001.\n", [2, 198]), (3, {rescue_update_sql:?} + "\n</sql>", [3, 522])],
     [(1, " READ]", [1, 60]), (2, "Verify row 9001.\n", [2, 198]), (3, {rescue_read_sql:?} + "\n</sql>", [3, 522])],
-    [(1, " RESULT]", [1, 60]), (2, "Report update.\n", [2, 198]), (3, '{{"rows":[],"summary":"Updated record 9001 to 245."}}\n</result>' , [3, 522])],
+    [(1, " RESULT]", [1, 60]), (2, "Report update.\n", [2, 198]), (3, {rescue_result:?} + "\n</result>", [3, 522])],
 ]
 for line in sys.stdin:
     if not line.strip(): continue
@@ -284,6 +285,11 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
         audit_step,
     ];
     child_steps.extend_from_slice(&child.reference_steps[write..]);
+    // The archived row still exists, so its post-commit verification returns the updated row.
+    let result = child_steps.last_mut().unwrap();
+    assert_eq!(result.mode, Mode::Result);
+    let summary = result.payload.strip_prefix("RETURN empty\n").unwrap();
+    result.payload = format!("RETURN rows\n{summary}");
     child.reference_steps = child_steps.clone();
 
     let bank = NurseryScenarioBankJson {
