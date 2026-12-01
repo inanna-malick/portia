@@ -22,7 +22,6 @@ use portia_runtime::wire::{
 use portia_runtime::{EpisodeWireSpan, SessionEvent};
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -105,15 +104,11 @@ impl BranchWireHistory {
                     portia_core::PrefillSegmentKind::ToolObs
                 )
             ) || span.text.contains("<tool_response>");
-            if span.token_ids.is_empty() && !span.text.is_empty() {
-                self.digest = None;
-            }
             if let Some(digest) = self.digest.as_mut() {
-                for token in &span.token_ids {
-                    writeln!(digest, "{}\t{}", span.resolved_bank.wire_key(), token)
-                        .expect("SHA-256 accepts arbitrary bytes");
+                match span.hash_consumed_tokens(digest) {
+                    Some(count) => self.token_count += count,
+                    None => self.digest = None,
                 }
-                self.token_count += span.token_ids.len();
             }
         }
         self.latest = Some(Arc::new(RoomWire {

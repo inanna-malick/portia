@@ -69,6 +69,22 @@ pub struct EpisodeWireSpan {
 }
 
 impl EpisodeWireSpan {
+    /// Extend a KV identity with the consumed (resolved bank, BPE token) sequence.
+    /// Private event IDs, captures, and physical span splits do not change that identity.
+    /// A nonempty span without token IDs cannot witness an exact model prefix.
+    pub fn hash_consumed_tokens(&self, digest: &mut sha2::Sha256) -> Option<usize> {
+        use std::io::Write;
+        if self.token_ids.is_empty() && !self.text.is_empty() {
+            return None;
+        }
+        for token in &self.token_ids {
+            writeln!(digest, "{}\t{}", self.resolved_bank.wire_key(), token)
+                .expect("SHA-256 accepts arbitrary bytes");
+        }
+        Some(self.token_ids.len())
+    }
+
+
     /// Normalize `self.text` into a [`NormalizedWireChunk`] using `self.inferred_mode`.
     #[must_use]
     pub fn to_wire_chunk(&self) -> NormalizedWireChunk {
