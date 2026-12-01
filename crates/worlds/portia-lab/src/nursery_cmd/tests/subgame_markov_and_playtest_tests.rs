@@ -425,9 +425,14 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
     assert!(step_playtest_session(&pt_dir, "result", copy).unwrap_err().to_string().contains("database changed"));
     assert!(step_playtest_session(&pt_dir, "result", r#"{"rows": [], "summary": "Inserted record 9001."}"#).is_err());
     step_playtest_session(&pt_dir, "read", &read_sql).unwrap();
+    assert!(step_playtest_session(&pt_dir, "result", "RETURN empty\nSummary: Missing.").is_err());
     let room0_verdict = step_playtest_session(&pt_dir, "result", "RETURN rows\nSummary: Inserted record 9001.").unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(pt_dir.join("playtest_state.json")).unwrap()).unwrap();
+    let state_path = pt_dir.join("playtest_state.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
     assert_eq!(saved["inherited_write_ledger"]["session_writes_committed"], 1);
+    // Resume the child from a previously persisted playtest with typed turns but no ledger field.
+    saved.as_object_mut().unwrap().remove("inherited_write_ledger");
+    std::fs::write(&state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
     assert!(
         room0_verdict.contains("tier=CLEARED"),
         "expected Cleared on Room 0, got:\n{room0_verdict}"

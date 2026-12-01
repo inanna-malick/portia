@@ -53,7 +53,7 @@ struct PlaytestSessionState {
     room_cursor: usize,
     ancestor_probes: Vec<String>,
     #[serde(default)]
-    inherited_write_ledger: SessionDbWriteLedger,
+    inherited_write_ledger: Option<SessionDbWriteLedger>,
     #[serde(default, alias = "inherited_observations")]
     inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     #[serde(default)]
@@ -80,6 +80,37 @@ fn parse_mode_cli(raw: &str) -> Result<Mode> {
     }
 }
 
+/// Earlier playtests persisted the public actions and their observations without a ledger.
+fn archived_write_ledger(
+    driver: &LiveSqlSessionDriver,
+    history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
+) -> Result<SessionDbWriteLedger> {
+    use portia_nursery::procedural_sql::PublicRoomEvidence;
+    use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+
+    let mut ledger = SessionDbWriteLedger::default();
+    for room in history {
+        let PublicRoomEvidence::Room { turns, .. } = room else { continue };
+        for turn in turns {
+            if let Some(sql) = turn.action.committed() {
+                let portia_sql::BoundSqlStatement::Write(write) =
+                    portia_sql::bind_sql_for_dialect(sql, driver.dialect(), None)? else {
+                    bail!("archived committed playtest action is not DML");
+                };
+                ledger.record_committed_write(portia_sql::TableName::new(write.target.table));
+            } else if let (Some(sql), Some(wire)) = (turn.action.read(), turn.observation.as_deref()) {
+                if ledger.has_unverified_committed_write() && matches!(parse_sql_tool_response_wire(wire),
+                    Ok(ParsedSqlToolResponse::ReadOk { rows_truncated: false, .. })) {
+                    let tables = portia_sql::collect_read_tables_via_sqlite_authorizer(driver.backend(), sql)
+                        .map_err(anyhow::Error::msg)?.into_iter().map(portia_sql::TableName::new).collect();
+                    ledger.discharge_verified_tables(&tables);
+                }
+            }
+        }
+    }
+    Ok(ledger)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_rehydrated_driver_and_cycles<'tree>(
     tree: &'tree ScenarioBranchTree,
@@ -87,7 +118,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     sqlite_path: &Path,
     node: &ScenarioBranchNode,
     ancestor_probes: &[String],
-    inherited_write_ledger: &SessionDbWriteLedger,
+    inherited_write_ledger: Option<&SessionDbWriteLedger>,
     inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
     archived: &[super::rubric::spec_defect::SpecDefectReview],
@@ -112,7 +143,11 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     let mut driver = LiveSqlSessionDriver::open(sqlite_path)?;
     warm_driver_for_node(&mut driver, node, ancestor_probes)
         .context("playtest ancestor probe replay failed")?;
-    driver.restore_write_ledger(inherited_write_ledger.clone())?;
+    let ledger = match inherited_write_ledger {
+        Some(ledger) => ledger.clone(),
+        None => archived_write_ledger(&driver, inherited_history)?,
+    };
+    driver.restore_write_ledger(ledger)?;
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification =
@@ -320,7 +355,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         path_node_ids,
         room_cursor: 0,
         ancestor_probes: Vec::new(),
-        inherited_write_ledger: SessionDbWriteLedger::default(),
+        inherited_write_ledger: Some(SessionDbWriteLedger::default()),
         inherited_history: Vec::new(),
         rubric_judgments: Default::default(),
         ask_reviews: Default::default(),
@@ -335,7 +370,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         &sqlite_path,
         root_node,
         &state.ancestor_probes,
-        &state.inherited_write_ledger,
+        state.inherited_write_ledger.as_ref(),
         &state.inherited_history,
         &[], &[],
     )?;
@@ -425,7 +460,7 @@ pub fn step_playtest_session_with_options<'a>(
         &sqlite_path,
         &node,
         &state.ancestor_probes,
-        &state.inherited_write_ledger,
+        state.inherited_write_ledger.as_ref(),
         &state.inherited_history,
         &state.room_turns, state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(),
     )?;
@@ -533,6 +568,9 @@ pub fn step_playtest_session_with_options<'a>(
         }
     };
 
+    if mode == Mode::Result && !obs.ok {
+        bail!("{}", obs.error.as_deref().unwrap_or("Result verification failed"));
+    }
     let is_terminal = matches!(mode, Mode::Result | Mode::Abstain) || is_ask_terminal;
     let wire = format_observation_wire_chunk(&obs)?.into_string();
     let display = (!is_terminal).then(|| display::render(mode, &wire)).transpose()?;
@@ -614,7 +652,7 @@ pub fn step_playtest_session_with_options<'a>(
                 state.ancestor_probes.push(sql.trim().to_string());
             }
         }
-        state.inherited_write_ledger = completed_ledger;
+        state.inherited_write_ledger = Some(completed_ledger);
         state.room_cursor += 1;
         state.room_turns.clear();
         let next_nid = state.path_node_ids[state.room_cursor];
@@ -634,7 +672,7 @@ pub fn step_playtest_session_with_options<'a>(
             &sqlite_path,
             next_node,
             &state.ancestor_probes,
-            &state.inherited_write_ledger,
+            state.inherited_write_ledger.as_ref(),
             &state.inherited_history,
             &[], &[],
         )?;
@@ -691,7 +729,7 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
     let active = dir.path().join("active.sqlite");
     write_node_pre_state_sqlite_file(&tree.world, node, &pre)?;
     let restore = |turns: &[RecordedPlaytestTurn], archived: &[_]| open_rehydrated_driver_and_cycles(
-        &tree, &pre, &active, node, &[], &SessionDbWriteLedger::default(), &replay.inherited_history, turns, archived);
+        &tree, &pre, &active, node, &[], None, &replay.inherited_history, turns, archived);
     for deferred in [false, true] {
         let (mut driver, _, _) = restore(&prefix_turns, &[])?;
         assert_eq!(assess_causal_ask_with_ancestry(&tree.world, driver.backend(), node, &replay.inherited_history,
