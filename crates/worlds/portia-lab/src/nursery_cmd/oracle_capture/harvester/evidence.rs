@@ -368,7 +368,6 @@ pub(in crate::nursery_cmd::oracle_capture) struct RejectedThinkingSite {
     trajectory_id: String,
     reference_step: usize,
     rule: EpistemicRuleTag,
-    worker_sha256: String,
 }
 
 impl std::fmt::Display for RejectedThinkingSite {
@@ -379,7 +378,7 @@ impl std::fmt::Display for RejectedThinkingSite {
 }
 
 impl TeacherDecision<'_> {
-    pub(super) fn rejected_thinking_site(self, rule: EpistemicRuleTag, worker_sha256: String) -> RejectedThinkingSite {
+    pub(super) fn rejected_thinking_site(self, rule: EpistemicRuleTag) -> RejectedThinkingSite {
         RejectedThinkingSite {
             tree_id: self.trajectory.tree_id.clone(),
             node_id: self.trajectory.node_id,
@@ -387,7 +386,6 @@ impl TeacherDecision<'_> {
             trajectory_id: self.trajectory.trajectory_id.clone(),
             reference_step: self.reference_step,
             rule,
-            worker_sha256,
         }
     }
 }

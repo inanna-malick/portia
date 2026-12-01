@@ -25,6 +25,7 @@ struct RejectedThinkingRecord<'a> {
     schema: &'static str,
     source_sha256: &'a str,
     source: &'a RawValue,
+    worker_sha256: &'a str,
     unit_index: usize,
     unit_sha256: &'a str,
     world: &'a CalibrationWorldFingerprint,
@@ -39,6 +40,7 @@ impl Checkpoints {
     pub(super) fn record_rejected_thinking(
         &self,
         index: usize,
+        worker_slot: usize,
         unit: &ProceduralHarvestWorkUnit,
         error: &anyhow::Error,
     ) -> Result<()> {
@@ -72,6 +74,7 @@ impl Checkpoints {
             schema: "portia.calibration.rejected_thinking.v1",
             source_sha256: &self.identity,
             source: &binding,
+            worker_sha256: self.worker_slots.get(&worker_slot).context("unknown capture worker slot")?,
             unit_index: index,
             unit_sha256: &self.units[index],
             world: &unit.fold,

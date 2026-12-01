@@ -458,10 +458,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                 portia_runtime::CalibrationError::RejectedThinking { .. }));
             let original = anyhow::Error::new(error);
             if let Some(teacher) = source.filter(|_| rejected) {
-                match super::checkpoint::worker_source(worker_ref) {
-                    Ok(worker) => original.context(teacher.rejected_thinking_site(rule, worker)),
-                    Err(e) => original.context(format!("identifying rejected thinking worker: {e:#}")),
-                }
+                original.context(teacher.rejected_thinking_site(rule))
             } else {
                 original
             }

@@ -119,9 +119,15 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
     };
     let output = tmp.path().join("capture.json");
     let parts = output.with_added_extension("parts");
+    let script = worker.join("procedural_oracle_mock_worker.py");
+    let original_script = fs::read(&script)?;
     let mut observations = std::collections::BTreeSet::new();
     for (piece, count) in [(b"x", 1), (b"x", 1), (b"y", 2)] {
         fs::write(worker.join("reject-thinking"), piece)?;
+        // The running process retains its loaded code. A disk rewrite before its response
+        // must not relabel an already opened checkpoint run or create a different receipt.
+        fs::write(&script, &original_script)?;
+        fs::write(worker.join("modify-worker-after-launch"), [])?;
         let cmd = cmd.clone();
         let err = run_oracle_capture_harvest_with_factory(&cfg, &output, move |_, _| {
             Ok(StdioQwenWorkerClient::spawn_shell(&cmd)?)
@@ -144,7 +150,7 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
             let original = fs::read(source.join("source.json"))?;
             assert_eq!(format!("{:x}", Sha256::digest(&original)), record["source_sha256"]);
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&original)?, record["source"]);
-            assert!(record["source"]["workers"].as_array().unwrap().contains(&record["cursor"]["worker_sha256"]));
+            assert!(record["source"]["workers"].as_array().unwrap().contains(&record["worker_sha256"]));
             assert_eq!(record["cursor"]["tree_id"], tree_id);
             assert_eq!(record["cursor"]["reference_step"], 0);
             assert_eq!(record["cursor"]["trajectory_id"].as_str().unwrap().len(), 64);

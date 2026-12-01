@@ -454,6 +454,9 @@ for raw_line in sys.stdin:
         router_bg_step, plan_step, lit_queue = 0, 0, []
         resp = {"status": "prefilled", "token_ids": []}
     elif op == "generate_raw_tokens" and (fixture_dir / "reject-thinking").is_file():
+        if (fixture_dir / "modify-worker-after-launch").exists():
+            with open(__file__, "a") as source:
+                source.write("# changed on disk after worker was measured\n")
         piece = (fixture_dir / "reject-thinking").read_bytes()
         tokens = [by_bytes[piece]] * (req["max_new_tokens"] + 1)
         kv_slots[active_slot] += piece * len(tokens)

@@ -291,7 +291,7 @@ where
         )?;
         let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
             &output, &setup, &cfg_snapshot, &capture_units,
-            workers.iter().map(|(_, worker)| worker))?);
+            workers.iter().map(|(slot, worker)| (*slot, worker)))?);
         let worker_checkpoints = Arc::clone(&checkpoints);
         let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
         let (aux_l, layer, hidden_dim, max_plan) = (
@@ -303,8 +303,8 @@ where
 
         let tokenizer = setup.tokenizer.harness.clone();
         let (shards, mut returned) =
-            run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
-                worker_checkpoints.run(idx, &unit, || execute_work_unit_into_shard(&tokenizer, worker, &unit, aux_l, layer, hidden_dim, max_plan))
+            run_with_prewarmed_workers(workers, indexed_units, move |worker, slot, (idx, unit)| {
+                worker_checkpoints.run(idx, slot, &unit, || execute_work_unit_into_shard(&tokenizer, worker, &unit, aux_l, layer, hidden_dim, max_plan))
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;

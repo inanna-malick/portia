@@ -252,10 +252,10 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     branch_nodes_harvested: usize,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
-    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, [&*worker])?;
+    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, [(0, &*worker)])?;
     let mut shards = Vec::with_capacity(units.len());
     for (index, unit) in units.iter().enumerate() {
-        shards.push(checkpoints.run(index, unit, || execute_work_unit_into_shard(
+        shards.push(checkpoints.run(index, 0, unit, || execute_work_unit_into_shard(
             &setup.tokenizer.harness, worker,
             unit,
             setup.aux_layer,
