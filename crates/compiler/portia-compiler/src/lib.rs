@@ -14,6 +14,8 @@
 //! - [`tensor_vm`]: Declarative Tensor-Register VM compiler (universal BPE chunk lexer, `Base-1000` fixed-point ALU, `BBH` symbolic stacks, and synchronous `IFEval` Mealy automata).
 
 #[cfg(test)]
+use crate::cartridge_compile as native_api;
+#[cfg(test)]
 #[path = "../tests/support/native_fixture.rs"]
 mod native_fixture;
 

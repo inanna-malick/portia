@@ -301,7 +301,7 @@ mod tests {
             .iter()
             .all(|audit| audit.executable_sha256 == executable_sha256));
         manifest.verify_compiled_circuit_integrity().unwrap();
-        let receipt = manifest.placement_profile.unwrap();
+        let receipt = manifest.placement_profile.as_ref().unwrap();
         let selected: Vec<_> = receipt
             .leaves
             .iter()

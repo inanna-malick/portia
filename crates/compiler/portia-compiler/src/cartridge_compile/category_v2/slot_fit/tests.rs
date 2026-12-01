@@ -1,5 +1,4 @@
 use crate::native_fixture::realize_fixture;
-use crate::cartridge_compile as native_api;
 use super::*;
 use crate::cartridge_compile::category_v2::{CategoryV2CompileInputSpec, PlanInput};
 use crate::ir::lowered_plan::{
