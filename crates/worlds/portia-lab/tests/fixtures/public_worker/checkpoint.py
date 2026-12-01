@@ -51,6 +51,12 @@ class SampleSpan:
         self.pending = None
         self.mask_chain = hashlib.sha256()
 
+    def matcher_error(self, index, token):
+        # Native diagnostics can include the entire multi-megabyte grammar. The
+        # receipt archive already contains it, and stdio retains only a stderr tail.
+        detail = (self.matcher.get_error() or "matcher rejected the token").splitlines()[0]
+        return ValueError(f"{self.phase} grammar {self.grammar_digest} at token {index} (ID {token}): {detail}")
+
     def sample(self, req):
         if self.pending is not None or not self.remaining or req["phase"] != self.phase:
             raise ValueError(f"out-of-order sample at {self.phase}")
@@ -59,15 +65,17 @@ class SampleSpan:
             raise ValueError(f"{self.phase}: token {token} outside live allowlist")
         if self.matcher is not None:
             mask = self.matcher.compute_bitmask()
-            if self.matcher.is_error() or not mask[token // 8] & (1 << (token % 8)):
-                index = len(self.ids) - len(self.remaining) - 1
+            index = len(self.ids) - len(self.remaining) - 1
+            if self.matcher.is_error():
+                raise self.matcher_error(index, token)
+            if not mask[token // 8] & (1 << (token % 8)):
                 raise ValueError(f"{self.phase} at token {index}, id {token}, "
                                  f"prefix {self.checkpoint.decode(self.ids[:index])!r}, "
                                  f"next {self.checkpoint.decode([token])!r}")
             self.mask_chain.update(struct.pack("<I", token))
             self.mask_chain.update(hashlib.sha256(mask).digest())
             if not self.matcher.consume_token(token) or self.matcher.is_error():
-                raise ValueError(self.matcher.get_error())
+                raise self.matcher_error(index, token)
             if not self.remaining and not self.matcher.is_accepting():
                 raise ValueError(f"incomplete {self.phase} closure: {self.text!r}")
         if token in self.checkpoint.tokenizer.all_special_ids:
