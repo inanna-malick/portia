@@ -796,6 +796,7 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
             _ph: RelayPhase,
             _a: Option<Vec<u32>>,
             _g: Option<GrammarCartridgeSpec>,
+            _sampling: Option<portia_runtime::ThinkingSampling>,
         ) -> RuntimeResult<SampledTokenOutcome> {
             unreachable!()
         }

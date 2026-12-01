@@ -278,6 +278,7 @@ impl PlacementProfileReceipt {
             let mut steps = Vec::with_capacity(a.sites.len());
             let (mut fit, mut guard) = (0., 0.);
             let mut seq = BTreeMap::new();
+            let mut sensors = BTreeMap::new();
             let mut upstream = BTreeMap::new();
             for ((leaf, &site), &id) in self.leaves.iter().zip(&a.sites).zip(&a.probes) {
                 let step = m
@@ -299,6 +300,13 @@ impl PlacementProfileReceipt {
                         if o.probe.rule != leaf.rule || o.probe.role != role || o.probe.site != site
                         {
                             return Err("placement observation belongs to a different leaf, site or physical role".into());
+                        }
+                        if let Some(anchor) = constraint.sensor_anchor {
+                            if sensors.insert(anchor, site).is_some_and(|old| old != site) {
+                                return Err(
+                                    "shared physical sensor resolved to different sites".into()
+                                );
+                            }
                         }
                         if let Some(pos) = constraint.consecutive() {
                             let start = step

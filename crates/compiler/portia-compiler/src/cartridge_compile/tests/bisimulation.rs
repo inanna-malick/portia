@@ -36,7 +36,7 @@ fn explicit_obligations_populate_orient_targets_and_contextual_anti_echo() {
 
     let mut named = BTreeMap::new();
     for (idx, m) in Mode::ALL.into_iter().enumerate() {
-        named.insert(m.qwen35_first_token_id().to_string(), unit_vec(d, 4 + idx));
+        named.insert(m.as_str().to_owned(), unit_vec(d, 4 + idx));
     }
     let geom = CompilerWeightGeometrySpec {
         rmsnorm_convention: Default::default(),

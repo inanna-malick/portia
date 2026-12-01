@@ -1,6 +1,7 @@
 //! Procedural `CalibrationTrain` counterfactual scenario-tree harvester driving
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
+mod outlier;
 pub(super) mod stance;
 
 use super::harvester::{
@@ -501,13 +502,14 @@ fn harvest_trajectory(
                 let warranted = teacher_has_evidence(tree, &driver, target, *rule, &step.payload, &inherited, &observed)?;
                 let bindings = (warranted && step.mode == Mode::Read)
                     .then(|| BoundSource::read(&driver, &step.payload)).transpose()?;
+                let outlier = if warranted { outlier::witness(&driver, target, *rule, &observed)? } else { None };
                 let turn = harvester
                     .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision {
                         trajectory: &trajectory, reference_step: step_index, warranted, legal_modes: &legal,
                         r6_resolution: if warranted && *rule == EpistemicRuleTag::R6AskAmbiguousCandidates {
                             Some(target.scenario.resolution)
                         } else { None },
-                        observations: &tool_receipts, bindings: bindings.as_ref(),
+                        outlier: outlier.as_ref(), observations: &tool_receipts, bindings: bindings.as_ref(),
                     }))
                     .with_context(|| {
                         format!(

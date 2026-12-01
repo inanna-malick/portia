@@ -118,7 +118,7 @@ pub const DEFAULT_MAX_TOKENS_PER_TURN: usize = 2048;
 #[derive(Debug, Clone)]
 pub struct EpisodeConfig {
     pub max_turns: usize,
-    pub max_tokens_per_turn: usize,
+    pub decode_policy: super::TurnDecodePolicy,
     pub base_ui_turn_index: usize,
     pub reset_policy: SessionResetPolicy,
     pub model_family: Option<portia_core::ModelFamily>,
@@ -131,7 +131,7 @@ impl Default for EpisodeConfig {
     fn default() -> Self {
         Self {
             max_turns: 8,
-            max_tokens_per_turn: DEFAULT_MAX_TOKENS_PER_TURN,
+            decode_policy: Default::default(),
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
             model_family: None,

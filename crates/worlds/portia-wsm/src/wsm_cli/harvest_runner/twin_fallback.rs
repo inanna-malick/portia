@@ -18,13 +18,11 @@ impl HarvestCapture<'_> {
         } = *self;
         let renderer = PrimaryCategoryRenderer;
         let lk = LayerIndex::new(inspect_layer);
-        let pre_key = format!("pre_divergence.{inspect_layer}");
-        let pe_key = format!("prompt_end.{inspect_layer}");
         let mut capture_side_pe = |side_prompt_text: &str,
                                    side_id: &str,
                                    sc_tag: &str,
                                    call_seed: u64|
-         -> Result<Option<Vec<f64>>> {
+         -> Result<Option<GateActivation>> {
             let side_formatted =
                 prompt_style.render_prompt(side_prompt_text, "")?;
             let cpu_ids = local_bpe
@@ -42,7 +40,7 @@ impl HarvestCapture<'_> {
                     reset_kv: true,
                     capture_layers: vec![inspect_layer],
                     capture_sites: Vec::new(),
-                    capture_residual: false,
+                    capture_residual: true,
                 };
                 match worker.query_stdio_worker_on_slot(Some("default"), &prefill_req)? {
                     WorkerResponse::Prefilled {
@@ -56,7 +54,7 @@ impl HarvestCapture<'_> {
                         );
                         let cap_pe = captured_layers
                             .get(&lk)
-                            .map(|st| st.pre_mlp.clone());
+                            .and_then(GateActivation::captured);
                         (token_ids, cap_pe)
                     }
                     other => bail!("unexpected Prefill response on twin {side_id}: {other:?}"),
@@ -79,7 +77,7 @@ impl HarvestCapture<'_> {
                     bank: CartridgeBank::Base,
                     kv_slot: None,
                     capture_layers: vec![inspect_layer],
-                    capture_residual: false,
+                    capture_residual: true,
                     record_post_eos_final_forward: false,
                     sidecar_safetensors_out: Some(side_sc_path.clone()),
                     emit_sidecar_blob: false,
@@ -110,8 +108,7 @@ impl HarvestCapture<'_> {
             )?;
             let from_sc = twin_mats
                 .as_ref()
-                .and_then(|m| m.get(&pe_key).or_else(|| m.get(&pre_key)))
-                .and_then(|rows| rows.first().cloned());
+                .and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, 0));
             if from_sc.is_some() {
                 return Ok(from_sc);
             }
@@ -124,7 +121,7 @@ impl HarvestCapture<'_> {
                             .get(&lk)
                             .or_else(|| c.lane_b_layers.get(&lk))
                     })
-                    .map(|st| st.pre_mlp.clone())
+                    .and_then(GateActivation::captured)
             }))
         };
 
@@ -178,13 +175,13 @@ impl HarvestCapture<'_> {
             )?;
             if let (Some(tp), Some(lp)) = (target_pe, lookalike_pe) {
                 let ok = if exact_bf16_zero {
-                    rows_bf16_separable(&tp, &lp)
+                    rows_bf16_separable(&tp.pre_mlp, &lp.pre_mlp)
                 } else {
-                    rows_l2_distinct(&tp, &lp)
+                    rows_l2_distinct(&tp.pre_mlp, &lp.pre_mlp)
                 };
                 if ok {
-                    rows.pos_rows.push(tp);
-                    rows.neg_rows.push(lp);
+                    rows.groups.entry(HarvestSupervisionMode::TargetLookalike).or_default()
+                        .push(tp, lp, &pair.root_id, HarvestFitWitness::LabelPermutation);
                 }
             }
         }

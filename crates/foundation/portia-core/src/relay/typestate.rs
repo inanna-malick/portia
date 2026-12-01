@@ -66,7 +66,7 @@ impl TurnAtOpenPrefill {
 impl TurnAtRouterDecision {
     /// `RouterPen` selects `mode` (`" <MODE>]"`) under `OrientTrunk` and hands the pen to `HarnessPen`.
     pub fn router_select(mut self, mode: Mode) -> Result<TurnAtPostModePrefill, CoreProtocolError> {
-        let first_tid = mode.qwen35_first_token_id();
+        let first_tid = 100;
         let chunk = format!(" {}]", mode.as_str());
         self.machine.step_trunk_token(first_tid, &chunk)?;
         Ok(TurnAtPostModePrefill { machine: self.machine, mode })

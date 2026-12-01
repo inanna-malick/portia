@@ -8,7 +8,7 @@ use crate::ir::regalloc::PendingWire;
 use crate::ir::{HostSpan, Organ, TriggerHandle};
 use portia_core::MountPolicy;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 #[derive(Clone)]
 struct BusStampRef {
@@ -48,7 +48,7 @@ pub(crate) fn validate_buses_and_inject_self_inhibition(
     labels_and_spans: &[(String, HostSpan)],
     kv_group_sizes_by_gqa: Option<&BTreeMap<usize, usize>>,
 ) -> Result<(), V2CompilerError> {
-    let mut buses: BTreeMap<NonZeroU64, GatheredBus> = BTreeMap::new();
+    let mut buses: BTreeMap<EpistemicBusId, GatheredBus> = BTreeMap::new();
 
     for (idx, w) in wires.iter().enumerate() {
         let (ref label, ref span) = labels_and_spans[idx];
@@ -97,7 +97,7 @@ pub(crate) fn validate_buses_and_inject_self_inhibition(
     // Channel collision check across distinct `EpistemicBus` IDs keyed by `(gqa_layer, kv_head, axis)`:
     // When `kv_group_sizes_by_gqa` is not yet provided (pre-model AST check), `grp = 1` still catches
     // exact query-head + axis collisions; `lowering` re-runs with exact `gqa.kv_group_size()`.
-    let mut channel_owners: BTreeMap<(usize, usize, EpistemicAxis), (NonZeroU64, String)> =
+    let mut channel_owners: BTreeMap<(usize, usize, EpistemicAxis), (EpistemicBusId, String)> =
         BTreeMap::new();
 
     for (&bus_id, gb) in &buses {
@@ -190,7 +190,7 @@ pub(crate) fn validate_buses_and_inject_self_inhibition(
     Ok(())
 }
 
-fn verify_same_bus_geometry(expected: &EpistemicBus, actual: &EpistemicBus) -> Result<(), V2CompilerError> {
+pub(in crate::ir) fn verify_same_bus_geometry(expected: &EpistemicBus, actual: &EpistemicBus) -> Result<(), V2CompilerError> {
     if expected.window() != actual.window()
         || expected.symbolic_copy_heads() != actual.symbolic_copy_heads()
     {
@@ -203,4 +203,106 @@ fn verify_same_bus_geometry(expected: &EpistemicBus, actual: &EpistemicBus) -> R
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Circuit, GqaWindow, Locus, NonEmptyHeads};
+    use crate::numerics::sod::ChordalAngleRad;
+    use portia_core::LayerIndex;
+
+    fn bus() -> EpistemicBus {
+        EpistemicBus::new(
+            GqaWindow::before_gqa(LayerIndex::new(3)).unwrap(),
+            NonEmptyHeads::try_new([0]).unwrap(),
+        )
+    }
+
+    fn pair(stamp: &EpistemicBus, read: &EpistemicBus) -> Circuit {
+        let angle = ChordalAngleRad::new(0.1);
+        stamp
+            .stamp(EpistemicAxis::Provenance, Locus::new(), angle)
+            .named("stamp")
+            .and(
+                read.read(EpistemicAxis::Provenance, Locus::new(), angle)
+                    .named("read"),
+            )
+    }
+
+    #[test]
+    fn independently_imported_buses_cannot_share_a_physical_channel() {
+        let original = bus();
+        let document = serde_json::to_vec(&pair(&original, &original)).unwrap();
+        let left: Circuit = serde_json::from_slice(&document).unwrap();
+        let right: Circuit = serde_json::from_slice(&document).unwrap();
+        assert_eq!(left.capture_plan().unwrap().epistemic_buses.len(), 1);
+        assert_eq!(right.capture_plan().unwrap().epistemic_buses.len(), 1);
+        assert_channel_collision(left, right);
+    }
+
+    fn assert_channel_collision(left: Circuit, right: Circuit) {
+        let combined = left.scoped("left").and(right.scoped("right"));
+        assert!(matches!(
+            combined.capture_plan(),
+            Err(V2CompilerError::EpistemicBusChannelCollision {
+                gqa_layer: 3,
+                kv_head: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn same_recipe_ordinal_in_distinct_scopes_does_not_merge_bus_ownership() {
+        use portia_arch::ir_id::IrScope;
+        use std::num::NonZeroU64;
+
+        let build = |scope| {
+            let bus = EpistemicBus::in_scope(
+                scope,
+                NonZeroU64::MIN,
+                GqaWindow::before_gqa(LayerIndex::new(3)).unwrap(),
+                NonEmptyHeads::try_new([0]).unwrap(),
+            );
+            pair(&bus, &bus)
+        };
+        assert_channel_collision(
+            build(IrScope::recipe("test/bus/left")),
+            build(IrScope::recipe("test/bus/right")),
+        );
+    }
+
+    #[test]
+    fn repeated_bus_definition_must_agree_on_geometry() {
+        let original = bus();
+        let moved = original.with_upstream(LayerIndex::new(1)).unwrap();
+        assert_eq!(original.id(), moved.id());
+        let fixed = pair(&original, &moved);
+        let band = crate::ir::StageBand::new(
+            portia_core::RecurrentLoopTopology::feed_forward(4),
+            portia_core::VisitStepIndex::new(0),
+            portia_core::VisitStepIndex::new(2),
+        )
+        .unwrap();
+        let guided = fixed
+            .map_wires(&mut |leaf| {
+                Ok::<_, std::convert::Infallible>(leaf.clone().with_placement(
+                    crate::ir::StagePlacement::ProfileGuided {
+                        role: crate::ir::OrganRole::Readability,
+                        constraint: band,
+                    },
+                ))
+            })
+            .unwrap();
+        for circuit in [fixed, guided] {
+            assert!(matches!(
+                circuit.capture_plan(),
+                Err(V2CompilerError::InvalidConfig {
+                    context: "EpistemicBus",
+                    ..
+                })
+            ));
+        }
+    }
 }

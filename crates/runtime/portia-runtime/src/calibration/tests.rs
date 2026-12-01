@@ -60,6 +60,7 @@ impl WorkerTransport for BudgetExhaustedPlanWorker {
         phase: RelayPhase,
         _allowed: Option<Vec<u32>>,
         _grammar: Option<GrammarCartridgeSpec>,
+        _sampling: Option<crate::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
         assert_eq!(phase, RelayPhase::PlanBody, "unexpected sample phase");
         let (tid, piece) = self.sampled_plan.pop_front().expect("queued plan token");
@@ -100,7 +101,7 @@ fn on_policy_plan_budget_exhaustion_consumes_token_newline_for_kv_replay_parity(
         0,
         &history,
         fixture_header(Mode::Probe),
-        CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 },
+        CalibrationPlanMode::OnPolicy { decode_policy: crate::TurnDecodePolicy::with_equal_limits(2) },
         ForcedPayloadSpec {
             body_tokens: vec![(700, "SHOW TABLES;".to_string())],
             close_tag_tokens: vec![(198, "\n".to_string()), (701, "</sql>".to_string())],
@@ -157,7 +158,7 @@ fn sentence_end_plan_capture_typed_history_prefill_parity_and_after_select_bound
         1,
         &history,
         fixture_header(Mode::Read),
-        CalibrationPlanMode::OnPolicy { max_plan_tokens: 8 },
+        CalibrationPlanMode::OnPolicy { decode_policy: crate::TurnDecodePolicy::with_equal_limits(8) },
         ForcedPayloadSpec {
             body_tokens: vec![
                 (700, "SELECT".into()),
@@ -339,6 +340,7 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
             phase: RelayPhase,
             _allowed: Option<Vec<u32>>,
             _grammar: Option<GrammarCartridgeSpec>,
+            _sampling: Option<crate::ThinkingSampling>,
         ) -> Result<SampledTokenOutcome> {
             let (exp_phase, tid, piece) = self.samples.pop_front().expect("queued sample");
             assert_eq!(phase, exp_phase);
@@ -379,7 +381,7 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
         0,
         &history,
         fixture_header(Mode::Read),
-        CalibrationPlanMode::OnPolicy { max_plan_tokens: 4 },
+        CalibrationPlanMode::OnPolicy { decode_policy: crate::TurnDecodePolicy::with_equal_limits(4) },
         ForcedPayloadSpec {
             body_tokens: vec![(701, "SELECT '".into()), (702, "".into()), (703, "🦑';".into())],
             close_tag_tokens: vec![(198, "\n".into()), (704, "</sql>".into())],
@@ -500,6 +502,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
             _phase: RelayPhase,
             _allowed: Option<Vec<u32>>,
             _grammar: Option<GrammarCartridgeSpec>,
+            _sampling: Option<crate::ThinkingSampling>,
         ) -> Result<SampledTokenOutcome> {
             unreachable!("teacher-forced test should not sample")
         }

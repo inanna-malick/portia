@@ -54,6 +54,9 @@ pub struct WsmHarvestRootRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsmHarvestMetadata {
+    /// The common fitter measures each allocated candidate with its exact predecessor mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_request: Option<portia_arch::wire::placement::PlacementMeasurementPlan>,
     pub total_roots: usize,
     pub lanes_per_root: usize,
     pub inspect_layer: usize,
@@ -67,8 +70,7 @@ pub struct WsmHarvestMetadata {
     pub divergent_pairs_count: usize,
     #[serde(default)]
     pub measured_capture_dtype: String,
-    #[serde(default)]
-    pub supervision_source: String,
+    pub supervision: Vec<super::harvest_runner::supervision::HarvestSupervision>,
     #[serde(default)]
     pub exact_bf16_zero: bool,
     #[serde(default)]

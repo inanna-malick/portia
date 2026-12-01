@@ -1,111 +1,248 @@
+#[cfg(test)]
+pub(super) mod tests;
+mod transport;
+use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
-use portia_arch::{model_identity::EffectiveTokenizer, wire::PinIntentSpec};
-use portia_tensor_vm::in_weight::RamHeadWeights;
-use safetensors_surgeon::{
-    read_checkpoint_tensor_f64, CheckpointPatchPlan, Qwen35AttentionPayload, Qwen35GeometryWitness,
-    Qwen35HybridWidenPlan, Qwen35LayerType,
+use portia_arch::{
+    model_identity::EffectiveTokenizer,
+    wire::{PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy},
 };
+use portia_tensor_vm::in_weight::{
+    ports::{LexicalCommands, LexicalReceiver},
+    RamHeadWeights,
+};
+use safetensors_surgeon::{
+    read_checkpoint_tensor_f64, resolve_checkpoint_tensor_shard, CheckpointPatchPlan,
+    Qwen35AttentionPayload, Qwen35GeometryWitness, Qwen35HybridWidenPlan, Qwen35LayerType,
+};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
+pub use transport::verify_installed_rail_producer;
 
-/// Verify both the source and the fully composed checkpoint: vocabulary patches and
-/// upstream native/dense edits can change a command even when its layout remains valid.
-pub(super) fn verify_signals(checkpoint: &Path, specs: &[PinIntentSpec]) -> Result<()> {
+fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
+    let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));
+    let (path, _, base, info) = resolve_checkpoint_tensor_shard(checkpoint, &names)?;
+    let mut stream = File::open(path)?;
+    stream.seek(SeekFrom::Start(
+        base.checked_add(info.data_offsets.0 as u64)
+            .context("tensor offset overflow")?,
+    ))?;
+    let mut sha = Sha256::new();
+    sha.update(format!("{:?}{:?}", info.dtype, info.shape));
+    let bytes = info.data_offsets.1 - info.data_offsets.0;
+    ensure!(
+        std::io::copy(&mut stream.take(bytes as u64), &mut sha)? == bytes as u64,
+        "truncated source for native clipboard"
+    );
+    Ok(sha.finalize().into())
+}
+
+pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpec]) -> Result<()> {
     if specs.is_empty() {
         return Ok(());
     }
-    let g = Qwen35GeometryWitness::read(checkpoint)?;
-    let tokenizer = EffectiveTokenizer::read(checkpoint)?;
-    let mut layers = BTreeMap::<usize, BTreeMap<usize, BTreeSet<u32>>>::new();
-    for s in specs {
-        s.validate(g.hidden_size())?;
-        let controls = layers.entry(s.layer.get()).or_default();
-        for p in s.ports() {
-            for (piece, &id) in &p.tokens {
-                ensure!(
-                    tokenizer.token_id(piece) == Some(id),
-                    "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
-                );
+    // A lexical first-layer reader is completely determined by these source
+    // tensors and the effective token table. Never re-fit to a changed stage.
+    let mut operands = std::collections::BTreeSet::from(["embed_tokens.weight".to_string()]);
+    for spec in specs {
+        for suffix in ["input_layernorm.weight", "linear_attn.norm.weight"] {
+            operands.insert(format!("layers.{}.{suffix}", spec.layer.get()));
+        }
+        if matches!(spec.rail_init, RailInitPolicy::CapturedToken0SwiGlu(_))
+            || matches!(&spec.rail_init, RailInitPolicy::FittedSemantic(f) if f.rail.is_some())
+        {
+            for writer in ["gate_proj", "up_proj", "down_proj"] {
+                operands.insert(format!("layers.0.mlp.{writer}.weight"));
             }
-            let triggers = p.tokens.values().copied().collect::<BTreeSet<_>>();
-            ensure!(
-                controls.get(&p.wire).is_none_or(|old| old == &triggers),
-                "PinIntent residual {} has inconsistent signals across clipboards",
-                p.wire
-            );
-            controls.insert(p.wire, triggers);
         }
     }
-    for (layer, controls) in layers {
-        portia_tensor_vm::in_weight::ports::verify_token_pulse_ports(
-            checkpoint,
-            &g,
-            layer,
-            tokenizer.effective_vocab_size(),
-            &controls,
-        )?;
+    for name in operands {
+        ensure!(
+            digest_tensor(source, &name)? == digest_tensor(staged, &name)?,
+            "staging changed the certified physical operand {name}"
+        );
     }
+    let expected = EffectiveTokenizer::read(source)?;
+    let actual = EffectiveTokenizer::read(staged)?;
+    ensure!(
+        expected == actual,
+        "staging changed native clipboard tokenizer"
+    );
     Ok(())
+}
+
+fn lexical(driver: &PulseDriver) -> Result<&std::collections::BTreeMap<String, u32>> {
+    driver
+        .token_rows()
+        .context("semantic pulse requires a fitted physical receiver")
 }
 
 pub(super) fn lower(
     checkpoint: &Path,
+    evidence_dir: &Path,
     specs: &[PinIntentSpec],
     plan: CheckpointPatchPlan,
-) -> Result<CheckpointPatchPlan> {
-    verify_signals(checkpoint, specs).context("verifying source PinIntent control signals")?;
+) -> Result<(CheckpointPatchPlan, Vec<ClipboardSlotPlacement>)> {
+    use std::collections::BTreeMap;
     let g = Qwen35GeometryWitness::read(checkpoint)?;
-    let eps = g.rms_norm_eps();
-    let mut layers = BTreeMap::<usize, Vec<_>>::new();
+    let tokenizer = EffectiveTokenizer::read(checkpoint)?;
+    let mut grouped = BTreeMap::<usize, Vec<_>>::new();
     for spec in specs {
         spec.validate(g.hidden_size())?;
-        let layer = spec.layer.get();
-        ensure!(
-            g.layer_type(layer) == Some(Qwen35LayerType::LinearAttention),
-            "PinIntent requires a DeltaNet layer, got {layer}"
-        );
-        layers
-            .entry(layer)
-            .or_default()
-            .extend(spec.slots.iter().map(|s| (spec.span_close.wire, s)));
     }
-    let heads = layers
+    for (_, (spec, slot)) in PinIntentSpec::slots_by_id(specs)? {
+        grouped
+            .entry(spec.layer.get())
+            .or_default()
+            .push((spec, slot));
+    }
+    let mut placements = Vec::new();
+    let heads = grouped
         .values()
         .map(Vec::len)
         .max()
-        .context("no PinIntent slots")?;
+        .context("no native checkpoint cards")?;
     let mut hybrid = Qwen35HybridWidenPlan::zero_widen_identity(heads, 0, 0, plan.output_strategy);
-    for (layer, slots) in layers {
-        let names = [
-            "model.layers",
-            "model.language_model.layers",
-            "model.llm.layers",
-        ]
-        .map(|p| format!("{p}.{layer}.linear_attn.norm.weight"));
-        let (shape, norm) = read_checkpoint_tensor_f64(checkpoint, &names)?;
+    for (layer, slots) in grouped {
+        let policy = &slots[0].0.rail_init;
+        ensure!(
+            slots.iter().all(|(s, _)| &s.rail_init == policy),
+            "inconsistent rail custody on shared receiver"
+        );
+        let receiver = match policy {
+            RailInitPolicy::DirectNative if layer == 0 => {
+                LexicalReceiver::open(checkpoint, &g, tokenizer.effective_vocab_size())?
+            }
+            RailInitPolicy::DirectNative | RailInitPolicy::Token0SwiGlu => anyhow::bail!(
+                "a downstream register requires consumer evidence after the bootstrapped rail"
+            ),
+            RailInitPolicy::FittedSemantic(f) => {
+                let installed =
+                    portia_arch::wire::deployment::InstalledSubstrate::read(checkpoint)?;
+                ensure!(
+                    installed.sha256 == f.installed_substrate_sha256,
+                    "semantic native source differs from fitted checkpoint"
+                );
+                ensure!(
+                    plan.edits().is_empty() && specs.iter().all(|s| s.layer.get() >= layer),
+                    "semantic receiver predates a concurrent upstream edit"
+                );
+                if let Some(w) = &f.rail {
+                    transport::receiver(
+                        checkpoint,
+                        evidence_dir,
+                        w,
+                        layer,
+                        &g,
+                        tokenizer.effective_vocab_size(),
+                    )?
+                } else {
+                    ensure!(layer == 0, "missing semantic rail producer");
+                    LexicalReceiver::open(checkpoint, &g, tokenizer.effective_vocab_size())?
+                }
+            }
+            RailInitPolicy::CapturedToken0SwiGlu(w) => {
+                // The archive must reflect every upstream edit, including other cards
+                // that write back to the residual. Mount/compose those first and
+                // collect this receiver against that actual precursor.
+                ensure!(
+                    plan.edits().is_empty() && specs.iter().all(|s| s.layer.get() >= layer),
+                    "physical consumer capture predates a concurrent upstream edit"
+                );
+                transport::receiver(
+                    checkpoint,
+                    evidence_dir,
+                    w,
+                    layer,
+                    &g,
+                    tokenizer.effective_vocab_size(),
+                )?
+            }
+        };
+        ensure!(
+            g.layer_type(layer) == Some(Qwen35LayerType::LinearAttention),
+            "native register requires a DeltaNet consumer at layer {layer}"
+        );
+        let controls = if let RailInitPolicy::FittedSemantic(f) = policy {
+            let mut cards = Vec::with_capacity(slots.len());
+            for (_, slot) in &slots {
+                let fit = &f.slots[&slot.id];
+                let [write, latch, read, rail] = &fit.controls;
+                receiver.verify_positive_rail(rail)?;
+                cards.push(portia_tensor_vm::in_weight::RegisterControls {
+                    write: write.clone(),
+                    latch: latch.clone(),
+                    read: read.clone(),
+                    rail: rail.clone(),
+                });
+            }
+            cards
+        } else {
+            let mut commands = Vec::new();
+            for (spec, slot) in &slots {
+                for driver in [&spec.span_close, &slot.latch, &slot.discharge, &slot.read] {
+                    for (piece, &id) in lexical(driver)? {
+                        ensure!(
+                            tokenizer.token_id(piece) == Some(id),
+                            "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
+                        );
+                    }
+                }
+                commands.push(LexicalCommands {
+                    latch: lexical(&slot.latch)?.values().copied().collect(),
+                    clear: lexical(&spec.span_close)?
+                        .values()
+                        .chain(lexical(&slot.discharge)?.values())
+                        .copied()
+                        .collect(),
+                    read: lexical(&slot.read)?.values().copied().collect(),
+                });
+            }
+            receiver.cards(&commands)?
+        };
+        let gain_names = ["model.", "model.language_model.", "model.llm."]
+            .map(|p| format!("{p}layers.{layer}.linear_attn.norm.weight"));
+        let (shape, gains) = read_checkpoint_tensor_f64(checkpoint, &gain_names)?;
         ensure!(
             shape == [g.linear_value_head_dim()],
-            "invalid shared DeltaNet RMSNorm on layer {layer}"
+            "invalid shared DeltaNet RMSNorm gain"
         );
+        let gains: Vec<_> = gains.into_iter().map(|x| x as f32).collect();
         let mut weights = RamHeadWeights::new(&g, heads)?;
-        for (head, (close, slot)) in slots.into_iter().enumerate() {
-            weights.pin_intent(
-                head,
-                slot.latch.wire,
-                slot.discharge.wire,
-                close,
-                slot.read.wire,
-                &slot.readout,
-                norm[0] as f32,
-                eps,
-            )?;
+        for (head, ((_, slot), card)) in slots.iter().zip(&controls).enumerate() {
+            let direction = match (&slot.readout, policy) {
+                (PinReadout::PhysicalVector { direction }, _) => direction,
+                (PinReadout::CapturedLocus { .. }, RailInitPolicy::FittedSemantic(f)) => {
+                    &f.slots[&slot.id].readout
+                }
+                (PinReadout::CapturedLocus { .. }, _) => {
+                    anyhow::bail!("captured readout locus has no fitted physical direction")
+                }
+            };
+            weights.pin_intent(head, card, direction, &gains)?;
+            let key_head = g
+                .linear_num_key_heads()
+                .checked_add(head)
+                .context("native key head overflow")?;
+            let group = g.linear_num_value_heads() / g.linear_num_key_heads();
+            placements.push(ClipboardSlotPlacement {
+                id: slot.id,
+                layer: portia_core::LayerIndex::new(layer),
+                key_head,
+                value_head: key_head
+                    .checked_mul(group)
+                    .context("native value head overflow")?,
+                address: 0,
+            });
         }
         hybrid.attention_payloads.insert(
             layer,
             Qwen35AttentionPayload::Delta(weights.into_payload()?),
         );
     }
-    Ok(hybrid.append_attention_to(checkpoint, plan)?)
+    Ok((hybrid.append_attention_to(checkpoint, plan)?, placements))
 }

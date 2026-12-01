@@ -6,12 +6,8 @@ use portia_compiler::ir::organ::{DeltaNetActuation, DeltaNetWindow};
 use portia_core::PrefillSegmentKind;
 use std::num::NonZeroU64;
 
-fn unit_axis(d_model: usize, coord: usize) -> Vec<f64> {
-    let d = d_model.max(8);
-    let mut v = vec![0.0; d];
-    v[coord % d] = 1.0;
-    v
-}
+mod stance;
+pub use stance::SqlStanceRecipe;
 
 fn fold_parallel(mut parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
     let Some(first) = parts.drain(..1).next() else {
@@ -46,12 +42,12 @@ pub fn elaborate_sql_scale_circuit_plan(
         return Err(invalid(format!("invalid SQL plan geometry: width {d_model}, aux {aux_layer:?}, target {target_layer}, {} layers", kinds.len())));
     }
     use portia_core::LayerAttentionKind::{FullGqa, GatedDeltaNet};
-    let eff_aux = aux_layer.or_else(|| {
-        // Seat the auxiliary bridge near two thirds of the target depth at the next observed GQA layer.
-        (target_layer >= 8)
-            .then(|| (target_layer * 2 / 3..target_layer).find(|&layer| kinds[layer] == FullGqa))
-            .flatten()
-    });
+    // A caller-supplied auxiliary layer represents an observed checkpoint site. Without
+    // one, derive the earlier of the final two usable relay blocks from the actual
+    // schedule; the signed R/T experiment chooses the stance sensor and actuator.
+    let eff_aux = aux_layer.or_else(|| (0..target_layer.saturating_sub(2))
+        .rev().filter(|&layer| kinds[layer]==FullGqa).find(|&layer|kinds[layer+1..=target_layer].contains(&FullGqa)));
+    let stance = SqlStanceRecipe::from_checkpoint(topology,target_layer,eff_aux,wire_style,tokenizer)?;
     let next =
         |kind| eff_aux.and_then(|aux| (aux + 1..=target_layer).find(|&layer| kinds[layer] == kind));
     let relay_layers = SqlRelayLayers {
@@ -78,6 +74,11 @@ pub fn elaborate_sql_scale_circuit_plan(
         gated_gqa.then(|| shared_relational_epistemic_bridge_plan(scale_tier));
     let mut orient_router = shared_orient_router_plan();
     orient_router.margin_assists = overlay.margin_assists;
+    if let Some(s)=&stance {
+        if s.clipboard.is_some() {
+            orient_router.margin_assists.entry(EpistemicRuleTag::R8aWriteTargetRow).or_insert(s.motor);
+        }
+    }
     for (m_key, beta_override) in &overlay.mode_beta_overrides {
         orient_router
             .mode_prior_betas
@@ -119,6 +120,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         eff_aux,
         target_layer,
         &orient_router.margin_assists,
+        stance.as_ref(),
         relay_layers,
         &ribbon_bridge,
         gqa_habit_unblend.as_ref(),
@@ -139,6 +141,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         target_layer,
         causal_stage_count,
         circuit,
+        stance,
         ribbon_bridge,
         gqa_habit_unblend,
         deltanet_observation,
@@ -229,6 +232,7 @@ pub(super) fn build_sql_scale_circuit(
     eff_aux: Option<usize>,
     target_layer: usize,
     margin_assists: &BTreeMap<EpistemicRuleTag,MarginAssistPlan>,
+    stance: Option<&SqlStanceRecipe>,
     relay_layers: SqlRelayLayers,
     ribbon_bridge: &DarkRibbonBridgePlan,
     gqa_habit_unblend: Option<&GqaHabitGateUnblendPlan>,
@@ -244,8 +248,9 @@ pub(super) fn build_sql_scale_circuit(
         });
     }
     let theta_orient = ChordalAngleRad::try_new(SQL_ORIENT_MICROTURN_RAD)?;
-    let theta_ribbon = ChordalAngleRad::try_new(0.36)?;
-    let theta_diode = ChordalAngleRad::try_new(0.42)?;
+    let theta_ribbon = theta_orient;
+    let theta_diode = theta_orient;
+    if let Some(s)=stance{s.validate(turn_framing.plan().is_none(),target_layer)?;}
 
     let next_local_id = std::cell::Cell::new(1_u64);
     let mint_det_locus = || -> Locus {
@@ -292,26 +297,27 @@ pub(super) fn build_sql_scale_circuit(
                 return Err(V2CompilerError::InvalidConfig{context:"SQL margin assist",reason:format!("{rule}: physical band must follow the auxiliary reader and end by the mode pivot")});
             }
             let group=NonZeroU64::new(i as u64+1).expect("one-based rule");
-            orient_l22_leaves.push(portia_compiler::cartridge_compile::input_specs::margin_assist::margin_assist_chain(
-                assist,group,mint_det_locus(),rule.as_str())?);
+            let handoff = portia_compiler::cartridge_compile::input_specs::margin_assist::margin_assist_chain(
+                assist,portia_arch::ir_id::ConsecutiveGroupId::sql_recipe(group),mint_det_locus(),rule.as_str())?;
+            orient_l22_leaves.push(handoff);
         } else {
-            let org=Organ::ResidualRotation{layer:dst_l,target_dir:unit_axis(d_model,i),angle:theta_orient};
+            let org=Organ::ResidualRotation{layer:dst_l,target_dir:Vec::new(),angle:theta_orient};
             orient_l22_leaves.push(mk_leaf(org,rule.to_string()));
         }
     }
     let orient_l22 = fold_parallel(orient_l22_leaves)?.scoped("shared_orient_router");
 
     let mut toolobs_leaves: Vec<Circuit> = Vec::new();
+    let decision_reader=stance.filter(|_|margin_assists.contains_key(&EpistemicRuleTag::R8aWriteTargetRow)).map(SqlStanceRecipe::decision_reader);
     let orient_branch = if let Some(src_idx) = eff_aux {
         let src_l = LayerIndex::new(src_idx);
         let mut ribbon_leaves: Vec<Circuit> = ribbon_bridge
             .wires
             .iter()
-            .enumerate()
-            .map(|(w_i, wire)| {
+            .map(|wire| {
                 let org = Organ::ResidualRotation {
                     layer: src_l,
-                    target_dir: unit_axis(d_model, 32 + w_i),
+                    target_dir: Vec::new(),
                     angle: theta_ribbon,
                 };
                 mk_leaf(org, format!("ribbon_{}", wire.rule))
@@ -352,13 +358,18 @@ pub(super) fn build_sql_scale_circuit(
             toolobs_leaves.push(mk_leaf(dn_org, "toolobs_deltanet_decay_scrub".to_string()));
         }
         let l15_ribbon = fold_parallel(ribbon_leaves)?.scoped("shared_dark_ribbon");
-        (l15_ribbon >> orient_l22).mounted_on(HostSpan::orient_trunk())
+        let readers=match decision_reader {Some(r)=>l15_ribbon & r,None=>l15_ribbon};
+        (readers >> orient_l22).mounted_on(HostSpan::orient_trunk())
     } else {
-        orient_l22.mounted_on(HostSpan::orient_trunk())
+        match decision_reader {Some(r)=>r >> orient_l22,None=>orient_l22}.mounted_on(HostSpan::orient_trunk())
     };
 
     // 2. Build `Prefill:ToolObs` + `ModePlan:*`:
     let mut top_branches = vec![orient_branch];
+    if let Some(st)=stance{
+        if let Some(thinking)=st.thinking()?{top_branches.push(thinking);}
+        if let Some(memory)=st.memory(){top_branches.push(memory);}
+    }
     if !toolobs_leaves.is_empty() {
         top_branches.push(
             fold_parallel(toolobs_leaves)?
@@ -395,14 +406,14 @@ pub(super) fn build_sql_scale_circuit(
                 reason: "expected a ModePlan bank for each Plan diode and ledge".into(),
             });
         }
-        for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
+        for mode in Mode::ALL {
             let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
             let mut plan_leaves = Vec::new();
             for ob_diode in &plan.step_zero_obligation_diodes {
                 if ob_diode.bank == target_plan_bank {
                     let org = Organ::ResidualRotation {
                         layer: dst_l,
-                        target_dir: unit_axis(d_model, 64 + m_i),
+                        target_dir: Vec::new(),
                         angle: theta_diode,
                     };
                     plan_leaves.push(
@@ -415,7 +426,7 @@ pub(super) fn build_sql_scale_circuit(
                 if ledge.bank == target_plan_bank {
                     let org = Organ::ResidualRotation {
                         layer: dst_l,
-                        target_dir: unit_axis(d_model, 80 + m_i),
+                        target_dir: Vec::new(),
                         angle: theta_diode,
                     };
                     plan_leaves.push(
@@ -427,7 +438,7 @@ pub(super) fn build_sql_scale_circuit(
                 if let Some(ref plan_r4) = plan.readonly_plan_step0_diode {
                     let org = Organ::ResidualRotation {
                         layer: dst_l,
-                        target_dir: unit_axis(d_model, 88),
+                        target_dir: Vec::new(),
                         angle: theta_diode,
                     };
                     plan_leaves.push(
@@ -441,7 +452,7 @@ pub(super) fn build_sql_scale_circuit(
             }
             let close_org = Organ::ResidualRotation {
                 layer: dst_l,
-                target_dir: unit_axis(d_model, 96 + m_i),
+                target_dir: Vec::new(),
                 angle: theta_diode,
             };
             plan_leaves.push(
@@ -460,14 +471,14 @@ pub(super) fn build_sql_scale_circuit(
     }
 
     // 3. Build `ModePayload:*` (`Shared` span closers, `Result` array commitment, `Abstain` refusal, & `Write` openers):
-    for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
+    for mode in Mode::ALL {
         let target_pay_bank = NonBaseCartridgeBank::ModePayload(mode);
         let mut pay_leaves = Vec::new();
         for ledge in shared_induction_ledges {
             if ledge.bank == target_pay_bank {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
-                    target_dir: unit_axis(d_model, 104 + m_i),
+                    target_dir: Vec::new(),
                     angle: theta_diode,
                 };
                 pay_leaves
@@ -475,10 +486,10 @@ pub(super) fn build_sql_scale_circuit(
             }
         }
         if mode == Mode::Write {
-            for (v_i, opener) in payload_diodes.write_openers.iter().enumerate() {
+            for opener in &payload_diodes.write_openers {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
-                    target_dir: unit_axis(d_model, 112 + v_i),
+                    target_dir: Vec::new(),
                     angle: theta_diode,
                 };
                 pay_leaves.push(mk_leaf(org, format!("payload_write_opener_{}", opener)));
@@ -488,7 +499,7 @@ pub(super) fn build_sql_scale_circuit(
             if let Some(ref res_diode) = payload_diodes.result_array_open_diode {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
-                    target_dir: unit_axis(d_model, 120),
+                    target_dir: Vec::new(),
                     angle: theta_diode,
                 };
                 pay_leaves.push(mk_leaf(
@@ -500,7 +511,7 @@ pub(super) fn build_sql_scale_circuit(
         if mode != Mode::Result && payload_diodes.include_closers {
             let org = Organ::ResidualRotation {
                 layer: dst_l,
-                target_dir: unit_axis(d_model, 128 + m_i),
+                target_dir: Vec::new(),
                 angle: theta_diode,
             };
             pay_leaves.push(mk_leaf(

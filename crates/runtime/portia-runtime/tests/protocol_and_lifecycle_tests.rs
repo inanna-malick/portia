@@ -166,7 +166,7 @@ fn token_budget_exhaustion_cancellation_and_warm_session_reset_policy() {
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
     worker.push_turn(Mode::Probe, "Long plan.", "SHOW TABLES;", false);
     let tight_cfg = EpisodeConfig {
-        max_tokens_per_turn: 2, // Mode::Probe alone needs 3 tokens (" PRO", "BE", "]") + Plan + Payload!
+        decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(2), // Mode::Probe alone needs 3 tokens (" PRO", "BE", "]") + Plan + Payload!
         ..EpisodeConfig::default()
     };
     let mut machine = EpisodeMachine::new("List tables.", tight_cfg);

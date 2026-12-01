@@ -1,0 +1,314 @@
+//! Gate labels and steering directions belong to the evidence that produced them.
+use super::super::harvest_support::QuantitativeBoundaryReceipt;
+use super::*;
+use portia_core::domain::epistemic::CognitiveHabit;
+use portia_worlds_extra::category::reduction::quantitative::QuantitativeTwinFamily;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarvestSupervisionMode {
+    StochasticRescue,
+    EquationStyle,
+    TargetLookalike,
+    MagnitudeFlinch,
+    SignedIntermediate,
+    ClauseOrder,
+    IsolateDistractor,
+    UnitScale,
+}
+
+impl HarvestSupervisionMode {
+    pub fn obligation(self) -> &'static str {
+        match self {
+            Self::StochasticRescue => "stochastic_rescue",
+            Self::EquationStyle => "equation_style",
+            Self::TargetLookalike => "target_lookalike",
+            Self::MagnitudeFlinch => "trust_verified_magnitude",
+            Self::SignedIntermediate => "trust_verified_signed_intermediate",
+            Self::ClauseOrder => "clause_order",
+            Self::IsolateDistractor => "isolate_distractors",
+            Self::UnitScale => "unit_scale",
+        }
+    }
+
+    fn pack(self) -> &'static str {
+        match self {
+            Self::MagnitudeFlinch | Self::SignedIntermediate => "trust_verified_outliers",
+            Self::StochasticRescue | Self::TargetLookalike => "category_rescue",
+            _ => self.obligation(),
+        }
+    }
+
+    fn correction_towards_gate_on(self) -> bool {
+        matches!(self, Self::EquationStyle | Self::TargetLookalike)
+    }
+
+    fn habit(self) -> Option<CognitiveHabit> {
+        match self {
+            Self::MagnitudeFlinch | Self::SignedIntermediate => {
+                Some(CognitiveHabit::TrustVerifiedOutliers)
+            }
+            Self::IsolateDistractor => Some(CognitiveHabit::IsolateDistractors),
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_boundary(edge: &QuantitativeBoundaryReceipt) -> Self {
+        match edge.flipped_axis {
+            QuantitativeTwinFamily::MagnitudeFlinch => Self::MagnitudeFlinch,
+            QuantitativeTwinFamily::ClauseOrderAndSign
+                if edge.fail.evidence.witness.first_balance < 0
+                    && edge.pass.evidence.witness.first_balance >= 0 =>
+            {
+                Self::SignedIntermediate
+            }
+            QuantitativeTwinFamily::ClauseOrderAndSign => Self::ClauseOrder,
+            QuantitativeTwinFamily::RelevantDistractor => Self::IsolateDistractor,
+            QuantitativeTwinFamily::UnitScale => Self::UnitScale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HarvestFitWitness {
+    Sibling { pair_id: String },
+    Quantitative { boundary_row: usize },
+    LabelPermutation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestFitRow {
+    pub root: LatentRootId,
+    pub witness: HarvestFitWitness,
+}
+
+/// Index i addresses row i of both obligation-scoped safetensors matrices. Repeated
+/// stochastic continuations of the same root remain a single independent world.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestSupervision {
+    pub mode: HarvestSupervisionMode,
+    pub habit: Option<CognitiveHabit>,
+    pub obligation_id: String,
+    pub rows: Vec<HarvestFitRow>,
+}
+
+/// Features entering the gate and the unnormalized residual at that exact cursor.
+#[derive(Clone, Debug)]
+pub(super) struct GateActivation {
+    pub pre_mlp: Vec<f64>,
+    pub residual: Vec<f64>,
+}
+impl GateActivation {
+    pub fn captured(state: &portia_core::CapturedLayerState) -> Option<Self> {
+        Some(Self { pre_mlp: state.pre_mlp.clone(), residual: state.residual.clone()? })
+    }
+    pub fn read(mats: &portia_compiler::ir::lowered_plan::SidecarRowMatrices, prefix: &str, layer: usize, row: usize) -> Option<Self> {
+        Some(Self {
+            pre_mlp: mats.get(&format!("{prefix}.{layer}"))?.get(row)?.clone(),
+            residual: mats.get(&format!("{prefix}_residual.{layer}"))?.get(row)?.clone(),
+        })
+    }
+}
+#[derive(Default)]
+pub(super) struct GateRows {
+    pub on: Vec<Vec<f64>>,
+    pub off: Vec<Vec<f64>>,
+    pub on_residuals: Vec<Vec<f64>>,
+    pub off_residuals: Vec<Vec<f64>>,
+    pub provenance: Vec<HarvestFitRow>,
+}
+
+impl GateRows {
+    pub fn push(
+        &mut self,
+        on: GateActivation,
+        off: GateActivation,
+        root: &LatentRootId,
+        witness: HarvestFitWitness,
+    ) {
+        self.on.push(on.pre_mlp);
+        self.off.push(off.pre_mlp);
+        self.on_residuals.push(on.residual);
+        self.off_residuals.push(off.residual);
+        self.provenance.push(HarvestFitRow {
+            root: root.clone(),
+            witness,
+        });
+    }
+
+    pub fn readout(&self, mode: HarvestSupervisionMode, d: usize) -> Result<Vec<f64>> {
+        ensure!(
+            !self.on.is_empty()
+                && self.on.len() == self.off.len()
+                && self.on.len() == self.provenance.len()
+                && self.on_residuals.len() == self.on.len() && self.off_residuals.len() == self.off.len(),
+            "empty or unpaired supervision for {}",
+            mode.obligation()
+        );
+        let mut direction = vec![0.0; d];
+        let sign = if mode.correction_towards_gate_on() {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut samples_per_root = BTreeMap::new();
+        for row in &self.provenance {
+            *samples_per_root.entry(&row.root).or_insert(0usize) += 1;
+        }
+        ensure!(self.on.iter().chain(&self.off).all(|x| x.len() == d && x.iter().all(|v| v.is_finite())), "invalid gate features for {}", mode.obligation());
+        for ((on, off), row) in self.on_residuals.iter().zip(&self.off_residuals).zip(&self.provenance) {
+            let weight = sign / samples_per_root[&row.root] as f64;
+            ensure!(
+                on.len() == d && off.len() == d,
+                "wrong activation width in {}",
+                mode.obligation()
+            );
+            for (result, (p, n)) in direction.iter_mut().zip(on.iter().zip(off)) {
+                *result += weight * (p - n);
+            }
+        }
+        let norm = direction.iter().map(|x| x * x).sum::<f64>().sqrt();
+        ensure!(
+            norm.is_finite() && norm > 1e-12,
+            "degenerate readout in {}",
+            mode.obligation()
+        );
+        for x in &mut direction {
+            *x /= norm;
+        }
+        Ok(direction)
+    }
+
+    pub fn receipt(self, mode: HarvestSupervisionMode) -> HarvestSupervision {
+        HarvestSupervision {
+            mode,
+            habit: mode.habit(),
+            obligation_id: mode.obligation().into(),
+            rows: self.provenance,
+        }
+    }
+}
+
+pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
+    use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, EvidenceFold, EvidenceRole, EvidenceRow};
+    let stages = groups.iter().map(|(&mode, group)| {
+        let pack = mode.pack();
+        let rows = group.provenance.iter().enumerate().flat_map(|(row, provenance)| {
+            let r = &provenance.root;
+            let world_id = format!("{}/{}/{}/{}", r.partition, r.domain, r.root_seed, r.root_index);
+            [EvidenceRole::Positive, EvidenceRole::Negative].map(|role| EvidenceRow {
+                world_id: world_id.clone(), pack: pack.into(), fold: EvidenceFold::Fit, role, row,
+            })
+        }).collect();
+        (mode.obligation().into(), rows)
+    }).collect();
+    FitEvidence { stages, ..Default::default() }
+}
+
+/// A one-site category diagnostic or the consecutive actuators of a quantitative assist.
+/// The first host is the layer that actually supplied the first-step rows.
+#[derive(Clone, Copy)]
+pub(super) struct HarvestHosts {
+    pub inspect: usize,
+    pub sequence: Option<(portia_compiler::ir::StageBand, u8)>,
+}
+pub(super) const MOTOR_ANGLE: f64 = 4.0_f64.to_radians();
+
+impl HarvestHosts {
+    pub fn new(source: WsmWorldSource, layers: usize, inspect: usize, turns: Option<u8>) -> Result<Self> {
+        use portia_core::{RecurrentLoopTopology, VisitStepIndex};
+        use portia_compiler::ir::StageBand;
+        ensure!(inspect < layers, "inspect layer {inspect} exceeds {layers}-layer checkpoint");
+        let count = turns.or((source == WsmWorldSource::Quantitative).then_some(2));
+        let sequence = count.map(|n| -> Result<_> {
+            ensure!((2..=4).contains(&n), "WSM motor sequence requires 2..=4 turns");
+            let last = inspect.checked_add(usize::from(n) - 1).context("motor band overflow")?;
+            let t = RecurrentLoopTopology::feed_forward(layers);
+            let band = StageBand::new(t, VisitStepIndex::new(inspect), VisitStepIndex::new(last))
+                .map_err(anyhow::Error::msg)?;
+            Ok((band, n))
+        }).transpose()?;
+        Ok(Self { inspect, sequence })
+    }
+}
+
+pub(super) fn fit_program(source: WsmWorldSource, equation: bool) -> portia_compiler::cartridge_compile::gpu_fit::FitProgram {
+    use HarvestSupervisionMode::*;
+    let mut modes = vec![StochasticRescue];
+    if source == WsmWorldSource::Quantitative {
+        modes.extend([MagnitudeFlinch, SignedIntermediate, ClauseOrder, IsolateDistractor, UnitScale]);
+    }
+    if equation { modes.push(EquationStyle); }
+    portia_compiler::cartridge_compile::gpu_fit::FitProgram {
+        required_packs: modes.into_iter().map(|mode| mode.pack().to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn declare_subcones(
+    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
+    hosts: HarvestHosts,
+    d: usize,
+    exact_bf16_zero: bool,
+    protect_stems: bool,
+) -> Result<(
+    portia_compiler::ir::Circuit,
+    Vec<CategorySlotObligationSpec>,
+)> {
+    use portia_compiler::cartridge_compile::category_v2::GateRowSource;
+    use portia_compiler::ir::{Circuit, HostSpan, Locus, Organ};
+    use portia_compiler::numerics::sod::ChordalAngleRad;
+    let mut leaves = Vec::with_capacity(groups.len());
+    let mut slot_obligations = Vec::with_capacity(groups.len());
+    for (&mode, group) in groups {
+        let name = mode.obligation();
+        let direction = group.readout(mode, d)?;
+        let angle = ChordalAngleRad::try_new(MOTOR_ANGLE)?;
+        let group_id = std::num::NonZeroU64::new(1 + leaves.len() as u64).unwrap();
+        let locus = Locus::deterministic_wire(group_id);
+        let count = hosts.sequence.map_or(1, |(_, n)| n);
+        let mut turns = Vec::with_capacity(usize::from(count));
+        for offset in 0..count {
+            let stage_name = if offset == 0 { name.into() } else { format!("{name}_turn_{}", offset + 1) };
+            let mut wire = portia_compiler::ir::WireLeaf::new(locus.into(), Organ::ResidualRotation {
+                layer: LayerIndex::new(hosts.inspect + usize::from(offset)),
+                target_dir: direction.clone(),
+                angle,
+            }).with_name(stage_name);
+            if let Some((band, length)) = hosts.sequence {
+                let constraint = band.in_sequence(portia_arch::wire::placement::ConsecutiveStep {
+                    group: group_id, offset, length,
+                }).map_err(anyhow::Error::msg)?;
+                wire = wire.with_placement(portia_compiler::ir::StagePlacement::ProfileGuided {
+                    role: portia_compiler::ir::OrganRole::ActuatorTransmission, constraint,
+                });
+            }
+            turns.push(Circuit::wire(wire));
+        }
+        leaves.push(turns.into_iter().reduce(Circuit::then).context("empty motor sequence")?);
+        let sibling_pair_ids = group
+            .provenance
+            .iter()
+            .filter_map(|row| match &row.witness {
+                HarvestFitWitness::Sibling { pair_id } => Some(pair_id.clone()),
+                _ => None,
+            })
+            .collect();
+        slot_obligations.push(CategorySlotObligationSpec {
+            obligation_id: name.into(),
+            layer_idx: hosts.inspect,
+            mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
+            stratum: Some(name.into()),
+            gate_rows: GateRowSource::ScopedSidecar { sibling_pair_ids },
+            target_readout_vector: direction,
+            write_scale: angle.radians(),
+            require_exact_bf16_zero: Some(exact_bf16_zero),
+            protect_stock_pass_stems: Some(protect_stems),
+            ..Default::default()
+        });
+    }
+    let circuit = Circuit::try_all(leaves)?.mounted_on(HostSpan::permanent_static());
+    Ok((circuit, slot_obligations))
+}

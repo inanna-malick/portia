@@ -123,7 +123,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         let (completed, relay_spans) = match drive_single_relay_turn_with_style(
             worker,
             ui_turn_idx,
-            self.config.max_tokens_per_turn,
+            self.config.decode_policy,
             wire_style,
             &grammar,
             &self.config.capture,

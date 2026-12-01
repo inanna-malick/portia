@@ -304,7 +304,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
         if idx == 0 {
             v[5] = 3.0;
         }
-        named_token_unembeddings.insert(mode.qwen35_first_token_id().to_string(), v);
+        named_token_unembeddings.insert(mode.as_str().to_owned(), v);
     }
 
     let mk_ob = |id: &str,
