@@ -83,6 +83,7 @@ struct Run<'a> {
     installed: &'a Path,
     work: &'a Path,
     layout: &'a OnlineLayout,
+    original_stages: Vec<CaptureStageSpec>,
     stages: Vec<CaptureStageSpec>,
     substrate: String,
 }
@@ -93,38 +94,15 @@ struct Captured {
 }
 
 impl Run<'_> {
-    fn forward(
+    fn invoke(
         &self,
-        stage: &CaptureStageSpec,
-        pass: StagePass,
-        groups: &BTreeSet<usize>,
-        manifest: Option<&WireCartridgeManifestJson>,
+        request: &mut StageForwardRequest<'_>,
+        directory: &Path,
         completed: &[FittedGroup],
-    ) -> Result<Captured> {
-        let name = match pass {
-            StagePass::Predecessors => "predecessors",
-            StagePass::Deployed => "deployed",
-        };
-        let directory = self
-            .work
-            .join(format!("stage-{}-{name}", stage.stage_index));
-        std::fs::create_dir(&directory)?;
-        let mut request = StageForwardRequest::new(
-            &self.layout.plan_sha256,
-            &self.layout.checkpoint,
-            &self.substrate,
-            &self.layout.allocation,
-            stage,
-            &self.stages[stage.stage_index],
-            pass,
-            groups,
-            manifest,
-            &self.layout.evidence,
-            self.layout.bank_routing.as_ref(),
-        )?;
+    ) -> Result<(StageForwardResponse, String)> {
         let _native_tmp;
-        if let Some(projected) = manifest.filter(|m| !m.pin_intents.is_empty()) {
-            _native_tmp = tempfile::tempdir_in(&directory)?;
+        if let Some(projected) = request.manifest.filter(|m| !m.pin_intents.is_empty()) {
+            _native_tmp = tempfile::tempdir_in(directory)?;
             let sources = completed.iter().map(|(p, c)| (p, c)).collect::<Vec<_>>();
             let path = portia_compiler::cartridge_compile::gpu_fit::materialize_pin_precursor(
                 projected,
@@ -141,7 +119,7 @@ impl Run<'_> {
         }
         let req = directory.join("request.json");
         let rsp = directory.join("response.json");
-        write_json(&req, &request)?;
+        write_json(&req, request)?;
         let digest = format!("{:x}", Sha256::digest(std::fs::read(&req)?));
         let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
         let mut cmd = Command::new(python);
@@ -166,6 +144,39 @@ impl Run<'_> {
             req.display()
         );
         let response: StageForwardResponse = serde_json::from_slice(&std::fs::read(rsp)?)?;
+        Ok((response, digest))
+    }
+
+    fn forward(
+        &self,
+        stage: &CaptureStageSpec,
+        pass: StagePass,
+        groups: &BTreeSet<usize>,
+        manifest: Option<&WireCartridgeManifestJson>,
+        completed: &[FittedGroup],
+    ) -> Result<Captured> {
+        let name = match pass {
+            StagePass::Predecessors => "predecessors",
+            StagePass::Deployed => "deployed",
+        };
+        let directory = self
+            .work
+            .join(format!("stage-{}-{name}", stage.stage_index));
+        std::fs::create_dir(&directory)?;
+        let mut request = StageForwardRequest::new(
+            &self.layout.plan_sha256,
+            &self.layout.checkpoint,
+            &self.substrate,
+            &self.layout.allocation,
+            stage,
+            &self.original_stages[stage.stage_index],
+            pass,
+            groups,
+            manifest,
+            &self.layout.evidence,
+            self.layout.bank_routing.as_ref(),
+        )?;
+        let (response, digest) = self.invoke(&mut request, &directory, completed)?;
         let (registry, replay) = request.accept(
             response,
             &digest,
@@ -277,22 +288,40 @@ pub(super) fn run(
         "installed checkpoint differs from capture"
     );
     let work = workdir.canonicalize()?;
+    let missing = layout.evidence.uninhabited_groups(
+        &layout.program,
+        &layout.circuit,
+        &layout.allocation,
+        mode,
+    )?;
+    ensure!(
+        mode == CompilationMode::WindTunnelRapid || missing.is_empty(),
+        "release has uninhabited physical groups: {missing:?}"
+    );
+    let retained: BTreeSet<_> = (0..layout.allocation.coalesced_groups.len())
+        .filter(|g| !missing.contains_key(g))
+        .collect();
+    let selection = (!missing.is_empty()).then_some(retained.clone());
     let run = Run {
         input,
         category,
         args,
         installed: &installed,
         work: &work,
-        stages: layout.circuit.capture_plan()?.stages,
+        original_stages: layout.circuit.capture_plan()?.stages,
+        stages: layout
+            .circuit
+            .capture_plan_for_groups(selection.as_ref())?
+            .stages,
         substrate,
         layout: &layout,
     };
     ensure!(
         !run.stages.is_empty(),
-        "physical capture plan has no receivers"
+        "no inhabited physical receiver groups: {missing:?}"
     );
     let mut archive = StageEvidenceArchive {
-        retained_groups: None,
+        retained_groups: selection,
         plan_sha256: layout.plan_sha256.clone(),
         checkpoint_config_sha256: layout
             .checkpoint
@@ -360,8 +389,12 @@ pub(super) fn run(
         append_candidate(&mut candidate, subset)?;
         completed.push((prepared, realized));
     }
-    for (stage, reference) in run.stages.iter().zip(&references) {
-        let groups = reference.visible_groups(stage, &layout.allocation);
+    for (ordinal, (stage, reference)) in run.stages.iter().zip(&references).enumerate() {
+        let groups = reference
+            .visible_groups(stage, &layout.allocation)
+            .intersection(&retained)
+            .copied()
+            .collect();
         if groups != stage.predecessor_groups {
             let projected = project_stage_manifest(&candidate, &layout.allocation, &groups)?;
             let measured = run.forward(
@@ -371,7 +404,7 @@ pub(super) fn run(
                 projected.as_ref(),
                 &completed,
             )?;
-            archive.stages[stage.stage_index].deployed = Some(ArchivedStagePass::record(
+            archive.stages[ordinal].deployed = Some(ArchivedStagePass::record(
                 stage,
                 &layout.allocation,
                 &measured.registry,

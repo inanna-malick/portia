@@ -78,7 +78,7 @@ pub(super) fn slot_entry(
             && down.iter().all(|r| r.len() == down[0].len()),
         "physical fit row shape differs from allocation"
     );
-    let entry = WireSlotEntryJson {
+    let mut entry = WireSlotEntryJson {
         slot_lo: base.checked_add(lo).context("slot overflow")?,
         slot_hi: base.checked_add(hi).context("slot overflow")?,
         w_gate: gate,
@@ -91,6 +91,11 @@ pub(super) fn slot_entry(
         post_conv_calibrated: false,
         pass_scale: [1.; 3],
     };
+    // The deployed register is BF16. Its signature, stage replay and audits must
+    // all address exactly the coefficients that a stock prefill can install.
+    for coefficient in entry.w_gate.iter_mut().chain(&mut entry.w_up).chain(&mut entry.w_down).flatten() {
+        *coefficient = half::bf16::from_f32(*coefficient).to_f32();
+    }
     entry.verify_dimensions(down[0].len())?;
     Ok(entry)
 }
