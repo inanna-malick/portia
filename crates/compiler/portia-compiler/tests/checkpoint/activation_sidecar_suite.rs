@@ -159,16 +159,13 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     // (`serde_json` without `float_roundtrip` can shift non-dyadic base-10 literals by 1 ULP on text parse).
     let parsed_inline_spec: CompileCartridgeInputSpec = serde_json::from_str(&raw_inline_json).unwrap();
 
-    let (manifest_inline, prov_inline) = CompileCartridgeInputSpec::read(&inline_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &inline_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("inline SQL capture should compile cleanly");
+    let (manifest_inline, prov_inline) = realize_native_leaves(
+        &inline_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("inline SQL capture should compile cleanly");
 
     let sidecar_rel = "sub/cap_08b.json.activations.safetensors";
     let sidecar_abs = dir.path().join(sidecar_rel);
@@ -201,16 +198,13 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
 
     std::fs::write(&sidecar_in, &sidecar_json).unwrap();
 
-    let (manifest_sidecar, prov_sidecar) = CompileCartridgeInputSpec::read(&sidecar_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &sidecar_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("sidecar SQL capture should compile cleanly");
+    let (manifest_sidecar, prov_sidecar) = realize_native_leaves(
+        &sidecar_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("sidecar SQL capture should compile cleanly");
 
     assert_eq!(
         manifest_inline.header.as_ref().unwrap().capture_sha256,
@@ -230,16 +224,13 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let neg_in = dir.path().join("neg_zero_inline.json");
 
     std::fs::write(&neg_in, &neg_inline_json).unwrap();
-    let manifest_neg_zero = CompileCartridgeInputSpec::read(&neg_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &neg_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .map(|(manifest, _)| manifest)
+    let manifest_neg_zero = realize_native_leaves(
+        &neg_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .map(|(manifest, _)| manifest)
         .expect("inline -0.0 capture must compile cleanly");
     assert_eq!(
         manifest_neg_zero.header.as_ref().unwrap().capture_sha256,
@@ -270,16 +261,13 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let full_inline_raw = serde_json::to_string(&geom_sidecar_spec).unwrap();
     std::fs::write(&full_inline_in, &full_inline_raw).unwrap();
     let parsed_full: CompileCartridgeInputSpec = serde_json::from_str(&full_inline_raw).unwrap();
-    let (manifest_full_inline, _) = CompileCartridgeInputSpec::read(&full_inline_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &full_inline_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .unwrap();
+    let (manifest_full_inline, _) = realize_native_leaves(
+        &full_inline_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .unwrap();
 
     let mut slim_spec = parsed_full.clone();
     let geom_owned = slim_spec
@@ -320,16 +308,13 @@ fn sql_safetensors_sidecar_relative_path_matches_inline_manifest_bit_for_bit() {
     let slim_in = dir.path().join("unified_slim_in.json");
 
     std::fs::write(&slim_in, &slim_json).unwrap();
-    let (manifest_unified, _) = CompileCartridgeInputSpec::read(&slim_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &slim_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("unified activation + geometry sidecar must compile cleanly");
+    let (manifest_unified, _) = realize_native_leaves(
+        &slim_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("unified activation + geometry sidecar must compile cleanly");
     assert_eq!(
         manifest_full_inline.header.as_ref().unwrap().capture_sha256,
         manifest_unified.header.as_ref().unwrap().capture_sha256
@@ -402,16 +387,13 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     missing_spec.activations.clear();
     let missing_in = dir.path().join("missing_sc.json");
     std::fs::write(&missing_in, serde_json::to_string(&missing_spec).unwrap()).unwrap();
-    assert!(CompileCartridgeInputSpec::read(&missing_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &missing_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .is_err());
+    assert!(realize_native_leaves(
+        &missing_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .is_err());
 
     let mis_sc = dir.path().join("mismatch.safetensors");
     let good_l22 = build_sql_spec_fixture().activations[&LayerIndex::new(22)].clone();
@@ -430,16 +412,13 @@ fn sidecar_reader_decodes_f64_f32_bf16_f16_and_fails_closed_on_corrupt_inputs() 
     mis_spec.residuals = None;
     let mis_in = dir.path().join("mis_in.json");
     std::fs::write(&mis_in, serde_json::to_string(&mis_spec).unwrap()).unwrap();
-    assert!(CompileCartridgeInputSpec::read(&mis_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &mis_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .is_err());
+    assert!(realize_native_leaves(
+        &mis_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .is_err());
 }
 
 /// Run against an unchanged nursery JSON and its adjacent production sidecar.
@@ -458,15 +437,12 @@ fn recorded_diagnostic_capture_hydrates_signed_lanes_without_becoming_publishabl
         .unwrap()
         .is_empty());
 
-    let err = CompileCartridgeInputSpec::read_with_plan_validator(&path, |_, _| Ok(()))
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
+    let err = realize_native_leaves(
+        &path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        |_, _| Ok(()),
+    )
         .unwrap_err();
     assert!(err.to_string().contains("diagnostic capture"), "{err:#}");
     let mut spec: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
@@ -556,16 +532,13 @@ fn verified_router_lanes_compile_and_bind_both_signs_to_raw_source_rows() {
     write(&matrices);
     let (binding, canonical) = hydrate(&meta).unwrap();
     std::fs::write(&capture, serde_json::to_vec(&meta).unwrap()).unwrap();
-    let (manifest, _) = CompileCartridgeInputSpec::read(&capture)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &capture,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .unwrap();
+    let (manifest, _) = realize_native_leaves(
+        &capture,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .unwrap();
     assert!(!manifest.banks.is_empty());
 
     for (pointer, value) in [

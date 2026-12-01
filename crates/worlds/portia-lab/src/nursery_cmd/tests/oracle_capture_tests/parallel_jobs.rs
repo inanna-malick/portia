@@ -10,7 +10,7 @@ use crate::nursery_cmd::{
     OracleCaptureHarvestConfig, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, TargetReadoutPolicy,
+    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_nursery::procedural_sql::{calibration_corpus_for_channel, InteractionChannel};
 use portia_runtime::StdioQwenWorkerClient;
@@ -214,18 +214,12 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     );
 
     for input in [&out_j1, &out_j3] {
-        let err = CompileCartridgeInputSpec::read_with_plan_validator(
+        let err = realize_native_leaves(
             input,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
             portia_sql::recipes::validate_sql_plan,
         )
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                input,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
         .expect_err("the same three independent worlds are diagnostic at either job count");
         assert!(
             err.to_string().contains("targeted diagnostic capture"),

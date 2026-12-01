@@ -218,9 +218,19 @@ pub struct NativeFitSource {
 #[serde(deny_unknown_fields)]
 pub struct NativeNumericalFiles {pub request:TensorFile,pub response:TensorFile}
 
+/// Stock preview of one registered phase's token-zero emitter, relative to the capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseCarrierMeasurement {
+    pub preview_checkpoint: PathBuf,
+    pub rail: portia_arch::wire::RailConsumerWitness,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_carriers: BTreeMap<String, PhaseCarrierMeasurement>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_source:Option<NativeFitSource>,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.

@@ -18,7 +18,13 @@ fn generic_compile_requires_a_validator_for_every_embedded_domain_plan() {
     ] {
         let capture = serde_json::json!({"lowered_circuit_plan": plan});
         std::fs::write(&input, serde_json::to_vec(&capture).unwrap()).unwrap();
-        let err = CompileCartridgeInputSpec::read(&input).unwrap_err();
+        let err = realize_native_leaves(
+            &input,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+            CompileCartridgeInputSpec::reject_embedded_plan,
+        )
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("requires an explicit domain plan validator"),
             "{err:#}"
@@ -78,16 +84,13 @@ fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     let empty_spec = empty_input_spec(activations, true);
     let p_empty = tmp.path().join("empty.json");
     std::fs::write(&p_empty, serde_json::to_string(&empty_spec).unwrap()).unwrap();
-    assert!(CompileCartridgeInputSpec::read(&p_empty)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &p_empty,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
-        .is_err());
+    assert!(realize_native_leaves(
+        &p_empty,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .is_err());
 
     let mut no_geom_spec = empty_spec;
     no_geom_spec.obligations = Some(vec![PipeSlotObligationSpec {
@@ -109,16 +112,13 @@ fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     no_geom_spec.allow_synthetic_fixture_targets = false;
     let p_nogeom = tmp.path().join("nogeom.json");
     std::fs::write(&p_nogeom, serde_json::to_string(&no_geom_spec).unwrap()).unwrap();
-    let err = CompileCartridgeInputSpec::read(&p_nogeom)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &p_nogeom,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .unwrap_err();
+    let err = realize_native_leaves(
+        &p_nogeom,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("compiler_weight_geometry"));
 
     // With mode_target_vectors supplied, omitting `residuals` MUST fail closed:
@@ -132,16 +132,13 @@ fn compile_enforces_production_geometry_residuals_and_binding_gates() {
     );
     let p_nores = tmp.path().join("nores.json");
     std::fs::write(&p_nores, serde_json::to_string(&no_res_spec).unwrap()).unwrap();
-    let err_res = CompileCartridgeInputSpec::read(&p_nores)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &p_nores,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .unwrap_err();
+    let err_res = realize_native_leaves(
+        &p_nores,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .unwrap_err();
     assert!(
         err_res.to_string().contains("residuals"),
         "unexpected error: {err_res}"
@@ -325,15 +322,13 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
     unguessed.obligations.as_mut().unwrap()[2].organ = None;
     let unguessed_in = tmp.path().join("v2_no_organ_guess.json");
     std::fs::write(&unguessed_in, serde_json::to_string(&unguessed).unwrap()).unwrap();
-    let err = CompileCartridgeInputSpec::read(&unguessed_in)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture, &unguessed_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect_err("ResidualRotation without v_target must fail closed instead of guessing DeltaNetControl");
+    let err = realize_native_leaves(
+        &unguessed_in,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect_err("ResidualRotation without v_target must fail closed instead of guessing DeltaNetControl");
     assert!(err
         .to_string()
         .contains("ResidualRotation obligation deltanet_mmu_l20"));
@@ -342,16 +337,13 @@ fn compile_lowers_submerged_pointer_deltanet_and_chordal_secant_anti_echo() {
 
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
 
-    let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &in_path,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("2-stage SubmergedPointerRoute >> StanceRoute compilation should succeed");
+    let (cartridge, prov) = realize_native_leaves(
+        &in_path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("2-stage SubmergedPointerRoute >> StanceRoute compilation should succeed");
 
     assert!(prov.bisim.bisimulation_holds());
     assert!(cartridge.mode_grammars.is_empty());

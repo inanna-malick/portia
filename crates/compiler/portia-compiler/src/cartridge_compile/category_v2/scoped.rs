@@ -66,10 +66,45 @@ impl ScopedReadout {
     }
 }
 
+/// Witness issued after matching the signed fit rows, physical sibling cursors, and plan readout.
+#[derive(Debug, Default)]
+pub struct VerifiedScopedGates {
+    raw_sha256: Option<String>,
+    stages: BTreeMap<String, VerifiedStageGate>,
+}
+
+#[derive(Debug)]
+struct VerifiedStageGate {
+    layer: usize,
+    target: Vec<f64>,
+    sibling_labels: BTreeMap<(EvidenceRole, usize), EvidenceRow>,
+}
+
+impl VerifiedScopedGates {
+    pub(crate) fn matches(
+        &self,
+        stage: &str,
+        layer: usize,
+        raw_sha256: &str,
+        organ: &crate::ir::Organ,
+    ) -> bool {
+        self.raw_sha256.as_deref() == Some(raw_sha256) && self.stages.get(stage).is_some_and(|gate|
+            gate.layer == layer && matches!(organ, crate::ir::Organ::ResidualRotation { target_dir, .. } if target_dir == &gate.target))
+    }
+
+    pub(crate) fn observed_sibling(&self, stage: &str, row: &EvidenceRow) -> Result<bool> {
+        let Some(measured) = self.stages.get(stage)
+            .and_then(|gate| gate.sibling_labels.get(&(row.role, row.row))) else { return Ok(false) };
+        ensure!(measured == row, "{stage}: evidence label differs from the verified sibling cursor");
+        Ok(true)
+    }
+}
+
 impl CategoryV2CompileInputSpec {
-    pub fn validate_scoped_siblings(&self, input: &Path) -> Result<()> {
+    pub fn validate_scoped_siblings(&self, input: &Path) -> Result<VerifiedScopedGates> {
+        let mut verified = VerifiedScopedGates::default();
         if !self.options.has_scoped_rows() {
-            return Ok(());
+            return Ok(verified);
         }
         let capture = bind_sidecar_if_present(input, &self.options, self.plan.lowered())?;
         self.options
@@ -82,7 +117,29 @@ impl CategoryV2CompileInputSpec {
             .context("scoped readout requires an authored circuit")?;
         let leaves = circuit.leaves();
         for ob in &self.options.slot_obligations {
-            if matches!(ob.gate_rows, GateRowSource::ScopedSidecar { .. }) {
+            if let GateRowSource::ScopedSidecar {
+                readout,
+                sibling_rows,
+            } = &ob.gate_rows
+            {
+                let mut sibling_labels = BTreeMap::new();
+                if readout.site == ResidualContrastSite::PostMlpResidual {
+                    let indices: BTreeSet<_> = sibling_rows.values().copied().collect();
+                    let rows = &self.options.fit_evidence.stages[&ob.obligation_id];
+                    for r in rows {
+                        if r.role != EvidenceRole::Background && indices.contains(&r.row) {
+                            sibling_labels.insert((r.role, r.row), r.clone());
+                        }
+                    }
+                }
+                verified.stages.insert(
+                    ob.obligation_id.clone(),
+                    VerifiedStageGate {
+                        layer: ob.layer_idx,
+                        target: ob.target_readout_vector.clone(),
+                        sibling_labels,
+                    },
+                );
                 let leaf = leaves
                     .iter()
                     .find(|w| w.leaf_name() == Some(&ob.obligation_id))
@@ -94,7 +151,8 @@ impl CategoryV2CompileInputSpec {
                 );
             }
         }
-        Ok(())
+        verified.raw_sha256 = capture.map(|c| c.receipt.raw_safetensors_sha256);
+        Ok(verified)
     }
 }
 

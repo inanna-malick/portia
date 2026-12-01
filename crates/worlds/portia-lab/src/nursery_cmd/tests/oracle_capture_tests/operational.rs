@@ -4,7 +4,7 @@ use crate::nursery_cmd::oracle_capture::run_oracle_capture_harvest_with_factory;
 use crate::nursery_cmd::OracleCaptureHarvestConfig;
 use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::cartridge_compile::{
-    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, TargetReadoutPolicy,
+    realize_native_leaves, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_core::{ObservationWireChunk, RouteTag};
 use portia_nursery::{
@@ -243,18 +243,12 @@ fn assert_capture(
         assert_eq!(agreements, BTreeSet::from([false, true]));
     }
     assert_eq!(entries, BTreeSet::from(["cold", "warm"]));
-    let err = CompileCartridgeInputSpec::read_with_plan_validator(
+    let err = realize_native_leaves(
         path,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
         portia_sql::recipes::validate_sql_plan,
     )
-    .and_then(|capture| {
-        realize_native_leaves(
-            capture,
-            path,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-        )
-    })
     .expect_err("a targeted dispatch capture cannot compile as a complete production cartridge");
     assert!(
         err.to_string()
