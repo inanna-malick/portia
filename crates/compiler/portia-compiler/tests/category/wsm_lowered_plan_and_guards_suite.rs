@@ -988,16 +988,13 @@ fn direct_weight_vs_one_plus_offset_geometry_hydration_and_checkpoint_extraction
         let in_path = sub.join("input.json");
 
         std::fs::write(&in_path, serde_json::to_string(&spec_json).unwrap()).unwrap();
-        let (manifest, _) = CompileCartridgeInputSpec::read(&in_path)
-            .and_then(|capture| {
-                realize_native_leaves(
-                    capture,
-                    &in_path,
-                    CompileSessionMutability::ReadWrite,
-                    TargetReadoutPolicy::ProductionCheckpointOnly,
-                )
-            })
-            .unwrap_or_else(|e| panic!("native {conv_str} realization failed: {e:#}"));
+        let (manifest, _) = realize_native_leaves(
+            &in_path,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+            CompileCartridgeInputSpec::reject_embedded_plan,
+        )
+        .unwrap_or_else(|e| panic!("native {conv_str} realization failed: {e:#}"));
         manifest
     };
 
@@ -1120,29 +1117,23 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
     std::fs::write(&in_json, serde_json::to_string(&spec_json).unwrap()).unwrap();
 
     // Intact sidecar compiles cleanly:
-    CompileCartridgeInputSpec::read(&in_json)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &in_json,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
+    realize_native_leaves(
+        &in_json,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
 
     // Flip 1 mantissa byte in sidecar.safetensors -> native realization must reject with SidecarBindingMismatch!
     flip_st_byte(&sc_file);
-    let tamper_err = CompileCartridgeInputSpec::read(&in_json)
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                &in_json,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect_err("tampered sidecar must fail native realization");
+    let tamper_err = realize_native_leaves(
+        &in_json,
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect_err("tampered sidecar must fail native realization");
     let matched_sidecar_err = tamper_err.chain().any(|c| {
         matches!(
             c.downcast_ref::<V2CompilerError>(),
@@ -1183,16 +1174,13 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
 
         std::fs::write(&bad_in, serde_json::to_string(&bad_json).unwrap()).unwrap();
         assert!(
-            CompileCartridgeInputSpec::read(&bad_in)
-                .and_then(|capture| {
-                    realize_native_leaves(
-                        capture,
-                        &bad_in,
-                        CompileSessionMutability::ReadWrite,
-                        TargetReadoutPolicy::ProductionCheckpointOnly,
-                    )
-                })
-                .is_err(),
+            realize_native_leaves(
+                &bad_in,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+                CompileCartridgeInputSpec::reject_embedded_plan,
+            )
+            .is_err(),
             "mixed {label} + activations_safetensors JSON must fail closed"
         );
     }

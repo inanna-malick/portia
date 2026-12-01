@@ -470,15 +470,23 @@ fn native_realization_preserves_original_plan_capture_sha256() {
     std::fs::write(&input, bytes).unwrap();
 
     let policy = TargetReadoutPolicy::AllowSyntheticFixtures;
-    let capture =
-        CompileCartridgeInputSpec::read_with_plan_validator(&input, validate_sql_plan).unwrap();
     let (candidate, _) =
-        realize_native_leaves(capture, &input, CompileSessionMutability::ReadWrite, policy)
+        realize_native_leaves(&input, CompileSessionMutability::ReadWrite, policy, validate_sql_plan)
             .unwrap();
     assert_eq!(
         candidate.header.unwrap().capture_sha256.as_deref(),
         Some(expected.as_str())
     );
+    capture["lowered_circuit_plan"] = serde_json::json!({"unrecognized": true});
+    std::fs::write(&input, serde_json::to_vec(&capture).unwrap()).unwrap();
+    let err = realize_native_leaves(
+        &input,
+        CompileSessionMutability::ReadWrite,
+        policy,
+        validate_sql_plan,
+    )
+    .expect_err("the current domain plan must pass validation before realization");
+    assert!(format!("{err:#}").contains("invalid lowered_circuit_plan"));
 }
 
 #[test]
@@ -487,31 +495,25 @@ fn native_leaves_realize_a_verified_tensor_pipe_candidate() {
     write_test_capture_json(in_file.path());
 
     // Production geometry gate (`TargetReadoutPolicy::ProductionCheckpointOnly`) must reject synthetic captures:
-    let prod_gate_err = CompileCartridgeInputSpec::read(in_file.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                in_file.path(),
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-            )
-        })
-        .expect_err(
+    let prod_gate_err = realize_native_leaves(
+        in_file.path(),
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::ProductionCheckpointOnly,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
+    .expect_err(
         "synthetic capture must be rejected when allow_synthetic_fixture_targets is false",
     );
     assert!(prod_gate_err.to_string().contains(
         "Production compile requires `compiler_weight_geometry` or explicit `mode_target_vectors`"
     ));
 
-    let (cartridge, prov) = CompileCartridgeInputSpec::read(in_file.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                in_file.path(),
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
+    let (cartridge, prov) = realize_native_leaves(
+        in_file.path(),
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
         .unwrap();
 
     cartridge.verify_schema_integrity().unwrap();
@@ -575,15 +577,12 @@ fn native_leaves_realize_a_verified_tensor_pipe_candidate() {
         .unwrap();
     }
     crate::compile::validate_target_database(Some(tmp_db.path())).unwrap();
-    let (ro_cartridge, ro_prov) = CompileCartridgeInputSpec::read(in_file.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                in_file.path(),
-                CompileSessionMutability::ReadOnly,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
+    let (ro_cartridge, ro_prov) = realize_native_leaves(
+        in_file.path(),
+        CompileSessionMutability::ReadOnly,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
         .unwrap();
     assert!(ro_prov.read_only);
     assert!(ro_prov.active_modes.contains(&Mode::Probe));
@@ -660,15 +659,12 @@ fn native_leaves_realize_a_verified_tensor_pipe_candidate() {
         serde_json::to_string_pretty(&falsify_spec).unwrap(),
     )
     .unwrap();
-    let (valid_cart, _) = CompileCartridgeInputSpec::read(falsify_in_file.path())
-        .and_then(|capture| {
-            realize_native_leaves(
-                capture,
-                falsify_in_file.path(),
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::AllowSyntheticFixtures,
-            )
-        })
+    let (valid_cart, _) = realize_native_leaves(
+        falsify_in_file.path(),
+        CompileSessionMutability::ReadWrite,
+        TargetReadoutPolicy::AllowSyntheticFixtures,
+        CompileCartridgeInputSpec::reject_embedded_plan,
+    )
         .unwrap();
     let valid_summary =
         verify_wire_cartridge_bisimulation(&valid_cart, &test_capture, &test_obs).unwrap();
