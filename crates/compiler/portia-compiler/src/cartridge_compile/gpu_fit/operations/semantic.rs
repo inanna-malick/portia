@@ -1,5 +1,6 @@
 //! Fit and verify each physical DeltaNet clipboard slot on its declared recurrent-input hook.
 mod cursors;
+pub(in crate::cartridge_compile::gpu_fit) mod observed;
 pub(in crate::cartridge_compile::gpu_fit) mod precursor;
 mod rail;
 use super::super::{operands::Array, *};
@@ -198,7 +199,7 @@ impl Publication<'_> {
                 frame.matrix()?;
                 let twins = operand("twin_ids").integers()?;
                 ensure!(x.shape==[twins.len(),hidden] && targets.shape==[twins.len(),4] && frame.shape[1]==hidden &&
-                    readout.shape==[hidden] && matches!(readout.dtype,safetensors::Dtype::F64|safetensors::Dtype::F32|safetensors::Dtype::BF16),
+                    (readout.shape==[hidden] || readout.shape==[1,hidden]) && matches!(readout.dtype,safetensors::Dtype::F64|safetensors::Dtype::F32|safetensors::Dtype::BF16),
                     "semantic operands do not describe the installed hidden width, loss or residual readout");
                 let source = cursors::BoundSlot {
                     slot: clipboard.slots[ix].id,

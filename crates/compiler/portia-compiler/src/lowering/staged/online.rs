@@ -284,8 +284,16 @@ fn source_rows(
             let mut found=BTreeSet::new();
             for w in &allocation.allocated_wires {
                 if matches!(w.wire.trigger(),TriggerHandle::Locus(l) if l.id()==port.locus) {
-                    if let Some(ids)=evidence.physical_histories.native_cursors.get(&w.label) {
-                        for &i in ids {
+                    let physical=&evidence.physical_histories;
+                    let registered=if physical.semantic_twins.is_empty() {
+                        physical.native_cursors.get(&w.label).cloned().unwrap_or_default()
+                    } else {
+                        physical.semantic_twins.iter().filter_map(|(key, control)| {
+                            Some((control.ports.get(&w.label)?, physical.rows.get(key)?))
+                        }).flat_map(|(ids, admitted)| admitted.iter().flatten().filter(|id|ids.contains(id)).copied()).collect()
+                    };
+                    {
+                        for i in registered {
                             evidence.physical_histories.tapes.get(i).ok_or_else(||bad("unregistered native control cursor"))?
                                 .verify_effective_banks(&BTreeSet::new())?;
                             found.insert(i);

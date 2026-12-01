@@ -476,11 +476,11 @@ fn finalize_oracle_capture_harvest(
         logical_capture_sha256,
     })?;
     let tokenizer = setup.tokenizer.publish(output_path)?;
-    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &plan)?;
-    procedural::operands::bind(&plan, &mut fit_evidence, &geom_matrices, output_path)?;
+    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &plan, &sibling_pairs)?;
     if let Some(path)=&config.receiver_rails {
         procedural::rails::attach(path,&setup.checkpoint_dir,&plan,&mut fit_evidence,output_path)?;
     }
+    procedural::operands::bind(&plan, &mut fit_evidence, &geom_matrices, output_path)?;
     if plan.lowered().bank_routing.is_some(){
         fit_evidence.installed_substrate_sha256=Some(portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?.sha256);
     }

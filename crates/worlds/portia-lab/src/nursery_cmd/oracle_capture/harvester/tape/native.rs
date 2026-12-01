@@ -155,7 +155,9 @@ impl OperationalTape {
                     .as_ref()
                     .and_then(|o| o.session_read_only())
             });
-            event(D::AssistantPayloadClose, Neg, end.clone());
+            if let Some(marker) = self.tool_closer_ends.get(prev.span).copied().flatten() {
+                event(D::AssistantPayloadClose, Neg, self.history_prefix(turn.history, marker)?);
+            }
             event(
                 D::ToolObservationBoundary,
                 if receipt.is_decision_evidence() {

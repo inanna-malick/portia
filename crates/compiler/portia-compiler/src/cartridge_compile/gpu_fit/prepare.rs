@@ -276,6 +276,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             );
         }
         if let Some(s) = stage {
+            if source.evidence.physical_histories.semantic_twins.contains_key(&k.key) {
+                let matrices = super::operations::semantic::observed::operands(k,source.evidence,&allocation,&physical,
+                    &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
+                for (name,rows) in matrices { ensure!(supplemental.insert(name,rows).is_none(),"duplicate physical semantic operand"); }
+            }
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
                 let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;

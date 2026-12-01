@@ -110,3 +110,5 @@ For staged Rapid publication, `gpu_fit/publish/routing.rs` joins the original al
 
 A registered homogeneous margin uses the same physical forward for its final vocabulary contrast and selected pre-MLP pivot. `lowering/staged/online/margin.rs` binds the raw scalars to their source histories. `solvers/mlp/margin/observed.rs` fits the local margin and commitment using fit worlds, then checks the signed logits, installed rail and release cursors on both folds. Counterfactual passes retain the fitted readouts.
 Staged native group restoration in `cartridge_compile/category_v2/physical/staged.rs` reopens the predecessor capture for each selected group, reloads the installed native blocks, and retains the original allocated slots.
+
+`gpu_fit/operations/semantic/observed.rs` projects registered sibling arms through their archived mounted native input, residual readout and installed dark frame. Source ordinals stay attached to their physical world, fold and exact phase history.

@@ -493,6 +493,13 @@ pub(in crate::nursery_cmd) struct VerifiedPair {
     fork: isobar_bridge::VerifiedObservationFork,
 }
 
+impl VerifiedPair {
+    pub(in crate::nursery_cmd::oracle_capture) fn restricted_mutation_rows(&self) -> Option<(&str,[usize;2])> {
+        (self.family == ObservationForkFamily::RestrictedMutation).then(||
+            (self.pair_id.as_str(), self.original_arms.each_ref().map(|arm| arm.router_row)))
+    }
+}
+
 fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool {
     arms.iter().all(Option::is_none)
 }
