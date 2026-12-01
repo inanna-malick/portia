@@ -365,15 +365,46 @@ fn emit_widened_or_dynamic_bundle(
     })
 }
 
-fn verify_installed_category(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan, dir: &Path) -> Result<()> {
+pub type StanceGuardSummary = BTreeMap<String, BTreeMap<crate::discovery::epistemic::stance::StanceDomain, crate::discovery::epistemic::stance::StanceGuardOutcomes>>;
+
+fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, mut capture: Option<&mut spec::BoundCapture>, obligations: &mut [CategorySlotObligationSpec]) -> Result<StanceGuardSummary> {
+    let mut scaffold_guard_outcomes = BTreeMap::new();
+    for ob in obligations {
+        if let Some(stance) = &ob.contrastive_stance {
+            anyhow::ensure!(ob.mount.as_ref().is_none_or(|m| m.policy() == MountPolicy::PermanentStatic),
+                "stance obligations require permanent static slots");
+            anyhow::ensure!(ob.positive_activations.is_empty() && ob.target_readout_vector.is_empty()
+                && spec.target_readout_vector.is_empty() && spec.promote_unembed.is_none() && ob.promote_unembed.is_none()
+                && ob.suppress_unembed.is_none() && spec.suppress_unembed.is_none() && spec.sibling_pairs.is_empty(),
+                "ambiguous stance fit or readout source");
+            let sidecar = capture.as_deref_mut().context("stance requires measured activation sidecar")?;
+            let revision = spec.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
+            let (fit, stance_digest) = stance.resolve(input_json.parent().unwrap_or(Path::new(".")), &sidecar.matrices, revision, ob.layer_idx)?;
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(b"portia_stance_v1");
+            hash.update(sidecar.receipt.logical_capture_sha256.as_bytes());
+            hash.update(stance_digest.as_bytes());
+            sidecar.receipt.logical_capture_sha256 = format!("{:x}", hash.finalize());
+            ob.protected_stance_rows = fit.protected_gate_rows;
+            scaffold_guard_outcomes.insert(ob.obligation_id.clone(), fit.guard_outcomes);
+            ob.positive_activations = fit.raw_fit_rows;
+            ob.target_readout_vector = fit.direction;
+        }
+    }
+    Ok(scaffold_guard_outcomes)
+}
+
+fn verify_installed_category(options: &CategoryCompileOptions, plan: &LoweredCircuitPlan, dir: &Path) -> Result<usize> {
     let installed = portia_arch::wire::deployment::InstalledSubstrate::read(dir)?;
     let topology = plan.topology.as_ref().context("missing native checkpoint topology")?;
-    anyhow::ensure!(installed.files["config.json"] == topology.compatibility.checkpoint_config_sha256()
-        && installed.files["tokenizer.json"] == topology.compatibility.tokenizer_sha256()
+    let expected = &topology.compatibility;
+    let actual = portia_arch::model_identity::compute_snapshot_compatibility_key(dir, Some(expected.canonical_model_family()), expected.compute_dtype(), expected.git_tree_digest().map(str::to_owned))?;
+    anyhow::ensure!(actual == *expected
         && options.base_intermediate_size.is_none_or(|n| n == installed.base_intermediate_size)
         && options.fit_evidence.installed_substrate_sha256.as_ref() == Some(&installed.sha256),
         "native capture does not match the installed checkpoint");
-    Ok(())
+    Ok(installed.base_intermediate_size)
 }
 
 /// Realize the native stages and controls without publishing any executable artifact.
@@ -393,10 +424,11 @@ pub fn realize_native_category(
     let allow_synthetic = policy.allows_synthetic();
     anyhow::ensure!(allow_synthetic || !spec.allow_synthetic_fixture_targets,
         "synthetic fixture targets require explicit operator authorization");
-    if installed.is_some() || !allow_synthetic {
-        verify_installed_category(&spec, plan.lowered(), installed.context("native realization requires an installed checkpoint")?)?;
-    }
+    let installed_width = if installed.is_some() || !allow_synthetic {
+        Some(verify_installed_category(&spec, plan.lowered(), installed.context("native realization requires an installed checkpoint")?)?)
+    } else { None };
     let mut candidate = evaluate(input_json, &raw, spec, plan, allow_synthetic)?;
+    anyhow::ensure!(installed_width.is_none_or(|width| width == candidate.manifest.base_intermediate_size), "native output width differs from installed checkpoint");
     use sha2::{Digest, Sha256};
     candidate.source_sha256 = format!("{:x}", Sha256::digest(raw.as_bytes()));
     candidate.installed = installed.is_some() && !allow_synthetic;
@@ -520,30 +552,7 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
     }
     anyhow::ensure!(placement_profile.is_none(), "measured circuit placement requires physical slot-group captures; the single-slot category fitter cannot realize that allocation");
     let mut obligations = resolve_filtered_obligations(&spec, plan, stratum_filter)?;
-    let mut scaffold_guard_outcomes = BTreeMap::new();
-    for ob in &mut obligations {
-        if let Some(stance) = &ob.contrastive_stance {
-            anyhow::ensure!(ob.mount.as_ref().is_none_or(|m| m.policy() == MountPolicy::PermanentStatic),
-                "stance obligations require permanent static slots");
-            anyhow::ensure!(ob.positive_activations.is_empty() && ob.target_readout_vector.is_empty()
-                && spec.target_readout_vector.is_empty() && spec.promote_unembed.is_none() && ob.promote_unembed.is_none()
-                && ob.suppress_unembed.is_none() && spec.suppress_unembed.is_none() && spec.sibling_pairs.is_empty(),
-                "ambiguous stance fit or readout source");
-            let sidecar = capture.as_mut().context("stance requires measured activation sidecar")?;
-            let revision = spec.checkpoint_revision.as_deref().context("stance requires a checkpoint revision")?;
-            let (fit, stance_digest) = stance.resolve(input_json.parent().unwrap_or(Path::new(".")), &sidecar.matrices, revision, ob.layer_idx)?;
-            use sha2::{Digest, Sha256};
-            let mut hash = Sha256::new();
-            hash.update(b"portia_stance_v1");
-            hash.update(sidecar.receipt.logical_capture_sha256.as_bytes());
-            hash.update(stance_digest.as_bytes());
-            sidecar.receipt.logical_capture_sha256 = format!("{:x}", hash.finalize());
-            ob.protected_stance_rows = fit.protected_gate_rows;
-            scaffold_guard_outcomes.insert(ob.obligation_id.clone(), fit.guard_outcomes);
-            ob.positive_activations = fit.raw_fit_rows;
-            ob.target_readout_vector = fit.direction;
-        }
-    }
+    let scaffold_guard_outcomes = resolve_stance_obligations(input_json, &spec, capture.as_mut(), &mut obligations)?;
     fold_obligation_inline_fit_vectors_into_sidecar_receipt(
         capture.as_mut().map(|capture| &mut capture.receipt),
         &obligations,
