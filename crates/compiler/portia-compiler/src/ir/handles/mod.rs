@@ -7,7 +7,6 @@
 mod circuit_serde;
 pub(crate) mod symbol_table;
 
-
 pub use self::symbol_table::WireSymbolTable;
 
 use crate::ir::gqa::{GqaWindow, PointerActuation};
@@ -74,7 +73,7 @@ macro_rules! impl_opaque_handle_traits {
                     write!(
                         f,
                         concat!($prefix, "#{}@{}:{}"),
-                        self.id,
+                        self.id(),
                         short_file(self.origin_file),
                         self.origin_line
                     )
@@ -83,11 +82,10 @@ macro_rules! impl_opaque_handle_traits {
         }
         impl Serialize for $ty {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let key = format!(concat!($prefix, "#{}"), self.id);
-                with_active_symbol_table(|opt| {
-                    if let Some(tbl) = opt {
-                        tbl.$map_field.entry(key.clone()).or_insert(*self);
-                    }
+                let default_name = || format!(concat!($prefix, "#{}"), self.id);
+                let key = with_active_symbol_table(|opt| match opt {
+                    Some(tbl) => tbl.$map_field.name_for(*self, default_name),
+                    None => default_name(),
                 });
                 serializer.serialize_str(&key)
             }
@@ -97,17 +95,34 @@ macro_rules! impl_opaque_handle_traits {
                 let key = String::deserialize(deserializer)?;
                 Ok(with_active_symbol_table(|opt| match opt {
                     Some(tbl) => tbl.$intern_method(&key),
-                    None => Self::new_wire(),
+                    None => WireSymbolTable::new().$intern_method(&key),
                 }))
             }
         }
     };
 }
 
+/// SQL scale recipes carry reproducible numbers. Scoped aliases and Rust-created
+/// loci occupy the local namespace even when their numeric portions coincide.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LocusId {
+    Deterministic(NonZeroU64),
+    Local(NonZeroU64),
+}
+
+impl fmt::Display for LocusId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deterministic(id) => write!(f, "{id}"),
+            Self::Local(id) => write!(f, "local:{id}"),
+        }
+    }
+}
+
 /// Unipolar (`0` vs `+θ`) half-space recognition cone handle (`Copy`, zero string literals).
 #[derive(Clone, Copy)]
 pub struct Locus {
-    id: NonZeroU64,
+    id: LocusId,
     origin_file: &'static str,
     origin_line: u32,
 }
@@ -118,7 +133,7 @@ impl Locus {
     pub fn new() -> Self {
         let loc = Location::caller();
         Self {
-            id: mint_nonzero_id(),
+            id: LocusId::Local(mint_nonzero_id()),
             origin_file: loc.file(),
             origin_line: loc.line(),
         }
@@ -126,24 +141,28 @@ impl Locus {
 
     pub(crate) fn new_wire() -> Self {
         Self {
-            id: mint_nonzero_id(),
+            id: LocusId::Local(mint_nonzero_id()),
             origin_file: "<wire>",
             origin_line: 0,
         }
     }
 
+    /// Construct the reproducible `locus#N` identity used in scale recipes.
     pub const fn deterministic_wire(id: NonZeroU64) -> Self {
         Self {
-            id,
+            id: LocusId::Deterministic(id),
             origin_file: "<scale_recipe>",
             origin_line: 0,
         }
     }
 
+    /// Diagnostic number. Use the opaque locus itself as the key for linked data.
     #[inline]
     #[must_use]
     pub const fn id(self) -> NonZeroU64 {
-        self.id
+        match self.id {
+            LocusId::Deterministic(id) | LocusId::Local(id) => id,
+        }
     }
 
     #[inline]
@@ -307,17 +326,6 @@ impl_opaque_handle_traits!(KeySpanLocus, "keyspan", key_spans, key_span_for_key)
 pub enum TriggerHandle {
     Locus(Locus),
     Axis(Axis),
-}
-
-impl TriggerHandle {
-    #[inline]
-    #[must_use]
-    pub const fn raw_id(self) -> NonZeroU64 {
-        match self {
-            Self::Locus(l) => l.id(),
-            Self::Axis(a) => a.id(),
-        }
-    }
 }
 
 impl fmt::Display for TriggerHandle {

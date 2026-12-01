@@ -55,12 +55,45 @@ pub(crate) fn record_bus_id_in_scope(key: &str, id: NonZeroU64) {
     });
 }
 
+/// Keep a bijection so authored names survive a scoped round trip and a newly
+/// constructed handle cannot claim a name already bound to a different handle.
+#[derive(Debug, Default)]
+pub(super) struct Symbols<H> {
+    by_name: BTreeMap<String, H>,
+    by_handle: BTreeMap<H, String>,
+}
+
+impl<H: Copy + Ord> Symbols<H> {
+    fn intern(&mut self, key: &str, allocate: impl FnOnce() -> H) -> H {
+        if let Some(&handle) = self.by_name.get(key) {
+            return handle;
+        }
+        let handle = allocate();
+        self.by_name.insert(key.to_owned(), handle);
+        self.by_handle.insert(handle, key.to_owned());
+        handle
+    }
+
+    pub(super) fn name_for(&mut self, handle: H, default_name: impl FnOnce() -> String) -> String {
+        if let Some(key) = self.by_handle.get(&handle) {
+            return key.clone();
+        }
+        let mut key = default_name();
+        while self.by_name.contains_key(&key) {
+            key.push('~');
+        }
+        self.by_name.insert(key.clone(), handle);
+        self.by_handle.insert(handle, key.clone());
+        key
+    }
+}
+
 /// Scoped boundary symbol table translating JSON wire string keys into hygienic handles (`0` globals).
 #[derive(Debug, Default)]
 pub struct WireSymbolTable {
-    pub(crate) loci: BTreeMap<String, Locus>,
-    pub(crate) axes: BTreeMap<String, Axis>,
-    pub(crate) key_spans: BTreeMap<String, KeySpanLocus>,
+    pub(super) loci: Symbols<Locus>,
+    pub(super) axes: Symbols<Axis>,
+    pub(super) key_spans: Symbols<KeySpanLocus>,
     pub(crate) buses: BTreeMap<String, NonZeroU64>,
 }
 
@@ -90,30 +123,22 @@ impl WireSymbolTable {
     }
 
     pub fn locus_for_key(&mut self, key: &str) -> Locus {
-        if let Some(&existing) = self.loci.get(key) {
-            return existing;
-        }
-        let minted = key
-            .strip_prefix("locus#")
-            .and_then(|s| s.parse::<NonZeroU64>().ok())
-            .filter(|cand| !self.loci.values().any(|l| l.id() == *cand))
-            .map_or_else(Locus::new_wire, Locus::deterministic_wire);
-        self.loci.insert(key.to_string(), minted);
-        minted
+        self.loci.intern(key, || {
+            key.strip_prefix("locus#")
+                .and_then(|number| {
+                    let id: NonZeroU64 = number.parse().ok()?;
+                    (number == id.to_string()).then_some(id)
+                })
+                .map_or_else(Locus::new_wire, Locus::deterministic_wire)
+        })
     }
 
     pub fn axis_for_key(&mut self, key: &str) -> Axis {
-        *self
-            .axes
-            .entry(key.to_string())
-            .or_insert_with(Axis::new_wire)
+        self.axes.intern(key, Axis::new_wire)
     }
 
     pub fn key_span_for_key(&mut self, key: &str) -> KeySpanLocus {
-        *self
-            .key_spans
-            .entry(key.to_string())
-            .or_insert_with(KeySpanLocus::new_wire)
+        self.key_spans.intern(key, KeySpanLocus::new_wire)
     }
 
     pub(crate) fn bus_id_for_key(&mut self, key: &str) -> NonZeroU64 {

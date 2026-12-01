@@ -939,3 +939,146 @@ fn six_organ_bipolar_axis_deltanet_shield_scrub_and_sign_fixed_reflex_clamp() {
     assert!(rc_aud.clamped_neuron_indices.contains(&0) && rc_aud.clamped_neuron_indices.contains(&2));
     assert!(rc_aud.mean_gate_delta_on_clamped < -0.05 && rc_aud.direct_reflex_dir_leak < 5e-3 && rc_aud.wu_leakage_norm < 5e-3 && rc_aud.mean_downstream_reflex_suppression > 0.0);
 }
+
+#[test]
+fn scoped_locus_names_distinguish_numeric_recipes_from_local_handles_in_either_order() {
+    let local = Locus::new();
+    let recipe = Locus::deterministic_wire(local.id());
+    let numeric_key = format!("locus#{}", local.id());
+    let local_key = format!("locus#local:{}", local.id());
+    assert_ne!(recipe, local);
+    let organ = Organ::ResidualRotation {
+        layer: LayerIndex::new(3),
+        target_dir: vec![1.0],
+        angle: ChordalAngleRad::new(0.1),
+    };
+    let unnamed = Circuit::try_subcone_union([local, recipe], organ.clone()).unwrap();
+    let named =
+        Circuit::try_named_subcone_union([(local, "reader"), (recipe, "recipe")], organ.clone())
+            .unwrap();
+    for circuit in [unnamed, named] {
+        let plan = circuit.capture_plan().unwrap();
+        assert_eq!(plan.coalesced_slot_groups, 2);
+        assert_eq!(plan.all_triggers.len(), 2);
+    }
+    assert!(Circuit::try_subcone_union([local, local], organ.clone()).is_err());
+    assert!(Circuit::try_named_subcone_union([(recipe, "a"), (recipe, "b")], organ).is_err());
+    for pair in [[local, recipe], [recipe, local]] {
+        let mut symbols = WireSymbolTable::new();
+        // An input may already use the local handle's proposed wire spelling.
+        let authored = symbols.locus_for_key(&local_key);
+        let handles = [pair[0], authored, pair[1], authored];
+        let encoded = symbols
+            .with_scope(|| serde_json::to_value(handles))
+            .unwrap();
+        let names: Vec<String> = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(names[1], local_key);
+        assert_eq!(names[1], names[3]);
+        assert!(names.contains(&numeric_key));
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[1], names[2]);
+        assert_ne!(names[2], names[0]);
+        let decoded: [Locus; 4] = symbols
+            .with_scope(|| serde_json::from_value(encoded.clone()))
+            .unwrap();
+        assert_eq!(decoded, handles);
+
+        let mut fresh = WireSymbolTable::new();
+        let decoded: [Locus; 4] = fresh
+            .with_scope(|| serde_json::from_value(encoded.clone()))
+            .unwrap();
+        assert_eq!(decoded[1], decoded[3]);
+        assert_ne!(decoded[0], decoded[1]);
+        assert_ne!(decoded[0], decoded[2]);
+        assert_ne!(decoded[1], decoded[2]);
+        assert_eq!(fresh.locus_for_key(&numeric_key), recipe);
+        assert_eq!(
+            fresh.with_scope(|| serde_json::to_value(decoded)).unwrap(),
+            encoded
+        );
+    }
+
+    // The full numeric domain remains usable independently of the process allocator.
+    let max = Locus::deterministic_wire(std::num::NonZeroU64::MAX);
+    let canonical = format!("locus#{}", u64::MAX);
+    let user_alias = format!("locus#0{}", u64::MAX);
+    for names in [[&user_alias, &canonical], [&canonical, &user_alias]] {
+        let mut symbols = WireSymbolTable::new();
+        let handles = names.map(|key| symbols.locus_for_key(key));
+        assert_ne!(handles[0], handles[1]);
+        assert_eq!(symbols.locus_for_key(&canonical), max);
+        assert_eq!(
+            symbols
+                .with_scope(|| serde_json::to_value(handles))
+                .unwrap(),
+            serde_json::to_value(names).unwrap()
+        );
+    }
+}
+
+#[test]
+fn capture_registry_links_each_trigger_kind_and_namespace_to_its_own_rows() {
+    let mut symbols = WireSymbolTable::new();
+    let axis = symbols.axis_for_key("signed reader");
+    let axis_number = symbols.locus_for_key(&format!("locus#{}", axis.id()));
+    let local = symbols.locus_for_key("local reader");
+    let local_number = symbols.locus_for_key(&format!("locus#{}", local.id()));
+    let layer = LayerIndex::new(3);
+    let other_layer = LayerIndex::new(4);
+    let data = |value: f64| {
+        let matrix = StateMatrix::from_rows("trigger capture", &[vec![value]]).unwrap();
+        RuleCaptureData::standard_positive(
+            matrix.clone(),
+            matrix.clone(),
+            matrix,
+            V2SolverConfig::default(),
+        )
+    };
+    let mut registry = CaptureRegistry::new();
+    registry.bind_locus_slice(axis_number, layer, data(1.0));
+    registry.bind_locus_slice(local, layer, data(2.0));
+    for unbound in [axis.into(), local_number.into()] {
+        assert!(matches!(
+            registry.resolve(unbound, layer),
+            Err(V2CompilerError::UnlinkedTrigger { .. })
+        ));
+        assert!(matches!(
+            registry.resolve(unbound, other_layer),
+            Err(V2CompilerError::UnlinkedTrigger { .. })
+        ));
+    }
+    let mut negative = data(-3.0);
+    negative.polarities = vec![CursorPolarity::MinusOne];
+    registry.bind_axis_slice(axis, layer, negative).unwrap();
+    registry.bind_locus_slice(local_number, layer, data(4.0));
+    for (handle, value) in [
+        (axis_number.into(), 1.0),
+        (local.into(), 2.0),
+        (axis.into(), -3.0),
+        (local_number.into(), 4.0),
+    ] {
+        assert_eq!(
+            registry
+                .resolve(handle, layer)
+                .unwrap()
+                .on_cursor_pre_mlp
+                .row(0),
+            &[value]
+        );
+        assert!(matches!(
+            registry.resolve(handle, other_layer),
+            Err(V2CompilerError::WrongLayerCapture { .. })
+        ));
+    }
+    assert_eq!(
+        registry.resolve(axis.into(), layer).unwrap().polarities,
+        [CursorPolarity::MinusOne]
+    );
+    assert_eq!(
+        registry
+            .resolve(axis_number.into(), layer)
+            .unwrap()
+            .polarities,
+        [CursorPolarity::PlusOne]
+    );
+}
