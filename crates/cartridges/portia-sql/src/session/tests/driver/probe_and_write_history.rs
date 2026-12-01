@@ -310,6 +310,8 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
         |_| unreachable!(),
     );
     assert!(noop_write.ok && noop_write.db_version == 0, "{noop_write:?}");
+    assert!(driver.task().last_read.is_none());
+    assert_eq!(driver.task().invalidated_read_version, Some(pre_star.db_version));
     assert_eq!(
         noop_write.table_versions.get(&TableName::from("sites")),
         Some(&0)
