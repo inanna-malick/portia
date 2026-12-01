@@ -413,7 +413,13 @@ pub fn realize_fitted_coefficients(
         }
     }
     if !obligations.is_empty() {
-        let fitted=crate::lowering::bisimulation::verify_with_companions(&manifest,&prepared.capture,&obligations.into_values().collect::<Vec<_>>(),&verified_companions)?;
+        let obligations = obligations.into_values().collect::<Vec<_>>();
+        let fitted = crate::lowering::bisimulation::verify_with_companions(
+            &manifest, &prepared.capture, &obligations, &verified_companions,
+        ).map_err(|error| match super::operations::guard::indistinguishable_guard(prepared, &obligations) {
+            Some(witness) => error.context(witness),
+            None => error,
+        })?;
         manifest.bisimulation_receipt=Some(join_observations(manifest.bisimulation_receipt.take(),fitted)?);
     }
     manifest.seal_physical_executable()?;

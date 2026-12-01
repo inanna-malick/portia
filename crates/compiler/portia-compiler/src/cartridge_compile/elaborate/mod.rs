@@ -137,15 +137,11 @@ pub(crate) fn elaborate_circuit_and_geometry(
             eff_ob
                 .negative_prompt_indices
                 .retain(|r| !same_mode_set.contains(r));
-            for &r in same_mode_set {
-                if !pos_set.contains(&r) {
-                    same_mode_sibling_rows.push(
-                        layer_acts
-                            .get(r)
-                            .cloned()
-                            .with_context(|| format!("same-mode pos row {r} out of bounds"))?,
-                    );
-                }
+            for r in orient_modes.same_mode_sibling_indices(&eff_ob) {
+                same_mode_sibling_rows.push(
+                    layer_acts.get(r).cloned()
+                        .with_context(|| format!("same-mode pos row {r} out of bounds"))?,
+                );
             }
         }
         let mut neg_class_by_row: BTreeMap<usize, usize> = BTreeMap::new();

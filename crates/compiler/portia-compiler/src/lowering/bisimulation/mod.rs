@@ -21,7 +21,12 @@ use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Raw (uncompressed) reverse-bias ceiling (`SiLU(-6.0) = -0.0148`) every off-cursor row must satisfy.
-const RAW_NEGATIVE_GATE_CEILING: f64 = -6.0;
+pub(crate) const RAW_NEGATIVE_GATE_CEILING: f64 = -6.0;
+
+pub(crate) const SAME_MODE_GATE_FLOOR: f64 = -0.15;
+pub(crate) fn same_mode_gate_ceiling(gate_target: f64) -> f64 {
+    gate_target + 0.55
+}
 
 /// Verify pure-Rust `bf16` SwiGLU forward-pass bisimulation on a [`WireCartridgeManifestJson`].
 pub fn verify_wire_cartridge_bisimulation(
@@ -390,7 +395,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 &capture.extract_pre_mlp_rows(layer_idx, &same_mode_sib_indices)?,
             )?
             .quantize_bf16();
-            let g_hi_ceil = spec.gate_target + 0.55;
+            let g_hi_ceil = same_mode_gate_ceiling(spec.gate_target);
             for (r, &sib_idx) in same_mode_sib_indices.iter().enumerate() {
                 let x_sib = sib_pre.row(r);
                 let (min_gate, max_gate, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
@@ -399,7 +404,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                     max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
                     negative_rows_checked += 1;
                 } else {
-                    if min_gate < -0.15 {
+                    if min_gate < SAME_MODE_GATE_FLOOR {
                         bail!(
                             "Obligation {} co-mounted same-mode sibling row {sib_idx} fell into negative SiLU trough: min_gate={min_gate:.3}",
                             spec.obligation_id
