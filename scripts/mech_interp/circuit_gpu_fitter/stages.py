@@ -47,7 +47,7 @@ def _csr(data, offsets):
 def _fisher(stage, data):
     from .fisher.subcones import solve_fisher_reverse_bias_slot_pair
 
-    _roles(data, {"activations", "residuals", "target"}, {"world_ids", "pair_gram"})
+    _roles(data, {"activations", "residuals", "target"}, {"world_ids", "row_weights", "pair_gram"})
     tunables = {
         "pos_weight",
         "neg_weight",
@@ -90,29 +90,85 @@ def _fisher(stage, data):
     if not len(pos):
         raise ValueError("fisher_diode lacks a positive fit row")
     within = [pos]
+    fit_mass = {}
+    masses = worlds = None
+    if ("world_ids" in data) != ("row_weights" in data):
+        raise ValueError("Fisher root identities and row weights must be supplied together")
     if "world_ids" in data:
-        world = data["world_ids"].flatten()
-        if world.numel() != x.shape[0] or world.dtype not in (torch.int64, torch.int32):
-            raise ValueError("world_ids must be integer physical row labels")
-        fit = selected.fit_positive + selected.fit_negative + selected.fit_background
-        fit = tuple(dict.fromkeys(fit))
-        fit_world = _indices(world, fit)
-        fit_rows = _indices(x, fit)
-        within = [fit_rows[fit_world == w] for w in fit_world.unique()]
+
+        def row_vector(name):
+            value = data[name]
+            if value.shape not in ((len(x),), (len(x), 1)):
+                raise ValueError(f"{name} must index every measured row")
+            return value.reshape(-1)
+
+        worlds = row_vector("world_ids")
+        if (
+            worlds.dtype != torch.float64
+            or not torch.isfinite(worlds).all()
+            or (worlds != worlds.trunc()).any()
+            or (worlds < 0).any()
+            or (worlds > 2**53).any()
+        ):
+            raise ValueError("world_ids require exact nonnegative F64 root IDs")
+        worlds = worlds.to(torch.int64)
+        masses = row_vector("row_weights")
+        if not masses.is_floating_point() or not torch.isfinite(masses).all() or (masses <= 0).any():
+            raise ValueError("invalid Fisher row weights")
+        roots = {}
+        for partition, indices in vars(selected).items():
+            fold = partition.split("_", 1)[0]
+            group, inv, counts = _indices(worlds, indices).unique(return_inverse=True, return_counts=True)
+            if not torch.allclose(
+                _indices(masses, indices).double(), counts[inv].double().reciprocal(), atol=0.0, rtol=1e-8
+            ):
+                raise ValueError("Fisher row mass differs from inverse physical root multiplicity")
+            roots.setdefault(fold, set()).update(group.tolist())
+        if roots["fit"] & roots["guard"]:
+            raise ValueError("Fisher root crosses fit and guard")
+        within = []
+        within_mass = []
+        for role in ("positive", "negative", "background"):
+            indices = getattr(selected, "fit_" + role)
+            mass = _indices(masses, indices)
+            fit_mass[role + "_mass"] = mass
+            phys = _indices(worlds, indices)
+            vals = _indices(x, indices)
+            for root in phys.unique():
+                mask = phys == root
+                within.append(vals[mask])
+                within_mass.append(mass[mask])
+        fit_mass["within_mass"] = within_mass
     gram = data.get("pair_gram")
-    if gram is not None and (gram.shape != (x.shape[1], x.shape[1]) or not torch.allclose(gram, gram.T)):
-        raise ValueError("pair_gram must be a symmetric hidden-width matrix")
+    if gram is not None:
+        if worlds is None or gram.shape != (x.shape[1], x.shape[1]) or not torch.allclose(gram, gram.T):
+            raise ValueError(
+                "paired nuisance covariance requires physical root identities and symmetric hidden-width geometry"
+            )
+        # Rust binds its construction to matched fit-only post-divergence twins.
+        # Reject indefinite input before it can enter the precision matrix.
+        g = gram.double()
+        eps = max(1.0, g.diag().abs().amax().item()) * 1e-9
+        if torch.linalg.cholesky_ex(g + eps * torch.eye(len(g), device=g.device, dtype=g.dtype)).info.item():
+            raise ValueError("paired nuisance covariance is not positive semidefinite")
     scale = k.get(next(iter(sizes))).number()
     if scale <= 0:
         k.fail("expected positive fitted write scale or angle")
     if "angle_rad" in sizes:
         if scale >= math.pi / 2:
             k.fail("angle_rad must be below pi/2")
-        scale = math.tan(scale) * _indices(residual, selected.fit_positive).norm(dim=1).median().item()
+        norms = _indices(residual, selected.fit_positive).norm(dim=1)
+        if masses is None:
+            norm = norms.median()
+        else:
+            values, order = norms.sort()
+            cumulative = fit_mass["positive_mass"][order].double().cumsum(0)
+            norm = values[torch.searchsorted(cumulative, cumulative[-1] * 0.5)]
+        scale = math.tan(scale) * norm.item()
     direction = F.normalize(target, dim=0) * scale
     # A Rust stage represents one signed locus. Its physical slot span encodes
     # one actuator; distinct semantic subcones have their own issued stages.
-    gate, up = solve_fisher_reverse_bias_slot_pair(pos, [neg], bg, within, gram, **cfg)
+    gate, up = solve_fisher_reverse_bias_slot_pair(pos, [neg], bg, within, gram, **fit_mass, **cfg)
     out = dict(gate=gate.repeat(slots, 1), up=up.repeat(slots, 1), down=(direction / slots).repeat(slots, 1))
     metrics = {}
     for key, indices in vars(selected).items():

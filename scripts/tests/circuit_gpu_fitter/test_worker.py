@@ -121,6 +121,43 @@ class WorkerTest(unittest.TestCase):
             self.fit()
         self.assertEqual(self.outfile.read_bytes(), committed)
 
+    def test_root_weighted_fisher_is_invariant_to_replication_and_guard_changes(self):
+        self.fisher["inputs"].update(world_ids="worlds", row_weights="mass", pair_gram="paired")
+        self.fisher["kernel"] = {"kind": "fisher_diode", "slots": 2, "angle_rad": 0.11}
+        data = dict(
+            x=self.rows.repeat(1, 5),
+            r=self.rows.repeat(1, 5) * 2,
+            contrast=torch.tensor([0.0, 1.0] * 5),
+            worlds=torch.arange(7, dtype=torch.double)[:, None],
+            mass=torch.ones((7, 1), dtype=torch.double),
+            paired=torch.eye(10, dtype=torch.double),
+        )
+        self.write(data)
+        _, first = self.fit()
+        for name in ("x", "r", "worlds", "mass"):
+            data[name] = torch.cat((data[name], data[name][0:1]))
+        data["mass"][[0, 7]] = 0.5
+        self.fisher["selectors"]["fit_positive"].append(7)
+        data["x"][4:7] *= 37
+        data["r"][4:7] *= 100
+        self.write(data)
+        _, second = self.fit()
+        for key, arr in first.items():
+            self.assertTrue(torch.allclose(arr, second[key], rtol=1e-5, atol=1e-6), key)
+        data["paired"] = torch.zeros_like(data["paired"])
+        self.write(data)
+        _, unregularized = self.fit()
+        self.assertFalse(torch.allclose(unregularized["stage.1.gate"], first["stage.1.gate"]))
+        data["worlds"][4] = data["worlds"][1]
+        self.write(data)
+        with self.assertRaisesRegex(ValueError, "crosses fit and guard"):
+            self.fit()
+        data["worlds"][4] = 4
+        data["mass"][7] = 1.0
+        self.write(data)
+        with self.assertRaisesRegex(ValueError, "inverse physical root multiplicity"):
+            self.fit()
+
     def test_middle_shard_bytes_are_bound_before_load_and_after_measurement(self):
         from worker_common.checkpoint import (
             compute_installed_substrate_sha256,
