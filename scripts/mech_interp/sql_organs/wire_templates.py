@@ -44,7 +44,7 @@ def at_char(offsets, pos, anchor, fixture):
 def _check_fork(spec, prefix):
     offset = spec['fork_token_offset']
     minimum = spec['min_span_tokens']
-    if type(offset) is not int or type(minimum) is not int or not 0 < offset == len(prefix) or minimum <= offset + 1:
+    if type(offset) is not int or type(minimum) is not int or not 0 <= offset == len(prefix) or minimum <= offset + 1:
         raise ValueError(f"invalid RETURN fork offset/minimum span: {spec}")
     rows_id = spec['promote_token_id']
     empty_id, = spec['suppress_token_ids']
@@ -55,11 +55,18 @@ def _check_fork(spec, prefix):
 
 def result_contract(plan, tokenizer):
     spec = plan['payload_diodes']['result_array_open_diode']
-    prefix = tokenizer.encode('RETURN', add_special_tokens=False)
-    rows_id, empty_id = _check_fork(spec, prefix)
-    for branch, token_id in [(' rows', rows_id), (' empty', empty_id)]:
-        if tokenizer.encode('RETURN' + branch, add_special_tokens=False) != prefix + [token_id]:
-            raise ValueError(f"plan token {token_id} is not {branch!r} at RETURN fork")
+    prefixes = []
+    for branch, target in [('rows', spec['promote_token_id']), ('empty', spec['suppress_token_ids'][0])]:
+        wire = 'RETURN ' + branch
+        ids, offsets = encoded_offsets(tokenizer, wire)
+        cursor = at_char(offsets, len('RETURN '), branch, 'Result selector')
+        if ids[cursor] != target:
+            raise ValueError(f"plan token {target} disagrees with checkpoint at the {branch!r} fork")
+        prefixes.append(ids[:cursor])
+    if prefixes[0] != prefixes[1]:
+        raise ValueError('Result alternatives lack a shared token prefix at the selector')
+    prefix = prefixes[0]
+    _check_fork(spec, prefix)
     return {**spec, 'return_prefix_token_ids': prefix}
 
 
@@ -100,8 +107,20 @@ def result_rows(meta, world_ids, fork, tokenizer):
             if 'competitor_by_row' in record:
                 _check_competitor_rows(record['competitor_by_row'], row_count)
     rows_id, empty_id = _check_fork(fork, fork['return_prefix_token_ids'])
-    labels = {rows_id: set(checked_indices(meta, 'nonempty_result_pos2_indices')),
-              empty_id: set(checked_indices(meta, 'empty_result_pos2_indices'))}
+    labels = {rows_id: set(checked_indices(meta, 'nonempty_result_fork_rows')),
+              empty_id: set(checked_indices(meta, 'empty_result_fork_rows'))}
+    if meta.get('operational_tape') is not None:
+        from .operational_replay import result_capture_selectors
+        found = {key: set() for key in labels}
+        for row, prefix, target in result_capture_selectors(meta, world_ids):
+            if tuple(prefix) != tuple(fork['return_prefix_token_ids']) or target not in labels:
+                raise ValueError(f'Result row {row}: physical selector differs from the calibrated fork')
+            found[target].add(row)
+        if found != labels or not all(found.values()):
+            raise ValueError('missing, stale, or overlapping capture Result fork labels')
+        selectors = set.union(*found.values())
+        interior = [i for i, bank in enumerate(banks) if bank == 'ModePayload:Result' and i not in selectors]
+        return found, interior
     found = {key: set() for key in labels}
     interior = []
     for (_, bank), run in groupby(range(len(banks)), key=lambda i: (world_ids[i], banks[i])):

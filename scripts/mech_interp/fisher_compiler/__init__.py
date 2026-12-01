@@ -113,7 +113,7 @@ from .subcones import (
 
 class _SolveObligations:
     def solve_payload(self):
-        newline_family_set = {int(t) for t in self.period_plan.get("newline_family_token_ids", [198, 271, 695])}
+        newline_family_set = set(self.period_plan["newline_family_token_ids"]) if self.period_plan else set()
         promote_period_raw = self.period_plan.get("promote_token_id")
         promote_period_tid = int(promote_period_raw) if promote_period_raw is not None else None
         mgr_sub_scale = float(self.period_plan.get("manager_subtract_scale", 0.92))
@@ -174,8 +174,8 @@ class _SolveObligations:
                     pooled_closer_groups[grp_key] = (gp_idx, gn_idx)
         cached_closer_pairs: Dict[Tuple[str, int], List[Tuple[torch.Tensor, torch.Tensor]]] = {}
 
-        # Pre-index `ModePayload:Write` DML verb openers (`8966`, `12334`, `14011`) in `fit_trajs`
-        # for zero-canyon Cursor-Gate ⊗ Linear-Up Verb Decoding:
+        # Match observed Write openers to the checkpoint-bound SQL recipe.
+        write_starters = set(self.payload_plan.get("write_openers", ()))
         write_opener_obs = [
             ob_w for ob_w in self.meta["obligations"]
             if ob_w.get("bank_name") == "ModePayload:Write"
@@ -188,6 +188,8 @@ class _SolveObligations:
             wid = ob_w["obligation_id"]
             rc_w = ob_w.get("readout_contrast") or {}
             prom_w = rc_w.get("promote_token_ids") or []
+            if len(prom_w) != 1 or prom_w[0] not in write_starters:
+                raise ValueError(f"{wid}: Write opener contradicts checkpoint-bound DML starters")
             if prom_w:
                 v_w = self._tok_eff(int(prom_w[0]))
                 if v_w is not None:

@@ -348,7 +348,7 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(fork['return_prefix_token_ids'], rows[:1])
                 tokens = rows + empty
                 meta = dict(capture_row_token_ids=tokens, capture_row_banks=['ModePayload:Result'] * len(tokens),
-                            nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[span + 1])
+                            nonempty_result_fork_rows=[1], empty_result_fork_rows=[span + 1])
                 worlds = [12] * span + [13] * len(empty)
                 labels, interior = wire.result_rows(meta, worlds, fork, tokenizer)
                 self.assertEqual(labels, {rows[1]: {1}, empty[1]: {span + 1}})
@@ -359,7 +359,7 @@ class WireTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         wire.result_contract({'payload_diodes': {'result_array_open_diode': fork | change}}, tokenizer)
                 for changes, world_ids, spec in [({}, worlds[1:], fork), ({}, worlds, fork | dict(min_span_tokens=span + 1)),
-                        (dict(empty_result_pos2_indices=[1, span + 1]), worlds, fork),
+                        (dict(empty_result_fork_rows=[1, span + 1]), worlds, fork),
                         (dict(capture_row_token_ids=[True] + tokens[1:]), worlds, fork),
                         (dict(capture_row_token_ids=rows + [0] + empty[1:]), worlds, fork),
                         (dict(capture_row_token_ids=empty + rows), worlds, fork)]:
@@ -370,7 +370,7 @@ class WireTests(unittest.TestCase):
                     malformed[cursor + 1] = tokens[-1]
                     with self.assertRaisesRegex(ValueError, 'expected newline'):
                         wire.result_rows(dict(meta, capture_row_token_ids=malformed), worlds, fork, tokenizer)
-                for field, valid in [('empty_result_pos2_indices', span + 1), ('nonempty_result_pos2_indices', 1),
+                for field, valid in [('empty_result_fork_rows', span + 1), ('nonempty_result_fork_rows', 1),
                                      ('positive_prompt_indices', 1), ('negative_prompt_indices', 1), ('background_prompt_indices', 1)]:
                     for invalid in (True, float(valid), str(valid), -1, len(tokens)):
                         record = {field: [invalid]}
@@ -389,9 +389,37 @@ class WireTests(unittest.TestCase):
             fork = dict(promote_token_id=rows[1], suppress_token_ids=[empty[1]], fork_token_offset=1,
                         min_span_tokens=size, return_prefix_token_ids=rows[:1])
             meta = dict(capture_row_token_ids=rows + empty, capture_row_banks=['ModePayload:Result'] * (2 * size),
-                        empty_result_pos2_indices=[size + 1], nonempty_result_pos2_indices=[1])
+                        empty_result_fork_rows=[size + 1], nonempty_result_fork_rows=[1])
             found, _ = wire.result_rows(meta, [0] * size + [1] * size, fork, tokenizer)
             self.assertEqual(found, {rows[1]: {1}, empty[1]: {size + 1}})
+
+    def test_result_selector_projects_through_sparse_capture_and_can_be_the_first_token(self):
+        tokenizer = fixture_tokenizer()
+        tokenizer.add_tokens(['RETURN rows', 'RETURN empty'])
+        targets = [tokenizer.encode('RETURN ' + s, add_special_tokens=False)[0] for s in ('rows', 'empty')]
+        fork = wire.result_contract({'payload_diodes': {'result_array_open_diode': dict(
+            promote_token_id=targets[0], suppress_token_ids=targets[1:], fork_token_offset=0,
+            min_span_tokens=3)}}, tokenizer)
+        self.assertEqual(fork['return_prefix_token_ids'], [])
+        banks = ['OrientTrunk'] * 2 + ['ModePlan:Result'] + ['ModePayload:Result'] * 2
+        row_ids = [1, 2, 3, targets[0], 4, 1, 2, 3, targets[1], 4]
+        raw_spans, decisions = [], []
+        for world, token in enumerate(targets):
+            raw_spans.append(dict(token_ids=[8, token, 5, 6, 4]))
+            tape = dict(turn=[None, None, world, None], result_fork=dict(span=world, token=1),
+                        payload=dict(span=world, tokens=[1, 5]),
+                        capture_positions=dict(plan_tokens=[2, 3], router_background_count=1, payload_offsets=[0, 3]))
+            decisions.append(dict(tape=tape, router_row=5 * world, capture_row_count=5,
+                                  world_id=world, expected_mode='Result'))
+        meta = dict(operational_tape=dict(spans=raw_spans), oracle_decisions=decisions,
+                    capture_row_banks=banks * 2, capture_row_token_ids=row_ids,
+                    nonempty_result_fork_rows=[3], empty_result_fork_rows=[8])
+        worlds = [0] * 5 + [1] * 5
+        self.assertEqual(wire.result_rows(meta, worlds, fork, tokenizer),
+                         ({targets[0]: {3}, targets[1]: {8}}, [4, 9]))
+        decisions[0]['tape']['capture_positions']['payload_offsets'] = [1, 3]
+        with self.assertRaisesRegex(ValueError, 'sparse capture'):
+            wire.result_rows(meta, worlds, fork, tokenizer)
 
     def test_competitor_map_uses_json_row_keys_and_integer_token_ids(self):
         tokenizer = fixture_tokenizer()
@@ -400,7 +428,7 @@ class WireTests(unittest.TestCase):
         worlds = [0] * 4 + [1] * 4 + [2] * 4
         meta = dict(capture_row_token_ids=[1, 2, 4, 5, 1, 3, 4, 5] + [0] * 4,
                     capture_row_banks=['ModePayload:Result'] * 8 + ['Base'] * 4,
-                    nonempty_result_pos2_indices=[1], empty_result_pos2_indices=[5])
+                    nonempty_result_fork_rows=[1], empty_result_fork_rows=[5])
 
         def validate(obligation):
             return wire.result_rows(dict(meta, obligations=[obligation]), worlds, fork, tokenizer)

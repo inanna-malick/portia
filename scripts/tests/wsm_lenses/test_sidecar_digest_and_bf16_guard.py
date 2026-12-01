@@ -53,7 +53,7 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
     def test_enabled_payload_without_positive_fit_rows_fails(self) -> None:
         obligation = {"bank_name": "ModePayload:Read", "obligation_id": "read_opener",
                       "positive_prompt_indices": [0], "negative_prompt_indices": [], "background_prompt_indices": []}
-        state = SimpleNamespace(period_plan={"promote_token_id": 198}, meta={"obligations": [obligation]},
+        state = SimpleNamespace(period_plan={"promote_token_id": 198, "newline_family_token_ids": [198]}, payload_plan={}, meta={"obligations": [obligation]},
                                 fit_trajs={1}, traj_ids=[0], router_only=False, non_orient_obs_by_bank={})
         with self.assertRaisesRegex(ValueError, "read_opener.*no positive fit rows"):
             _SolveObligations.solve_payload(state)

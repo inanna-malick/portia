@@ -352,8 +352,8 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                 "residuals": {"1": r_mat},
                 "row_trajectory_ids": [0] * n_rows,
                 "capture_row_banks": row_banks,
-                "nonempty_result_pos2_indices": [readonly_payload[2]],
-                "empty_result_pos2_indices": [verified_payload[2]],
+                "nonempty_result_fork_rows": [readonly_payload[2]],
+                "empty_result_fork_rows": [verified_payload[2]],
                 "lowered_circuit_plan": plan,
                 "compiler_weight_geometry": {
                     "norm_weight": norm_w,

@@ -118,7 +118,7 @@ def observation_capture(post):
     raw = data['operational_tape']
     template = data['oracle_decisions'][0]
     data['oracle_decisions'] = []
-    for idx, (kind, body) in enumerate([('catalog', '-- jobs'), ('describe', 'CREATE TABLE jobs(id INT);'), ('read', ' id \n----\n 1 \n(1 rows)')]):
+    for idx, (kind, body) in enumerate([('catalog', '-- jobs'), ('describe', 'CREATE TABLE jobs(id INT);'), ('read', ' id \n----\n 1 \n(1 row)')]):
         text = '<|im_start|>user\n<tool_response>\n' + body + '\n</tool_response><|im_end|>\n'
         span = dict(kind={'ToolObservation': {'turn_index': 0, 'event_id': '', 'route': 'ToDatabase'}},
                     requested_bank='Prefill:ToolObs', resolved_bank='Base', pen='HarnessPen', text=text, token_ids=list(text.encode()))

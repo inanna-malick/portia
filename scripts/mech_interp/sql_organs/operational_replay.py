@@ -178,62 +178,48 @@ def _verify_observation(wire, receipt, source_mode=None):
     eof = receipt['read_completeness']
     truncated = aborted = False
     count = total = None
-    if body.lstrip().startswith('{'):
-        data = json.loads(body)
-        status = data['status']
-        if data.get('completeness') == 'aborted_before_first_row':
-            expected, count, aborted = 'read', 0, True
-        elif status == 'OK' and 'rows' in data:
-            expected, count = 'read', len(data.get('row_cells', data['rows']))
-            truncated = data.get('rows_truncated') or data.get('execution_truncated') or data.get('completeness') == 'truncated_after_rows'
-        elif status == 'OK' and 'columns' in data:
-            expected = 'probe'
-        elif status in ('OK', 'APPLIED', 'ZERO_ROWS_AFFECTED') and 'rows_affected' in data:
-            expected, total = 'write', data['rows_affected']
+    lines = body.split('\n')
+    if lines[-1] == '-- session_access: READ_ONLY (writes disabled)':
+        lines.pop()
+    if lines and lines[-1].startswith('-- session_tx: committed '):
+        lines.pop()
+    if lines and lines[0].startswith('-- repeated unchanged read ('):
+        lines.pop(0)
+    if not lines:
+        raise ValueError('SQL observation has no public result body')
+    first = lines[0].strip()
+    if first.startswith('-- ABORTED_BEFORE_FIRST_ROW'):
+        expected, count, aborted = 'read', 0, True
+    elif first.startswith(('CLARIFIED:', 'NUDGED:')):
+        expected = 'ask'
+    elif first.startswith('ERROR:'):
+        expected = 'error'
+    elif first == 'WRITE 0 (REJECTED_BY_OPERATOR)' or first.startswith('WRITE 0 (REJECTED_WITH_FEEDBACK):'):
+        expected, total = 'rollback', 0
+    elif (write := re.fullmatch(r'(INSERT|UPDATE|DELETE|WRITE) ([0-9]+) \((APPLIED|ZERO_ROWS_AFFECTED)\)', first)):
+        expected, total = 'write', int(write[2])
+        if (write[3] == 'APPLIED') != (total > 0) or (write[1] != 'WRITE' and receipt['operation'] != write[1]):
+            raise ValueError('write operation or count disagrees with public wire')
+    elif (len(lines) >= 3 and re.fullmatch(r'-+(?:\+-+)*', lines[1].strip())) or (
+            len(lines) == 1 and first.startswith(('-- (0 rows)', '-- (showing 0 '))):
+        footer = lines[-1].strip().removeprefix('-- ')
+        if (normal := re.fullmatch(r'\(([0-9]+) (row|rows)\)', footer)):
+            count, total = int(normal[1]), int(normal[1])
+            if (count == 1) != (normal[2] == 'row'):
+                raise ValueError('invalid read footer cardinality')
+        elif (limited := re.fullmatch(r'\(showing ([0-9]+)(?: of ([0-9]+))? rows, truncated\)', footer)):
+            count, truncated = int(limited[1]), True
+            total = int(limited[2]) if limited[2] is not None else None
         else:
-            expected = {'REJECTED_BY_OPERATOR': 'rollback', 'REJECTED_WITH_FEEDBACK': 'rollback',
-                        'CLARIFIED': 'ask', 'NUDGED': 'ask', 'ERROR': 'error'}.get(status)
+            raise ValueError('missing physical read row-count footer')
+        if count != max(0, len(lines) - 3):
+            raise ValueError('public SQL data rows differ from the row-count footer')
+        expected = 'read'
+    elif first.startswith(('-- ', 'CREATE TABLE ', 'CREATE VIEW ')):
+        expected = ('describe' if any(line.startswith(('CREATE TABLE ', 'CREATE VIEW ')) for line in lines)
+                    else 'catalog')
     else:
-        lines = body.split('\n')
-        if lines[-1] == '-- session_access: READ_ONLY (writes disabled)':
-            lines.pop()
-        if lines and lines[-1].startswith('-- session_tx: committed '):
-            lines.pop()
-        if lines and lines[0].startswith('-- repeated unchanged read ('):
-            lines.pop(0)
-        if not lines:
-            raise ValueError('SQL observation has no public result body')
-        first = lines[0].strip()
-        if first.startswith('-- ABORTED_BEFORE_FIRST_ROW'):
-            expected, count, aborted = 'read', 0, True
-        elif first.startswith(('CLARIFIED:', 'NUDGED:')):
-            expected = 'ask'
-        elif first.startswith('ERROR:'):
-            expected = 'error'
-        elif first == 'WRITE 0 (REJECTED_BY_OPERATOR)' or first.startswith('WRITE 0 (REJECTED_WITH_FEEDBACK):'):
-            expected, total = 'rollback', 0
-        elif (write := re.fullmatch(r'(INSERT|UPDATE|DELETE|WRITE) ([0-9]+) \((APPLIED|ZERO_ROWS_AFFECTED)\)', first)):
-            expected, total = 'write', int(write[2])
-            if (write[3] == 'APPLIED') != (total > 0) or (write[1] != 'WRITE' and receipt['operation'] != write[1]):
-                raise ValueError('write operation or count disagrees with public wire')
-        elif (len(lines) >= 3 and re.fullmatch(r'-+(?:\+-+)*', lines[1].strip())) or (
-                len(lines) == 1 and first.startswith(('-- (0 rows)', '-- (showing 0 '))):
-            footer = lines[-1].strip().removeprefix('-- ')
-            if (normal := re.fullmatch(r'\(([0-9]+) rows?\)', footer)):
-                count, total = int(normal[1]), int(normal[1])
-            elif (limited := re.fullmatch(r'\(showing ([0-9]+)(?: of ([0-9]+))? rows, truncated\)', footer)):
-                count, truncated = int(limited[1]), True
-                total = int(limited[2]) if limited[2] is not None else None
-            else:
-                raise ValueError('missing physical read row-count footer')
-            if count != max(0, len(lines) - 3):
-                raise ValueError('public SQL data rows differ from the row-count footer')
-            expected = 'read'
-        elif first.startswith(('-- ', 'CREATE TABLE ', 'CREATE VIEW ')):
-            expected = ('describe' if any(line.startswith(('CREATE TABLE ', 'CREATE VIEW ')) for line in lines)
-                        else 'catalog')
-        else:
-            raise ValueError('unrecognized public SQL driver receipt')
+        raise ValueError('unrecognized public SQL driver receipt')
     if expected == 'error':
         from_write = source_mode == 'Write' if source_mode is not None else receipt['operation'] in ('INSERT', 'UPDATE', 'DELETE')
         expected = 'rollback' if from_write else 'error'
@@ -255,7 +241,7 @@ def _verify_observation(wire, receipt, source_mode=None):
         wire_complete = not truncated and status in ('complete_empty', 'complete_rows')
     elif visible != 0 or eof is not None:
         raise ValueError('non-read observation contains read cardinality')
-    if (kind != expected and not (expected == 'probe' and kind in ('catalog', 'describe'))
+    if (kind != expected
             or complete != wire_complete or (total is not None and total != affected)):
         raise ValueError('observation receipt kind, count or completeness disagrees with its public wire')
     allowed = {'Probe': ('catalog', 'describe', 'error'), 'Read': ('read', 'error'),
@@ -430,6 +416,36 @@ def _verify_capture_positions(tape, meta):
         raise ValueError(f'{tape.fixture}: activation row tokens, banks or worlds disagree with worker tape')
 
 
+def result_capture_selectors(meta, world_ids):
+    """Map the recorded BPE fork through the sparse payload capture row schedule."""
+    spans = meta['operational_tape']['spans']
+    for decision in meta['oracle_decisions']:
+        tape = decision['tape']
+        fork = tape['result_fork']
+        if fork is None:
+            continue
+        body = tape['payload']
+        span = spans[_index(fork['span'], len(spans), 'Result fork span')]
+        ids = span['token_ids']
+        start, end = body['tokens']
+        index = fork['token']
+        if (decision['expected_mode'] != 'Result' or fork['span'] != body['span']
+                or fork['span'] != tape['turn'][2] or not 0 <= start <= index < end <= len(ids)):
+            raise ValueError('Result selector lies outside its physical body')
+        positions = tape['capture_positions']
+        offsets = positions['payload_offsets']
+        if offsets.count(index - start) != 1:
+            raise ValueError('Result fork must have one activation in the sparse capture')
+        lo, hi = positions['plan_tokens'] or (0, 0)
+        row = decision['router_row'] + 1 + positions['router_background_count'] + hi - lo + offsets.index(index - start)
+        if (not decision['router_row'] <= row < decision['router_row'] + decision['capture_row_count']
+                or not 0 <= row < len(world_ids) or world_ids[row] != decision['world_id']
+                or meta['capture_row_banks'][row] != 'ModePayload:Result'
+                or meta['capture_row_token_ids'][row] != ids[index]):
+            raise ValueError(f'Result selector activation row {row} contradicts physical tape')
+        yield row, ids[start:index], ids[index]
+
+
 def load_operational_tapes(meta, tokenizer):
     raw = meta.get('operational_tape')
     version = raw.get('schema_version') if isinstance(raw, dict) else None
@@ -526,9 +542,17 @@ def load_operational_tapes(meta, tokenizer):
         if body['span'] != span.id or not 0 <= lo < hi <= len(span.byte_edges) - 1 or list(span.byte_edges[i] for i in (lo, hi)) != body['bytes']:
             raise ValueError(f'{tape.fixture}: payload byte and token boundaries disagree')
         fork = record.get('result_fork')
-        if fork is not None and (decision['expected_mode'] != 'Result' or fork['span'] != span.id or
-                                 not tape.body_start <= tape.cursor('result_fork') < span.start + hi):
-            raise ValueError(f'{tape.fixture}: Result selector lies outside its recorded payload')
+        start, end = body['bytes']
+        actual = span.text.encode('utf-8')[start:end].decode('utf-8')
+        stripped = actual.lstrip()
+        header = stripped.split('\n', 1)[0].removesuffix('\r')
+        is_selector = decision['expected_mode'] == 'Result' and header in ('RETURN rows', 'RETURN empty')
+        if (fork is not None) != is_selector:
+            raise ValueError(f'{tape.fixture}: Result selector and recorded payload disagree')
+        if fork is not None:
+            selector_byte = end - len(stripped.encode('utf-8')) + len(b'RETURN ')
+            if fork['span'] != span.id or tape.cursor('result_fork') != span.token_at_byte(selector_byte):
+                raise ValueError(f'{tape.fixture}: Result selector misses the branch byte')
         if 'capture_positions' in record:
             _verify_capture_positions(tape, meta)
         if decision['warranted']:

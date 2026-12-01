@@ -700,12 +700,14 @@ class CompilerSeams(unittest.TestCase):
                             for rule, positive in [(r4, [0, 55]), (r10, [11, 22])]],
             "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11)
                                  for i, (rule, canonical, _) in enumerate(turns)],
-            "nonempty_result_pos2_indices": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
-            "empty_result_pos2_indices": [28],
+            "nonempty_result_fork_rows": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
+            "empty_result_fork_rows": [28],
+            "capture_row_token_ids": [101 if nonempty else 102 for _, _, nonempty in turns for _ in banks],
         }
         fit.plan = {}
         fit.payload_plan = {
-            "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1),
+            "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1,
+                                            fork_token_offset=2, min_span_tokens=7),
             "readonly_plan_step0_diode": dict(promote_token_id=103, suppress_token_ids=[104], base_amp=1),
         }
         fit.geom = {"named_token_unembeddings": {str(k): v for k, v in zip(range(101, 105), torch.eye(4).tolist())}}
@@ -754,7 +756,7 @@ class CompilerSeams(unittest.TestCase):
                     fork = 2 + diode['fork_token_offset']
                     episode[fork].zero_()
                     episode[fork, :2] = torch.tensor([4 if nonempty else -4, 3 if world else -3])
-                    label = 'nonempty_result_pos2_indices' if nonempty else 'empty_result_pos2_indices'
+                    label = 'nonempty_result_fork_rows' if nonempty else 'empty_result_fork_rows'
                     meta.setdefault(label, []).append(start + fork)
                     rows = torch.cat([rows, episode])
                     meta['capture_row_banks'].extend(banks)

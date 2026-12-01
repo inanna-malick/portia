@@ -350,8 +350,8 @@ def _build_postthink_9b_capture_bundle(
         "row_trajectory_ids": world_ids,
         "capture_row_banks": row_banks,
         "capture_row_token_ids": row_tokens,
-        "nonempty_result_pos2_indices": nonempty_res_pos,
-        "empty_result_pos2_indices": empty_res_pos,
+        "nonempty_result_fork_rows": nonempty_res_pos,
+        "empty_result_fork_rows": empty_res_pos,
         "obligations": obligations,
         "compiler_weight_geometry": {
             "norm_weight": [0.05] * d_model,
@@ -733,12 +733,12 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 self.assertEqual({entry['cursor_offset'] for entry in banks['ModePayload:Result']['30']},
                                  {fork_spec['fork_token_offset']})
                 fork_rows = (
-                    {6761: set(meta["nonempty_result_pos2_indices"]), 4147: set(meta["empty_result_pos2_indices"])},
+                    {6761: set(meta["nonempty_result_fork_rows"]), 4147: set(meta["empty_result_fork_rows"])},
                     [
                         i
                         for i, b in enumerate(meta["capture_row_banks"])
                         if b == "ModePayload:Result"
-                        and i not in set(meta["nonempty_result_pos2_indices"]) | set(meta["empty_result_pos2_indices"])
+                        and i not in set(meta["nonempty_result_fork_rows"]) | set(meta["empty_result_fork_rows"])
                     ],
                 )
                 sil = rails.measure_interior_silence(manifest, meta, tensors, meta["row_trajectory_ids"], {1}, fork_spec, fork_rows)
