@@ -15,7 +15,8 @@ const DENSE_4B: &str = r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"
 // Keep alias resolution and checkpoint lowering offline under deterministic, contiguous vocabularies.
 fn fixture_checkpoint(dir: &std::path::Path, family: &str, width: usize, layers: usize, intermediate: usize) {
     let schedule: Vec<_> = (0..layers).map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" }).collect();
-    let cfg=serde_json::json!({"_name_or_path":family,"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","dtype":"bfloat16","hidden_size":width,"num_hidden_layers":layers,"intermediate_size":intermediate,"layer_types":schedule}});
+    let query_heads = if width.is_multiple_of(8) { 8 } else { 1 };
+    let cfg=serde_json::json!({"_name_or_path":family,"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","dtype":"bfloat16","hidden_size":width,"num_attention_heads":query_heads,"num_key_value_heads":1,"head_dim":width/query_heads,"num_hidden_layers":layers,"intermediate_size":intermediate,"layer_types":schedule}});
     std::fs::write(dir.join("config.json"),cfg.to_string()).unwrap();
     // A valid empty safetensors file binds this offline fixture's weight metadata.
     std::fs::write(dir.join("model.safetensors"), [8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', 32, 32, 32, 32, 32, 32]).unwrap();
