@@ -1,7 +1,7 @@
 //! Locale-specific register and equivalent ways to express public request operators.
 //! Scope-bearing material has no default rewrite rule. In particular, the relation,
 //! polarity, quantifiers, conditions, authority, dates and identifiers stay in order.
-use portia_nursery::procedural_sql::{PersonaCard, ScenarioLanguage};
+use portia_nursery::procedural_sql::ScenarioLanguage;
 
 pub(super) struct Register {
     pub openings: [&'static str; 8],
@@ -35,6 +35,36 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                     "i would like to know",
                 ],
                 &["can you", "could you", "would you"],
+                &["can we", "could we"],
+                &["mean runtime", "average runtime"],
+                &["a mean of", "an average of"],
+                &["the entire deployment", "the deployment as a whole"],
+                &["the total", "the overall total"],
+                &["a single", "one single"],
+                &["the one missing", "the single missing"],
+                &["even the ones still", "including the ones still"],
+                &["still in progress", "still running"],
+                &[
+                    "could you give me",
+                    "would you give me",
+                    "could you show me",
+                    "would you show me",
+                ],
+                &[
+                    "i need the",
+                    "i would like the",
+                    "i’d like the",
+                    "i'd like the",
+                ],
+                &["before we move", "before moving", "prior to moving"],
+                &[
+                    "first check that",
+                    "first verify that",
+                    "first confirm that",
+                ],
+                &["and no positive", "and that no positive"],
+                &["verify the", "check the"],
+                &["from our last check", "from our previous check"],
                 &["on this shift", "during this shift"],
                 &["find out whether", "check whether", "determine whether"],
                 &["including", "inclusive of"],
@@ -43,7 +73,25 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 &["remove", "delete"],
                 &["list", "enumerate"],
                 &["afterwards", "afterward"],
-                &["before", "prior to"],
+                &["before we retry", "prior to retrying", "before retrying"],
+                &["before the", "prior to the"],
+                &["has not", "hasn't"],
+                &["is not", "isn't"],
+                &["did not", "didn't"],
+                &["do not", "don't"],
+                &["cannot", "can't"],
+                &["does not", "doesn't"],
+                &[
+                    "can you check",
+                    "could you check",
+                    "would you check",
+                    "please check",
+                ],
+                &["can you confirm", "could you confirm", "please confirm"],
+                &["which ones", "which of them"],
+                &["is missing", "is absent"],
+                &["is recorded", "is documented"],
+                &["which records", "which entries"],
                 &["again", "once more"],
                 &["any matching", "any corresponding"],
                 &["were on the roster", "appeared on the roster"],
@@ -80,6 +128,10 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["谢谢。", "麻烦了。", "多谢帮忙。"],
             equivalents: &[
                 &["一共", "总共"],
+                &["记录了", "记载了"],
+                &["请列出", "请列明"],
+                &["核对", "核实"],
+                &["给我", "为我"],
                 &["请告诉我", "我想知道"],
                 &["全部", "所有"],
                 &["包括", "包含"],
@@ -103,6 +155,10 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Gracias.", "Muchas gracias.", "Te agradezco la ayuda."],
             equivalents: &[
                 &["cuántas", "qué cantidad de"],
+                &["por favor indica", "indica por favor"],
+                &["quiero saber", "necesito saber"],
+                &["se registró", "quedó registrado"],
+                &["informe", "reporte"],
                 &["dime", "indícame"],
                 &["muestra", "enseña"],
                 &["incluyendo", "con inclusión de"],
@@ -131,6 +187,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             ],
             equivalents: &[
                 &["教えてください", "知らせてください"],
+                &["確認してください", "確認をお願いします"],
+                &["一覧にしてください", "一覧にまとめてください"],
+                &["お願いします", "お願いいたします"],
                 &["含めて", "含め"],
                 &["除いてください", "除外してください"],
                 &["全件", "すべての件"],
@@ -152,6 +211,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Спасибо.", "Благодарю.", "Спасибо за помощь."],
             equivalents: &[
                 &["сколько", "какое количество"],
+                &["проверь", "проверьте"],
+                &["перечисли", "перечислите"],
+                &["хочу узнать", "мне нужно узнать"],
                 &["покажи", "покажите"],
                 &["скажи", "уточни"],
                 &["ещё раз", "повторно"],
@@ -175,6 +237,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Danke.", "Vielen Dank.", "Danke fürs Nachsehen."],
             equivalents: &[
                 &["wie viele", "wie viele insgesamt"],
+                &["ich möchte wissen", "ich würde gerne wissen"],
+                &["kannst du", "könntest du"],
+                &["prüfe bitte", "bitte prüfe"],
                 &["zeig mir", "nenne mir"],
                 &["einschließlich", "inklusive"],
                 &["ausklammern", "ausschließen"],
@@ -198,6 +263,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Merci.", "Merci beaucoup.", "Merci pour ton aide."],
             equivalents: &[
                 &["combien de", "quel nombre de"],
+                &["je voudrais savoir", "j’aimerais savoir"],
+                &["peux-tu", "pourrais-tu"],
+                &["vérifie", "vérifiez"],
                 &["indique-moi", "dis-moi"],
                 &["montre-moi", "présente-moi"],
                 &["y compris", "en incluant"],
@@ -221,6 +289,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Terima kasih.", "Makasih.", "Terima kasih atas bantuannya."],
             equivalents: &[
                 &["berapa", "berapa banyak"],
+                &["saya ingin tahu", "saya perlu tahu"],
+                &["periksa", "cek"],
+                &["yang tercatat", "yang terdata"],
                 &["tampilkan", "tunjukkan"],
                 &["termasuk", "mencakup"],
                 &["abaikan", "jangan hitung"],
@@ -251,18 +322,17 @@ pub(super) fn remove_frame<'a>(mut text: &'a str, reg: &Register) -> &'a str {
     text
 }
 
-pub(super) fn persona_prompt(text: &str, language: ScenarioLanguage, card: PersonaCard) -> String {
+/// Greeting, punctuation, spacing, and case alone do not make an authored paraphrase.
+pub(super) fn distinct_body(left: &str, right: &str, language: ScenarioLanguage) -> bool {
     let reg = register(language);
-    let i = PersonaCard::ALL
-        .iter()
-        .position(|p| *p == card)
-        .expect("complete persona inventory");
-    let body = remove_frame(text, &reg);
-    let frame = reg.openings[i];
-    if frame.is_empty() {
-        return body.to_owned();
-    }
-    format!("{frame} {body}")
+    let body = |value: &str| {
+        words(remove_frame(value, &reg))
+            .into_iter()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    body(left) != body(right)
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -270,11 +340,7 @@ fn words(text: &str) -> Vec<String> {
     // word order. Remove sentence-terminal punctuation only at the very end.
     let mut words = Vec::new();
     let mut word = String::new();
-    for c in text
-        .trim_end_matches(['.', '!', '。', '！'])
-        .chars()
-        .flat_map(char::to_lowercase)
-    {
+    for c in text.trim_end_matches(['.', '!', '。', '！']).chars() {
         if portia_nursery::procedural_sql::SqlPromptLexemeScanner::is_word_script_char(c) {
             word.push(c);
         } else {
@@ -292,8 +358,40 @@ fn words(text: &str) -> Vec<String> {
     words
 }
 
+fn phrase_at(tokens: &[String], start: usize, phrase: &[String]) -> bool {
+    let Some(span) = tokens.get(start..start + phrase.len()) else {
+        return false;
+    };
+    let previous = start
+        .checked_sub(1)
+        .and_then(|i| tokens.get(i))
+        .map(String::as_str);
+    let boundary = previous.is_none_or(|p| {
+        matches!(
+            p,
+            "." | "?" | "!" | "。" | "？" | "！" | "¿" | "¡" | ":" | ";" | ","
+        )
+    });
+    // A standalone action word is editable only as an operator. Lowercase data in
+    // "named keep" remains an operand even though "keep" is also an imperative.
+    if phrase.len() == 1
+        && ["keep", "retain", "remove", "delete", "list", "enumerate"].contains(&phrase[0].as_str())
+        && !boundary
+        && !previous
+            .is_some_and(|p| matches!(p, "to" | "then" | "please" | "and" | "or" | "must" | "you"))
+    {
+        return false;
+    }
+    span.iter()
+        .zip(phrase)
+        .enumerate()
+        .all(|(i, (word, expected))| {
+            word == expected || i == 0 && boundary && word.to_lowercase() == *expected
+        })
+}
+
 fn kernel(value: &str, reg: &Register) -> Vec<String> {
-    let mut tokens = words(remove_frame(value, reg));
+    let tokens = words(remove_frame(value, reg));
     let mut rules: Vec<_> = reg
         .equivalents
         .iter()
@@ -308,18 +406,43 @@ fn kernel(value: &str, reg: &Register) -> Vec<String> {
     let mut result = Vec::new();
     let mut pos = 0;
     while pos < tokens.len() {
-        if let Some((from, label)) = rules
-            .iter()
-            .find(|(from, _)| tokens[pos..].starts_with(from))
-        {
+        if let Some((from, label)) = rules.iter().find(|(from, _)| phrase_at(&tokens, pos, from)) {
             pos += from.len();
             result.push(label.clone());
         } else {
-            result.push(std::mem::take(&mut tokens[pos]));
+            result.push(tokens[pos].clone());
             pos += 1;
         }
     }
     result
+}
+
+/// Concrete edit positions avoid inviting an author to guess replacements for an
+/// unlisted predicate. The response still contains their complete authored wording.
+pub(super) fn applicable_edits(
+    text: &str,
+    lang: ScenarioLanguage,
+) -> Vec<(&'static str, Vec<&'static str>)> {
+    let reg = register(lang);
+    let tokens = words(remove_frame(text, &reg));
+    reg.equivalents
+        .iter()
+        .flat_map(|group| {
+            group.iter().filter_map(|&phrase| {
+                let matcher = words(phrase);
+                ((0..tokens.len()).any(|start| phrase_at(&tokens, start, &matcher))).then(|| {
+                    (
+                        phrase,
+                        group
+                            .iter()
+                            .filter(|&other| *other != phrase)
+                            .copied()
+                            .collect(),
+                    )
+                })
+            })
+        })
+        .collect()
 }
 
 pub(super) fn same_commission(source: &str, candidate: &str, lang: ScenarioLanguage) -> bool {
@@ -347,6 +470,22 @@ mod tests {
             assert!(same_commission(src, good, lang), "{lang:?}: {good}");
             assert!(!same_commission(src, bad, lang), "{lang:?}: {bad}");
         }
+        assert!(!distinct_body(
+            "Tell me whether Hub 9 recorded the delivery.",
+            "Hi there. Tell me whether Hub 9 recorded the delivery! Thanks.",
+            English
+        ));
+        assert!(!same_commission("Retire ACME.", "Retire acme.", English));
+        assert!(!same_commission(
+            "Remove the record named Keep.",
+            "Delete the record named Retain.",
+            English
+        ));
+        assert!(!same_commission(
+            "Remove the record named keep.",
+            "Delete the record named retain.",
+            English
+        ));
         for invalid in [
             "Keep only A if B was reported.",
             "Only keep A if B occurred.",

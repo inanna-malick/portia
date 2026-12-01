@@ -43,6 +43,7 @@ pub fn apply_operational_node_overlay(
     lang: ScenarioLanguage,
     flavor: OperationalPromptFlavor,
 ) -> Result<()> {
+    node.restore_public_commission_source();
     if node
         .scenario
         .as_ref()

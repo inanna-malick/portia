@@ -144,6 +144,13 @@ impl NurseryScenarioBankJson {
             for node in &tree.nodes {
                 use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
                 super::validate_session_lineage(tree, node)?;
+                if let Some(source) = &node.public_commission_source {
+                    super::validate_disclosure(&tree.world,node,&source.prompt)?;
+                    if self.luna_seal.is_none() {
+                        ensure!(node.canonical_spec.as_deref() == Some(node.user_prompt.as_str()),
+                            "authored canonical spec and issued canonical prompt differ");
+                    }
+                }
                 if node.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
                 {
                     ensure!(
