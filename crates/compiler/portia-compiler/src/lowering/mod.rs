@@ -127,6 +127,7 @@ pub(super) fn native_group_manifest<'a>(
     Ok(manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_compiled_circuit<'a>(
     mut plan: RegisterAllocationPlan,
     artifacts: BTreeMap<usize, CompiledGroupArtifact>,
