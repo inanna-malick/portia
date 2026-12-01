@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Borrowed view of a context-window span's semantic origin for epoch trigger & summary formatting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpochSpanOrigin<'a> {
+    EnvironmentSocket {
+        turn_index: usize,
+    },
     UserPromptEnvelope {
         turn_index: usize,
     },
@@ -30,7 +33,8 @@ impl EpochSpanOrigin<'_> {
     #[must_use]
     pub const fn turn_index(self) -> usize {
         match self {
-            Self::UserPromptEnvelope { turn_index }
+            Self::EnvironmentSocket { turn_index }
+            | Self::UserPromptEnvelope { turn_index }
             | Self::RelayPenSpan { turn_index, .. }
             | Self::ToolResponseEnvelope { turn_index, .. } => turn_index,
         }
@@ -77,6 +81,11 @@ impl<T: EpochCoalesceableSpan + ?Sized> EpochCoalesceableSpan for &T {
 impl EpochCoalesceableSpan for RecordedContextSpan {
     fn origin(&self) -> EpochSpanOrigin<'_> {
         match &self.kind {
+            SessionSpanKind::EnvironmentSocket { turn_index } => {
+                EpochSpanOrigin::EnvironmentSocket {
+                    turn_index: *turn_index,
+                }
+            }
             SessionSpanKind::UserPromptEnvelope { turn_index } => {
                 EpochSpanOrigin::UserPromptEnvelope {
                     turn_index: *turn_index,
@@ -157,6 +166,9 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
         ArchitectureProfileKind::Unknown => "context",
     };
     match (first_span.origin(), first_span.active_bank()) {
+        (EpochSpanOrigin::EnvironmentSocket { turn_index }, _) => {
+            format!("Turn {turn_index} SQL environment descriptor")
+        }
         (EpochSpanOrigin::UserPromptEnvelope { turn_index }, CartridgeBank::Base) => {
             format!("Turn {turn_index} open: Prefilled user prompt under Base W_0")
         }
@@ -328,6 +340,11 @@ pub fn describe_coalesced_epoch_summary<S: EpochCoalesceableSpan>(
                 .any(|s| matches!(s.origin(), EpochSpanOrigin::UserPromptEnvelope { .. }))
             {
                 "User prompt prefill under Base W_0 (0 active slots)".to_string()
+            } else if spans
+                .iter()
+                .any(|s| matches!(s.origin(), EpochSpanOrigin::EnvironmentSocket { .. }))
+            {
+                "SQL environment prefill under Base W_0".to_string()
             } else if spans
                 .iter()
                 .any(|s| matches!(s.origin(), EpochSpanOrigin::ToolResponseEnvelope { .. }))

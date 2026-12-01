@@ -109,88 +109,44 @@ impl RelayMachine<QwenChatMlProtocol> {
         candidate.push_str(token_piece);
         let orient_bank = self.resolve_bank(CartridgeBank::OrientTrunk);
 
-        if self.state.wire_style.is_post_think() {
-            if let Some(bracket_pos) = candidate.find(']') {
-                let mode = heal_mode_label_buffer(&candidate[..bracket_pos])?;
-                if let Some(legal) = self.state.legal_modes.as_ref() {
-                    if !legal.contains(&mode) {
-                        return Err(CoreProtocolError::IllegalModeForState {
-                            mode,
-                            legal: legal.clone(),
-                        });
-                    }
-                }
-                let upcoming_framing = format!("\n{}\n", mode.route_tag().open_tag());
-                let split = heal_delimiter_crossing(&candidate, "]", &upcoming_framing)?
-                    .expect("closing bracket already located in candidate");
-                self.state.selected_mode = Some(mode);
-                self.state.mode_buf = split.head_before_delimiter;
-
-                let record = PenSpanRecord {
-                    step_index: self.state.spans.len(),
-                    phase: RelayPhase::ModeLabel,
-                    pen: PenOwner::RouterPen,
-                    producer_bank: Some(orient_bank),
-                    consumer_bank: orient_bank,
-                    text: token_piece.to_string(),
-                    token_ids: vec![token_id],
-                };
-                self.state.full_wire_text.push_str(token_piece);
-                self.state.spans.push(record.clone());
-
-                self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
-                self.state.phase = if self.state.pending_harness_prefill.is_empty() {
-                    RelayPhase::PayloadBody
-                } else {
-                    RelayPhase::PostPlanPrefill
-                };
-                return Ok(record);
-            }
-        } else if let Some(split) = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)? {
-            let mode = heal_mode_label_buffer(&split.head_before_delimiter)?;
-            if let Some(legal) = self.state.legal_modes.as_ref() {
+        let consumer_bank = if let Some((label, _)) = candidate.split_once(']') {
+            let mode = heal_mode_label_buffer(label)?;
+            if let Some(legal) = &self.state.legal_modes {
                 if !legal.contains(&mode) {
-                    return Err(CoreProtocolError::IllegalModeForState {
-                        mode,
-                        legal: legal.clone(),
-                    });
+                    return Err(CoreProtocolError::IllegalModeForState { mode, legal: legal.clone() });
                 }
             }
+            let style = self.state.wire_style;
+            let framing = if style.is_post_think() {
+                format!("\n{}\n", mode.route_tag().open_tag())
+            } else {
+                POST_MODE_FRAMING.to_owned()
+            };
+            let split = heal_delimiter_crossing(&candidate, "]", &framing)?
+                .expect("candidate contains closing bracket");
             self.state.selected_mode = Some(mode);
             self.state.mode_buf = split.head_before_delimiter;
-
-            let record = PenSpanRecord {
-                step_index: self.state.spans.len(),
-                phase: RelayPhase::ModeLabel,
-                pen: PenOwner::RouterPen,
-                producer_bank: Some(orient_bank),
-                consumer_bank: orient_bank,
-                text: token_piece.to_string(),
-                token_ids: vec![token_id],
-            };
-            self.state.full_wire_text.push_str(token_piece);
-            self.state.spans.push(record.clone());
-
             self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
-            self.state.phase = if self.state.pending_harness_prefill.is_empty() {
-                RelayPhase::PlanBody
-            } else {
-                RelayPhase::PostModePrefill
+            self.state.phase = match (style.is_post_think(), self.state.pending_harness_prefill.is_empty()) {
+                (true, true) => RelayPhase::PayloadBody,
+                (true, false) => RelayPhase::PostPlanPrefill,
+                (false, true) => RelayPhase::PlanBody,
+                (false, false) => RelayPhase::PostModePrefill,
             };
-            return Ok(record);
-        }
-
-        if !is_valid_mode_label_prefix(&candidate) {
-            return Err(CoreProtocolError::InvalidModeLabel(candidate));
-        }
-
-        self.state.mode_buf = candidate;
+            self.resolve_bank(style.mode_label_consumer(mode, token_piece))
+        } else {
+            if !is_valid_mode_label_prefix(&candidate) {
+                return Err(CoreProtocolError::InvalidModeLabel(candidate));
+            }
+            self.state.mode_buf = candidate;
+            orient_bank
+        };
         let record = PenSpanRecord {
             step_index: self.state.spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
             producer_bank: Some(orient_bank),
-            consumer_bank: orient_bank,
+            consumer_bank,
             text: token_piece.to_string(),
             token_ids: vec![token_id],
         };
@@ -225,20 +181,24 @@ impl RelayMachine<QwenChatMlProtocol> {
                 .strip_prefix(' ')
                 .unwrap_or(&split.head_before_delimiter)
                 .to_string();
-            self.state.plan_buf = clean_plan;
             let (wire_piece, recorded_tid) = if split.healed_double_newline {
                 let piece = token_piece
                     .find('\n')
                     .map_or(token_piece, |first_nl| &token_piece[..=first_nl]);
-                let tid = if token_id == crate::bpe::TOKEN_DOUBLE_NEWLINE && piece == "\n" {
-                    crate::bpe::TOKEN_NEWLINE
-                } else {
-                    token_id
+                // KV receives the canonical one-line ending. Resolve its real ID for the
+                // active checkpoint before recording bytes or advancing the worker.
+                let tid = match piece {
+                    "\n" => crate::bpe::TOKEN_NEWLINE,
+                    " \n" => if self.state.thinking_tokens.think_close == crate::bpe::QWEN3_THINK_CLOSE { 715 } else { 695 },
+                    _ => return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "no single-token plan newline repair for {token_piece:?} (sampled {token_id})"
+                    ))),
                 };
                 (piece, tid)
             } else {
                 (token_piece, token_id)
             };
+            self.state.plan_buf = clean_plan;
 
             let record = PenSpanRecord {
                 step_index: self.state.spans.len(),
@@ -252,7 +212,11 @@ impl RelayMachine<QwenChatMlProtocol> {
             self.state.full_wire_text.push_str(wire_piece);
             self.state.spans.push(record.clone());
 
-            self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
+            self.state.pending_harness_prefill = if split.healed_double_newline {
+                upcoming_framing
+            } else {
+                split.remaining_framing_to_prefill
+            };
             self.state.phase = if self.state.pending_harness_prefill.is_empty() {
                 RelayPhase::PayloadBody
             } else {

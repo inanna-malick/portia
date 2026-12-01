@@ -366,6 +366,7 @@ impl<P: GuestExecPort> FlightSession<P> {
                                             Some(env_state)
                                         }
                                         RecordedEffectReply::Prefill(_)
+                                        | RecordedEffectReply::SqlPrefill { .. }
                                         | RecordedEffectReply::SampleToken(_)
                                         | RecordedEffectReply::ConsumeToken(_)
                                         | RecordedEffectReply::GenerateSpan(_)

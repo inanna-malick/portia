@@ -166,9 +166,8 @@ fn synthetic_turn(
 ) -> Result<CalibrationHistoryEntry> {
     validate_calibration_history(history)?;
     validate_calibration_payload(mode, payload)?;
-    let has_obs = history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::ToolObs(_)));
     Ok(CalibrationHistoryEntry::AssistantTurn {
-        mode, plan: wire_style.synthetic_plan(plan_line, has_obs).into_owned(), payload: payload.to_owned(),
+        mode, plan: wire_style.synthetic_plan(plan_line).into_owned(), payload: payload.to_owned(),
     })
 }
 
@@ -272,7 +271,11 @@ pub(super) fn fast_forward_node_on_driver(
     }
     portia_nursery::procedural_sql::apply_turn_world_events(driver, node)?;
     driver.set_read_only(node.is_read_only())?;
-    history.push(CalibrationHistoryEntry::UserPrompt(node.user_prompt.clone()));
+    driver.set_interaction_channel(node.session.channel);
+    history.push(CalibrationHistoryEntry::SqlUserPrompt {
+        prompt: node.user_prompt.clone(),
+        socket: driver.session_socket(),
+    });
 
     for step in &node.reference_steps {
         let legal = driver.legal_modes()?;
@@ -614,7 +617,11 @@ fn harvest_trajectory(
     portia_nursery::procedural_sql::apply_turn_world_events(&mut driver, target)?;
     driver.set_read_only(target.is_read_only())?;
     let room_start = history.len();
-    history.push(CalibrationHistoryEntry::UserPrompt(target.user_prompt.clone()));
+    driver.set_interaction_channel(target.session.channel);
+    history.push(CalibrationHistoryEntry::SqlUserPrompt {
+        prompt: target.user_prompt.clone(),
+        socket: driver.session_socket(),
+    });
     validate_calibration_history(&history)?;
 
     let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant, room_start / 2)?;

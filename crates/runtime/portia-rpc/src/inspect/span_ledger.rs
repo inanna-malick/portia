@@ -10,6 +10,9 @@ use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan};
 /// Semantic role of a recorded wire span in a session's live KV/DeltaNet context window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSpanKind {
+    EnvironmentSocket {
+        turn_index: usize,
+    },
     UserPromptEnvelope {
         turn_index: usize,
     },
@@ -29,7 +32,8 @@ impl SessionSpanKind {
     #[must_use]
     pub const fn turn_index(&self) -> usize {
         match self {
-            Self::UserPromptEnvelope { turn_index }
+            Self::EnvironmentSocket { turn_index }
+            | Self::UserPromptEnvelope { turn_index }
             | Self::RelayPenSpan { turn_index, .. }
             | Self::ToolResponseEnvelope { turn_index, .. } => *turn_index,
         }
@@ -173,6 +177,11 @@ impl ManagedSqlSession {
         let spans = task.machine.spans();
         for span in &spans[task.recorded_span_cursor..] {
             let kind = match &span.kind {
+                EpisodeSpanKind::EnvironmentSocket { turn_index, .. } => {
+                    SessionSpanKind::EnvironmentSocket {
+                        turn_index: *turn_index,
+                    }
+                }
                 EpisodeSpanKind::UserPromptSegment { turn_index, .. } => {
                     SessionSpanKind::UserPromptEnvelope {
                         turn_index: *turn_index,

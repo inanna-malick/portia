@@ -171,6 +171,11 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     prefix_wire: &str,
 ) -> Result<Vec<CalibrationHistoryEntry>> {
     validate_alternating_chatml_roles(prefix_wire)?;
+    let (mut socket, prefix_wire) =
+        match portia_core::SqlSessionSocket::strip_system_envelope(prefix_wire) {
+            Some((s, rest)) => (Some(s), rest),
+            None => (None, prefix_wire),
+        };
     let Some(without_final_end) = prefix_wire.strip_suffix("<|im_end|>\n") else {
         bail!("calibration prefix_wire must end with `<|im_end|>\\n`");
     };
@@ -184,6 +189,25 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
                 entries.push(CalibrationHistoryEntry::ToolObs(
                     portia_runtime::ObservationWireChunk::normalize(&full_obs, Mode::Read),
                 ));
+            } else if let Some(ref mut current) = socket {
+                let mut prompt = user_body;
+                for access in [
+                    portia_core::SessionAccessMode::ReadOnly,
+                    portia_core::SessionAccessMode::ReadWrite,
+                ] {
+                    if let Some(text) = prompt.strip_prefix(&format!(
+                        "env: access changed to {}.\n",
+                        access.wire_label()
+                    )) {
+                        current.access = access;
+                        prompt = text;
+                        break;
+                    }
+                }
+                entries.push(CalibrationHistoryEntry::SqlUserPrompt {
+                    prompt: prompt.to_owned(),
+                    socket: *current,
+                });
             } else {
                 entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));
             }
@@ -191,7 +215,7 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
             raw_block.strip_prefix("<|im_start|>assistant\n<think>\n")
         {
             let (mode_str, plan, after_think) = if let Some((thinking, mode_and_payload)) =
-                think_and_rest.split_once("</think>\n[MODE: ")
+                think_and_rest.split_once("</think>\n\n[MODE: ")
             {
                 let (mode_str, after_mode) = mode_and_payload.split_once("]\n").ok_or_else(|| {
                     anyhow::anyhow!("malformed PostThinkDirect mode header in calibration history")
@@ -448,23 +472,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             None => vec![self.target_layer],
         };
         let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
-        let has_prior_tool_obs = history
-            .iter()
-            .any(|e| matches!(e, CalibrationHistoryEntry::ToolObs(_)));
-        let classic_cold = !has_prior_tool_obs && !source.is_some_and(|source| source.trajectory.operational);
-        let plan_mode = if self.wire_style.is_post_think() && classic_cold {
-            CalibrationPlanMode::TeacherForced {
-                plan_line: "\n".to_string(),
-                plan_tokens: Vec::new(),
-            }
-        } else {
-            CalibrationPlanMode::OnPolicy {
-                max_plan_tokens: if self.wire_style.is_post_think() {
-                    self.max_plan_tokens.max(512)
-                } else {
-                    self.max_plan_tokens
-                },
-            }
+        let plan_mode = CalibrationPlanMode::OnPolicy {
+            max_plan_tokens: if self.wire_style.is_post_think() {
+                self.max_plan_tokens.max(512)
+            } else {
+                self.max_plan_tokens
+            },
         };
         let worker_ref = self
             .worker

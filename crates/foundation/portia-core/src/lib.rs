@@ -45,7 +45,10 @@ pub use coords::{
     VisitIndex, VisitStepIndex,
 };
 pub use domain::{
-    EpistemicRuleTag, FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionInterruptReply, SessionPolicyError, SessionResumeAction, SessionWritePolicy, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
+    EpistemicRuleTag, FirstRowAbortReason, InteractionChannel, PriorReadState, ReadCompleteness,
+    ReadTruncationReason, ResultRowPresence, SessionAccessMode, SessionInterruptReply,
+    SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlDialectKind, SqlSessionSocket,
+    WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
 pub use portia_sql_types::{ResultPayload, ResultRowObject, ResultRowSource, ResultWireCommit};
 pub use exo::{

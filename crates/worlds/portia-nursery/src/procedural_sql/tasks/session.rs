@@ -23,23 +23,7 @@ impl SchemaVisibility {
     }
 }
 
-/// Database connection write-permission mode carried invariant across a session.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionAccessMode {
-    #[default]
-    ReadWrite,
-    ReadOnly,
-}
-
-impl SessionAccessMode {
-    #[must_use]
-    pub const fn is_read_only(self) -> bool {
-        matches!(self, Self::ReadOnly)
-    }
-}
+pub use portia_core::SessionAccessMode;
 
 /// Pre-write / pre-abstention diagnostic `SELECT` projection width on a turn.
 #[derive(

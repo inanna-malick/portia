@@ -75,7 +75,7 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
-        has_prior_tool_obs: bool,
+        family: Option<&crate::ModelFamily>,
     ) -> TurnCoalgebraStep<Self>;
 
     /// Verify single-pen ownership and bank-detach laws across a completed turn's `spans`.

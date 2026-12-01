@@ -73,6 +73,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
     };
     let ep_cfg = EpisodeConfig {
+        model_family: worker.provenance().protocol_family(),
         prior_kv_has_tool_obs: effective_wire_history.has_tool_obs,
         max_turns: turn_budget,
         max_tokens_per_turn,
@@ -295,6 +296,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     if let Some(ledger) = inherited.write_ledger {
         driver.restore_write_ledger((*ledger).clone())?;
     }
+    driver.set_interaction_channel(tree.channel);
+    let previous_access = node
+        .parent_node_id()
+        .map(|id| tree.nodes[id].session.access_mode);
+    driver.set_previous_task_access(previous_access);
 
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let ask_context = review::AskReviewContext { official: matches!(grading_mode, super::rubric::GradingMode::Official),
@@ -465,6 +471,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         next_wire.extend(emit_completed_room_replay_spans(
             node.depth(),
             &node.user_prompt,
+            (driver.session_socket(), previous_access),
             disp,
             &events,
             &bank_policy,

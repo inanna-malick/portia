@@ -105,6 +105,16 @@ pub(super) fn turn_started(node_id: usize, turn_index: usize, ui_turn_index: usi
 pub(super) struct ObservedDriver<'a>(pub(super) &'a mut LiveSqlSessionDriver);
 
 impl EpistemicDomainEnv for ObservedDriver<'_> {
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        self.0.sql_session_socket()
+    }
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        self.0.last_disclosed_access()
+    }
+    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+        self.0.record_disclosed_access(access);
+    }
+
     type Observation = DriverObservation;
     type Error = anyhow::Error;
 

@@ -139,6 +139,7 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 .transpose()?;
             let spawn_cfg = worker.into_daemon_spawn_config(model, cartridge.as_deref(), &cwd)?;
             let open_args = OpenSessionArgs {
+                caller: Some(policy.caller),
                 label,
                 read_only: write_policy.is_read_only().then_some(true),
                 yolo: write_policy.is_yolo().then_some(true),

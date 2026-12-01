@@ -5,6 +5,7 @@
 mod epistemic;
 mod scale_bands;
 mod session_policy;
+mod sql_session;
 mod write_confirm;
 
 #[cfg(test)]

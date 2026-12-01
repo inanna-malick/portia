@@ -4,7 +4,7 @@ use super::cycle::{
     summarize_session_outcome, RunCompletionState, SessionEvent, SessionRunError,
     SessionSummaryReceipt,
 };
-use super::relay_driver::drive_single_relay_turn_with_options;
+use super::relay_driver::drive_single_relay_turn_with_style;
 use super::types::{EpisodeStreamEvent, EpisodeYield, SessionResetPolicy};
 use super::{EpisodeMachine, EpisodePhase};
 use crate::env::{
@@ -13,7 +13,7 @@ use crate::env::{
 };
 use crate::error::{Result, RuntimeError};
 use crate::stdio_client::WorkerTransport;
-use crate::wire::{partition_user_prompt_prefill_spans, EpisodeSpanKind, EpisodeWireSpan};
+use crate::wire::{partition_task_prompt_prefill_spans, EpisodeSpanKind, EpisodeWireSpan};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,13 +50,17 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         self.cycles.new_input();
         self.state_version_before = Some(env.state_version());
         let policy = worker.bank_resolution_policy();
-        let planned = partition_user_prompt_prefill_spans(
+        let socket = env.sql_session_socket();
+        let planned = partition_task_prompt_prefill_spans(
             user_prompt,
             self.config.reset_policy.initial_kv_disposition(),
             &policy,
+            socket,
+            env.last_disclosed_access(),
         );
         let span_start = self.spans.len();
         for seg in planned {
+            let kind = seg.kind(self.config.base_ui_turn_index);
             let out = worker.prefill(
                 seg.resolved_bank,
                 PenOwner::HarnessPen,
@@ -65,10 +69,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 &self.config.capture,
             )?;
             self.spans.push(EpisodeWireSpan {
-                kind: EpisodeSpanKind::UserPromptSegment {
-                    turn_index: self.config.base_ui_turn_index,
-                    segment: seg.segment,
-                },
+                kind,
                 pen: PenOwner::HarnessPen,
                 requested_bank: seg.requested_bank,
                 resolved_bank: seg.resolved_bank,
@@ -79,6 +80,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 captured_layers: out.captured_layers,
                 captured_sites: out.captured_sites,
             });
+        }
+        if let Some(socket) = socket {
+            env.record_disclosed_access(socket.access);
         }
         on_event(EpisodeStreamEvent::UserPromptPrefilled {
             ui_turn_index: self.config.base_ui_turn_index,
@@ -116,13 +120,11 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         });
         let grammar = CachedTurnGrammar::new(env)?;
         let wire_style = worker.provenance().qwen_turn_wire_style();
-        let enable_thinking = !wire_style.is_post_think() || self.kv_has_tool_obs;
-        let (completed, relay_spans) = match drive_single_relay_turn_with_options(
+        let (completed, relay_spans) = match drive_single_relay_turn_with_style(
             worker,
             ui_turn_idx,
             self.config.max_tokens_per_turn,
             wire_style,
-            enable_thinking,
             &grammar,
             &self.config.capture,
             cancel_requested,

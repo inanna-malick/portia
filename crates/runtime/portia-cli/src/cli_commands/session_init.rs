@@ -110,6 +110,7 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     let launch = runtime.resolve_worker(&cwd)?;
     let mut driver =
         open_local_session_driver_with_policy(db, &cwd, runtime.policy.isolate_copy, write_policy)?;
+    driver.set_interaction_channel(runtime.policy.caller);
     let redacted_db = driver.backend().working_db_display().clone();
     let worker = launch.spawn(write_policy)?;
     driver.configure_for_model(

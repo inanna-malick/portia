@@ -156,6 +156,15 @@ impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlPro
     for MockDomainEnv
 {
     type Observation = common::MockObs;
+    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+        self.socket
+    }
+    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+        self.last_access
+    }
+    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+        self.last_access = Some(access);
+    }
 
     fn state_version(&self) -> u64 {
         self.version
@@ -599,6 +608,7 @@ proptest! {
         let cfg = EpisodeConfig {
             max_turns: 8,
             max_tokens_per_turn: 128,
+            model_family: None,
             prior_kv_has_tool_obs: false,
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
@@ -726,6 +736,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
         EpisodeConfig {
             max_turns: 10,
             max_tokens_per_turn: 128,
+            model_family: None,
             prior_kv_has_tool_obs: false,
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
@@ -996,5 +1007,92 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         .chain(captured.payload_rows.iter().map(|row| &row.captured_layers))
     {
         assert_eq!(layers[&layer].pre_mlp, [1.0, 2.0]);
+    }
+}
+
+#[test]
+fn sql_task_prefix_matches_live_coalgebra_and_fails_closed_on_mismatched_tape() {
+    use portia_core::machine::PrefillDemand;
+    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_runtime::{
+        drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,
+        EpistemicDomainEnv,
+    };
+    let socket = SqlSessionSocket {
+        dialect: SqlDialectKind::Sqlite,
+        access: SessionAccessMode::ReadOnly,
+        caller: InteractionChannel::SubagentIpc,
+    };
+    for reset_policy in [
+        SessionResetPolicy::ResetModelAndEnvSession,
+        SessionResetPolicy::ResetKvPreserveDbSession,
+        SessionResetPolicy::PreserveWarmSessionKv,
+    ] {
+        let env = MockDomainEnv {
+            socket: Some(socket),
+            last_access: Some(SessionAccessMode::ReadWrite),
+            ..Default::default()
+        };
+        let policy = BankResolutionPolicy::AllRequestedMounted;
+        let config = EpisodeConfig {
+            reset_policy,
+            ..Default::default()
+        };
+        let prompt = "Hello";
+        let prefill = PrefillDemand {
+            requested_bank: CartridgeBank::Base,
+            resolved_bank: CartridgeBank::Base,
+            pen: PenOwner::HarnessPen,
+            chunk: NormalizedWireChunk::from_user_prompt_envelope(format_user_prompt_envelope(
+                prompt,
+            )),
+            token_batches: vec![],
+            kv_disposition: reset_policy.initial_kv_disposition(),
+        };
+        let initial = EpisodeStep::begin_with_bank_resolution(
+            env.clone(),
+            prefill,
+            config.clone(),
+            policy.clone(),
+        )
+        .unwrap();
+        let mut tape = EpisodeReplayTape::new();
+        let worker = || {
+            let mut w = ScriptedWorker::new(policy.clone());
+            w.push_turn(
+                Mode::Abstain,
+                "Decline.",
+                "I cannot perform this request.",
+                false,
+            );
+            w
+        };
+        let (_, _, pure) = drive_episode_sync(
+            initial.clone(),
+            &mut worker(),
+            |mut env, r| {
+                let obs = env.execute_action(&r.completed_turn.action, &mut |_| unreachable!());
+                Ok((env, obs))
+            },
+            |_, _| Ok(SessionInterruptReply::ClarifyAnswer("Hello".into())),
+            Some(&mut tape),
+        )
+        .unwrap();
+        let (_, _, replayed) = replay_episode_from_tape(initial.clone(), &tape).unwrap();
+        assert_eq!(pure, replayed);
+        let mut live = EpisodeMachine::new(prompt, config);
+        let mut env = env;
+        let mut w = worker();
+        let _ = live.poll_step(&mut env, &mut w).unwrap();
+        let prefix = if reset_policy.resets_kv() { 2 } else { 1 };
+        assert_eq!(&pure[..prefix], &live.spans()[..prefix]);
+        let portia_runtime::RecordedEffectReply::SqlPrefill { demand, .. } = &mut tape.0[0] else {
+            panic!("missing request witness")
+        };
+        demand.chunk = NormalizedWireChunk::from_user_prompt_envelope("forged");
+        assert!(replay_episode_from_tape(initial, &tape)
+            .unwrap_err()
+            .to_string()
+            .contains("prefill demand mismatch"));
     }
 }

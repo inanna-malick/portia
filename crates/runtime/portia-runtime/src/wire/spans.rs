@@ -12,9 +12,15 @@ use serde::{Deserialize, Serialize};
 /// Structural classification of an [`EpisodeWireSpan`] recorded during live execution or replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EpisodeSpanKind {
+    EnvironmentSocket {
+        turn_index: usize,
+        socket: portia_core::SqlSessionSocket,
+    },
     UserPromptSegment {
         turn_index: usize,
         segment: PrefillSegmentKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_change: Option<portia_core::SessionAccessMode>,
     },
     AssistantRelaySpan {
         turn_index: usize,
@@ -67,7 +73,8 @@ impl EpisodeWireSpan {
     #[must_use]
     pub fn to_wire_chunk(&self) -> NormalizedWireChunk {
         match &self.kind {
-            EpisodeSpanKind::UserPromptSegment { .. }
+            EpisodeSpanKind::EnvironmentSocket { .. }
+            | EpisodeSpanKind::UserPromptSegment { .. }
             | EpisodeSpanKind::AssistantRelaySpan { .. }
             | EpisodeSpanKind::AssistantCollapsedSpan { .. } => {
                 NormalizedWireChunk::from_user_prompt_envelope(&self.text)

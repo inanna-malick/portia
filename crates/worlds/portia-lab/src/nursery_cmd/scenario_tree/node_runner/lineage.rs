@@ -379,6 +379,10 @@ pub(super) fn run_self_check_reference_steps(
 pub(super) fn emit_completed_room_replay_spans(
     wave_index: usize,
     user_prompt: &str,
+    sql: (
+        portia_core::SqlSessionSocket,
+        Option<portia_core::SessionAccessMode>,
+    ),
     disp: KvPrefillDisposition,
     events: &[SessionEvent<DriverObservation>],
     bank_policy: &BankResolutionPolicy,
@@ -392,6 +396,7 @@ pub(super) fn emit_completed_room_replay_spans(
         bank_policy,
         FinalAskReplayPolicy::OmitCompletedRoomReply,
         wire_style,
+        Some(sql),
     )?)
 }
 
@@ -427,6 +432,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
         return Ok(NodeParentFrontier::root());
     }
     let mut temp_driver = tree.world.open_session_driver(false, false, &[])?;
+    temp_driver.set_interaction_channel(tree.channel);
     let mut frontier = NodeParentFrontier {
         lineage: LineageContinuity::CheckpointRescued,
         ..NodeParentFrontier::root()
@@ -447,12 +453,8 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             &frontier.inherited_history, Default::default(),
         )?;
         if wire_style.is_post_think() {
-            let mut has_obs = frontier.wire_history.has_tool_obs;
             for ev in &mut anc_events {
-                ev.plan = wire_style.synthetic_plan(&ev.plan, has_obs).into_owned();
-                if ev.continues_with_tool_observation() {
-                    has_obs = true;
-                }
+                ev.plan = wire_style.synthetic_plan(&ev.plan).into_owned();
             }
         }
         for ev in &anc_events {
@@ -468,6 +470,12 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
         let spans = emit_completed_room_replay_spans(
             wave_idx,
             &anc_node.user_prompt,
+            (
+                temp_driver.session_socket(),
+                anc_node
+                    .parent_node_id()
+                    .map(|id| tree.nodes[id].session.access_mode),
+            ),
             disp,
             &anc_events,
             bank_policy,

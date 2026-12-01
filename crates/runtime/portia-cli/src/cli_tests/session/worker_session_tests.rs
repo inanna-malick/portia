@@ -44,12 +44,14 @@ fn stdio_qwen_worker_bridge_executes_full_6_step_session_over_real_os_pipes() {
     ]);
     let wire_prompt =
         build_initial_prompt(&driver, "Add 50 credits to Inanna's wallet.").unwrap();
-    assert!(wire_prompt.starts_with("<|im_start|>user\n"));
-    assert!(!wire_prompt.contains("<|im_start|>system"));
+    assert_eq!(wire_prompt.matches("<|im_start|>system\n").count(), 1);
     assert!(!wire_prompt.contains("[Table "));
     assert_eq!(
         wire_prompt,
-        "<|im_start|>user\nAdd 50 credits to Inanna's wallet.<|im_end|>\n"
+        format!(
+            "{}<|im_start|>user\nAdd 50 credits to Inanna's wallet.<|im_end|>\n",
+            driver.session_socket().system_envelope()
+        )
     );
 
     let mut confirm_calls = 0usize;

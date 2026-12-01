@@ -31,12 +31,9 @@ proptest! {
         prop_assert_eq!(post_mode.text, "\nPlan:");
 
         let plan_prefix = if use_leading_plan_space { " " } else { "" };
-        let plan_emit = if use_double_newline {
-            format!("{}{}\n\n", plan_prefix, plan_word.trim())
-        } else {
-            format!("{}{}\n", plan_prefix, plan_word.trim())
-        };
-        relay.step_trunk_token(1000, &plan_emit).unwrap();
+        relay.step_trunk_token(1000, &format!("{}{}", plan_prefix, plan_word.trim())).unwrap();
+        let (id, newline) = if use_double_newline { (271, "\n\n") } else { (198, "\n") };
+        relay.step_trunk_token(id, newline).unwrap();
         let post_plan = relay.flush_harness_prefill(|_| vec![248069, 198]).unwrap().unwrap();
         prop_assert_eq!(post_plan.text, format!("</think>\n{}\n", mode.route_tag().open_tag()));
 

@@ -28,6 +28,9 @@ const fn default_row_display_limit() -> Option<usize> {
 /// Origin kind of a contiguous span inside the annotated context window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextSpanKind {
+    EnvironmentSocket {
+        turn_index: usize,
+    },
     /// Initial `<|im_start|>user\n...<|im_end|>\n` prefill.
     UserPromptEnvelope { turn_index: usize },
     /// Researcher turn sub-span (`TurnOpenPrefill`, `ModeLabel`, `PostModePrefill`,

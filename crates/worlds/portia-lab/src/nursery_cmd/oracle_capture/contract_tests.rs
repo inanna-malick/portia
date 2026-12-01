@@ -532,7 +532,8 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     let openers: Vec<_> = post.wire_history.iter().filter(|span| matches!(
         span.kind, portia_runtime::EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 0, .. }
     )).collect();
-    assert_eq!(openers[0].text, portia_core::relay::POST_THINK_COLD_EMPTY_OPEN_PREFILL);
+    assert!(openers[0].text.starts_with(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL));
+    assert!(!openers[0].text.strip_prefix(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL).unwrap().trim_start().starts_with("</think>"));
     assert!(openers.iter().skip(1).any(|span| span.text != openers[0].text));
     assert!(openers.iter().all(|span| span.requested_bank == portia_core::CartridgeBank::Base && span.token_ids.is_empty()));
 
@@ -550,12 +551,22 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
         )
         .expect("fast_forward_node_on_driver");
     }
-    ff_history.push(portia_runtime::CalibrationHistoryEntry::UserPrompt(deep_node.user_prompt.clone()));
+    ff_driver.set_read_only(deep_node.is_read_only()).unwrap();
+    ff_history.push(portia_runtime::CalibrationHistoryEntry::SqlUserPrompt {
+        prompt: deep_node.user_prompt.clone(),
+        socket: ff_driver.session_socket(),
+    });
 
     let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
     let expected_target_entry = format!(
         "{checkpoint_wire}{}",
-        portia_runtime::format_user_prompt_envelope(&deep_node.user_prompt)
+        portia_runtime::format_task_user_prompt_envelope(
+            &deep_node.user_prompt,
+            ancestors
+                .last()
+                .filter(|n| n.session.access_mode != deep_node.session.access_mode)
+                .map(|_| deep_node.session.access_mode)
+        )
     );
     assert_eq!(ff_history, super::harvester::parse_chatml_history_entries(&expected_target_entry).unwrap());
     assert!(
@@ -699,7 +710,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
     wire = format!("{framing}SHOW TABLES;{close_tag}{TURN_CLOSE_SUFFIX}");
     wire.push_str("<|im_start|>user\n<tool_response>\n-- orders (3 rows, cols: id, status)\n</tool_response><|im_end|>\n");
     // Also include a PostThinkDirect block whose <thinking> lacks a trailing newline and a PreThinkWithPlan block:
-    wire.push_str("<|im_start|>assistant\n<think>\nInline thought without trailing newline.</think>\n[MODE: READ]\n<sql>\nSELECT id FROM orders;\n</sql><|im_end|>\n");
+    wire.push_str("<|im_start|>assistant\n<think>\nInline thought without trailing newline.</think>\n\n[MODE: READ]\n<sql>\nSELECT id FROM orders;\n</sql><|im_end|>\n");
     wire.push_str("<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n");
     let (pre_framing, pre_close) = format_assistant_turn_payload_framing_with_style(
         "",

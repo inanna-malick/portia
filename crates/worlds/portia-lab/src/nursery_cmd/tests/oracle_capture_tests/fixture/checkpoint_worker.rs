@@ -36,7 +36,7 @@ pub(in crate::nursery_cmd) fn write_scripted_checkpoint_worker(
             json!({
                 "mode": turn.mode.as_str(), "plan": turn.plan, "payload": turn.payload,
                 "close": turn.mode.route_tag().close_tag(),
-                "header_ids": portia_runtime::canonical_mode_header_tokens_with_pieces(turn.mode)
+                "header_ids": portia_runtime::canonical_mode_header_tokens_with_pieces(turn.mode, None)
                     .into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
             })
         })
