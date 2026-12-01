@@ -254,6 +254,7 @@ impl LexicalReceiver {
             for (card, cmd) in result.iter().zip(commands) {
                 let w = cmd.latch.contains(&id) || cmd.clear.contains(&id);
                 let q = cmd.read.contains(&id);
+                card.verify_deployed_read_gate(row, q)?;
                 let score = |v: &[f32]| rounded(dot(v, row));
                 if score(&card.write) * (if w { 1. } else { -1. }) < 1.
                     || score(&card.read) * (if q { 1. } else { -1. }) < 1.

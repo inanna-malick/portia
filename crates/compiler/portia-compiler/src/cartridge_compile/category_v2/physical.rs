@@ -398,7 +398,7 @@ pub(super) fn emit(
                 if let Some(previous) = margin_by_site.insert((alloc.wire.trigger(), layer), envelope) {
                     ensure!(previous == envelope, "conflicting margin readouts at one circuit trigger and site");
                 }
-                registry.bind_margin_assist(alloc.wire.trigger(), layer, envelope.clone());
+                registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;
             }
             Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
             other => bail!(

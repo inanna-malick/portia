@@ -124,6 +124,7 @@ pub(in crate::export_safetensors) fn semantic_fixture(
         slots.insert(
             s.id,
             FittedPinSlot {
+                phase_roles:Default::default(),
                 stage_key: stage_key.clone(),
                 controls: [card.write, card.latch, card.read, card.rail],
                 control_sha256: v.control_sha256,
@@ -161,9 +162,9 @@ pub(in crate::export_safetensors) fn semantic_fixture(
         mode: CompilationMode::WindTunnelRapid,
         plan_sha256: fit.plan_sha256.clone(),
         capture_sha256: fit.capture_sha256.clone(),
-        request_sha256: fit.request_sha256.clone(),
-        response_sha256: fit.response_sha256.clone(),
-        coefficients_sha256: fit.coefficients_sha256.clone(),
+        numerical:Some(portia_arch::wire::fitting::NumericalFitTransaction{request_sha256: fit.request_sha256.clone(),
+        response_sha256: fit.response_sha256.clone(), coefficients_sha256: fit.coefficients_sha256.clone()}),
+        measurements:Default::default(),
         executable_sha256: String::new(),
         interference: None,
         required_packs: Default::default(),
