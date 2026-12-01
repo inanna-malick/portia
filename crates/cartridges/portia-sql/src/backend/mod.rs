@@ -315,7 +315,7 @@ impl QualifiedTableRef {
 pub(crate) async fn collect_bounded_stream<S, R, F, T>(
     columns: Vec<String>,
     mut stream: S,
-    budget: SqlQueryBudget,
+    (budget, started): (SqlQueryBudget, Instant),
     cancel_flag: Option<&dyn SqlCancellation>,
     cancel_vm: Option<&AtomicBool>,
     is_server_timeout: T,
@@ -330,7 +330,7 @@ where
     T: Fn(&sqlx::Error) -> bool,
 {
     let limit_ms = budget.max_elapsed.as_millis().clamp(1, 3_600_000) as u64;
-    let (started, deadline) = (Instant::now(), Instant::now() + budget.max_elapsed);
+    let deadline = started + budget.max_elapsed;
     let (mut rows_out, mut materialized_bytes) = (Vec::new(), 0usize);
     let check_cancelled = || {
         if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {

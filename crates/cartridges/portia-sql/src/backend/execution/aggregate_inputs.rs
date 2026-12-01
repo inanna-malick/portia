@@ -2,6 +2,8 @@
 //! before DISTINCT. COALESCE evaluates the input once and calls our NULL-returning
 //! function only when SQLite would feed a NULL to the original set function.
 
+pub(super) mod server;
+
 use crate::{NullElimination, ReadonlyQueryError};
 use libsqlite3_sys as ffi;
 use sqlparser::ast::{

@@ -26,9 +26,8 @@ use crate::backend::{
 };
 use crate::engine::{QualifiedTableRef, SqlWriteOp, DEFAULT_SQLITE_BUSY_TIMEOUT_MS};
 
-use super::row_decode::{
-    decode_mysql_row_cells, decode_postgres_row_cells, LiveSqlxPool,
-};
+use super::aggregate_inputs::server::ServerAggregate;
+use super::row_decode::LiveSqlxPool;
 use super::write_tx::{run_mysql_write, run_postgres_write, run_sqlite_write, WriteTxArgs};
 
 fn is_pg_statement_timeout(err: &sqlx::Error) -> bool {
@@ -259,6 +258,7 @@ impl SqlxMultiDbBackend {
         }
         let referenced_tables = validate_readonly_sql(self.dialect(), sql)?;
         self.runtime.block_on(async {
+            let mut null_elimination = crate::NullElimination::Unobserved;
             let (columns, rows, limit_hit) = match &self.pool {
                 LiveSqlxPool::Sqlite(pool) => {
                     let mut conn = pool.acquire().await?;
@@ -292,17 +292,29 @@ impl SqlxMultiDbBackend {
                         Ok(stmt) => {
                             let cols: Vec<String> =
                                 stmt.columns().iter().map(|c| c.name().to_string()).collect();
+                            let ty = match stmt.columns() {
+                                [column] => Some(column.type_info().clone()),
+                                _ => None,
+                            };
                             drop(stmt);
-                            collect_bounded_stream(
+                            let gauge = match ty {
+                                Some(ty) => ServerAggregate::postgres(&mut tx, sql, &ty).await,
+                                None => None,
+                            };
+                            let result = collect_bounded_stream(
                                 cols,
-                                sqlx::raw_sql(sql).fetch(&mut *tx),
-                                budget,
+                                sqlx::raw_sql(ServerAggregate::sql(gauge.as_ref(), sql)).fetch(&mut *tx),
+                                (budget, started),
                                 cancel_flag,
                                 None,
                                 is_pg_statement_timeout,
-                                |r| decode_postgres_row_cells(&r),
+                                |r| ServerAggregate::postgres_row(gauge.as_ref(), r),
                             )
-                            .await
+                            .await;
+                            null_elimination = ServerAggregate::finish(
+                                gauge.as_ref(), matches!(&result, Ok((_, _, None))),
+                            );
+                            result
                         }
                         Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
                             Err(ReadonlyQueryError::QueryCancelled)
@@ -336,6 +348,28 @@ impl SqlxMultiDbBackend {
                     sqlx::raw_sql("START TRANSACTION READ ONLY")
                         .execute(&mut *conn)
                         .await?;
+                    let started = Instant::now();
+                    let gauge = match tokio::time::timeout(
+                        budget.max_elapsed, ServerAggregate::mysql_inputs(&mut conn, sql),
+                    ).await {
+                        Ok(gauge) => gauge,
+                        Err(_) => {
+                            // Close this socket, including the read-only transaction, if a
+                            // concurrent DDL operation held a metadata lock past the budget.
+                            drop(conn.detach());
+                            if cancel_flag.is_some_and(SqlCancellation::is_cancelled) {
+                                return Err(ReadonlyQueryError::QueryCancelled);
+                            }
+                            return Ok(ReadonlyQueryOutcome {
+                                columns: Vec::new(), rows: Vec::new(), referenced_tables,
+                                null_elimination: crate::NullElimination::Unobserved,
+                                limit_hit: Some(SqlStreamLimitHit::MaxElapsed {
+                                    limit_ms: budget.max_elapsed.as_millis() as u64,
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                }),
+                            });
+                        }
+                    };
                     let conn_id: u64 =
                         sqlx::query_scalar("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
                             .fetch_one(&mut *conn)
@@ -347,22 +381,33 @@ impl SqlxMultiDbBackend {
                             .execute(&mut *conn)
                             .await
                             .is_ok();
-                    let started = Instant::now();
                     let step = match conn.prepare(sql).await {
                         Ok(stmt) => {
                             let cols: Vec<String> =
                                 stmt.columns().iter().map(|c| c.name().to_string()).collect();
+                            let ty = match stmt.columns() {
+                                [column] => Some(column.type_info().clone()),
+                                _ => None,
+                            };
                             drop(stmt);
-                            collect_bounded_stream(
+                            let gauge = match (gauge, ty) {
+                                (Some(gauge), Some(ty)) => gauge.mysql_result(&mut conn, &ty).await,
+                                _ => None,
+                            };
+                            let result = collect_bounded_stream(
                                 cols,
-                                sqlx::raw_sql(sql).fetch(&mut *conn),
-                                budget,
+                                sqlx::raw_sql(ServerAggregate::sql(gauge.as_ref(), sql)).fetch(&mut *conn),
+                                (budget, started),
                                 cancel_flag,
                                 None,
                                 is_mysql_statement_timeout,
-                                |r| decode_mysql_row_cells(&r),
+                                |r| ServerAggregate::mysql_row(gauge.as_ref(), r),
                             )
-                            .await
+                            .await;
+                            null_elimination = ServerAggregate::finish(
+                                gauge.as_ref(), matches!(&result, Ok((_, _, None))),
+                            );
+                            result
                         }
                         Err(_) if cancel_flag.is_some_and(SqlCancellation::is_cancelled) => {
                             Err(ReadonlyQueryError::QueryCancelled)
@@ -407,7 +452,7 @@ impl SqlxMultiDbBackend {
                 }
             };
             Ok(ReadonlyQueryOutcome {
-                null_elimination: crate::NullElimination::Unobserved,
+                null_elimination,
                 columns,
                 rows,
                 referenced_tables,

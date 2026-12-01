@@ -116,7 +116,7 @@ async fn bounded_rows(
             match collect_bounded_stream(
                 cols,
                 stmt.query().fetch(&mut *conn),
-                budget,
+                (budget, started),
                 cancel_flag,
                 Some(cancel_vm),
                 move |_| d_vm_timeout.load(Ordering::SeqCst),
