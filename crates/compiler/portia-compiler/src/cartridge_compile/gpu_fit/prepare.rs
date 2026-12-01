@@ -482,7 +482,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 )
             })
             .transpose()?;
-        let mut seen_cursors = BTreeSet::new();
+        let mut seen_cursors = BTreeMap::new();
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
@@ -532,7 +532,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     let table=if r.role==EvidenceRole::Positive{&physical.on}else{&physical.off};
                     let mut matching=table.iter().filter(|row|measured.histories.get(row.history_index).is_some_and(|measured|measured.same_requested_cursor(original)));
                     let actual=matching.next().context("registered physical tape absent from installed predecessor capture")?;
-                    ensure!(matching.next().is_none() && seen_cursors.insert((r.role,actual.history_index)), "{key}: repeated precursor tape");
+                    ensure!(matching.next().is_none(), "{key}: ambiguous measured precursor tape");
+                    // Several different authenticated pairs can share the same lane
+                    // and cursor. They contribute one independent root's total mass.
+                    let previous = seen_cursors.insert((r.role,actual.history_index), physical_sibling);
+                    ensure!(previous.is_none_or(|verified| verified && physical_sibling), "{key}: repeated precursor tape");
                     (&actual.pre_mlp,&actual.residual)
                 }else {
                 let pre = geometry
@@ -564,7 +568,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                                 && &p.residual == res
                         })
                         .collect::<Vec<_>>();
-                    ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index)), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
+                    ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index), false).is_none(), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
                 }
                     (pre,res)
                 };
