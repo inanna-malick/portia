@@ -108,6 +108,12 @@ pub enum LabCommands {
         /// Load a pre-verified `NurseryScenarioBankJson` from `<PATH>` for `--oracle-capture-out` (`CalibrationTrain`) or scenario-tree evaluation (`HeldOutEval`).
         #[arg(long)]
         load_bank_json: Option<PathBuf>,
+        /// Record the live SQL worker's exact per-room wire on a loaded CalibrationTrain bank.
+        #[arg(long, requires_all = ["load_bank_json", "out_json"], conflicts_with_all = ["self_check", "oracle_capture_out", "from_report_json", "playtest_dir", "build_calibration_bank"])]
+        record_calibration_rollout: bool,
+        /// Replay a recorded live CalibrationTrain SQL report when harvesting the same bank.
+        #[arg(long, value_name = "REPORT", requires_all = ["load_bank_json", "oracle_capture_out"])]
+        rollout_report: Option<PathBuf>,
         /// Use the stored language-specific commissioning request or its verified Luna rewrite.
         #[arg(long, value_enum, requires = "load_bank_json")]
         prompt_surface: Option<crate::nursery_cmd::StoredPromptSurface>,

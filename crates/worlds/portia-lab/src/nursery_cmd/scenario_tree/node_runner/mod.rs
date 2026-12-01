@@ -3,6 +3,7 @@
 
 mod interrupts;
 mod lineage;
+pub(super) mod rollout;
 #[cfg(test)]
 mod phase_observer;
 pub(super) mod review;
@@ -23,7 +24,7 @@ pub(in crate::nursery_cmd) use self::lineage::{
     NodeParentFrontier,
 };
 pub(in crate::nursery_cmd) use self::lineage::observed_action;
-pub(in crate::nursery_cmd::scenario_tree) use self::lineage::warm_driver_for_node;
+pub(in crate::nursery_cmd) use self::lineage::warm_driver_for_node;
 
 use self::lineage::{
     BranchWireHistory, derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,
@@ -229,7 +230,12 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     cfg: &ProceduralTreeRunConfig,
     worker: Option<&mut StdioQwenWorkerClient>,
     worker_slot: usize,
+    rollout_source: Option<&super::RecordedSqlSource>,
 ) -> Result<ExecutedNodeOutcome> {
+    anyhow::ensure!(cfg.record_calibration_rollout == rollout_source.is_some()
+        && (rollout_source.is_none() || (worker.is_some()
+            && tree.world.partition() == portia_nursery::procedural_sql::WorldPartition::CalibrationTrain)),
+        "live calibration recording requires its measured worker slot and training world");
     let started = Instant::now();
     let nid = node.node_id();
     let ep = tree.episode_index;
@@ -452,6 +458,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         None
     };
 
+    let sql_socket_span = if rollout_source.is_none() && node.parent_node_id().is_none()
+        && kv_entry == Some(super::ParentKvEntry::Cold) {
+        live_spans.first().filter(|span| matches!(span.kind, portia_runtime::EpisodeSpanKind::EnvironmentSocket { .. })).cloned()
+    } else { None };
+    let recording = rollout_source.map(|source| (source, live_spans.clone()));
     let mut next_wire = if completed_with_usable_poststate { effective_parent_wire } else { BranchWireHistory::default() };
     if completed_with_usable_poststate && is_live {
         next_wire.extend(live_spans);
@@ -504,7 +515,9 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     }
     let receipt_lineage =
         super::LineageContinuity::from_entry(needs_checkpoint_rescue, unbroken_lineage);
-    let receipt = ScenarioNodeReceipt {
+    let mut receipt = ScenarioNodeReceipt {
+        rollout: None,
+        sql_socket_span,
         episode_index: ep,
         tree_id: tree.tree_id.clone(),
         node_id: nid,
@@ -538,6 +551,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         elapsed_ms,
         turns: compact_turns,
     };
+
+    if let Some((source, spans)) = recording {
+        let bank = cfg.review_bank_sha256.as_deref().context("rollout room lacks its loaded CalibrationTrain bank")?;
+        receipt.rollout = Some(super::RecordedSqlRoom::seal(&receipt, source, spans, bank)?);
+    }
 
     Ok(ExecutedNodeOutcome {
         receipt,

@@ -51,6 +51,7 @@ fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database
         },
         None,
         0,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -132,6 +133,7 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
     let dir = tempfile::tempdir().unwrap();
     let run = |node, parent: &NodeParentFrontier| execute_single_scenario_node(
         &tree, node, None, parent, dir.path(), &config, None, 0,
+        None,
     ).unwrap();
     let parent = run(&tree.nodes[0], &NodeParentFrontier::root());
     let failed = run(&attempted, &parent.next_frontier);

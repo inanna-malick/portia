@@ -202,6 +202,7 @@ impl WireRun<'_> {
                     &cfg,
                     Some(&mut worker),
                     0,
+                    None,
                 )
             });
             let outcome = outcome.with_context(|| {

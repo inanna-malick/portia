@@ -1,0 +1,131 @@
+use super::*;
+use crate::nursery_cmd::{
+    build_eval_scenario_bank, run_procedural_nursery_tree_sweep, ProceduralTreeRunConfig,
+};
+use portia_core::{CartridgeBank, PenOwner};
+use portia_runtime::EpisodeSpanKind;
+use std::fs;
+
+#[test]
+fn calibration_rollout_rejects_heldout_and_unobserved_sources_before_worker_launch() -> Result<()> {
+    let heldout = build_eval_scenario_bank(None, None, 1, None, 17, 1, 1, 1, false, None, 1, None)?;
+    let mut cfg = ProceduralTreeRunConfig {
+        record_calibration_rollout: true,
+        loaded_bank: Some(heldout),
+        structural_only: true,
+        worker_cmd: Some("unreachable-recording-worker".into()),
+        ..Default::default()
+    };
+    let err = run_procedural_nursery_tree_sweep(&cfg)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("requires CalibrationTrain bank and worlds"),
+        "{err}"
+    );
+    cfg.loaded_bank.as_mut().unwrap().partition =
+        portia_nursery::procedural_sql::WorldPartition::CalibrationTrain;
+    let err = run_procedural_nursery_tree_sweep(&cfg)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("requires CalibrationTrain bank and worlds"),
+        "{err}"
+    );
+    cfg.self_check = true;
+    let err = run_procedural_nursery_tree_sweep(&cfg)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("requires a live worker"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("config.json"),
+        br#"{"intermediate_size":4}"#,
+    )?;
+    fs::write(dir.path().join("tokenizer.json"), b"{}")?;
+    let shard = dir.path().join("model.safetensors");
+    let write_weight = |word: &[u8]| -> Result<()> {
+        let t =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![word.len()], word)?;
+        Ok(safetensors::tensor::serialize_to_file(
+            [("w", t)],
+            None,
+            &shard,
+        )?)
+    };
+    write_weight(&[1, 2])?;
+    let installed = InstalledSubstrate::read(dir.path())?;
+    let prov: RuntimeProvenance = serde_json::from_value(serde_json::json!({
+        "actual_model_loaded":true, "requested_model":"Qwen/Qwen3.5-0.8B-Base",
+        "effective_tokenizer_sha256":"e".repeat(64), "device":"cpu",
+        "measured_hello": {
+            "canonical_model_family":"Qwen/Qwen3.5-0.8B-Base", "config_sha256":installed.files["config.json"],
+            "tokenizer_sha256":installed.worker_tokenizer_sha256, "compute_dtype":"bfloat16",
+            "rmsnorm_convention":"one_plus_offset", "rms_norm_eps":1e-6, "query_layout":"interleaved_output_gate",
+            "tie_word_embeddings":true, "hidden_size":4, "intermediate_size":4, "num_hidden_layers":1,
+            "num_attention_heads":1, "num_key_value_heads":1, "head_dim":4, "vocab_size":128
+        }
+    }))?;
+    let source = RecordedSqlSource::measure(&prov, &installed)?;
+    let cfg = ProceduralTreeRunConfig {
+        episodes: 1,
+        branch_factor: 1,
+        max_depth: 1,
+        max_total_nodes: 1,
+        self_check: true,
+        structural_only: true,
+        ..Default::default()
+    };
+    let mut receipt = run_procedural_nursery_tree_sweep(&cfg)?
+        .episodes
+        .remove(0)
+        .nodes
+        .remove(0);
+    assert!(receipt.rollout.is_none() && receipt.sql_socket_span.is_none());
+    receipt.wire_style = Some(source.wire_style);
+    let input = EpisodeWireSpan {
+        kind: EpisodeSpanKind::UserPromptSegment {
+            turn_index: 0,
+            segment: portia_core::PrefillSegmentKind::User,
+            access_change: None,
+        },
+        pen: PenOwner::HarnessPen,
+        requested_bank: CartridgeBank::Base,
+        resolved_bank: CartridgeBank::Base,
+        producer_bank: None,
+        inferred_mode: None,
+        text: "x".into(),
+        token_ids: vec![42],
+        captured_layers: Default::default(),
+        captured_sites: Default::default(),
+    };
+    let bank = "a".repeat(64);
+    let sealed = RecordedSqlRoom::seal(&receipt, &source, vec![input], &bank)?;
+    assert!(sealed.verify(&receipt, &source, &"b".repeat(64)).is_err());
+    sealed.verify(&receipt, &source, &bank)?;
+    let mut ambiguous = receipt.clone();
+    ambiguous.sql_socket_span = sealed.spans.first().cloned();
+    assert!(sealed.verify(&ambiguous, &source, &bank).is_err());
+    let mut different = sealed.clone();
+    different.spans[0].token_ids[0] += 1;
+    assert!(different.verify(&receipt, &source, &bank).is_err());
+    let mut replaced = receipt.clone();
+    replaced.turns[0].plan.push('!');
+    assert!(sealed.verify(&replaced, &source, &bank).is_err());
+    write_weight(&[3, 4])?;
+    let modified_weights =
+        RecordedSqlSource::measure(&prov, &InstalledSubstrate::read(dir.path())?)?;
+    assert!(sealed.verify(&receipt, &modified_weights, &bank).is_err());
+    let mut absent = prov.clone();
+    absent.actual_model_loaded = false;
+    assert!(RecordedSqlSource::measure(&absent, &installed).is_err());
+    let mut foreign = prov;
+    foreign.measured_hello.as_mut().unwrap().config_sha256 = "f".repeat(64);
+    assert!(RecordedSqlSource::measure(&foreign, &installed).is_err());
+    Ok(())
+}

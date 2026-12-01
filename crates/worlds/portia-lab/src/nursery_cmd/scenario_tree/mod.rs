@@ -8,6 +8,7 @@ pub mod luna_rewriter;
 mod markdown_appendix;
 pub(in crate::nursery_cmd) mod node_runner;
 pub mod playtest;
+pub use node_runner::rollout::{RecordedSqlRoom, RecordedSqlSource};
 mod progress;
 mod scheduler;
 mod scoreboard;
@@ -68,6 +69,7 @@ pub const DEFAULT_NURSERY_TREE_DEPTH: usize = 4;
 /// Configuration for [`run_procedural_nursery_tree_sweep`].
 #[derive(Debug, Clone)]
 pub struct ProceduralTreeRunConfig {
+    pub record_calibration_rollout: bool,
     pub model: String,
     pub cartridge: CartridgeRequestSpec,
     pub worker_cmd: Option<String>,
@@ -104,6 +106,7 @@ pub struct ProceduralTreeRunConfig {
 impl Default for ProceduralTreeRunConfig {
     fn default() -> Self {
         Self {
+            record_calibration_rollout: false,
             model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             cartridge: CartridgeRequestSpec::AutoDefaultForModel,
             worker_cmd: None,
@@ -315,8 +318,14 @@ pub struct ParentKvCounts {
 
 /// Lean per-node execution and shadow-SQLite grading receipt (kept compact so `10^3+`-node JSON
 /// reports stay readable while full DDL/diffs live in `retained_failures`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioNodeReceipt {
+    /// Exact spans returned by the live worker in calibration recording mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RecordedSqlRoom>,
+    /// The first live cold-root SQL socket retained by ordinary lean reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_socket_span: Option<portia_runtime::EpisodeWireSpan>,
     pub episode_index: usize,
     pub tree_id: String,
     pub node_id: usize,

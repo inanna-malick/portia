@@ -70,6 +70,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
             &cfg,
             None,
             0,
+            None,
         )
         .unwrap()
     };

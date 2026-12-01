@@ -954,3 +954,22 @@ fn twin_requires_a_complete_human_portfolio_and_tier_names_fail_closed() {
     assert!(matches!(NurseryCommandMode::try_from_cli(cli.command).unwrap(), NurseryCommandMode::EvalSweep { difficulty_tiers, .. }
         if difficulty_tiers == [EvalDifficultyTier::Easy, EvalDifficultyTier::Hard, EvalDifficultyTier::Medium]));
 }
+
+#[test]
+fn calibration_rollout_record_and_import_require_distinct_live_train_operations() {
+    use crate::NurseryCommandMode;
+    let lower = |args: &[&str]| -> anyhow::Result<_> {
+        let cli = LabCli::try_parse_from(["portia-lab", "nursery"].into_iter().chain(args.iter().copied()))?;
+        NurseryCommandMode::try_from_cli(cli.command)
+    };
+    let record = ["--record-calibration-rollout", "--load-bank-json", "train.json", "--out-json", "tape.json", "--structural-only"];
+    assert!(matches!(lower(&record).unwrap(), NurseryCommandMode::EvalSweep { record_calibration_rollout: true, .. }));
+    let import = ["--oracle-capture-out", "capture.json", "--rollout-report", "tape.json", "--load-bank-json", "train.json"];
+    assert!(matches!(lower(&import).unwrap(), NurseryCommandMode::HarvestOracleCapture { rollout_report: Some(_), .. }));
+    for extra in [&["--self-check"][..], &["--synth-user", "oracle"], &["--app", "all"], &["--act", "development"]] {
+        assert!(lower(&[&record[..], extra].concat()).is_err(), "{extra:?}");
+    }
+    assert!(lower(&["--rollout-report", "tape.json", "--load-bank-json", "train.json"]).is_err());
+    assert!(lower(&["--record-calibration-rollout", "--load-bank-json", "train.json", "--out-json", "train.json"]).is_err());
+    assert!(lower(&["--rollout-report", "same", "--oracle-capture-out", "same", "--load-bank-json", "train.json"]).is_err());
+}

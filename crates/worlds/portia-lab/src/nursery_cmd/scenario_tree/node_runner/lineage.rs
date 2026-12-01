@@ -510,7 +510,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
 
 /// Replay `ancestor_probes` (or Entering-Memory catalog/schema probes on `depth > 0`) and apply
 /// `node.is_read_only()` on a freshly opened [`LiveSqlSessionDriver`].
-pub(in crate::nursery_cmd::scenario_tree) fn warm_driver_for_node(
+pub(in crate::nursery_cmd) fn warm_driver_for_node(
     driver: &mut LiveSqlSessionDriver,
     node: &ScenarioBranchNode,
     ancestor_probes: &[String],
