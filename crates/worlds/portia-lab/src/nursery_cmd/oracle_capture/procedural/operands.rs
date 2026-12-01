@@ -90,6 +90,7 @@ pub(super) fn record_native_origins(
     worlds: &BTreeMap<u32, (String, String)>,
     row_worlds: &[u32],
     twins: &super::super::evidence::VerifiedPairs,
+    rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
 ) -> Result<()> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, RelationalCursors};
     use portia_compiler::lowering::CaptureHistory;
@@ -107,6 +108,8 @@ pub(super) fn record_native_origins(
     let duties = plan.native_measurement_duties();
     let mut events = super::semantic::DecisionEvents::new();
     let close = plan.stance.as_ref().and_then(|s| s.thinking_close);
+    let mut entry = BTreeMap::new();
+    let lineage=super::super::harvester::tape::ThoughtLineage::new(&decisions.decisions);
     let operations = plan
         .lowered()
         .fitting
@@ -146,6 +149,22 @@ pub(super) fn record_native_origins(
                 Ok(i)
             }
         };
+        if let Some(close) = close {
+            use super::super::harvester::tape::EntryDuty;
+            for obs in decisions.tape.entry_observations(decision, &lineage, close)? {
+                let kind = match obs.duty {
+                    EntryDuty::Cold => SqlMeasurementDuty::ColdUninspectedHeadwind,
+                    EntryDuty::Warm => SqlMeasurementDuty::WarmPriorThoughtHeadwind,
+                };
+                if let Some(leaf) = duties.iter().find(|l| l.duty.as_ref() == Some(&kind)) {
+                    let id = intern(obs.role,obs.spans)?;
+                    let group = entry.entry(leaf.scoped.clone()).or_insert_with(BTreeMap::new)
+                        .entry(*world).or_insert_with(BTreeMap::new)
+                        .entry((obs.expected,obs.prior,obs.ordinal)).or_insert_with(BTreeMap::new);
+                    group.entry(obs.role).or_insert_with(BTreeSet::new).insert(id);
+                }
+            }
+        }
         let measured: super::super::harvester::tape::NativeCursorSet =
             decisions.tape.native_cursors(decision, &duties, close)?;
         if let (Some(continuation),Some(close),EvidenceFold::Fit)=(measured.censored_continuation,close,fold) {
@@ -206,6 +225,45 @@ pub(super) fn record_native_origins(
             }
         }
     }
+    if let Some(duty)=duties.iter().find(|d| d.duty==Some(SqlMeasurementDuty::ColdUninspectedHeadwind)) {
+        for (world,spans) in rejected {
+            let (world_id,pack)=worlds.get(&world).context("cold cap has no registered world")?;
+            let tape=CaptureHistory {world_id:world_id.clone(),pack:pack.clone(),fold:super::CalibrationWorldFingerprint::evidence_fold(world),
+                role:EvidenceRole::Positive,spans,intervention:None};
+            let hash=digest(&tape)?;
+            let id=*known.entry(hash).or_insert_with(||{let id=physical.tapes.len();physical.tapes.push(tape);id});
+            entry.entry(duty.scoped.clone()).or_default().entry(world).or_default()
+                .entry((portia_core::Mode::Probe,None,0)).or_default().entry(EvidenceRole::Positive).or_default().insert(id);
+        }
+    }
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole::*,SemanticTwin};
+    for (duty, worlds) in entry {
+        let mut trials = Vec::new();
+        let mut rows = Vec::new();
+        let mut populated = BTreeSet::new();
+        for conditions in worlds.into_values() {
+            let paired = conditions.iter().find_map(|(site, arms)| {
+                arms.get(&Positive)?.iter().find_map(|&failed| {
+                    let pass = arms.get(&Negative)?.iter().copied().find(|&id| physical.tapes[id].spans != physical.tapes[failed].spans)?;
+                    Some((site, failed, pass))
+                })
+            });
+            if let Some((site,failed,passed)) = paired {
+                // One independent world contributes one matched failure/recovery pair.
+                let source = format!("{:x}",Sha256::digest(serde_json::to_vec(&(&duty,site,&physical.tapes[failed],&physical.tapes[passed]))?));
+                populated.insert((physical.tapes[failed].fold,Positive));
+                rows.extend([failed,passed]);
+                trials.push(SemanticTwin {source,cursors:[failed,passed]});
+            } else if let Some(id) = conditions.values().filter_map(|arms|arms.get(&Background)).flatten().next().copied() {
+                populated.insert((physical.tapes[id].fold,Background));
+                rows.push(id);
+            }
+        }
+        if [EvidenceFold::Fit,EvidenceFold::Guard].into_iter().all(|fold|[Positive,Background].into_iter().all(|role|populated.contains(&(fold,role)))) {
+            physical.native_cursors.insert(duty.clone(), rows);
+            physical.entry_headwinds.insert(duty,trials);
+        }
+    }
     super::semantic::register(plan,physical,twins,&events)
 }
 
@@ -258,7 +316,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
     // Transformer directions from the observed continuation compete only on genuinely
     // inhabited physical stages. The stage planner will read these prefixes at the winning site.
     for (leaf,ids) in &evidence.physical_histories.native_cursors {
-        if !evidence.post_think_readouts.contains_key(leaf) {continue;}
+        if !evidence.post_think_readouts.contains_key(leaf) && !evidence.physical_histories.entry_headwinds.contains_key(leaf) {continue;}
         ensure!(!evidence.stages.contains_key(leaf),"duplicate native PostThink observation");
         let mut rows=Vec::new();let mut origins=Vec::new();
         for &id in ids {

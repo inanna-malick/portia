@@ -13,6 +13,7 @@ mod observation;
 mod stage;
 mod native;
 mod thinking;
+pub(in crate::nursery_cmd::oracle_capture) use thinking::{EntryDuty,ThoughtLineage};
 pub(in crate::nursery_cmd::oracle_capture) use native::NativeCursorSet;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;

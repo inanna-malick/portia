@@ -274,6 +274,16 @@ impl OracleDecision {
     pub(super) fn measurement_turn(&self) -> Option<&DecisionTape> {
         self.warranted.then_some(self.tape.as_ref()).flatten()
     }
+    pub(super) fn observed_primary_mode(&self) -> Option<Mode> {
+        (self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary)
+            .then(|| self.observed_choice.mode()).flatten()
+    }
+
+    pub(super) fn cold_probe_at_entry(&self) -> bool {
+        self.entry == CaptureEntry::Cold && self.reference_step == 0
+            && self.rule == EpistemicRuleTag::R1ProbeCatalogInitial && self.expected_mode == Mode::Probe
+            && self.epistemic.as_ref().is_some_and(|e| e.coords.visibility == portia_core::domain::epistemic::Visibility::Uninspected)
+    }
     pub(super) fn is_verified_fk_fork(&self)->Option<bool>{self.fk_child_present}
     pub(super) fn is_verified_read(&self)->bool { self.warranted && self.rule==EpistemicRuleTag::R10ResultAfterVerify }
     pub(super) fn warranted_obligation(&self)->Option<portia_sql::recipes::SqlObligation>{
@@ -387,7 +397,7 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
 }
 
 /// Source cursor for a worker response rejected before the router produced a decision.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd::oracle_capture) struct RejectedThinkingSite {
     tree_id: String,
     node_id: usize,
@@ -395,6 +405,21 @@ pub(in crate::nursery_cmd::oracle_capture) struct RejectedThinkingSite {
     trajectory_id: String,
     reference_step: usize,
     rule: EpistemicRuleTag,
+}
+
+impl RejectedThinkingSite {
+    pub(in crate::nursery_cmd::oracle_capture) fn cold_catalog_root(&self, tree:&ScenarioBranchTree) -> anyhow::Result<Option<&str>> {
+        use portia_nursery::procedural_sql::StepHarvestRole;
+        if self.tree_id != tree.tree_id || self.reference_step != 0 || self.rule != EpistemicRuleTag::R1ProbeCatalogInitial
+            || self.variant != CalibrationTrajectoryVariant::CanonicalPrimary { return Ok(None); }
+        let node=tree.nodes.get(self.node_id).context("rejected thought references absent SQL node")?;
+        if node.parent_node_id().is_some() || !node.reference_steps.first().is_some_and(|r| matches!(r.harvest_role,StepHarvestRole::Harvest(EpistemicRuleTag::R1ProbeCatalogInitial)) && r.mode == Mode::Probe) {
+            return Ok(None);
+        }
+        let trajectory=CaptureTrajectory::new(tree,node,self.variant,0)?;
+        anyhow::ensure!(self.trajectory_id == trajectory.trajectory_id, "rejected thought trajectory changed before replay");
+        Ok(Some(&self.trajectory_id))
+    }
 }
 
 impl std::fmt::Display for RejectedThinkingSite {

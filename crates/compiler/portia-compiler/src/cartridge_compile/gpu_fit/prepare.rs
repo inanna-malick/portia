@@ -328,6 +328,13 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         consumed.insert(evidence_key.clone());
         let native_key = native_leaves.get(&wire.label).or_else(|| native_leaves.get(&short_key));
         let by_native = native_key.is_some();
+        if wire.span.mount==portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance)
+            && portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT.iter().any(|(_,name)|*name==short_key)
+        {
+            let signed=source.evidence.physical_histories.precommitment.contains_key(&wire.label);
+            ensure!(by_native==signed && (!source.evidence.stages.contains_key(evidence_key) || signed),
+                "{key}: thought-entry habit requires its own pinned cross-domain SHW source");
+        }
         let is_carrier=matches!(wire.wire.organ(),Organ::PhaseCarrier{..});
         let phase_measurement=source.evidence.phase_carriers.get(&key);
         if let Some(measurement)=phase_measurement {

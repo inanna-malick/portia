@@ -55,6 +55,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     decision_evidence: &super::evidence::DecisionEvidence,
     plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
     pairs: &super::evidence::VerifiedPairs,
+    rejected: Vec<(u32,Vec<portia_compiler::lowering::CaptureBankSpan>)>,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
@@ -97,7 +98,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
-    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs)?;
+    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs, rejected)?;
     Ok(evidence)
 }
 

@@ -240,6 +240,11 @@ pub struct PhysicalFitHistories {
     /// allocator chooses the layers at which to measure their actual rows.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub native_cursors: BTreeMap<String, Vec<usize>>,
+    /// Frozen failed/passed early thought predictions on the same native world and ordinal.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub entry_headwinds: BTreeMap<String, Vec<SemanticTwin>>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub precommitment: BTreeMap<String, BTreeMap<crate::discovery::epistemic::stance::StanceDomain,String>>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub relational: BTreeMap<String, Vec<RelationalCursors>>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
@@ -255,7 +260,7 @@ impl FitEvidence {
     /// Seal source lineage, row roles, operand file and per-scope rails before making the SQL capture visible.
     pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
         use sha2::{Digest, Sha256};
-        if self.physical_histories.semantic_twins.is_empty() { return Ok(None); }
+        if self.physical_histories.semantic_twins.is_empty() && self.physical_histories.entry_headwinds.is_empty() && self.physical_histories.precommitment.is_empty() { return Ok(None); }
         let mut hash=Sha256::new();
         hash.update(b"portia-semantic-twin-source-v1");
         serde_json::to_writer(&mut hash,&(&self.physical_histories,&self.stages,&self.receiver_rails,&self.operands))?;
@@ -280,7 +285,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();

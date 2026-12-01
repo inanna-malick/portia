@@ -116,3 +116,5 @@ Staged native group restoration in `cartridge_compile/category_v2/physical/stage
 `gpu_fit/operations/semantic/observed.rs` projects registered sibling arms through their archived mounted native input, residual readout and installed dark frame. Source ordinals stay attached to their physical world, fold and exact phase history.
 
 `export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
+
+`category_v2/stance_capture/precommitment.rs` binds independently pinned SQL and mathematical SHW fragments to their common native Post thinking-opening layer, actual histories and fit/guard world packs.

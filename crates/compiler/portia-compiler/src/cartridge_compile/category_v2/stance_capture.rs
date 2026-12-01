@@ -194,6 +194,8 @@ pub enum StanceCaptureInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StanceFiles {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub fragment_sha256:BTreeMap<StanceDomain,String>,
     pub math: PathBuf,
     pub sql: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,10 +237,7 @@ impl StanceCaptureInput {
                 ] {
                     let Some(name) = name else { continue };
                     let name = input_dir.join(name);
-                    let fragment: Fragment =
-                        serde_json::from_reader(fs::File::open(&name).with_context(|| {
-                            format!("opening stance capture {}", name.display())
-                        })?)?;
+                    let fragment = files.open_fragment(&name, domain, entry_habit.is_some())?;
                     let file = name
                         .parent()
                         .unwrap_or(input_dir)
@@ -294,5 +293,6 @@ impl StanceCaptureInput {
     }
 }
 
+pub mod precommitment;
 mod allocated;
 pub(super) use allocated::realize_allocated_stances;

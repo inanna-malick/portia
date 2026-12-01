@@ -188,6 +188,9 @@ pub enum LabCommands {
         /// Compile-time same-world raw/scaffold calibration config for the requested habit.
         #[arg(long, requires = "oracle_capture_out")]
         stance_probe: Option<PathBuf>,
+        /// Bind named SQL and quantitative native thought-entry captures to the authored Post duties.
+        #[arg(long, value_name="REGISTRATION", requires="oracle_capture_out")]
+        precommitment_files:Option<PathBuf>,
         /// Authenticated installed rail observations keyed by scoped SQL receiver name.
         #[arg(long, value_name="REGISTRATION",requires="oracle_capture_out")]
         receiver_rails: Option<PathBuf>,

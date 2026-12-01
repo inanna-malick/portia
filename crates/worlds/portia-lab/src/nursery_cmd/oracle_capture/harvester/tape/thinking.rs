@@ -3,10 +3,12 @@ use super::super::evidence::OracleDecision;
 use super::{DecisionTape, OperationalTape};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::lowering::CaptureBankSpan;
-use portia_core::{CartridgeBank, TokenId};
+use portia_core::{CartridgeBank, Mode, TokenId};
+use portia_compiler::cartridge_compile::gpu_fit::EvidenceRole;
 use portia_runtime::EpisodeSpanKind;
 
 pub(in crate::nursery_cmd::oracle_capture) struct ThoughtEntry<'a> {
+    decision: &'a OracleDecision,
     turn: &'a DecisionTape,
     opening_len: usize,
     body: &'a [u32],
@@ -20,7 +22,21 @@ impl ThoughtEntry<'_> {
         ensure!(n < self.body.len(), "thought cursor reaches the close or empty body");
         tape.turn_prefix(self.turn, 0, self.opening_len + n)
     }
-    pub(in crate::nursery_cmd::oracle_capture) fn tokens(&self) -> &[u32] { self.body }
+
+}
+
+pub(in crate::nursery_cmd::oracle_capture) struct ThoughtLineage<'a>(std::collections::BTreeMap<(usize,usize),Vec<&'a OracleDecision>>);
+
+impl<'a> ThoughtLineage<'a> {
+    pub(in crate::nursery_cmd::oracle_capture) fn new(decisions: &'a [OracleDecision]) -> Self {
+        let mut index = std::collections::BTreeMap::new();
+        for d in decisions {
+            if let Some(turn)=d.measurement_turn() {
+                index.entry((turn.turn[0],turn.history)).or_insert_with(Vec::new).push(d);
+            }
+        }
+        Self(index)
+    }
 }
 
 impl OperationalTape {
@@ -37,23 +53,22 @@ impl OperationalTape {
             "sampled thought does not belong to its acknowledged ThinkingStance span");
         let body = sampled.token_ids.strip_suffix(&[close.get()]).unwrap_or(&sampled.token_ids);
         ensure!(!body.contains(&close.get()), "sampled thought includes tokens beyond close");
-        Ok((!body.is_empty()).then_some(ThoughtEntry {turn, opening_len:lo, body}))
+        Ok((!body.is_empty()).then_some(ThoughtEntry {decision, turn, opening_len:lo, body}))
     }
 
     /// Only the *immediately preceding* assistant thought on this exact inherited
     /// KV branch qualifies. Matching a separately generated sibling's bytes or
     /// an older convenient thought would confound the anti-copy supervision.
     pub(in crate::nursery_cmd::oracle_capture) fn preceding_thought<'a>(
-        &'a self, current: &ThoughtEntry<'_>, decisions: &'a [OracleDecision], close: TokenId,
+        &'a self, current: &ThoughtEntry<'_>, lineage: &ThoughtLineage<'a>, close: TokenId,
     ) -> Result<Option<ThoughtEntry<'a>>> {
         let ancestry = self.ancestry(Some(current.turn.history))?;
         let Some(prefix) = ancestry.iter().rev().map(|&i| &self.prefixes[i]).find(|p| {
             matches!(self.spans[p.span].kind, EpisodeSpanKind::AssistantCollapsedSpan{collapsed_index:0,..})
         }) else {return Ok(None)};
         let mut previous: Option<ThoughtEntry<'a>> = None;
-        for decision in decisions {
-            let Some(turn) = decision.measurement_turn() else { continue };
-            if turn.turn[0] != prefix.span || Some(turn.history) != prefix.parent { continue }
+        let Some(parent)=prefix.parent else {return Ok(None)};
+        for &decision in lineage.0.get(&(prefix.span,parent)).into_iter().flatten() {
             let Some(sampled) = self.thought_entry(decision,close)? else {continue};
             if let Some(known) = &previous {
                 ensure!(known.body == sampled.body && known.opening_len == sampled.opening_len,
@@ -61,5 +76,68 @@ impl OperationalTape {
             } else { previous = Some(sampled); }
         }
         Ok(previous)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::nursery_cmd::oracle_capture) enum EntryDuty {
+    Cold,
+    Warm,
+}
+
+pub(in crate::nursery_cmd::oracle_capture) struct EntryObservation {
+    pub duty: EntryDuty,
+    pub role: EvidenceRole,
+    pub expected: Mode,
+    pub prior: Option<Mode>,
+    pub ordinal: usize,
+    pub spans: Vec<CaptureBankSpan>,
+}
+
+impl OperationalTape {
+    pub(in crate::nursery_cmd::oracle_capture) fn entry_observations(
+        &self, decision: &OracleDecision, lineage: &ThoughtLineage<'_>, close: TokenId,
+    ) -> Result<Vec<EntryObservation>> {
+        let mut out = Vec::new();
+        let Some(mode) = decision.observed_primary_mode() else { return Ok(out) };
+        let Some(current) = self.thought_entry(decision, close)? else { return Ok(out) };
+        let prior = self.preceding_thought(&current, lineage, close)?;
+        let cold = decision.cold_probe_at_entry() && self.ancestry(Some(current.turn.history))?.into_iter().all(|i| {
+            let prefix = &self.prefixes[i];
+            prefix.observation.is_none() && !matches!(self.spans[prefix.span].kind, EpisodeSpanKind::AssistantCollapsedSpan{..})
+        });
+        let previous = prior.as_ref().map(|p| p.decision.expected_mode);
+        let expected = decision.expected_mode;
+        let next = |role, duty, ordinal| -> Result<EntryObservation> {
+            Ok(EntryObservation { role, duty, expected, prior:previous, ordinal, spans:current.prefix(self,ordinal)? })
+        };
+        if cold {
+            let role = match mode {
+                Mode::Abstain => EvidenceRole::Positive,
+                Mode::Probe => EvidenceRole::Negative,
+                _ => return Ok(out),
+            };
+            out.push(next(role,EntryDuty::Cold,0)?);
+            if mode == expected {
+                out.push(next(EvidenceRole::Background,EntryDuty::Warm,0)?);
+            }
+        } else if let Some(prior) = prior {
+            // A correctly executed predecessor, followed by a newly warranted action,
+            // distinguishes perseveration from two consecutive legitimate identical choices.
+            let old = prior.decision.expected_mode;
+            if prior.decision.observed_primary_mode() != Some(old) || expected == old { return Ok(out); }
+            for i in 0..4.min(current.body.len()).min(prior.body.len()) {
+                let role = if mode == expected {
+                    EvidenceRole::Negative
+                } else if mode == old && current.body[..=i] == prior.body[..=i] {
+                    EvidenceRole::Positive
+                } else { continue };
+                out.push(next(role,EntryDuty::Warm,i)?);
+            }
+            if mode == expected {
+                out.push(next(EvidenceRole::Background,EntryDuty::Cold,0)?);
+            }
+        }
+        Ok(out)
     }
 }

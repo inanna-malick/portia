@@ -1,0 +1,103 @@
+//! Attach independently observed SQL and quantitative thought-entry trials to the declared circuit.
+use super::{Fragment,StanceCaptureInput,StanceDomain,StanceFiles};
+use super::super::{CategorySlotObligationSpec,MountTarget};
+use crate::cartridge_compile::gpu_fit::{EvidenceFold,EvidenceRole,EvidenceRow,FitEvidence};
+use crate::discovery::{epistemic::stance::{StanceCursor,StanceVerdict},sibling_cov::SiblingObservationSplit};
+use crate::ir::Circuit;
+use crate::lowering::CaptureHistory;
+use anyhow::{Context,Result,ensure};
+use portia_core::{CartridgeBank,MountPolicy,domain::epistemic::CognitiveHabit};
+use sha2::{Digest,Sha256};
+use std::{collections::BTreeMap,fs,path::Path};
+
+impl StanceFiles {
+    pub(super) fn open_fragment(&self,path:&Path,domain:StanceDomain,pinned:bool)->Result<Fragment>{
+        let bytes=fs::read(path).with_context(||format!("reading {} stance fragment",path.display()))?;
+        let expected=self.fragment_sha256.get(&domain);
+        ensure!(!pinned || expected.is_some(),"missing independent {domain:?} stance fragment digest");
+        if let Some(digest)=expected {
+            ensure!(*digest==format!("{:x}",Sha256::digest(&bytes)),"{domain:?} stance fragment changed");
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+/// Registration keys are CognitiveHabit names. File paths are relative to the registration.
+pub fn attach(
+    registration_path:&Path, circuit:&Circuit, revision:&str, evidence:&mut FitEvidence,
+    obligations:&mut Vec<CategorySlotObligationSpec>,
+) -> Result<()> {
+    let map:BTreeMap<CognitiveHabit,StanceFiles>=serde_json::from_reader(fs::File::open(registration_path)?)?;
+    ensure!(!map.is_empty(),"empty precommitment fragment registration");
+    let dir=registration_path.parent().unwrap_or(Path::new("."));
+    let schedule=circuit.capture_plan()?;
+    let histories=&mut evidence.physical_histories;
+    let mut by_history:BTreeMap<_,_>=histories.tapes.iter().cloned().enumerate().map(|(i,h)|(h,i)).collect();
+    for (habit,mut files) in map {
+        let (_,name)=CognitiveHabit::PRECOMMITMENT.iter().find(|(h,_)|*h==habit).context("undeclared early-thinking habit")?;
+        let mut candidates=schedule.candidates.iter().filter(|c|c.rule.rsplit('/').next()==Some(*name));
+        let leaf=candidates.next().context("precommitment habit absent from authored circuit")?;
+        ensure!(candidates.next().is_none() && leaf.sites.len()==1,"ambiguous precommitment receiver or physical layer");
+        let key=&leaf.rule;
+        let layer=leaf.sites[0].layer.get();
+        ensure!(!evidence.stages.contains_key(key) && !histories.rows.contains_key(key) && !histories.precommitment.contains_key(key)
+            && !obligations.iter().any(|o|o.obligation_id==*key),"precommitment already bound to a different solver");
+        files.math=dir.join(&files.math).canonicalize()?;
+        files.sql=dir.join(&files.sql).canonicalize()?;
+        files.coding_guard=files.coding_guard.as_ref().map(|p|dir.join(p).canonicalize()).transpose()?;
+        let mut labels=Vec::new();
+        let mut ids=Vec::new();
+        let mut next=[0usize;2];
+        for (domain,path) in [(StanceDomain::Math,Some(&files.math)),(StanceDomain::Sql,Some(&files.sql)),(StanceDomain::Coding,files.coding_guard.as_ref())] {
+            let Some(path)=path else { continue };
+            let f=files.open_fragment(path,domain,true)?;
+            let c=&f.capture;
+            ensure!(c.habit==habit && c.checkpoint_revision==revision && c.layer_idx==layer && !c.pairs.is_empty()
+                && c.guard_outcomes()==f.guard_outcomes && c.pairs.iter().all(|p|p.domain==domain),"precommitment source domain, habit, layer, checkpoint or guard outcomes differ");
+            for p in &c.pairs {
+                p.validate(habit)?;
+                let fold=match p.split {SiblingObservationSplit::CalibrationFit=>EvidenceFold::Fit,SiblingObservationSplit::DevGuard=>EvidenceFold::Guard};
+                for arm in [&p.raw,&p.scaffolded] {
+                    let role=if arm.verdict==StanceVerdict::Fail{EvidenceRole::Positive}else{EvidenceRole::Negative};
+                    let StanceCursor::ThinkingEntry{spans}=&arm.cursor else {anyhow::bail!("precommitment source sampled the decision instead of the native thought opener")};
+                    let h=CaptureHistory{world_id:p.world_id.clone(),pack:arm.physical_pack.clone().context("missing source pack")?,fold,role,spans:spans.clone(),intervention:None};
+                    let i=*by_history.entry(h.clone()).or_insert_with(||{let i=histories.tapes.len();histories.tapes.push(h.clone());i});
+                    let n=&mut next[usize::from(role!=EvidenceRole::Positive)];
+                    labels.push(EvidenceRow::from_history(*n,&h));
+                    ids.push(Some(i));*n+=1;
+                }
+            }
+        }
+        evidence.stages.insert(key.clone(),labels);
+        histories.rows.insert(key.clone(),ids);
+        histories.precommitment.insert(key.clone(),files.fragment_sha256.clone());
+        obligations.push(CategorySlotObligationSpec {obligation_id:key.clone(),layer_idx:layer,
+            mount:Some(MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::ThinkingStance))),
+            contrastive_stance:Some(StanceCaptureInput::CalibrationFiles(files)),..Default::default()});
+    }
+    Ok(())
+}
+
+/// Recheck the signed source and the actual checkpoint's effective opening-token partition at realization.
+pub fn verify_source(
+    files:&StanceFiles,registered:Option<&BTreeMap<StanceDomain,String>>,root:&Path,installed:&Path,
+)->Result<()> {
+    ensure!(registered == Some(&files.fragment_sha256),"stance inputs differ from the physically registered fragment identities");
+    let tokenizer=tokenizers::Tokenizer::from_file(installed.join("tokenizer.json")).map_err(anyhow::Error::msg)?;
+    let opening=tokenizer.encode(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL,false).map_err(anyhow::Error::msg)?;
+    ensure!(!opening.is_empty(),"installed tokenizer has an empty native thinking opening");
+    for (domain,path) in [(StanceDomain::Math,Some(&files.math)),(StanceDomain::Sql,Some(&files.sql)),(StanceDomain::Coding,files.coding_guard.as_ref())] {
+        let Some(path)=path else {continue};
+        let f=files.open_fragment(&root.join(path),domain,true)?;
+        for p in &f.capture.pairs {
+            for arm in [&p.raw,&p.scaffolded] {
+                for cursor in std::iter::once(&arm.cursor).chain(arm.control.as_ref().map(|c|&c.cursor)) {
+                    let StanceCursor::ThinkingEntry {spans} = cursor else { anyhow::bail!("precommitment does not target a native thought opening") };
+                    ensure!(spans.last().is_some_and(|s|s.token_ids==opening.get_ids()),
+                        "stance receipt cursor differs from the installed checkpoint's actual native opening");
+                }
+            }
+        }
+    }
+    Ok(())
+}

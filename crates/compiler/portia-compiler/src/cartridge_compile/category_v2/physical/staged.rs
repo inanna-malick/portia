@@ -7,7 +7,7 @@ use crate::lowering::StageEvidenceArchive;
 pub(crate) fn registered_leaf(evidence: &FitEvidence, leaf: &AllocatedWireLeaf) -> bool {
     match leaf.wire.organ() {
         Organ::MarginAssist { .. } => evidence.receiver_rails.contains_key(&leaf.label),
-        Organ::DampHeadwind { .. } => evidence.post_think_readouts.contains_key(&leaf.label),
+        Organ::DampHeadwind { .. } => evidence.post_think_readouts.contains_key(&leaf.label) || evidence.physical_histories.entry_headwinds.contains_key(&leaf.label),
         _ => false,
     }
 }

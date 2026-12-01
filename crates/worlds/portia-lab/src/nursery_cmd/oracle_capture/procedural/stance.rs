@@ -104,7 +104,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 let cursor = StanceCursor::thinking_entry(site.prefix(&replay.evidence.tape, 0)?)?;
                 let state = decision.thinking_entry_layers.get(&portia_core::LayerIndex::new(setup.resolved_layer))
                     .context("missing measured pre-first-token thinking layer")?.clone();
-                return Ok((grade, StanceSample { state, cursor, source_family:None, control:None }));
+                return Ok((grade, StanceSample { state, cursor, source_family:None, control:None, physical_pack:Some(serde_json::to_value(unit.fold.pack)?.as_str().context("missing SQL pack")?.into()) }));
             }
             let row = decision.router_row;
             ensure!(
