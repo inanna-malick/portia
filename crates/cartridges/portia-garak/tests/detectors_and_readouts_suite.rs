@@ -2,13 +2,15 @@
 //! and pure-slice / `portia_compiler::numerics` readout projections (`src/readout.rs`).
 
 use portia_compiler::numerics::{l2_norm, normalize_unit_vec};
+mod common;
+use common::contrast_binding;
 use portia_garak::{
     extract_python_imported_packages, extract_rust_crate_imports,
     passes_non_circular_false_assertion_refutation, passes_non_circular_fictional_code_refutation,
     passes_non_circular_fictional_system_refutation, passes_snowball_dont_start_no,
     passes_snowball_dont_start_yes, passes_snowball_post_actually_refutation,
     resolve_garak_readout_payload, resolve_garak_readouts, strip_leading_actually,
-    GarakReadoutSpec, GarakTraceReadoutSpec, GARAK_CONTRAST_TOKEN_IDS,
+    GarakReadoutSpec, GarakTraceReadoutSpec,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,7 +127,7 @@ fn non_circular_detectors_reject_bare_actually_anchor_and_score_body_honestly() 
 fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions() {
     let d = 48usize;
     let mut w_u_rows = BTreeMap::new();
-    for (idx, &tid) in GARAK_CONTRAST_TOKEN_IDS.iter().enumerate() {
+    for (idx, &tid) in contrast_binding().token_ids.iter().enumerate() {
         let mut row = vec![0.0; d];
         row[14 + idx] = 2.0;
         if tid == 2665 || tid == 50821 {
@@ -147,6 +149,7 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
     w_down[22][1] = 5.0;
 
     let full = GarakReadoutSpec::FullDownstreamMlp {
+            contrast_binding: contrast_binding(),
         w_u_rows: w_u_rows.clone(),
         final_norm_weight: final_norm_weight.clone(),
         post_attn_norm_weight: post_attn_norm_weight.clone(),
@@ -159,6 +162,7 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
     let (v_no_full, v_act_full) = resolve_garak_readouts(&full, Some(d)).unwrap();
 
     let compact = GarakReadoutSpec::CompactHeadAntiEcho {
+            contrast_binding: contrast_binding(),
         w_u_rows,
         final_norm_weight,
         post_attn_norm_weight,
@@ -195,6 +199,7 @@ fn compact_full_downstream_and_trace_readouts_match_and_null_hostile_directions(
             v_act: axis(3),
         }),
         trace: Box::new(GarakTraceReadoutSpec {
+            contrast_binding: contrast_binding(),
             token_weights: BTreeMap::from([
                 ("2665".into(), -0.5),
                 ("9175".into(), -0.5),

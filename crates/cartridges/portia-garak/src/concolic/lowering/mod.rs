@@ -284,7 +284,7 @@ pub fn lower_and_compile_garak_v2(
             capture_sha256: None,
         }),
         model_id: Some(spec.model_id.clone()),
-        checkpoint_compatibility: None,
+        checkpoint_compatibility: spec.readout.contrast_binding()?.map(|binding| binding.checkpoint.clone()),
         provenance_record: None,
         placement_profile: None,
         base_intermediate_size: base_m,

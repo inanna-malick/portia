@@ -171,6 +171,7 @@ fn mmap_spec(ckpt: &Path, d: usize, recipe: GarakOrganRecipe) -> GarakRecipeComp
             candidate_index: None,
             active_families: None,
         },
+        capture_checkpoint: None,
         checkpoint_dir: Some(ckpt.to_path_buf()),
         w_u_top_rows: Vec::new(),
         downstream_mlp: None,
@@ -261,4 +262,27 @@ fn epistemic_stamp_and_sham_c1_cold_seam_audits_reject_poisoned_held_out_dev_spl
     })
     .expect_err("sham_c1 must run genuine Cold Seam Audit on held-out Dev splits");
     assert!(matches!(sham_err, GarakSolverError::GuardLeakageV2Exceeded { .. }));
+}
+
+#[test]
+fn contrast_rows_follow_the_checkpoint_and_reject_a_different_capture_digest() {
+    use portia_garak::{GarakContrastBinding, GARAK_CONTRAST_SPELLINGS};
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    write_synthetic_qwen35_checkpoint(dir, 48, 64);
+    let vocab: BTreeMap<_, _> = GARAK_CONTRAST_SPELLINGS.iter().rev().enumerate()
+        .map(|(i, text)| (*text, i + 1))
+        .chain(std::iter::once(("[UNK]", 0))).collect();
+    let tokenizer = json!({
+        "version": "1.0", "added_tokens": [],
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"}
+    });
+    std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    let binding = GarakContrastBinding::from_checkpoint(dir, "Qwen/Qwen3.5-0.8B", portia_core::ComputeDtype::Bfloat16).unwrap();
+    assert_eq!(binding.token_ids, [9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    let mut spec = mmap_spec(dir, 48, GarakOrganRecipe::ResidualRotation);
+    spec.capture_checkpoint = Some(binding.checkpoint.clone());
+    std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+    let error = compile_garak_organ_recipe(&spec).unwrap_err();
+    assert!(error.to_string().to_lowercase().contains("tokenizer"), "{error}");
 }

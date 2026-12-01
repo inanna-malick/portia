@@ -208,6 +208,7 @@ pub(crate) fn extract_downstream_mlp_and_raw_contrast(
             extract_downstream_mlp_and_raw_contrast(layer_idx, base, d)
         }
         GarakReadoutSpec::FullDownstreamMlp {
+            contrast_binding,
             w_u_rows,
             final_norm_weight,
             post_attn_norm_weight,
@@ -235,6 +236,7 @@ pub(crate) fn extract_downstream_mlp_and_raw_contrast(
                 *rmsnorm_convention,
             )?;
             let (_, _, vn_raw, va_raw) = compute_raw_no_and_act_directions(
+                contrast_binding,
                 w_u_rows,
                 final_norm_weight,
                 Some(d),

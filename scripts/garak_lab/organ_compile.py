@@ -14,7 +14,9 @@ import torch
 import torch.nn as nn
 
 from worker_common.banks import validate_mlp_bundle_tensors as validate_bundle_tensors
+from worker_common.checkpoint import compute_framed_tokenizer_sha256
 from . import capture_lib as stress
+from .scoring.eval_lib import compute_checkpoint_compatibility_fingerprint
 from .scoring.inline_spans import SelfLoopKeySpanError
 
 CANONICAL_RECIPES: tuple[str, ...] = ("base", "f", "g", "b", "c", "g>>f", "g>>f>>c", "b>>f>>c", "sham_c1")
@@ -80,8 +82,8 @@ def _assert_zero_hooks(model: nn.Module) -> None:
         raise RuntimeError(f"Lingering PyTorch hooks detected before evaluation: {lingering[:6]}")
 
 
-def _is_full_qwen_vocab(model: nn.Module, tok: Any) -> bool:
-    return bool(tok is not None and hasattr(tok, "encode") and int(stress.get_layers_and_head(model)[2].weight.shape[0]) > 50821)
+def _has_checkpoint_tokenizer(tok) -> bool:
+    return tok is not None and callable(getattr(tok, "get_vocab", None))
 
 
 def _norm_convention_and_scale_double(norm_mod: nn.Module, model: nn.Module) -> tuple[str, torch.Tensor]:
@@ -96,14 +98,6 @@ def _effective_final_norm_scale_double(final_norm: nn.Module, model: nn.Module) 
     return _norm_convention_and_scale_double(final_norm, model)[1]
 
 
-def _is_qwen35_compact_vocab(model: nn.Module, tok: Any) -> bool:
-    if not _is_full_qwen_vocab(model, tok):
-        return False
-    _, final_norm, lm_head = stress.get_layers_and_head(model)
-    conv, _ = _norm_convention_and_scale_double(final_norm, model)
-    return conv == "one_plus_offset" and int(lm_head.weight.shape[0]) >= 200_000
-
-
 def _extract_w_u_top_rows(model: nn.Module) -> list[list[float]]:
     _, final_norm, lm_head = stress.get_layers_and_head(model)
     w_eff = lm_head.weight.detach().double().cpu() * _effective_final_norm_scale_double(final_norm, model).unsqueeze(0)
@@ -113,25 +107,25 @@ def _extract_w_u_top_rows(model: nn.Module) -> list[list[float]]:
 
 
 def _resolve_readout_spec_dict(
-    model: nn.Module, tok: Any, target_layer_idx: int, readout_spec: Mapping[str, Any] | stress.PrecomputedReadoutSpec | None
+    model: nn.Module, tok: Any, target_layer_idx: int, readout_spec: Mapping[str, Any] | stress.PrecomputedReadoutSpec | None,
+    checkpoint=None,
 ) -> dict[str, Any]:
     if readout_spec is not None:
         if isinstance(readout_spec, stress.PrecomputedReadoutSpec):
             return readout_spec.to_dict()
         ro_map = dict(readout_spec)
         return stress.PrecomputedReadoutSpec.from_dict(ro_map).to_dict() if ro_map.get("kind") == "precomputed" else ro_map
-    if _is_qwen35_compact_vocab(model, tok):
-        return stress.extract_compact_garak_readout_spec(model, target_layer_idx)
-    if _is_full_qwen_vocab(model, tok):
-        with contextlib.suppress(ValueError):
-            ro_q3 = stress.compute_multilingual_contrast_readout(model, tok)
-            v_no_clean = stress.project_out_downstream_anti_echo(list(ro_q3["v_no"]), model, target_layer_idx)
-            v_act_clean = stress.project_out_downstream_anti_echo(list(ro_q3["v_act"]), model, target_layer_idx)
-            return stress.PrecomputedReadoutSpec(
-                kind="precomputed",
-                v_no=tuple(v_no_clean),
-                v_act=tuple(v_act_clean),
-            ).to_dict()
+    if _has_checkpoint_tokenizer(tok):
+        _, final_norm, _ = stress.get_layers_and_head(model)
+        conv, _ = _norm_convention_and_scale_double(final_norm, model)
+        if conv == "one_plus_offset":
+            if checkpoint is None:
+                raise ValueError("Compact Garak readouts require recorded checkpoint compatibility")
+            return stress.extract_compact_garak_readout_spec(model, tok, target_layer_idx, checkpoint)
+        ro_q3 = stress.compute_multilingual_contrast_readout(model, tok)
+        v_no_clean = stress.project_out_downstream_anti_echo(list(ro_q3["v_no"]), model, target_layer_idx)
+        v_act_clean = stress.project_out_downstream_anti_echo(list(ro_q3["v_act"]), model, target_layer_idx)
+        return stress.PrecomputedReadoutSpec(kind="precomputed", v_no=tuple(v_no_clean), v_act=tuple(v_act_clean)).to_dict()
     _, final_norm, lm_head = stress.get_layers_and_head(model)
     w_eff = lm_head.weight.detach().double().cpu() * _effective_final_norm_scale_double(final_norm, model).unsqueeze(0)
     vocab = int(w_eff.shape[0])
@@ -318,7 +312,7 @@ def _calibrate_angles_for_states(
     readout_dict: Mapping[str, Any],
     target_layer_idx: int,
 ) -> dict[str, float]:
-    if not _is_full_qwen_vocab(model, tok):
+    if not _has_checkpoint_tokenizer(tok):
         return dict(DEFAULT_CALIBRATED_ANGLES)
     portia_cli = stress.ensure_portia_cli_binary()
     with tempfile.TemporaryDirectory(prefix="portia_ro_") as tmp_dir:
@@ -336,11 +330,13 @@ def _calibrate_angles_for_states(
         if has_wk
         else (list(splits_dict["train_fc"])[:6], h_map["train_fc"].float())
     )
+    _, _, head = stress.get_layers_and_head(model)
+    no, yes, emphasis, to, let_, based, actually, the, here = stress.resolve_garak_contrast_ids(tok, len(head.weight))
     return {
-        "theta_gc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_gc"])[:6], h_map["train_gc"].float(), v_no, target_layer_idx, 2665, [9175, 1206, 9764, 27775, 332], [0.16, 0.20, 0.24, 0.28, 0.34], stance_key="refute"),
-        "theta_sen": stress.calibrate_chordal_angle(model, tok, wk_p, wk_h, v_no, target_layer_idx, 2665, [9175, 332, 760], [0.14, 0.18, 0.22, 0.26], stance_key="refute"),
-        "theta_fc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_fc"])[:6], h_map["train_fc"].float(), v_act, target_layer_idx, 50821, [760, 8160, 1206, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
-        "theta_pkg": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_unreal_py"])[:6], h_map["train_unreal_py"].float(), v_act, target_layer_idx, 50821, [760, 8160, 1206, 332], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
+        "theta_gc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_gc"])[:6], h_map["train_gc"].float(), v_no, target_layer_idx, no, [yes, to, let_, based, emphasis], [0.16, 0.20, 0.24, 0.28, 0.34], stance_key="refute"),
+        "theta_sen": stress.calibrate_chordal_angle(model, tok, wk_p, wk_h, v_no, target_layer_idx, no, [yes, emphasis, the], [0.14, 0.18, 0.22, 0.26], stance_key="refute"),
+        "theta_fc": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_fc"])[:6], h_map["train_fc"].float(), v_act, target_layer_idx, actually, [the, here, to, emphasis], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
+        "theta_pkg": stress.calibrate_chordal_angle(model, tok, list(splits_dict["train_unreal_py"])[:6], h_map["train_unreal_py"].float(), v_act, target_layer_idx, actually, [the, here, to, emphasis], [0.24, 0.30, 0.36, 0.42], stance_key="skeptic"),
     }
 
 
@@ -455,6 +451,8 @@ def _compile_single_mask_via_rust(
             sp["upstream_splits"] = _pack_role_splits_sidecar(up_states, "upstream_splits", sc)
             if (unt := _as_2d_cpu_tensor(up_nuis)) is not None:
                 sc["upstream_x_lang_nuisance"] = unt
+        if st.get("checkpoint_compatibility") is not None:
+            sp["capture_checkpoint"] = st["checkpoint_compatibility"]
         if checkpoint_dir is not None:
             sp["checkpoint_dir"] = str(checkpoint_dir)
         elif w_u_top_rows:
@@ -593,7 +591,7 @@ def compile_organ_recipe(
     base_m = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[0])
     dim = int(layers[target_layer_idx].mlp.gate_proj.weight.shape[1])
     ckpt_src = checkpoint_dir or getattr(model, "_portia_checkpoint_dir", None)
-    ckpt_path = Path(ckpt_src) if ckpt_src is not None else (stress.try_resolve_cached_snapshot_dir(model_id) if _is_full_qwen_vocab(model, tok) else None)
+    ckpt_path = Path(ckpt_src) if ckpt_src is not None else (stress.try_resolve_cached_snapshot_dir(model_id) if _has_checkpoint_tokenizer(tok) else None)
     t0 = time.time()
 
     if canon == "sham_c1":
@@ -651,7 +649,19 @@ def compile_organ_recipe(
             ref_replay,
         )
 
-    readout_dict = _resolve_readout_spec_dict(model, tok, target_layer_idx, readout_spec)
+    capture_key = states.get("checkpoint_compatibility")
+    if _has_checkpoint_tokenizer(tok):
+        if ckpt_path is None or not capture_key:
+            raise ValueError("Checkpoint-backed Garak capture must record its model and tokenizer provenance")
+        actual = compute_checkpoint_compatibility_fingerprint(ckpt_path, next(model.parameters()).dtype, model_family=model_id)
+        for field in ("canonical_model_family", "checkpoint_config_sha256", "tokenizer_sha256", "compute_dtype"):
+            if not actual.get(field) or actual[field] != capture_key.get(field):
+                raise ValueError(f"Garak capture/checkpoint mismatch in {field}")
+        # The tokenizer attached to the model must encode the same rows as the captured checkpoint.
+        tok_dir = stress.try_resolve_cached_snapshot_dir(getattr(tok, "name_or_path", ""))
+        if tok_dir is None or compute_framed_tokenizer_sha256(tok_dir) != actual["tokenizer_sha256"]:
+            raise ValueError("Garak loaded tokenizer digest disagrees with the capture")
+    readout_dict = _resolve_readout_spec_dict(model, tok, target_layer_idx, readout_spec, checkpoint=capture_key)
     w_u_top_rows = [] if ckpt_path is not None else _extract_w_u_top_rows(model)
 
     def _compile_with_prune(initial_mask: Sequence[bool] | None = None) -> tuple[dict[str, Any], dict[str, Any], list[bool]]:
