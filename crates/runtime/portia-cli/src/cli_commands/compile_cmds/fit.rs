@@ -292,7 +292,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             if prepared.request.stages.is_empty() {
                 let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
-                let manifest=publish_fit(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
+                let manifest=publish_fit(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),None,out)?;
                 args.report(&manifest)?;
                 return Ok(());
             }
@@ -302,7 +302,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         }
     };
     let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
-    let manifest=publish_fit(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
+    let manifest=publish_fit(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),None,out)?;
     args.report(&manifest)
 }
 
