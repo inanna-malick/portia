@@ -404,7 +404,7 @@ fn verify_aggregate_counter<DB: sqlx::Database>(session: &SqlxMultiDbBackend, po
         (release, returned)
     });
     let dialect = session.dialect();
-    let (advance, read_counter) = match dialect {
+    let (advance, seed, read_counter, optimization_sensitive) = match dialect {
         SqlDialectKind::Postgres => {
             let statement_text = session.query_readonly(
                 "SELECT COUNT(CASE WHEN current_query() LIKE 'SELECT COUNT(%' THEN id END) FROM aggregate_sample",
@@ -414,38 +414,75 @@ fn verify_aggregate_counter<DB: sqlx::Database>(session: &SqlxMultiDbBackend, po
             assert_eq!(statement_text.rows, [[serde_json::json!(4)]]);
             assert_eq!(statement_text.null_elimination, portia_sql::NullElimination::Unobserved);
             session
-                .execute_raw_setup("CREATE TEMP SEQUENCE portia_aggregate_seq START 1")
+                .execute_raw_setup("CREATE TEMP SEQUENCE portia_aggregate_seq MINVALUE 0 START 1")
                 .unwrap();
             (
                 "nextval('pg_temp.portia_aggregate_seq')",
+                "SELECT setval('pg_temp.portia_aggregate_seq', 0, true)",
                 "SELECT currval('pg_temp.portia_aggregate_seq')",
+                "SELECT MIN(id) FROM aggregate_sample WHERE nextval('pg_temp.portia_aggregate_seq') > 0",
             )
         }
         SqlDialectKind::MySql => {
-            let initial = session
-                .query_readonly("SELECT LAST_INSERT_ID(0)", Default::default(), None)
-                .unwrap();
-            assert_eq!(initial.rows, [[serde_json::json!(0)]]);
             (
                 "LAST_INSERT_ID(LAST_INSERT_ID() + 1)",
+                "SELECT LAST_INSERT_ID(0)",
                 "SELECT LAST_INSERT_ID()",
+                "SELECT COUNT(COALESCE(LAST_INSERT_ID(9), 0)) FROM aggregate_sample",
             )
         }
         SqlDialectKind::Sqlite => unreachable!("this fixture is for the two server backends"),
     };
-    let inspected = session.query_readonly(
+    // The same original statement and seeded session establish the server's actual
+    // optimization behavior. MIN can finish on the first indexed row, and COUNT can
+    // skip a statically non-null expression. Either behavior must survive observation.
+    let compare_original = |sql: &str, witness| {
+        session.execute_raw_setup(seed).unwrap();
+        let original = raw_readonly_cells(session, sql);
+        let original_counter = raw_readonly_cells(session, read_counter);
+
+        session.execute_raw_setup(seed).unwrap();
+        let inspected = session.query_readonly(sql, Default::default(), None).unwrap();
+        assert_eq!(inspected.rows, [original], "{dialect:?}: {sql}");
+        assert_eq!(inspected.null_elimination, witness, "{dialect:?}: {sql}");
+        let final_counter = raw_readonly_cells(session, read_counter);
+        assert_eq!(final_counter, original_counter, "{dialect:?}: {sql}");
+        eprintln!("{dialect:?} original vs inspected {sql}: {:?}, counter {final_counter:?}, {witness:?}", inspected.rows);
+        (inspected.rows, final_counter)
+    };
+    compare_original(optimization_sensitive, portia_sql::NullElimination::Unobserved);
+    let (rows, counter) = compare_original(
         &format!("SELECT COUNT(CASE WHEN {advance} = 2 THEN NULL ELSE 1 END) FROM aggregate_sample WHERE id <= 3"),
-        Default::default(),
-        None,
-    ).unwrap();
-    assert_eq!(inspected.rows, [[serde_json::json!(2)]]);
-    assert_eq!(inspected.null_elimination, portia_sql::NullElimination::Eliminated);
-    let terminal = session
-        .query_readonly(read_counter, Default::default(), None)
-        .unwrap();
-    assert_eq!(terminal.rows, [[serde_json::json!(3)]]);
+        portia_sql::NullElimination::Eliminated,
+    );
+    assert_eq!(rows, [[serde_json::json!(2)]]);
+    assert_eq!(counter, [serde_json::json!(3)]);
     drop(release);
     session.block_on(returned).unwrap();
+}
+
+/// Read the original SQL text with the same driver and transaction access as the public backend.
+fn raw_readonly_cells(session: &SqlxMultiDbBackend, sql: &str) -> Vec<serde_json::Value> {
+    use portia_sql::backend::{decode_mysql_row_cells, decode_postgres_row_cells};
+    session.block_on(async {
+        match session.pool() {
+            portia_sql::LiveSqlxPool::Postgres(pool) => {
+                let mut tx = pool.begin_with("BEGIN TRANSACTION READ ONLY").await.unwrap();
+                let row = sqlx::raw_sql(sql).fetch_one(&mut *tx).await.unwrap();
+                let (cells, _) = decode_postgres_row_cells(&row).unwrap();
+                tx.rollback().await.unwrap();
+                cells
+            }
+            portia_sql::LiveSqlxPool::MySql(pool) => {
+                let mut tx = pool.begin_with("START TRANSACTION READ ONLY").await.unwrap();
+                let row = sqlx::raw_sql(sql).fetch_one(&mut *tx).await.unwrap();
+                let (cells, _) = decode_mysql_row_cells(&row).unwrap();
+                tx.rollback().await.unwrap();
+                cells
+            }
+            portia_sql::LiveSqlxPool::Sqlite(_) => unreachable!("server fixture"),
+        }
+    })
 }
 
 #[test]
