@@ -14,32 +14,51 @@ class QwenSamplingVocabulary:
     effective_size: int
     plain_size: int
     think_close: int | None
+    reserved_inside_plain: tuple[int, ...] = ()
 
     @classmethod
     def from_tokenizer(cls, tokenizer: Any) -> QwenSamplingVocabulary:
         effective = len(tokenizer)
         backend = getattr(tokenizer, "backend_tokenizer", None)
-        plain = backend.get_vocab_size(with_added_tokens=False) if backend is not None else effective
         close = backend.token_to_id("</think>") if backend is not None else None
+        reserved = set(getattr(tokenizer, "all_special_ids", ()))
+        if backend is not None:
+            added = getattr(backend, "get_added_tokens_decoder", lambda: {})()
+            reserved.update(i for i, token in added.items() if token.special)
+            if close is not None and backend.token_to_id("<|im_start|>") is not None and backend.token_to_id("<|im_end|>") is not None:
+                # Qwen registers these protocol markers as ordinary AddedTokens.
+                markers = ("<tool_call>", "</tool_call>", "<|fim_prefix|>", "<|fim_middle|>",
+                           "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+                           "<tool_response>", "</tool_response>", "<think>", "</think>")
+                reserved.update(i for marker in markers if (i := backend.token_to_id(marker)) is not None)
+        plain = effective
+        while plain and plain - 1 in reserved:
+            plain -= 1
         if not 0 < plain <= effective:
             raise ValueError(f"Invalid Qwen tokenizer widths: plain={plain}, effective={effective}")
-        return cls(effective, plain, close)
+        return cls(effective, plain, close, tuple(sorted(i for i in reserved if i < plain)))
 
-    def mask_logits(self, logits: Any, phase: str | None = None) -> Any:
+    def mask_logits(self, logits: Any, phase: str | None = None, *, constrained: bool = False) -> Any:
         """Intersect a single row or batch with the vocabulary without modifying cached logits."""
         width = logits.shape[-1]
         if phase == "ThinkingBody":
             close = self.think_close
-            if close is None or not self.plain_size <= close < min(width, self.effective_size):
+            if close is None or not 0 <= close < min(width, self.effective_size):
                 raise ValueError("ThinkingBody requires a checkpoint </think> added token in the LM head")
             masked = logits.clone()
             masked[..., self.plain_size:] = float("-inf")
+            if self.reserved_inside_plain:
+                masked[..., [i for i in self.reserved_inside_plain if i < width]] = float("-inf")
             masked[..., close] = logits[..., close]
             return masked
-        if self.effective_size >= width:
+        prose = phase in ("PlanBody", "PayloadBody") and not constrained
+        limit = self.plain_size if prose else self.effective_size
+        if limit >= width and not (prose and self.reserved_inside_plain):
             return logits
         masked = logits.clone()
-        masked[..., self.effective_size:] = float("-inf")
+        masked[..., limit:] = float("-inf")
+        if prose and self.reserved_inside_plain:
+            masked[..., [i for i in self.reserved_inside_plain if i < width]] = float("-inf")
         return masked
 
 

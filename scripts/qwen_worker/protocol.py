@@ -200,6 +200,7 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
             req.get("grammar_spec"),
             temperature=req.get("temperature"),
             top_p=req.get("top_p"),
+            min_p=req.get("min_p"),
             capture_layers=layers,
             capture_residual=cap_res,
         )

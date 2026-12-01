@@ -175,10 +175,8 @@ impl RelayMachine<QwenChatMlProtocol> {
                     .into_iter()
                     .flat_map(|m| {
                         let label = format!(" {}]", m.as_str());
-                        // Qwen3's ] + newline is a single token (921).
-                        let straddled = (self.state.thinking_tokens.think_close == crate::bpe::QWEN3_THINK_CLOSE)
-                            .then(|| format!("{label}\n"));
-                        std::iter::once(label).chain(straddled)
+                        let straddled = format!("{label}\n");
+                        [label, straddled]
                     });
                 match literals.next() {
                     None => GrammarCartridgeSpec::Unconstrained,

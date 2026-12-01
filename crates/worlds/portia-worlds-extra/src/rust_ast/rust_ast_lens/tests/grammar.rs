@@ -227,6 +227,9 @@ proptest! {
         let invalid = session.clone().step_turn(Mode::Result, r#"{"status":"OK"}"#);
         prop_assert!(!invalid.is_ok());
         prop_assert!(!invalid.episode_summary.unwrap().cleared);
+        let cursor = session.clone().step_turn(Mode::Result, "RETURN rows\nSummary: All holes filled.");
+        prop_assert!(!cursor.is_ok());
+        prop_assert!(!cursor.episode_summary.unwrap().cleared);
         let fin = session.step_turn(Mode::Result, r#"{"rows":[],"summary":"Filled all holes."}"#);
         prop_assert!(fin.is_ok());
         prop_assert!(fin.episode_summary.unwrap().cleared);

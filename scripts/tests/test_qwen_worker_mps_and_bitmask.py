@@ -59,6 +59,11 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
                 self.assertTrue(torch.isneginf(ordinary[width:]).all())
                 self.assertTrue(torch.isfinite(thinking[:plain]).all())
                 self.assertEqual(torch.isfinite(thinking[plain:]).nonzero().flatten().tolist(), [close - plain])
+                for phase in ("PlanBody", "PayloadBody"):
+                    prose = vocabulary.mask_logits(logits, phase)
+                    self.assertTrue(torch.isfinite(prose[:plain]).all())
+                    self.assertTrue(torch.isneginf(prose[plain:]).all())
+                    self.assertTrue(torch.equal(vocabulary.mask_logits(logits, phase, constrained=True), ordinary))
                 self.assertTrue(torch.isfinite(logits).all())
 
     def test_payload_mask_seals_eos_specials_padding_and_stopped_matcher(self) -> None:
@@ -86,6 +91,27 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
             self.assertEqual(torch.isfinite(stopped).nonzero().flatten().tolist(), [25])
             with self.assertRaisesRegex(RuntimeError, "no finite legal token"):
                 engine._apply_ll_bitmask(matcher, logits, legal_stop_token_ids=(31,))
+
+    def test_unconstrained_sampling_preserves_added_words_above_reserved_ids(self) -> None:
+        import torch
+        from worker_common.sampling import QwenSamplingVocabulary
+
+        class Tokenizer:
+            all_special_ids = [3]
+            backend_tokenizer = SimpleNamespace(
+                token_to_id={"</think>": 6, "<|im_start|>": 3, "<|im_end|>": 5}.get,
+                get_added_tokens_decoder=lambda: {5: SimpleNamespace(special=True),
+                                                  7: SimpleNamespace(special=False)},
+            )
+
+            def __len__(self):
+                return 8
+
+        vocab = QwenSamplingVocabulary.from_tokenizer(Tokenizer())
+        logits = torch.zeros(10)
+        for phase in ("PlanBody", "PayloadBody", "ThinkingBody"):
+            actual = torch.isfinite(vocab.mask_logits(logits, phase)).nonzero().flatten().tolist()
+            self.assertEqual(actual, [0, 1, 2, 4, 6, 7] if phase == "ThinkingBody" else [0, 1, 2, 4, 7])
 
     def test_payload_matcher_errors_reset_decoder_and_never_return_a_token(self) -> None:
         import torch

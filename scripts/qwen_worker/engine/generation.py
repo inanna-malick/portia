@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import cached_property
+
 from worker_common.sampling import QwenSamplingVocabulary
 
 from .. import engine as _pkg
@@ -7,6 +9,10 @@ from . import Any, PinnedGpuBitmaskBuffer, _KvSlotState
 
 
 class _TokenGeneration:
+    @cached_property
+    def _sampling_vocabulary(self) -> QwenSamplingVocabulary:
+        return QwenSamplingVocabulary.from_tokenizer(self.tokenizer)
+
     def _coalesce_bank_token_runs(
         self,
         token_ids: list[int],
@@ -52,6 +58,14 @@ class _TokenGeneration:
             pkv_acc = out.past_key_values
             last_logits = out.logits[0, -1, :]
         return pkv_acc, last_logits
+
+    def _record_replayed_prefix(self, slot: _KvSlotState, runs: list[tuple[str, list[int]]]) -> None:
+        # Replaying after a reload can resolve an old bank to Base. Hash the
+        # physical forward passes again, including all tokens before the tip.
+        slot.session_token_ids.clear()
+        slot.session_token_banks.clear()
+        for effective_bank, token_ids in runs:
+            self._record_forwarded_tokens(slot, token_ids, effective_bank)
 
     def _forward_tokens(self, bank: Any, ids: list[int]) -> None:
         self._mount_bank(bank)
@@ -301,9 +315,10 @@ class _TokenGeneration:
                 slot.last_logits_bank = self.active_bank
                 slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
                 slot.rope_deltas = self._read_model_rope_deltas()
-                slot.session_token_banks[-1] = self.active_bank
+                self._record_replayed_prefix(slot, coalesced_all)
                 return
 
+            replayed_prefix = None
             if kv_len == 1:
                 pkv_prefix: Any = None
                 self._write_model_rope_deltas(None)
@@ -324,6 +339,7 @@ class _TokenGeneration:
                 )
                 self._write_model_rope_deltas(None)
                 pkv_prefix, _ = self._replay_coalesced_bank_runs(coalesced)
+                replayed_prefix = coalesced
 
             self._mount_bank(bank)
             if callable(before_final_token_fn):
@@ -342,7 +358,9 @@ class _TokenGeneration:
             slot.last_logits_bank = eff_label
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
             slot.rope_deltas = self._read_model_rope_deltas()
-            if has_recorded_banks:
+            if replayed_prefix is not None:
+                self._record_replayed_prefix(slot, [*replayed_prefix, (eff_label, [final_tid])])
+            elif has_recorded_banks:
                 slot.session_token_banks[-1] = eff_label
         except BaseException as exc:
             self._poison_slot(slot, f"refresh_slot_last_logits failed: {exc}")
@@ -416,9 +434,8 @@ class _TokenGeneration:
                 masked[t] = logits[t]
             logits = masked
 
-        vocabulary = QwenSamplingVocabulary.from_tokenizer(self.tokenizer)
         next_tid = _pkg.sample_next_token(
-            vocabulary.mask_logits(logits, phase),
+            self._sampling_vocabulary.mask_logits(logits, phase, constrained=matcher is not None or allowed_token_ids is not None),
             empty_error="no finite legal token after Qwen vocabulary constraints",
             temperature=temperature,
             top_p=top_p,

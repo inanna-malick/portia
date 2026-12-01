@@ -297,8 +297,11 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
             GrammarCartridgeSpec::LiteralSet(
                 NonEmptyLiterals::try_new(vec![
                     " PROBE]".to_string(),
+                    " PROBE]\n".to_string(),
                     " ASK]".to_string(),
+                    " ASK]\n".to_string(),
                     " ABSTAIN]".to_string(),
+                    " ABSTAIN]\n".to_string(),
                 ])
                 .expect("three literal alternatives are non-empty"),
             ),
@@ -306,7 +309,7 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
     );
     assert_eq!(
         mode_cart.grammar.to_llguidance_lark().as_deref(),
-        Some("start: \" PROBE]\" | \" ASK]\" | \" ABSTAIN]\"")
+        Some("start: \" PROBE]\" | \" PROBE]\\n\" | \" ASK]\" | \" ASK]\\n\" | \" ABSTAIN]\" | \" ABSTAIN]\\n\"")
     );
 
     let empty_mock = EpistemicMockGrammar { modes: vec![] };

@@ -155,6 +155,7 @@ fn demand_mismatch(kind: &str, field: &str, turn: usize, index: usize) -> Runtim
 pub fn drive_episode_replay<P, Obs, EnvState>(
     initial: EpisodeStep<P, Obs, EnvState>,
     recorded_spans: &[EpisodeWireSpan],
+    recorded_model_family: Option<&portia_core::ModelFamily>,
     mut exec_fn: impl FnMut(EnvState, &ExecActionDemand<P>) -> Result<(EnvState, Obs)>,
     mut ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<SessionInterruptReply>,
 ) -> std::result::Result<(EnvState, SessionSummaryReceipt), RuntimeError>
@@ -200,7 +201,7 @@ where
                     )));
                 }
                 let reply = PrefillReply {
-                    model_family: None,
+                    model_family: recorded_model_family.filter(|_| span_cursor == 1 && cont.turn_cont.is_none()).cloned(),
                     token_ids: rec.token_ids.clone(),
                     captured_layers: rec.captured_layers.clone(),
                     captured_sites: rec.captured_sites.clone(),

@@ -28,11 +28,15 @@ impl LiveRustAstDailyDriver {
             TypedTurnAction::AskUser { question } => {
                 self.execute_turn(Mode::Ask, question, ask_callback)
             }
-            TypedTurnAction::SubmitResult { payload, .. } => self.execute_turn(
-                Mode::Result,
-                &serde_json::json!(payload).to_string(),
-                ask_callback,
-            ),
+            TypedTurnAction::SubmitResult { payload, row_source } => {
+                // Keep the cursor request visible to the same validation used by direct turns.
+                let wire = if row_source.uses_last_read_cursor() {
+                    format!("RETURN rows\nSummary: {}", payload.summary)
+                } else {
+                    serde_json::to_string(payload).expect("serializable result payload")
+                };
+                self.execute_turn(Mode::Result, &wire, ask_callback)
+            }
             TypedTurnAction::AbstainTask { abstain_json } => {
                 self.execute_turn(Mode::Abstain, &abstain_json.to_string(), ask_callback)
             }

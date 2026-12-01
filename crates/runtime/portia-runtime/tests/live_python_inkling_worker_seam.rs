@@ -939,6 +939,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     let (wire_env, wire_receipt) = drive_episode_replay(
         wire_replay_step,
         &wire_spans,
+        receipt.provenance.protocol_family().as_ref(),
         |env, req| env.exec_step(req),
         |_w, _q| unreachable!(),
     )
@@ -1088,6 +1089,22 @@ impl Drop for DockerWorkerGuard {
     }
 }
 
+fn docker_cuda_device(visible: Option<&std::ffi::OsStr>) -> Option<u32> {
+    match visible {
+        None => Some(0),
+        Some(value) => value.to_str()?.split(',').next()?.trim().parse().ok(),
+    }
+}
+
+#[test]
+fn docker_respects_explicit_cuda_visibility() {
+    assert_eq!(docker_cuda_device(None), Some(0));
+    for disabled in ["", "-1", "NoDevFiles", "none", "-1,0"] {
+        assert_eq!(docker_cuda_device(Some(disabled.as_ref())), None);
+    }
+    assert_eq!(docker_cuda_device(Some("2,0".as_ref())), Some(2));
+}
+
 #[test]
 fn live_docker_ghcr_inkling_worker_image_http_e2e() {
     use std::os::unix::fs::PermissionsExt;
@@ -1119,16 +1136,13 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
     let _guard = DockerWorkerGuard(cname.clone());
 
     let mount_arg = format!("{}:/fixture:ro", temp.path().display());
-    let cuda_visible = std::env::var_os("CUDA_VISIBLE_DEVICES").is_none_or(|v| !v.is_empty());
-    let gpu_nv_lib_dir = (cuda_visible
-        && Path::new("/dev/nvidia0").exists()
-        && Path::new("/run/opengl-driver/lib/libcuda.so.1").exists())
-    .then(|| {
-        std::fs::canonicalize("/run/opengl-driver/lib/libcuda.so.1")
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-    })
-    .flatten();
+    let gpu = docker_cuda_device(std::env::var_os("CUDA_VISIBLE_DEVICES").as_deref())
+        .map(|index| format!("/dev/nvidia{index}"))
+        .filter(|device| Path::new(device).exists())
+        .and_then(|device| {
+            let library = std::fs::canonicalize("/run/opengl-driver/lib/libcuda.so.1").ok()?;
+            Some((device, library.parent()?.to_path_buf()))
+        });
 
     let mut docker_args: Vec<String> = vec![
         "run".to_string(),
@@ -1143,9 +1157,9 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
         "-e".to_string(),
         "PORTIA_DTYPE=float32".to_string(),
     ];
-    let worker_device = if let Some(ref nv_lib_dir) = gpu_nv_lib_dir {
+    let worker_device = if let Some((device, nv_lib_dir)) = &gpu {
         for dev_node in [
-            "/dev/nvidia0",
+            device.as_str(),
             "/dev/nvidiactl",
             "/dev/nvidia-uvm",
             "/dev/nvidia-uvm-tools",
@@ -1157,9 +1171,18 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
             }
         }
         docker_args.push("-v".to_string());
-        docker_args.push(format!("{}:/usr/local/nvidia/lib64:ro", nv_lib_dir.display()));
+        docker_args.push(format!(
+            "{}:/usr/local/nvidia/lib64:ro",
+            nv_lib_dir.display()
+        ));
         "cuda"
     } else {
+        docker_args.extend([
+            "-e".into(),
+            "NVIDIA_VISIBLE_DEVICES=void".into(),
+            "-e".into(),
+            "CUDA_VISIBLE_DEVICES=".into(),
+        ]);
         "cpu"
     };
     docker_args.extend([

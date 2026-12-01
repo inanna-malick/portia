@@ -127,11 +127,10 @@ impl RelayMachine<QwenChatMlProtocol> {
             self.state.selected_mode = Some(mode);
             self.state.mode_buf = split.head_before_delimiter;
             self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
-            self.state.phase = match (style.is_post_think(), self.state.pending_harness_prefill.is_empty()) {
-                (true, true) => RelayPhase::PayloadBody,
-                (true, false) => RelayPhase::PostPlanPrefill,
-                (false, true) => RelayPhase::PlanBody,
-                (false, false) => RelayPhase::PostModePrefill,
+            self.state.phase = if style.is_post_think() {
+                RelayPhase::PostPlanPrefill
+            } else {
+                RelayPhase::PostModePrefill
             };
             self.resolve_bank(style.mode_label_consumer(mode, token_piece))
         } else {
@@ -181,8 +180,6 @@ impl RelayMachine<QwenChatMlProtocol> {
                 .strip_prefix(' ')
                 .unwrap_or(&split.head_before_delimiter)
                 .to_string();
-            let (recorded_tid, wire_piece) =
-                split.plan_token_to_consume(self.state.thinking_tokens, token_id, token_piece)?;
             self.state.plan_buf = clean_plan;
 
             let record = PenSpanRecord {
@@ -191,10 +188,10 @@ impl RelayMachine<QwenChatMlProtocol> {
                 pen: PenOwner::PayloadPen,
                 producer_bank: Some(bank),
                 consumer_bank: bank,
-                text: wire_piece.to_string(),
-                token_ids: vec![recorded_tid],
+                text: token_piece.to_string(),
+                token_ids: vec![token_id],
             };
-            self.state.full_wire_text.push_str(wire_piece);
+            self.state.full_wire_text.push_str(token_piece);
             self.state.spans.push(record.clone());
 
             self.state.pending_harness_prefill = split.remaining_framing_to_prefill;

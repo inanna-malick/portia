@@ -539,7 +539,8 @@ class _TurnDecode:
                 slot_idx=slot.bitmask_slot_idx,
             )
         elif allowed_token_ids is not None:
-            valid = [int(t) for t in allowed_token_ids if 0 <= int(t) < int(logits.shape[-1])]
+            limit = min(int(logits.shape[-1]), self.unpadded_vocab_size)
+            valid = [int(t) for t in allowed_token_ids if 0 <= int(t) < limit]
             if not valid:
                 raise ValueError("Empty allowed_token_ids after vocabulary bounds filtering")
             masked = logits.clone().fill_(float("-inf"))
@@ -548,7 +549,8 @@ class _TurnDecode:
             logits = masked
 
         next_tid = self._sample_from_logits(
-            logits, temperature=temperature, min_p=min_p, top_p=top_p
+            logits[:self.unpadded_vocab_size], temperature=temperature, min_p=min_p, top_p=top_p,
+            empty_error="no finite token in the checkpoint vocabulary",
         )
         if slot.active_ll_matcher is not None and next_tid < self.natural_vocab_limit:
             if not slot.active_ll_matcher.consume_token(next_tid):

@@ -439,6 +439,7 @@ proptest! {
         let (span_env, span_receipt) = drive_episode_replay(
             initial_step,
             &live_spans,
+            live_receipt.provenance.protocol_family().as_ref(),
             |env, req| env.exec_action(req),
             |_, _| Err(RuntimeError::invalid_transition("unexpected ask")),
         ).expect("offline span replay on Inkling");

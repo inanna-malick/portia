@@ -227,30 +227,6 @@ pub struct BoundaryHealSplit {
     pub healed_double_newline: bool,
 }
 
-impl BoundaryHealSplit {
-    /// Resolve the sampled plan-ending token to the exact one-token prefix consumed by KV.
-    pub fn plan_token_to_consume<'a>(
-        &self,
-        tokens: QwenThinkingTokens,
-        sampled_id: u32,
-        piece: &'a str,
-    ) -> Result<(u32, &'a str), CoreProtocolError> {
-        if !self.healed_double_newline {
-            return Ok((sampled_id, piece));
-        }
-        let prefix = piece.split_inclusive('\n').next().unwrap_or_default();
-        let id = match prefix {
-            "\n" => TOKEN_NEWLINE,
-            " \n" if tokens.think_close == QWEN3_THINK_CLOSE => 715,
-            " \n" => 695,
-            _ => return Err(CoreProtocolError::BoundaryViolation(format!(
-                "no single-token plan newline repair for {piece:?} (sampled {sampled_id})"
-            ))),
-        };
-        Ok((id, prefix))
-    }
-}
-
 /// Heal a token emission that closes a delimiter (`delimiter` = `"]"` or `"\n"`) right before
 /// a deterministic `HarnessPen` framing string (`upcoming_framing`, e.g. `"\nPlan:"` or `"</think>\n<sql>\n"`).
 ///
@@ -271,6 +247,11 @@ pub fn heal_delimiter_crossing(
     let head = &emitted_chunk[..pos];
     let tail = &emitted_chunk[pos + delimiter.len()..];
 
+    if delimiter == "]" && !matches!(tail, "" | "\n") {
+        return Err(CoreProtocolError::BoundaryViolation(format!(
+            "mode label crosses into harness framing at {tail:?}"
+        )));
+    }
     if tail.is_empty() {
         return Ok(Some(BoundaryHealSplit {
             head_before_delimiter: head.to_string(),
@@ -294,15 +275,12 @@ pub fn heal_delimiter_crossing(
     // Special token-healing case: Qwen3.5 token 271 ("\n\n") or trailing whitespace right after
     // the newline closing `Plan: <text>\n` before `</think>\n<sql>` or `</think>\n<to_user>`.
     let trimmed_tail = tail.trim_start_matches(['\n', '\r', ' ', '\t']);
-    if delimiter == "\n" && (trimmed_tail.is_empty() || upcoming_framing.starts_with(trimmed_tail))
-    {
-        // The sampled token is replaced by its prefix through the first newline.
-        // Any framing after that newline must be emitted again under the next bank.
+    if let Some(remainder) = upcoming_framing.strip_prefix(trimmed_tail).filter(|_| delimiter == "\n") {
         return Ok(Some(BoundaryHealSplit {
             head_before_delimiter: head.to_string(),
             delimiter: delimiter.to_string(),
-            consumed_framing_prefix_bytes: 0,
-            remaining_framing_to_prefill: upcoming_framing.to_string(),
+            consumed_framing_prefix_bytes: trimmed_tail.len(),
+            remaining_framing_to_prefill: remainder.to_string(),
             healed_double_newline: true,
         }));
     }
@@ -387,6 +365,9 @@ mod tests {
     #[test]
     fn boundary_healer_handles_straddled_bracket_newline() {
         let upcoming = crate::relay::POST_MODE_FRAMING;
+        for illegal in [" READ]\nPlan:", " READ] ", " READ]\n\n"] {
+            assert!(heal_delimiter_crossing(illegal, "]", upcoming).is_err());
+        }
         let split = heal_delimiter_crossing(" READ]\n", "]", upcoming)
             .expect("must succeed")
             .expect("must find bracket");

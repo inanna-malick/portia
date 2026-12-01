@@ -243,13 +243,19 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
             };
             assert_eq!(actual, expected);
             let mut tape = EpisodeReplayTape::default();
-            let (_, _, sync) = drive_episode_sync(
+            let (sync_env, sync_receipt, sync) = drive_episode_sync(
                 initial.clone(), &mut worker(), |env, req| env.exec_step(req), |_, _| unreachable!(), Some(&mut tape),
             ).unwrap();
             let (_, _, asynchronous) = block_on_ready(drive_episode_async(
                 initial.clone(), &mut worker(), |env, req| std::future::ready(env.exec_step(req)),
                 |_, _| async { unreachable!() }, None,
             )).unwrap();
+            let (span_env, span_receipt) = drive_episode_replay(
+                initial.clone(), &sync, Some(&family), |env, req| env.exec_step(req),
+                |_, _| unreachable!(),
+            ).unwrap();
+            assert_eq!(span_env, sync_env);
+            assert_eq!(span_receipt, sync_receipt);
             let (_, _, replay) = replay_episode_from_tape(initial, &tape).unwrap();
             assert_eq!(sync, live);
             assert_eq!(asynchronous, live);
@@ -413,6 +419,7 @@ proptest! {
         let (span_env, span_receipt) = drive_episode_replay(
             initial_step,
             &sync_spans,
+            sync_receipt.provenance.protocol_family().as_ref(),
             |env, req| env.exec_step(req),
             |_, _| {
                 let r = if replay_ask_count == 0 {

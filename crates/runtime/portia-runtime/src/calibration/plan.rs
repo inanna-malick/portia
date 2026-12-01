@@ -6,7 +6,7 @@ use super::types::{CalibrationPlanMode, CapturedPlanStepRow};
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use portia_core::coords::LayerMap;
-use portia_core::bpe::{heal_delimiter_crossing, QwenThinkingTokens, TOKEN_NEWLINE};
+use portia_core::bpe::{heal_delimiter_crossing, TOKEN_NEWLINE};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PenOwner};
 
@@ -116,7 +116,6 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
             })
         }
         CalibrationPlanMode::OnPolicy { max_plan_tokens } => {
-            let tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
             let mut consumed_text = String::new();
             let mut remaining_post_plan_framing = post_plan.clone();
             let mut terminated_with_newline = false;
@@ -142,8 +141,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
 
                 // Whitespace-only head at a natural plan close, including a fused space and newline.
                 if let Some(split) = delim_split.as_ref().filter(|split| split.head_before_delimiter.trim().is_empty()) {
-                    let (consume_id, consumed_piece) =
-                        split.plan_token_to_consume(tokens, sampled.token_id, &sampled.token_piece)?;
+                    let (consume_id, consumed_piece) = (sampled.token_id, sampled.token_piece.as_str());
                     let comp = select_competitor_token_id(&cur_top, sampled.token_id, consume_id);
                     plan_rows.push(CapturedPlanStepRow {
                         step_index: step_i,
@@ -196,8 +194,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
 
                 // Fused non-empty head + `\n` (`"text.\n"`): cursor before `"text."` was mid-sentence!
                 if let Some(split) = delim_split {
-                    let (consume_id, consumed_piece) =
-                        split.plan_token_to_consume(tokens, sampled.token_id, &sampled.token_piece)?;
+                    let (consume_id, consumed_piece) = (sampled.token_id, sampled.token_piece.as_str());
                     consumed_text.push_str(consumed_piece);
                     let comp = select_competitor_token_id(&cur_top, sampled.token_id, consume_id);
                     plan_rows.push(CapturedPlanStepRow {
