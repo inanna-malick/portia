@@ -248,14 +248,19 @@ pub(super) fn record_native_origins(
             let counts=support.get_mut(&super::CalibrationWorldFingerprint::evidence_fold(world)).context("unregistered fold")?;
             counts.failed_worlds+=usize::from(conditions.values().any(|arms|arms.contains_key(&Positive)));
             counts.passed_worlds+=usize::from(conditions.values().any(|arms|arms.contains_key(&Negative)));
-            let paired = conditions.iter().find_map(|(site, arms)| {
+            // Give each independent world a preregistered prediction ordinal. A
+            // warm copy that continues for four tokens is also a copy at zero;
+            // choosing the first match would collapse every world onto the opener.
+            let preferred=((world / 2) % 4) as usize;
+            let paired = conditions.iter().filter_map(|(site, arms)| {
                 arms.get(&Positive)?.iter().find_map(|&failed| {
                     let pass = arms.get(&Negative)?.iter().copied().find(|&id| physical.tapes[id].spans != physical.tapes[failed].spans)?;
                     Some((site, failed, pass))
                 })
-            });
+            }).min_by_key(|(site,_,_)|(site.2 + 4 - preferred) % 4);
             if let Some((site,failed,passed)) = paired {
                 counts.matched_worlds+=1;
+                *counts.matched_by_prediction_ordinal.entry(site.2).or_default()+=1;
                 // One independent world contributes one matched failure/recovery pair.
                 let source = format!("{:x}",Sha256::digest(serde_json::to_vec(&(&duty,site,&physical.tapes[failed],&physical.tapes[passed]))?));
                 populated.insert((physical.tapes[failed].fold,Positive));

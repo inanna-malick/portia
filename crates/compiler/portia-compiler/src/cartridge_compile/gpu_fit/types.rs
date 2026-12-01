@@ -243,6 +243,8 @@ pub struct EntryHeadwindSupport {
     pub failed_worlds:usize,
     pub passed_worlds:usize,
     pub matched_worlds:usize,
+    #[serde(default)]
+    pub matched_by_prediction_ordinal:BTreeMap<usize,usize>,
     pub disjoint_background_worlds:usize,
 }
 

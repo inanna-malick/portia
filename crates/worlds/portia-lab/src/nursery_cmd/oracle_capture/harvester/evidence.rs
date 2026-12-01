@@ -840,7 +840,7 @@ mod router_ranking_tests {
         let ids=[10,21,22,23,24,25,99]; let other=[10,21,22,28,24,25,99];
         let tape:OperationalTape=serde_json::from_value(json!({
             "schema_version":2,"spans":[span(user.clone(),"Prefill:User",&[1,2]),span(thought(0),"ThinkingStance",&ids),
-                span(user.clone(),"Prefill:User",&[3]),span(thought(1),"ThinkingStance",&other),span(user,"Prefill:User",&[8])],
+                span(user.clone(),"Prefill:User",&[3]),span(thought(1),"ThinkingStance",&other),span(user,"Prefill:User",&[8]),span(thought(0),"ThinkingStance",&[10,21,22])],
             "prefixes":[{"span":0,"parent":null},{"span":1,"parent":0},{"span":2,"parent":1},{"span":4,"parent":null}],
             "driver_replies":{}}))?;
         let decision=|cold:bool,hist,observed:ObservedRouterChoice|->anyhow::Result<OracleDecision>{
@@ -864,6 +864,19 @@ mod router_ranking_tests {
             assert_eq!(rows.iter().filter(|r|r.duty==EntryDuty::Cold).map(|r|r.role).collect::<Vec<_>>(),roles);
             assert!(rows.iter().all(|r|r.spans.last().unwrap().token_ids==[10]));
         }
+        let mut cap=decision(true,0,ObservedRouterChoice::MissingRanking)?;
+        let mut t=serde_json::to_value(cap.tape.take())?;
+        t["turn"][0]=serde_json::json!(5);
+        cap.tape=Some(serde_json::from_value(t)?);
+        let trace=cap.post_think.as_mut().unwrap();
+        trace.token_ids=vec![10,21,22];
+        let em=trace.model_emission.as_mut().unwrap();
+        em.token_ids=vec![21,22];em.span_tokens=Some([1,3]);
+        em.stop_reason=Some(portia_core::relay::GenerationStopReason::LengthCapCensored);
+        let censored=tape.entry_observations(&cap,&lineage,open)?;
+        assert_eq!(censored.len(),1);
+        assert_eq!((censored[0].duty,censored[0].role),(EntryDuty::Cold,EvidenceRole::Positive));
+        assert_eq!(censored[0].spans.last().unwrap().token_ids,[10]);
         let warm=decision(false,2,ObservedRouterChoice::Mode(Mode::Probe))?;
         let rows=tape.entry_observations(&warm,&lineage,open)?;
         assert_eq!(rows.iter().map(|r|r.ordinal).collect::<Vec<_>>(),[0,1]); // third sampled token diverges
