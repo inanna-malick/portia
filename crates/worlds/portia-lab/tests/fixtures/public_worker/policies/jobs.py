@@ -65,8 +65,14 @@ def decide(s):
     target_request = bool(re.search(r"\b(?:targets?|objectives?|ceilings?|limits?|meet)\b|"
                                     + "(?:" + ceiling + "|" + strict_ceiling + r")\s*" + unit + "|" + unit + r"\s+or (?:less|lower)\b",
                                     prompt, re.I))
-    all_request = bool(re.search(
-        r"\b(?:eventual|every|whole|entire|full|including|include|everything|all jobs)\b", prompt, re.I))
+    population_noun = r"(?:jobs?|launch(?:es)?|runs?)"
+    completed_scope = re.search(r"\b(?:completed|finished)\s+" + population_noun + r"\b", prompt, re.I)
+    unfinished_scope = re.search(r"\b(?:unfinished|ongoing|still (?:in progress|running)|"
+                                 r"not (?:yet )?(?:complete|finished))\b", prompt, re.I)
+    all_request = bool((unfinished_scope or re.search(
+        r"\b(?:eventual|whole|entire|full|including|include|everything)\b|"
+        r"\b(?:all|every|each)\s+(?:the\s+)?" + population_noun + r"\b", prompt, re.I))
+        and (unfinished_scope or not completed_scope))
     final = action("final")
 
     if not target_request and not all_request:
