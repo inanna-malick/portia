@@ -1,65 +1,33 @@
 //! Intern common EBNF and lexical fragments while retaining every concrete
 //! relation scope. Distinct scopes may both be live before SQL emits FROM;
 //! their Earley completions must have distinct nonterminal identities.
-use std::collections::HashMap;
+mod bounded_layout;
+use bounded_layout::{atoms, literal_end, Lexemes};
 use std::fmt::Write;
 
 mod projection;
 mod subexpressions;
 
-fn declaration(line: &str) -> Option<(&str, &str)> {
-    let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-    let name = &line[..end];
-    let rest = line[end..].trim_start();
-    if name.is_empty() || rest.starts_with("::") {
+/// Generated headers are an identifier followed by either `:` or `::_:`.
+fn header(line: &str) -> Option<(&str, &str, &str)> {
+    if !line.as_bytes().first()?.is_ascii_alphabetic() {
         return None;
     }
-    Some((name, rest.strip_prefix(':')?))
+    let (name, rest) = line.split_once(':')?;
+    let name = name.trim_end();
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    if let Some(param) = rest.strip_prefix(':') {
+        Some((name, "::_", param.strip_prefix('_')?.trim_start().strip_prefix(':')?))
+    } else {
+        Some((name, "", rest))
+    }
 }
 
-/// Words inside literals and regexes can coincidentally match generated rule
-/// names. Visit whole Lark atoms, preserving all escapes, flags and comments.
-fn atoms<'a>(mut s: &'a str, mut visit: impl FnMut(&'a str, bool)) {
-    while let Some(&first) = s.as_bytes().first() {
-        if first == b'#' || s.starts_with("//") {
-            break;
-        }
-        let bytes = s.as_bytes();
-        let (end, atom) = match first {
-            b'"' | b'/' => {
-                let mut i = 1;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    i += 1;
-                    if b == b'\\' {
-                        i = (i + 1).min(bytes.len());
-                    } else if b == first {
-                        break;
-                    }
-                }
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                (i, true)
-            }
-            b'A'..=b'Z' | b'a'..=b'z' | b'_' => (
-                bytes
-                    .iter()
-                    .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-                    .unwrap_or(bytes.len()),
-                true,
-            ),
-            _ => {
-                let end = s.char_indices().skip(1).find_map(|(i, c)| {
-                    (c.is_ascii_alphabetic() || matches!(c, '_' | '#' | '/' | '"')).then_some(i)
-                });
-                (end.unwrap_or(s.len()), false)
-            }
-        };
-        let (token, rest) = s.split_at(end);
-        visit(token, atom);
-        s = rest;
-    }
+fn declaration(line: &str) -> Option<(&str, &str)> {
+    let (name, param, rhs) = header(line)?;
+    param.is_empty().then_some((name, rhs))
 }
 
 fn condition_on(field: &str, scopes: &[usize]) -> String {
@@ -79,43 +47,77 @@ fn condition_on(field: &str, scopes: &[usize]) -> String {
     }
 }
 
-fn intern_atoms<'a>(body: &'a str, lexemes: &mut HashMap<&'a str, usize>, out: &mut String) {
-    atoms(body.trim(), |word, is_atom| {
-        if is_atom && (word.as_bytes()[0].is_ascii_uppercase() || word.starts_with(['"', '/'])) {
-            // llguidance allocates a terminal for each direct use of a lexeme;
-            // references to one named parser rule all share its terminal.
-            let next = lexemes.len();
-            let id = lexemes.entry(word).or_insert(next);
-            let _ = write!(out, "scope_token_{id}");
-        } else {
-            out.push_str(word);
+fn intern_atoms<'a>(body: &'a str, lexemes: &mut Lexemes<'a>, out: &mut String) {
+    let body = body.trim();
+    let mut copied = 0;
+    let mut i = 0;
+    let bytes = body.as_bytes();
+    while i < bytes.len() {
+        let start = i;
+        let first = bytes[i];
+        i += 1;
+        match first {
+            b'#' => {
+                i = start;
+                break;
+            }
+            b'/' if bytes.get(i) == Some(&b'/') => {
+                i = start;
+                break;
+            }
+            b'"' | b'/' => {
+                i = literal_end(bytes, start);
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if !first.is_ascii_uppercase() {
+                    continue;
+                }
+            }
+            _ => continue,
         }
-    });
+        let word = &body[start..i];
+        out.push_str(&body[copied..start]);
+        out.push_str(lexemes.intern(word, "scope_token_"));
+        copied = i;
+    }
+    out.push_str(&body[copied..i]);
+}
+
+/// Lower schema-dependent fragments surrounding the verified, prelowered SQL core.
+pub(super) fn bounded_read(parser: &str, catalog: &str) -> String {
+    const CORE: &str = include_str!(concat!(env!("OUT_DIR"), "/bounded_read.lark"));
+    let mut out =
+        String::with_capacity(parser.len() + catalog.len() + CORE.len() + parser.len() / 3);
+    bounded_layout::append(parser, "parser_lit_", &mut out);
+    out.push_str(CORE);
+    bounded_layout::append(catalog, "catalog_lit_", &mut out);
+    out
 }
 
 /// The Lark asset's build verifier ensures every declaration is one line plus
 /// zero or more leading-| continuations. Keep quoted strings/regexes intact.
 pub(super) fn share_relation_scopes(grammar: &str) -> String {
-    let mut lexemes = HashMap::new();
-    let mut out = String::with_capacity(grammar.len());
+    let mut lexemes = Lexemes::default();
+    let mut out = String::with_capacity(grammar.len() + grammar.len() / 3);
+    let sql_layout = grammar.contains("\nCALL_LPAREN:") || grammar.starts_with("CALL_LPAREN:");
     let mut lines = grammar.lines().peekable();
     while let Some(line) = lines.next() {
-        let plain = declaration(line);
-        let parameterized = line.split_once("::_").and_then(|(name, rest)| {
-            (name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                .then(|| rest.trim_start().strip_prefix(':').map(|rhs| (name, rhs)))
-                .flatten()
-        });
-        let Some((name, rhs)) = plain.or(parameterized) else {
-            let _ = writeln!(out, "{line}");
+        let Some((name, param, rhs)) = header(line) else {
+            out.push_str(line);
+            out.push('\n');
             continue;
         };
         if name.as_bytes()[0].is_ascii_uppercase() {
-            let _ = writeln!(out, "{line}");
+            out.push_str(line);
+            out.push('\n');
             continue;
         }
-        let param = if parameterized.is_some() { "::_" } else { "" };
-        let _ = write!(out, "{name}{param}: ");
+        out.push_str(name);
+        out.push_str(param);
+        out.push_str(": ");
         intern_atoms(rhs, &mut lexemes, &mut out);
         while let Some(next) = lines.next_if(|line| line.trim_start().starts_with('|')) {
             out.push(' ');
@@ -123,14 +125,14 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
         }
         out.push('\n');
     }
-    let mut lexemes: Vec<_> = lexemes.into_iter().collect();
-    lexemes.sort_unstable_by_key(|(_, id)| *id);
-    let sql_layout = grammar.lines().any(|line| line.starts_with("CALL_LPAREN:"));
-    for (word, id) in lexemes {
+    for (id, (word, _)) in lexemes.definitions.into_iter().enumerate() {
         // Layout belongs to the upcoming lexeme. A function's punctuation owns
         // its single optional space, even when the name can also be a column.
         if sql_layout && !matches!(word, "CALL_LPAREN" | "CALL_EMPTY_PARENS") {
-            let _ = writeln!(out, "scope_token_{id}: LAYOUT_TOKEN_{id}\nLAYOUT_TOKEN_{id}: /[ \\n]{{0,4}}/ {word}");
+            let _ = writeln!(
+                out,
+                "scope_token_{id}: LAYOUT_TOKEN_{id}\nLAYOUT_TOKEN_{id}: /[ \\n]{{0,4}}/ {word}"
+            );
         } else {
             let _ = writeln!(out, "scope_token_{id}: {word}");
         }

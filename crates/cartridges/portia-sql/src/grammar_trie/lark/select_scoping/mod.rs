@@ -436,7 +436,7 @@ pub(super) fn emit_select_scoping_rules(
         let scalar = format!("sc_arg{depth}_");
         let aggregate = format!("{prefix}agg_");
         let _ = writeln!(out, "{prefix}sc_col: \"*\" | table_name \".\" \"*\" | ( {scalar}projection | {scalar}window ) col_alias_opt\n{prefix}agg_col: {aggregate}inner col_alias_opt\n{prefix}any_col: {prefix}sc_col | {prefix}agg_col");
-        let _ = writeln!(out, "{prefix}sc_order: {scalar}arith ( K_ASC | K_DESC )?\n{prefix}agg_order: {aggregate}measure ( K_ASC | K_DESC )?\n{prefix}any_order: arg{depth}_arith ( K_ASC | K_DESC )?");
+        let _ = writeln!(out, "{prefix}sc_order: {scalar}arith SORT_DIR?\n{prefix}agg_order: {aggregate}measure SORT_DIR?\n{prefix}any_order: arg{depth}_arith SORT_DIR?");
         mealy_heads::emit_subquery(
             out,
             &prefix,
