@@ -42,6 +42,7 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-cli --no-default-featur
 ```
 
 `compile --emit-circuit-plan --input-json` preserves the captured SQL recipe, measured topology and sidecar receipts. Add `--refresh-sql-recipe` to lower the current recipe for the same checkpoint, framing and measured layers.
+Measured `portia-topic-fence-capture-v1` input selects the native TopicFence recipe through the same `--emit-circuit-plan` and `--compilation-mode` commands. Plan export includes its activation sidecar for replay in the destination directory.
 
 For measured candidates, `compile --emit-placement-request --input-json CAPTURE --out-json PROBES` enumerates the physical allocations and causal predecessors before fitting. `export-safetensors --placement-diagnostic` writes a checkpoint for operator evaluation. `--placement-evidence CONFIRMATION --placement-evidence-sha256 DIGEST` verifies the operator's detached confirmation and the adjacent `registration.json` for the requested static export. `fingerprint --model CHECKPOINT --cartridge CANDIDATE` accepts the same two evidence flags for a dynamic mount and reports the verified installed bank-release and placement digests.
 

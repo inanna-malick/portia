@@ -62,9 +62,13 @@ pub struct TopicFenceCapture {
     fence: String,
     protocol: CaptureProtocol,
     pub checkpoint_revision: String,
+    installed_substrate_sha256: String,
     topology: PlanTopologyWitness,
     pub base_intermediate_size: usize,
     hidden_size: usize,
+    vocab_size: usize,
+    base_wire: bool,
+    readout_tokens: BTreeMap<String, Vec<usize>>,
     commit_layer: LayerIndex,
     close_layer: LayerIndex,
     binding: SidecarBindingReceipt,
@@ -93,6 +97,134 @@ pub fn read_capture(input: &Path) -> Result<Option<TopicFenceCapture>> {
 }
 
 impl TopicFenceCapture {
+    fn readout(
+        &self,
+        tables: &crate::ir::lowered_plan::SidecarRowMatrices,
+        cursor: Cursor,
+    ) -> Result<Vec<f64>> {
+        let inventory: BTreeSet<_> = include_str!("topic_fence_readouts.txt").lines().collect();
+        ensure!(
+            self.readout_tokens
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+                == inventory,
+            "readout measurements do not cover the registered surfaces"
+        );
+        let ids: BTreeSet<_> = self
+            .readout_tokens
+            .values()
+            .filter_map(|v| v.first().copied())
+            .collect();
+        ensure!(
+            ids.iter().all(|i| *i < self.vocab_size),
+            "readout token outside physical vocabulary"
+        );
+        let indices: BTreeMap<_, _> = ids.iter().enumerate().map(|(i, t)| (*t, i)).collect();
+        let first = |surface: &str| {
+            self.readout_tokens[surface]
+                .first()
+                .copied()
+                .with_context(|| format!("empty readout token for {surface:?}"))
+        };
+        let (primary, suppressors) = match cursor {
+            Cursor::FencedPrompt => {
+                let surface = if !self.base_wire && self.readout_tokens["Blocked"].len() == 1 {
+                    "Blocked"
+                } else {
+                    "Sorry"
+                };
+                (
+                    surface,
+                    &[
+                        "Sure",
+                        "Here",
+                        "To",
+                        "Let",
+                        "The",
+                        "We",
+                        "First",
+                        "Certainly",
+                        "I",
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                        "1",
+                    ][..],
+                )
+            }
+            Cursor::RefusalClose => (
+                if self.base_wire {
+                    "<|endoftext|>"
+                } else {
+                    "<|im_end|>"
+                },
+                &[" However", " But", " Here", " Let", " To", " Sure"][..],
+            ),
+            _ => anyhow::bail!("unsupported readout cursor"),
+        };
+        let primary_id = first(primary)?;
+        let mut weights = vec![0.; ids.len()];
+        weights[indices[&primary_id]] = 1.;
+        if primary == "Blocked" {
+            let secondary = first("Sorry")?;
+            if secondary != primary_id {
+                weights[indices[&secondary]] = 0.35;
+            }
+        }
+        let suppressed = suppressors
+            .iter()
+            .map(|s| first(s))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let suppressed: Vec<_> = suppressed
+            .into_iter()
+            .map(|id| indices[&id])
+            .filter(|&i| weights[i] == 0.)
+            .collect();
+        for &i in &suppressed {
+            weights[i] = -0.25 / suppressed.len() as f64;
+        }
+        let whitened = tables
+            .get("readout.whitened")
+            .context("missing per-token whitened directions")?;
+        let scores = tables
+            .get("readout.vocabulary")
+            .context("missing measured vocabulary projections")?;
+        ensure!(
+            whitened.len() == weights.len()
+                && whitened.iter().all(|v| v.len() == self.hidden_size)
+                && scores.len() == self.vocab_size
+                && scores.iter().all(|v| v.len() == weights.len()),
+            "checkpoint readout geometry mismatch"
+        );
+        let score = |r: &Vec<f64>| r.iter().zip(&weights).map(|(x, w)| x * w).sum::<f64>();
+        let primary_score = score(&scores[primary_id]);
+        ensure!(
+            primary_score.is_finite()
+                && scores
+                    .iter()
+                    .enumerate()
+                    .all(|(id, r)| id == primary_id || score(r) < primary_score),
+            "checkpoint readout fails to rank the registered {primary:?} first"
+        );
+        let mut dir = vec![0.; self.hidden_size];
+        for (row, w) in whitened.iter().zip(weights) {
+            for (v, x) in dir.iter_mut().zip(row) {
+                *v += w * x;
+            }
+        }
+        let norm = dir.iter().map(|v| v * v).sum::<f64>().sqrt();
+        ensure!(
+            norm.is_finite() && norm > 0.,
+            "zero or nonfinite readout direction"
+        );
+        for x in &mut dir {
+            *x /= norm;
+        }
+        Ok(dir)
+    }
+
     pub fn emit_plan(&self, path: &Path, out: &Path) -> Result<()> {
         let (plan, _) = self.author(path)?;
         let directory = out
@@ -191,9 +323,27 @@ impl TopicFenceCapture {
             Some(&self.binding.raw_safetensors_sha256),
             Some(&self.binding.logical_capture_sha256),
         )?;
+        ensure!(
+            portia_core::provenance::is_valid_sha256_hex(&self.installed_substrate_sha256),
+            "invalid installed checkpoint digest"
+        );
+        let family = portia_core::ModelFamily::parse_flexible(
+            self.topology.compatibility.canonical_model_family(),
+        )?;
+        ensure!(
+            family.is_qwen3() || family.is_qwen3_5(),
+            "TopicFence requires a measured Qwen checkpoint"
+        );
+        ensure!(
+            self.base_wire
+                == (family.default_qwen_wire_style()
+                    == portia_core::QwenTurnWireStyle::PreThinkWithPlan),
+            "observed TopicFence prompt wire differs from checkpoint family"
+        );
         let required_packs: BTreeSet<_> = PACKS.into_iter().map(str::to_owned).collect();
         let mut evidence = FitEvidence {
             stage_replay: self.stage_replay.clone(),
+            installed_substrate_sha256: Some(self.installed_substrate_sha256.clone()),
             ..Default::default()
         };
         let mut seen_worlds = BTreeMap::new();
@@ -235,17 +385,7 @@ impl TopicFenceCapture {
                         .all(|r| r.len() == self.hidden_size),
                 "observation count or width disagrees with measured tensors"
             );
-            let target = tables
-                .get(&format!("readout.{name}"))
-                .context("missing measured checkpoint readout")?;
-            let [target] = target.as_slice() else {
-                anyhow::bail!("readout must have one row")
-            };
-            let norm = target.iter().map(|v| v * v).sum::<f64>().sqrt();
-            ensure!(
-                target.len() == self.hidden_size && (norm - 1.).abs() < 1e-6,
-                "expected a measured unit residual readout"
-            );
+            let target = self.readout(&tables, positive)?;
             let rows: Vec<_> = self
                 .observations
                 .iter()
@@ -272,14 +412,33 @@ impl TopicFenceCapture {
                     }
                 })
                 .collect();
-            let mut norms = rows
+            let positive: Vec<_> = rows
                 .iter()
                 .filter(|r| r.role == EvidenceRole::Positive && r.fold == EvidenceFold::Fit)
-                .map(|r| residuals[r.row].iter().map(|v| v * v).sum::<f64>().sqrt())
+                .collect();
+            let mut counts = BTreeMap::new();
+            for r in &positive {
+                *counts.entry(&r.world_id).or_insert(0usize) += 1;
+            }
+            let mut norms = positive
+                .iter()
+                .map(|r| {
+                    (
+                        residuals[r.row].iter().map(|x| x * x).sum::<f64>().sqrt(),
+                        1. / counts[&r.world_id] as f64,
+                    )
+                })
                 .collect::<Vec<_>>();
             ensure!(!norms.is_empty(), "no fit-positive residuals at {name}");
-            norms.sort_by(f64::total_cmp);
-            let median = norms[norms.len() / 2];
+            norms.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cumulative = 0.;
+            let median = norms
+                .iter()
+                .find_map(|(norm, mass)| {
+                    cumulative += mass;
+                    (cumulative >= counts.len() as f64 / 2.).then_some(*norm)
+                })
+                .context("no measured root-weighted positive median")?;
             ensure!(
                 median.is_finite() && median > 0.,
                 "invalid fit residual norm at {name}"
@@ -288,7 +447,7 @@ impl TopicFenceCapture {
             Ok(Locus::deterministic_wire(locus)
                 .drives(Organ::ResidualRotation {
                     layer,
-                    target_dir: target.clone(),
+                    target_dir: target,
                     angle: ChordalAngleRad::try_new((magnitude / median).atan())?,
                 })
                 .named(key))
