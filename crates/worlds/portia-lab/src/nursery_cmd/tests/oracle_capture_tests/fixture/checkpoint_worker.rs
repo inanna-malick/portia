@@ -112,7 +112,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
     let phase = RelayPhase::ModeLabel;
     let pen = PenOwner::RouterPen;
     let q = GrammarCartridgeSpec::LarkGrammar("start: \" ASK]\"".into());
-    let proposal = worker.sample_token(bank, pen, phase, None, Some(q))?;
+    let proposal = worker.sample_token(bank, pen, phase, None, Some(q), None)?;
     assert_eq!(proposal.token_piece, " AS");
     let mismatch = worker
         .consume_token(bank, pen, 42, &CaptureRequest::none())
@@ -129,7 +129,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
     )?;
     let invalid = GrammarCartridgeSpec::LarkGrammar("start: \" READ]\"".into());
     let failure = worker
-        .sample_token(bank, pen, phase, None, Some(invalid))
+        .sample_token(bank, pen, phase, None, Some(invalid), None)
         .unwrap_err();
     assert!(
         failure.to_string().contains("outside mounted mask"),
@@ -158,6 +158,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
         Ok(bytes[id as usize / 8] & (1 << (id % 8)) != 0)
     };
     assert!(mask(proposal.token_id.into())?);
-    assert!(!mask(portia_core::bpe::TOKEN_SPACE_READ.into())?);
+    let tokenizer = lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(&snapshot.join("tokenizer.json"))?;
+    assert!(!mask(tokenizer.tokenize_str(" READ]")[0].into())?);
     Ok(())
 }

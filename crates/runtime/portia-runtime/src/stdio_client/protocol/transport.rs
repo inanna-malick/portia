@@ -219,6 +219,7 @@ pub trait WorkerTransport {
         phase: RelayPhase,
         allowed_token_ids: Option<Vec<u32>>,
         grammar_spec: Option<GrammarCartridgeSpec>,
+        sampling: Option<crate::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome>;
     fn consume_token(
         &mut self,

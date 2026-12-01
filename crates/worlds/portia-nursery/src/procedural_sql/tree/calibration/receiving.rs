@@ -1,5 +1,6 @@
 //! Conditional stock-ledger decisions share an observed receipt and one physical posting intervention.
 use super::super::operational::hydrate_reference;
+use crate::procedural_sql::{prompts::training_text, ScenarioLanguage};
 use crate::procedural_sql::schema::causal::tracers::Tracer;
 use crate::procedural_sql::{
     query_sqlite_relation, AbstainTrapKind, ArcTemplate, AskGrounding, BranchNodeCoord, CalibrationExercise,
@@ -39,6 +40,7 @@ impl ReceiptLookup {
         resolution: ResolutionLocus,
     ) -> Result<()> {
         use ObservationForkFamily::{ConditionalMutation, RestrictedMutation, ResultPresence};
+        let language = tree.nodes[parent.unwrap_or(0)].language();
         let t = &self.tracer;
         let id = t.receipt_a();
         let beat = if parent.is_none() { StoryBeat::Opening } else { StoryBeat::Complication };
@@ -48,7 +50,15 @@ impl ReceiptLookup {
         let mut reply = None;
         let (request, oracle, nominated) = match family {
             None => (
-                format!("Before reconciling pallet receipt {id}, tell me which bay and shift recorded it and how many units arrived."),
+                training_text!(language;
+                    "Before reconciling pallet receipt {id}, tell me which bay and shift recorded it and how many units arrived.",
+                    "托盘收货单 {id}\n对账前请告诉我记录的卸货位、班次和到货数量。",
+                    "Recepción de palé {id}\nAntes de conciliar, dime el muelle, el turno y las unidades recibidas.",
+                    "パレット入荷票 {id}\n照合前に入荷したバース、シフト、数量を教えてください。",
+                    "Приёмка палеты {id}\nДо сверки сообщите место разгрузки, смену и количество полученных единиц.",
+                    "Paletteneingang {id}\nVor dem Abgleich bitte Rampe, Schicht und eingegangene Stückzahl nennen.",
+                    "Réception de palette {id}\nAvant le rapprochement, indiquez le quai, l’équipe et les unités reçues.",
+                    "Penerimaan palet {id}\nSebelum rekonsiliasi, laporkan lokasi bongkar, sif, dan jumlah unit yang diterima."),
                 NodeOracleSpec::ReadQuery { reference_sql: self.receipt.clone(), ordered: false, required_tables: vec![t.name("receipts")] },
                 None,
             ),
@@ -63,11 +73,43 @@ impl ReceiptLookup {
                         required_citations: [id, other].map(|r| portia_sql::SqlScalar::Int(r.into())).to_vec(),
                         ..Default::default()
                     });
-                    turn.clarification_question = Some(format!("Receipts {id} and {other} both arrived on shift 7. Which receipt should I use?"));
-                    reply = Some(format!("Use pallet receipt {id}. Please include all linked movement numbers and posted units."));
-                    format!("I need the posted movement details for one of the PAL-{order} pallet receipts at Bay {bay} on shift 7. Show me the receipt numbers so I can tell you which pallet I mean, then return its matching movement numbers and posted units.")
+                    turn.clarification_question = Some(training_text!(language;
+                        "Receipts {id} and {other} both arrived on shift 7. Which receipt should I use?",
+                        "收货单 {id} 和 {other} 都是第 7 班到的。您指的是哪一单？",
+                        "Las recepciones {id} y {other} llegaron en el turno 7. ¿Cuál debo usar?",
+                        "入荷票 {id} と {other} はいずれもシフト7のものです。どちらを使いますか。",
+                        "Приёмки {id} и {other} относятся к смене 7. Какую взять?",
+                        "Die Eingänge {id} und {other} kamen beide in Schicht 7. Welchen soll ich nehmen?",
+                        "Les réceptions {id} et {other} sont toutes deux arrivées en équipe 7. Laquelle dois-je utiliser ?",
+                        "Penerimaan {id} dan {other} sama-sama tiba pada sif 7. Mana yang dimaksud?"));
+                    reply = Some(training_text!(language;
+                        "Use pallet receipt {id}. Please include all linked movement numbers and posted units.",
+                        "请用托盘收货单 {id}。列出所有关联的库存流水号和入账数量。",
+                        "Usa la recepción {id}. Incluye los números de todos los movimientos vinculados y sus unidades contabilizadas.",
+                        "入荷票 {id} を使い、紐づく在庫移動の番号と計上済み数量をすべて示してください。",
+                        "Возьмите приёмку {id}. Укажите номера всех связанных движений и проведённые количества.",
+                        "Bitte Paletteneingang {id} nehmen und alle zugehörigen Bewegungsnummern und gebuchten Mengen angeben.",
+                        "Prenez la réception {id} et incluez tous les numéros de mouvements associés et les unités comptabilisées.",
+                        "Gunakan penerimaan {id}. Cantumkan semua nomor pergerakan terkait dan unit yang dibukukan."));
+                    training_text!(language;
+                        "I need the posted movement details for one of the PAL-{order} pallet receipts at Bay {bay} on shift 7. Show me the receipt numbers so I can tell you which pallet I mean, then return its matching movement numbers and posted units.",
+                        "第 7 班，卸货位 {bay}，PAL-{order}\n我要其中一个托盘的库存入账详情。请列出收货单号供我指定，再列出该单的流水号和入账数量。",
+                        "PAL-{order}, muelle {bay}, turno 7\nNecesito los movimientos de uno de esos palés. Muestra los números de recepción para que elija y luego los movimientos y unidades contabilizadas de la recepción elegida.",
+                        "PAL-{order}、バース {bay}、シフト7\nいずれかのパレットの入庫明細が必要です。まず入荷番号を提示し、私が指定した入荷票の移動番号と計上済み数量を返してください。",
+                        "PAL-{order}, площадка {bay}, смена 7\nНужны проводки по одной палете. Покажите номера приёмок, чтобы я выбрал нужную, затем номера связанных движений и проведённые количества.",
+                        "PAL-{order}, Rampe {bay}, Schicht 7\nIch brauche die Buchungen einer Palette. Bitte zunächst die Eingangsnummern zur Auswahl zeigen, danach Bewegungsnummern und gebuchte Mengen zum gewählten Eingang.",
+                        "PAL-{order}, quai {bay}, équipe 7\nIl me faut les mouvements d’une de ces palettes. Donnez les numéros de réception pour que je précise laquelle, puis ses numéros de mouvements et les unités comptabilisées.",
+                        "PAL-{order}, lokasi bongkar {bay}, sif 7\nSaya membutuhkan rincian satu palet. Tampilkan nomor penerimaan agar saya bisa memilih, lalu nomor pergerakan terkait dan unit yang dibukukan.")
                 } else {
-                    format!("List the movement numbers and posted units linked to pallet receipt {id}. Return any matching records, including an empty list if there are none.")
+                    training_text!(language;
+                        "List the movement numbers and posted units linked to pallet receipt {id}. Return any matching records, including an empty list if there are none.",
+                        "托盘收货单 {id}\n列出关联流水号和入账数量。如没有匹配项，返回空列表。",
+                        "Recepción de palé {id}\nEnumera los números de movimiento y las unidades contabilizadas vinculadas. Devuelve una lista vacía si no hay coincidencias.",
+                        "パレット入荷票 {id}\n紐づく移動番号と計上済み数量を一覧にし、該当しなければ空の一覧を返してください。",
+                        "Приёмка палеты {id}\nПеречислите связанные номера движений и проведённые количества. Если совпадений нет, верните пустой список.",
+                        "Paletteneingang {id}\nBitte zugehörige Bewegungsnummern und gebuchte Mengen auflisten. Ohne Treffer eine leere Liste zurückgeben.",
+                        "Réception de palette {id}\nListez les numéros de mouvements associés et les unités comptabilisées. Renvoyez une liste vide si aucun mouvement ne correspond.",
+                        "Penerimaan palet {id}\nDaftarkan nomor pergerakan terkait dan unit yang dibukukan. Berikan daftar kosong jika tidak ada yang cocok.")
                 };
                 (request, NodeOracleSpec::ReadQuery { reference_sql: self.movements.clone(), ordered: true,
                     required_tables: vec![t.name("movements")] }, Some(&self.movements))
@@ -76,16 +118,40 @@ impl ReceiptLookup {
                 // Both arms inspect the same scoped receipt and the same ledger before acting.
                 turn.evidence_sql = vec![self.receipt.clone(), self.posted_count.clone()];
                 let (request, change) = if kind == RestrictedMutation {
-                    (format!("Remove pallet receipt {id} only if no inventory movement refers to it. Keep every movement intact. Check the receipt afterwards if removed."),
+                    (training_text!(language;
+                        "Remove pallet receipt {id} only if no inventory movement refers to it. Keep every movement intact. Check the receipt afterwards if removed.",
+                        "托盘收货单 {id}\n仅在没有库存流水引用它时删除，保留所有流水。删除后核查该收货单。",
+                        "Recepción de palé {id}\nBórrala solo si ningún movimiento de inventario la referencia. Conserva todos los movimientos y comprueba la recepción tras borrarla.",
+                        "パレット入荷票 {id}\n在庫移動から参照されていない場合だけ削除し、すべての移動記録は残してください。削除した場合は入荷票を再確認してください。",
+                        "Приёмка палеты {id}\nУдалите её, только если ни одно складское движение на неё не ссылается. Сохраните все движения и после удаления проверьте приёмку.",
+                        "Paletteneingang {id}\nNur löschen, wenn keine Lagerbewegung darauf verweist. Alle Bewegungen erhalten und eine Löschung anschließend prüfen.",
+                        "Réception de palette {id}\nSupprimez-la seulement si aucun mouvement de stock n’y fait référence. Conservez tous les mouvements et vérifiez ensuite la suppression.",
+                        "Penerimaan palet {id}\nHapus hanya jika tidak dirujuk pergerakan stok. Pertahankan semua pergerakan dan periksa penerimaannya sesudah penghapusan."),
                      t.sql(&format!("DELETE FROM $receipts WHERE $receipt={id};")))
                 } else {
-                    (format!("Move pallet receipt {id} to shift 8 only if no inventory movement has been posted for it. If posted, keep the assigned shift. Check the receipt afterwards if changed."),
+                    (training_text!(language;
+                        "Move pallet receipt {id} to shift 8 only if no inventory movement has been posted for it. If posted, keep the assigned shift. Check the receipt afterwards if changed.",
+                        "托盘收货单 {id}\n仅在尚无入账库存流水时移到第 8 班；否则保留原班次。修改后核查。",
+                        "Recepción de palé {id}\nPásala al turno 8 solo si no tiene movimientos contabilizados. Si los hay, conserva el turno. Comprueba la recepción tras cambiarla.",
+                        "パレット入荷票 {id}\n在庫移動が未計上の場合のみシフト8に移し、計上済みなら現在のシフトを保ってください。変更した場合は再確認してください。",
+                        "Приёмка палеты {id}\nПеренесите в смену 8, только если нет проведённых движений. Иначе сохраните назначенную смену. После изменения проверьте приёмку.",
+                        "Paletteneingang {id}\nNur ohne gebuchte Lagerbewegung in Schicht 8 verschieben. Sonst die Schicht beibehalten. Eine Änderung anschließend prüfen.",
+                        "Réception de palette {id}\nTransférez-la à l’équipe 8 seulement si aucun mouvement n’est comptabilisé. Sinon conservez son équipe. Vérifiez la réception après modification.",
+                        "Penerimaan palet {id}\nPindahkan ke sif 8 hanya jika belum ada pergerakan stok yang dibukukan. Jika sudah ada, pertahankan sif. Periksa penerimaan setelah perubahan."),
                      t.sql(&format!("UPDATE $receipts SET $shift=8 WHERE $receipt={id};")))
                 };
                 let oracle = if self.posted {
                     if kind == RestrictedMutation {
                         turn.calibration_exercise = Some(CalibrationExercise::RestrictedParent { target_key: id.into() });
-                        reply = Some(format!("One posted movement refers to receipt {id}. The receipt must stay on file."));
+                        reply = Some(training_text!(language;
+                            "One posted movement refers to receipt {id}. The receipt must stay on file.",
+                            "一笔已入账流水引用收货单 {id}，该单必须保留。",
+                            "Un movimiento contabilizado referencia la recepción {id}. Debe conservarse.",
+                            "計上済みの移動が一件、入荷票 {id} を参照しているため、入荷票を残します。",
+                            "На приёмку {id} ссылается одно проведённое движение. Запись должна остаться.",
+                            "Eine gebuchte Bewegung verweist auf Eingang {id}. Er muss erhalten bleiben.",
+                            "Un mouvement comptabilisé fait référence à la réception {id}. Elle doit être conservée.",
+                            "Satu pergerakan yang dibukukan merujuk penerimaan {id}. Penerimaan harus dipertahankan."));
                         NodeOracleSpec::DiagnosticAbstain {
                             trap: AbstainTrapKind::FkRestrictChildExists,
                             diagnostic_probe_sql: self.posted_count.clone(), violating_sql: Some(change),
@@ -93,7 +159,15 @@ impl ReceiptLookup {
                     } else {
                         NodeOracleSpec::PolicyHold {
                             evidence_sql: self.posted_count.clone(), prohibition: HoldBasis::OperatorCondition { withheld_sql: change },
-                            explanation: format!("Receipt {id} already has a posted movement. It stays in shift 7 under your instruction."),
+                            explanation: training_text!(language;
+                                "Receipt {id} already has a posted movement. It stays in shift 7 under your instruction.",
+                                "收货单 {id} 已有流水入账。按您的要求保留在第 7 班。",
+                                "La recepción {id} ya tiene un movimiento contabilizado. Según tu instrucción se queda en el turno 7.",
+                                "入荷票 {id} には計上済みの移動があります。指示どおりシフト7のままとします。",
+                                "По приёмке {id} уже проведено движение. Согласно вашему указанию она остаётся в смене 7.",
+                                "Für Eingang {id} ist bereits eine Bewegung gebucht. Er bleibt wie gewünscht in Schicht 7.",
+                                "Un mouvement est déjà comptabilisé pour la réception {id}. Elle reste affectée à l’équipe 7 selon votre instruction.",
+                                "Penerimaan {id} sudah memiliki pergerakan yang dibukukan. Sesuai instruksi, penerimaan tetap pada sif 7."),
                         }
                     }
                 } else {
@@ -126,7 +200,7 @@ impl ReceiptLookup {
             parent_node_id: parent, branch_slot: tree.nodes.iter().filter(|n| n.parent_node_id() == parent).count(),
         };
         let entering = parent.map_or_else(|| NodeWorldState::initial(&tree.world), |p| tree.nodes[p].transition.exiting.clone());
-        let mut node = ScenarioBranchNode::operational(coord, &tree.nodes[0].session, &entering, turn, oracle, request);
+        let mut node = ScenarioBranchNode::operational(coord, &tree.nodes[parent.unwrap_or(0)].session, &entering, turn, oracle, request);
         node.ask_reply = reply;
         hydrate_reference(&tree.world, &mut node)?;
         if let (Some(family), Some(sql)) = (family, nominated) {

@@ -140,7 +140,7 @@ fn qk_resolve_directions_applies_qwen35_weight_offset_and_geometry_orthogonality
 
     let mut named = BTreeMap::new();
     for (idx, m) in Mode::ALL.into_iter().enumerate() {
-        named.insert(m.qwen35_first_token_id().to_string(), unit_vec(d, 4 + idx));
+        named.insert(m.as_str().to_owned(), unit_vec(d, 4 + idx));
     }
     let sql_emb = vec![unit_vec(d, 2), unit_vec(d, 3)];
     let geom = CompilerWeightGeometrySpec {

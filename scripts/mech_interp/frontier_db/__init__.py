@@ -11,8 +11,8 @@ SQL statement and piped directly into `branch-xray --db frontier.sqlite --where 
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -352,7 +352,7 @@ def index_eval_report_into_db(
                             if (
                                 '"row_count":0' in obs_txt
                                 or '"row_count": 0' in obs_txt
-                                or "\n-- (0 rows)" in obs_txt
+                                or re.search(r"(?m)^-- \(0 rows\)\r?$", obs_txt)
                                 or "\n-- (showing 0 " in obs_txt
                             ):
                                 z_reads += 1

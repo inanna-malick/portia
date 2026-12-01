@@ -155,22 +155,21 @@ impl<
     type Error = RuntimeError;
 
     fn resume(mut self, reply: GenerateSpanReply) -> Result<Self::Step, Self::Error> {
-        let total_generated: usize = reply
-            .spans
-            .iter()
-            .filter(|s| s.pen != PenOwner::HarnessPen)
-            .map(|s| s.token_ids.len())
-            .sum();
-        if total_generated > self.ledger.config.max_tokens_per_turn {
-            return Err(SessionRunError::TokenBudgetExceeded {
-                tokens_generated: total_generated,
-                token_budget: self.ledger.config.max_tokens_per_turn,
-                phase_at_exhaustion: "GenerateSpan".to_string(),
-                partial_text: reply.raw_payload.clone(),
+        for span in reply.spans.iter().filter(|span| span.pen != PenOwner::HarnessPen) {
+            let phase = span.phase;
+            self.ledger.turn_tokens_generated.add(phase, span.token_ids.len());
+            let generated = self.ledger.turn_tokens_generated.in_phase(phase);
+            let limit = self.ledger.config.decode_policy.limit(phase);
+            if generated > limit {
+                return Err(SessionRunError::TokenBudgetExceeded {
+                    tokens_generated: generated,
+                    token_budget: limit,
+                    phase_at_exhaustion: format!("GenerateSpan/{phase:?}"),
+                    partial_text: reply.raw_payload.clone(),
+                }
+                .into());
             }
-            .into());
         }
-        self.ledger.turn_tokens_generated = total_generated;
 
         let ui_turn_idx = self.ledger.ui_turn_index()?;
         let selected_channel = reply.channel;

@@ -382,6 +382,7 @@ impl WorkerTransport for FallbackOptionCWorker {
         _phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
         Err(WorkerFatalError::UnsupportedSpanRpc { op: "sample_token" }.into())
     }
@@ -834,7 +835,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     };
     let ep_cfg = EpisodeConfig {
         max_turns: 4,
-        max_tokens_per_turn: 128,
+        decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(128),
         reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
         ..EpisodeConfig::default()
     };

@@ -807,7 +807,13 @@ class ReqPrefill(StrictBase):
         return out
 
 
+class ThinkingSampler(StrictBase):
+    temperature: StrictFloat = Field(ge=0, allow_inf_nan=False)
+    top_p: StrictFloat = Field(gt=0, le=1)
+    min_p: StrictFloat = Field(ge=0, le=1)
+
 class ReqSampleToken(StrictBase):
+    thinking_sampling: ThinkingSampler | None = None
     op: Literal["sample_token"]
     kv_slot: StrictStr | None = None
     bank: StrictStr
@@ -823,6 +829,8 @@ class ReqSampleToken(StrictBase):
             "pen": str(self.pen),
             "phase": str(self.phase),
         }
+        if self.thinking_sampling is not None:
+            out["thinking_sampling"] = self.thinking_sampling.model_dump()
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
         if self.allowed_token_ids is not None:
@@ -3004,6 +3012,7 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
     )
         .prop_map(|(bank, pen, phase, allowed_token_ids, grammar_spec)| {
             WorkerRequest::SampleToken {
+                thinking_sampling: (phase == RelayPhase::ThinkingBody).then_some(portia_runtime::ThinkingSampling::GREEDY),
                 bank,
                 pen,
                 phase,

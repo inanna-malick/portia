@@ -902,11 +902,11 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     }
     let mut mixed_pin = missing_precursor.clone();
     mixed_pin["model_family"] = json!("Qwen/Qwen3.5-0.8B-Base");
-    let port = |wire: usize| json!({"wire": wire, "tokens": {(format!("t{wire}")): wire}});
+    let port = |wire: usize| json!({"kind": "layer0_lexical", "tokens": {(format!("t{wire}")): wire}});
     let clipboard = serde_json::from_value(json!({
-        "layer": 0, "span_close": port(4), "slots": [
-            {"id": "clipboard#local:1", "latch": port(0), "discharge": port(1), "read": port(5), "readout": axis(6,0.125)},
-            {"id": "clipboard#local:2", "latch": port(2), "discharge": port(3), "read": port(5), "readout": axis(7,-0.25)}
+        "layer": 0, "rail_init": "direct_native", "span_close": port(4), "slots": [
+            {"id": "clipboard#local:1", "latch": port(0), "discharge": port(1), "read": port(5), "readout": {"kind": "physical_vector", "direction": axis(6,0.125)}},
+            {"id": "clipboard#local:2", "latch": port(2), "discharge": port(3), "read": port(5), "readout": {"kind": "physical_vector", "direction": axis(7,-0.25)}}
         ]
     }))
     .unwrap();

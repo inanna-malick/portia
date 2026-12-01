@@ -276,13 +276,21 @@ fn make_node(world: &ProceduralSqlWorld, beat: StoryBeat, coord: BranchNodeCoord
 }
 
 pub fn try_operational_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
-    crate::procedural_sql::schema::with_sqlite(|| materialize_tree(world, channel, episode_index))
+    try_tree_with_training_language(world, channel, episode_index, None)
 }
 
-fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize) -> Result<ScenarioBranchTree> {
+pub(crate) fn try_tree_with_training_language(
+    world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize, training_language: Option<ScenarioLanguage>,
+) -> Result<ScenarioBranchTree> {
+    anyhow::ensure!(!channel.is_subagent() || training_language.is_none_or(|lang| lang == ScenarioLanguage::English), "IPC requires English");
+    crate::procedural_sql::schema::with_sqlite(|| materialize_tree(world, channel, episode_index, training_language))
+}
+
+fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, episode_index: usize, training_language: Option<ScenarioLanguage>) -> Result<ScenarioBranchTree> {
     let arc = world.operational().story_arc();
     let mut session = SessionEnvelope { channel, ..SessionEnvelope::default() };
     session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
+    session.actor.language = training_language.unwrap_or_default();
     let mut entering = NodeWorldState::initial(&world);
     let mut nodes = Vec::with_capacity(StoryBeat::ALL.len());
     for (index, beat) in StoryBeat::ALL.into_iter().enumerate() {
@@ -308,7 +316,7 @@ fn materialize_tree(world: ProceduralSqlWorld, channel: InteractionChannel, epis
         episode_index, channel, act: NurseryAct::MainGame, schema_archetype: SchemaArchetype::default(),
         world, branch_factor, max_depth: 3, nodes,
     };
-    super::calibration::append_operational_training_branches(&mut tree)?;
+    super::calibration::append_operational_training_branches(&mut tree, training_language)?;
     if tree.world.partition() == WorldPartition::CalibrationTrain && matches!(tree.world.causal_state().projection, DbProjectionOp::BillingRemittance { .. }) {
         crate::procedural_sql::tasks::causal::domains::billing::remittance::append(&mut tree)?;
     }

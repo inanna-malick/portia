@@ -59,7 +59,7 @@ for line in sys.stdin:
     streamed_tui.begin_streaming_assistant_turn(0);
     let mut emitted_events = Vec::new();
     let completed = worker
-        .generate_turn_streaming_with_grammar(64, &portia_core::LegalModeSet::all(), |ev| {
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(64), &portia_core::LegalModeSet::all(), |ev| {
             emitted_events.push(ev.clone());
             streamed_tui.apply_relay_stream_event(0, ev);
         })
@@ -143,7 +143,7 @@ for line in sys.stdin:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
 
     let completed = worker
-        .generate_turn_streaming_with_grammar(64, &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(64), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
     assert_eq!(completed.mode, Mode::Abstain);
     assert_eq!(completed.route, RouteTag::ToInquirer);
@@ -237,7 +237,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         rejected_epoch_writes: &[],
     };
     let completed = worker
-        .generate_turn_streaming_with_grammar(32, &epistemic_cart, |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &epistemic_cart, |_| {})
         .unwrap();
     assert_eq!(completed.mode, Mode::Probe);
 
@@ -284,7 +284,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .unwrap();
     assert_eq!(prefill.captured_layers[&layer].pre_mlp, [22.0, 0.25, -0.5]);
     let sampled = worker.sample_token(
-        CartridgeBank::OrientTrunk, PenOwner::RouterPen, RelayPhase::ModeLabel, None, None,
+        CartridgeBank::OrientTrunk, PenOwner::RouterPen, RelayPhase::ModeLabel, None, None, None,
     ).unwrap();
     let consumed = worker.consume_token(
         CartridgeBank::OrientTrunk, PenOwner::RouterPen, sampled.token_id, &CaptureRequest::none(),

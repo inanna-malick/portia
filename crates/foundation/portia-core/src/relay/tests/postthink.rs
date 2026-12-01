@@ -1,7 +1,5 @@
-use crate::bpe::{
-    canonical_mode_header_tokens_under_orient, QWEN3_IM_END, QWEN3_THINK_CLOSE,
-    TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_THINK_CLOSE,
-};
+use crate::bpe::{QWEN3_IM_END, QWEN3_THINK_CLOSE, TOKEN_CLOSE_BRACKET, TOKEN_IM_END, TOKEN_NEWLINE, TOKEN_THINK_CLOSE};
+use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_PRO, TOKEN_SPACE_READ};
 use crate::machine::{
     ConsumeTokenReply, IndexedContinuation, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
 };
@@ -475,11 +473,10 @@ proptest! {
         let post_think = relay.flush_harness_prefill(|_| vec![2]).unwrap().unwrap();
         prop_assert_eq!(post_think.text.as_str(), POST_THINK_MODE_OPEN_FRAMING);
 
-        let header_ids = canonical_mode_header_tokens_under_orient(mode);
         let lead = if use_leading_space { " " } else { "" };
         let trail = if straddle_mode_nl { "\n" } else { "" };
         let mode_emit = format!("{lead}{}]{trail}", mode.as_str());
-        relay.step_trunk_token(header_ids[0], &mode_emit).unwrap();
+        relay.step_trunk_token(100, &mode_emit).unwrap();
         prop_assert_eq!(relay.phase(), RelayPhase::PostPlanPrefill);
 
         let post_plan = relay.flush_harness_prefill(|_| vec![3]).unwrap().unwrap();

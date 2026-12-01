@@ -90,6 +90,16 @@ pub struct CategoryNativeMlpBlockSpec {
     pub max_allowed_ablation_delta_l2: f64,
 }
 
+/// Where this obligation obtains its paired gate observations. Explicit selection
+/// prevents a multi-subcone fit from silently using unrelated global examples.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum GateRowSource {
+    #[default]
+    Inherited,
+    ScopedSidecar { sibling_pair_ids: std::collections::BTreeSet<String> },
+}
+
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategorySlotObligationSpec {
@@ -102,6 +112,8 @@ pub struct CategorySlotObligationSpec {
     #[serde(skip)]
     pub declared_target_dir: Vec<f64>,
     pub obligation_id: String,
+    #[serde(default)]
+    pub gate_rows: GateRowSource,
     pub layer_idx: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<MountTarget>,
@@ -161,6 +173,7 @@ impl Default for CategorySlotObligationSpec {
             protected_stance_rows: Vec::new(),
             declared_target_dir: Vec::new(),
             obligation_id: String::new(),
+            gate_rows: GateRowSource::Inherited,
             layer_idx: 0,
             mount: None,
             stratum: None,

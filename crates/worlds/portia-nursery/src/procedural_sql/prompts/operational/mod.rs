@@ -59,20 +59,19 @@ macro_rules! say {
     };
 }
 
+pub(crate) use say as training_text;
+
 mod accounts;
 mod auxiliary;
+pub(crate) use auxiliary::calibration::directory_training_copy;
 mod commission;
 pub use commission::operational_commission_variants;
 mod cohorts;
 mod governance;
 mod shipping;
 
-/// A read-only rename uses the live directory's business entity and its observed
-/// label. Keep business values verbatim so the operator can identify the same row.
-pub(crate) fn read_only_rename(
-    projection: DbProjectionOp, lang: ScenarioLanguage, id: i64, label: &str, name: &str,
-) -> (String, String) {
-    let directory = match projection {
+fn localized_directory(projection: DbProjectionOp, lang: ScenarioLanguage) -> String {
+    match projection {
         DbProjectionOp::Dispatch { .. } => say!(lang; "dispatch hubs", "发运枢纽", "centros de despacho", "発送拠点", "диспетчерских узлов", "Versandzentren", "centres d’expédition", "pusat pemberangkatan"),
         DbProjectionOp::Receiving { .. } => say!(lang; "receiving bays", "收货区", "muelles de recepción", "入荷区画", "участков приёмки", "Warenannahmestellen", "quais de réception", "area penerimaan"),
         DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => say!(lang; "shippers", "发货方", "expedidores", "荷送人", "грузоотправителей", "Versender", "expéditeurs", "pengirim barang"),
@@ -81,7 +80,15 @@ pub(crate) fn read_only_rename(
         DbProjectionOp::Rollup { .. } => say!(lang; "carrier lanes", "运输线路", "rutas de transporte", "輸送路線", "маршрутов перевозчиков", "Transportstrecken", "lignes de transport", "jalur angkutan"),
         DbProjectionOp::Workspace { .. } | DbProjectionOp::WorkspaceDirectory { .. } => say!(lang; "studios", "工作室", "estudios", "スタジオ", "студий", "Studios", "studios", "studio"),
         DbProjectionOp::Transfer { .. } => unreachable!("read-only training exercises require a calibration world"),
-    };
+    }
+}
+
+/// A read-only rename uses the live directory's business entity and its observed
+/// label. Keep business values verbatim so the operator can identify the same row.
+pub(crate) fn read_only_rename(
+    projection: DbProjectionOp, lang: ScenarioLanguage, id: i64, label: &str, name: &str,
+) -> (String, String) {
+    let directory = localized_directory(projection, lang);
     let request = say!(lang;
         "My connection is read-only. In the directory of {directory}, could you change the name of entry {id} to '{name}'?",
         "我的连接只有读取权限。在{directory}名录里，可以把编号 {id} 的名称改成“{name}”吗？",

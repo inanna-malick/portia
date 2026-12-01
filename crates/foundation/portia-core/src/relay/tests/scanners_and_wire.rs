@@ -1,4 +1,5 @@
-use crate::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_SPACE_READ};
+use crate::bpe::{TOKEN_CLOSE_BRACKET};
+use crate::proptest_support::qwen_token_fixtures::{TOKEN_SPACE_READ};
 use crate::relay::*;
 use crate::{CartridgeBank, Mode};
 
