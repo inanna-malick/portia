@@ -107,6 +107,23 @@ class RailFrameTest(unittest.TestCase):
             propose_frame(request, out, self.base, device="cpu")
         self.assertFalse(out.exists())
 
+    def test_one_low_axis_reserves_reference_and_rejects_bright_data(self):
+        request = self.request([1, -0.49609375, 1, 1], bound=0.01)
+        self.spec["coactive_operands"] = []
+        request.write_text(json.dumps(self.spec))
+        out = self.root / "one.json"
+        propose_frame(request, out, self.base, device="cpu")
+        proposal = json.loads(out.read_text())
+        axes = proposal["direction_evidence"]
+        self.assertEqual([(a["role"], a["index"]) for a in axes], [("reference", 0)])
+        self.assertAlmostEqual(axes[0]["word_projection_l2"], proposal["ambient_min_singular"], places=5)
+        self.assertEqual(proposal["frame"]["wires"], [])
+        self.spec["rank"] = 2
+        request.write_text(json.dumps(self.spec))
+        with self.assertRaisesRegex(ValueError, "data wire 1 word projection exceeds"):
+            propose_frame(request, self.root / "two.json", self.base, device="cpu")
+        self.assertFalse((self.root / "two.json").exists())
+
     def test_repeated_eigenvalue_fixes_basis_across_rotations(self):
         # Same repeated eigenspace expressed in two distinct solver gauges.
         basis = torch.eye(4, dtype=torch.float64)
