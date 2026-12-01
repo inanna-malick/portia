@@ -21,7 +21,7 @@ use crate::dom::{
 use crate::error::ModelVisibleToolError;
 use crate::types::{ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, WorkspaceRelPath};
 use portia_core::exo::{
-    ExoChannel, ExoForkKind, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens,
+    ExoChannel, ExoForkKind, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, InklingPlainBpeTokens,
     SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
 };
 use portia_core::machine::{ReplayFromSnapshotDemand, SpliceKvSlotDemand};
@@ -332,7 +332,7 @@ impl ExoEpisodeState {
         &mut self,
         program: &FoldProgram,
         pin_resolver: impl FnMut(&LineSpanSpec) -> Result<FileSpanExcerpt, ModelVisibleToolError>,
-        encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+        encode_plain: impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
     ) -> Result<Collar4SplicePlan, ModelVisibleToolError> {
         let after_tree = evaluate_fold_program(&self.context_tree, program, pin_resolver, encode_plain)?;
         let plan = compute_collar4_splice_plan(&self.context_tree, &after_tree);
@@ -372,7 +372,7 @@ impl ExoEpisodeState {
     /// Frame the canonical Byte-0 thinking-effort system message into [`FramedWireTokens`].
     pub fn frame_effort_system_tokens(
         effort: TmlReasoningEffort,
-        mut encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+        mut encode_plain: impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
     ) -> Result<FramedWireTokens, ModelVisibleToolError> {
         let body_bpe = encode_plain(&Self::effort_system_body(effort))?;
         Ok(FramedWireTokens::frame_role_text(

@@ -1,7 +1,7 @@
 //! Exo-facing error adapter for the shared natural-vocabulary tokenizer.
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use portia_arch::bpe_encoder as shared;
-use portia_core::exo::PlainBpeTokens;
+use portia_core::exo::InklingPlainBpeTokens;
 use std::path::Path;
 
 pub use shared::{
@@ -9,20 +9,20 @@ pub use shared::{
 };
 
 pub trait PlainBpeEncoder: Send + Sync + std::fmt::Debug {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError>;
+    fn encode_plain(&self, text: &str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>;
 }
 
 impl PlainBpeEncoder for BytePlusOneBpeEncoder {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
+    fn encode_plain(&self, text: &str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError> {
         seal_plain(shared::PlainBpeEncoder::encode_plain(self, text))
     }
 }
 
 fn seal_plain(
-    ids: Result<Vec<u32>, shared::PlainBpeError>,
-) -> Result<PlainBpeTokens, ModelVisibleToolError> {
+    ids: Result<portia_core::bpe::PlainBpeTokens, shared::PlainBpeError>,
+) -> Result<InklingPlainBpeTokens, ModelVisibleToolError> {
     let ids = ids.map_err(|err| ModelVisibleToolError::PlainBpeEncoding { detail: err.detail })?;
-    PlainBpeTokens::try_new(ids).map_err(|err| ModelVisibleToolError::PlainBpeEncoding {
+    InklingPlainBpeTokens::try_from(ids).map_err(|err| ModelVisibleToolError::PlainBpeEncoding {
         detail: err.to_string(),
     })
 }
@@ -52,7 +52,7 @@ impl HfPlainBpeEncoder {
 }
 
 impl PlainBpeEncoder for HfPlainBpeEncoder {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
+    fn encode_plain(&self, text: &str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError> {
         seal_plain(shared::PlainBpeEncoder::encode_plain(&self.0, text))
     }
 }
@@ -60,11 +60,20 @@ impl PlainBpeEncoder for HfPlainBpeEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portia_core::exo::INKLING_NATURAL_VOCAB_LIMIT;
+    use portia_core::bpe::NaturalVocabulary;
+    use portia_core::exo::{INKLING_NATURAL_VOCAB_LIMIT, TOK_MESSAGE_SYSTEM};
 
     #[test]
-    fn checkpoint_tokens_still_pass_the_inkling_plain_witness() {
-        assert!(seal_plain(Ok(vec![INKLING_NATURAL_VOCAB_LIMIT - 1])).is_ok());
-        assert!(seal_plain(Ok(vec![INKLING_NATURAL_VOCAB_LIMIT])).is_err());
+    fn checkpoint_plain_tokens_must_pass_the_fixed_inkling_isa_before_framing() {
+        let qwen = NaturalVocabulary::from_effective_width(201_000, Default::default()).unwrap();
+        let valid = qwen.seal(vec![INKLING_NATURAL_VOCAB_LIMIT - 1]).unwrap();
+        assert_eq!(
+            seal_plain(Ok(valid)).unwrap().as_slice(),
+            &[INKLING_NATURAL_VOCAB_LIMIT - 1]
+        );
+        for id in [INKLING_NATURAL_VOCAB_LIMIT, TOK_MESSAGE_SYSTEM] {
+            let checkpoint_text = qwen.seal(vec![31, id]).unwrap();
+            assert!(seal_plain(Ok(checkpoint_text)).is_err());
+        }
     }
 }

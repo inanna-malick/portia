@@ -17,7 +17,7 @@ use crate::types::{
     SubtaskSpec, WorkspaceLease, WorkspaceRelPath,
 };
 use portia_core::exo::{
-    ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, PlainBpeTokens, ReplaySuffixSpan, SnapshotId,
+    ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, InklingPlainBpeTokens, ReplaySuffixSpan, SnapshotId,
     TmlReasoningEffort, DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
     TOK_MESSAGE_MODEL,
 };
@@ -60,7 +60,7 @@ pub(crate) fn prefill_framed_tokens_or_fallback<W: WorkerTransport + ?Sized>(
 pub(crate) fn encode_plain_internal(
     bpe_encoder: &dyn PlainBpeEncoder,
     text: &str,
-) -> Result<PlainBpeTokens, HarnessInternalError> {
+) -> Result<InklingPlainBpeTokens, HarnessInternalError> {
     bpe_encoder
         .encode_plain(text)
         .map_err(|err| HarnessInternalError::Tokenizer {

@@ -17,7 +17,7 @@ use portia_core::coords::proptest_support::{arb_hostile_json_string, arb_loop_si
 use portia_core::coords::{CapturedLayerState, SiteMap};
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams,
-    ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan,
+    ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens, InklingPlainBpeTokens, ReplaySuffixSpan,
     SnapshotId, TmlReasoningEffort, DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_COLLAR_TOKENS,
     TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM,
     TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,

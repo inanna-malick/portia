@@ -1,7 +1,7 @@
 //! The loaded tokenizer is authoritative for embedding row identity. Optional snapshot
 //! metadata supplies generation policy and templates, never replacement vocabulary IDs.
 
-use crate::bpe_encoder::{HfPlainBpeEncoder, NaturalVocabCeiling};
+use crate::bpe_encoder::{HfPlainBpeEncoder, NaturalVocabCeiling, NaturalVocabulary};
 use anyhow::{ensure, Context, Result};
 use portia_core::{MeasuredWorkerHello, ModelFamily, QwenTuningVariant};
 use serde_json::Value;
@@ -121,9 +121,7 @@ pub struct ResolvedStopProfile {
     roles: Vec<RoleBoundary>,
     tool_call_open: Option<u32>,
     tool_call_close: Option<u32>,
-    natural: NaturalVocabCeiling,
-    effective: usize,
-    reserved: BTreeSet<u32>,
+    natural: NaturalVocabulary,
     chat_template: Option<super::CheckpointChatTemplate>,
     has_tokenizer_config: bool,
 }
@@ -279,7 +277,7 @@ impl ResolvedStopProfile {
             RoleBoundary::Atomic { id, .. } => Some(*id),
             RoleBoundary::Split(_) => None,
         }));
-        let natural = NaturalVocabCeiling::from_width(effective, &reserved)?;
+        let natural = NaturalVocabulary::from_effective_width(effective, reserved)?;
         if roles.is_empty() && requirement != RoleBoundaryRequirement::StopTokensOnly {
             let family = hello
                 .and_then(|h| ModelFamily::parse_flexible(&h.canonical_model_family).ok())
@@ -308,8 +306,6 @@ impl ResolvedStopProfile {
             tool_call_open,
             tool_call_close,
             natural,
-            effective,
-            reserved,
             chat_template,
             has_tokenizer_config: cfg.is_object(),
         };
@@ -339,13 +335,13 @@ impl ResolvedStopProfile {
         self.end_of_text.contains(&id)
     }
     pub fn effective_vocab_size(&self) -> usize {
-        self.effective
+        self.natural.effective_width()
     }
     pub fn natural_vocab_ceiling(&self) -> NaturalVocabCeiling {
-        self.natural
+        self.natural.ceiling()
     }
     pub fn is_plain(&self, id: u32) -> bool {
-        id < self.natural.get() && !self.reserved.contains(&id)
+        self.natural.contains(id)
     }
     pub fn role_token_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.roles.iter().filter_map(|role| match role {
@@ -416,13 +412,17 @@ mod tests {
             for piece in ["<think>", "</think>", "<tool_response>", "<|fim_prefix|>"] {
                 let id = backend.token_to_id(piece).unwrap();
                 assert!(!profile.is_plain(id));
-                assert!(!encoder.encode_plain(piece).unwrap().contains(&id));
+                assert!(!encoder
+                    .encode_plain(piece)
+                    .unwrap()
+                    .as_slice()
+                    .contains(&id));
                 assert_eq!(encoder.encode_checkpoint_wire(piece).unwrap(), [id]);
             }
             if let Some(piece) = tail {
                 let id = backend.token_to_id(piece).unwrap();
                 assert!(profile.is_plain(id));
-                assert_eq!(encoder.encode_plain(piece).unwrap(), [id]);
+                assert_eq!(encoder.encode_plain(piece).unwrap().as_slice(), [id]);
             }
         }
     }

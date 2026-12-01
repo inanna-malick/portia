@@ -57,7 +57,7 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
-    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, PlainBpeTokens, ReplaySuffixSpan,
+    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, InklingPlainBpeTokens, ReplaySuffixSpan,
     SnapshotId, WorkerEndpointSpec,
 };
 use portia_core::relay::protocol::inkling_exo_isa::InklingDiscoveryArm;

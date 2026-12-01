@@ -1,4 +1,4 @@
-//! Verified `Inkling-2-Mini` `tml_v0` + `15`-token `Exo` ISA framing witnesses (`PlainBpeTokens`,
+//! Verified `Inkling-2-Mini` `tml_v0` + `15`-token `Exo` ISA framing witnesses (`InklingPlainBpeTokens`,
 //! `FramedWireTokens`), `TmlReasoningEffort` (`MilliScalar`), Option C `ExoIsaBranchSpec` /
 //! `ExoPlanGearShiftSpec` / `Visit41DeflationWireSpec` couplers, and strict duplicate-key-rejecting
 //! JSON object decoding.
@@ -666,9 +666,9 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
 /// (`199_998`), preventing untrusted file/command text from spoofing `tml_v0` control tokens (`ADR-12`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct PlainBpeTokens(Vec<u32>);
+pub struct InklingPlainBpeTokens(Vec<u32>);
 
-impl PlainBpeTokens {
+impl InklingPlainBpeTokens {
     pub fn try_new(tokens: Vec<u32>) -> Result<Self, TokenFramingError> {
         if let Some((index, &token_id)) = tokens
             .iter()
@@ -706,7 +706,16 @@ impl PlainBpeTokens {
     }
 }
 
-impl<'de> Deserialize<'de> for PlainBpeTokens {
+/// Checkpoint-native text may contain IDs reserved by the fixed Inkling ISA.
+impl TryFrom<crate::bpe::PlainBpeTokens> for InklingPlainBpeTokens {
+    type Error = TokenFramingError;
+
+    fn try_from(tokens: crate::bpe::PlainBpeTokens) -> Result<Self, Self::Error> {
+        Self::try_new(tokens.into_ids())
+    }
+}
+
+impl<'de> Deserialize<'de> for InklingPlainBpeTokens {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Vec::<u32>::deserialize(deserializer)?;
         Self::try_new(raw).map_err(de::Error::custom)
@@ -736,7 +745,7 @@ impl FramedWireTokens {
 
     /// `<|message_system|>{header_label_bpe}<|content_xml|>{xml_body_bpe}<|end_message|>`.
     #[must_use]
-    pub fn frame_system_xml(header_label_bpe: &PlainBpeTokens, xml_body_bpe: &PlainBpeTokens) -> Self {
+    pub fn frame_system_xml(header_label_bpe: &InklingPlainBpeTokens, xml_body_bpe: &InklingPlainBpeTokens) -> Self {
         let mut out = Vec::with_capacity(3 + header_label_bpe.len() + xml_body_bpe.len());
         out.push(TOK_MESSAGE_SYSTEM);
         out.extend_from_slice(header_label_bpe.as_slice());
@@ -748,7 +757,7 @@ impl FramedWireTokens {
 
     /// `<|message_{role}|><|content_text|>{body_bpe}<|end_message|>`.
     #[must_use]
-    pub fn frame_role_text(role: ExoRoleEnvelope, body_bpe: &PlainBpeTokens) -> Self {
+    pub fn frame_role_text(role: ExoRoleEnvelope, body_bpe: &InklingPlainBpeTokens) -> Self {
         let mut out = Vec::with_capacity(3 + body_bpe.len());
         out.push(role.token_id());
         out.push(TOK_CONTENT_TEXT);
@@ -761,8 +770,8 @@ impl FramedWireTokens {
     #[must_use]
     pub fn frame_exo_role_obs(
         role: ExoRoleEnvelope,
-        header_bpe: &PlainBpeTokens,
-        obs_bpe: &PlainBpeTokens,
+        header_bpe: &InklingPlainBpeTokens,
+        obs_bpe: &InklingPlainBpeTokens,
     ) -> Self {
         let mut out = Vec::with_capacity(3 + header_bpe.len() + obs_bpe.len());
         out.push(role.token_id());
@@ -775,7 +784,7 @@ impl FramedWireTokens {
 
     /// `[<|message_model|>]?<|content_text|>{body_bpe}<|end_message|>`.
     #[must_use]
-    pub fn frame_model_text(open_model_envelope: bool, body_bpe: &PlainBpeTokens) -> Self {
+    pub fn frame_model_text(open_model_envelope: bool, body_bpe: &InklingPlainBpeTokens) -> Self {
         let mut out = Vec::with_capacity(3 + body_bpe.len());
         if open_model_envelope {
             out.push(TOK_MESSAGE_MODEL);
@@ -788,7 +797,7 @@ impl FramedWireTokens {
 
     /// `<|message_tool|><|content_tool_error|>{error_bpe}<|end_message|>`.
     #[must_use]
-    pub fn frame_tool_error(error_bpe: &PlainBpeTokens) -> Self {
+    pub fn frame_tool_error(error_bpe: &InklingPlainBpeTokens) -> Self {
         let mut out = Vec::with_capacity(3 + error_bpe.len());
         out.push(TOK_MESSAGE_TOOL);
         out.push(TOK_CONTENT_TOOL_ERROR);
@@ -800,8 +809,8 @@ impl FramedWireTokens {
     /// `<|message_model|><|content_thinking|>{effort_prefix_bpe}{thinking_bpe}<|end_message|>`.
     #[must_use]
     pub fn frame_model_thinking(
-        effort_prefix_bpe: &PlainBpeTokens,
-        thinking_bpe: &PlainBpeTokens,
+        effort_prefix_bpe: &InklingPlainBpeTokens,
+        thinking_bpe: &InklingPlainBpeTokens,
     ) -> Self {
         let mut out = Vec::with_capacity(3 + effort_prefix_bpe.len() + thinking_bpe.len());
         out.push(TOK_MESSAGE_MODEL);
@@ -817,7 +826,7 @@ impl FramedWireTokens {
     pub fn frame_exo_channel_invoke(
         open_model_envelope: bool,
         channel: ExoChannel,
-        payload_bpe: &PlainBpeTokens,
+        payload_bpe: &InklingPlainBpeTokens,
     ) -> Self {
         let mut out = Vec::with_capacity(3 + payload_bpe.len());
         if open_model_envelope {
@@ -832,8 +841,8 @@ impl FramedWireTokens {
     /// Canonical `<|message_tool|>{tool_name_bpe}<|content_text|>{obs_bpe}<|end_message|>`.
     #[must_use]
     pub fn frame_named_tool_obs(
-        tool_name_bpe: &PlainBpeTokens,
-        obs_bpe: &PlainBpeTokens,
+        tool_name_bpe: &InklingPlainBpeTokens,
+        obs_bpe: &InklingPlainBpeTokens,
     ) -> Self {
         Self::frame_exo_role_obs(ExoRoleEnvelope::Tool, tool_name_bpe, obs_bpe)
     }
@@ -887,16 +896,16 @@ mod tests {
         assert_eq!(ExoRoleEnvelope::ALL.len(), 6);
         assert_eq!(ExoRoleEnvelope::CLONED, [ExoRoleEnvelope::Child, ExoRoleEnvelope::Parent]);
 
-        assert!(PlainBpeTokens::try_new(vec![0, 42, 199_997]).is_ok());
+        assert!(InklingPlainBpeTokens::try_new(vec![0, 42, 199_997]).is_ok());
         for bad in [
             INKLING_NATURAL_VOCAB_LIMIT,
             TOK_END_MESSAGE,
             TOK_IMAGE_PLACEHOLDER,
         ] {
-            assert!(PlainBpeTokens::try_new(vec![12, bad]).is_err());
+            assert!(InklingPlainBpeTokens::try_new(vec![12, bad]).is_err());
         }
 
-        let body = PlainBpeTokens::try_new(vec![101, 102]).expect("valid natural BPE");
+        let body = InklingPlainBpeTokens::try_new(vec![101, 102]).expect("valid natural BPE");
         for ch in ExoChannel::ALL {
             let framed = FramedWireTokens::frame_exo_channel_invoke(true, ch, &body).seal_end_sampling();
             assert_eq!(

@@ -22,6 +22,7 @@ use std::fmt;
 use thiserror::Error;
 
 pub mod bpe;
+pub use bpe::PlainBpeTokens;
 pub mod coords;
 pub use coords::wire_layer;
 pub mod domain;
@@ -61,7 +62,7 @@ pub use exo::{
     HabitatKlResult, HardwareProfilePreset, HippocraticPreflightReport, KvSlotId, MilliScalar,
     NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights,
     PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin,
-    PlainBpeTokens, PostExecYieldPolicy, ProcessExitState, ReplaySuffixSpan, RepoSlug,
+    InklingPlainBpeTokens, PostExecYieldPolicy, ProcessExitState, ReplaySuffixSpan, RepoSlug,
     ResourceProfileError, RouteScoreDomain, RunResourceProfile, SidecarExportTarget, SnapshotId,
     TmlReasoningEffort, TmlRouteTag, TokenFramingError, TrajectoryRole, Visit41DeflationWireSpec,
     WorkerEndpointSpec, WorkspaceMutationState, DEEPSWE_MULTI_SEGMENT_REPO_PREFIXES,

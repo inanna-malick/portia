@@ -7,6 +7,97 @@
 
 use crate::{CoreProtocolError, Mode};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
+
+/// First row above all ordinary entries in an effective tokenizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NaturalVocabCeiling(NonZeroU32);
+
+impl NaturalVocabCeiling {
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Checkpoint row classification, including reserved holes below the natural ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalVocabulary {
+    effective_width: u32,
+    ceiling: NaturalVocabCeiling,
+    reserved: Arc<BTreeSet<u32>>,
+}
+
+impl NaturalVocabulary {
+    pub fn from_effective_width(
+        width: usize,
+        reserved: BTreeSet<u32>,
+    ) -> Result<Self, CoreProtocolError> {
+        let width = u32::try_from(width).map_err(|_| {
+            CoreProtocolError::BoundaryViolation(
+                "effective vocabulary exceeds token ID width".into(),
+            )
+        })?;
+        if reserved.last().is_some_and(|id| *id >= width) {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "reserved ID outside the effective tokenizer".into(),
+            ));
+        }
+        let ceiling = (0..width)
+            .rev()
+            .find(|id| !reserved.contains(id))
+            .and_then(|last| NonZeroU32::new(last + 1))
+            .ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation("checkpoint has no natural vocabulary".into())
+            })?;
+        Ok(Self {
+            effective_width: width,
+            ceiling: NaturalVocabCeiling(ceiling),
+            reserved: Arc::new(reserved),
+        })
+    }
+
+    pub const fn effective_width(&self) -> usize {
+        self.effective_width as usize
+    }
+    pub const fn ceiling(&self) -> NaturalVocabCeiling {
+        self.ceiling
+    }
+    pub fn contains(&self, id: u32) -> bool {
+        id < self.ceiling.get() && !self.reserved.contains(&id)
+    }
+
+    pub fn seal(&self, ids: Vec<u32>) -> Result<PlainBpeTokens, CoreProtocolError> {
+        if let Some((index, id)) = ids.iter().enumerate().find(|(_, id)| !self.contains(**id)) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "plain encoding contains reserved or out-of-range ID {id} at index {index}"
+            )));
+        }
+        Ok(PlainBpeTokens {
+            ids,
+            vocabulary: self.clone(),
+        })
+    }
+}
+
+/// Ordinary body IDs checked against the source checkpoint’s effective vocabulary.
+/// Reading a body from an untrusted token stream requires a fresh vocabulary seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainBpeTokens {
+    ids: Vec<u32>,
+    vocabulary: NaturalVocabulary,
+}
+
+impl PlainBpeTokens {
+    pub fn as_slice(&self) -> &[u32] {
+        &self.ids
+    }
+    pub fn into_ids(self) -> Vec<u32> {
+        self.ids
+    }
+    pub const fn vocabulary(&self) -> &NaturalVocabulary {
+        &self.vocabulary
+    }
+}
 
 /// Exact Qwen3.5 BPE token IDs for `[MODE:` (`'[' = 58`, `'MODE' = 22098`, `':' = 25`).
 /// Note: `vocab[": "]` is `None` in Qwen3.5; `[MODE:` must NOT include a trailing space
@@ -344,6 +435,22 @@ pub fn is_valid_mode_label_prefix(partial: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_seal_rejects_reserved_holes_and_rows_past_the_backend() {
+        let vocabulary =
+            NaturalVocabulary::from_effective_width(7, BTreeSet::from([0, 3, 6])).unwrap();
+        let body = vocabulary.seal(vec![1, 5]).unwrap();
+        assert_eq!(body.vocabulary().effective_width(), 7);
+        assert_eq!(body.vocabulary().ceiling().get(), 6);
+        assert_eq!(body.as_slice(), &[1, 5]);
+        for id in [0, 3, 6, 7, u32::MAX] {
+            assert!(vocabulary.seal(vec![1, id]).is_err());
+        }
+        assert!(NaturalVocabulary::from_effective_width(0, BTreeSet::new()).is_err());
+        assert!(NaturalVocabulary::from_effective_width(2, BTreeSet::from([0, 1])).is_err());
+        assert!(NaturalVocabulary::from_effective_width(2, BTreeSet::from([2])).is_err());
+    }
 
     #[test]
     fn qwen35_first_token_resolution_handles_space_and_bare_tokens() {
