@@ -6,7 +6,7 @@ use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
 use safetensors_surgeon::DenseDeltaSource2D;
 use serde_json::json;
 
-fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize) {
+pub(super) fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join("config.json"),
@@ -432,9 +432,95 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
     assert!(err.to_string().contains("B11"), "{err:#}");
 }
 
+pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
+    use portia_arch::wire::{PinIntentPort, PinIntentSlot, PinIntentSpec};
+    let port = |wire, bindings: &[(&str, u32)]| PinIntentPort {
+        wire,
+        tokens: bindings
+            .iter()
+            .map(|&(piece, id)| (piece.to_owned(), id))
+            .collect(),
+    };
+    let mut a = vec![0.; 32];
+    a[8] = 0.125;
+    let mut b = vec![0.; 32];
+    b[9] = -0.25;
+    PinIntentSpec {
+        layer: portia_core::LayerIndex::new(0),
+        span_close: port(4, &[("close", 3), ("cancel", 6)]),
+        slots: vec![
+            PinIntentSlot {
+                latch: port(0, &[("open_both", 0), ("open_a", 7)]),
+                discharge: port(1, &[("done_a", 1)]),
+                read: port(5, &[("read", 4)]),
+                readout: a,
+            },
+            PinIntentSlot {
+                latch: port(2, &[("open_both", 0), ("open_b", 8)]),
+                discharge: port(3, &[("done_b", 2)]),
+                read: port(5, &[("read", 4)]),
+                readout: b,
+            },
+        ],
+    }
+}
+
+#[test]
+fn clipboard_compiler_preserves_mode_grammar_and_rejects_a_locus_inhibitor() {
+    use crate::ir::{Locus, Organ};
+    use crate::lowering::{compile_circuit, CaptureRegistry, ModelGeometryTables, RuleCaptureData};
+    use crate::solvers::V2SolverConfig;
+    let clipboard = fixture_pin_intent();
+    let a = Locus::new();
+    let b = Locus::new();
+    let mut registry = CaptureRegistry::new();
+    let rows = StateMatrix::from_rows("signal", &[vec![1.; 32]]).unwrap();
+    for locus in [a, b] {
+        registry.bind_locus_slice(
+            locus,
+            clipboard.layer,
+            RuleCaptureData::standard_positive(
+                rows.clone(),
+                rows.clone(),
+                rows.clone(),
+                V2SolverConfig::default(),
+            ),
+        );
+    }
+    let organ = Organ::PinIntent { clipboard };
+    let grammar = portia_core::GrammarCartridgeSpec::LiteralSet(
+        portia_core::NonEmptyLiterals::from_nonempty("READ".into(), std::iter::empty()),
+    );
+    let mounted = b.drives(organ.clone()).mounted_on(
+        crate::ir::HostSpan::permanent_static()
+            .with_mode_grammar(portia_core::Mode::Read, grammar.clone()),
+    );
+    let inhibited = a.drives(organ).inhibits(mounted.clone());
+    let geom = ModelGeometryTables {
+        model_id: "custom/qwen3.5".into(),
+        base_intermediate_size: 32,
+        widened_slot_capacity: 8,
+        ..Default::default()
+    };
+    let compiled = compile_circuit(&mounted, &registry, &geom).unwrap();
+    assert_eq!(
+        compiled
+            .manifest
+            .mode_grammars
+            .get(&portia_core::Mode::Read),
+        Some(&grammar)
+    );
+    assert_eq!(compiled.manifest.pin_intents.len(), 1);
+    assert!(compiled.manifest.bisimulation_receipt.is_none());
+    let err = compile_circuit(&inhibited, &registry, &geom).unwrap_err();
+    assert!(
+        err.to_string().contains("no physical Locus inhibitor"),
+        "{err}"
+    );
+}
+
 #[test]
 fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
-    use portia_arch::wire::{PinIntentSlot, PinIntentSpec};
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let hf = |action: &str| {
@@ -453,23 +539,7 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
             .success());
     };
     hf("prepare_pin");
-    let spec = PinIntentSpec {
-        layer: portia_core::LayerIndex::new(0),
-        span_close_wire: 4,
-        slots: [(0, 1, 8, 0.125), (2, 3, 9, -0.25)]
-            .into_iter()
-            .map(|(latch_wire, discharge_wire, coord, gain)| {
-                let mut readout = vec![0.0; 32];
-                readout[coord] = gain;
-                PinIntentSlot {
-                    latch_wire,
-                    discharge_wire,
-                    read_wire: 5,
-                    readout,
-                }
-            })
-            .collect(),
-    };
+    let spec = fixture_pin_intent();
     let family = "custom/qwen3.5";
     let base = dir.path().join("base");
     let manifest = WireCartridgeManifestJson {
@@ -491,6 +561,57 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &out, &[], true, &options)
         .unwrap();
     hf("verify_pin");
+
+    let mut wrong = manifest.clone();
+    wrong.pin_intents[0].slots[0]
+        .latch
+        .tokens
+        .insert("open_both".into(), 15);
+    let reject = |cart: &WireCartridgeManifestJson, name: &str, reason: &str| {
+        std::fs::write(&path, serde_json::to_vec(cart).unwrap()).unwrap();
+        let output = dir.path().join(name);
+        let err = export_cartridge_to_safetensors_dir_with_receipt(
+            &base,
+            &path,
+            &output,
+            &[],
+            true,
+            &options,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert!(!output.exists());
+    };
+    reject(&wrong, "wrong_token", "requires checkpoint tokenizer row");
+    let mut late = manifest.clone();
+    late.pin_intents[0].layer = portia_core::LayerIndex::new(1);
+    reject(&late, "live_prefix", "live upstream writer");
+    let mut missing = manifest.clone();
+    missing.pin_intents[0].slots[0]
+        .latch
+        .tokens
+        .remove("open_a");
+    reject(&missing, "undeclared_pulse", "unverified PinIntent pulse");
+    let mut absent = manifest.clone();
+    absent.pin_intents[0].slots[0].latch.wire = 12;
+    reject(&absent, "absent_pulse", "unverified PinIntent pulse");
+    let mut mixed_hold = manifest.clone();
+    let mut background = vec![0.; 32];
+    background[0] = 0.01;
+    background[15] = 5.65625;
+    mixed_hold.vocab_patches.push(WireVocabChannelPatchJson {
+        label: "hold".into(),
+        token_id: 5,
+        token_str: "hold".into(),
+        donor_token_id: 5,
+        embed_row: background,
+        unembed_row: None,
+    });
+    reject(
+        &mixed_hold,
+        "leaking_composed_hold",
+        "verifying staged PinIntent control signals",
+    );
 
     let mut mixed = manifest;
     mixed.widened_slots = 1;
@@ -658,4 +779,69 @@ fn native_options_preserve_authenticated_replacements_and_host_witnesses_across_
     assert!(down
         .chunks_exact(m + 1)
         .all(|row| row[2] == 0. && row[m] == 5. && row[0] == 0.25));
+}
+
+#[test]
+#[ignore = "requires the local Qwen3.5-0.8B-Base checkpoint"]
+fn unported_pretrained_qwen35_rejects_shape_valid_clipboard() {
+    use portia_arch::{
+        hf_cache,
+        model_identity::EffectiveTokenizer,
+        wire::{PinIntentPort, PinIntentSlot, PinIntentSpec},
+    };
+    let model = "Qwen/Qwen3.5-0.8B-Base";
+    let checkpoint = hf_cache::resolve_cached_snapshot_with(model, |p| {
+        hf_cache::has_checkpoint_weights(p, false)
+    })
+    .unwrap();
+    let geometry = safetensors_surgeon::Qwen35GeometryWitness::read(&checkpoint).unwrap();
+    let tokenizer = EffectiveTokenizer::read(&checkpoint).unwrap();
+    let port = |wire: usize, token: &str| PinIntentPort {
+        wire,
+        tokens: BTreeMap::from([(token.to_owned(), tokenizer.token_id(token).unwrap())]),
+    };
+    let mut direction = vec![0.0; geometry.hidden_size()];
+    direction[8] = 1.;
+    let manifest = WireCartridgeManifestJson {
+        model_id: Some(model.into()),
+        base_intermediate_size: geometry.intermediate_size(),
+        pin_intents: vec![PinIntentSpec {
+            layer: portia_core::LayerIndex::new(0),
+            span_close: port(4, ";"),
+            slots: vec![
+                PinIntentSlot {
+                    latch: port(0, "A"),
+                    discharge: port(1, "a"),
+                    read: port(5, "?"),
+                    readout: direction.clone(),
+                },
+                PinIntentSlot {
+                    latch: port(2, "B"),
+                    discharge: port(3, "b"),
+                    read: port(5, "?"),
+                    readout: direction,
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("clipboard.json");
+    std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let output = tmp.path().join("published");
+    let err = export_cartridge_to_safetensors_dir_with_receipt(
+        &checkpoint,
+        &file,
+        &output,
+        &[],
+        true,
+        &ExportSafetensorsOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unverified PinIntent pulse"),
+        "{err:#}"
+    );
+    eprintln!("unported {model}: {err:#}");
+    assert!(!output.exists());
 }

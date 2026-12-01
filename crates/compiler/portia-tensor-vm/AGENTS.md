@@ -27,7 +27,7 @@ keeps its independent oracles in `tests/suite/`. Keep the fixture exporters at
 the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name.
 `tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
 
-`in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords.
+`in_weight::RamHeadWeights` builds the shared current-only convolution and zero-decay recurrent payload used by the register VM and PinIntent. Each clipboard obligation has an independent key-head group and equal-norm active/silent codewords. The native port verifier streams every embedding row, checks the receiver RMSNorm gain, and requires inactive upstream residual writers for deeper receivers. Normal export applies these checks to both source and staged weights.
 
 `TensorVmBundle::export_qwen35_decimal` in `src/in_weight/decimal/` binds the current checkpoint vocabulary and a calibrated orthogonal residual port map before writing ordinary Hugging Face weights. The shared `in_weight/ports.rs` verifier streams the source FP32 weights to verify all lexical and constant embedding coordinates, the digit/space/sign unembedding and EOS margin, the native residual writers, and the norm scales before publishing. Untied FP32 calibrated checkpoints are the supported target. Unprepared weights and altered source ports fail closed. Set `PORTIA_DECIMAL_DIAGNOSTIC_DIR` in the stock-model tests to record the separate BF16 inference result.
 

@@ -1,18 +1,25 @@
-//! Residual ports and late readout vectors for the Qwen3.5 obligation clipboard.
+//! Token-bound residual controls and late readout vectors for the Qwen3.5 obligation clipboard.
 
 use crate::error::V2CompilerError;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The input channels carry unit pulses. A read lights the measured residual vector only
-/// while latched. A discharge or statement close overwrites the register with its silent code.
+/// The checkpoint must supply a unit pulse at this residual coordinate on each named
+/// effective tokenizer row and a literal zero on every other row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinIntentPort {
+    pub wire: usize,
+    pub tokens: BTreeMap<String, u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinIntentSlot {
-    pub latch_wire: usize,
-    pub discharge_wire: usize,
-    pub read_wire: usize,
+    pub latch: PinIntentPort,
+    pub discharge: PinIntentPort,
+    pub read: PinIntentPort,
     pub readout: Vec<f32>,
 }
 
@@ -20,11 +27,19 @@ pub struct PinIntentSlot {
 #[serde(deny_unknown_fields)]
 pub struct PinIntentSpec {
     pub layer: LayerIndex,
-    pub span_close_wire: usize,
+    pub span_close: PinIntentPort,
     pub slots: Vec<PinIntentSlot>,
 }
 
 impl PinIntentSpec {
+    pub fn ports(&self) -> impl Iterator<Item = &PinIntentPort> {
+        std::iter::once(&self.span_close).chain(
+            self.slots
+                .iter()
+                .flat_map(|s| [&s.latch, &s.discharge, &s.read]),
+        )
+    }
+
     pub fn validate(&self, hidden_size: usize) -> Result<(), V2CompilerError> {
         let invalid = |message: &str| {
             V2CompilerError::WireIntegrity(format!("PinIntent layer {}: {message}", self.layer))
@@ -32,31 +47,54 @@ impl PinIntentSpec {
         if !(2..=4).contains(&self.slots.len()) {
             return Err(invalid("expected 2 to 4 obligation slots"));
         }
-        let mut writes = BTreeSet::from([self.span_close_wire]);
-        for slot in &self.slots {
-            if !writes.insert(slot.latch_wire) || !writes.insert(slot.discharge_wire) {
+        let mut writes = BTreeSet::from([self.span_close.wire]);
+        let mut reads = BTreeMap::new();
+        for p in self.ports() {
+            if p.wire >= hidden_size
+                || p.tokens.is_empty()
+                || p.tokens.keys().any(String::is_empty)
+                || p.tokens.values().collect::<BTreeSet<_>>().len() != p.tokens.len()
+            {
+                return Err(invalid(
+                    "each residual port needs distinct checkpoint token rows and spellings",
+                ));
+            }
+        }
+        for s in &self.slots {
+            if !writes.insert(s.latch.wire) || !writes.insert(s.discharge.wire) {
                 return Err(invalid(
                     "latch, discharge and span-close channels must be distinct",
                 ));
             }
-            if slot.readout.len() != hidden_size
-                || !slot.readout.iter().all(|x| x.is_finite())
-                || !slot.readout.iter().any(|&x| x != 0.0)
+            if reads
+                .insert(s.read.wire, &s.read.tokens)
+                .is_some_and(|old| old != &s.read.tokens)
+            {
+                return Err(invalid(
+                    "shared read channels must declare the same checkpoint token rows",
+                ));
+            }
+            let mut events = BTreeSet::new();
+            if [&self.span_close, &s.latch, &s.discharge, &s.read]
+                .into_iter()
+                .flat_map(|p| p.tokens.values())
+                .any(|id| !events.insert(id))
+            {
+                return Err(invalid(
+                    "a token cannot assert competing clipboard commands on the same head",
+                ));
+            }
+            if s.readout.len() != hidden_size
+                || !s.readout.iter().all(|x| x.is_finite())
+                || !s.readout.iter().any(|&x| x != 0.0)
             {
                 return Err(invalid(
                     "readout must be a finite nonzero hidden-width vector",
                 ));
             }
         }
-        if writes.iter().any(|&wire| wire >= hidden_size)
-            || self
-                .slots
-                .iter()
-                .any(|s| s.read_wire >= hidden_size || writes.contains(&s.read_wire))
-        {
-            return Err(invalid(
-                "read and write channels must be disjoint and inside the residual width",
-            ));
+        if reads.keys().any(|w| writes.contains(w)) {
+            return Err(invalid("read and write channels must be disjoint"));
         }
         Ok(())
     }
@@ -66,28 +104,41 @@ impl PinIntentSpec {
 mod tests {
     use super::*;
 
+    fn port(wire: usize) -> PinIntentPort {
+        PinIntentPort {
+            wire,
+            tokens: BTreeMap::from([(format!("token_{wire}"), wire as u32)]),
+        }
+    }
+
     #[test]
     fn clipboards_bind_two_to_four_independent_controls_and_finite_readouts() {
         for count in 0..=5 {
             let slots = (0..count)
                 .map(|i| PinIntentSlot {
-                    latch_wire: i * 2,
-                    discharge_wire: i * 2 + 1,
-                    read_wire: 11,
+                    latch: port(i * 2),
+                    discharge: port(i * 2 + 1),
+                    read: port(11),
                     readout: vec![0.1; 12],
                 })
                 .collect();
             let mut p = PinIntentSpec {
                 layer: LayerIndex::new(0),
-                span_close_wire: 10,
+                span_close: port(10),
                 slots,
             };
             assert_eq!(p.validate(12).is_ok(), (2..=4).contains(&count));
             if count == 2 {
                 assert!(p.validate(11).is_err());
-                p.slots[1].read_wire = p.slots[0].discharge_wire;
+                p.slots[1].read = p.slots[0].discharge.clone();
                 assert!(p.validate(12).is_err());
-                p.slots[1].read_wire = 11;
+                p.slots[1].read = port(11);
+                p.slots[1].latch.tokens.clear();
+                assert!(p.validate(12).is_err());
+                p.slots[1].latch = port(2);
+                p.slots[1].latch.tokens = p.span_close.tokens.clone();
+                assert!(p.validate(12).is_err());
+                p.slots[1].latch = port(2);
                 p.slots[1].readout[0] = f32::NAN;
                 assert!(p.validate(12).is_err());
             }
