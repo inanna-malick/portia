@@ -110,7 +110,7 @@ impl HarvestPack {
             _ => Self::Category(pair.root_id.domain),
         }
     }
-    fn slug(self) -> &'static str {
+    pub(super) fn slug(self) -> &'static str {
         match self {
             Self::Category(CategoryDomainKind::Discourse) => "category_discourse",
             Self::Category(CategoryDomainKind::Reduction) => "category_reduction",
@@ -126,14 +126,8 @@ pub struct HarvestFitRow {
     pub witness: HarvestFitWitness,
 }
 
-impl HarvestFitRow {
-    fn world_id(&self) -> String {
-        let r = &self.root;
-        format!(
-            "{}/{}/{}/{}",
-            r.partition, r.domain, r.root_seed, r.root_index
-        )
-    }
+pub(super) fn world_id(root: &LatentRootId) -> String {
+    format!("{}/{}/{}/{}", root.partition, root.domain, root.root_seed, root.root_index)
 }
 
 pub(super) enum CorrectionObservation {
@@ -294,7 +288,7 @@ impl GateRows {
             .enumerate()
             .flat_map(|(row, provenance)| {
                 let pack = provenance.pack.slug();
-                let world_id = provenance.world_id();
+                let world_id = world_id(&provenance.root);
                 let fold = if provenance.root.partition.is_allowed_for_fit() {
                     EvidenceFold::Fit
                 } else {
@@ -370,7 +364,7 @@ pub(super) fn paired_post_means(
             );
             measured.pairs.push(FitSiblingPair {
                 pair_id: pair_id.clone(),
-                world_id: row.world_id(),
+                world_id: world_id(&row.root),
                 gate_row,
             });
             measured.positive.push(means.positive.clone());

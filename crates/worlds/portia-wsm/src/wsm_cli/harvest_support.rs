@@ -39,6 +39,22 @@ pub type QuantitativeBoundaryReceipt = portia_core::domain::epistemic::MinimalBo
     QuantitativeBoundaryEvidence,
 >;
 
+/// A native task/control pair or an admissible rescue was unavailable for this root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantitativeStanceOmission {
+    pub root: portia_worlds_extra::category::LatentRootId,
+    pub habit: portia_core::domain::epistemic::CognitiveHabit,
+    pub reason: QuantitativeStanceOmissionReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantitativeStanceOmissionReason {
+    NoMatchedWarrantControl,
+    NoQualifiedRescue,
+    UnscoreableCompletion,
+}
+
 /// Per-root metadata retained in `wsm harvest` (`0`-pass roots explicitly preserved).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsmHarvestRootRecord {
@@ -68,6 +84,8 @@ pub struct WsmHarvestMetadata {
     /// Receipt i binds row i of each quantitative_boundary_{pass,fail} sidecar matrix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantitative_boundaries: Vec<QuantitativeBoundaryReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quantitative_stance_omissions: Vec<QuantitativeStanceOmission>,
     pub divergent_pairs_count: usize,
     pub measured_capture_dtype: ComputeDtype,
     pub world_source: crate::category::WsmWorldSource,

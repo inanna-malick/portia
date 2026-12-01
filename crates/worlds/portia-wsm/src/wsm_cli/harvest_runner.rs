@@ -3,6 +3,7 @@
 
 mod boundary;
 mod root_rows;
+mod stance;
 pub(super) mod supervision;
 use supervision::{CorrectionObservation, GateActivation, GateRows, HarvestPack, HarvestFitWitness, HarvestSupervisionMode};
 mod twin_fallback;
@@ -54,6 +55,7 @@ use std::path::{Path, PathBuf};
 
 struct HarvestCapture<'a> {
     prompt_style: CheckpointChatTemplateStyle,
+    post_think: bool,
     stop_tokens: &'a portia_arch::model_identity::ResolvedStopProfile,
     inspect_layer: usize,
     seed: u64,
@@ -82,6 +84,7 @@ pub(super) struct WsmHarvestConfig<'a> {
     pub guard_roots: usize,
     pub motor_turns: Option<u8>,
     pub stance_probe: Option<&'a Path>,
+    pub precommitment_files: Option<&'a Path>,
     pub model: &'a str,
     pub model_family: Option<&'a str>,
     pub roots: usize,
@@ -99,7 +102,7 @@ pub(super) struct WsmHarvestConfig<'a> {
 
 pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvestMetadata> {
     let WsmHarvestConfig {
-        guard_roots, motor_turns, stance_probe,
+        guard_roots, motor_turns, stance_probe, precommitment_files,
         model, model_family, roots, lanes, inspect_layer, seed, world_source, magnitude_band,
         bf16_background_prefixes, protect_stock_pass_stems, equation_trigger_cursor,
         out_spec_json, out_sidecar_safetensors,
@@ -175,7 +178,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
 
     let measured_family = worker.measured_hello().map(|h| h.canonical_model_family.as_str());
+    let family = portia_core::ModelFamily::parse_flexible(measured_family.unwrap_or(&resolved_family)).ok();
     let capture = HarvestCapture {
+        post_think: family.is_some_and(|f| f.default_qwen_wire_style().is_post_think()),
         prompt_style: CheckpointChatTemplateStyle::from_profile(&stop_tokens, measured_family.or(Some(&resolved_family)))?,
         stop_tokens: &stop_tokens,
         inspect_layer,
@@ -190,6 +195,8 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         sidecar_dir: tmp_sc_dir.path(),
         capture_path: out_spec_json,
     };
+    ensure!(precommitment_files.is_none() || (capture.post_think && world_source == WsmWorldSource::Quantitative),
+        "precommitment files require a Post quantitative harvest");
     let mut rows = capture.collect_root_rows(&mut worker, roots, CategoryPartition::CalibrationFit)?;
     let mut stance = if let Some(path) = stance_probe {
         use portia_compiler::{
@@ -215,8 +222,11 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         stance.as_mut(),
     )?;
     if let Some(mut stance) = stance {
-        capture.collect_stance_guards(&mut worker, roots, &mut stance)?;
-        stance.finish()?;
+        let omissions = capture.collect_stance_guards(&mut worker, roots, &mut stance)?;
+        boundaries.stance_omissions.extend(omissions);
+        stance.finish().with_context(|| format!(
+            "writing quantitative stance fragment with omitted cells {:?}", boundaries.stance_omissions
+        ))?;
     }
     if rows.groups.is_empty() && world_source == WsmWorldSource::Category {
         capture.collect_twin_fallback(&mut worker, &mut rows)?;
@@ -273,8 +283,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     }
 
     let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;
-    let (circuit, slot_obligations) = supervision::declare_subcones(&groups, hosts, d, exact_bf16_zero, protect_stems)?;
-    let widened_slots = groups.len().checked_mul(2).context("WSM slot capacity overflow")?;
+    let (circuit, mut slot_obligations) = supervision::declare_subcones(&groups, hosts, d, exact_bf16_zero, protect_stems)?;
+    let (circuit, placement, bank_routing, widened_slots) =
+        stance::mount_habits(circuit, inspect_layer, groups.len(), precommitment_files.is_some())?;
     let capture_stages = if hosts.sequence.is_some() {
         // The native placement compiler produces a physical capture schedule after calibration.
         Vec::new()
@@ -335,6 +346,11 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         sidecar_map.insert("quantitative_boundary_pass".into(), &boundaries.passes);
     }
     supervision::attach_histories(&mut fit_evidence, &groups, &background, hosts)?;
+    if let Some(registration) = precommitment_files {
+        portia_compiler::cartridge_compile::category_v2::stance_capture::precommitment::attach(
+            registration, &circuit, &checkpoint_revision, &mut fit_evidence, &mut slot_obligations,
+        )?;
+    }
     let history_receipt = fit_evidence.physical_histories.deflation_binding()?;
     if let Some(row) = &history_receipt {
         sidecar_map.insert("deflation_history_sha256".into(), std::slice::from_ref(row));
@@ -357,13 +373,16 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 
     let has_post_midpoints = sibling_pairs.iter().any(|p| p.post_means.is_some());
+    let mut fitting = supervision::fit_program(world_source, hosts, equation_trigger_cursor);
+    if precommitment_files.is_some() {
+        fitting.required_stages.extend(portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT
+            .iter().map(|(_, name)| format!("thinking_entry/{name}")));
+    }
     let plan = LoweredCircuitPlan {
-        fitting: Some(supervision::fit_program(world_source, hosts, equation_trigger_cursor)),
-        bank_routing: None,
+        fitting: Some(fitting),
+        bank_routing,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
-        placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
-        },
+        placement,
         topology: Some(topo.clone()),
         domain_spec: match world_source {
             WsmWorldSource::Category => CircuitDomainSpec::CategoryTwins { require_exact_bf16_zero: exact_bf16_zero },
@@ -411,6 +430,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         roots: root_records,
         divergent_pairs_count: sibling_pairs.len(),
         quantitative_boundaries: boundaries.receipts,
+        quantitative_stance_omissions: boundaries.stance_omissions,
         measured_capture_dtype: effective_dtype,
         world_source,
         magnitude_band,
