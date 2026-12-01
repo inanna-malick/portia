@@ -248,3 +248,13 @@ nix-shell --run "./target/release/portia-lab nursery \
   --failures-jsonl /tmp/early_failures.jsonl \
   --out-json /tmp/early_eval.json"
 ```
+
+### Timing the SQL grammar
+
+Use a frozen public worker’s `grammars/` directory and the local Base and Post checkpoint directories from its capture. The timing gate uses wall time. Every cold matcher acquisition must complete within 350 ms and every warm acquisition must take less than 5 ms. Both profiles must compile each constrained grammar successfully.
+
+```sh
+nix-shell --run 'python3 crates/worlds/portia-lab/tests/fixtures/public_worker/grammar_timing.py "$GRAMMARS" "$BASE_CHECKPOINT" "$POST_CHECKPOINT" --out "$TIMING_RECEIPT"'
+```
+
+The receipt records every sample, p50, p95, and maximum wall and thread CPU times for native construction, full cold acquisition, and warm cloning. Set aside one physical CPU core, including its SMT sibling, when collecting release timings. Samples from reconstructed schemas and from recorded worker requests belong in separate receipts.
