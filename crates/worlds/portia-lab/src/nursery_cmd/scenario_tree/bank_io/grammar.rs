@@ -69,6 +69,34 @@ mod tests {
         WorldPartition,
     };
 
+    fn greedy_mask_trace(
+        verifier: &GrammarVerifier,
+        body: &str,
+        dir: Option<&std::path::Path>,
+        saved_masks: &mut BTreeSet<String>,
+        mask_steps: &mut Vec<serde_json::Value>,
+    ) -> Result<lark_bpe_proptest::TraceVerdict> {
+        use sha2::{Digest, Sha256};
+        let mut save = Ok(());
+        let trace = if let Some(dir) = dir {
+            verifier.verify_string_greedy_with_masks(body, |mask| {
+                let raw: Vec<u8> = mask.words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let digest = format!("{:x}", Sha256::digest(&raw));
+                if saved_masks.insert(digest.clone()) && save.is_ok() {
+                    save = std::fs::write(dir.join(&digest), &raw);
+                }
+                mask_steps.push(serde_json::json!({
+                    "index":mask.index,"token":mask.token_id,"micros":mask.elapsed_micros,
+                    "items":mask.earley_items,"lexer_fuel":mask.lexer_fuel,"sha256":digest
+                }));
+            })
+        } else {
+            verifier.verify_string_greedy(body)
+        };
+        save?;
+        Ok(trace?)
+    }
+
     #[test]
     fn published_eval_and_calibration_references_accept_straddled_bpe() -> Result<()> {
         let banks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
@@ -223,23 +251,7 @@ mod tests {
                             let (verifier, _) = verifiers.verifier_for(source)?;
                             let started = std::time::Instant::now();
                             let mut mask_steps = Vec::new();
-                            let mut save = Ok(());
-                            let trace = if let Some(dir) = &mask_dir {
-                                verifier.verify_string_greedy_with_masks(&body, |mask| {
-                                    let raw: Vec<u8> = mask.words.iter().flat_map(|word| word.to_le_bytes()).collect();
-                                    let digest = format!("{:x}", Sha256::digest(&raw));
-                                    if saved_masks.insert(digest.clone()) && save.is_ok() {
-                                        save = std::fs::write(dir.join(&digest), &raw);
-                                    }
-                                    mask_steps.push(serde_json::json!({
-                                        "index":mask.index,"token":mask.token_id,"micros":mask.elapsed_micros,
-                                        "items":mask.earley_items,"lexer_fuel":mask.lexer_fuel,"sha256":digest
-                                    }));
-                                })
-                            } else {
-                                verifier.verify_string_greedy(&body)
-                            };
-                            save?;
+                            let trace = greedy_mask_trace(verifier, &body, mask_dir.as_deref(), &mut saved_masks, &mut mask_steps);
                             eprintln!(
                                 "{} {}",
                                 if read { "reference" } else { "auxiliary_sql" },
@@ -476,8 +488,10 @@ mod tests {
         ensure!(std::sync::Arc::ptr_eq(&source, &cached), "warm Read should reuse the mounted source");
         let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
         let bytes = source.len();
-        if let Some(dir) = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR") {
-            std::fs::write(std::path::Path::new(&dir).join(format!("{sha}.lark")), source.as_bytes())?;
+        let mask_dir = std::env::var_os("PORTIA_SQL_MASK_EVIDENCE_DIR").map(std::path::PathBuf::from);
+        let mut saved_masks = BTreeSet::new();
+        if let Some(dir) = &mask_dir {
+            std::fs::write(dir.join(format!("{sha}.lark")), source.as_bytes())?;
         }
         let (_, closing) =
             portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
@@ -500,12 +514,19 @@ mod tests {
                 portia_sql::SqlDialectKind::Sqlite,
                 Some(&schemas),
             )?;
+            let body = format!("{sql}{closing}");
             let trace = verifier.verify_str_with_item_ceiling(
-                &format!("{sql}{closing}"),
+                &body,
                 lark_bpe_proptest::worker_parser_limits().step_max_items,
             )?;
+            let mut mask_steps = Vec::new();
+            if mask_dir.is_some() {
+                let verdict = greedy_mask_trace(verifier, &body, mask_dir.as_deref(), &mut saved_masks, &mut mask_steps)?;
+                ensure!(verdict.is_accepted(), "canonical billing {case}: {verdict:?}");
+            }
             eprintln!("fully_disclosed_billing {}", serde_json::json!({
                 "case": case, "tree": tree.tree_id, "grammar_sha256": sha, "source_bytes": bytes,
+                "framed_body": body, "mask_steps": mask_steps,
                 "specialization_us": cold_us as u64, "warm_lookup_us": warm_us as u64,
                 "verifier_construction_us": construction_us as u64, "trace": trace
             }));
