@@ -262,6 +262,37 @@ pub fn replay(
     request: &Path,
     expected_request_sha256: &str,
 ) -> Result<VerifiedShutterReplay> {
+    replay_with_stock(
+        checkpoint,
+        manifest,
+        routing,
+        request,
+        expected_request_sha256,
+        |args| {
+            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+            let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+            let status = Command::new(python)
+                .args(["-m", "mech_interp.circuit_gpu_fitter.stage_forward.shutter"])
+                .args(args)
+                .env("PYTHONPATH", scripts)
+                .env("HF_HUB_OFFLINE", "1")
+                .status()?;
+            ensure!(status.success(), "stock recurrent shutter replay failed");
+            Ok(())
+        },
+    )
+}
+
+/// The bounded test uses the same stock runner and verifier while keeping
+/// the Torch import resident across independent checkpoint installations.
+pub(in crate::export_safetensors) fn replay_with_stock(
+    checkpoint: &Path,
+    manifest: &WireCartridgeManifestJson,
+    routing: &BankRoutingPlan,
+    request: &Path,
+    expected_request_sha256: &str,
+    run: impl FnOnce([&Path; 5]) -> Result<()>,
+) -> Result<VerifiedShutterReplay> {
     use portia_arch::model_identity::EffectiveTokenizer;
     let bytes = std::fs::read(request)?;
     ensure!(
@@ -356,18 +387,7 @@ pub fn replay(
         Ok(format!("{:x}", hash.finalize()))
     };
     let runner_digest = hash_runner()?;
-    let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-    let status = Command::new(python)
-        .args(["-m", "mech_interp.circuit_gpu_fitter.stage_forward.shutter"])
-        .arg(checkpoint)
-        .arg(&cart)
-        .arg(request)
-        .arg(&timeline)
-        .arg(&raw)
-        .env("PYTHONPATH", &scripts)
-        .env("HF_HUB_OFFLINE", "1")
-        .status()?;
-    ensure!(status.success(), "stock recurrent shutter replay failed");
+    run([checkpoint, &cart, request, &timeline, &raw])?;
     ensure!(
         std::fs::read(request)? == bytes
             && InstalledSubstrate::read(checkpoint)? == installed
