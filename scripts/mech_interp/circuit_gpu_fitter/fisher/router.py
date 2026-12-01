@@ -1,7 +1,7 @@
 """Prepare trajectory geometry, fit router slots and collect guard diagnostics."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from portia_schemas._json import Field
@@ -34,6 +34,53 @@ def physical_orient_fit_rows(meta, world_ids, fit_worlds):
         if decision["positive_router_row"] in allowed.get(rule, ()):
             physical[rule].append(decision["router_row"])
     return physical
+
+
+def build_orient_stage_tables(
+    meta: Dict[str, Any],
+    X_all: torch.Tensor,
+    traj_ids: Sequence[int],
+    allowed_trajs: Optional[set[int]] = None,
+    episode_ids: Optional[Sequence[int]] = None,
+) -> Tuple[Dict[str, torch.Tensor], Dict[int, Dict[str, torch.Tensor]], torch.Tensor]:
+    ep_ids = episode_ids
+    if ep_ids is None:
+        ep_ids = (_pkg.segment_capture_episodes(meta, len(traj_ids), traj_ids)
+                  if "oracle_decisions" in meta else traj_ids)
+    physical = physical_orient_fit_rows(meta, traj_ids, allowed_trajs)
+    by_rule_rows: Dict[str, List[torch.Tensor]] = {}
+    by_traj_stages: Dict[int, Dict[str, List[torch.Tensor]]] = {}
+    bg_indices: set[int] = set()
+
+    for ob in meta.get("obligations", []):
+        if ob.get("bank_name") != "OrientTrunk":
+            continue
+        rid = ob["obligation_id"]
+        by_rule_rows.setdefault(rid, [])
+        for idx in ob.get("positive_prompt_indices", []):
+            t_id = traj_ids[idx]
+            if allowed_trajs is not None and t_id not in allowed_trajs:
+                continue
+            by_rule_rows[rid].append(X_all[idx])
+        for row in physical[rid]:
+            by_traj_stages.setdefault(ep_ids[row], {}).setdefault(rid, []).append(X_all[row])
+        for b_idx in ob.get("background_prompt_indices", []):
+            t_id = traj_ids[b_idx]
+            if allowed_trajs is None or t_id in allowed_trajs:
+                bg_indices.add(int(b_idx))
+
+    traj_means: Dict[int, Dict[str, torch.Tensor]] = {
+        t_id: {rid: _pkg.torch.stack(rows, dim=0).mean(dim=0) for rid, rows in rmap.items()}
+        for t_id, rmap in by_traj_stages.items()
+    }
+    d = int(X_all.shape[1])
+    raw_by_rule = {
+        rid: (_pkg.torch.stack(rows, dim=0) if rows else _pkg.torch.zeros((0, d)))
+        for rid, rows in by_rule_rows.items()
+    }
+    sorted_bg = sorted(bg_indices)
+    X_bg = X_all[sorted_bg] if sorted_bg else _pkg.torch.zeros((0, d))
+    return raw_by_rule, traj_means, X_bg
 
 
 @torch.no_grad()
