@@ -309,6 +309,7 @@ pub fn compile_garak_organ_recipe(
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: base_m,
@@ -317,6 +318,7 @@ pub fn compile_garak_organ_recipe(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
     };

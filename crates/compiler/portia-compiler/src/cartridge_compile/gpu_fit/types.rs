@@ -1,0 +1,121 @@
+//! Numerical kernels known to the Rust lowering. Tensor names are addresses in a measured
+//! archive, never deployment addresses. The fitter cannot choose its host, bank or slot range.
+use crate::cartridge_compile::{MountTarget, PipeSlotObligationSpec};
+use crate::ir::PlacementProfileReceipt;
+use crate::wire::fitting::{CompilationMode, FitDisposition, WorldFolds};
+use portia_core::{CheckpointCompatibilityKey, LayerIndex};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
+pub enum FitKernel {
+    FisherDiode { slots: usize, write_scale: f64 },
+    LaminarTransport { dst_layer: LayerIndex, channels: usize, probe_rank: usize, fd_eps: f64 },
+    NopeRelationalBridge { rank: usize },
+    SemanticDarkControl { ridge: f64, margin: f64 },
+}
+impl FitKernel {
+    pub fn outputs(&self) -> &'static [&'static str] {
+        match self {
+            Self::FisherDiode { .. } => &["gate","up","down"],
+            Self::LaminarTransport { .. } => &["basis","transported","singular_gains"],
+            Self::SemanticDarkControl { .. } => &["controls"],
+            Self::NopeRelationalBridge { .. } => &["key_gate","key_up","key_down","query_gate","query_up","query_down"],
+        }
+    }
+    pub fn inputs(&self) -> &'static [&'static str] {
+        match self {
+            Self::FisherDiode { .. } => &["activations","residuals","target"],
+            Self::LaminarTransport { .. } => &["probe_ids","probe_offsets","forbidden"],
+            Self::SemanticDarkControl { .. } => &["activations","targets","frame","twin_ids"],
+            Self::NopeRelationalBridge { .. } => &["ddl_positive","query_positive","decoys","decoy_offsets","ddl_off","query_off","background","forbidden"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitSelectors {
+    pub fit_positive: Vec<usize>, pub fit_negative: Vec<usize>, pub fit_background: Vec<usize>,
+    pub guard_positive: Vec<usize>, pub guard_negative: Vec<usize>, pub guard_background: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedKernel {
+    pub key: String,
+    pub layer: LayerIndex,
+    pub kernel: FitKernel,
+    pub inputs: BTreeMap<String,String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// Domain authoring metadata belongs to the serialized lowered circuit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FitProgram {
+    pub required_packs: BTreeSet<String>,
+    #[serde(default)]
+    pub kernels: Vec<PlannedKernel>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub grammar_only: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum EvidenceFold { Fit, Guard }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum EvidenceRole { Positive, Negative, Background }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceRow {
+    pub world_id: String, pub pack: String, pub fold: EvidenceFold, pub role: EvidenceRole, pub row: usize,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FitEvidence { pub stages: BTreeMap<String, Vec<EvidenceRow>> }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitStage {
+    pub key: String, pub layer: LayerIndex, pub kernel: FitKernel,
+    pub inputs: BTreeMap<String,String>, pub selectors: FitSelectors, pub outputs: BTreeMap<String,String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensorFile { pub path: PathBuf, pub sha256: String }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureFile {
+    pub path: PathBuf, pub sha256: String, pub logical_sha256: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitCheckpoint {pub compatibility: CheckpointCompatibilityKey, pub revision: String}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitRequest {
+    pub schema_version: String, pub compilation_mode: CompilationMode,
+    pub plan_sha256: String, pub checkpoint: FitCheckpoint, pub capture: CaptureFile,
+    #[serde(skip_serializing_if="Option::is_none")] pub supplemental: Option<TensorFile>,
+    pub stages: Vec<FitStage>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FitResponse {
+    pub schema_version: String,
+    pub request_sha256: String,
+    pub coefficients: TensorFile,
+    pub measurements: BTreeMap<String,BTreeMap<String,f64>>,
+}
+
+pub struct PreparedFit {
+    pub request: FitRequest,
+    pub required_packs: BTreeSet<String>,
+    pub packs: BTreeMap<String, WorldFolds>,
+    pub outcomes: BTreeMap<String, FitDisposition>,
+    pub obligations: BTreeMap<String, PipeSlotObligationSpec>,
+    pub geometry: crate::ir::lowered_plan::SidecarRowMatrices,
+    pub base_intermediate_size:usize,
+    pub widened_slots:usize,
+    pub placement_profile: Option<PlacementProfileReceipt>,
+    pub allocated: BTreeMap<String,(MountTarget, usize, usize)>,
+}

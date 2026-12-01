@@ -169,6 +169,7 @@ fn build_partial_stage_manifest<'a>(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: geom.base_intermediate_size,
@@ -183,6 +184,7 @@ fn build_partial_stage_manifest<'a>(
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
         mode_grammars: gram,
+        bank_release: None,
         bisimulation_receipt: None,
     }))
 }

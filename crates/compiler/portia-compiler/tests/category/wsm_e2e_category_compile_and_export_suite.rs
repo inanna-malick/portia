@@ -524,6 +524,8 @@ fn category_v2_input_detection_and_validation_guards() {
         angle: ChordalAngleRad::new(0.28),
     });
     let plan_no_topo = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -683,6 +685,8 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         angle: ChordalAngleRad::new(0.24),
     });
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 2 },
@@ -870,6 +874,8 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
 
     let run_convention = |topo: PlanTopologyWitness, conv: RmsNormWeightConvention, tag: &str| {
         let p = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -1054,6 +1060,8 @@ fn e2e_native_slot_replace_additive_sham_and_safetensors_export() {
         read_shard_bf16_bits_and_f64(&ckpt_dir, "model.embed_tokens.weight");
 
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,

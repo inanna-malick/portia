@@ -34,10 +34,42 @@ pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
 #[derive(Clone, serde::Serialize)]
 pub(super) struct CalibrationWorldFingerprint {
     world_id: u32,
+    pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
     seed: u64,
     episode_index: usize,
     physical_sha256: String,
     pair_neutral_sha256: String,
+}
+
+/// Freeze the same native room identity across all its OODA turns and paired branches.
+pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
+    obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
+) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence};
+    let mut worlds = std::collections::BTreeMap::new();
+    for unit in units {
+        let witness = &unit.fold;
+        let pack = serde_json::to_value(witness.pack)?.as_str().context("serialized calibration pack")?.to_string();
+        let identity = (witness.pair_neutral_sha256.clone(), pack);
+        if let Some(previous) = worlds.insert(witness.world_id, identity.clone()) {
+            ensure!(previous == identity, "one trajectory ID identifies conflicting calibration worlds");
+        }
+    }
+    let mut evidence = FitEvidence::default();
+    for ob in obligations {
+        let mut selected = Vec::new();
+        for (role, indices) in [(EvidenceRole::Positive,&ob.positive_prompt_indices),
+            (EvidenceRole::Negative,&ob.negative_prompt_indices), (EvidenceRole::Background,&ob.background_prompt_indices)] {
+            for &row in indices {
+                let trajectory = rows.get(row).context("obligation references a missing trajectory row")?;
+                let (world_id,pack) = worlds.get(trajectory).context("trajectory has no physical world")?;
+                let fold = if trajectory % 2 == 0 {EvidenceFold::Fit} else {EvidenceFold::Guard};
+                selected.push(EvidenceRow {world_id:world_id.clone(),pack:pack.clone(),fold,role,row});
+            }
+        }
+        ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
+    }
+    Ok(evidence)
 }
 
 fn sqlite_input_digest(ddl: &str, seed_sql: &str) -> String {
@@ -56,6 +88,7 @@ impl CalibrationWorldFingerprint {
         let (ddl, seeds) = tree.world.operational().calibration_baseline_sql();
         let pair_neutral_sha256 = sqlite_input_digest(&ddl, &seeds);
         Ok(Self {
+            pack: tree.world.operational().physical_pack,
             world_id: world_fold(tree)?, seed: tree.world.seed(), episode_index: tree.episode_index,
             physical_sha256, pair_neutral_sha256,
         })

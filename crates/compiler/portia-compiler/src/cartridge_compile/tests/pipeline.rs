@@ -40,6 +40,7 @@ fn empty_input_spec(
 ) -> CompileCartridgeInputSpec {
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        fit_evidence: Default::default(),
         capture_scope: None,
         placement_measurements: None,
         sibling_pairs: None,
