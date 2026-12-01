@@ -2,7 +2,7 @@
 
 mod placement;
 mod fit;
-pub(crate) use fit::pin_projection::verify_stage_forward;
+pub use fit::pin_projection::verify_stage_forward;
 
 use crate::compile::{
     compile_model_source, plan_for_model,

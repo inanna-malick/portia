@@ -240,6 +240,7 @@ mod tests {
                             role,
                             pack: "brake".into(),
                             spans: vec![CaptureBankSpan {
+                                requested_bank: CartridgeBank::Base,
                                 bank: CartridgeBank::Base,
                                 token_ids: vec![token],
                             }],

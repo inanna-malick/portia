@@ -530,6 +530,14 @@ impl StageEvidenceArchive {
         let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir)?;
         replay.verify(
             arm.executable_sha256.as_deref(),
+            &stage
+                .predecessor_groups
+                .iter()
+                .filter_map(|&g| match allocation.coalesced_groups[g].mount_policy {
+                    portia_core::MountPolicy::DynamicBank(b) => Some(b),
+                    portia_core::MountPolicy::PermanentStatic => None,
+                })
+                .collect(),
             stage,
             &registry,
             &plan.stages,

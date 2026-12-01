@@ -72,7 +72,7 @@ fn reopen(
     Ok(check)
 }
 
-pub(crate) fn verify_stage_forward(
+pub fn verify_stage_forward(
     source: &Path,
     manifest: Option<&Path>,
     native: Option<&Path>,
