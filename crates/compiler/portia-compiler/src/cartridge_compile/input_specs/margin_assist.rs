@@ -301,7 +301,7 @@ mod tests {
             .iter()
             .all(|audit| audit.executable_sha256 == executable_sha256));
         manifest.verify_compiled_circuit_integrity().unwrap();
-        let receipt = manifest.placement_profile.unwrap();
+        let receipt = manifest.placement_profile.as_ref().unwrap();
         let selected: Vec<_> = receipt
             .leaves
             .iter()
@@ -313,7 +313,7 @@ mod tests {
             serde_json::from_str(&manifest.to_json_compact().unwrap()).unwrap();
         assert_eq!(
             published["placement_profile"],
-            serde_json::to_value(&receipt).unwrap()
+            serde_json::to_value(receipt).unwrap()
         );
         doc["obligations"][0]["organ"]["profile"]["physical"]
             .as_object_mut()
