@@ -29,9 +29,51 @@ pub enum StanceVerdict {
     Fail,
 }
 
+/// The physically sampled cursor for each unassisted or scaffolded arm.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StanceCursor {
+    #[default]
+    TaskDecision,
+    ThinkingEntry { spans: Vec<crate::lowering::CaptureBankSpan> },
+}
+
+impl StanceCursor {
+    pub fn thinking_entry(spans: Vec<crate::lowering::CaptureBankSpan>) -> Result<Self> {
+        let cursor = Self::ThinkingEntry { spans };
+        cursor.validate()?;
+        Ok(cursor)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Self::ThinkingEntry { spans } = self {
+            use portia_core::CartridgeBank;
+            ensure!(spans.len() >= 2
+                && spans.last().is_some_and(|span| span.requested_bank == CartridgeBank::ThinkingStance)
+                && spans.iter().all(|span| span.bank == CartridgeBank::Base && !span.token_ids.is_empty())
+                && spans.windows(2).all(|w| w[0].requested_bank != w[1].requested_bank),
+                "SHW requires the actual stock prefix ending at the ThinkingStance opener");
+        }
+        Ok(())
+    }
+}
+
+pub struct StanceSample {
+    pub state: CapturedLayerState,
+    pub cursor: StanceCursor,
+}
+
+impl From<CapturedLayerState> for StanceSample {
+    fn from(state: CapturedLayerState) -> Self {
+        Self { state, cursor: StanceCursor::TaskDecision }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StanceTrial {
+    #[serde(default)]
+    pub cursor: StanceCursor,
     pub verdict: StanceVerdict,
     pub epistemic: EpistemicReading,
     pub prompt_sha256: String,
@@ -64,28 +106,28 @@ pub struct ContrastiveStanceCapture {
 impl StancePair {
     /// Fit worlds qualify on an unassisted failure and a scaffold-assisted pass.
     /// Every enrolled guard world runs both arms at the same site, irrespective of its baseline.
-    pub fn measure<E: EpistemicEvidence>(
+    pub fn measure<E: EpistemicEvidence, S: Into<StanceSample>>(
         domain: StanceDomain,
         world_id: String,
         split: SiblingObservationSplit,
         habit: CognitiveHabit,
         raw: &str,
         scaffold: &str,
-        mut observe: impl FnMut(&str) -> Result<(BoundaryGrade<E>, CapturedLayerState)>,
+        mut observe: impl FnMut(&str) -> Result<(BoundaryGrade<E>, S)>,
     ) -> Result<Option<(Self, CapturedLayerState, CapturedLayerState)>> {
         ensure!(
             !raw.trim().is_empty() && !scaffold.trim().is_empty(),
             "missing stance trial prompt or scaffold"
         );
         let clear = format!("{raw}\n{scaffold}");
-        let observe_trial = |prompt: &str, observed: BoundaryGrade<E>| -> Result<StanceTrial> {
+        let observe_trial = |prompt: &str, observed: BoundaryGrade<E>, cursor| -> Result<StanceTrial> {
             let (verdict, evidence) = match observed {
                 BoundaryGrade::Pass(e) => (StanceVerdict::Pass, e),
                 BoundaryGrade::Fail(e) => (StanceVerdict::Fail, e),
                 BoundaryGrade::Inapplicable => bail!("inapplicable stance trial"),
             };
             Ok(StanceTrial {
-                verdict,
+                cursor, verdict,
                 epistemic: evidence.epistemic_reading(),
                 prompt_sha256: format!("{:x}", Sha256::digest(prompt.as_bytes())),
             })
@@ -102,12 +144,14 @@ impl StancePair {
         {
             return Ok(None);
         }
+        let StanceSample { state: raw_row, cursor: raw_cursor } = raw_row.into();
+        let StanceSample { state: clear_row, cursor: clear_cursor } = clear_row.into();
         let pair = Self {
             domain,
             world_id,
             split,
-            raw: observe_trial(raw, raw_grade)?,
-            scaffolded: observe_trial(&clear, clear_grade)?,
+            raw: observe_trial(raw, raw_grade, raw_cursor)?,
+            scaffolded: observe_trial(&clear, clear_grade, clear_cursor)?,
         };
         pair.validate(habit)?;
         let d = raw_row.pre_mlp.len();
@@ -128,6 +172,14 @@ impl StancePair {
     }
 
     fn validate(&self, habit: CognitiveHabit) -> Result<()> {
+        self.raw.cursor.validate()?;
+        self.scaffolded.cursor.validate()?;
+        match (&self.raw.cursor, &self.scaffolded.cursor) {
+            (StanceCursor::TaskDecision, StanceCursor::TaskDecision) => {}
+            (StanceCursor::ThinkingEntry { spans: a }, StanceCursor::ThinkingEntry { spans: b }) =>
+                ensure!(a != b && a.last() == b.last(), "SHW arms must use distinct observed histories at the same native thinking opener"),
+            _ => bail!("SHW raw and scaffolded arms use different physical cursor kinds"),
+        }
         ensure!(
             !self.world_id.trim().is_empty(),
             "missing stance world identity"

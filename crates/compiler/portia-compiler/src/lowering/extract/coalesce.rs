@@ -289,14 +289,16 @@ pub(crate) fn compile_coalesced_group(
                 crate::solvers::mlp::headwind::verify_guard(evidence,wrong_minus_right,&mut audit, |x|Ok(crate::solvers::mlp::headwind::native_delta(native,edit,x)))?;
             }
             if let Some(brake) = brake {
-                // A conditional counter-brake uses a real spare pair above all statically allocated
-                // slots at this layer. Native projections consume zero widened slots.
-                slot_lo = all_wires
-                    .iter()
-                    .filter(|w| w.host_mlp_layer == group.host_mlp_layer)
-                    .map(|w| w.rel_slot_hi)
-                    .max()
-                    .unwrap_or(0);
+                // A banked brake already owns its switched pair. An in-place permanent
+                // projection may need a spare pair if its measured fit requires gating.
+                if group.rel_slot_lo == group.rel_slot_hi {
+                    slot_lo = all_wires
+                        .iter()
+                        .filter(|w| w.host_mlp_layer == group.host_mlp_layer)
+                        .map(|w| w.rel_slot_hi)
+                        .max()
+                        .unwrap_or(0);
+                }
                 if slot_lo + 2 > geom.widened_slot_capacity {
                     return Err(V2CompilerError::SlotCapacityExhausted {
                         layer: group.host_mlp_layer,

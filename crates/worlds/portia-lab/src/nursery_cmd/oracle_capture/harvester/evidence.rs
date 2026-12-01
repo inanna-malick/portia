@@ -252,6 +252,9 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     model_agrees: Option<bool>,
     generated_plan_line: String,
     pub(in crate::nursery_cmd::oracle_capture) post_think: Option<CalibrationThinkingTrace>,
+    /// Only an actual local replay supplies SHW activations; ordinary capture JSON carries the token tape.
+    #[serde(skip)]
+    pub(in crate::nursery_cmd::oracle_capture) thinking_entry_layers: portia_core::LayerMap<portia_core::CapturedLayerState>,
 }
 
 /// Identifies exactly one warranted router action on a fixed physical task and lineage.
@@ -475,6 +478,7 @@ impl DecisionEvidence {
             raw_top_token_ids: top,
             observed_choice, model_mode, expected_mode: rule.expected_mode::<Mode>(),
             generated_plan_line: std::mem::take(&mut capture.generated_plan_line),
+            thinking_entry_layers: std::mem::take(&mut capture.thinking_entry_layers),
             post_think: capture.post_think.take(),
         });
         if let Some(nominated) = &trajectory.fork {
@@ -784,7 +788,7 @@ mod router_ranking_tests {
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
             fk_child_present: None, raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
             epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
-            generated_plan_line: String::new(), post_think: None,
+            generated_plan_line: String::new(), thinking_entry_layers: Default::default(), post_think: None,
         }
     }
 

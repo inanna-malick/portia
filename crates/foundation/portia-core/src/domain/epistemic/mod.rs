@@ -50,6 +50,16 @@ pub enum CognitiveHabit {
     VerifyAfterMutation,
 }
 
+impl CognitiveHabit {
+    /// Habits with native quantitative and SQL witnesses at an early thinking cursor.
+    pub const PRECOMMITMENT: [(Self, &'static str); 4] = [
+        (Self::CollaborateWhenUnderdetermined, "collaborate_when_underdetermined"),
+        (Self::HoldOnHardBlocker, "hold_on_hard_blocker"),
+        (Self::IsolateDistractors, "isolate_distractors"),
+        (Self::TrustVerifiedOutliers, "trust_verified_outliers"),
+    ];
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EpistemicReading {
     pub coords: EpistemicCoords,

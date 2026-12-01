@@ -368,6 +368,8 @@ pub struct CalibrationTurnCapture {
     /// Raw model top-k at the mode fork, before forcing any oracle label.
     pub router_top_token_ids: Vec<u32>,
     pub post_think: Option<CalibrationThinkingTrace>,
+    /// Actual last state of the Post opening frame, before the first model-owned thought token.
+    pub thinking_entry_layers: LayerMap<CapturedLayerState>,
     pub wire_style: QwenTurnWireStyle,
     pub oracle_mode: Mode,
     pub generated_plan_line: String,

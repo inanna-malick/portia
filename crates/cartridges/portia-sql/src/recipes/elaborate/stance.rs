@@ -221,18 +221,18 @@ impl SqlStanceRecipe {
         let Some(_close) = self.thinking_close else {
             return Ok(None);
         };
-        let brake = Circuit::wire(
+        let brake = |id, name| Circuit::wire(
             WireLeaf::new(
-                locus(THINKING).into(),
+                locus(id).into(),
                 Organ::DampHeadwind {
                     layer: self.brake_layer,
-                    passed_twin: locus(THINKING + 1),
+                    passed_twin: locus(id + 1),
                     wrong_minus_right: Vec::new(),
                     max_channels: 8,
                     epsilon_bg: 0.02,
                 },
             )
-            .with_name("release_runaway_thought"),
+            .with_name(name),
         );
         let reader = self.reader(THINKING + 2, "recognize_completed_thought");
         use portia_compiler::cartridge_compile::input_specs::margin_assist::{
@@ -249,15 +249,26 @@ impl SqlStanceRecipe {
             locus(THINKING + 3),
             "emit_think_close",
         )?;
-        Ok(Some(
-            Circuit::stance("thinking_exit")
-                .release(brake)
-                .read(reader)
-                .handoff(handoff)?
-                .mounted_on(HostSpan::new(MountPolicy::DynamicBank(
-                    CartridgeBank::ThinkingStance,
-                ))),
-        ))
+        let exit = Circuit::stance("thinking_exit")
+            .release(brake(THINKING, "release_runaway_thought"))
+            .read(reader)
+            .handoff(handoff)?;
+        let mut entry = vec![
+            brake(THINKING + 10, "cold_uninspected_headwind"),
+            brake(THINKING + 12, "warm_prior_thought_headwind"),
+        ];
+        // A whitening fragment is tied to a particular layer. Author the first
+        // shared fit at the same checkpoint pivot as the quantitative recorder.
+        let pivot = LayerIndex::new(*self.motor.band.steps().end());
+        for (i, (_, name)) in portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT.iter().enumerate() {
+            entry.push(locus(THINKING + 20 + i as u64).drives(Organ::ResidualRotation {
+                layer: pivot, target_dir: Vec::new(), angle: ChordalAngleRad::new(SQL_ORIENT_MICROTURN_RAD),
+            }).named(*name));
+        }
+        let precommitment = Circuit::all(entry).scoped("thinking_entry");
+        Ok(Some((precommitment & exit).mounted_on(HostSpan::new(
+            MountPolicy::DynamicBank(CartridgeBank::ThinkingStance),
+        ))))
     }
 
     pub(super) fn memory(&self) -> Option<Circuit> {

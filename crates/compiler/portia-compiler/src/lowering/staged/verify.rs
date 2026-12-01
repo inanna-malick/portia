@@ -108,14 +108,14 @@ pub(super) fn project_registered_groups<'a>(
                 }
                 projection.pin_intents.push(pin.clone());
             }
-            Organ::DampHeadwind { .. } => {
+            Organ::DampHeadwind { .. } if g.mount_policy == MountPolicy::PermanentStatic => {
                 let native = manifest
                     .native_slot_replacements
                     .iter()
                     .filter(|s| s.layer_index == g.host_mlp_layer)
                     .collect::<Vec<_>>();
                 match native.as_slice() {
-                    [edit] if g.mount_policy == MountPolicy::PermanentStatic => {
+                    [edit] => {
                         projection.native_slot_replacements.push((*edit).clone())
                     }
                     [] if lo == hi => {
