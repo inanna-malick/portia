@@ -255,6 +255,16 @@ fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
         assert_eq!(fs::read(&tokenizer).unwrap(), original);
         assert_eq!(fs::read(out).unwrap(), original);
     }
+    let decoder = dir.path().join("tokenizer_config.json");
+    assert!(run_compile(&decoder, &flags).is_err());
+    assert!(!decoder.exists());
+    fs::write(&decoder, "{}").unwrap();
+    let alias = dir.path().join("decoder-alias.json");
+    fs::hard_link(&decoder, &alias).unwrap();
+    for out in [&decoder, &alias] {
+        assert!(run_compile(out, &flags).is_err());
+        assert_eq!(fs::read(out).unwrap(), b"{}");
+    }
 }
 
 #[test]
