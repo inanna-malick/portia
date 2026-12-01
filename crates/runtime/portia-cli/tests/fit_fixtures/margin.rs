@@ -128,7 +128,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
      -> Result<(CaptureRegistry, StageReplay)> {
         let work = root.join(name);
         fs::create_dir(&work)?;
-        let source = SubstrateMount::from_installed(&substrate)?;
+        let source = SubstrateMount::read(&installed)?;
         let mount = StageMount::from_projection(&allocation, groups, manifest, |_| {
             Err(portia_compiler::V2CompilerError::WireIntegrity("margin fixture requested a native installation".into()))
         })?;

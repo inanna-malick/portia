@@ -433,7 +433,7 @@ impl RelationalProbe {
             plan_sha256: String,
             checkpoint_config_sha256: String,
             allocation_sha256: String,
-            installed_substrate_sha256: super::SubstrateMount,
+            installed_substrate_sha256: super::mount::StageSha256,
             stage_index: usize,
             pass: super::StagePass,
             mount: super::StageMount<crate::wire::WireCartridgeManifestJson>,
@@ -455,7 +455,7 @@ impl RelationalProbe {
                 && req.inputs == self.inputs
                 && req.mount.executable_sha256() == receipt.executable_sha256.as_deref()
                 && req.mount.has_groups(&self.predecessors)
-                && req.installed_substrate_sha256.sha256() == source_sha
+                && req.installed_substrate_sha256.as_str() == source_sha
                 && request_dir
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -466,7 +466,7 @@ impl RelationalProbe {
             rsp.schema_version == "portia-stage-forward-result-v2"
                 && rsp.request_sha256 == receipt.request_sha256
                 && rsp.histories == receipt.histories
-                && req.mount.observed(&req.installed_substrate_sha256, &rsp.mount)
+                && req.mount.observed(req.installed_substrate_sha256.as_str(), &rsp.mount)
                 && rsp.sidecar.sha256 == binding.raw_safetensors_sha256
                 && rsp.sidecar.path.as_path()
                     == Path::new(path.file_name().context("no joined tensor name")?),

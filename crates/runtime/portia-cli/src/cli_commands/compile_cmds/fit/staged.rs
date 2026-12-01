@@ -289,9 +289,7 @@ pub(super) fn run(
         .as_deref()
         .context("online physical capture requires --installed-checkpoint")?;
     let installed = installed.canonicalize()?;
-    let substrate = SubstrateMount::from_installed(
-        &portia_compiler::wire::deployment::InstalledSubstrate::read(&installed)?,
-    )?;
+    let substrate = SubstrateMount::read(&installed)?;
     ensure!(
         layout
             .evidence

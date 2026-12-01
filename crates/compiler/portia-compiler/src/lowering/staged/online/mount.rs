@@ -19,23 +19,36 @@ impl TryFrom<String> for StageSha256 {
     }
 }
 
-/// Resident source checkpoint, authenticated before entering the physical traversal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SubstrateMount {
-    digest: StageSha256,
+impl StageSha256 {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
+/// The issuer retains the complete authenticated descriptor, including physically installed
+/// recurrent ports and their phase roles. The worker independently reopens it by digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubstrateMount(InstalledSubstrate);
+
 impl SubstrateMount {
-    pub fn from_installed(installed: &InstalledSubstrate) -> Result<Self, V2CompilerError> {
+    pub fn read(dir: &std::path::Path) -> Result<Self, V2CompilerError> {
+        let installed = InstalledSubstrate::read(dir)?;
         installed.validate()?;
-        Ok(Self {
-            digest: installed.sha256.clone().try_into()?,
-        })
+        Ok(Self(installed))
+    }
+
+    pub fn installed(&self) -> &InstalledSubstrate {
+        &self.0
     }
 
     pub fn sha256(&self) -> &str {
-        &self.digest.0
+        &self.0.sha256
+    }
+}
+
+impl Serialize for SubstrateMount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.sha256())
     }
 }
 
@@ -112,7 +125,7 @@ enum OverlayRealization {
     Runtime {},
     InstalledNative {
         path: PathBuf,
-        installed_substrate_sha256: SubstrateMount,
+        installed_substrate_sha256: StageSha256,
     },
 }
 
@@ -159,7 +172,7 @@ impl<'a> StageMount<&'a WireCartridgeManifestJson> {
             let installed = InstalledSubstrate::read(&path)?;
             OverlayRealization::InstalledNative {
                 path,
-                installed_substrate_sha256: SubstrateMount::from_installed(&installed)?,
+                installed_substrate_sha256: installed.sha256.try_into()?,
             }
         };
         Ok(Self::Overlay(OverlayMount {
@@ -209,14 +222,14 @@ impl<M: Borrow<WireCartridgeManifestJson>> StageMount<M> {
         }
         Ok(())
     }
-    pub(super) fn observed(&self, substrate: &SubstrateMount, actual: &ObservedMount) -> bool {
+    pub(super) fn observed(&self, substrate: &str, actual: &ObservedMount) -> bool {
         match (self, actual) {
             (
                 Self::Substrate {},
                 ObservedMount::Substrate {
                     installed_substrate_sha256,
                 },
-            ) => substrate == installed_substrate_sha256,
+            ) => substrate == installed_substrate_sha256.as_str(),
             (
                 Self::Overlay(o),
                 ObservedMount::Overlay {
@@ -230,11 +243,11 @@ impl<M: Borrow<WireCartridgeManifestJson>> StageMount<M> {
                     OverlayRealization::InstalledNative {
                         installed_substrate_sha256,
                         ..
-                    } => installed_substrate_sha256,
+                    } => installed_substrate_sha256.as_str(),
                 };
                 &o.groups == groups
                     && &o.executable_sha256 == executable_sha256
-                    && installed == installed_substrate_sha256
+                    && installed == installed_substrate_sha256.as_str()
             }
             _ => false,
         }
@@ -263,12 +276,12 @@ fn allocated_digest(
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObservedMount {
     Substrate {
-        installed_substrate_sha256: SubstrateMount,
+        installed_substrate_sha256: StageSha256,
     },
     Overlay {
         groups: NonEmptyStageGroups,
         executable_sha256: StageSha256,
-        installed_substrate_sha256: SubstrateMount,
+        installed_substrate_sha256: StageSha256,
     },
 }
 
@@ -284,9 +297,7 @@ mod tests {
     #[test]
     fn mounted_response_requires_the_observed_checkpoint_executable_and_exact_groups(
     ) -> anyhow::Result<()> {
-        let source = SubstrateMount {
-            digest: "8".repeat(64).try_into()?,
-        };
+        let source = "8".repeat(64);
         let stage = Locus::new().drives(Organ::MarginAssist {
             layer: LayerIndex::new(1),
             angle: ChordalAngleRad::new(4f64.to_radians()),
