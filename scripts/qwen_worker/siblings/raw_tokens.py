@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from worker_common.sampling import QwenSamplingVocabulary
 from worker_common.banks import (
     _normalize_kv_slot_id,
     classify_qwen_stop_token,
@@ -31,6 +32,10 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
     """Unframed raw BPE token generation (`0` `<think>\\n[MODE:` SQL framing, `0` `.lark` mask)
     supporting either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`,
     with optional `Row A2` `BranchlessBankMuxWireSpec` (`register_mux`) and/or `TorchTensorVm` (`tensor_vm_bundle_dir`)."""
+    phase = req.get("phase")
+    if phase not in (None, "ThinkingBody"):
+        raise ValueError(f"Unsupported raw Qwen relay phase {phase!r}")
+    vocabulary = QwenSamplingVocabulary.from_tokenizer(engine.tokenizer)
     raw_slot = req.get("slot_id")
     if raw_slot is None or not str(raw_slot).strip():
         raw_slot = req.get("kv_slot")
@@ -202,6 +207,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                         vm_ever_active = True
                 nxt_tid = _sample_with_generator(
                     step_logits,
+                    vocabulary=vocabulary,
+                    phase=phase,
                     temperature=temperature,
                     top_p=top_p,
                     min_p=min_p,
@@ -314,6 +321,8 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
                     vm_ever_active = True
             nxt_tid = _sample_with_generator(
                 step_logits,
+                vocabulary=vocabulary,
+                phase=phase,
                 temperature=temperature,
                 top_p=top_p,
                 min_p=min_p,

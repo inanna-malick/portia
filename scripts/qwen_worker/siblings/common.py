@@ -13,7 +13,7 @@ from worker_common.banks import (
     LayerHookPoint,
     _clone_past_key_values,
 )
-from worker_common.sampling import sample_next_token
+from worker_common.sampling import QwenSamplingVocabulary, sample_next_token
 
 MAX_QWEN_DEFLATED_SIBLINGS: int = 8
 MAX_QWEN_STEM_TOKENS: int = 256
@@ -86,14 +86,21 @@ def _resolve_stop_ids(
 def _sample_with_generator(
     logits_1d: torch.Tensor,
     *,
+    vocabulary: QwenSamplingVocabulary,
+    phase: str | None = None,
     temperature: float | None,
     top_p: float | None,
     min_p: float | None,
     generator: torch.Generator,
 ) -> int:
+    logits_1d = vocabulary.mask_logits(logits_1d, phase)
     temp = 0.0 if temperature is None else float(temperature)
     if temp <= 1e-8:
-        return int(torch.argmax(logits_1d.detach()).item())
+        peak, index = logits_1d.detach().max(dim=-1)
+        tid = int(index.masked_fill(~torch.isfinite(peak), -1).item())
+        if tid < 0:
+            raise RuntimeError("no finite legal Qwen token")
+        return tid
     vec = logits_1d.detach().to(device="cpu", dtype=torch.float32)
     scaled = vec / temp
     if min_p is not None and float(min_p) > 0.0:
@@ -113,7 +120,7 @@ def _sample_with_generator(
         return int(sorted_indices[pick].item())
     probs = torch.softmax(scaled, dim=-1)
     if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
-        return sample_next_token(vec, temperature=0.0)
+        return sample_next_token(vec, temperature=0.0, empty_error="no finite legal Qwen token")
     return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
 
 

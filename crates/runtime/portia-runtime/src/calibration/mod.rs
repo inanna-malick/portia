@@ -487,6 +487,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             let max_plan_tokens = max_plan_tokens.max(1);
             let active_slot = worker.active_kv_slot_id().to_string();
             let raw_req = GenerateRawTokensRequest {
+                phase: Some(RelayPhase::ThinkingBody),
                 slot_id: None,
                 prompt_token_ids: Vec::new(),
                 prefix_slot_id: Some(active_slot),

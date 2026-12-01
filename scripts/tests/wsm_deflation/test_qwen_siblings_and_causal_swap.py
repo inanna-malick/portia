@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,12 @@ from worker_common.banks import widen_qwen_mlp_projections  # noqa: E402
 
 
 class _TinyTok:
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def __len__(self) -> int:
+        return self.width
+
     eos_token_id = 31
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -40,7 +47,7 @@ def _build_engine(model: torch.nn.Module, family: str, widen: int = 2) -> LiveQw
     eng.requested_model = family
     eng.resolved_model = family
     eng.checkpoint_revision = None
-    eng.tokenizer = _TinyTok()
+    eng.tokenizer = _TinyTok(model.config.vocab_size)
     eng.model = model
     eng.d_model = int(model.config.hidden_size)
     eng.device = torch.device("cpu")
@@ -81,6 +88,38 @@ def _build_engine(model: torch.nn.Module, family: str, widen: int = 2) -> LiveQw
 
 
 class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
+    def test_padding_and_thinking_controls_cannot_win_worker_decodes(self) -> None:
+        cfg = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=16, head_dim=8,
+                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)
+        model = Qwen3ForCausalLM(cfg).eval()
+        eng = _build_engine(model, "Qwen/Qwen3-0.6B", widen=0)
+        eng.tokenizer.width = 24
+        eng.tokenizer.backend_tokenizer = SimpleNamespace(
+            get_vocab_size=lambda with_added_tokens: 20, token_to_id=lambda text: 21 if text == "</think>" else None,
+        )
+        # Identical hostile head on every forward. 31 is padding, 23 is a reserved
+        # control, 21 is the sole admissible added thinking token, and 7 is plain.
+        def hostile_head(_module, _args, output):
+            logits = torch.full_like(output, -torch.inf)
+            logits[..., 7], logits[..., 21], logits[..., 23], logits[..., 31] = 0., 100., 200., 300.
+            return logits
+
+        with model.lm_head.register_forward_hook(hostile_head):
+            for temperature in (0., 0.5):
+                common = dict(max_new_tokens=1, temperature=temperature, stop_token_ids=[], seed=7)
+                raw = dict(common, op="generate_raw_tokens", prompt_token_ids=[2])
+                batch = dict(common, op="generate_raw_tokens_batch", prompts_token_ids=[[2], [2, 3]])
+                self.assertEqual(handle_worker_request(eng, raw)["emitted_token_ids"], [23])
+                self.assertEqual(handle_worker_request(eng, dict(raw, phase="ThinkingBody"))["emitted_token_ids"], [21])
+                self.assertEqual([row["emitted_token_ids"] for row in handle_worker_request(eng, batch)["items"]],
+                                 [[23], [23]])
+                handle_worker_request(eng, dict(op="prefill", bank="Base", token_batches=[[2]], reset_kv=True))
+                proposal = dict(op="sample_token", bank="Base", phase="ThinkingBody", temperature=temperature)
+                self.assertEqual(handle_worker_request(eng, proposal)["token_id"], 21)
+                self.assertEqual(handle_worker_request(eng, dict(proposal, allowed_token_ids=[7, 23, 31]))["token_id"], 7)
+                with self.assertRaisesRegex(RuntimeError, "no finite legal token"):
+                    handle_worker_request(eng, dict(proposal, allowed_token_ids=[23, 31]))
+
     def test_pure_gqa_batched_matches_serial_and_emits_canonical_rust_wire(self) -> None:
         torch.manual_seed(101)
         cfg = Qwen3Config(
@@ -95,6 +134,12 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
         model = Qwen3ForCausalLM(cfg).eval()
         eng = _build_engine(model, "Qwen/Qwen3-0.6B", widen=0)
         eng.load_dtype = torch.float32
+        eng.tokenizer.width = cfg.vocab_size - 1
+
+        def force_padding(_module, _args, output):
+            result = output.clone()
+            result[..., -1] = 1000.
+            return result
 
         # Half-open `[stem_lo, stem_hi)` must reject `stem_lo == stem_hi`:
         with self.assertRaises(ValueError):
@@ -110,7 +155,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 },
             )
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, model.lm_head.register_forward_hook(force_padding):
             basis_out = Path(td) / "out_basis.safetensors"
             sidecar_out = Path(td) / "out_sidecar.safetensors"
             base_req = {
@@ -156,6 +201,9 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             )
             for lb, ls in zip(resp_batched["qwen_siblings"], resp_serial["qwen_siblings"], strict=True):
                 self.assertEqual(lb["emitted_token_ids"], ls["emitted_token_ids"])
+                for lane in (lb, ls):
+                    self.assertNotIn(63, lane["emitted_token_ids"])
+                    self.assertNotEqual(lane.get("raw_stop_token_id"), 63)
 
             self.assertTrue(basis_out.is_file())
             self.assertTrue(sidecar_out.is_file())
@@ -210,7 +258,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
             )
             self.assertEqual(resp_sham["status"], "generated_deflated_siblings")
             self.assertEqual(len(resp_sham["qwen_siblings"]), 3)
-            self.assertEqual(_count_recursive_hooks(eng.model), 0)
+        self.assertEqual(_count_recursive_hooks(eng.model), 0)
 
     def test_hybrid_qwen35_siblings_and_raw_tokens_prefix_slot_seed_zero_and_empty_stops(self) -> None:
         torch.manual_seed(202)

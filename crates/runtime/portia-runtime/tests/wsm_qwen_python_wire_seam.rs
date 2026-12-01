@@ -778,6 +778,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
     //     ChatML stops (`151645`); decodes all `max_new_tokens` and reports `LengthCapCensored`.
     let empty_stops_reply = worker
         .generate_raw_tokens(GenerateRawTokensRequest {
+            phase: None,
             slot_id: Some("t2_raw_empty_stops".to_string()),
             prompt_token_ids: vec![50],
             prefix_slot_id: None,
@@ -812,6 +813,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
     ] {
         let rep = worker
             .generate_raw_tokens(GenerateRawTokensRequest {
+                phase: None,
                 slot_id: Some(format!("t2_raw_stop_{prompt_tok}")),
                 prompt_token_ids: vec![prompt_tok],
                 prefix_slot_id: None,
@@ -849,6 +851,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
 
     let from_prefix = worker
         .generate_raw_tokens(GenerateRawTokensRequest {
+            phase: None,
             slot_id: Some("t2_from_prefix_60".to_string()),
             prompt_token_ids: Vec::new(),
             prefix_slot_id: Some("t2_prefix_60".to_string()),
@@ -867,6 +870,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
 
     let full_prompt_ref = worker
         .generate_raw_tokens(GenerateRawTokensRequest {
+            phase: None,
             slot_id: Some("t2_full_ref_60_70".to_string()),
             prompt_token_ids: vec![60, 70],
             prefix_slot_id: None,
@@ -1280,6 +1284,7 @@ fn test_4_live_failed_clone_kv_slot_preserves_prepopulated_dst_atomically() {
 
     let baseline = dst_handle
         .generate_raw_tokens(GenerateRawTokensRequest {
+            phase: None,
             slot_id: Some("t4_probe_before_failed_clone".to_string()),
             prompt_token_ids: Vec::new(),
             prefix_slot_id: Some(dst_slot.to_string()),
@@ -1336,6 +1341,7 @@ fn test_4_live_failed_clone_kv_slot_preserves_prepopulated_dst_atomically() {
     // 4. Verify `dst_slot` remains 100% intact and usable (`[60] + [70] -> 160`, NOT wiped `170`!).
     let after_failed_clone = dst_handle
         .generate_raw_tokens(GenerateRawTokensRequest {
+            phase: None,
             slot_id: Some("t4_probe_after_failed_clone".to_string()),
             prompt_token_ids: Vec::new(),
             prefix_slot_id: Some(dst_slot.to_string()),

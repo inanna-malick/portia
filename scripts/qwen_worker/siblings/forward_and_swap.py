@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.deflation import run_bidirectional_donor_swap_verification
 
+from worker_common.sampling import QwenSamplingVocabulary
 from .common import _resolve_stop_ids
 
 
@@ -293,6 +294,7 @@ def verify_causal_fork_swap_qwen(engine: Any, req: dict[str, Any]) -> dict[str, 
     engine._mount_bank(bank)
     return run_bidirectional_donor_swap_verification(
         engine.model,
+        vocabulary=QwenSamplingVocabulary.from_tokenizer(engine.tokenizer),
         layer_idx=int(req["layer_idx"]),
         prefix_a_ids=req["prefix_a_ids"],
         prefix_b_ids=req["prefix_b_ids"],

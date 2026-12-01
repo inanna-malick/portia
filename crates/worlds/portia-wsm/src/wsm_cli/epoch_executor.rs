@@ -272,6 +272,7 @@ impl LiveQwenEpochExecutor {
                 copy,
                 WorkerRequest::GenerateRawTokens {
                     request: GenerateRawTokensRequest {
+                        phase: None,
                         slot_id: Some("default".to_owned()),
                         prompt_token_ids,
                         prefix_slot_id: None,
@@ -320,6 +321,7 @@ impl LiveQwenEpochExecutor {
                 prefilled_ids,
                 WorkerRequest::GenerateRawTokens {
                     request: GenerateRawTokensRequest {
+                        phase: None,
                         slot_id: Some("default".to_owned()),
                         prompt_token_ids: Vec::new(),
                         prefix_slot_id: Some("default".to_owned()),

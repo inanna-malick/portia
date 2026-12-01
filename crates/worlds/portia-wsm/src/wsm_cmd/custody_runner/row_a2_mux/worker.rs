@@ -85,6 +85,7 @@ fn generate_single_prepared_prompt_on_worker(
     let req = if let Some(ref prompt_token_ids) = prompt.cpu_token_ids {
         WorkerRequest::GenerateRawTokens {
             request: GenerateRawTokensRequest {
+                phase: None,
                 slot_id: Some("default".to_owned()),
                 prompt_token_ids: prompt_token_ids.clone(),
                 prefix_slot_id: None,
@@ -122,6 +123,7 @@ fn generate_single_prepared_prompt_on_worker(
         }
         WorkerRequest::GenerateRawTokens {
             request: GenerateRawTokensRequest {
+                phase: None,
                 slot_id: Some("default".to_owned()),
                 prompt_token_ids: Vec::new(),
                 prefix_slot_id: Some("default".to_owned()),

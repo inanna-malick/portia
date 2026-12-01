@@ -29,6 +29,12 @@ from worker_common.deflation import save_deflation_safetensors_with_metadata  # 
 
 
 class _TinyTok:
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def __len__(self) -> int:
+        return self.width
+
     eos_token_id = 31
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -52,7 +58,7 @@ def _build_engine(
     eng.requested_model = family
     eng.resolved_model = family
     eng.checkpoint_revision = None
-    eng.tokenizer = _TinyTok()
+    eng.tokenizer = _TinyTok(model.config.vocab_size)
     eng.model = model
     eng.d_model = int(model.config.hidden_size)
     eng.device = torch.device("cpu")
