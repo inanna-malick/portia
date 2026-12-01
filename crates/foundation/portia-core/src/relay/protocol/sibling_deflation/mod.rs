@@ -549,6 +549,13 @@ impl QwenDeflatedSiblingsReply {
                 "sibling lane_index must identify its physical output lane".into(),
             ));
         }
+        if self.qwen_siblings.iter().enumerate().any(|(i, lane)| {
+            lane.is_unperturbed_reference != (req.include_unperturbed_reference && i == 0)
+        }) {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "sibling reference marker must match the requested unperturbed lane".into(),
+            ));
+        }
         if self.pairwise_cursors.is_empty() {
             return Ok(());
         }

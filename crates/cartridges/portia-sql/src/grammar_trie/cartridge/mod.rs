@@ -2,7 +2,7 @@
 
 mod automaton;
 mod evidence;
-pub use evidence::{SqlDecisionEvidence, VerifiedSqlOutlier};
+pub use evidence::{SqlDecisionEvidence, SqlOutlierReceipt, VerifiedSqlOutlier};
 mod span_grammar;
 
 pub use automaton::{
