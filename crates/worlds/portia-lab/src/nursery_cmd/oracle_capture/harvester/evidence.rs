@@ -14,7 +14,6 @@ use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWi
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -458,7 +457,7 @@ fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &Ob
 
 pub(in crate::nursery_cmd) fn verify_pairs(
     candidates: &BTreeMap<String, Vec<ObservationArm>>,
-    tokenizer_path: &Path,
+    tokenizer: &TokenizerHarness,
 ) -> anyhow::Result<VerifiedPairs> {
     let mut pairs = VerifiedPairs {
         family_coverage: ObservationForkFamily::ALL.into_iter().map(|kind| (kind, Default::default())).collect(),
@@ -467,7 +466,6 @@ pub(in crate::nursery_cmd) fn verify_pairs(
     if candidates.is_empty() {
         return Ok(pairs);
     }
-    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(tokenizer_path)?;
     for (family, candidates) in candidates {
         let mut arms: Vec<_> = candidates.iter().collect();
         arms.sort_by(|left, right| left.trajectory_id.cmp(&right.trajectory_id));
@@ -495,13 +493,13 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 {
                     Err(isobar_bridge::ForkRejection::NonSingleAxis)
                 } else if [*left, *right].into_iter().any(|arm| !isobar_bridge::verify_next_sql_payload(
-                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
+                    tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
                     Err(isobar_bridge::ForkRejection::InvalidWarrantedSqlPayload)
-                } else if !left.warranted || !right.warranted || !valid_family_warrants(kind, left, right, &tokenizer) {
+                } else if !left.warranted || !right.warranted || !valid_family_warrants(kind, left, right, tokenizer) {
                     Err(isobar_bridge::ForkRejection::UnsupportedTeacher)
                 } else {
                     isobar_bridge::verify_observation_fork(
-                        &tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),
+                        tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),
                         [left.warrant, right.warrant],
                     )
                 };

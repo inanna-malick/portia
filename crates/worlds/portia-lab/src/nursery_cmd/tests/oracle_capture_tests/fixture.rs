@@ -239,7 +239,7 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
         }
     }
 
-    let cmd = write_worker_command(dir, route_map, payloads, None);
+    let cmd = write_worker_command(dir, route_map, payloads, None, &checkpoint.join("tokenizer.json"));
     let status = std::process::Command::new("python3")
         .arg(dir.join("procedural_oracle_mock_worker.py")).arg(dir.join("procedural_route_map.json"))
         .arg(checkpoint.join("tokenizer.json")).status().unwrap();
@@ -250,7 +250,12 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
 pub(super) fn write_checkpoint_tokenized_worker(dir: &Path, tokenizer: &Path, vocab_size: usize) -> String {
     write_oracle_checkpoint(dir, vocab_size);
     std::fs::copy(tokenizer, dir.join("tokenizer.json")).unwrap();
-    write_worker_command(dir, BTreeMap::new(), Default::default(), Some(tokenizer))
+    if let Some(config) = tokenizer.parent().map(|p| p.join("tokenizer_config.json")).filter(|p| p.is_file()) {
+        std::fs::copy(config, dir.join("tokenizer_config.json")).unwrap();
+    }
+    let exported = dir.join("fixture-worker-tokenizer.json");
+    std::fs::write(&exported, safetensors_surgeon::read_checkpoint_tokenizer(tokenizer).unwrap()).unwrap();
+    write_worker_command(dir, BTreeMap::new(), Default::default(), Some(&exported), &exported)
 }
 
 fn write_worker_command(
@@ -258,12 +263,13 @@ fn write_worker_command(
     route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)>,
     payloads: std::collections::BTreeSet<(&str, String)>,
     tokenizer: Option<&Path>,
+    artifact: &Path,
 ) -> String {
     let map_path = dir.join("procedural_route_map.json");
     let py_path = dir.join("procedural_oracle_mock_worker.py");
     let header_pieces: BTreeMap<_, _> = Mode::ALL.into_iter()
         .flat_map(portia_runtime::canonical_mode_header_tokens_with_pieces).collect();
-    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer)).unwrap()).unwrap();
+    std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer, artifact)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
     format!("python3 {:?} {:?}", py_path, map_path)
 }
@@ -271,7 +277,7 @@ fn write_worker_command(
 const PROCEDURAL_MOCK_WORKER_PY: &str = r####"import codecs, hashlib, json, sys
 from pathlib import Path
 
-ROUTE_MAP, payloads, header_pieces, tokenizer_path = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+ROUTE_MAP, payloads, header_pieces, tokenizer_path, artifact = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 pieces = {int(tid): piece.encode() for tid, piece in header_pieces.items()}
 pieces.update({198: b"\n", 201: b" Extra sentence.", 220: b"UPDATE", 221: b"INSERT", 222: b"DELETE"})
 byte_base = 37000
@@ -388,12 +394,26 @@ def norm_slot(raw):
     s = "" if raw is None else str(raw).strip()
     return s if s else "default"
 
+exported = Path(artifact).read_bytes()
+exported_sha = hashlib.sha256(exported).hexdigest()
 for raw_line in sys.stdin:
     line = raw_line.strip()
     if not line:
         continue
     req = json.loads(line)
     op = req.get("op")
+    if op == "runtime_metadata":
+        banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
+            f"{bank}:{mode.title()}" for bank in ("ModePlan", "ModePayload") for mode in MODES]
+        resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
+                "provenance": {"effective_tokenizer_sha256": exported_sha}}
+        print(json.dumps(resp), flush=True)
+        continue
+    if op == "effective_tokenizer_chunk":
+        offset = req["offset"]
+        print(json.dumps({"status": "effective_tokenizer_chunk", "total_bytes": len(exported),
+                          "hex": exported[offset:offset + 512 * 1024].hex()}), flush=True)
+        continue
     if op == "clone_kv_slot":
         src_id = norm_slot(req.get("src_kv_slot"))
         dst_id = norm_slot(req.get("dst_kv_slot"))

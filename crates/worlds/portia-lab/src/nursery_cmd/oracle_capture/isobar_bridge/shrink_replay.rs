@@ -10,7 +10,6 @@ use super::super::{
 use super::physical_size::{measure_reduction, AxisRestorations, SqliteSize};
 use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
 use anyhow::{ensure, Context, Result};
-use lark_bpe_proptest::TokenizerHarness;
 use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
     tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ScenarioBranchNode,
@@ -300,8 +299,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
     if pairs.records.is_empty() {
         return Ok(());
     }
-    let tokenizer =
-        TokenizerHarness::from_hf_tokenizer_json(&setup.checkpoint_dir.join("tokenizer.json"))?;
+    let tokenizer = &setup.tokenizer.harness;
     let mut driver = ReplayWorker {
         worker,
         setup,
@@ -363,10 +361,10 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             replay,
             |[a, b]| {
                 if ![a, b].into_iter().all(|arm| super::verify_next_sql_payload(
-                    &tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
+                    tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref(),
                 )) { return None; }
                 verify_observation_fork(
-                    &tokenizer,
+                    tokenizer,
                     &a.history_spans,
                     &b.history_spans,
                     a.history_spans.len().checked_sub(1)?,

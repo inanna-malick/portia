@@ -52,7 +52,7 @@ pub(super) fn assemble_oracle_obligations(
     base_intermediate_size: usize,
     widened_slots: usize,
     tier: ModelScaleTier,
-    tokenizer_path: &std::path::Path,
+    tokenizer: &TokenizerHarness,
 ) -> Result<AssembledOracleObligations> {
     anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
     let targets = tier.harvest_targets();
@@ -223,7 +223,7 @@ pub(super) fn assemble_oracle_obligations(
         &mut distinct_payload_positives,
         &mut obligations,
         tier,
-        tokenizer_path,
+        tokenizer,
     )?;
 
     Ok(AssembledOracleObligations {
@@ -300,7 +300,7 @@ fn append_mode_plan_obligations(
     distinct_payload_positives: &mut usize,
     obligations: &mut Vec<PipeSlotObligationSpec>,
     tier: ModelScaleTier,
-    tokenizer_path: &std::path::Path,
+    tokenizer: &TokenizerHarness,
 ) -> Result<()> {
     let mut next_plan_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
 
@@ -325,8 +325,7 @@ fn append_mode_plan_obligations(
         if *slot_off + 2 > widened_slots {
             bail!("ModePlan(Probe) post-catalog obligation exceeds widened slot capacity");
         }
-        let tokenizer = TokenizerHarness::from_hf_tokenizer_json(tokenizer_path)?;
-        let contrast = resolve_starter_contrast(&tokenizer, starter)?;
+        let contrast = resolve_starter_contrast(tokenizer, starter)?;
         payload_tokens.extend(contrast.promote_token_ids.iter().chain(&contrast.suppress_token_ids).map(|id| id.get()));
         let ob_id = starter.obligation_id.clone();
         payload_positive_counts.insert(

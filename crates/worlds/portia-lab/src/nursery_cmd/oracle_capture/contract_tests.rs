@@ -415,6 +415,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     h.row_trajectory_ids[m_guard] = 1;
     h.router_background_rows.extend([p0, p1_dup, p_guard]);
 
+    let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let assembled = assemble_oracle_obligations(
         &h,
         portia_nursery::InteractionChannel::HumanColleague,
@@ -422,7 +423,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         32,
         128,
         ModelScaleTier::Mid4B,
-        std::path::Path::new("unused_on_mid4b_tier.json"),
+        &tokenizer,
     )
     .expect("assemble obligations");
 
@@ -482,7 +483,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     h.groups.remove(&hold);
     let classic = assemble_oracle_obligations(
         &h, portia_nursery::InteractionChannel::HumanColleague, 22, 32, 42,
-        ModelScaleTier::Mid4B, std::path::Path::new("unused_on_mid4b_tier.json"),
+        ModelScaleTier::Mid4B, &tokenizer,
     ).expect("assemble all classic router, payload and plan obligations");
     assert_eq!(classic.obligations.len(), 22);
     assert_eq!(classic.rule_positive_counts.len(), 20);
@@ -767,6 +768,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
         vec![(p_pos, 501)],
     );
 
+    let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let assembled = assemble_oracle_obligations(
         &h,
         portia_nursery::InteractionChannel::HumanColleague,
@@ -774,7 +776,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
         32,
         128,
         ModelScaleTier::Sub1B,
-        std::path::Path::new("unused_when_plan_rows_empty.json"),
+        &tokenizer,
     )
     .expect("assemble PostThinkDirect obligations without ModePlan rows");
     assert!(
