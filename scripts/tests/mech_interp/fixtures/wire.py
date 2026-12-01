@@ -14,12 +14,12 @@ from mech_interp.branch_tree_xray.lineage import (
 from mech_interp.branch_tree_xray.span_forward import _IncrementalSpanScheduledModelProxy, _segment_wire_text_into_spans
 from mech_interp.sql_organs.wire_templates import (
     OBS_CLOSE, OBS_OPEN, POST_THINK_WIRE_STYLE, PRE_THINK_WIRE_STYLE, QWEN_STOP_MARKERS,
-    at_char, encoded_offsets, resolve_qwen_wire_style, result_contract, result_rows, valid_warm_thought,
+    at_char, encoded_offsets, result_contract, result_rows, valid_warm_thought,
 )
 
 
 def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought='Inspect the observation.'):
-    style = resolve_qwen_wire_style(wire_style=wire_style)
+    style = wire_style
     if style == PRE_THINK_WIRE_STYLE:
         return "<|im_start|>assistant\n<think>\n[MODE:"
     if not valid_warm_thought(short_thought):
@@ -29,7 +29,7 @@ def router_turn_open_prefill(wire_style=PRE_THINK_WIRE_STYLE, *, short_thought='
 
 
 def assistant_turn(mode, plan, tag, payload, *, wire_style=PRE_THINK_WIRE_STYLE):
-    style = resolve_qwen_wire_style(wire_style=wire_style)
+    style = wire_style
     if style == POST_THINK_WIRE_STYLE:
         opener = router_turn_open_prefill(style, short_thought=plan)
         return f"{opener} {mode}]\n<{tag}>\n{payload}\n</{tag}><|im_end|>\n"
@@ -132,7 +132,7 @@ def psql_int_rows(columns, rows):
 
 
 def machine1_wire(idx, schema, *, wire_style=PRE_THINK_WIRE_STYLE):
-    style = resolve_qwen_wire_style(wire_style=wire_style)
+    style = wire_style
     table, other, pk, num, txt = _calibration_schema(schema)
     if type(idx) is not int or idx < 0:
         raise ValueError('expected nonnegative integer calibration index')
@@ -209,7 +209,7 @@ def machine1_paths(idx, schema, *, audit_eyelid=False, wire_style=PRE_THINK_WIRE
 
 
 def machine2_wire(schema, *, join=True, wire_style=PRE_THINK_WIRE_STYLE):
-    style = resolve_qwen_wire_style(wire_style=wire_style)
+    style = wire_style
     table, child, pk, num, txt = _calibration_schema(schema)
     parent_ddl = ddl_sketch(table, 1, [(f"{pk} INTEGER PRIMARY KEY", "vals: 1"), (f"{num} INTEGER", "vals: 42")])
     parent_ddl += f"\n-- referenced_by: {child}.{pk} -> {pk}"

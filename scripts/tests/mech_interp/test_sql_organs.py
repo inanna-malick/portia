@@ -447,7 +447,7 @@ class GateTests(unittest.TestCase):
         readout = dict(name='payload_abstain_refusal_step0', promote_token_id=16928, suppress_token_ids=[0])
         model = SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=torch.empty(16929, 1)))
         tokenizer = SimpleNamespace(decode=lambda *args, **kwargs: 'Cannot', encode=lambda *args, **kwargs: [16928])
-        plan = dict(shared_induction_ledges=[readout], step_zero_obligation_diodes=[])
+        plan = dict(shared_induction_ledges=[readout], turn_framing={"kind": "post_think_direct"})
         self.assertEqual(rails.calibration_audit(plan, tokenizer, dict(obligations=[]), model)[0], readout)
         for invalid in ([], -1, [-1], [16929], [1.0], [True], ['2']):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Abstain'):
@@ -695,7 +695,7 @@ class GateTests(unittest.TestCase):
     def test_fresh_plan_freezes_new_recipe_only_on_compatible_capture(self):
         digest = 'ab' * 32
         original = dict(schema_version='portia-sql-circuit-plan-v1', scale_tier='mid2b',
-                        d_model=2048, target_layer=22, aux_layer=15, ribbon_bridge={'wires': []})
+                        d_model=2048, target_layer=22, aux_layer=15, turn_framing={'kind': 'post_think_direct'}, ribbon_bridge={'wires': []})
         fresh = dict(original, ribbon_bridge={'wires': ['new']})
         meta = dict(lowered_circuit_plan=original, _opened_sidecar_bytes_sha256=digest)
         def emit(args, **_):

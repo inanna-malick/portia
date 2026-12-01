@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from .ablation import evaluate_and_prune_organ_slices
 from .compile_v6_cartridge import (
-    _SCALE_CONFIGS,
+    SCALE_MODELS,
     _capture_supplemental_bank_rows,
     build_orient_ablation_slices,
     fuse_v6_manifest_two_tier,
-    resolve_scale_config,
+    resolve_scale_model,
 )
 from .propagator import fit_laminar_transport_basis, propagate_aux_entries_with_transport
 from .relational_bridge import compile_rank_r_nope_relational_bridge
@@ -32,7 +32,7 @@ __all__ = [
     "RelationalMatchPair",
     "StaticFusionReceipt",
     "TransportBasisReceipt",
-    "_SCALE_CONFIGS",
+    "SCALE_MODELS",
     "_capture_supplemental_bank_rows",
     "build_orient_ablation_slices",
     "compile_rank_r_nope_relational_bridge",
@@ -41,5 +41,5 @@ __all__ = [
     "fuse_banks_into_static_manifest",
     "fuse_v6_manifest_two_tier",
     "propagate_aux_entries_with_transport",
-    "resolve_scale_config",
+    "resolve_scale_model",
 ]

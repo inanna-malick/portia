@@ -37,11 +37,11 @@ from mech_interp.fisher_compiler import (
 from mech_interp.fisher_compiler.capture import require_compilable_capture
 from mech_interp.model_hooks import _get_layers, _get_norm_multiplier, load_qwen_for_mech_interp
 from .publication import (
-    _SCALE_CONFIGS,
+    SCALE_MODELS,
     _report_values,
     _reserve_tag,
     add_machine_entries,
-    resolve_scale_config,
+    resolve_scale_model,
     write_json,
 )
 from mech_interp.sql_organs.diagnostics_and_rails import (
@@ -62,7 +62,7 @@ from mech_interp.sql_organs.machine1_deltanet_eyelid import (
 )
 from mech_interp.sql_organs.read_rows import _fit_rows, _measure_read_contrast, _read_rows, _select_read_tapes
 from mech_interp.sql_organs.operational_replay import load_operational_tapes, replay_tape
-from mech_interp.sql_organs.wire_templates import resolve_qwen_wire_style, result_contract, result_rows
+from mech_interp.sql_organs.wire_templates import result_contract, result_rows
 from mech_interp.workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
 from worker_common.banks import validate_mlp_bundle_tensors
 
@@ -559,14 +559,14 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Compile Portia v6 dynamic & static SQL cartridges (`S1 + S2 + S3 + S4`).")
     ap.add_argument("--captures", required=True, type=Path)
     ap.add_argument("--plan-source", choices=("fresh", "embedded"), default="fresh")
-    ap.add_argument("--tag", required=True, choices=tuple(_SCALE_CONFIGS))
+    ap.add_argument("--tag", required=True, choices=tuple(SCALE_MODELS))
     ap.add_argument("--model", default=None, help="Canonical HF model ID (defaults to the Base model for --tag)")
     ap.add_argument("--out-root", required=True, type=Path)
     ap.add_argument("--pair-weight", type=float, default=350.0)
     ap.add_argument("--skip-static-fusion", action="store_true")
     args = ap.parse_args()
     try:
-        resolve_scale_config(args.tag, args.model)
+        resolve_scale_model(args.tag, args.model)
     except ValueError as err:
         ap.error(str(err))
 
@@ -575,7 +575,7 @@ def main() -> None:
 
 
 def _run_v6_pipeline(args: argparse.Namespace) -> None:
-    _, model_id = resolve_scale_config(args.tag, args.model)
+    model_id = resolve_scale_model(args.tag, args.model)
     cart_suffix = f"{args.tag}_base" if model_id.lower().endswith("-base") else args.tag
     for kind in ('dynamic', 'static'):
         artifact = args.out_root / "cartridges_v6" / f"portia_v6_{kind}_cartridge_{cart_suffix}.json"
@@ -585,8 +585,6 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     require_compilable_capture(meta)
     if meta["model_family"] != model_id or not meta.get("_opened_sidecar_bytes_sha256"):
         raise ValueError(f"Expected {model_id} capture with verified safetensors, got {meta.get('model_family')!r}")
-    wire_style = resolve_qwen_wire_style(model_id=model_id, meta=meta)
-    target_layer = int(meta["obligations"][0]["layer"])
     traj_ids = meta["row_trajectory_ids"]
     worlds = set(traj_ids)
     if len(worlds) < 2:
@@ -599,6 +597,10 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     plan_path = (args.out_root / f"plan_v6_{args.tag}.json").resolve()
     plan = freeze_plan(args.plan_source, args.captures, meta, plan_path)
     aux_layer = int(plan["aux_layer"])
+    target_layer = int(plan["target_layer"])
+    wire_style = plan["turn_framing"]["kind"]
+    if meta.get("wire_style") not in (None, wire_style):
+        raise ValueError("capture wire_style differs from the frozen turn framing")
 
     from transformers.utils import cached_file
     snapshot = Path(cached_file(model_id, "config.json", revision=meta["checkpoint_revision"], local_files_only=True)).parent

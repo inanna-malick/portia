@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from portia_schemas._json import Field
-from portia_schemas.capture_and_plan import capture_sidecar_path
+from portia_schemas.capture_and_plan import capture_sidecar_path, turn_framing
 
 from .. import fisher_compiler as _pkg
 from .capture import cold_capture_episodes, require_compilable_capture
@@ -89,14 +89,18 @@ class _SolveGeometry:
                 raise ValueError(f"{obligation['obligation_id']}: ModePayload:Result capture obligations cannot contain weight slots; "
                                  "recapture without this obligation and audit the dedicated Result fork diode")
 
-        self.layer = int(self.plan.get("target_layer") or self.meta["obligations"][0]["layer"])
+        self.layer = int(self.plan["target_layer"])
         self.aux_layer = int(self.plan["aux_layer"]) if self.plan.get("aux_layer") is not None else -1
         self.width_scale = float(self.plan.get("width_scale", 1.0))
 
         self.ribbon_plan = self.plan["ribbon_bridge"]
         self.router_plan = self.plan["orient_router"]
-        self.period_plan = self.plan.get("sentence_period_diode") or {}
-        self.payload_plan = self.plan.get("payload_diodes") or {}
+        self.turn_framing = turn_framing(self.plan)
+        if self.meta.get("wire_style") not in (None, self.turn_framing["kind"]):
+            raise ValueError("capture wire_style differs from the lowered turn framing")
+        if self.turn_framing["kind"] == "post_think_direct":
+            self.include_mode_plan = False
+        self.payload_plan = self.plan["payload_diodes"]
 
         self.eff_orient_base_beta = float(self.orient_beta if self.orient_beta is not None else self.router_plan.get("base_orient_beta", 3.25))
         self.eff_payload_base_beta = float(self.payload_beta if self.payload_beta is not None else self.payload_plan.get("base_payload_beta", 0.95))

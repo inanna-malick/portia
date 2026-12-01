@@ -2,7 +2,6 @@
 from itertools import groupby
 import re
 
-from portia_schemas.capture_and_plan import is_post_think_capture
 
 
 PRE_THINK_WIRE_STYLE = "pre_think_with_plan"
@@ -11,17 +10,6 @@ QWEN_STOP_MARKERS = ('<|im_start|>', '<|im_end|>', '<|endoftext|>')
 
 OBS_OPEN = "<|im_start|>user\n<tool_response>\n"
 OBS_CLOSE = "\n</tool_response><|im_end|>\n"
-
-
-def resolve_qwen_wire_style(*, wire_style=None, model_id=None, meta=None):
-    if wire_style is not None:
-        norm = str(wire_style).strip().lower()
-        if norm in (PRE_THINK_WIRE_STYLE, POST_THINK_WIRE_STYLE):
-            return norm
-        raise ValueError(f"unsupported Qwen wire_style: {wire_style!r}")
-    if is_post_think_capture(meta, model_id=model_id):
-        return POST_THINK_WIRE_STYLE
-    return PRE_THINK_WIRE_STYLE
 
 
 def valid_warm_thought(text):

@@ -257,14 +257,14 @@ class _SolveInduction:
 
 
         self.step0_ob_specs: Dict[str, Dict[str, Any]] = {
-            sp["obligation_id"]: sp for sp in (self.plan.get("step_zero_obligation_diodes") or [])
+            sp["obligation_id"]: sp for sp in (self.turn_framing.get("step_zero_obligation_diodes") or [])
         }
 
         # Shared (`Abstain` refusal) + `ModelScaleTier` Bank-Transition Step-0 Induction Ledges:
         self.wd_pou_gain = 3.60
         self.row_banks = self.meta.get("capture_row_banks") or []
         all_ledges = list(self.plan.get("shared_induction_ledges") or []) + list(
-            self.plan.get("step_zero_induction_ledges") or []
+            self.turn_framing.get("step_zero_induction_ledges") or []
         )
 
         self.non_orient_obs_by_bank: Dict[str, List[str]] = {}
@@ -571,7 +571,7 @@ class _SolveInduction:
                     })
 
             # `R4 ⊥ R10` `ModePlan:Result` `pos = 0` (`\nPlan:` -> `' Return'` vs `' Confirm'`/`' Verify'`):
-            plan_r4_spec = self.payload_plan.get("readonly_plan_step0_diode")
+            plan_r4_spec = self.turn_framing.get("readonly_plan_step0_diode")
             if self.include_mode_plan and isinstance(plan_r4_spec, dict):
                 plan_offset = int(plan_r4_spec.get("fork_token_offset", 0))
                 min_plan_len = int(plan_r4_spec.get("min_span_tokens", 3))
