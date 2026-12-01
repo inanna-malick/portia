@@ -94,4 +94,6 @@ A dynamic fit targeting an installed recurrent register pins its stock replay re
 
 The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its signed native input histories and residual readout. Its `precursor.rs` verifies the source transactions and complete allocated projection before the ordinary Qwen exporter installs a private checkpoint for staged capture.
 
+`gpu_fit/prepare/availability.rs` derives Rapid receiver eligibility from registered fit rows, complete physical inputs, joint numerical consumers and their causal predecessors. Rust verifies that the archive covers exactly these receivers on their original allocation.
+
 `gpu_fit/operations/guard.rs` replays co-mounted fitted rows at each held-out cursor. Its one-sided bounds use the worst signed write or OFF leak for each independent world. The order-statistic coverage assumes exchangeable new worlds.
