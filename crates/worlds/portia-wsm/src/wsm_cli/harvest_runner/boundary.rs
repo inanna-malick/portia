@@ -454,7 +454,7 @@ for line in sys.stdin:
         groups.entry(stochastic).or_default().push(GateActivation {pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id,
             HarvestFitWitness::Sibling { pair_id: "stochastic".into() });
         measurements.add_gate_rows(&mut groups, false);
-        let (circuit, obligations) = supervision::declare_subcones(&groups, 1, 1, false, false).unwrap();
+        let (circuit, obligations) = supervision::declare_subcones(&groups, supervision::HarvestHosts {inspect:1, sequence:None}, 1, false, false).unwrap();
         let stages = circuit.capture_plan().unwrap().stages;
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].triggers.len(), 2);
@@ -462,6 +462,25 @@ for line in sys.stdin:
         for (name, expected) in [("isolate_distractors", -1.0), ("stochastic_rescue", 1.0)] {
             assert_eq!(obligations.iter().find(|o| o.obligation_id == name).unwrap().target_readout_vector, [expected]);
         }
+        // The same measured root produces genuine per-family candidate leaves. Later
+        // steps have physical predecessor groups and no borrowed first-step fit rows.
+        for count in 2..=4 {
+            let hosts = supervision::HarvestHosts::new(WsmWorldSource::Quantitative, 8, 1, Some(count)).unwrap();
+            let (declared, observed) = supervision::declare_subcones(&groups, hosts, 1, false, false).unwrap();
+            let topo = hosts.sequence.unwrap().0.topology;
+            let req = declared.placement_measurement_requests(topo, 2 * groups.len(), None).unwrap();
+            assert_eq!(req.feasible.len(), 1);
+            assert_eq!(req.probes.len(), usize::from(count) * groups.len());
+            for p in req.probes {
+                let measured = observed.iter().any(|o| o.obligation_id == p.rule);
+                assert_eq!(p.site.layer.get() == 1, measured);
+                assert_eq!(p.predecessor_groups.is_empty(), measured);
+                assert_eq!(p.role, portia_compiler::ir::OrganRole::ActuatorTransmission);
+                assert_eq!(supervision::fit_evidence(&groups).stages.contains_key(&p.rule), measured);
+            }
+            assert!(observed.iter().all(|o| o.write_scale == 4f64.to_radians()));
+        }
+        assert!(supervision::HarvestHosts::new(WsmWorldSource::Quantitative, 3, 2, Some(2)).is_err());
         let greedy = groups.remove(&HarvestSupervisionMode::IsolateDistractor).unwrap();
         assert_eq!(greedy.on, measurements.failures);
         assert_eq!(greedy.off, measurements.passes);

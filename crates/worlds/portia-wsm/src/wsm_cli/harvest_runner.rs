@@ -80,6 +80,7 @@ struct HarvestRows {
 }
 
 pub(super) struct WsmHarvestConfig<'a> {
+    pub motor_turns: Option<u8>,
     pub stance_probe: Option<&'a Path>,
     pub model: &'a str,
     pub model_family: Option<&'a str>,
@@ -98,7 +99,7 @@ pub(super) struct WsmHarvestConfig<'a> {
 
 pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvestMetadata> {
     let WsmHarvestConfig {
-        stance_probe,
+        motor_turns, stance_probe,
         model, model_family, roots, lanes, inspect_layer, seed, world_source, magnitude_band,
         bf16_background_prefixes, protect_stock_pass_stems, equation_trigger_cursor,
         out_spec_json, out_sidecar_safetensors,
@@ -151,6 +152,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         .or_else(|| model_family.map(|s| s.trim().to_string()))
         .unwrap_or_else(|| model.to_owned());
     let topo = build_harvest_topology_witness(ckpt_dir, &resolved_family, effective_dtype)?;
+    let hosts = supervision::HarvestHosts::new(world_source, topo.layer_attention_kinds.len(), inspect_layer, motor_turns)?;
     let norm_vec = load_required_harvest_norm_weight(ckpt_dir)?;
     let checkpoint_revision = worker
         .provenance
@@ -251,9 +253,15 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     }
 
     let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;
-    let (circuit, slot_obligations) = supervision::declare_subcones(&groups, inspect_layer, d, exact_bf16_zero, protect_stems)?;
-    let capture_stages = circuit.capture_plan()?.stages;
-    let widened_slots = groups.len();
+    let (circuit, slot_obligations) = supervision::declare_subcones(&groups, hosts, d, exact_bf16_zero, protect_stems)?;
+    let widened_slots = groups.len().checked_mul(2).context("WSM slot capacity overflow")?;
+    let capture_stages = if hosts.sequence.is_some() {
+        // The native placement compiler produces a physical capture schedule after calibration.
+        Vec::new()
+    } else { circuit.capture_plan()?.stages };
+    let placement_request = hosts.sequence.map(|(band, _)| {
+        circuit.placement_measurement_requests(band.topology, widened_slots, None)
+    }).transpose()?;
     let inline_norm_weight = norm_vec.clone();
     let norm_mat = vec![norm_vec];
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
@@ -344,7 +352,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     }
 
     let plan = LoweredCircuitPlan {
-        fitting: None,
+        fitting: Some(supervision::fit_program(world_source, equation_trigger_cursor)),
         bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
@@ -405,7 +413,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             sibling_pairs: sibling_pairs.clone(),
             target_layer: Some(inspect_layer),
             norm_weight: inline_norm_weight,
-            write_scale: 0.25,
+            write_scale: supervision::MOTOR_ANGLE,
             protect_stock_pass_stems: protect_stems,
             slot_obligations,
             rmsnorm_convention: Some(topo.rmsnorm_convention),
@@ -414,6 +422,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     };
 
     let harvest_meta = WsmHarvestMetadata {
+        placement_request,
         total_roots: roots,
         lanes_per_root: lanes,
         inspect_layer,

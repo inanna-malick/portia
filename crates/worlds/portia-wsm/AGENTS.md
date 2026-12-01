@@ -20,3 +20,5 @@ In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-wsm` and inspect `c
 Epoch, harvest, custody and BF16 role probes resolve their boundary IDs from the loaded tokenizer. An advertised worker tokenizer takes precedence over checkpoint files. Never infer role IDs from the model name or padded vocabulary width. Category grading requires bound role markers or an attested role-free Base profile. A remote EOS-only export supports ordinary completion. RowA2 suites that require an atomic role stop reject split delimiters before generating.
 
 Epoch and custody workers use `portia_core::NormalizedWireChunk` for wire input; preserve its transparent string representation.
+
+Quantitative harvest declares two consecutive four-degree actuators by default. `--motor-turns 2..4` selects their count. The placement request binds candidate sites, slots, and predecessor groups. Scoped residuals and normalized gate inputs share a physical cursor. Initial unpatched rows can supervise only the first actuator.
