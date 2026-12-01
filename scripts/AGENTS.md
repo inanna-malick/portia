@@ -95,3 +95,5 @@ nix-shell --run 'OMP_NUM_THREADS=2 "$PORTIA_PYTHON" scripts/portia_inkling_stdio
 nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python scripts/portia_qwen_stdio_worker.py --self-test"
 nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python -m unittest discover -s scripts -p 'test_*.py'"
 ```
+
+- `mech_interp/workbench/placement.py` runs the registered CPU layer 15–18 intervention pilot on 24 paired public-wire worlds and emits fit-only placement curves plus held-out controls.
