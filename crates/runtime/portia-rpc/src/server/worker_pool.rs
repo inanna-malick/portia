@@ -381,6 +381,7 @@ mod tests {
             num_key_value_heads: 8,
             head_dim: 128,
             vocab_size: 151_936,
+            resident_pin_sha256: None,
             mounted_banks_sha256: None,
             eos_token_ids: Vec::new(),
             capabilities: BTreeSet::new(),

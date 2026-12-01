@@ -972,6 +972,11 @@ fn verify_transport_case(prepare: &str) {
         )
     };
     export(&manifest, "base", "producer").unwrap();
+    let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
+        baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
+        layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
+    },dir).unwrap();
+    std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
     stock_pin("capture_rail", dir);
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
@@ -1040,6 +1045,9 @@ fn verify_transport_case(prepare: &str) {
     }
     let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
     export(&fitted,"producer","semantic").unwrap();
+    let fingerprint=verify_stage_forward(&dir.join("producer"),Some(&cart),Some(&dir.join("semantic"))).unwrap();
+    assert_eq!(fingerprint.executable_sha256.as_deref(),Some(fitted.physical_executable_sha256().unwrap().as_str()));
+    assert!(verify_stage_forward(&dir.join("producer"),Some(&cart),None).is_err());
     let predecessor=fitted.physical_executable_sha256().unwrap();
     let mut descendant=fitted.clone();
     let RailInitPolicy::FittedSemantic(f)=&mut descendant.pin_intents[0].rail_init else {unreachable!()};

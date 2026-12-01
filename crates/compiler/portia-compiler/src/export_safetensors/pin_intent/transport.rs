@@ -31,7 +31,32 @@ pub fn verify_installed_rail_producer(source: &Path, witness: &RailConsumerWitne
         "rail consumer archive does not match its complete physical source"
     );
     let geometry = Qwen35GeometryWitness::read(source)?;
-    check_producer(source, witness, &geometry)
+    check_producer_rows(source, &witness.frame,witness.producer_slot_lo,witness.probe_count,witness.amplitude,&geometry)
+}
+
+pub fn prepare_rail_capture(plan:&portia_arch::wire::RailCapturePlan,relative_to:&Path)->Result<portia_arch::wire::RailCaptureRequest>{
+    use portia_arch::{model_identity::EffectiveTokenizer,wire::{deployment::InstalledSubstrate,RailCaptureRequest}};
+    let source=relative_to.join(&plan.producer_checkpoint);
+    let base=relative_to.join(&plan.baseline_checkpoint);
+    let original=Qwen35GeometryWitness::read(&base)?;
+    let installed=Qwen35GeometryWitness::read(&source)?;
+    let tokenizer=EffectiveTokenizer::read(&source)?;
+    let effective=tokenizer.effective_vocab_size();
+    ensure!(tokenizer==EffectiveTokenizer::read(&base)? && original.hidden_size()==installed.hidden_size()
+        && original.layer_types().eq(installed.layer_types())
+        && plan.layer>0 && installed.layer_type(plan.layer)==Some(safetensors_surgeon::Qwen35LayerType::LinearAttention),"rail capture baseline/producer geometry or tokenizer mismatch");
+    let base_words=Matrix::checkpoint(&base,"embed_tokens.weight")?;
+    let words=Matrix::checkpoint(&source,"embed_tokens.weight")?;
+    ensure!(words.rows>=effective && words.rows==base_words.rows && words.cols==installed.hidden_size() && base_words.cols==words.cols,"rail capture physical word table mismatch");
+    ensure!(plan.consumer_prefixes.first().is_some_and(Vec::is_empty) && plan.consumer_prefixes.len()>=2
+        && plan.consumer_prefixes.iter().collect::<BTreeSet<_>>().len()==plan.consumer_prefixes.len() && plan.consumer_prefixes.iter().flatten().all(|&t|(t as usize)<effective),"rail capture requires a cold and distinct effective-token warm prefix");
+    let baseline=InstalledSubstrate::read(&base)?;
+    let producer=InstalledSubstrate::read(&source)?;
+    ensure!(baseline.sha256!=producer.sha256,"rail gain must be compared against a distinct baseline");
+    check_producer_rows(&source,&plan.frame,plan.producer_slot_lo,plan.probe_count,plan.amplitude,&installed)?;
+    Ok(RailCaptureRequest{schema_version:"portia-rail-capture-v1",baseline,producer,layer:plan.layer,
+        effective_vocab:effective,physical_vocab:words.rows,hidden_size:words.cols,guard_input_ids:RailConsumerWitness::guard_tokens(effective)?,
+        consumer_prefixes:plan.consumer_prefixes.clone(),frame:plan.frame.clone(), producer_slot_lo:plan.producer_slot_lo,probe_count:plan.probe_count,amplitude:plan.amplitude})
 }
 
 struct Matrix {
@@ -111,22 +136,21 @@ fn numbers(row: &[u8]) -> impl Iterator<Item = f32> + '_ {
         .map(|x| bf16::from_le_bytes([x[0], x[1]]).to_f32())
 }
 
-fn check_producer(source: &Path, w: &RailConsumerWitness, g: &Qwen35GeometryWitness) -> Result<()> {
+fn check_producer_rows(source: &Path, frame:&portia_arch::wire::OmegaDarkFrame,producer_slot_lo:usize,probe_count:usize,amplitude:f32,g: &Qwen35GeometryWitness) -> Result<()> {
     let gamma_names = ["model.", "model.language_model.", "model.llm."]
         .map(|p| format!("{p}layers.0.post_attention_layernorm.weight"));
     let (_, gamma) = read_checkpoint_tensor_f64(source, &gamma_names)?;
-    let expected = w.frame.bootstrap_slots(
+    let expected = frame.bootstrap_slots(
         &gamma.into_iter().map(|x| x as f32).collect::<Vec<_>>(),
-        w.probe_count,
-        w.amplitude,
+        probe_count,
+        amplitude,
     )?;
-    let k = w
-        .probe_count
+    let k = probe_count
         .checked_mul(2)
         .context("probe footprint overflow")?;
     let h = g.hidden_size();
     ensure!(
-        w.producer_slot_lo
+        producer_slot_lo
             .checked_add(k)
             .is_some_and(|x| x <= g.intermediate_size()),
         "producer outside native MLP"
@@ -142,8 +166,8 @@ fn check_producer(source: &Path, w: &RailConsumerWitness, g: &Qwen35GeometryWitn
         let mut raw = vec![0; 2 * cols];
         for r in 0..rows {
             matrix.row_slice(
-                if down { r } else { r + w.producer_slot_lo },
-                if down { w.producer_slot_lo } else { 0 },
+                if down { r } else { r + producer_slot_lo },
+                if down { producer_slot_lo } else { 0 },
                 &mut raw,
             )?;
             ensure!(
@@ -382,6 +406,9 @@ pub(super) fn receiver(
         inventory == w.source_files,
         "capture source provenance mismatch"
     );
+    ensure!(portia_core::provenance::is_valid_sha256_hex(&w.request_sha256) && metadata.get("request_sha256")==Some(&w.request_sha256), "rail request SHA mismatch");
+    let baseline:BTreeMap<String,String>=serde_json::from_str(metadata.get("baseline_files").context("missing pre-rail baseline inventory")?)?;
+    ensure!(baseline==w.baseline_files && baseline!=w.source_files && baseline.contains_key("config.json") && baseline.contains_key("tokenizer.json") && baseline.keys().any(|x|x.ends_with(".safetensors")) && baseline.values().all(|d|portia_core::provenance::is_valid_sha256_hex(d)),"rail baseline inventory mismatch");
     check_readout(source, &capture, w, vocab)?;
     let gamma_names = ["model.", "model.language_model.", "model.llm."]
         .map(|p| format!("{p}layers.{layer}.input_layernorm.weight"));

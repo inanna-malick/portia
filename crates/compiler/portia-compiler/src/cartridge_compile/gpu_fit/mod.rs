@@ -7,6 +7,7 @@ pub use types::*;
 impl FitEvidence {
     pub fn is_empty(&self) -> bool {
         self.physical_histories.is_empty() && self.operands.is_none()
+            && self.recurrent_shutter_request.is_none()
             && self.stages.is_empty()
             && self.pin_rails.is_empty()
             && self.stage_replay.is_none()
