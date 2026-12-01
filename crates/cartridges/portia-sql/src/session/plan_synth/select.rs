@@ -4,7 +4,7 @@ use super::{
     clean_ident, collect_table_factor_names, first_leaf_column, format_bounded_list,
     parse_single_statement, push_unique, MAX_LISTED_IDENTIFIERS,
 };
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use portia_runtime::plan_ended_complete_sentence;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinOperator,

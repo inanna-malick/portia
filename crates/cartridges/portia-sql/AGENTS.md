@@ -84,3 +84,5 @@ Offline CI always runs `projection_aliases_under_synthetic_masks`: both read tie
 ```bash
 nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=32 cargo test -p portia-sql"
 ```
+
+The grammar cartridge projects each warranted teacher rule and its current discovery phase through `cartridge/evidence.rs`. Capture this reading before executing the next action.

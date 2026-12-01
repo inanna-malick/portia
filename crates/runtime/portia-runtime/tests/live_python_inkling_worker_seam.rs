@@ -17,7 +17,7 @@ use portia_core::exo::{
 use portia_core::machine::{CoalgebraDomainEnv, PrefillDemand};
 use portia_core::relay::protocol::{
     verify_protocol_pen_schedule, ExoDeflatedSiblingsRequest, ExoIsaTurnOutput,
-    ExoIsaTurnRequestSpec, InklingExoIsaProtocol, WireProtocol,
+    ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
 };
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
@@ -901,7 +901,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     assert!(gen_t0.captured_sites.contains_key(&site_12_1));
     assert!(gen_t0.captured_sites.contains_key(&site_17_2));
 
-    verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&gen_t0.spans)
+    verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&gen_t0.spans, ())
         .expect("Turn 0 spans must satisfy InklingExoIsaProtocol::verify_pen_schedule");
     let finalized_t0 =
         InklingExoIsaProtocol::finalize_span_output(&policy, &spec_t0, gen_t0.clone())

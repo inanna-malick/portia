@@ -1,6 +1,8 @@
 //! Causal, prompt-blind `EpistemicSqlGrammarCartridge` mode lattice and `llguidance` span grammar compilation.
 
 mod automaton;
+mod evidence;
+pub use evidence::SqlDecisionEvidence;
 mod span_grammar;
 
 pub use automaton::{

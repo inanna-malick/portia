@@ -1,6 +1,6 @@
 //! Verify the material actually passed to the worker and the unit of statistical independence.
 use crate::nursery_cmd::scenario_tree::{NurseryScenarioBankJson, StoredPromptSurface};
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
     ArcTemplate, HoldBasis, InteractionChannel, NodeOracleSpec, OperationalWorldPurpose, ReadObligation, ResolutionLocus, StepHarvestRole,
     WorldIdentifierInventory, WorldPartition,
@@ -107,7 +107,7 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
         train_vocabulary.extend_from(&tree.world.identifier_inventory());
         for step in tree.nodes.iter().flat_map(|n| &n.reference_steps) {
             if let StepHarvestRole::Harvest(rule) = &step.harvest_role {
-                assert_eq!(rule.expected_mode(), step.mode);
+                assert_eq!(rule.expected_mode::<portia_core::Mode>(), step.mode);
                 rules.entry(*rule).or_default().insert(model.seed);
             }
         }

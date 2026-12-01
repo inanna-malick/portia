@@ -5,7 +5,11 @@ edition.workspace = true
 license-file.workspace = true
 description = "Solver-free tabular result wire values, validation, and grammar."
 
+[features]
+sql-parser = ["dep:sqlparser"]
+
 [dependencies]
+sqlparser = { workspace = true, optional = true }
 regex = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

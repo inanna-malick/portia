@@ -11,7 +11,7 @@ mod schedule_and_bounds;
 
 #[test]
 fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
     assert_eq!(relay.active_cartridge_bank(), CartridgeBank::OrientTrunk);
 
@@ -179,7 +179,7 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
 
 
     assert_eq!(TURN_OPEN_PREFILL, "<|im_start|>assistant\n<think>\n[MODE:");
-    let mut wire_relay = RelayMachine::new();
+    let mut wire_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     wire_relay
         .flush_harness_prefill(|_| vec![248045, 74455, 198, 248068, 198, 58, 22098, 25])
         .unwrap();
@@ -279,7 +279,7 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
     let mock = EpistemicMockGrammar {
         modes: vec![Mode::Probe, Mode::Ask, Mode::Abstain],
     };
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
 
     assert_eq!(relay.phase(), RelayPhase::TurnOpenPrefill);
     assert_eq!(

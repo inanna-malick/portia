@@ -283,7 +283,7 @@ fn dispatch_requires_one_changed_physical_input() {
 #[test]
 fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure() {
     use super::super::harvester::evidence::{CaptureEntry, ObservationArm};
-    use portia_core::EpistemicRuleTag;
+    use portia_sql_types::EpistemicRuleTag;
     use portia_nursery::procedural_sql::{DbProjectionOp, DispatchFrontier};
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();

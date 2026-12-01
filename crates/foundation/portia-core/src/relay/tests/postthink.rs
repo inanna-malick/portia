@@ -37,7 +37,7 @@ fn split_utf8_chunks(s: &str, cuts: &[usize]) -> Vec<String> {
 fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes() {
     let mut relay = RelayMachine::with_wire_style(
         BankResolutionPolicy::AllRequestedMounted,
-        QwenTurnWireStyle::PostThinkDirect,
+        QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     assert_eq!(relay.wire_style(), QwenTurnWireStyle::PostThinkDirect);
     assert_eq!(relay.phase(), RelayPhase::TurnOpenPrefill);
@@ -55,7 +55,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
     assert_eq!(open_span.text, POST_THINK_TURN_OPEN_PREFILL);
     assert_eq!(open_span.consumer_bank, CartridgeBank::Base);
     assert_eq!(
-        open_span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect),
+        open_span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote),
         CartridgeBank::Base
     );
     assert_eq!(relay.phase(), RelayPhase::ThinkingBody);
@@ -86,7 +86,7 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
         Some(CartridgeBank::Base)
     );
     assert_eq!(
-        t2.span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect),
+        t2.span.requested_consumer_bank(Mode::Read, QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote),
         CartridgeBank::Base
     );
 
@@ -151,15 +151,15 @@ fn post_think_direct_full_turn_dfa_locks_banks_and_preserves_exact_think_bytes()
         completed.full_wire_text,
         "<|im_start|>assistant\n<think>\nInspect schema first.\nSecond line with ] and Plan:.\n</think>\n\n[MODE: READ]\n<sql>\nSELECT id FROM items;\n</sql><|im_end|>\n"
     );
-    verify_single_pen_schedule(&completed.spans).unwrap();
-    verify_single_pen_schedule(&completed.spans[..completed.spans.len() - 1]).unwrap();
+    verify_single_pen_schedule(&completed.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
+    verify_single_pen_schedule(&completed.spans[..completed.spans.len() - 1], portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
 }
 
 #[test]
 fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
     let mut batched = RelayMachine::with_wire_style(
         BankResolutionPolicy::UnpatchedBaseTrunk,
-        QwenTurnWireStyle::PostThinkDirect,
+        QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     batched.flush_harness_prefill(|_| vec![1, 2]).unwrap();
     for (ids, text, close_id, piece) in [
@@ -202,7 +202,7 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
         .unwrap();
     let done = batched.into_completed_turn(|_| vec![5]).unwrap();
     assert_eq!(done.plan, "Reason over joins.\n");
-    verify_single_pen_schedule(&done.spans).unwrap();
+    verify_single_pen_schedule(&done.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
 
     // Unclosed <think> hitting <|im_end|> fails closed cleanly with BoundaryViolation.
     for (bad_tid, bad_piece) in [
@@ -212,7 +212,7 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
     ] {
         let mut r = RelayMachine::with_wire_style(
             BankResolutionPolicy::AllRequestedMounted,
-            QwenTurnWireStyle::PostThinkDirect,
+            QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote
         );
         r.flush_harness_prefill(|_| vec![1]).unwrap();
         let err = r.step_trunk_token(bad_tid, bad_piece).unwrap_err();
@@ -221,7 +221,7 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
 
     let mut r_batch_bad = RelayMachine::with_wire_style(
         BankResolutionPolicy::AllRequestedMounted,
-        QwenTurnWireStyle::PostThinkDirect,
+        QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     r_batch_bad.flush_harness_prefill(|_| vec![1]).unwrap();
     assert!(matches!(
@@ -239,7 +239,7 @@ fn batched_step_thinking_body_span_and_stop_token_rejection_hold() {
 fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures() {
     let mut post_relay = RelayMachine::with_wire_style(
         BankResolutionPolicy::AllRequestedMounted,
-        QwenTurnWireStyle::PostThinkDirect,
+        QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     post_relay.flush_harness_prefill(|_| vec![1]).unwrap();
     post_relay
@@ -254,7 +254,7 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
         .step_trunk_token(5, "SELECT 1;\n</sql>")
         .unwrap();
     let post_done = post_relay.into_completed_turn(|_| vec![6]).unwrap();
-    verify_single_pen_schedule(&post_done.spans).unwrap();
+    verify_single_pen_schedule(&post_done.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     let mut extra = post_done.spans.clone();
     extra.insert(2, extra[1].clone());
     extra[2].text.clear();
@@ -262,12 +262,12 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
     for (index, span) in extra.iter_mut().enumerate() {
         span.step_index = index;
     }
-    assert!(verify_single_pen_schedule(&extra).unwrap_err().to_string().contains("after exact </think>"));
+    assert!(verify_single_pen_schedule(&extra, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap_err().to_string().contains("after exact </think>"));
 
     // 1. Hybrid: TurnOpenPrefill under OrientTrunk followed by ThinkingBody must fail.
     let mut bad_open_bank = post_done.spans.clone();
     bad_open_bank[0].consumer_bank = CartridgeBank::OrientTrunk;
-    assert!(verify_single_pen_schedule(&bad_open_bank).is_err());
+    assert!(verify_single_pen_schedule(&bad_open_bank, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     // 2. Hybrid: POST_THINK_TURN_OPEN_PREFILL jumping straight to ModeLabel without ThinkingBody must fail.
     let mut skipped_thinking = post_done.spans.clone();
@@ -275,7 +275,7 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
     for (idx, s) in skipped_thinking.iter_mut().enumerate() {
         s.step_index = idx;
     }
-    assert!(verify_single_pen_schedule(&skipped_thinking).is_err());
+    assert!(verify_single_pen_schedule(&skipped_thinking, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     // 3. Hybrid: PostThinkDirect with PostModePrefill + PlanBody injected after ModeLabel must fail.
     let mut hybrid_with_plan = post_done.spans.clone();
@@ -306,18 +306,18 @@ fn verify_single_pen_schedule_rejects_hybrid_and_malformed_post_think_mixtures()
     for (idx, s) in hybrid_with_plan.iter_mut().enumerate() {
         s.step_index = idx;
     }
-    assert!(verify_single_pen_schedule(&hybrid_with_plan).is_err());
+    assert!(verify_single_pen_schedule(&hybrid_with_plan, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     // 4. ThinkingBody under non-Base bank must fail.
     let mut wrong_think_bank = post_done.spans.clone();
     wrong_think_bank[1].producer_bank = Some(CartridgeBank::OrientTrunk);
     wrong_think_bank[1].consumer_bank = CartridgeBank::OrientTrunk;
-    assert!(verify_single_pen_schedule(&wrong_think_bank).is_err());
+    assert!(verify_single_pen_schedule(&wrong_think_bank, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     // 5. ThinkingBody without closing </think> must fail.
     let mut unclosed_think = post_done.spans.clone();
     unclosed_think[1].text = "Think without closing tag".to_string();
-    assert!(verify_single_pen_schedule(&unclosed_think).is_err());
+    assert!(verify_single_pen_schedule(&unclosed_think, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let step0 = QwenChatMlProtocol::begin_turn_coalgebra(
         BankResolutionPolicy::AllRequestedMounted,
         &post_spec,
-        None,
+        None, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     let TurnCoalgebraStep::Prefill { req: r0, cont: c0 } = step0 else {
         panic!("expected TurnOpenPrefill");
@@ -456,7 +456,7 @@ proptest! {
         let mode = Mode::ALL[mode_idx];
         let mut relay = RelayMachine::with_wire_style(
             BankResolutionPolicy::AllRequestedMounted,
-            QwenTurnWireStyle::PostThinkDirect,
+            QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote
         );
         relay.flush_harness_prefill(|_| vec![1]).unwrap();
 
@@ -503,7 +503,7 @@ proptest! {
         prop_assert_eq!(completed.mode, mode);
         prop_assert_eq!(completed.plan, think_body);
         prop_assert_eq!(completed.payload, payload_body);
-        verify_single_pen_schedule(&completed.spans).unwrap();
+        verify_single_pen_schedule(&completed.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     }
 }
 
@@ -519,7 +519,7 @@ fn plan_close_preserves_the_sampled_checkpoint_token() {
         let family = checkpoint.parse().unwrap();
         let mut r = RelayMachine::for_qwen_turn(
             BankResolutionPolicy::AllRequestedMounted, QwenTurnWireStyle::PreThinkWithPlan,
-            crate::bpe::QwenThinkingTokens::for_family(Some(&family)),
+            crate::bpe::QwenThinkingTokens::for_family(Some(&family)), portia_sql_types::lexer::sql_has_unclosed_quote
         );
         r.flush_harness_prefill(|_| vec![1]).unwrap();
         r.step_trunk_token(10, " READ").unwrap();

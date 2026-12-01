@@ -8,7 +8,7 @@ description = "Category reasoning worlds and typed Rust AST sessions."
 
 [dependencies]
 portia-arch.workspace = true
-portia-sql-types.workspace = true
+portia-sql-types = { workspace = true, features = ["sql-parser"] }
 portia-core.workspace = true
 portia-runtime.workspace = true
 serde.workspace = true

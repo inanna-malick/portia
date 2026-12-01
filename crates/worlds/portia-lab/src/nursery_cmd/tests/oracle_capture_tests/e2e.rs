@@ -1,5 +1,5 @@
 //! Capture the operational nursery through its normal entry point and check its compiler input.
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use super::fixture::{
     write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
 };

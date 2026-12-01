@@ -14,7 +14,7 @@ proptest! {
         sql_col in "[a-z_]{2,10}",
     ) {
         let mode = Mode::ALL[mode_idx];
-        let mut relay = RelayMachine::new();
+        let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
         relay.flush_harness_prefill(|_| vec![58, 22098, 25]).unwrap();
 
         let header_ids = canonical_mode_header_tokens_under_orient(mode);
@@ -60,19 +60,19 @@ proptest! {
         val_z in 0i64..1000i64,
     ) {
         let s_single = format!("SELECT '{quoted_mid};WHERE)</sql>' FROM {prefix_ident}");
-        prop_assert!(!sql_has_unclosed_quote(&s_single));
-        prop_assert!(!has_completed_close_tag_outside_literals(&s_single, Mode::Read));
+        prop_assert!(!portia_sql_types::lexer::sql_has_unclosed_quote(&s_single));
+        prop_assert!(!has_completed_close_tag_outside_literals(&s_single, Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote));
 
         let s_with_semi_and_where = format!("{s_single} WHERE {prefix_ident} = 1;\n</sql>");
-        prop_assert!(has_completed_close_tag_outside_literals(&s_with_semi_and_where, Mode::Read));
+        prop_assert!(has_completed_close_tag_outside_literals(&s_with_semi_and_where, Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote));
 
         let json_unclosed = format!("{{\"k\": \"{quoted_mid}</result>");
         prop_assert!(json_has_unclosed_string(&json_unclosed));
-        prop_assert!(!has_completed_close_tag_outside_literals(&json_unclosed, Mode::Result));
+        prop_assert!(!has_completed_close_tag_outside_literals(&json_unclosed, Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote));
 
         let json_closed = format!("{json_unclosed}\"}}\n</result>");
         prop_assert!(!json_has_unclosed_string(&json_closed));
-        prop_assert!(has_completed_close_tag_outside_literals(&json_closed, Mode::Result));
+        prop_assert!(has_completed_close_tag_outside_literals(&json_closed, Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote));
 
         let raw_tr = format!(
             "<|im_start|>user\n<tool_response>\n{{\"z_key\": {val_z}, \"a_key\": {val_a}}}\n</tool_response><|im_end|>\n"
@@ -118,7 +118,7 @@ proptest! {
     ) {
         let mode = Mode::ALL[mode_idx];
         let payload_bank = CartridgeBank::ModePayload(mode);
-        let mut relay = RelayMachine::new();
+        let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
         relay.flush_harness_prefill(|_| vec![1]).unwrap();
 
         if split_mode_bracket {

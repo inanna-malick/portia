@@ -362,7 +362,7 @@ pub fn export_safetensors_subcommand(
 pub fn verify_schedule_subcommand(schedule_json: &Path) -> Result<()> {
     let raw = std::fs::read_to_string(schedule_json)?;
     let spans: Vec<PenSpanRecord> = serde_json::from_str(&raw)?;
-    verify_single_pen_schedule(&spans)?;
+    verify_single_pen_schedule(&spans, portia_sql_types::lexer::sql_has_unclosed_quote)?;
     println!("{{\"ok\":true,\"verified_spans\":{}}}", spans.len());
     Ok(())
 }

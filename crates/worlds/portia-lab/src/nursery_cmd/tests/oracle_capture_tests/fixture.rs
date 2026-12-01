@@ -3,7 +3,7 @@
 
 pub(in crate::nursery_cmd) mod checkpoint_worker;
 
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
@@ -216,12 +216,12 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
                     .zip(harvested_payloads)
                 {
                     assert_eq!(rule_a, &rule_b);
-                    payloads.insert((rule_b.expected_mode().as_str(), payload.trim_end_matches('\n').to_owned()));
+                    payloads.insert((rule_b.expected_mode::<Mode>().as_str(), payload.trim_end_matches('\n').to_owned()));
                     let rule_idx = EpistemicRuleTag::ALL
                         .iter()
                         .position(|r| r == rule_a)
                         .expect("known rule");
-                    let verb_dim = if rule_a.expected_mode() == Mode::Write {
+                    let verb_dim = if rule_a.expected_mode::<Mode>() == Mode::Write {
                         classify_dml_verb_dim(payload)
                     } else {
                         76
@@ -231,7 +231,7 @@ pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for
                     // the oracle takes different admissible actions on each replay.
                     let (rules, write_dim) = route_map.entry(key).or_insert_with(|| (Default::default(), verb_dim));
                     rules.insert(rule_idx);
-                    if rule_a.expected_mode() == Mode::Write {
+                    if rule_a.expected_mode::<Mode>() == Mode::Write {
                         *write_dim = verb_dim;
                     }
                 }

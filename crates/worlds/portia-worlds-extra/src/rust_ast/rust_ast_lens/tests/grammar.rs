@@ -57,7 +57,7 @@ fn rust_ast_hole_grammar_cartridge_and_active_span_cartridge_constrain_payload_b
         );
     }
 
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(
         relay.active_span_cartridge(&cartridge),
         SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)

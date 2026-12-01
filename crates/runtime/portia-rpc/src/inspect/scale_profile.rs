@@ -2,6 +2,7 @@
 //! slot/site coordinate resolver shared across `portia-rpc` (`session.inspect`) and `portia-tui`
 //! (`TuiModelScaleSpec`, `0` shadow twins).
 
+use portia_sql_types::EpistemicRuleTag;
 pub use super::cartridge_probe::{
     discover_candidate_cartridge_paths, CartridgeTopologyProbe, SlotSpanProbe,
 };
@@ -10,7 +11,7 @@ use portia_arch::model_identity::{
 };
 use portia_core::TOTAL_RESERVED_SLOTS;
 use portia_core::{
-    EpistemicRuleTag, LayerIndex, LoopSiteCoord, ModelFamily, ModelSourceSpec,
+    LayerIndex, LoopSiteCoord, ModelFamily, ModelSourceSpec,
     RecurrentLoopTopology, INKLING_2_MINI_HIDDEN_SIZE,
 };
 use serde::{Deserialize, Serialize};

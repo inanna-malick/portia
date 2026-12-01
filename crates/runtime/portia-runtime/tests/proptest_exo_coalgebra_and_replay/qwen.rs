@@ -2,8 +2,8 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
 struct QwenCoalgebraEnv {
-    socket: Option<portia_core::SqlSessionSocket>,
-    last_access: Option<portia_core::SessionAccessMode>,
+    socket: Option<portia_sql_types::SqlSessionSocket>,
+    last_access: Option<portia_sql_types::SessionAccessMode>,
     version: u64,
     catalog_probed: bool,
     row_read: bool,
@@ -84,15 +84,15 @@ impl QwenCoalgebraEnv {
 impl CoalgebraDomainEnv<QwenChatMlProtocol> for QwenCoalgebraEnv {
     type Observation = MockObs;
 
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
     }
 
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.last_access
     }
 
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.last_access = Some(access);
     }
 
@@ -180,7 +180,7 @@ fn build_initial_qwen_prefill(
 fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
     use portia_core::bpe::{QWEN3_THINK_CLOSE, TOKEN_THINK_CLOSE};
     use portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
-    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
     use portia_runtime::canonical_mode_header_tokens_with_pieces;
 
     let policy = BankResolutionPolicy::AllRequestedMounted;

@@ -69,7 +69,7 @@ where
     let mut relay = RelayMachine::for_qwen_turn(
         worker.bank_resolution_policy(),
         wire_style,
-        thinking_tokens,
+        thinking_tokens, portia_sql_types::lexer::sql_has_unclosed_quote
     );
     let mut steps = 0usize;
     let mut partial_text = String::new();

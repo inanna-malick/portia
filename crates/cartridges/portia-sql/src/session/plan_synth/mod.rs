@@ -10,10 +10,11 @@
 mod dml;
 mod select;
 
+use portia_sql_types::EpistemicRuleTag;
 use crate::engine::parse_normalized_probe_command_typed_for_dialect;
 use crate::session::observation::strip_markdown_code_fence;
 use crate::{NormalizedProbeCommand, SqlDialectKind};
-use portia_core::{EpistemicRuleTag, Mode};
+use portia_core::Mode;
 use portia_sql_types::ResultPayload;
 use portia_runtime::plan_ended_complete_sentence;
 use sqlparser::ast::{Expr, ObjectName, Statement, TableFactor, Visit, Visitor};
@@ -529,7 +530,7 @@ mod tests {
         // Verify adversarial ANSI-quoted spaced/digit/punctuation headers and fallback safety:
         for rule in EpistemicRuleTag::ALL {
             let fallback = synthesize_step_grounded_plan_line(
-                rule.expected_mode(),
+                rule.expected_mode::<Mode>(),
                 rule,
                 "NOT VALID SQL <<< ::: \n ???",
             );

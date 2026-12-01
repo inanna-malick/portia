@@ -6,25 +6,25 @@ use crate::{CartridgeBank, Mode};
 fn sql_and_json_scanners_and_wire_normalizer_handle_quoted_literals_and_tags() {
     assert!(!has_completed_close_tag_outside_literals(
         "SELECT '</sql>' FROM t",
-        Mode::Read
+        Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(has_completed_close_tag_outside_literals(
         "SELECT '</sql>' FROM t;\n</sql>",
-        Mode::Read
+        Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(has_completed_close_tag_outside_literals(
         "{\"note\": \"</result>\"}\n</result>",
-        Mode::Result
+        Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(!has_completed_close_tag_outside_literals(
         "{\"note\": \"</result>",
-        Mode::Result
+        Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
 
-    assert!(sql_has_unclosed_quote("SELECT 'unclosed"));
-    assert!(!sql_has_unclosed_quote("SELECT 'escaped '' quote'"));
-    assert!(sql_has_unclosed_quote("SELECT \"unclosed"));
-    assert!(!sql_has_unclosed_quote("SELECT \"escaped \"\" quote\""));
+    assert!(portia_sql_types::lexer::sql_has_unclosed_quote("SELECT 'unclosed"));
+    assert!(!portia_sql_types::lexer::sql_has_unclosed_quote("SELECT 'escaped '' quote'"));
+    assert!(portia_sql_types::lexer::sql_has_unclosed_quote("SELECT \"unclosed"));
+    assert!(!portia_sql_types::lexer::sql_has_unclosed_quote("SELECT \"escaped \"\" quote\""));
     assert!(json_has_unclosed_string("{\"k\": \"unclosed"));
     assert!(json_has_unclosed_string(
         "{\"k\": \"escaped \\\" still open"
@@ -84,27 +84,27 @@ fn sql_and_json_scanners_and_wire_normalizer_handle_quoted_literals_and_tags() {
 
     assert!(has_completed_close_tag_outside_literals(
         "SELECT id FROM incidents -- don't include archived rows\nWHERE status = 'OPEN';\n</sql>",
-        Mode::Read
+        Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(!has_completed_close_tag_outside_literals(
         "SELECT id FROM incidents -- </sql>",
-        Mode::Read
+        Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(has_completed_close_tag_outside_literals(
         "SELECT id /* don't </sql> */ FROM incidents;\n</sql>",
-        Mode::Read
+        Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(has_completed_close_tag_outside_literals(
         "SELECT $$ it's </sql> $$ FROM incidents;\n</sql>",
-        Mode::Read
+        Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(!has_completed_close_tag_outside_literals(
         "Legacy logs used </report> and </tool_call> tags.",
-        Mode::Result
+        Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(has_completed_close_tag_outside_literals(
         "Legacy logs used </report> and </tool_call> tags.\n</result>",
-        Mode::Result
+        Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
 }
 
@@ -158,7 +158,7 @@ fn normalized_wire_chunk_preserves_user_prompt_envelopes_and_canonical_wire_stri
 
 #[test]
 fn plan_sampled_trunk_token_tracks_two_phase_banks_across_split_close_tags_and_utf8_literals() {
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1, 2, 3]).unwrap();
 
     let p_pro = relay.plan_sampled_trunk_token(5140, " PRO").unwrap();
@@ -200,7 +200,7 @@ fn plan_sampled_trunk_token_tracks_two_phase_banks_across_split_close_tags_and_u
 
     relay.flush_harness_prefill(|_| vec![248069, 198]).unwrap();
 
-    let mut read_relay = RelayMachine::new();
+    let mut read_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     read_relay.flush_harness_prefill(|_| vec![1]).unwrap();
     let m_read = read_relay
         .plan_sampled_trunk_token(TOKEN_SPACE_READ, " READ")

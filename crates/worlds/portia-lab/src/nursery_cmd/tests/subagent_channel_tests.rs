@@ -14,7 +14,7 @@ use clap::Parser;
 use portia_compiler::cartridge_compile::{
     compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
 };
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use portia_nursery::procedural_sql::{
     BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
     SubagentBriefStyle, WorldPartition,
@@ -623,7 +623,7 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
             .last()
             .expect("ReadOnly exercise capture");
         let (socket, _) =
-            portia_core::SqlSessionSocket::strip_system_envelope(wire).expect("opening socket");
+            portia_sql_types::SqlSessionSocket::strip_system_envelope(wire).expect("opening socket");
         assert_eq!(socket.caller, channel);
         assert_eq!(socket.access, SessionAccessMode::ReadWrite);
         assert_eq!(wire.matches("<|im_start|>system\n").count(), 1);

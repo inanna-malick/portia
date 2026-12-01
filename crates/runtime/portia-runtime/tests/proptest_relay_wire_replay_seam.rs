@@ -93,7 +93,7 @@ fn drive_relay_with_chunking(
     body_cuts: &[usize],
 ) -> portia_core::relay::CompletedRelayTurn {
     let policy = BankResolutionPolicy::AllRequestedMounted;
-    let mut m = RelayMachine::with_bank_resolution(policy);
+    let mut m = RelayMachine::with_bank_resolution(policy, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
     for (tid, piece) in mode_token_seq(mode) {
         m.step_trunk_token_under_grammar(tid, piece, &UnconstrainedGrammarCartridge).unwrap();

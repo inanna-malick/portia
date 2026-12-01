@@ -4,7 +4,7 @@
 
 pub(super) mod signed_wire_capture;
 
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use super::{
     execute_verified_driver_step, is_compiled_structural_payload_boundary,
     validate_alternating_chatml_roles, validate_terminal_prose, OracleCaptureHarvestConfig,

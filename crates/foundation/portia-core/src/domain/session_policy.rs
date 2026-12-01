@@ -10,8 +10,6 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SessionPolicyError {
-    #[error("unrecognized channel {0:?}; expected colleague or subagent")]
-    UnknownCaller(String),
     #[error("contradictory session write flags: `read_only` and `yolo` cannot both be true")]
     ContradictoryReadOnlyAndYolo,
     #[error("session resume request provided no action (expected cancel, decision/approve/deny, revise, index/choice, or reply/message)")]
