@@ -247,6 +247,34 @@ fn two_physical_receivers_consume_a_fit_and_guard_measured_transport() -> Result
         "{}",
         String::from_utf8_lossy(&fail.stderr)
     );
+    // A starved destination omits the entire transport and both of its receivers.
+    // A separate inhabited parallel rotation can still be fitted in rapid mode.
+    let mut sparse = input.clone();
+    sparse["lowered_circuit_plan_v2"]["circuit"] =
+        serde_json::to_value(plan.circuit.clone().unwrap().and(leaf("independent", 0)))?;
+    sparse["fit_evidence"]["stages"]["independent"] =
+        sparse["fit_evidence"]["stages"]["inject"].clone();
+    sparse["fit_evidence"]["stages"]["receive"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["fold"] != "fit" || row["role"] != "negative");
+    let sparse_input = root.join("sparse.json");
+    let sparse_out = root.join("sparse-request.json");
+    fs::write(&sparse_input, serde_json::to_vec(&sparse)?)?;
+    let sparse_run = run(&sparse_input, &sparse_out, &ck, &["--emit-fit-request"])?;
+    assert!(
+        sparse_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sparse_run.stderr)
+    );
+    let sparse_request: serde_json::Value = serde_json::from_slice(&fs::read(sparse_out)?)?;
+    let issued: Vec<_> = sparse_request["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(issued, ["independent"]);
     input["lowered_circuit_plan_v2"]["fitting"]["kernels"][0]["receivers"]
         .as_array_mut()
         .unwrap()
