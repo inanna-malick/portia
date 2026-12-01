@@ -255,9 +255,9 @@ pub struct FitEvidence {
     pub phase_carriers: BTreeMap<String, PhaseCarrierMeasurement>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_source:Option<NativeFitSource>,
-    /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
+    /// Cold/warm capture of the installed token-zero producer, keyed by the allocated native receiver leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    pub receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
     pub physical_histories: PhysicalFitHistories,
     /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
@@ -342,7 +342,7 @@ pub struct PreparedFit {
     pub obligations: BTreeMap<String, PipeSlotObligationSpec>,
     pub measured_kernels: Vec<PlannedKernel>,
     pub(super) active_groups: Option<BTreeSet<usize>>,
-    pub(super) pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    pub(super) receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
     pub native_groups:BTreeSet<usize>,
     pub(crate) partial:bool,
