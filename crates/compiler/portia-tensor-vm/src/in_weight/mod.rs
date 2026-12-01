@@ -119,7 +119,7 @@ impl RamHeadWeights {
         let sink = addr + self.key_dim - 1;
         let vhead = head * self.group;
         let first = vhead * self.value_dim;
-        for i in 0..h {
+        for (i, &out_weight) in readout.iter().enumerate() {
             // SiLU(+24) is linear; SiLU(-24) is negligible. On a hold the
             // sink keeps the key normalizer away from zero. Q never reads it.
             self.key[addr * h + i] = 24. * controls.write[i];
@@ -134,8 +134,8 @@ impl RamHeadWeights {
             for row in [first, first + 1] {
                 self.read_gate[row * h + i] = 32. * controls.read[i];
             }
-            self.out[i * self.width + first] = readout[i] / value_gains[0];
-            self.out[i * self.width + first + 1] = -readout[i] / value_gains[1];
+            self.out[i * self.width + first] = out_weight / value_gains[0];
+            self.out[i * self.width + first + 1] = -out_weight / value_gains[1];
         }
         Ok(())
     }

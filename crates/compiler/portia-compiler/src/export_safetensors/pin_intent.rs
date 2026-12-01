@@ -1,5 +1,8 @@
 use anyhow::{ensure, Context, Result};
-use portia_arch::{model_identity::EffectiveTokenizer, wire::PinIntentSpec};
+use portia_arch::{
+    model_identity::EffectiveTokenizer,
+    wire::{PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy},
+};
 use portia_tensor_vm::in_weight::{
     ports::{LexicalCommands, LexicalReceiver},
     RamHeadWeights,
@@ -58,6 +61,12 @@ pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpe
     Ok(())
 }
 
+fn lexical(driver: &PulseDriver) -> Result<&std::collections::BTreeMap<String, u32>> {
+    driver
+        .token_rows()
+        .context("semantic pulse requires a fitted physical receiver")
+}
+
 pub(super) fn lower(
     checkpoint: &Path,
     specs: &[PinIntentSpec],
@@ -70,7 +79,7 @@ pub(super) fn lower(
     for spec in specs {
         spec.validate(g.hidden_size())?;
         ensure!(
-            spec.layer.get() == 0,
+            spec.layer.get() == 0 && spec.rail_init == RailInitPolicy::DirectNative,
             "a downstream register requires consumer evidence after the bootstrapped rail"
         );
         ensure!(
@@ -78,7 +87,7 @@ pub(super) fn lower(
             "native lexical register requires input-layer DeltaNet"
         );
         for p in spec.ports() {
-            for (piece, &id) in &p.tokens {
+            for (piece, &id) in lexical(p)? {
                 ensure!(
                     tokenizer.token_id(piece) == Some(id),
                     "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
@@ -87,15 +96,13 @@ pub(super) fn lower(
         }
         for slot in &spec.slots {
             commands.push(LexicalCommands {
-                latch: slot.latch.tokens.values().copied().collect(),
-                clear: spec
-                    .span_close
-                    .tokens
+                latch: lexical(&slot.latch)?.values().copied().collect(),
+                clear: lexical(&spec.span_close)?
                     .values()
-                    .chain(slot.discharge.tokens.values())
+                    .chain(lexical(&slot.discharge)?.values())
                     .copied()
                     .collect(),
-                read: slot.read.tokens.values().copied().collect(),
+                read: lexical(&slot.read)?.values().copied().collect(),
             });
             slots.push(slot);
         }
@@ -117,7 +124,10 @@ pub(super) fn lower(
     let gains: Vec<_> = gains.into_iter().map(|v| v as f32).collect();
     let mut weights = RamHeadWeights::new(&g, slots.len())?;
     for (head, (slot, card)) in slots.iter().zip(&controls).enumerate() {
-        weights.pin_intent(head, card, &slot.readout, &gains)?;
+        let PinReadout::PhysicalVector { direction } = &slot.readout else {
+            anyhow::bail!("captured readout locus has no fitted physical direction");
+        };
+        weights.pin_intent(head, card, direction, &gains)?;
     }
     let mut hybrid =
         Qwen35HybridWidenPlan::zero_widen_identity(slots.len(), 0, 0, plan.output_strategy);

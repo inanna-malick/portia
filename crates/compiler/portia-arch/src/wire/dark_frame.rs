@@ -1,0 +1,122 @@
+//! A residual transport proposal, distinct from state private to a newly widened head.
+use crate::error::V2CompilerError;
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
+
+/// Index zero is the homogeneous rail. Data wires start at one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DarkWireId(pub NonZeroU16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DarkReadoutClaim {
+    /// The compensated *linear* word table annihilates every proposed column.
+    /// The stock disarmed-logit check also covers the RMS denominator.
+    ExactLinearNull,
+    /// The stock disarmed/cold/warm evidence determines the scope of the claim.
+    CheckedLowLeakage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OmegaDarkFrame {
+    pub claim: DarkReadoutClaim,
+    /// A unit vector, followed by mutually orthogonal unit data directions.
+    pub rail: Vec<f32>,
+    pub wires: Vec<Vec<f32>>,
+}
+
+impl OmegaDarkFrame {
+    pub fn validate(&self, hidden: usize) -> Result<(), V2CompilerError> {
+        let invalid = |reason: &str| V2CompilerError::WireIntegrity(reason.into());
+        if hidden == 0 || self.wires.len() >= hidden || self.wires.len() > usize::from(u16::MAX) {
+            return Err(invalid("invalid dark frame rank"));
+        }
+        let columns = std::iter::once(&self.rail).chain(&self.wires);
+        for (i, c) in columns.clone().enumerate() {
+            if c.len() != hidden || c.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("dark frame has an invalid column"));
+            }
+            for (j, u) in columns.clone().take(i + 1).enumerate() {
+                let dot: f64 = c
+                    .iter()
+                    .zip(u)
+                    .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                    .sum();
+                if (dot - f64::from(i == j)).abs() > 1e-5 {
+                    return Err(invalid("dark frame columns must be orthonormal"));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn wire(&self, id: DarkWireId) -> Option<&[f32]> {
+        self.wires
+            .get(usize::from(id.0.get()) - 1)
+            .map(Vec::as_slice)
+    }
+
+    /// After input RMSNorm this reader sees <u,h>/rms(h). Reference and data
+    /// directions use the same denominator, including the stock epsilon.
+    pub fn rail_reader(&self, gamma: &[f32]) -> Result<Vec<f32>, V2CompilerError> {
+        self.validate(gamma.len())?;
+        if gamma
+            .iter()
+            .any(|x| !x.is_finite() || (1. + *x).abs() < 1e-6)
+        {
+            return Err(V2CompilerError::WireIntegrity(
+                "native dark rail has a singular layer gain".into(),
+            ));
+        }
+        Ok(self
+            .rail
+            .iter()
+            .zip(gamma)
+            .map(|(u, g)| u / (1. + g))
+            .collect())
+    }
+
+    /// SiLU(x)*x + SiLU(-x)*(-x) = x*x. Every selected coordinate contributes
+    /// its observed squared activation at token zero, independently of KV.
+    /// A partial set of probes is allowed and its variation is checked at the
+    /// consumer. The compiled weights are ordinary widened SwiGLU slots.
+    pub fn bootstrap_slots(
+        &self,
+        post_attn_gamma: &[f32],
+        probe_count: usize,
+        amplitude: f32,
+    ) -> Result<safetensors_surgeon::LayerMlpAppendSpec, V2CompilerError> {
+        let h = post_attn_gamma.len();
+        self.rail_reader(post_attn_gamma)?;
+        if probe_count == 0
+            || probe_count > h
+            || probe_count > portia_core::TOTAL_RESERVED_SLOTS / 2
+            || !amplitude.is_finite()
+            || amplitude <= 0.
+        {
+            return Err(V2CompilerError::WireIntegrity(
+                "invalid token-0 rail amplitude or SwiGLU probe footprint".into(),
+            ));
+        }
+        let slots = probe_count * 2;
+        let mut gate = vec![0.; slots * h];
+        let mut down = vec![0.; slots * h];
+        for p in 0..probe_count {
+            let coordinate = p * h / probe_count;
+            for (j, sign) in [(0, 1.), (1, -1.)] {
+                let s = 2 * p + j;
+                gate[s * h + coordinate] = sign / (1. + post_attn_gamma[coordinate]);
+                for (i, &u) in self.rail.iter().enumerate() {
+                    down[i * slots + s] = amplitude * u / probe_count as f32;
+                }
+            }
+        }
+        Ok(safetensors_surgeon::LayerMlpAppendSpec {
+            layer_index: 0,
+            up_rows: gate.clone(),
+            gate_rows: gate,
+            down_cols: down,
+        })
+    }
+}

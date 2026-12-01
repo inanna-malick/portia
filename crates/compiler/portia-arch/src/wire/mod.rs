@@ -7,9 +7,11 @@ use crate::wire::audit::reflex::ReflexClampAudit;
 pub mod audit;
 pub mod placement;
 pub use portia_core::wire_layer as layer;
+mod dark_frame;
 pub mod manifest;
+pub use dark_frame::{DarkReadoutClaim, DarkWireId, OmegaDarkFrame};
 mod pin_intent;
-pub use pin_intent::{PinIntentPort, PinIntentSlot, PinIntentSpec};
+pub use pin_intent::{PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy};
 pub mod receipt;
 
 pub use self::layer::{
@@ -145,7 +147,7 @@ impl CompiledSlotBf16 {
         let wu: Vec<f64> = self.w_up.iter().map(|v| v.to_f64()).collect();
         let dot = |weights: &[f64]| {
             debug_assert_eq!(weights.len(), x.len());
-            weights.iter().zip(x).map(|(a,b)| a * b).sum::<f64>()
+            weights.iter().zip(x).map(|(a, b)| a * b).sum::<f64>()
         };
         let g = dot(&wg);
         let u = dot(&wu);
@@ -153,7 +155,9 @@ impl CompiledSlotBf16 {
     }
 }
 
-fn silu_f64(x: f64) -> f64 { x / (1.0 + (-x).exp()) }
+fn silu_f64(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -430,7 +434,10 @@ impl WireSlotEntryJson {
             )));
         }
         let span = self.slot_span();
-        let x_bf16 = x.iter().map(|&v| bf16::from_f64(v).to_f64()).collect::<Vec<_>>();
+        let x_bf16 = x
+            .iter()
+            .map(|&v| bf16::from_f64(v).to_f64())
+            .collect::<Vec<_>>();
         let mut pre_silu_gates = Vec::with_capacity(span);
         let mut post_swiglu_acts = Vec::with_capacity(span);
         for (wg_row, wu_row) in self.w_gate.iter().zip(&self.w_up).take(span) {
@@ -594,9 +601,17 @@ impl WireSlotEntryJson {
                 });
             }
         }
-        let w_gate = slots.iter().map(|s| s.w_gate.iter().map(|v| v.to_f32()).collect()).collect();
-        let w_up = slots.iter().map(|s| s.w_up.iter().map(|v| v.to_f32()).collect()).collect();
-        let w_down = (0..d).map(|r| slots.iter().map(|s| s.w_down[r].to_f32()).collect()).collect();
+        let w_gate = slots
+            .iter()
+            .map(|s| s.w_gate.iter().map(|v| v.to_f32()).collect())
+            .collect();
+        let w_up = slots
+            .iter()
+            .map(|s| s.w_up.iter().map(|v| v.to_f32()).collect())
+            .collect();
+        let w_down = (0..d)
+            .map(|r| slots.iter().map(|s| s.w_down[r].to_f32()).collect())
+            .collect();
         Ok(Self {
             slot_lo: base_intermediate_size + first.slot_offset,
             slot_hi: base_intermediate_size + first.slot_offset + span,
