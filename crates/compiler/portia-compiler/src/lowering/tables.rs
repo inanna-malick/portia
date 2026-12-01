@@ -22,12 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
+    measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
     pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
         BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     /// Allocation already chosen by an upstream domain adapter, verified against the compiled physical groups.
     pub selected_placement: Option<crate::ir::PlacementProfileReceipt>,
+    negative_native_residuals: BTreeMap<(TriggerHandle, LayerIndex), crate::numerics::StateMatrix>,
     fibers: BTreeMap<(TriggerHandle, LayerIndex), RuleCaptureData>,
     layers_by_trigger: BTreeMap<TriggerHandle, BTreeSet<usize>>,
     key_spans: BTreeMap<(KeySpanLocus, LayerIndex), KeySpanCapture>,
@@ -37,6 +40,34 @@ impl CaptureRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind one direction from the measured activation archive at this allocated leaf.
+    /// Distinct leaves may share a trigger and still have distinct motor readouts.
+    pub fn bind_target_direction(&mut self, label: &str, layer: LayerIndex, row: Vec<f64>) -> Result<(), V2CompilerError> {
+        let key = (label.to_owned(), layer);
+        if row.is_empty() || row.iter().any(|v| !v.is_finite()) || crate::numerics::normalize_unit_vec(&row).is_none() {
+            return Err(V2CompilerError::WireIntegrity(format!("invalid physical direction for {label} at {layer}")));
+        }
+        if self.measured_directions.get(&key).is_some_and(|v| v != &row) {
+            return Err(V2CompilerError::WireIntegrity(format!("conflicting physical directions for {label} at {layer}")));
+        }
+        self.measured_directions.insert(key, row);
+        Ok(())
+    }
+
+    pub(crate) fn target_direction<'a>(&'a self, label: &str, layer: LayerIndex, declared: &'a [f64], width: usize) -> Result<&'a [f64], V2CompilerError> {
+        let physical = self.measured_directions.get(&(label.to_owned(), layer));
+        let direction = match (declared.is_empty(), physical) {
+            (true, Some(row)) => row.as_slice(),
+            (false, None) => declared,
+            (false, Some(row)) if row == declared => declared,
+            _ => return Err(V2CompilerError::WireIntegrity(format!("missing or inconsistent measured target for {label} at {layer}"))),
+        };
+        if direction.len() != width || direction.iter().any(|x| !x.is_finite()) {
+            return Err(V2CompilerError::WireIntegrity(format!("invalid target dimension or value for {label} at {layer}")));
+        }
+        Ok(direction)
     }
 
     pub fn bind_headwind(&mut self, trigger: TriggerHandle, layer: LayerIndex, capture: crate::solvers::mlp::headwind::HeadwindCapture) -> &mut Self {
@@ -50,9 +81,36 @@ impl CaptureRegistry {
         layer: LayerIndex,
         envelope: crate::solvers::mlp::margin::MarginAssistCapture,
     ) -> &mut Self {
+        self.checked_margin_rails.remove(&(trigger, layer));
         self.margin_assists.insert((trigger, layer), envelope);
         self
     }
+
+    /// Bind the actual installed native rail, then confirm the readout at this
+    /// exact pre-MLP consumer. An inline affine readout is sufficient only for
+    /// explicitly calibrated programs which make no installed-rail claim.
+    pub fn bind_installed_margin_assist(&mut self, trigger: TriggerHandle, layer: LayerIndex, envelope: crate::solvers::mlp::margin::MarginAssistCapture, checkpoint: &std::path::Path) -> Result<(), V2CompilerError> {
+        let witness=envelope.homogeneous_rail.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("missing homogeneous rail witness".into()))?;
+        crate::export_safetensors::verify_installed_rail_producer(checkpoint,witness).map_err(|err|V2CompilerError::WireIntegrity(format!("installed margin rail: {err:#}")))?;
+        if layer.get()==0 {return Err(V2CompilerError::WireIntegrity("pre-MLP margin reader must follow the native rail producer".into()));}
+        let (shape,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(checkpoint,&format!("model.layers.{}.post_attention_layernorm.weight",layer.get()))?;
+        if shape != [witness.frame.rail.len()] {return Err(V2CompilerError::WireIntegrity("margin rail consumer norm width disagrees with frame".into()));}
+        let reader=witness.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>())?;
+        if reader.len()!=envelope.unit_bias_readout.len() || reader.iter().zip(&envelope.unit_bias_readout).any(|(&actual,&given)|f64::from(actual)!=given) {
+            return Err(V2CompilerError::WireIntegrity("margin readout differs from the installed gain-compensated rail at its pre-MLP consumer".into()));
+        }
+        self.bind_margin_assist(trigger,layer,envelope);
+        self.checked_margin_rails.insert((trigger,layer));
+        Ok(())
+    }
+
+    pub(crate) fn bind_model_margin_assist(&mut self, trigger:TriggerHandle, layer:LayerIndex, envelope:crate::solvers::mlp::margin::MarginAssistCapture, family:Option<&str>) -> Result<(),V2CompilerError> {
+        if envelope.homogeneous_rail.is_none(){self.bind_margin_assist(trigger,layer,envelope);return Ok(());}
+        let dir=family.and_then(|f|portia_arch::hf_cache::resolve_cached_snapshot_with(f,|dir|dir.join("config.json").is_file())).ok_or_else(||V2CompilerError::WireIntegrity("an installed homogeneous rail requires the local checkpoint".into()))?;
+        self.bind_installed_margin_assist(trigger,layer,envelope,&dir)
+    }
+
+    pub(crate) fn checked_margin_rail(&self, trigger:TriggerHandle,layer:LayerIndex)->bool {self.checked_margin_rails.contains(&(trigger,layer))}
 
     pub fn bind_locus(&mut self, locus: Locus, capture: LocusCapture) -> &mut Self {
         let n = capture.on_cursor_pre_mlp.nrows();
@@ -81,6 +139,16 @@ impl CaptureRegistry {
         };
         self.insert(axis.into(), capture.layer, data);
         self
+    }
+
+    /// Raw residual stream captured at the same negative cursors as the normalized MLP inputs.
+    pub fn bind_off_residuals(&mut self, trigger: TriggerHandle, layer: LayerIndex, rows: crate::numerics::StateMatrix) -> &mut Self {
+        self.negative_native_residuals.insert((trigger, layer), rows);
+        self
+    }
+
+    pub fn off_residuals(&self, trigger: TriggerHandle, layer: LayerIndex) -> Result<&crate::numerics::StateMatrix, V2CompilerError> {
+        self.negative_native_residuals.get(&(trigger, layer)).ok_or_else(|| V2CompilerError::WireIntegrity(format!("missing measured negative native residuals for {trigger} at {layer}")))
     }
 
     pub fn bind_key_span(&mut self, key_span: KeySpanLocus, capture: KeySpanCapture) -> &mut Self {

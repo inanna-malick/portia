@@ -12,6 +12,9 @@ use portia_core::{CartridgeBank, LayerIndex, LoopSiteCoord, MountPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use portia_arch::ir_id::{ConsecutiveGroupId, IrScope};
+
+fn pipe_sequence(ordinal: NonZeroU64) -> ConsecutiveGroupId { ConsecutiveGroupId::recipe(IrScope::recipe("portia.pipe.margin.v1"),ordinal) }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginAssistSite {
@@ -32,10 +35,20 @@ pub struct MarginAssistProfile {
 /// The exported recipe and physical file compiler share this exact stage tree.
 pub fn margin_assist_chain(
     plan: MarginAssistPlan,
-    group: NonZeroU64,
+    group: ConsecutiveGroupId,
     trigger: Locus,
     name: &str,
 ) -> Result<Circuit, V2CompilerError> {
+    microturn_chain(plan, group, trigger, name, true)
+}
+
+/// At a checkpoint without a homogeneous rail, the same measured actuator stages
+/// may steer a residual directly. These leaves carry no proportional-margin claim.
+pub fn adiabatic_rotation_chain(plan: MarginAssistPlan, group: ConsecutiveGroupId, trigger: Locus, name: &str) -> Result<Circuit, V2CompilerError> {
+    microturn_chain(plan, group, trigger, name, false)
+}
+
+fn microturn_chain(plan: MarginAssistPlan, group: ConsecutiveGroupId, trigger: Locus, name: &str, proportional: bool) -> Result<Circuit, V2CompilerError> {
     plan.validate().map_err(crate::ir::placement::error)?;
     let mut stages = Vec::new();
     for offset in 0..plan.turns {
@@ -47,10 +60,12 @@ pub fn margin_assist_chain(
                 length: plan.turns,
             })
             .map_err(crate::ir::placement::error)?;
-        let placeholder = Organ::MarginAssist {
-            layer: LayerIndex::new(0),
-            target_dir: Vec::new(),
-            angle: ChordalAngleRad::try_new(plan.angle_rad)?,
+        let angle = ChordalAngleRad::try_new(plan.angle_rad)?;
+        let layer = LayerIndex::new(0);
+        let placeholder = if proportional {
+            Organ::MarginAssist { layer, target_dir: Vec::new(), angle }
+        } else {
+            Organ::ResidualRotation { layer, target_dir: Vec::new(), angle }
         };
         let w = WireLeaf::new(trigger.into(), placeholder)
             .with_placement(StagePlacement::ProfileGuided {
@@ -92,7 +107,7 @@ pub(crate) fn expand(
             "obligation and microturn angles disagree"
         );
         let group = NonZeroU64::new(idx as u64 + 1).context("exhausted stance groups")?;
-        let c = margin_assist_chain(profile.plan, group, Locus::new(), &ob.obligation_id)?
+        let c = margin_assist_chain(profile.plan, pipe_sequence(group), Locus::new(), &ob.obligation_id)?
             .mounted_on(HostSpan::orient_trunk());
         for leaf in c.capture_plan()?.candidates {
             ensure!(
@@ -186,7 +201,7 @@ mod tests {
         };
         let circuit = margin_assist_chain(
             plan,
-            NonZeroU64::new(1).unwrap(),
+            pipe_sequence(NonZeroU64::new(1).unwrap()),
             Locus::new(),
             "conditional_mutation",
         )
@@ -198,6 +213,7 @@ mod tests {
 
         let env = MarginAssistCapture {
             native_margin_readout: vec![0., 1., 0., 0.],
+            homogeneous_rail: None,
             unit_bias_readout: vec![1., 0., 0., 0.],
             commitment_readout: vec![0., 0., 1., 0.],
             target_margin: 1.,

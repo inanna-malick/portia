@@ -93,3 +93,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=32 cargo test -p portia-sql"
 The grammar cartridge projects each warranted teacher rule and its current discovery phase through `cartridge/evidence.rs`. Capture this reading before executing the next action.
 
 The driver accepts an explicit session write policy when opening a typed database target, opening a scrubbed optionally isolated connection, seeding an in-memory database, or adopting a backend. The task-local commit axis is `TaskCommitState::{None, AwaitingVerification, Verified}`. The session ledger independently retains the targets of writes awaiting verification across tasks.
+
+- `recipes/elaborate/stance.rs` authors the checkpoint-bound sensor, motor, post-thinking brake and obligation clipboard. `recipes/adapter.rs` derives physical bank routing from those mounts and publishes the signed-world pack requirements.

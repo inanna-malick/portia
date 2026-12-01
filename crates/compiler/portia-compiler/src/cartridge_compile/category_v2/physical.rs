@@ -32,6 +32,9 @@ use std::{
 pub struct CategoryCircuitEvidence {
     pub on_cursor_pre_mlp: String,
     pub pivot_residuals: String,
+    /// Name of a singleton direction matrix in the signed capture archive.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub target_direction: Option<String>,
     pub off_cursor_pre_mlp: String,
     pub captured_after_layers: BTreeSet<LayerIndex>,
     #[serde(default)]
@@ -212,6 +215,13 @@ pub(super) fn emit(
             "physical tensor rows/widths differ for {}",
             leaf.rule
         );
+        if let Some(name) = &ev.target_direction {
+            ensure!(matches!(alloc.wire.organ(), Organ::ResidualRotation {..} | Organ::MarginAssist {..} | Organ::DampHeadwind {..}),
+                "unexpected delegated direction for {}",leaf.rule);
+            let target = matrix(name)?;
+            ensure!(target.nrows()==1 && target.hidden_dim()==d,"physical direction for {} must be a single checkpoint-width row",leaf.rule);
+            registry.bind_target_direction(&alloc.label,layer,target.row(0).to_vec())?;
+        }
         let expected_stage = stages.stages.iter()
             .find(|stage| stage.triggers.contains(&(alloc.wire.trigger(), layer)))
             .context("missing physical circuit capture stage")?;
@@ -278,7 +288,7 @@ pub(super) fn emit(
                 if let Some(previous) = margin_by_site.insert((alloc.wire.trigger(), layer), envelope) {
                     ensure!(previous == envelope, "conflicting margin readouts at one circuit trigger and site");
                 }
-                registry.bind_margin_assist(alloc.wire.trigger(), layer, envelope.clone());
+                registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;
             }
             Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
             other => bail!(

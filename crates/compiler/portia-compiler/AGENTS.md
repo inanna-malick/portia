@@ -78,3 +78,5 @@ Physical stage capture in `lowering/staged/` mounts allocated predecessor groups
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
 
 The same installed-rail verifier checks entire checkpoint custody and reads the producer's installed SwiGLU bytes for pre-MLP consumers. Paired cold/warm disarmed matrices have one ordered full-output-vocabulary logit row at each registered probe (up to 256 effective IDs per prefix); the hidden-state rail check covers every effective input ID at each prefix. The static semantic clipboard binds its fitted stages, BF16 coefficients, source substrate and exact native receiver; the stock fixture compares every named tensor to an independently constructed native register.
+
+`cartridge_compile/gpu_fit/grammar.rs` compiles an explicit native grammar program against its installed substrate. The ordinary sealed compile path authenticates the protocol and every Base passthrough route, checks mode overrides with the installed BPE and emits a zero-parameter manifest.

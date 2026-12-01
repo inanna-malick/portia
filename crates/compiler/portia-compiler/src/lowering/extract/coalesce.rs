@@ -174,6 +174,8 @@ pub(crate) fn compile_coalesced_group(
         crate::ir::Organ::MarginAssist {
             angle, target_dir, ..
         } => {
+            let declared_rail=target_dir.is_empty();
+            let target_dir = registry.target_direction(&first.label, host_layer, target_dir, d)?;
             let evidence = registry
                 .margin_assists
                 .get(&(group.trigger, host_layer))
@@ -183,6 +185,9 @@ pub(crate) fn compile_coalesced_group(
                             .into(),
                     )
                 })?;
+            if (declared_rail || evidence.homogeneous_rail.is_some()) && !registry.checked_margin_rail(group.trigger,host_layer) {
+                return Err(V2CompilerError::WireIntegrity("delegated margin requires an installed homogeneous rail at the actual pre-MLP consumer".into()));
+            }
             let controls =
                 StateMatrix::vstack("margin_assist_off_cursor", &neg_blocks)?.quantize_bf16();
             let (entry, mut audit, release_l2) = evidence.compile(
@@ -225,6 +230,7 @@ pub(crate) fn compile_coalesced_group(
             ..
         } => {
             use crate::solvers::mlp::headwind::{fit_damping, DampingFit};
+            let wrong_minus_right = registry.target_direction(&first.label,host_layer,wrong_minus_right,d)?;
             let passed =
                 registry.resolve(crate::ir::TriggerHandle::Locus(*passed_twin), host_layer)?;
             if cap.stage_provenance != passed.stage_provenance {

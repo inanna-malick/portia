@@ -1,4 +1,5 @@
 //! Hardware replay evidence for one grouped receiver pass.
+use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
 use crate::error::V2CompilerError;
 use crate::ir::regalloc::RegisterAllocationPlan;
 use crate::ir::{CaptureStageSpec, KeySpanLocus, TriggerHandle};
@@ -41,15 +42,25 @@ pub enum ReceiverInput {
     On(TriggerHandle, LayerIndex),
     Residual(TriggerHandle, LayerIndex),
     Off(TriggerHandle, LayerIndex),
+    OffResidual(TriggerHandle, LayerIndex),
     NaturalKey(KeySpanLocus, LayerIndex),
     BackgroundKey(KeySpanLocus, LayerIndex),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureHistory {
+    pub world_id: String,
+    pub pack: String,
+    pub fold: EvidenceFold,
+    pub role: EvidenceRole,
+    pub spans: Vec<CaptureBankSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputHistories {
     pub input: ReceiverInput,
     /// One physical token/bank history per matrix row, in capture order.
-    pub rows: Vec<Vec<CaptureBankSpan>>,
+    pub rows: Vec<CaptureHistory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +123,7 @@ impl CaptureStageSpec {
                 record(ReceiverInput::On(trig, l));
                 record(ReceiverInput::Residual(trig, l));
                 record(ReceiverInput::Off(trig, l));
+                record(ReceiverInput::OffResidual(trig, l));
             }
         }
         out
@@ -131,6 +143,10 @@ impl CaptureStageSpec {
             out.insert(ReceiverInput::On(t, l), &c.on_cursor_pre_mlp);
             out.insert(ReceiverInput::Residual(t, l), &c.pos_residuals);
             out.insert(ReceiverInput::Off(t, l), &c.off_cursor_pre_mlp);
+            out.insert(
+                ReceiverInput::OffResidual(t, l),
+                registry.off_residuals(t, l)?,
+            );
         }
         for &(key, win) in &self.key_spans {
             let l = win.target_gqa();
@@ -176,14 +192,54 @@ impl StageReplay {
         if self.histories.len() != shapes.len() || order.len() != shapes.len() {
             return Err(err("incomplete receiver row histories"));
         }
+        let by_input: BTreeMap<_, _> = self
+            .histories
+            .iter()
+            .map(|h| (h.input, h.rows.as_slice()))
+            .collect();
         for (input, history) in order.iter().zip(&self.histories) {
+            let companion = match *input {
+                ReceiverInput::On(t, l) => Some(ReceiverInput::Residual(t, l)),
+                ReceiverInput::Off(t, l) => Some(ReceiverInput::OffResidual(t, l)),
+                _ => None,
+            };
+            if companion
+                .is_some_and(|other| by_input.get(&other).copied() != Some(history.rows.as_slice()))
+            {
+                return Err(err(
+                    "normalized and native receiver operands use different physical cursors",
+                ));
+            }
             if *input != history.input
                 || shapes.get(input) != Some(&history.rows.len())
                 || history.rows.is_empty()
             {
                 return Err(err("missing or misidentified receiver rows"));
             }
-            for row in &history.rows {
+            for (index, origin) in history.rows.iter().enumerate() {
+                let valid_role = match *input {
+                    ReceiverInput::On(t, l) => {
+                        use crate::solvers::swiglu::polarity::CursorPolarity;
+                        let role = match registry.resolve(t, l)?.polarities.get(index) {
+                            Some(CursorPolarity::PlusOne) => EvidenceRole::Positive,
+                            Some(CursorPolarity::MinusOne) => EvidenceRole::Negative,
+                            Some(CursorPolarity::ZeroNeutral) => EvidenceRole::Background,
+                            None => return Err(err("receiver row has no signed polarity")),
+                        };
+                        role == origin.role
+                    }
+                    ReceiverInput::Off(..) => origin.role != EvidenceRole::Positive,
+                    _ => true,
+                };
+                if !valid_role {
+                    return Err(err(
+                        "physical receiver row disagrees with its measured role",
+                    ));
+                }
+                if origin.world_id.trim().is_empty() || origin.pack.trim().is_empty() {
+                    return Err(err("receiver row lacks a physical world or pack"));
+                }
+                let row = &origin.spans;
                 let Some(last) = row.last() else {
                     return Err(err("empty replay history"));
                 };
@@ -248,10 +304,12 @@ impl StageReplay {
                 ReceiverInput::On(_, l)
                 | ReceiverInput::Residual(_, l)
                 | ReceiverInput::Off(_, l)
+                | ReceiverInput::OffResidual(_, l)
                 | ReceiverInput::NaturalKey(_, l)
                 | ReceiverInput::BackgroundKey(_, l) => l.get(),
             };
-            for row in &history.rows {
+            for origin in &history.rows {
+                let row = &origin.spans;
                 for (i, span) in row.iter().enumerate() {
                     let earlier_token = i + 1 < row.len() || span.token_ids.len() > 1;
                     groups.extend(

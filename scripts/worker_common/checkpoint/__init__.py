@@ -45,6 +45,7 @@ from .digests import (
     compute_config_json_sha256,
     compute_framed_tokenizer_sha256,
     compute_rust_parity_checkpoint_config_sha256,
+    compute_installed_substrate_sha256,
     _hash_file_bounded,
     _compute_dir_digests,
 )

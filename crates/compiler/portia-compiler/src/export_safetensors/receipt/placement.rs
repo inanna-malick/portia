@@ -235,7 +235,7 @@ fn verify_placement<K: ManifestCoordKey>(
     ensure!(
         compiled.mode() == CompilationMode::ReleaseSealed
             && compiled.plan_sha256 == physical.plan_sha256
-            && compiled.request_sha256 == physical.request_sha256,
+            && compiled.numerical.as_ref().is_some_and(|fit| fit.request_sha256 == physical.request_sha256),
         "placement release requires this sealed fit request"
     );
     let profile = manifest

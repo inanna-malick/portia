@@ -1,7 +1,7 @@
 //! Portable, hash-bound fitter observations. Matrix ordinals refer to the Rust-emitted
 //! receiver input list; token histories are interned once for a multi-stage archive.
 use super::verify::{measure_stage, measure_stage_interference, CapturedStageInputs};
-use super::{CaptureBankSpan, InputHistories, ReceiverInput, StageInterferenceReport, StageReplay};
+use super::{CaptureHistory, InputHistories, ReceiverInput, StageInterferenceReport, StageReplay};
 use crate::error::V2CompilerError;
 use crate::ir::regalloc::RegisterAllocationPlan;
 use crate::ir::{
@@ -23,7 +23,7 @@ pub struct StageEvidenceArchive {
     pub plan_sha256: String,
     pub checkpoint_config_sha256: String,
     pub allocation_sha256: String,
-    pub histories: Vec<Vec<CaptureBankSpan>>,
+    pub histories: Vec<CaptureHistory>,
     pub stages: Vec<ArchivedStage>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +60,7 @@ impl ArchivedStagePass {
         &self,
         stage: &CaptureStageSpec,
         allocation: &RegisterAllocationPlan,
-        tapes: &[Vec<CaptureBankSpan>],
+        tapes: &[CaptureHistory],
         dir: &Path,
     ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let path = Path::new(&self.sidecar.sidecar_rel_path);
@@ -157,6 +157,7 @@ impl ArchivedStagePass {
                 pop(ReceiverInput::Off(trig, layer))?,
                 Default::default(),
             );
+            data.bind_off_residuals(trig, layer, pop(ReceiverInput::OffResidual(trig, layer))?);
             match trig {
                 TriggerHandle::Axis(a) => {
                     fiber.polarities = polarity
@@ -190,16 +191,32 @@ impl ArchivedStagePass {
     }
 }
 
+/// Operand pair at one measured physical precursor cursor. Indices address the archive's interned histories.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFitRow {
+    pub world_id: String,
+    pub pack: String,
+    pub history_index: usize,
+    pub fold: crate::cartridge_compile::gpu_fit::EvidenceFold,
+    pub role: crate::cartridge_compile::gpu_fit::EvidenceRole,
+    pub pre_mlp: Vec<f64>,
+    pub residual: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFitRows {
+    pub on: Vec<StagedFitRow>,
+    pub off: Vec<StagedFitRow>,
+}
+
 impl StageEvidenceArchive {
-    pub fn measure(
+    fn bound_directory(
         &self,
-        circuit: &Circuit,
         allocation: &RegisterAllocationPlan,
-        manifest: &WireCartridgeManifestJson,
         base_dir: &Path,
         expected_plan_sha256: &str,
         expected_checkpoint_sha256: &str,
-    ) -> Result<StageInterferenceReport, V2CompilerError> {
+    ) -> Result<std::path::PathBuf, V2CompilerError> {
         if !is_valid_sha256_hex(expected_plan_sha256)
             || !is_valid_sha256_hex(expected_checkpoint_sha256)
             || self.plan_sha256 != expected_plan_sha256
@@ -210,9 +227,150 @@ impl StageEvidenceArchive {
                 "staged archive differs from the pinned plan, checkpoint or allocation",
             ));
         }
-        let base = base_dir
-            .canonicalize()
-            .map_err(|e| invalid(e.to_string()))?;
+        let mut worlds = BTreeMap::new();
+        for history in &self.histories {
+            let origin = (history.pack.as_str(), history.fold);
+            if worlds
+                .insert(history.world_id.as_str(), origin)
+                .is_some_and(|prior| prior != origin)
+            {
+                return Err(invalid("a stage world crosses physical folds or packs"));
+            }
+        }
+        base_dir.canonicalize().map_err(|e| invalid(e.to_string()))
+    }
+
+    /// Read the same stage's isolated precursor operands used by the final physical interference check.
+    /// Publication additionally verifies the precursor's executable digest against the fitted coefficients.
+    pub fn predecessor_fit_rows(
+        &self,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        group_id: usize,
+        base_dir: &Path,
+        expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<StagedFitRows, V2CompilerError> {
+        let dir = self.bound_directory(
+            allocation,
+            base_dir,
+            expected_plan_sha256,
+            expected_checkpoint_sha256,
+        )?;
+        if crate::ir::regalloc::allocate_neural_registers(
+            circuit,
+            allocation.max_widened_slots_used,
+        )? != *allocation
+        {
+            return Err(invalid(
+                "fit source allocation differs from resolved circuit",
+            ));
+        }
+        let plan = circuit.capture_plan()?;
+        if plan.requires_binding || self.stages.len() != plan.stages.len() {
+            return Err(invalid(
+                "fit source does not cover the resolved capture plan",
+            ));
+        }
+        let stage = plan
+            .stages
+            .iter()
+            .find(|s| s.receiver_groups.contains(&group_id))
+            .ok_or_else(|| invalid("unknown fit receiver group"))?;
+        let archive = &self.stages[stage.stage_index];
+        if archive.receiver_groups != stage.receiver_groups {
+            return Err(invalid("fit source belongs to alternate receivers"));
+        }
+        let arm = &archive.predecessor;
+        if stage.predecessor_groups.is_empty() != arm.executable_sha256.is_none()
+            || arm
+                .executable_sha256
+                .as_deref()
+                .is_some_and(|s| !is_valid_sha256_hex(s))
+        {
+            return Err(invalid(
+                "fit source lacks its physical precursor executable",
+            ));
+        }
+        let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir)?;
+        replay.verify(
+            arm.executable_sha256.as_deref(),
+            stage,
+            &registry,
+            &plan.stages,
+            allocation,
+        )?;
+        let group = &allocation.coalesced_groups[group_id];
+        let trigger = group.trigger;
+        let layer = portia_core::LayerIndex::new(group.host_mlp_layer);
+        let fiber = registry.resolve(trigger, layer)?;
+        let order = stage.receiver_inputs(allocation);
+        let indices = |k| {
+            order
+                .iter()
+                .position(|a| *a == k)
+                .map(|i| arm.inputs[i].history_indices.as_slice())
+                .ok_or_else(|| invalid("missing fit source operand"))
+        };
+        let pair = |norm_key,
+                    raw_key,
+                    norm: &StateMatrix,
+                    raw: &StateMatrix|
+         -> Result<Vec<StagedFitRow>, V2CompilerError> {
+            let histories = indices(norm_key)?;
+            if histories != indices(raw_key)? || norm.hidden_dim() != raw.hidden_dim() {
+                return Err(invalid(
+                    "normalized and native fit operands refer to different physical rows or widths",
+                ));
+            }
+            histories
+                .iter()
+                .enumerate()
+                .map(|(i, &history_index)| {
+                    let origin = &self.histories[history_index];
+                    Ok(StagedFitRow {
+                        world_id: origin.world_id.clone(),
+                        pack: origin.pack.clone(),
+                        history_index,
+                        fold: origin.fold,
+                        role: origin.role,
+                        pre_mlp: norm.row(i).to_vec(),
+                        residual: raw.row(i).to_vec(),
+                    })
+                })
+                .collect()
+        };
+        Ok(StagedFitRows {
+            on: pair(
+                ReceiverInput::On(trigger, layer),
+                ReceiverInput::Residual(trigger, layer),
+                &fiber.on_cursor_pre_mlp,
+                &fiber.pos_residuals,
+            )?,
+            off: pair(
+                ReceiverInput::Off(trigger, layer),
+                ReceiverInput::OffResidual(trigger, layer),
+                &fiber.off_cursor_pre_mlp,
+                registry.off_residuals(trigger, layer)?,
+            )?,
+        })
+    }
+
+    pub fn measure(
+        &self,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        manifest: &WireCartridgeManifestJson,
+        base_dir: &Path,
+        expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<StageInterferenceReport, V2CompilerError> {
+        let base = self.bound_directory(
+            allocation,
+            base_dir,
+            expected_plan_sha256,
+            expected_checkpoint_sha256,
+        )?;
         measure_stage_interference(
             circuit,
             allocation,

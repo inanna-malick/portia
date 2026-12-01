@@ -121,6 +121,90 @@ class WorkerTest(unittest.TestCase):
             self.fit()
         self.assertEqual(self.outfile.read_bytes(), committed)
 
+    def test_root_weighted_fisher_is_invariant_to_replication_and_guard_changes(self):
+        self.fisher["inputs"].update(world_ids="worlds", row_weights="mass", pair_gram="paired")
+        self.fisher["kernel"] = {"kind": "fisher_diode", "slots": 2, "angle_rad": 0.11}
+        data = dict(
+            x=self.rows.repeat(1, 5),
+            r=self.rows.repeat(1, 5) * 2,
+            contrast=torch.tensor([0.0, 1.0] * 5),
+            worlds=torch.arange(7, dtype=torch.double)[:, None],
+            mass=torch.ones((7, 1), dtype=torch.double),
+            paired=torch.eye(10, dtype=torch.double),
+        )
+        self.write(data)
+        _, first = self.fit()
+        for name in ("x", "r", "worlds", "mass"):
+            data[name] = torch.cat((data[name], data[name][0:1]))
+        data["mass"][[0, 7]] = 0.5
+        self.fisher["selectors"]["fit_positive"].append(7)
+        data["x"][4:7] *= 37
+        data["r"][4:7] *= 100
+        self.write(data)
+        _, second = self.fit()
+        for key, arr in first.items():
+            self.assertTrue(torch.allclose(arr, second[key], rtol=1e-5, atol=1e-6), key)
+        data["paired"] = torch.zeros_like(data["paired"])
+        self.write(data)
+        _, unregularized = self.fit()
+        self.assertFalse(torch.allclose(unregularized["stage.1.gate"], first["stage.1.gate"]))
+        data["worlds"][4] = data["worlds"][1]
+        self.write(data)
+        with self.assertRaisesRegex(ValueError, "crosses fit and guard"):
+            self.fit()
+        data["worlds"][4] = 4
+        data["mass"][7] = 1.0
+        self.write(data)
+        with self.assertRaisesRegex(ValueError, "inverse physical root multiplicity"):
+            self.fit()
+
+    def test_middle_shard_bytes_are_bound_before_load_and_after_measurement(self):
+        from worker_common.checkpoint import (
+            compute_installed_substrate_sha256,
+            compute_rust_parity_checkpoint_config_sha256,
+        )
+
+        root = self.root / "checkpoint"
+        root.mkdir()
+        (root / "config.json").write_text('{"intermediate_size":8}')
+        (root / "tokenizer.json").write_text("{}")
+        shard = root / "model.safetensors"
+        save_file({"large": torch.zeros(65536, dtype=torch.float32)}, shard)
+        full = compute_installed_substrate_sha256(root)
+        sampled = compute_rust_parity_checkpoint_config_sha256(root)
+        stage = self.fisher.copy()
+        stage["kernel"] = {"kind": "laminar_transport"}
+        self.base["stages"] = [stage]
+        self.base["installed_substrate_sha256"] = full
+        self.write()
+
+        def flip():
+            with shard.open("r+b") as f:
+                i = shard.stat().st_size // 2
+                f.seek(i)
+                byte = f.read(1)
+                f.seek(i)
+                f.write(bytes([byte[0] ^ 1]))
+
+        flip()
+        self.assertEqual(compute_rust_parity_checkpoint_config_sha256(root), sampled)
+        self.assertNotEqual(compute_installed_substrate_sha256(root), full)
+        with patch("mech_interp.circuit_gpu_fitter.worker._load_model") as load:
+            with self.assertRaisesRegex(ValueError, "complete installed checkpoint"):
+                fit_request(self.infile, self.outfile, checkpoint_path=root, device="cpu")
+            load.assert_not_called()
+            flip()
+
+            def mutate(stage, inputs, model):
+                flip()
+                return {k: torch.ones(1) for k in stage.outputs}, {"fit_stat": 1.0}
+
+            with patch("mech_interp.circuit_gpu_fitter.worker.fit_stage", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "changed during physical fitting"):
+                    fit_request(self.infile, self.outfile, checkpoint_path=root, device="cpu")
+        self.assertFalse(self.outfile.exists())
+        self.assertFalse(list(self.root.glob("coefficients-*.safetensors")))
+
     def test_dark_control_measures_all_four_bf16_ports_and_rejects_pair_leakage(self):
         outcomes = torch.tensor([[1, 1, -1, 1], [-1, 0, 1, 1], [1, -1, 1, 1], [-1, 0, -1, 1.0]]).repeat(2, 1)
         frame = torch.eye(4)

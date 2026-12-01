@@ -131,6 +131,47 @@ def compute_rust_parity_checkpoint_config_sha256(snapshot_dir: Path | str | None
     return cfg_hasher.hexdigest()
 
 
+def compute_installed_substrate_sha256(snapshot_dir: Path | str) -> str:
+    """Full streaming, byte-identical identity for Rust InstalledSubstrate::read."""
+    root = Path(snapshot_dir)
+    config_path = root / "config.json"
+    cfg_bytes = config_path.read_bytes()
+    cfg = _pkg.json.loads(cfg_bytes)
+    text = cfg.get("text_config", cfg)
+    width = text.get("moe_intermediate_size", text.get("intermediate_size"))
+    if type(width) is not int or width <= 0:
+        raise ValueError("installed checkpoint lacks a physical intermediate size")
+    index = root / "model.safetensors.index.json"
+    if index.exists():
+        if (root / "model.safetensors").exists():
+            raise ValueError("ambiguous single-shard and indexed checkpoint for HF loading")
+        names = indexed_shards(index, index.read_bytes()) | {index.name}
+    else:
+        names = {"model.safetensors"}
+    names.update(("config.json", "tokenizer.json"))
+    for name in (
+        "generation_config.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "tokenizer.model",
+        "portia_model_provenance.json",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "chat_template.jinja",
+    ):
+        if (root / name).exists():
+            names.add(name)
+    files = {}
+    for name in sorted(names):
+        with (root / name).open("rb") as source:
+            files[name] = _pkg.hashlib.file_digest(source, "sha256").hexdigest()
+    if files["config.json"] != _pkg.hashlib.sha256(cfg_bytes).hexdigest():
+        raise ValueError("checkpoint config changed during substrate inspection")
+    record = _pkg.json.dumps([width, files], separators=(",", ":"), ensure_ascii=False).encode()
+    return _pkg.hashlib.sha256(b"portia.installed_substrate.v1\0" + record).hexdigest()
+
+
 def _hash_file_bounded(path: Path, max_bytes: int = 4 * 1024 * 1024) -> str:
     h = _pkg.hashlib.sha256()
     with path.open("rb") as fh:
