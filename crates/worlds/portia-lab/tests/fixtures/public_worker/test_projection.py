@@ -230,6 +230,10 @@ class PublicProjection(unittest.TestCase):
                 mode, _, reads = decide_on_fixture(db, "audience", "For trial Green Finch. " + request)
                 self.assertEqual(mode, "Result")
                 self.assertEqual(reads[-1]["rows"], [("2024-10-30", 5), ("2024-10-31", 7)])
+            mode, _, reads = decide_on_fixture(
+                db, "audience", "For trial Green Finch I need figures. What number of people attended each day?")
+            self.assertEqual(mode, "Result")
+            self.assertEqual(reads[-1]["rows"], [("2024-10-30", 5), ("2024-10-31", 7)])
             mode, question, _ = decide_on_fixture(
                 db, "audience", "For trial Green Finch. Give combined reach based on the daily counts.")
             self.assertEqual(mode, "Ask")

@@ -11,7 +11,7 @@ def decide(s):
     catalog = s.get("catalog", {})
 
     def tag_in(text):
-        m = re.search(r"\btrial\s+([A-Z][\w-]*(?:[ \t]+[A-Z0-9][\w-]*)*)", text)
+        m = re.search(r"\btrial\s+([A-Z][\w-]*(?:[ \t]+(?!I\b)[A-Z0-9][\w-]*)*)", text)
         return m.group(1).strip() if m else None
 
     replies = [str(t.get("observation", "")) for t in turns
@@ -120,7 +120,7 @@ def decide(s):
             r"(?=(?:please\s+)?" + verbs + r"\b)", text)
         kind, requested = None, text
         for part in parts:
-            command = re.search(r"\b" + verbs + r"\b|\bhow\s+many\b", part)
+            command = re.search(r"\b" + verbs + r"\b|\b(?:how\s+many|what\s+number(?:\s+of)?)\b", part)
             obj = part[command.end():] if command else part
             # Classify the object, excluding evidence, causes and instruments.
             obj = re.split(
