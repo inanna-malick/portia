@@ -7,7 +7,7 @@ use crate::engine::{scalar_from_wire_json, SqlRow};
 use crate::schema::TableSchema;
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
-    compile_epistemic_span_grammar, CatalogDiscovery, EpistemicSqlGrammarCartridge,
+    CatalogDiscovery, EpistemicSqlGrammarCartridge,
     SessionMutability, SqlDialectKind, SqlQueryBudget,
 };
 use anyhow::Result;
@@ -318,7 +318,7 @@ impl LiveSqlSessionDriver {
 
     pub fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {
         self.with_epistemic_cartridge(|cart| {
-            compile_epistemic_span_grammar(cart, mode)
+            self.grammar_cache.lock().unwrap_or_else(|e| e.into_inner()).at(cart)?.spec(mode)
         })?
     }
 
@@ -330,11 +330,11 @@ impl LiveSqlSessionDriver {
         self.with_epistemic_cartridge(|cart| {
             let legal_modes =
                 LegalModeSet::new(portia_core::PayloadGrammarAutomaton::legal_modes(cart));
+            let mut cache = self.grammar_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grammars = cache.at(cart)?;
             let mut specs_by_mode = BTreeMap::new();
             for &mode in legal_modes.as_slice() {
-                let spec =
-                    compile_epistemic_span_grammar(cart, mode)?;
-                specs_by_mode.insert(mode, spec);
+                specs_by_mode.insert(mode, grammars.spec(mode)?);
             }
             Ok((legal_modes, specs_by_mode))
         })?
