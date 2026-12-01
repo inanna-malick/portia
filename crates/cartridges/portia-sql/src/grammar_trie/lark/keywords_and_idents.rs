@@ -229,6 +229,7 @@ pub const PORTABLE_SQL_RESERVED_KEYWORDS: &[&str] = &[
     "rows",
     "savepoint",
     "select",
+    "separator",
     "session_user",
     "set",
     "show",

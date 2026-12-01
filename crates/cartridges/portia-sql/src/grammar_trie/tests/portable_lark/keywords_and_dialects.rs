@@ -122,7 +122,7 @@ fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_and_three_dialect_v
     }
     for must_quote in [
         "order", "group", "select", "where", "user", "check", "table", "index", "key", "lag",
-        "true", "false",
+        "true", "false", "separator",
     ] {
         assert!(is_portable_sql_reserved_keyword(must_quote));
     }
@@ -134,12 +134,13 @@ fn portable_sql_keyword_tables_and_lark_terminals_are_sorted_and_three_dialect_v
             if let Some((name, _rhs)) = rest.split_once(':') {
                 let kw = name.trim().to_ascii_lowercase();
                 k_count += 1;
-                assert!(is_portable_sql_reserved_keyword(&kw));
+                assert!(is_portable_sql_reserved_keyword(&kw), "missing portable keyword for K_{name}");
             }
         }
     }
     assert!((35..=50).contains(&k_count), "got {k_count}");
     assert_eq!(crate::SqlIdent::new("match").render_sql(), "\"match\"");
+    assert_eq!(crate::SqlIdent::new("separator").render_sql(), "\"separator\"");
     assert_eq!(
         crate::SqlIdent::new("materialized").render_sql(),
         "\"materialized\""
