@@ -29,7 +29,7 @@ use crate::inkling::{
 };
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge, is_inkling2_model_type,
-    is_unpatched_base_cartridge_sentinel, resolve_model_family, InspectedCartridge,
+    resolve_model_family, InspectedCartridge,
     ModelIdentityError, RuntimeProvenance, SnapshotProvenanceError, WorkerLaunchOptions,
 };
 use crate::numerics::checkpoint::io::{

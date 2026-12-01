@@ -355,88 +355,86 @@ pub(super) fn inspect_manifest_edits(
     let mut manifest_declares_zero_widen_identity = false;
     let mut pre_inspected_native: Option<(RuntimeProvenance, WireCartridgeManifestJson)> = None;
 
-    if !is_unpatched_base_cartridge_sentinel(cartridge_json) {
-        if let Ok(raw_bytes) = std::fs::read(cartridge_json) {
-            if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
-                if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(raw_str) {
-                    if raw_val
-                        .get("placement_kind")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("zero_widen_identity")
-                    {
-                        manifest_declares_zero_widen_identity = true;
-                    }
-                    if let Some(pd_val) = raw_val
-                        .get("projected_dense_edits")
-                        .filter(|v| !v.is_null())
-                    {
-                        let parsed_pd: Vec<WireProjectedDenseEditJson> =
-                            serde_json::from_value(pd_val.clone()).with_context(|| {
-                                format!(
-                                    "invalid `projected_dense_edits` in {}",
-                                    cartridge_json.display()
-                                )
-                            })?;
-                        manifest_projected_dense_edits = parsed_pd
-                            .into_iter()
-                            .map(WireProjectedDenseEditJson::into_spec)
-                            .collect::<Result<Vec<_>>>()
-                            .with_context(|| {
-                                format!(
-                                    "invalid `projected_dense_edits` entry in {}",
-                                    cartridge_json.display()
-                                )
-                            })?;
-                    }
-                    if !is_inkling_ckpt {
-                        if let Some(ns_val) = raw_val
-                            .get("native_slot_replacements")
-                            .filter(|v| !v.is_null())
-                        {
-                            let parsed_wire: Vec<WireNativeMlpReplaceSpecJson> =
-                                serde_json::from_value(ns_val.clone()).with_context(|| {
-                                    format!(
-                                        "invalid `native_slot_replacements` in {}",
-                                        cartridge_json.display()
-                                    )
-                                })?;
-                            manifest_wire_native_edits = parsed_wire.clone();
-                            manifest_native_slot_edits = parsed_wire
-                                .into_iter()
-                                .map(LayerNativeMlpReplaceSpec::from)
-                                .collect();
-                        }
-                    }
+    if let Ok(raw_bytes) = std::fs::read(cartridge_json) {
+        if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+            if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(raw_str) {
+                if raw_val
+                    .get("placement_kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("zero_widen_identity")
+                {
+                    manifest_declares_zero_widen_identity = true;
+                }
+                if let Some(pd_val) = raw_val
+                    .get("projected_dense_edits")
+                    .filter(|v| !v.is_null())
+                {
+                    let parsed_pd: Vec<WireProjectedDenseEditJson> =
+                        serde_json::from_value(pd_val.clone()).with_context(|| {
+                            format!(
+                                "invalid `projected_dense_edits` in {}",
+                                cartridge_json.display()
+                            )
+                        })?;
+                    manifest_projected_dense_edits = parsed_pd
+                        .into_iter()
+                        .map(WireProjectedDenseEditJson::into_spec)
+                        .collect::<Result<Vec<_>>>()
+                        .with_context(|| {
+                            format!(
+                                "invalid `projected_dense_edits` entry in {}",
+                                cartridge_json.display()
+                            )
+                        })?;
                 }
                 if !is_inkling_ckpt {
-                    let has_native_edits = !manifest_native_slot_edits.is_empty()
-                        || !options.native_slot_edits.is_empty();
-                    let has_proj_edits = !options.projected_dense_edits.is_empty()
-                        || !manifest_projected_dense_edits.is_empty();
-                    let is_native_placement = matches!(
-                        options.placement,
-                        Some(QwenExportPlacement::NativeSlotReplace)
-                    ) || (options.placement.is_none()
-                        && has_native_edits);
-                    let is_zero_slot_aux_export = !matches!(
-                        options.placement,
-                        Some(QwenExportPlacement::ZeroWidenIdentity { .. })
-                    ) && has_proj_edits;
-                    if (is_native_placement && (has_native_edits || has_proj_edits))
-                        || is_zero_slot_aux_export
+                    if let Some(ns_val) = raw_val
+                        .get("native_slot_replacements")
+                        .filter(|v| !v.is_null())
                     {
-                        let (prov, cart) = inspect_native_slot_manifest_pre_widen_guard(
-                            checkpoint_dir,
-                            cartridge_json,
-                            &raw_bytes,
-                            raw_str,
-                            &options.launch_options,
-                        )
-                        .context(
-                            "checkpoint <-> zero-widen-delta cartridge provenance verification failed before safetensors export",
-                        )?;
-                        pre_inspected_native = Some((prov, cart));
+                        let parsed_wire: Vec<WireNativeMlpReplaceSpecJson> =
+                            serde_json::from_value(ns_val.clone()).with_context(|| {
+                                format!(
+                                    "invalid `native_slot_replacements` in {}",
+                                    cartridge_json.display()
+                                )
+                            })?;
+                        manifest_wire_native_edits = parsed_wire.clone();
+                        manifest_native_slot_edits = parsed_wire
+                            .into_iter()
+                            .map(LayerNativeMlpReplaceSpec::from)
+                            .collect();
                     }
+                }
+            }
+            if !is_inkling_ckpt {
+                let has_native_edits = !manifest_native_slot_edits.is_empty()
+                    || !options.native_slot_edits.is_empty();
+                let has_proj_edits = !options.projected_dense_edits.is_empty()
+                    || !manifest_projected_dense_edits.is_empty();
+                let is_native_placement = matches!(
+                    options.placement,
+                    Some(QwenExportPlacement::NativeSlotReplace)
+                ) || (options.placement.is_none()
+                    && has_native_edits);
+                let is_zero_slot_aux_export = !matches!(
+                    options.placement,
+                    Some(QwenExportPlacement::ZeroWidenIdentity { .. })
+                ) && has_proj_edits;
+                if (is_native_placement && (has_native_edits || has_proj_edits))
+                    || is_zero_slot_aux_export
+                {
+                    let (prov, cart) = inspect_native_slot_manifest_pre_widen_guard(
+                        checkpoint_dir,
+                        cartridge_json,
+                        &raw_bytes,
+                        raw_str,
+                        &options.launch_options,
+                    )
+                    .context(
+                        "checkpoint <-> zero-widen-delta cartridge provenance verification failed before safetensors export",
+                    )?;
+                    pre_inspected_native = Some((prov, cart));
                 }
             }
         }

@@ -42,7 +42,7 @@ pub use error::{
 pub use stdio_client::{
     build_http_worker_reqwest_client, connect_configured_http_worker, connect_worker_from_specs,
     derive_worker_origin_url, hash_local_file_sha256, is_http_worker_url, is_inkling_worker_model,
-    is_remote_http_worker_url, is_remote_worker_target, is_unpatched_base_cartridge_sentinel,
+    is_remote_http_worker_url, is_remote_worker_target,
     normalize_worker_rpc_endpoints,
     resolve_and_inspect_worker_cartridge, resolve_cartridge_request_spec_with_env,
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
