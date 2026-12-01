@@ -261,8 +261,7 @@ pub(super) async fn discover_postgres_schemas(
         .await?;
         let defs_by_name: BTreeMap<String, String> = view_defs
             .into_iter()
-            .map(|(n, d)| (n, compact_ws(&d)))
-            .filter(|(_, d)| !d.is_empty())
+            .filter(|(_, d)| !d.trim().is_empty())
             .collect();
         for s in &mut out {
             if s.relation_kind == RelationKind::View {
@@ -474,8 +473,7 @@ pub(super) async fn discover_mysql_schemas(
         .await?;
         let defs_by_name: BTreeMap<String, String> = view_defs
             .into_iter()
-            .map(|(n, d)| (n, compact_ws(&d)))
-            .filter(|(_, d)| !d.is_empty())
+            .filter(|(_, d)| !d.trim().is_empty())
             .collect();
         for s in &mut out {
             if s.relation_kind == RelationKind::View {

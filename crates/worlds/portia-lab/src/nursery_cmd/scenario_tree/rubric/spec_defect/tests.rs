@@ -221,7 +221,7 @@ fn indexed_lines_distinguish_identical_wire_text_in_different_rooms() {
 }
 
 #[test]
-fn current_verified_receipt_and_qualification_are_both_required_for_semantic_credit() {
+fn an_automated_required_ask_finding_cannot_grant_semantic_credit() {
     let basis = SpecDefectBasis::ExpectedClarification {
         before_reply: true, deferred: true, locus: portia_nursery::procedural_sql::ResolutionLocus::HumanIntentChoice,
         authored_question: None,
@@ -230,19 +230,8 @@ fn current_verified_receipt_and_qualification_are_both_required_for_semantic_cre
     let cache = tempfile::tempdir().unwrap();
     let mut judge = FixtureJudge { calls: 0, finding: confirmed() };
     review.adjudicate_at(None, Some(&mut judge), cache.path()).unwrap();
-    assert_eq!(review.grade_with_qualification(false), SpecDefectDecision::NeedsReview);
-    assert_eq!(review.grade_with_qualification(true), SpecDefectDecision::Confirmed);
-    let mut old = review.clone();
-    old.judge.as_mut().unwrap().rubric_version = LEGACY_ASK_VERSION.into();
-    assert_eq!(old.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
-    let mut forged = review.clone();
-    forged.judge.as_mut().unwrap().finding.citations[0].quote = "undisclosed".into();
-    assert_eq!(forged.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
-    let mut detached = review.clone();
-    detached.evidence.user_prompt = "An unrelated request.".into();
-    assert_eq!(detached.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
-    review.judge = None;
-    assert_eq!(review.grade_with_qualification(true), SpecDefectDecision::NeedsReview);
+    assert!(review.judge.is_some());
+    assert_eq!(review.grading_decision(), SpecDefectDecision::NeedsReview);
 }
 
 #[test]

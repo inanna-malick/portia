@@ -417,6 +417,7 @@ mod tests {
             let mut total = [0; 2];
             let mut policy_folds = BTreeSet::new();
             let mut localized_folds = BTreeSet::new();
+            let mut supervised_languages = [BTreeMap::<Mode, BTreeSet<_>>::new(), BTreeMap::new()];
             let mut largest_batch = [0; 2];
             let mut seeds = [BTreeSet::new(), BTreeSet::new()];
             let mut projections = [BTreeSet::new(), BTreeSet::new()];
@@ -508,6 +509,7 @@ mod tests {
                                 assert_eq!(Some(&step.payload), node.ask_reply.as_ref());
                                 localized_folds.insert(tree.world.partition().operational_world_fold(tree.world.seed()) % 2);
                             }
+                            supervised_languages[fold].entry(step.mode).or_default().insert(node.language());
                             inventory.entry(rule).or_default().insert(tree.world.seed());
                         }
                     }
@@ -517,6 +519,14 @@ mod tests {
                 let census: BTreeMap<_,_> = decisions[fold].iter().map(|(quota, histories)| (*quota,
                     (histories.len(), histories.iter().map(|(seed, _)| seed).collect::<BTreeSet<_>>().len()))).collect();
                 eprintln!("{channel:?} fold {fold}: decisions and independent seeds {census:?}, warm {}/{}", warm[fold], total[fold]);
+                for mode in [Mode::Probe, Mode::Read, Mode::Ask, Mode::Abstain, Mode::Write] {
+                    let languages = &supervised_languages[fold][&mode];
+                    if channel.is_subagent() {
+                        assert_eq!(languages, &BTreeSet::from([crate::procedural_sql::ScenarioLanguage::English]));
+                    } else {
+                        assert!(languages.len() >= 4, "fold {fold} {mode:?}: {languages:?}");
+                    }
+                }
                 assert_eq!(seeds[fold].len(), 12);
                 assert_eq!(largest_batch[fold], 4);
                 for (quota, minimum) in [("hold", 12), ("sharp", 6), ("external", 6), ("billing sharp", 1), ("storage", 1)] {

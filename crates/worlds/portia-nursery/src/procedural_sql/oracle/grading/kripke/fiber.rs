@@ -213,7 +213,7 @@ struct Candidate<'a> {
     prior: Vec<(&'a str, &'a WireVisiblePage)>,
     /// Each member law retains just the earlier reads certified on every world so far.
     prior_candidates: Vec<Vec<usize>>,
-    subset_projections: Vec<Option<String>>,
+    subset_projections: Vec<Option<subset_mean::AggregateInputs>>,
     exact_projection: projections::Projections,
     scalar_projections: Vec<projections::Projections>,
     event_proofs: Vec<event_rows::EventProof>,
@@ -378,9 +378,9 @@ impl Candidate<'_> {
                         BoundWitness::NonNegativeMeanRowsSql(sql) => {
                             let members = query(conn, sql).await?;
                             if let Some(projection) = projection {
-                                let proof = match query(conn, projection).await {
+                                let proof = match query(conn, &projection.sql).await {
                                     Ok(inputs) => {
-                                        subset_mean::lower_bound(&members, &inputs, &actual)
+                                        subset_mean::lower_bound(projection, &members, &inputs, &actual)
                                     }
                                     Err(_) => None,
                                 };
@@ -642,9 +642,9 @@ fn check_cursor(
         covered_count_sql: ledger.covered_slice_directive_at.and_then(|_| covered_slice::count_reference(&reference)),
         subset_projections: witnesses
             .iter()
-            .map(|w| match w {
-                BoundWitness::NonNegativeMeanRowsSql(sql) => {
-                    subset_mean::inputs_sql(receipt.sql, sql)
+            .map(|w| match (w, &turn.read_obligation) {
+                (BoundWitness::NonNegativeMeanRowsSql(sql), ReadObligation::Threshold { comparison, target, .. }) => {
+                    subset_mean::inputs_sql(receipt.sql, sql, (*comparison, *target))
                 }
                 _ => None,
             })
@@ -679,23 +679,14 @@ fn check_cursor(
         anyhow::Ok(())
     })?;
     if let Some(first) = candidate.relations.first() {
-        let width = first.actual.columns.len();
-        let mut key = vec![false; width];
-        // Resolve physical keys from SQLite metadata, including aliased output names.
+        let minimum_width = alternate_projections.iter().map(Vec::len)
+            .fold(first.expected.columns.len(), usize::min);
+        let origins = projections::OriginCheckedProjection::inspect(db, candidate.sql, &reference, first, minimum_width)?;
         let all: Vec<_> = (0..first.expected.columns.len()).collect();
-        if width > all.len() || alternate_projections.iter().any(|p| p.len() < width) {
-            let reference_tables = read_tables(db, [reference.as_ref()]).map_err(F::Evaluation)?;
-            for table in read_tables(db, [receipt.sql]).map_err(F::Evaluation)?.intersection(&reference_tables) {
-                let schema = db.discover_table_schema(table)?;
-                for (i, origin) in portia_sql::projected_origins(db, receipt.sql, table).map_err(|e| F::Evaluation(e.to_string()))?.into_iter().enumerate() {
-                    key[i] |= origin.is_some_and(|name| schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name) && c.is_primary_key()));
-                }
-            }
-        }
         let mut extra = None;
         for required in std::iter::once(&all).chain(alternate_projections) {
-            if let Some(mapping) = projections::relation_mapping(&candidate.relations, required, &key) {
-                let perfect = (0..width).all(|i| mapping.contains(&i) || key[i]);
+            if let Some(mapping) = origins.mapping(&candidate.relations, required) {
+                let perfect = origins.only_extra_keys(&mapping);
                 if perfect { return Ok(OracleCheck::default()); }
                 extra = Some(OracleCheck::default().downgrade_unless(false, crate::procedural_sql::ClearanceCode::ExtraProjection));
             }

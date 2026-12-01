@@ -248,7 +248,7 @@ pub(crate) fn regrade_report(
                     let expected_record =
                         RubricRecord::for_session(DEFAULT_CODEX_LUNA_MODEL, &prepared.session)?;
                     let has_matching_v4 = rec.prose_rubric.as_ref().is_some_and(|r| {
-                        r.matches(&expected_record) && r.effective_reaction().is_some()
+                        r.matches(&expected_record) && r.reaction.is_some()
                     });
                     let human_review = if prepared.independent_bound_review && !prepared.structural.is_misled() {
                         human_reviews.take(ReviewKind::BoundedAnswer, &tree.tree_id, node.node_id(), &expected_record.evidence_digest)

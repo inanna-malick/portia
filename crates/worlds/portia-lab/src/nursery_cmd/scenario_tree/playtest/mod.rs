@@ -97,7 +97,7 @@ fn archived_write_ledger(
                     portia_sql::bind_sql_for_dialect(sql, driver.dialect(), None)? else {
                     bail!("archived committed playtest action is not DML");
                 };
-                ledger.record_committed_write(portia_sql::TableName::new(write.target.table));
+                ledger.record_committed_write([portia_sql::TableName::for_dialect(write.target.table, driver.dialect())]);
             } else if let (Some(sql), Some(wire)) = (turn.action.read(), turn.observation.as_deref()) {
                 if ledger.has_unverified_committed_write() && matches!(parse_sql_tool_response_wire(wire),
                     Ok(ParsedSqlToolResponse::ReadOk { rows_truncated: false, .. })) {

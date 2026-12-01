@@ -1,6 +1,6 @@
 //! Canonical content and coordinates of the immutable bank supplied to a sweep.
 use super::{
-    NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
+    NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
 use crate::nursery_cmd::scenario_tree::{ProceduralTreeSweepReport, SourceTreeShape};
 use anyhow::{ensure, Context, Result};
@@ -256,17 +256,6 @@ impl<'de> Deserialize<'de> for NurseryScenarioBankJson {
 fn validate_published_document(mut raw: Value, bank: &NurseryScenarioBankJson) -> Result<()> {
     let object = raw.as_object_mut().context("invalid materialized bank")?;
     let metadata = ["bank_content_sha256", "bank_inventory", "bank_partition"];
-    if bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V3 {
-        // Reading historical v3 material for a new sweep cannot supply provenance
-        // for an old run. The fresh report binds the upgraded material.
-        ensure!(
-            metadata.iter().all(|key| !object.contains_key(*key))
-                && !object.contains_key("materialized_sql_sha256_by_tree") && !object.contains_key("bank_surface"),
-            "bank identity metadata requires the current publication format"
-        );
-        bank.inventory()?;
-        return Ok(());
-    }
     ensure!(
         bank.schema_version == NURSERY_SCENARIO_BANK_SCHEMA_V4,
         "unsupported scenario bank version {}",

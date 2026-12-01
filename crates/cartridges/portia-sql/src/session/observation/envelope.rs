@@ -71,6 +71,8 @@ pub struct WriteCommitReceipt {
     pub db_version_after: u64,
     pub rows_affected: usize,
     pub mutated_tables: BTreeSet<TableName>,
+    #[serde(default)]
+    pub effect_coverage: crate::backend::WriteEffectCoverage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +145,7 @@ struct DriverObservationWire {
     mode: Mode,
     ok: bool,
     db_version: u64,
+    #[serde(with = "crate::table_name::versions_wire")]
     table_versions: BTreeMap<TableName, u64>,
     columns: Vec<String>,
     rows: Vec<Vec<serde_json::Value>>,

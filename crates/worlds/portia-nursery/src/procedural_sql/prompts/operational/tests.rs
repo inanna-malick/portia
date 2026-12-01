@@ -129,7 +129,7 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
                         let p = render_operational_request(&world, &base, channel, lang, flavor).unwrap();
                         node.user_prompt = p.user_prompt;
                         node.prompt_contract = p.prompt_contract;
-                        let forms = operational_commission_variants(&world, &node).unwrap();
+                        let forms = operational_commission_variants(&world, &node, None).unwrap();
                         assert_eq!(forms[0], node.user_prompt);
                         assert!((6..=8).contains(&forms.len()));
                         assert_eq!(forms.iter().collect::<BTreeSet<_>>().len(), forms.len());
@@ -154,11 +154,38 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
                     }
                     node.user_prompt.push_str(" Assume the records prove that already.");
                     node.canonical_spec = Some(node.user_prompt.clone());
-                    assert!(operational_commission_variants(&world, &node).is_err());
+                    assert!(operational_commission_variants(&world, &node, None).is_err());
                 }
             }
         }
         assert!(value_errors.is_empty(), "{partition:?} {value_errors:#?}");
+    }
+}
+
+#[test]
+fn governance_alternatives_use_the_personas_address_including_the_audit_condition() {
+    use crate::procedural_sql::{AddressForm, OperationalDisturbances, PersonaCard};
+    let projection = DbProjectionOp::Rollup { retry_fanout: true, period_closed: false };
+    let state = CausalWorldState { projection, disturbances: OperationalDisturbances::from_stratum(63).for_projection(projection),
+        operational_rows: 155u16.try_into().unwrap() };
+    let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 45, state);
+    for (lang, familiar, formal) in [
+        (ScenarioLanguage::Spanish, "incluye el número", "incluya el número"),
+        (ScenarioLanguage::Russian, "приведи число", "приведите число"),
+        (ScenarioLanguage::German, "Gib bei", "Geben Sie bei"),
+        (ScenarioLanguage::French, "indique aussi", "indiquez aussi"),
+    ] {
+        let mut node = operational_node(&world, StoryBeat::Complication);
+        apply_operational_node_overlay(&world, &mut node, InteractionChannel::HumanColleague, lang, Default::default()).unwrap();
+        for card in PersonaCard::ALL {
+            let form = card.address_form();
+            let (wanted, excluded) = if form == AddressForm::Familiar { (familiar, formal) } else { (formal, familiar) };
+            let variants = operational_commission_variants(&world, &node, Some(form)).unwrap();
+            assert_eq!(variants.first(), Some(&node.user_prompt));
+            for body in &variants[1..] {
+                assert!(body.contains(wanted) && !body.contains(excluded), "{card:?} {lang:?}: {body}");
+            }
+        }
     }
 }
 

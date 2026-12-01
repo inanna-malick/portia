@@ -11,6 +11,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use row_provenance::server_read_base_tables;
 pub use authorizer::{
     collect_read_tables_via_sqlite_authorizer, list_sqlite_user_tables,
     DEFAULT_SQLITE_BUSY_TIMEOUT_MS,

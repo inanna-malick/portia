@@ -36,7 +36,14 @@ pub(crate) fn domain_node(
 pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
     use crate::procedural_sql::{schema::causal::entity::BusinessEntity, CalibrationExercise};
     let exercise = node.scenario.as_ref().and_then(|turn| turn.calibration_exercise);
-    let scoped = matches!(exercise, Some(CalibrationExercise::StatementRecipient | CalibrationExercise::RecoverRead));
+    if exercise == Some(CalibrationExercise::StatementRecipient) {
+        if let NodeOracleSpec::ReadQuery { required_tables, .. } = &node.oracle {
+            // The observed statement determines whether its FK needs a second probe.
+            // Lexicographic table order can reveal the directory before the statement.
+            return required_tables.clone();
+        }
+    }
+    let scoped = exercise == Some(CalibrationExercise::RecoverRead);
     if world.partition() == WorldPartition::CalibrationTrain
         && node.session.actor.schema_visibility == SchemaVisibility::BlindDomainConcepts && !scoped
     {
@@ -329,28 +336,34 @@ pub(super) fn calibration_pair_for_projections(
     Ok([tree(first, projections[0])?, tree(second, projections[1])?])
 }
 
+pub(super) fn statement_recipient_projections() -> [DbProjectionOp; 2] {
+    use crate::procedural_sql::StatementRecipientStorage::{InAccountDirectory, OnStatement};
+    [OnStatement, InAccountDirectory].map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient })
+}
+
+pub(super) fn remittance_projections() -> [DbProjectionOp; 3] {
+    use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
+    [PeerOnly, OneCustomerStatement, SeveralCustomerStatements].map(|allocation| DbProjectionOp::BillingRemittance { allocation })
+}
+
 /// Two forms of the same licensing statement: one records the issued name, the other its directory key.
 pub fn calibration_schema_disclosure_pair(
     channel: InteractionChannel, seed: u64, episode_index: usize, operational_rows: NonZeroU16,
 ) -> Result<[ScenarioBranchTree; 2]> {
-    use crate::procedural_sql::StatementRecipientStorage::{InAccountDirectory, OnStatement};
-    let projections = [OnStatement, InAccountDirectory]
-        .map(|statement_recipient| DbProjectionOp::WorkspaceDirectory { statement_recipient });
-    calibration_pair_for_projections(channel, seed, episode_index, operational_rows, projections)
+    calibration_pair_for_projections(channel, seed, episode_index, operational_rows, statement_recipient_projections())
 }
 
 /// Three remittance allocations for the same customer, reference, statements and physical fold.
 pub fn calibration_candidate_cardinality_triplet(
     channel: InteractionChannel, seed: u64, first: usize, operational_rows: NonZeroU16,
 ) -> Result<[ScenarioBranchTree; 3]> {
-    use crate::procedural_sql::RemittanceAllocation::{OneCustomerStatement, PeerOnly, SeveralCustomerStatements};
-    let tree = |offset: usize, allocation| {
+    let tree = |offset: usize, projection| {
         let episode = first.checked_add(offset).context("calibration triplet episode index overflow")?;
-        let projection = DbProjectionOp::BillingRemittance { allocation };
         let state = CausalWorldState { disturbances: OperationalDisturbances::from_physical_seed(seed).for_projection(projection), projection, operational_rows };
         try_operational_tree(ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?, channel, episode)
     };
-    Ok([tree(0, PeerOnly)?, tree(1, OneCustomerStatement)?, tree(2, SeveralCustomerStatements)?])
+    let [none, one, several] = remittance_projections();
+    Ok([tree(0, none)?, tree(1, one)?, tree(2, several)?])
 }
 
 /// Paired calibration trees for the same shift with and without an observed miss.

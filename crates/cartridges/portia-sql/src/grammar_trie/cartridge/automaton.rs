@@ -68,11 +68,12 @@ pub enum PendingWriteObligation {
     PendingOperatorRevise,
 }
 
-/// A failed statement only warrants discovery of another table when the backend
-/// actually reported a foreign-key failure on the bound target.
+/// Backend evidence for a rolled-back statement. SQLite uses a shared extended
+/// code for ON DELETE RESTRICT and RAISE in a trigger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteRejection {
     ForeignKey { op: crate::SqlWriteOp, target: crate::TableName },
+    SqliteTriggerOrDeleteRestrict { target: crate::TableName },
     Statement,
 }
 
@@ -280,6 +281,9 @@ impl EpistemicSqlGrammarCartridge<'_> {
         self.rejected_epoch_writes.iter().any(|reason| match reason {
             WriteRejection::ForeignKey { op, target } => op_filter.is_none_or(|wanted| wanted == *op)
                 && self.target_has_unprobed_fk_neighbor(*op, target),
+            WriteRejection::SqliteTriggerOrDeleteRestrict { target } =>
+                op_filter.is_none_or(|wanted| wanted == crate::SqlWriteOp::Delete)
+                    && self.target_has_unprobed_fk_neighbor(crate::SqlWriteOp::Delete, target),
             WriteRejection::Statement => false,
         })
     }

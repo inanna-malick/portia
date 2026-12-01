@@ -126,7 +126,7 @@ impl Tracer {
         let original = format!("{}{suffix}", self.prefix);
         // Public event codes and case labels are data shared by all four schema vocabularies.
         match names {
-            Some(alternatives) => self.pack.select(original.as_str(), alternatives).to_owned(),
+            Some([training, held_out]) => self.pack.select(original.as_str(), training, held_out).to_owned(),
             None => original,
         }
     }

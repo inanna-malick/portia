@@ -153,27 +153,35 @@ pub(super) fn english_request(model: &OperationalSqlWorld, beat: StoryBeat, ipc:
     }
 }
 
-pub(super) fn append_audit_request(request: &mut String, lang: ScenarioLanguage, scheduled: bool) {
+pub(super) fn append_audit_request(request: &mut String, lang: ScenarioLanguage, scheduled: bool, address: Option<crate::procedural_sql::AddressForm>) {
     request.push(' ');
-    request.push_str(&say!(lang;
+    request.push_str(&say!(lang, address;
         "For each delivery you list, include the number of transit audits on record for its route. We need to know which routes are still waiting for their first inspection.",
         "每列出一笔投递，也请注明所属线路已有几次运输审核记录。我们要看哪些线路还在等首次检查。",
-        "Para cada entrega que enumeres, incluye el número de auditorías de tránsito registradas para su ruta. Queremos saber qué rutas siguen pendientes de su primera inspección.",
+        ["Para cada entrega que enumeres, incluye el número de auditorías de tránsito registradas para su ruta. Queremos saber qué rutas siguen pendientes de su primera inspección.",
+             "Para cada entrega que enumere, incluya el número de auditorías de tránsito registradas para su ruta. Queremos saber qué rutas siguen pendientes de su primera inspección."],
         "挙げた送達ごとに、その経路の輸送監査の記録件数も付けてください。どの経路がまだ初回検査待ちかを確認したいです。",
-        "Для каждой указанной доставки приведите число зарегистрированных транспортных проверок её маршрута. Хотим понять, какие маршруты ещё ждут первого осмотра.",
-        "Gib bei jeder aufgeführten Zustellung auch die Zahl der dokumentierten Transportprüfungen auf ihrer Strecke an. Wir wollen sehen, welche Strecken noch auf ihre erste Prüfung warten.",
-        "Pour chaque livraison citée, indique aussi combien d’audits de transit figurent au dossier de sa route. On cherche les routes qui attendent encore leur première inspection.",
+        ["Для каждой указанной доставки приведите число зарегистрированных транспортных проверок её маршрута. Хотим понять, какие маршруты ещё ждут первого осмотра.",
+             "Для каждой указанной доставки приведи число зарегистрированных транспортных проверок её маршрута. Хотим понять, какие маршруты ещё ждут первого осмотра."],
+        ["Gib bei jeder aufgeführten Zustellung auch die Zahl der dokumentierten Transportprüfungen auf ihrer Strecke an. Wir wollen sehen, welche Strecken noch auf ihre erste Prüfung warten.",
+             "Geben Sie bei jeder aufgeführten Zustellung auch die Zahl der dokumentierten Transportprüfungen auf ihrer Strecke an. Wir wollen sehen, welche Strecken noch auf ihre erste Prüfung warten."],
+        ["Pour chaque livraison citée, indique aussi combien d’audits de transit figurent au dossier de sa route. On cherche les routes qui attendent encore leur première inspection.",
+             "Pour chaque livraison citée, indiquez aussi combien d’audits de transit figurent au dossier de sa route. On cherche les routes qui attendent encore leur première inspection."],
         "Untuk tiap pengiriman yang disebutkan, sertakan jumlah audit transit yang tercatat untuk rutenya. Kami perlu tahu rute mana yang masih menunggu pemeriksaan pertama."));
     if scheduled {
         request.push(' ');
-        request.push_str(&say!(lang;
+        request.push_str(&say!(lang, address;
             "If the route has an inspection scheduled, count only audits before that appointment.",
             "如果该线路已排定检查时间，只计算预约时间之前的审核。",
-            "Si la ruta tiene una inspección programada, cuenta solo las auditorías anteriores a esa cita.",
+            ["Si la ruta tiene una inspección programada, cuenta solo las auditorías anteriores a esa cita.",
+             "Si la ruta tiene una inspección programada, cuente solo las auditorías anteriores a esa cita."],
             "その経路に検査の予定があれば、予定日時より前の監査だけを数えてください。",
-            "Если осмотр маршрута уже назначен, считайте только проверки до назначенного времени.",
-            "Ist für die Strecke eine Prüfung angesetzt, zähle nur die Prüfungen vor diesem Termin.",
-            "Si une inspection est prévue pour la route, compte uniquement les audits antérieurs au rendez-vous.",
+            ["Если осмотр маршрута уже назначен, считайте только проверки до назначенного времени.",
+             "Если осмотр маршрута уже назначен, считай только проверки до назначенного времени."],
+            ["Ist für die Strecke eine Prüfung angesetzt, zähle nur die Prüfungen vor diesem Termin.",
+             "Ist für die Strecke eine Prüfung angesetzt, zählen Sie nur die Prüfungen vor diesem Termin."],
+            ["Si une inspection est prévue pour la route, compte uniquement les audits antérieurs au rendez-vous.",
+             "Si une inspection est prévue pour la route, comptez uniquement les audits antérieurs au rendez-vous."],
             "Jika pemeriksaan untuk rute itu sudah dijadwalkan, hitung hanya audit sebelum waktu pemeriksaan tersebut."));
     }
 }

@@ -222,7 +222,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
     };
     let bank = NurseryScenarioBankJson {
         surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 0x51B6_A4E0,
@@ -833,7 +833,7 @@ fn control_bank(
         .unwrap();
     NurseryScenarioBankJson {
         surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
         partition: tree.world.partition(),
         channel,
         seed: 7,
@@ -902,7 +902,8 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     let mut surfaced = node.clone();
     surfaced.public_commission_source = Some(portia_nursery::procedural_sql::tree::PublicCommissionSource {
         prompt: node.user_prompt.clone(), task_spec: node.canonical_spec.clone(),
-        treatment: None, available_bodies: 7, canonical_body: 1,
+        treatment: None, address_form: None,
+        available_bodies: 7, canonical_body: 1,
     });
     surfaced.canonical_spec = Some("Give me the date of that rate correction.".into());
     for prompt in ["Give me the date of that rate correction.", "Which date belongs on that rate correction?"] {

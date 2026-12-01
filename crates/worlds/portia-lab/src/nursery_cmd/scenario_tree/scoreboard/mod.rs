@@ -276,7 +276,7 @@ mod tests {
     use super::*;
     use crate::nursery_cmd::scenario_tree::{
         run_procedural_nursery_tree_sweep, NurseryScenarioBankJson, ProceduralTreeRunConfig,
-        NURSERY_SCENARIO_BANK_SCHEMA_V3,
+        NURSERY_SCENARIO_BANK_SCHEMA_V4,
     };
     use crate::nursery_cmd::tests::archived_tree_with_current_write_results;
 
@@ -308,7 +308,7 @@ mod tests {
         let seed = tree.world.seed();
         let bank = NurseryScenarioBankJson {
             surface: None,
-            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
+            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
             partition: WorldPartition::HeldOutEval,
             channel: portia_nursery::InteractionChannel::HumanColleague,
             seed,

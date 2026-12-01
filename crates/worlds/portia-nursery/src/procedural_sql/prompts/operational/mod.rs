@@ -22,8 +22,29 @@ pub struct OperationalPrompt {
     pub prompt_contract: PromptContract,
 }
 
+// An unpaired literal is independent of second-person inflection. A pair keeps
+// the original authored body first, followed by its other grammatical address.
+macro_rules! inflected {
+    ($form:expr, $alternate:ident, $body:literal) => { format!($body) };
+    ($form:expr, $alternate:ident, [$original:literal, $other:literal]) => {
+        if $form == Some(crate::procedural_sql::AddressForm::$alternate) { format!($other) } else { format!($original) }
+    };
+}
+
 // The language order is explicit, independent of deck sampling weights or enum discriminants.
 macro_rules! say {
+    ($lang:expr, $form:expr; $en:literal, $zh:literal, $es:tt, $ja:literal, $ru:tt, $de:tt, $fr:tt, $id:literal $(,)?) => {
+        match $lang {
+            ScenarioLanguage::English => format!($en),
+            ScenarioLanguage::Chinese => format!($zh),
+            ScenarioLanguage::Spanish => inflected!($form, Formal, $es),
+            ScenarioLanguage::Japanese => format!($ja),
+            ScenarioLanguage::Russian => inflected!($form, Familiar, $ru),
+            ScenarioLanguage::German => inflected!($form, Formal, $de),
+            ScenarioLanguage::French => inflected!($form, Formal, $fr),
+            ScenarioLanguage::Indonesian => format!($id),
+        }
+    };
     ($lang:expr; $en:literal, $zh:literal, $es:literal, $ja:literal, $ru:literal, $de:literal, $fr:literal, $id:literal $(,)?) => {
         match $lang {
             ScenarioLanguage::English => format_args!($en).to_string(),
@@ -161,7 +182,7 @@ pub fn render_operational_request(
     if !canonical_surface && matches!(projection, DbProjectionOp::Rollup { .. })
         && turn.beat == StoryBeat::Complication && model.state.disturbances.linked_history
     {
-        governance::append_audit_request(&mut user_prompt, lang, model.state.disturbances.nullable_facet);
+        governance::append_audit_request(&mut user_prompt, lang, model.state.disturbances.nullable_facet, None);
     }
     if !ipc && flavor == OperationalPromptFlavor::ShiftHandoff {
         apply_shift_handoff(&mut user_prompt, model, turn.beat, lang);

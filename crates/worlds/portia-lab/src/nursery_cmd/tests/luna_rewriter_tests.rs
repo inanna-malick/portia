@@ -1210,7 +1210,7 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
     };
     let bad_bank = NurseryScenarioBankJson {
         surface: None,
-        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
         partition: tree.world.spec.partition,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 42,

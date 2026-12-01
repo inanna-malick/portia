@@ -83,6 +83,59 @@ pub fn projected_origins(
     })
 }
 
+/// Resolve a server read through catalog view definitions in the active schema.
+/// For an empty result, a target must supply a projected column. A missing
+/// definition or unsupported view expression supplies no verification evidence.
+pub(crate) fn server_read_base_tables(
+    read: &crate::BoundReadQuery,
+    schemas: &[crate::TableSchema],
+    dialect: crate::SqlDialectKind,
+    active_schema: &str,
+    require_projection: bool,
+) -> std::collections::BTreeSet<String> {
+    use crate::{bind_sql_for_dialect, BoundSqlStatement, TableName};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let catalog: BTreeMap<_, _> = schemas.iter().map(|s| (s.table_name.as_str(), s)).collect();
+    let mut frontier: Vec<(TableName, Option<String>)> = if require_projection {
+        read.projected_origins.iter().flatten().cloned().collect()
+    } else {
+        read.referenced_tables.iter().map(|t| (t.clone(), None)).collect()
+    };
+    let mut visited = BTreeSet::new();
+    let mut base = BTreeSet::new();
+    let mut views = BTreeMap::new();
+    while let Some((table, column)) = frontier.pop() {
+        if !visited.insert((table.clone(), column.clone())) { continue; }
+        let Some(schema) = catalog.get(table.as_str()) else { continue };
+        if schema.relation_kind == crate::schema::RelationKind::BaseTable {
+            base.insert(schema.table_name.clone());
+            continue;
+        }
+        let definition = views.entry(schema.table_name.as_str()).or_insert_with(|| {
+            let sql = schema.view_definition.as_deref()?;
+            let BoundSqlStatement::Read(view) = bind_sql_for_dialect(sql, dialect, Some(schemas)).ok()? else { return None };
+            // An identically named table in a different database cannot verify our target.
+            view.referenced_qualified_tables.iter().all(|r| r.schema.as_deref().is_none_or(|s| s == active_schema))
+                .then_some(view)
+        });
+        let Some(view) = definition else { continue };
+        if let Some(name) = column {
+            if let Some(index) = schema.columns.iter().position(|col| match dialect {
+                crate::SqlDialectKind::Postgres => col.name == name,
+                crate::SqlDialectKind::MySql | crate::SqlDialectKind::Sqlite => col.name.eq_ignore_ascii_case(&name),
+            }) {
+                if let Some(origins) = view.projected_origins.get(index) {
+                    frontier.extend(origins.iter().cloned());
+                }
+            }
+        } else {
+            frontier.extend(view.referenced_tables.iter().map(|t| (t.clone(), None)));
+        }
+    }
+    base
+}
+
 /// Extend a reference SELECT in its original scope, preserving predicates, joins,
 /// ordering and limits, using ANSI double-quoted identifiers.
 pub fn with_context_columns(

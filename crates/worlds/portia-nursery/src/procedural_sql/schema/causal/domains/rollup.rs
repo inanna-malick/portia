@@ -95,21 +95,37 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
     Rollup {
         report,
         group: w.physical_pack.select(report.group_columns(), [
+            ["cargo_lanes", "cargo_lane_id", "cargo_lane_name"],
+            ["shipment_corridors", "corridor_no", "corridor_title"],
+            ["freight_itineraries", "itinerary_code", "itinerary_title"],
+        ], [
             ["callback_channels", "channel_id", "channel_title"],
             ["notification_streams", "stream_no", "stream_caption"],
             ["outbound_routes", "outbound_route_ref", "outbound_route_label"],
         ]),
         source: w.physical_pack.select(source, [
+            ["cargo_desks", "cargo_desk_id", "booking_class"],
+            ["shipment_origins", "origin_no", "shipper_class"],
+            ["freight_channels", "freight_channel_code", "booking_source_class"],
+        ], [
             ["callback_producers", "producer_id", "producer_class"],
             ["publishing_accounts", "publisher_no", "publisher_category"],
             ["outbound_callers", "caller_ref", "caller_kind"],
         ]),
         item: w.physical_pack.select(report.item_columns(), [
+            ["cargo_consignment_log", "consignment_tag", "arrival_stamp", "cargo_transit_minutes", "acceptance_flag", "revocation_date", "omit_trial"],
+            ["shipment_waybills", "waybill_no", "arrival_stamp_utc", "journey_minutes", "shipment_condition", "cancellation_day", "trial_record"],
+            ["freight_deliveries", "freight_delivery_code", "delivered_stamp", "carriage_mins", "delivery_condition", "withdrawn_date", "training_run"],
+        ], [
             ["callback_transmissions", "transmission_id", "arrival_time", "transit_duration_min", "disposition_code", "recalled_date", "test_exclusion"],
             ["notification_dispatches", "dispatch_no", "completed_utc", "elapsed_min", "exception_state", "retracted_date", "omit_synthetic"],
             ["outbound_calls", "call_ref", "arrival_utc", "latency_min", "call_disposition", "annulled_on", "omit_probe"],
         ]),
         attempt: w.physical_pack.select(attempt, [
+            ["cargo_scan_history", "scan_tag", "scan_verdict"],
+            ["shipment_tracking_marks", "tracking_mark_no", "tracking_status"],
+            ["freight_handovers", "handover_code", "handover_decision"],
+        ], [
             ["transmission_receipts", "receipt_sequence", "receipt_state"],
             ["notification_retries", "retry_no", "attempt_status"],
             ["outbound_delivery_log", "delivery_try_ref", "outcome_code"],
@@ -118,6 +134,10 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Rollup {
             WorldPartition::CalibrationTrain => ["lane_reporting_periods","lane_month","starts_at_utc","ends_at_utc","closed_day"],
             WorldPartition::HeldOutEval => ["route_statement_windows","statement_month_key","from_utc","until_utc","locked_on"],
         }, [
+            ["cargo_closing_calendar", "cargo_month", "opening_stamp", "closing_stamp", "signed_off_day"],
+            ["shipment_monthly_accounts", "waybill_month", "accounting_start", "accounting_end", "booked_on_day"],
+            ["freight_period_book", "freight_month", "opened_at_stamp", "cutoff_stamp", "closed_at_day"],
+        ], [
             ["channel_reporting_cycles", "cycle_month", "cycle_start_utc", "cycle_end_utc", "sealed_date"],
             ["stream_accounting_periods", "accounting_month", "period_open_utc", "period_limit_utc", "finalized_day"],
             ["outbound_reporting_windows", "report_month", "cutoff_start_utc", "cutoff_end_utc", "frozen_date"],

@@ -28,7 +28,7 @@ pub(super) enum BoundRelationCols<'a> {
     /// Physical catalog table whose [`TableSchema`] columns are completely known.
     Physical(&'a TableSchema),
     /// CTE or derived subquery with explicitly bound output column names (already dialect-normalized).
-    DerivedCols(BTreeSet<String>, OutputOrigins),
+    DerivedCols(BTreeSet<String>, OutputOrigins, Option<usize>),
     /// Derived subquery, CTE, system catalog (`sqlite_*`), or TVF with opaque output columns.
     OpaqueDerived,
 }
@@ -62,14 +62,14 @@ impl<'a> BoundRelationCols<'a> {
                     )
                 })
                 .collect(),
-            Self::DerivedCols(_, origins) => origins.clone(),
+            Self::DerivedCols(_, origins, _) => origins.clone(),
             Self::OpaqueDerived => Vec::new(),
         }
     }
     pub(super) fn matches_column(&self, col_ident: &Ident, dialect: SqlDialectKind) -> bool {
         match self {
             Self::Physical(sc) => schema_has_column_ident(sc, col_ident, dialect),
-            Self::DerivedCols(cols, _) => {
+            Self::DerivedCols(cols, ..) => {
                 cols.contains(&normalize_column_ident(col_ident, dialect))
             }
             Self::OpaqueDerived => true,
@@ -100,11 +100,11 @@ impl<'a> BoundRelationCols<'a> {
                 }
                 *arity = arity.and_then(|n| n.checked_add(sc.columns.len()));
             }
-            Self::DerivedCols(dcols, _) => {
+            Self::DerivedCols(dcols, _, count) => {
                 if let Some(c) = cols {
                     c.extend(dcols.iter().cloned());
                 }
-                *arity = None;
+                *arity = arity.and_then(|n| n.checked_add((*count)?));
             }
             Self::OpaqueDerived => {
                 *cols = None;
@@ -234,6 +234,8 @@ pub(crate) struct UsingProjection {
 }
 
 impl UsingProjection {
+
+
     pub(crate) fn connect(&mut self, name: String, left: usize, right: usize) {
         let left = self.representative(&name, left);
         let right = self.representative(&name, right);
@@ -298,6 +300,13 @@ impl UsingProjection {
 }
 
 impl ColumnFrame<'_> {
+    pub(super) fn check_new_name(&self, name: &TableName) -> Result<(), SqlBindError> {
+        if !name.as_str().is_empty() && self.relations.iter().any(|(bound, _)| bound == name) {
+            return Err(SqlBindError::Schema(format!("Duplicate correlation name `{name}` in FROM")));
+        }
+        Ok(())
+    }
+
     pub(super) fn wildcard_outputs(&self, dialect: SqlDialectKind) -> OutputOrigins {
         self.using.expand(
             dialect,
@@ -330,7 +339,7 @@ impl ColumnFrame<'_> {
             if !relation.matches_column(column, dialect) {
                 if qualifier.is_some() {
                     let cols: Vec<_> = match relation {
-                        BoundRelationCols::DerivedCols(cols, _) => {
+                        BoundRelationCols::DerivedCols(cols, ..) => {
                             cols.iter().take(3).map(String::as_str).collect()
                         }
                         BoundRelationCols::Physical(schema) => schema
@@ -452,7 +461,7 @@ impl BoundRelationCols<'_> {
                     )]),
                     result_type: ExprResultType::Known(col.col_type),
                 })),
-            Self::DerivedCols(_, outputs) => {
+            Self::DerivedCols(_, outputs, _) => {
                 let mut matches = outputs.iter().filter(|(col, _)| col == name);
                 let found = matches.next();
                 if matches.next().is_some() {

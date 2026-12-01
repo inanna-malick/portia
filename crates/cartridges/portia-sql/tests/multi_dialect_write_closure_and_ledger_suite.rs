@@ -228,6 +228,34 @@ fn external_ddl_reopens_server_discovery(admin: &SqlxMultiDbBackend, target: DbT
         vec![vec![serde_json::json!(23)]]);
 }
 
+fn verify_nested_view_and_cascade(db: &SqlxMultiDbBackend, target: DbTarget) {
+    use portia_sql::backend::WriteEffectCoverage;
+    for sql in [
+        "CREATE TABLE effect_parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE effect_child(id INTEGER PRIMARY KEY, owner_id INTEGER, FOREIGN KEY(owner_id) REFERENCES effect_parent(id) ON DELETE CASCADE)",
+        "INSERT INTO effect_parent VALUES(1)",
+        "INSERT INTO effect_child VALUES(11, 1)",
+        "CREATE VIEW effect_v1 AS SELECT id FROM effect_parent",
+        "CREATE VIEW effect_v2 AS SELECT id FROM effect_v1",
+    ] { db.execute_raw_setup(sql).unwrap(); }
+    let mut driver = LiveSqlSessionDriver::open_target_with_policy(target, SessionWritePolicy::YoloWrites).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let deletion = driver.execute_turn(Mode::Write, "DELETE FROM effect_parent WHERE id=1;", |_| unreachable!());
+    let receipt = deletion.write_commit_receipt.expect("parent delete committed");
+    let mysql = db.dialect() == SqlDialectKind::MySql;
+    assert_eq!(receipt.effect_coverage, if mysql { WriteEffectCoverage::OtherTablesUnknown } else { WriteEffectCoverage::ObservedTransaction });
+    assert_eq!(receipt.mutated_tables.contains(&TableName::for_dialect("effect_child", db.dialect())), !mysql);
+    let constant = driver.execute_turn(Mode::Read, "SELECT 1 AS id FROM effect_v2;", |_| unreachable!());
+    assert!(constant.ok && constant.rows.is_empty(), "{constant:?}");
+    assert!(driver.task_epistemic_phase().unverified_committed_write, "empty constants cannot verify a write");
+    let projected = driver.execute_turn(Mode::Read, "SELECT id FROM effect_v2;", |_| unreachable!());
+    assert_eq!(projected.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)), "{projected:?}");
+    assert_eq!(driver.task_epistemic_phase().unverified_committed_write, !mysql);
+    let child = driver.execute_turn(Mode::Read, "SELECT id FROM effect_child;", |_| unreachable!());
+    assert!(child.ok && child.rows.is_empty(), "{child:?}");
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+}
+
 #[test]
 fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server() {
     let (_container, root_url, host_port) =
@@ -284,7 +312,8 @@ fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server(
         }
     };
 
-    external_ddl_reopens_server_discovery(&admin, DbTarget::MySqlUrl(root_url));
+    external_ddl_reopens_server_discovery(&admin, DbTarget::MySqlUrl(root_url.clone()));
+    verify_nested_view_and_cascade(&admin, DbTarget::MySqlUrl(root_url));
     for ddl in [
         "CREATE TABLE orders (id INT PRIMARY KEY, note VARCHAR(64) NOT NULL) ENGINE=InnoDB",
         "CREATE TABLE audit_log (order_id INT NOT NULL) ENGINE=InnoDB",
@@ -378,7 +407,8 @@ fn live_postgres_deferred_constraint_trigger_appears_in_receipt() {
         }
     };
 
-    external_ddl_reopens_server_discovery(&pg, DbTarget::PostgresUrl(pg_url));
+    external_ddl_reopens_server_discovery(&pg, DbTarget::PostgresUrl(pg_url.clone()));
+    verify_nested_view_and_cascade(&pg, DbTarget::PostgresUrl(pg_url));
     pg.execute_raw_setup(
         "CREATE TABLE count_probe (id INT) WITH (autovacuum_enabled = false);
          CREATE TABLE orders (order_id INT PRIMARY KEY, item TEXT NOT NULL);

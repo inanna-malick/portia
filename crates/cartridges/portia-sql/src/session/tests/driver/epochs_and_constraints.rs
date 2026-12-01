@@ -459,7 +459,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
          END;"
     )
     .unwrap();
-    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries, counters;", |_| unreachable!()).ok);
     for epoch in 1..=2 {
         let write = driver.execute_turn(
             Mode::Write,
@@ -471,7 +471,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         assert_eq!(driver.db_version(), epoch);
         assert_eq!(write.table_versions[&TableName::from("entries")], 0);
         assert_eq!(write.table_versions[&TableName::from("counters")], epoch);
-        assert!(driver.execute_turn(Mode::Read, "SELECT value FROM entries;", |_| unreachable!()).ok);
+        assert!(driver.execute_turn(Mode::Read, "SELECT entries.value, counters.value FROM entries JOIN counters ON entries.id = counters.id;", |_| unreachable!()).ok);
     }
     let mut blob_drv = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;

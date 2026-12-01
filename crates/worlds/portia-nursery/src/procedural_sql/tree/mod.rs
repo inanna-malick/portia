@@ -83,6 +83,10 @@ pub struct PublicCommissionSource {
     pub task_spec: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub treatment: Option<usize>,
+    /// Address used to author the selected bodies. Earlier sealed surface inventories
+    /// retain their original wordings and cardinality when this field is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address_form: Option<super::AddressForm>,
     pub available_bodies: usize,
     pub canonical_body: usize,
 }

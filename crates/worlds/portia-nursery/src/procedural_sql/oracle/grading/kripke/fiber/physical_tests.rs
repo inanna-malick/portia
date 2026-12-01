@@ -317,6 +317,19 @@ fn sharp_intervals_accept_swapped_columns_and_labelled_rows() {
     let long = format!("{bounds} SELECT 'upper' AS bound_type, hi AS value FROM bounds UNION ALL SELECT 'lower',lo FROM bounds");
     expect(&tree, 1, true, &[&reversed], true);
     expect(&tree, 1, true, &[&long], true);
+    for (lower, upper) in [
+        ("lower bound", "upper bound"), ("límite inferior", "límite superior"),
+        ("borne inférieure", "borne supérieure"), ("Untergrenze", "Obergrenze"),
+        ("минимум", "максимум"), ("下限", "上限"), ("最小值", "最大值"),
+        ("batas bawah", "batas atas"),
+    ] {
+        let local = long.replace("'lower'", &format!("'{lower}'")).replace("'upper'", &format!("'{upper}'"));
+        expect(&tree, 1, true, &[&local], true);
+    }
+    for swapped in ["hi AS min_visitors,lo AS max_visitors", "hi AS a,lo AS b"] {
+        expect(&tree, 1, true, &[&format!("{bounds} SELECT {swapped} FROM bounds")], false);
+    }
+
     expect(
         &tree,
         1,
@@ -390,6 +403,8 @@ fn grounded_decision_labels_must_track_both_threshold_outcomes() {
     }
     // With no yes-producing world left even the right base label is unconfirmed.
     tree.nodes[2].scenario.as_mut().unwrap().mutants.truncate(1);
+    let numeric = actual.replace("'no'", "0").replace("'yes'", "1");
+    expect(&tree, 2, true, &[&numeric], false);
     expect(&tree, 2, true, &[&actual], false);
 }
 
@@ -649,7 +664,7 @@ fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_
 
 #[test]
 fn exact_relation_keeps_one_mapping_and_sql_peer_groups_on_every_mutant() {
-    use super::projections::{relation_mapping, RelationWorld};
+    use super::projections::{OriginCheckedProjection, RelationWorld};
     use portia_sql::{SqlScalar::Int, TypedRelation};
     let rel = |labels: &[&str], rows: &[&[i64]]| TypedRelation {
         columns: labels.iter().map(|s| s.to_string()).collect(),
@@ -677,7 +692,7 @@ fn exact_relation_keeps_one_mapping_and_sql_peer_groups_on_every_mutant() {
             vec![1, 1, 2],
         )
     };
-    let map = |worlds: &[RelationWorld]| relation_mapping(worlds, &[0], &[false, false]);
+    let map = |worlds: &[RelationWorld]| OriginCheckedProjection::empty(&worlds[0]).mapping(worlds, &[0]);
     assert_eq!(map(&[base(), changed()]), Some(vec![1]));
     let switched = world(
         &[&[4], &[2], &[3]],
@@ -697,6 +712,21 @@ fn exact_relation_keeps_one_mapping_and_sql_peer_groups_on_every_mutant() {
     );
     assert_eq!(map(&[crossed]), None);
     assert_eq!(map(&[duplicate]), None);
+
+    let db = portia_sql::SqlxMultiDbBackend::open_in_memory().unwrap();
+    db.execute_raw_setup("CREATE TABLE t(a INTEGER, b INTEGER); INSERT INTO t VALUES(7,7)").unwrap();
+    let reference = "SELECT a, b FROM t";
+    for (candidate, allowed) in [
+        ("SELECT b AS a, a AS b FROM t", false),
+        ("SELECT b AS x, a AS y FROM t", false),
+        ("SELECT a AS x, b AS y FROM t", true),
+        ("SELECT b, a FROM t", true),
+    ] {
+        let world = RelationWorld { expected: query_sqlite_relation(&db, reference).unwrap(),
+            actual: query_sqlite_relation(&db, candidate).unwrap(), ranks: Vec::new() };
+        let projection = OriginCheckedProjection::inspect(&db, candidate, reference, &world, 2).unwrap();
+        assert_eq!(projection.mapping(&[world], &[0, 1]).is_some(), allowed, "{candidate}");
+    }
 }
 
 #[test]
@@ -722,6 +752,8 @@ fn rollup_permutation_and_physical_key_and_context_receive_distinct_verdicts() {
         .0;
     let reversed = format!("SELECT {average},{g}.{label} FROM {body}");
     assert!(grade(&tree, 0, false, &[&reversed]).is_perfect());
+    let swapped = format!("WITH submitted(x,y) AS ({reversed}) SELECT x,y FROM submitted");
+    expect(&tree, 0, false, &[&swapped], false);
     let key = read.replacen(&select, &format!("SELECT {g}.{gid},{g}.{label},"), 1);
     assert!(grade(&tree, 0, false, &[&key]).is_perfect());
     let context = read.replacen(
