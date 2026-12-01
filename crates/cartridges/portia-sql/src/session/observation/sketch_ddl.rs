@@ -427,12 +427,7 @@ fn describe_items(schema: &TableSchema, sample_rows: Option<&[Vec<serde_json::Va
 
     for (col_idx, col) in schema.columns.iter().enumerate() {
         let name = format_ddl_ident(&col.name);
-        let mut decl = format!("{name} {}", col.col_type.as_str());
-        if col.is_primary_key() && !composite_pk {
-            decl.push_str(" PRIMARY KEY");
-        } else if !col.nullable() {
-            decl.push_str(" NOT NULL");
-        }
+        let mut decl = format!("{name} {}", col.ddl_type_and_constraint(composite_pk));
         if matches!(col.generation, ColumnGenerationPolicy::GeneratedAlwaysIdentity) {
             decl.push_str(" GENERATED ALWAYS AS IDENTITY");
         }

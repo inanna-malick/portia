@@ -509,6 +509,8 @@ fn describe_key_sketches_follow_composite_edges_nullable_references_and_incoming
     let column_sketch = |name: &str| wire.lines()
         .find_map(|line| line.strip_prefix(&format!("  {name} "))?.split_once("  -- ").map(|(_, sketch)| sketch))
         .unwrap();
+    assert!(wire.contains("  x INTEGER,  -- pk 2/2"), "{wire}");
+    assert!(wire.contains("  y INTEGER NOT NULL,  -- pk 1/2"), "{wire}");
     assert_eq!(column_sketch("x"), "pk 2/2, referenced key, 2 distinct, 1 null");
     assert_eq!(column_sketch("y"), "pk 1/2, referenced key, 1 distinct, 0 nulls");
     assert_eq!(column_sketch(r#""LinkToken""#), "referenced key, 3 distinct, 0 nulls");

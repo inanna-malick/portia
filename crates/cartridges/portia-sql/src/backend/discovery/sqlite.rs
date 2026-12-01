@@ -30,30 +30,6 @@ struct RawPragmaColumn {
     hidden: i64,
 }
 
-#[must_use]
-pub(crate) fn classify_sqlite_base_column_generation(
-    without_rowid: bool,
-    pk_col_count: usize,
-    is_pk: bool,
-    raw_ctype: &str,
-    hidden: i64,
-    has_default: bool,
-) -> ColumnGenerationPolicy {
-    match hidden {
-        2 => ColumnGenerationPolicy::GeneratedExpression { stored: false },
-        3 => ColumnGenerationPolicy::GeneratedExpression { stored: true },
-        _ if !without_rowid
-            && pk_col_count == 1
-            && is_pk
-            && raw_ctype.trim().eq_ignore_ascii_case("INTEGER") =>
-        {
-            ColumnGenerationPolicy::GeneratedByDefaultIdentity
-        }
-        _ if has_default => ColumnGenerationPolicy::DefaultExpr,
-        _ => ColumnGenerationPolicy::None,
-    }
-}
-
 async fn query_pragma_table_info_raw(
     pool: &SqlitePool,
     table_name: &str,
@@ -74,7 +50,7 @@ async fn query_pragma_table_info_raw(
         let cid: i64 = r.try_get(0)?;
         let col_name: String = r.try_get(1)?;
         let ctype: String = r.try_get(2).unwrap_or_default();
-        let notnull = r.try_get::<i64, _>(3).unwrap_or(0) != 0;
+        let notnull = r.try_get::<i64, _>(3)? != 0;
         let default_expression: Option<String> = r.try_get(4)?;
         let pk_idx = r.try_get::<i64, _>(5).unwrap_or(0);
         if pk_idx > 0 {
@@ -96,26 +72,29 @@ async fn query_pragma_table_info_raw(
 
 fn materialize_base_columns(
     raw_cols: Vec<RawPragmaColumn>,
-    without_rowid: bool,
+    has_pk_index: bool,
 ) -> Vec<ColumnSchema> {
     let pk_col_count = raw_cols.iter().filter(|c| c.pk_idx > 0).count();
     raw_cols
         .into_iter()
         .map(|col| {
             let is_pk = col.pk_idx > 0;
-            let generation = classify_sqlite_base_column_generation(
-                without_rowid,
-                pk_col_count,
-                is_pk,
-                &col.ctype,
-                col.hidden,
-                col.default_expression.is_some(),
-            );
+            // A true INTEGER PRIMARY KEY rowid alias has no backing PK index. An inline
+            // INTEGER PRIMARY KEY DESC does have one, as do WITHOUT ROWID primary keys.
+            let rowid_alias = is_pk && pk_col_count == 1 && !has_pk_index
+                && col.ctype.trim().eq_ignore_ascii_case("INTEGER");
+            let generation = match col.hidden {
+                2 => ColumnGenerationPolicy::GeneratedExpression { stored: false },
+                3 => ColumnGenerationPolicy::GeneratedExpression { stored: true },
+                _ if rowid_alias => ColumnGenerationPolicy::GeneratedByDefaultIdentity,
+                _ if col.default_expression.is_some() => ColumnGenerationPolicy::DefaultExpr,
+                _ => ColumnGenerationPolicy::None,
+            };
             ColumnSchema::with_cid(
                 col.cid,
                 col.name,
                 normalize_sql_type_name(&col.ctype),
-                ColumnConstraint::from_pk_and_notnull(is_pk, col.notnull),
+                ColumnConstraint::from_pk_and_notnull(is_pk, col.notnull || rowid_alias),
             )
             .with_primary_key_ordinal(is_pk.then_some(col.pk_idx as usize))
             .with_generation(generation)
@@ -207,21 +186,26 @@ async fn query_pragma_foreign_keys(
     Ok(fks)
 }
 
-async fn query_pragma_unique_constraints(
+async fn query_pragma_key_indexes(
     pool: &SqlitePool,
     table_name: &str,
-) -> Result<Vec<Vec<String>>> {
+) -> Result<(bool, Vec<Vec<String>>)> {
     let q = SqlDialectKind::Sqlite.quote_ident(table_name);
     let idx_rows = sqlx::query(&format!("PRAGMA index_list({q})"))
         .fetch_all(pool)
         .await?;
+    let mut has_pk_index = false;
     let mut uniques = Vec::new();
     for r in idx_rows {
         let idx_name: String = r.try_get(1)?;
         let is_unique = r.try_get::<i64, _>(2).unwrap_or(0) != 0;
-        let origin: String = r.try_get(3).unwrap_or_default();
+        let origin: String = r.try_get(3)?;
+        if origin == "pk" {
+            has_pk_index = true;
+            continue;
+        }
         let is_partial = r.try_get::<i64, _>(4).unwrap_or(0) != 0;
-        if !is_unique || origin.eq_ignore_ascii_case("pk") || is_partial {
+        if !is_unique || is_partial {
             continue;
         }
         let idx_q = SqlDialectKind::Sqlite.quote_ident(&idx_name);
@@ -250,7 +234,7 @@ async fn query_pragma_unique_constraints(
     }
     uniques.sort();
     uniques.dedup();
-    Ok(uniques)
+    Ok((has_pk_index, uniques))
 }
 
 fn compact_sql_ddl(ddl: &str) -> String {
@@ -288,17 +272,6 @@ pub(super) async fn discover_sqlite_schemas(
             .push(rendered);
     }
 
-    let table_list_rows = sqlx::query("PRAGMA table_list").fetch_all(pool).await?;
-    let mut without_rowid_lower: BTreeSet<String> = BTreeSet::new();
-    for r in table_list_rows {
-        let schema: String = r.try_get(0).unwrap_or_default();
-        let name: String = r.try_get(1).unwrap_or_default();
-        let wr = r.try_get::<i64, _>(4).unwrap_or(0) != 0;
-        if schema.eq_ignore_ascii_case("main") && wr {
-            without_rowid_lower.insert(name.to_ascii_lowercase());
-        }
-    }
-
     let mut by_name: BTreeMap<String, TableSchema> = BTreeMap::new();
     let mut pk_map = BTreeMap::new();
 
@@ -309,8 +282,8 @@ pub(super) async fn discover_sqlite_schemas(
             continue;
         }
         let (raw_cols, primary_key) = query_pragma_table_info_raw(pool, name).await?;
-        let without_rowid = without_rowid_lower.contains(&name.to_ascii_lowercase());
-        let cols = materialize_base_columns(raw_cols, without_rowid);
+        let (has_pk_index, uniques) = query_pragma_key_indexes(pool, name).await?;
+        let cols = materialize_base_columns(raw_cols, has_pk_index);
 
         let row_count = if include_counts {
             const EXACT_COUNT_LIMIT: u32 = 100_000;
@@ -332,7 +305,6 @@ pub(super) async fn discover_sqlite_schemas(
             .as_deref()
             .map(extract_sqlite_check_exprs_from_ddl)
             .unwrap_or_default();
-        let uniques = query_pragma_unique_constraints(pool, name).await?;
         let triggers = triggers_by_lower_tbl
             .get(&name.to_ascii_lowercase())
             .cloned()

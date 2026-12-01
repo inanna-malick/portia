@@ -65,17 +65,7 @@ pub fn render_canonical_table_ddl(schema: &TableSchema, outgoing_fks: &[ForeignK
 
     let mut lines: Vec<String> = Vec::with_capacity(schema.columns.len() + outgoing_fks.len() + 1);
     for col in &schema.columns {
-        let mut decl = format!(
-            "  {} {}",
-            quote_sqlite_ident_if_needed(&col.name),
-            col.col_type.as_str()
-        );
-        if col.is_primary_key() && !composite_pk {
-            decl.push_str(" PRIMARY KEY");
-        } else if !col.nullable() {
-            decl.push_str(" NOT NULL");
-        }
-        lines.push(decl);
+        lines.push(format!("  {} {}", quote_sqlite_ident_if_needed(&col.name), col.ddl_type_and_constraint(composite_pk)));
     }
 
     if composite_pk {
