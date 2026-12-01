@@ -4317,6 +4317,7 @@ dependencies = [
  "portia-sql-types",
  "proptest",
  "recursion",
+ "regex",
  "safetensors",
  "sea-schema",
  "serde",

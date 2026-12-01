@@ -27,6 +27,7 @@ TOK_ENDOFTEXT_DEFAULT: int = 199_999
 TOK_END_MESSAGE_DEFAULT: int = 200_010
 SYNTHETIC_LLG_EOS_TOKEN: str = "\x00__llg_eos__\x00"
 DEFAULT_PINNED_BITMASK_RING_SLOTS: int = 32
+MATCHER_PARSER_LIMITS = {"step_max_items": 250_000, "max_items_in_row": 6_000, "step_lexer_fuel": 500_000}
 
 
 def _is_unconstrained_grammar_spec(gspec: Any) -> bool:
@@ -519,11 +520,7 @@ class GrammarCache:
     @staticmethod
     def _compile_matcher(ll_tok: Any, lark: str) -> Any:
         limits = (
-            llguidance.LLParserLimits(
-                step_max_items=250_000,
-                max_items_in_row=6_000,
-                step_lexer_fuel=500_000,
-            )
+            llguidance.LLParserLimits(**MATCHER_PARSER_LIMITS)
             if hasattr(llguidance, "LLParserLimits")
             else None
         )
