@@ -107,7 +107,7 @@ fn apply(entries: &[&WireSlotEntryJson], x: &[f64], res: &[f64]) -> Result<Vec<f
     Ok(h)
 }
 
-fn comounted(
+pub(super) fn comounted(
     manifest: &WireCartridgeManifestJson,
     policy: MountPolicy,
     layer: portia_core::LayerIndex,
