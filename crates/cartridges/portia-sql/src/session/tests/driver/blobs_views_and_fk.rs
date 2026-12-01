@@ -59,12 +59,11 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
 #[test]
 fn trailer_like_catalog_lines_are_not_lossy() {
     use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse};
-    let obs = DriverObservation::ok_probe("probe", 0, Default::default(), vec![], vec![], Default::default());
     let exact = "-- session_access: READ_ONLY (writes disabled)";
     let mut wires = std::collections::BTreeSet::new();
     for catalog in ["-- sample".into(), format!("-- sample\n{exact}"), format!("-- sample\n{exact}\\"), exact.into()] {
         for read_only in [true, false] {
-            let mut probe = obs.clone().with_probe_wire_sql(Some(catalog.clone()));
+            let mut probe = DriverObservation::ok_probe("probe", 0, Default::default(), vec![], vec![], Default::default(), catalog.clone());
             probe.session_read_only = read_only;
             let wire = format_observation_wire_chunk(&probe).unwrap();
             assert_eq!(parse_sql_tool_response_wire(&wire).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: catalog.clone() });
@@ -437,7 +436,7 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
     let commit = driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Previously observed rows.", |_| unreachable!());
     assert_eq!(commit.resolved_result.unwrap().rows.len(), kept);
 
-    let probe_obs = DriverObservation::ok_probe(obs.event_id, obs.db_version, obs.table_versions, obs.columns, obs.rows, obs.write_confirm);
+    let probe_obs = driver.execute_turn(Mode::Probe, "DESCRIBE wide_notes;", |_| unreachable!());
     let probe_wire = format_observation_wire_chunk(&probe_obs).unwrap();
     assert!(probe_wire.len() <= MAX_WIRE_PROBE_BYTES);
 }

@@ -162,7 +162,7 @@ pub(super) fn make_test_session_event(
             let wc = portia_core::WriteConfirmState::Ready;
             match mode {
                 Mode::Probe => {
-                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), wc)
+                    DriverObservation::ok_probe("ev-test", 0, tv, Vec::new(), Vec::new(), wc, "-- (0 tables)".into())
                         .with_rows_affected(rows_affected)
                 }
                 Mode::Read => DriverObservation::ok_read(
