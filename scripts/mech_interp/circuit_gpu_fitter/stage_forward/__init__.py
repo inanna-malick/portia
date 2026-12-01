@@ -11,7 +11,8 @@ import torch
 from safetensors.torch import save
 
 from portia_schemas._json import Field, parse_json
-from worker_common.banks import canonical_manifest_bank
+from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
+from worker_common.checkpoint.verified_banks import VerifiedBankRelease
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from ..wire import identifier, members, sha256
@@ -24,7 +25,7 @@ def _read_request(path):
     req = Field(parse_json(raw, path))
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
                   "installed_substrate_sha256", "stage_index", "pass", "mounted_groups", "executable_sha256",
-                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint"})
+                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint", "bank_routing_plan"})
     req.get("schema_version").one_of({"portia-stage-forward-v1"})
     for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
         sha256(req.get(name))
@@ -63,11 +64,14 @@ def _read_request(path):
             h.fail("empty consumed history")
         previous = None
         for s in spans:
-            members(s, {"bank", "token_ids"})
+            members(s, {"requested_bank", "bank", "token_ids"})
+            requested = canonical_manifest_bank(s.get("requested_bank").text())
             bank = canonical_manifest_bank(s.get("bank").text())
-            if bank == previous:
-                s.fail("adjacent spans for the same effective bank must be coalesced")
-            previous = bank
+            if resolve_fallback_bank_key(requested, {}) != bank:
+                s.fail("registered source bank differs from the stock worker resolver")
+            if (requested, bank) == previous:
+                s.fail("adjacent spans with the same request and effective bank must be coalesced")
+            previous = (requested, bank)
             if not [i.uint(2**32 - 1) for i in s.get("token_ids").items()]:
                 s.fail("empty token span")
     count = len(req.get("histories").value)
@@ -85,6 +89,31 @@ def _read_request(path):
     if not names:
         req.fail("no receiver inputs")
     return hashlib.sha256(raw).hexdigest(), req.obj()
+
+
+def _projected_resolver(manifest, plan):
+    available = (manifest or {}).get("banks", {})
+    if plan is None:
+        if available:
+            raise ValueError("a phase-switched stage needs its declared bank routing plan")
+        return lambda requested: resolve_fallback_bank_key(requested, {})
+
+    route = Field(plan)
+    members(route, {"protocol", "steered_banks", "declared_base_passthrough_banks"})
+    route.get("protocol").one_of({"qwen_pre_think_with_plan", "qwen_post_think_direct"})
+    def banks(key):
+        entries = [canonical_manifest_bank(item.text()) for item in route.get(key).items()]
+        if len(set(entries)) != len(entries):
+            route.get(key).fail("duplicate bank declaration")
+        return frozenset(entries)
+    steered, passthrough = banks("steered_banks"), banks("declared_base_passthrough_banks")
+    if steered & passthrough or "Base" not in passthrough or not available.keys() <= steered:
+        raise ValueError("stage rows and declared bank routing partition disagree")
+    # The Rust planner authorizes a subset of the final groups for each intervention.
+    # A bank whose groups are all absent in this arm physically resolves to stock.
+    active = frozenset(available)
+    projection = VerifiedBankRelease(manifest or {}, active, passthrough | (steered - active), "")
+    return lambda requested: resolve_fallback_bank_key(requested, available, projection)
 
 
 def _fingerprint(checkpoint, manifest, native_path):
@@ -136,7 +165,8 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
         model = _load_model(checkpoint_path, request["checkpoint"], device)
         mount = checked_stage_mount
     with torch.inference_mode(), mount(model, manifest) as (activate, readback):
-        histories, rows = capture_receivers(model, activate, request["inputs"], request["histories"])
+        resolve = _projected_resolver(manifest, request.get("bank_routing_plan"))
+        histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"], request["histories"])
         installed = _fingerprint(checkpoint_path, readback, native_path)
         _check_installation(installed, request, checkpoint_path)
     encoded = save(rows)
