@@ -98,7 +98,8 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
                 handle = _hook(layers, *key, lambda value, key=key: store(key, value))
                 cleanup.callback(handle.remove)
             with replay_history(layers, history, bases or {}, family) as spans:
-                replay_token_spans(model, spans, activate, observed)
+                logits_at = (total_tokens,) if contrasts[index] else ()
+                replay_token_spans(model, spans, activate, observed, logits_at=logits_at)
         observed_histories.append({**history, "spans": recorded})
     matrices = {
         field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])
