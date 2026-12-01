@@ -138,7 +138,7 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
     let schemas = [
         TableSchema::new(
             "records",
-            vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT")],
+            vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT"), col_nn("Total", "REAL")],
         ),
         TableSchema::new("links", vec![col_pk("id", "INTEGER")]),
     ];
@@ -150,7 +150,11 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
         (
             Mode::Read,
             vec![
+                ("", 4),
                 ("SELECT id FROM records WHERE id IN", 1),
+                ("SELECT TOTAL", 12),
+                ("SELECT COUNT", 12),
+                ("SELECT CAST", 12),
                 ("SELECT records.id FROM records JOIN links USING", 1),
                 ("SELECT id FROM", 12),
                 ("SELECT id FROM records WHERE (", 12),
@@ -158,6 +162,10 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
             ],
             vec![
                 "SELECT id FROM records WHERE id IN (1);",
+                "SELECT Total FROM records;",
+                "SELECT TOTAL(Total),COUNT(*) FROM records;",
+                "SELECT TOTAL (Total),COUNT (*) FROM records;",
+                "SELECT CAST (Total AS REAL) FROM records;",
                 "SELECT records.id FROM records JOIN links USING (id);",
                 "SELECT id FROM records WHERE label = 'two        words';",
             ],
@@ -184,6 +192,12 @@ fn qwen_whitespace_cannot_loop_at_sql_syntax_boundaries() {
                 if (prefix_len..=prefix_len + max_spaces).contains(&step_index)),
                 "{prefix}: {verdict:?}"
             );
+        }
+        if mode == Mode::Read {
+            for sql in ["SELECT TOTAL  (Total) FROM records;", "SELECT COUNT  (*) FROM records;"] {
+                let span = format!("{sql}\n</sql>");
+                assert!(!verifier.verify_string_greedy(&span).unwrap().is_accepted(), "{sql}");
+            }
         }
         for sql in completions {
             let span = format!("{sql}\n</sql>");

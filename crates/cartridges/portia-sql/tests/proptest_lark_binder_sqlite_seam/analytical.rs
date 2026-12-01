@@ -675,3 +675,47 @@ fn live_sqlite_grammar_binds_and_executes_analytical_reads_and_writes() {
         }
     }
 }
+
+#[test]
+fn sqlite_function_names_are_also_physical_columns() {
+    let sqlite = SqlxMultiDbBackend::open_in_memory().unwrap();
+    sqlite.execute_raw_setup(
+        "CREATE TABLE Invoice (InvoiceId INTEGER PRIMARY KEY, InvoiceDate TEXT, Total REAL, sum INTEGER, date TEXT, \"Preis €\" REAL, \"PäY\" INTEGER);
+         INSERT INTO Invoice VALUES (201, '2024-04-01', 12.5, 1, '2024-04-01', 2.5, 3);"
+    ).unwrap();
+    let schemas = sqlite.discover_schemas_metadata().unwrap();
+    let verifier = GrammarVerifier::new(
+        TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+        GrammarUnderTest::Lark(lark_for(&schemas, Mode::Read)),
+    ).unwrap();
+    for sql in [
+        "SELECT InvoiceDate,Total FROM Invoice WHERE Invoice.InvoiceId=201;",
+        "SELECT iNvOiCeDaTe, tOtAl FROM iNvOiCe WHERE InVoIcE.iNvOiCeId=201;",
+        "SELECT \"pREIS €\", \"päy\" FROM iNvOiCe;",
+        "SELECT sum FROM Invoice;",
+        "SELECT date FROM Invoice;",
+        "SELECT Total+1 AS gross, sum FROM Invoice;",
+        "SELECT Total AS gross FROM Invoice;",
+        "SELECT Total,InvoiceDate FROM Invoice;",
+        "SELECT Total    ,    InvoiceDate FROM Invoice;",
+        "SELECT Total +    1 FROM Invoice;",
+        "SELECT TOTAL (Total), SUM (sum) FROM Invoice;",
+        "SELECT DATE (date) FROM Invoice;",
+    ] {
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert!(verdict.is_accepted(), "{sql}: {verdict:?}");
+        bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+        assert_eq!(sqlite.query_readonly(sql, Default::default(), None).unwrap().rows.len(), 1);
+    }
+    for sql in [
+        "SELECT TOTAL  (Total) FROM Invoice;",
+        "SELECT SUM   (sum) FROM Invoice;",
+        "SELECT DATE  (date) FROM Invoice;",
+    ] {
+        assert!(!verifier.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
+    }
+    let missing = "SELECT TotalMissing FROM Invoice;";
+    assert!(!verifier.verify_string_greedy(missing).unwrap().is_accepted());
+    assert!(bind_sql_for_dialect(missing, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+    assert!(sqlite.query_readonly(missing, Default::default(), None).is_err());
+}

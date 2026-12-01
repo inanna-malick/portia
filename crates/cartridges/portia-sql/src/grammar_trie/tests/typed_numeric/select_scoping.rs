@@ -77,7 +77,7 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             // Leading literal projections (`proj_lit_lhs`) banned:
             "SELECT 13054 FROM t1;".into(),
             "SELECT 1 + t1_only_num FROM t1;".into(),
-            // Fused `FUNC_OPEN`, `CAST_OPEN`, and `EXISTS_OPEN` reject whitespace/SpongeBob spin:
+            // Function openers reject extra whitespace and mixed-case keyword spellings:
             "SELECT SUM   (t1_only_num) FROM t1;".into(),
             "SELECT cOuNt(*) FROM t1;".into(),
             "SELECT cAsT(id AS TEXT) FROM t1;".into(),
