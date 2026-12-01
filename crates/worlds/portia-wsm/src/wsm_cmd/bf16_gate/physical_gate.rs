@@ -504,7 +504,12 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
     let (vocab_rows, _) =
         inspect_exact_safetensor_matrix_2d_shape(stock_dir, &stock_layout.embed_tensor_key)?;
     ensure!(vocab_rows > 0, "stock checkpoint embedding table has 0 rows");
-    let stops = crate::wsm_cli::checkpoint_stop_tokens(Some(stock_dir), None, None)?;
+    let stops = crate::wsm_cli::checkpoint_stop_tokens(
+        Some(stock_dir),
+        None,
+        None,
+        crate::wsm_cli::RoleBoundaryRequirement::StopTokensOnly,
+    )?;
     let prefixes: Vec<Vec<usize>> = static_silent_background_prefixes(
         u32::try_from(vocab_rows)?, stops.im_start.first().copied(),
     ).into_iter().map(|row| row.into_iter().map(|id| id as usize).collect()).collect();

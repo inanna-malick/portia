@@ -30,7 +30,6 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
         )
     })?;
 
-    let (stops, local_bpe) = crate::wsm_cli::worker_tokenizer(&mut worker, &model_str, true)?;
     let include_turn_open_stop = matches!(
         preflight.suite,
         WsmSuiteKind::IfEvalOdd299
@@ -38,6 +37,14 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
             | WsmSuiteKind::TopicFenceMath
             | WsmSuiteKind::TopicFenceMl
     );
+    let (stops, local_bpe) = crate::wsm_cli::worker_tokenizer(
+        &mut worker, &model_str, true,
+        if include_turn_open_stop {
+            crate::wsm_cli::RoleBoundaryRequirement::StopOnRoleToken
+        } else {
+            crate::wsm_cli::RoleBoundaryRequirement::StopTokensOnly
+        },
+    )?;
     let stop_token_ids = stops.stop_ids(include_turn_open_stop);
 
     let mut can_batch = batch_size > 1;

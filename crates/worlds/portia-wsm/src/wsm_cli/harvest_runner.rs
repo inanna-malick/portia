@@ -232,7 +232,12 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| infer_snapshot_revision_from_dir(ckpt_dir));
-    let (stop_tokens, local_bpe) = super::worker_tokenizer(worker, model, true)?;
+    let (stop_tokens, local_bpe) = super::worker_tokenizer(
+        worker,
+        model,
+        true,
+        super::RoleBoundaryRequirement::GradeDecoded,
+    )?;
     let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
 
     let capture = HarvestCapture {

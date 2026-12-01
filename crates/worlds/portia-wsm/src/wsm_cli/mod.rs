@@ -35,7 +35,7 @@ pub use cue_and_fit_bank::{
     WsmExportedFitBank, WsmExportedFitTwinRecord,
 };
 pub(crate) use epoch_executor::checkpoint_stop_tokens;
-pub(crate) use epoch_executor::worker_tokenizer;
+pub(crate) use epoch_executor::{worker_tokenizer, RoleBoundaryRequirement};
 pub use epoch_executor::LiveQwenEpochExecutor;
 pub use harvest_runner::{
     run_wsm_harvest_with_worker, run_wsm_harvest_with_worker_and_options,
@@ -530,7 +530,12 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
             let snapshot = harvest_support::resolve_effective_harvest_ckpt_dir(&worker, &model);
             let vocab_rows = harvest_support::background_vocab_rows(&worker, snapshot.as_deref())?;
-            let (stops, _) = worker_tokenizer(&mut worker, &model, false)?;
+            let (stops, _) = worker_tokenizer(
+                &mut worker,
+                &model,
+                false,
+                RoleBoundaryRequirement::StopTokensOnly,
+            )?;
             let prefix_batches = default_live_bf16_background_prefixes(num_prefixes, vocab_rows, stops.im_start.first().copied());
             let thresholds = Bf16SilenceGateThresholds::default();
             let report = run_live_worker_bf16_silence_gate_with_model_and_options(

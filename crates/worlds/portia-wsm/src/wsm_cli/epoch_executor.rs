@@ -25,12 +25,20 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoleBoundaryRequirement {
+    StopTokensOnly,
+    GradeDecoded,
+    StopOnRoleToken,
+}
+
 /// An advertised effective backend is authoritative even if the checkpoint on
 /// disk has different token IDs. Older workers may expose their local snapshot.
 pub(crate) fn worker_tokenizer(
     worker: &mut StdioQwenWorkerClient,
     model: &str,
     use_plain_bpe: bool,
+    roles: RoleBoundaryRequirement,
 ) -> Result<(ChatMlStopTokens, Option<HfPlainBpeEncoder>)> {
     let snapshot = worker
         .provenance
@@ -73,11 +81,50 @@ pub(crate) fn worker_tokenizer(
         snapshot.is_some() || effective.is_some(),
         "WSM requires the loaded tokenizer or a matching checkpoint snapshot"
     );
-    let stops = checkpoint_stop_tokens(snapshot, effective.as_deref(), worker.measured_hello())?;
+    let stops = checkpoint_stop_tokens(
+        snapshot,
+        effective.as_deref(),
+        worker.measured_hello(),
+        roles,
+    )?;
     ensure!(
         !stops.stop_ids(false).is_empty(),
         "checkpoint tokenizer and worker metadata declare no termination token"
     );
+    if roles != RoleBoundaryRequirement::StopTokensOnly
+        && stops.im_start.is_empty()
+        && stops.text_role_markers.is_empty()
+    {
+        // A remote tokenizer export contains no chat template. Require affirmative
+        // checkpoint evidence before treating EOS as a fully checked clean stop.
+        let family = worker
+            .measured_hello()
+            .and_then(|hello| {
+                portia_core::ModelFamily::parse_flexible(&hello.canonical_model_family).ok()
+            })
+            .or_else(|| worker.provenance.resolved_model_family.clone());
+        let base = |family: portia_core::ModelFamily| match family {
+            portia_core::ModelFamily::Qwen3 { variant, .. }
+            | portia_core::ModelFamily::Qwen3_5 { variant, .. } => {
+                variant == portia_core::QwenTuningVariant::Base
+            }
+            portia_core::ModelFamily::CustomRepo(id) => {
+                id.as_str().eq_ignore_ascii_case("tiiuae/Falcon3-3B-Base")
+            }
+            portia_core::ModelFamily::Inkling2Mini => false,
+        };
+        let cfg = optional_json(snapshot, "tokenizer_config.json")?;
+        let source_family = optional_json(snapshot, "config.json")?["_name_or_path"]
+            .as_str()
+            .and_then(|s| portia_core::ModelFamily::parse_flexible(s).ok());
+        let no_template = cfg.is_object()
+            && (cfg["chat_template"].is_null()
+                || cfg["chat_template"]
+                    .as_str()
+                    .is_some_and(|s| s.trim().is_empty()));
+        ensure!(no_template && family.or(source_family).is_some_and(base),
+            "role-boundary evidence unavailable for {model}; supply a matching checkpoint and its chat template or attested Base profile");
+    }
     // The plain encoder splits high special tokens. Wider workers must encode
     // their own prompt. Smaller ones may use the same authenticated backend locally.
     let limit = portia_core::INKLING_NATURAL_VOCAB_LIMIT;
@@ -114,6 +161,7 @@ pub(crate) fn checkpoint_stop_tokens(
     directory: Option<&Path>,
     effective: Option<&[u8]>,
     hello: Option<&portia_core::MeasuredWorkerHello>,
+    roles: RoleBoundaryRequirement,
 ) -> Result<ChatMlStopTokens> {
     use serde_json::Value;
     let tokenizer = match effective {
@@ -124,7 +172,10 @@ pub(crate) fn checkpoint_stop_tokens(
     let special = optional_json(directory, "special_tokens_map.json")?;
     let generation = optional_json(directory, "generation_config.json")?;
     let config = optional_json(directory, "config.json")?;
-    let model_config = config.get("text_config").filter(|v| v.is_object()).unwrap_or(&config);
+    let model_config = config
+        .get("text_config")
+        .filter(|v| v.is_object())
+        .unwrap_or(&config);
     let vocab_size = hello
         .map(|h| h.vocab_size as u64)
         .or_else(|| model_config["vocab_size"].as_u64());
@@ -180,6 +231,28 @@ pub(crate) fn checkpoint_stop_tokens(
             record(id.parse().context("invalid tokenizer decoder ID")?, token)?;
         }
     }
+    // A decoder or backend must never reassign an ordinary model ID to a role.
+    let vocab = &tokenizer["model"]["vocab"];
+    let check_piece = |id: u64, piece: &str| -> Result<()> {
+        ensure!(
+            by_id.get(&id).is_none_or(|added| added == piece),
+            "added token at ID {id} conflicts with base vocabulary piece {piece:?}"
+        );
+        Ok(())
+    };
+    if let Some(map) = vocab.as_object() {
+        for (piece, value) in map {
+            if let Some(id) = value.as_u64() {
+                check_piece(id, piece)?;
+            }
+        }
+    } else if let Some(entries) = vocab.as_array() {
+        for (id, entry) in entries.iter().enumerate() {
+            if let Some(piece) = entry.get(0).and_then(Value::as_str) {
+                check_piece(id as u64, piece)?;
+            }
+        }
+    }
     let mut out = ChatMlStopTokens::default();
     let lookup = |piece: &str, declared: bool| -> Result<Option<u32>> {
         let vocab = &tokenizer["model"]["vocab"];
@@ -218,7 +291,8 @@ pub(crate) fn checkpoint_stop_tokens(
     // override exists. In particular a padded embedding width cannot identify EOS.
     let eos = if out.endoftext.is_empty() {
         generation
-            .get("eos_token_id").filter(|v| !v.is_null())
+            .get("eos_token_id")
+            .filter(|v| !v.is_null())
             .or_else(|| model_config.get("eos_token_id").filter(|v| !v.is_null()))
     } else {
         None
@@ -272,14 +346,19 @@ pub(crate) fn checkpoint_stop_tokens(
     // Falcon templates also use role delimiters that consist of ordinary BPE
     // pieces. Match the complete decoded marker; none of its pieces is a stop.
     for &name in ROLE_OPENERS {
-        if lookup(name, false)?.is_some()
-            || cfg["chat_template"].as_str().is_some_and(|template| template.contains(name))
+        let atomic = lookup(name, true)?.is_some_and(|id| out.im_start.contains(&id));
+        if atomic
+            || cfg["chat_template"]
+                .as_str()
+                .is_some_and(|template| template.contains(name))
         {
+            ensure!(roles != RoleBoundaryRequirement::StopOnRoleToken || atomic,
+                "atomic early stop unsupported for split role delimiter {name:?} in this custody suite");
             out.text_role_markers.push(name.to_owned());
         }
     }
-    out.tool_call_open = lookup("<tool_call>", true)?;
-    out.tool_call_close = lookup("</tool_call>", true)?;
+    out.tool_call_open = lookup("<tool_call>", true)?.or(lookup("<|tool_call|>", false)?);
+    out.tool_call_close = lookup("</tool_call>", true)?.or(lookup("<|/tool_call|>", false)?);
     Ok(out)
 }
 
@@ -402,7 +481,12 @@ impl LiveQwenEpochExecutor {
             &launch_opts,
         )
         .with_context(|| format!("failed spawning Qwen stdio worker for {model:?}"))?;
-        let (stop_tokens, local_bpe_encoder) = worker_tokenizer(&mut worker, model, has_mux)?;
+        let (stop_tokens, local_bpe_encoder) = worker_tokenizer(
+            &mut worker,
+            model,
+            has_mux,
+            RoleBoundaryRequirement::GradeDecoded,
+        )?;
         let mux_sha =
             register_mux_sha256.or_else(|| register_mux.as_ref().and_then(compute_mux_spec_sha256));
         let mut out = Self::from_worker(
