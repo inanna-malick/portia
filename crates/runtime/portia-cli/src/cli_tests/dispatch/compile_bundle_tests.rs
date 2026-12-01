@@ -456,7 +456,7 @@ fn compile_cartridge_preserves_original_plan_capture_sha256() {
         serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
     fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 16, 8, 32);
     let checkpoint = SqlRecipeSnapshot::open(dir.path(), Some("Qwen/Qwen3.5-0.8B-Base")).unwrap();
-    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, 16, None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
+    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, (&checkpoint.config).into(), None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
     let mut wire = serde_json::to_value(plan).unwrap();
     wire["domain_spec"]["aux_layer"] = serde_json::Value::Null;
     wire["domain_spec"]["width_scale"] = serde_json::json!(1);
@@ -781,7 +781,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     let output = temp.path().join("out.json");
     let mut spec = json!({
         "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION, "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":2}},
-        "domain_spec":{"domain":"custom","domain_name":"mixed","metadata":{}},
+        "domain_spec":{"domain":"domain_independent"},
         "model_family":"Qwen/Qwen3-0.6B-Base","base_intermediate_size":8,
         "activations_safetensors":"capture.safetensors","sidecar_bindings":[binding],
         "slot_obligations":[
@@ -949,7 +949,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     let mut legacy = json!({
         "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION,
         "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":1}},
-        "domain_spec":{"domain":"custom","domain_name":"single","metadata":{}},
+        "domain_spec":{"domain":"domain_independent"},
         "base_intermediate_size":8,"model_family":"Qwen/Qwen3-0.6B-Base",
         "rmsnorm_convention":"direct_weight","norm_weight":vec![1.;8],
         "positive_activations":on,"negative_activations":off,"background_activations":off

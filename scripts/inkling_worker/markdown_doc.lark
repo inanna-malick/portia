@@ -1,0 +1,15 @@
+// A retained document can have free prose, bracket-keyed headings and fenced code.
+// Closing a document inside a fence or after an unfinished heading is illegal.
+start: (line? NL | fence NL)* (line | fence)?
+?line: heading | body
+heading: /#{1,6} [ \t]*[^\x00-\x20\x7f][^\x00-\x08\x0a-\x1f\x7f]*/
+body: INDENT | INDENT "#" TEXT? | INDENT? (PLAIN TEXT? | TICKS (NON_TICK TEXT?)?)
+fence: INDENT? "```" TEXT? NL (code? NL)* INDENT? "```" INDENT?
+?code: INDENT | INDENT? (CODE_START TEXT? | TICKS (NON_TICK TEXT?)?)
+INDENT: /[ \t]+/
+PLAIN: /[^#`\x00-\x20\x7f]/
+CODE_START: /[^`\x00-\x20\x7f]/
+TICKS: /`{1,2}/
+NON_TICK: /[^`\x00-\x08\x0a-\x1f\x7f]/
+TEXT: /[^\x00-\x08\x0a-\x1f\x7f]+/
+NL: /\r?\n/

@@ -38,6 +38,9 @@ pub enum PinReadout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittedPinSlot {
+    /// Nonempty phase roles require separately switched physical upstream slots.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub phase_roles:BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     pub stage_key: String,
     pub controls: [Vec<f32>; 4],
     pub control_sha256: String,
@@ -100,6 +103,8 @@ pub enum RailInitPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinIntentSlot {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub phase_roles:BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     /// Semantic obligation identity, independent of its eventual head and address.
     pub id: ClipboardSlotId,
     pub latch: PulseDriver,
@@ -117,14 +122,66 @@ pub struct PinIntentSpec {
     pub slots: Vec<PinIntentSlot>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct PinWeights<'a> {
+    phase_roles:&'a BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
+    controls: &'a [Vec<f32>; 4],
+    readout: &'a [f32],
+}
+
+/// The installed register consumes only these physical coefficients. Fit archive
+/// and transaction digests arrive after the downstream stage has been observed.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum PinExecutable<'a> {
+    Physical {
+        layer: LayerIndex,
+        installed_substrate_sha256: &'a str,
+        slots: BTreeMap<ClipboardSlotId, PinWeights<'a>>,
+    },
+    Declaration(&'a PinIntentSpec),
+}
+
 impl PinIntentSpec {
+    pub(crate) fn executable(&self) -> PinExecutable<'_> {
+        match &self.rail_init {
+            RailInitPolicy::FittedSemantic(fit) => PinExecutable::Physical {
+                layer: self.layer,
+                installed_substrate_sha256: &fit.installed_substrate_sha256,
+                slots: fit
+                    .slots
+                    .iter()
+                    .map(|(&id, v)| {
+                        (
+                            id,
+                            PinWeights {
+                                phase_roles:&v.phase_roles,
+                                controls: &v.controls,
+                                readout: &v.readout,
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+            _ => PinExecutable::Declaration(self),
+        }
+    }
+
     /// Collect all slot definitions from a composed program in semantic ID order.
     /// A shared ID denotes one obligation and may have only one definition.
     pub fn slots_by_id(
         specs: &[Self],
     ) -> Result<BTreeMap<ClipboardSlotId, (&Self, &PinIntentSlot)>, V2CompilerError> {
         let mut by_id = BTreeMap::new();
+        let mut stages = BTreeSet::new();
         for spec in specs {
+            if let RailInitPolicy::FittedSemantic(fit) = &spec.rail_init {
+                if fit.slots.values().any(|s| !stages.insert(&s.stage_key)) {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "two independent clipboard slots claim the same fitted stage".into(),
+                    ));
+                }
+            }
             for slot in &spec.slots {
                 if by_id.insert(slot.id, (spec, slot)).is_some() {
                     return Err(V2CompilerError::WireIntegrity(format!(
@@ -197,6 +254,9 @@ impl PinIntentSpec {
                 return Err(invalid(
                     "fitted native slot source, destination or producer custody is incomplete",
                 ));
+            }
+            if self.slots.iter().any(|s|f.slots[&s.id].phase_roles!=s.phase_roles) {
+                return Err(invalid("fitted PIN phases differ from authored physical slot scope"));
             }
             for s in f.slots.values() {
                 if hidden_size == 0
@@ -282,6 +342,7 @@ mod tests {
         for count in 0..=5 {
             let slots = (0..count)
                 .map(|i| PinIntentSlot {
+                    phase_roles:Default::default(),
                     id: ClipboardSlotId::recipe(
                         crate::ir_id::IrScope::recipe("portia.test.clipboard"),
                         std::num::NonZeroU64::new(i as u64 + 1).unwrap(),

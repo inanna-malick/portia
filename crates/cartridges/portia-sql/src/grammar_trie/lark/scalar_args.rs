@@ -72,8 +72,10 @@ pub(super) fn emit_scalar_args(
         );
         let _ = writeln!(out, "{arg}num: ADD_OP? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {} | \"(\" {arg}num \")\" | {arg}num_case", measures.join(" | "));
         let mut values = measures;
+        let exists = typing.nested_query(&format!("d{depth}_exists_subquery_stmt"), "exists");
+        let scalar = typing.nested_query(&format!("d{depth}_subquery_stmt"), "scalar");
         values.push(format!(
-            "EXISTS_OPEN d{depth}_exists_subquery_stmt \")\" | \"(\" d{depth}_subquery_stmt \")\""
+            "EXISTS_OPEN {exists} \")\" | \"(\" {scalar} \")\""
         ));
         if typing.bool_col_ref_rhs.is_some() {
             values.push(format!("{scope}bool_col_ref"));
@@ -91,7 +93,7 @@ pub(super) fn emit_scalar_args(
         // Inline the first operand spine. Later arithmetic, comparison, AND and
         // OR tails retain their precedence without four simultaneous parser returns.
         let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
         if scope == "sc_" {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
             super::select_scoping::emit_window(

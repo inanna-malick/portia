@@ -361,6 +361,7 @@ pub(super) fn attach_histories(
                     fold: r.fold,
                     role: r.role,
                     spans: vec![CaptureBankSpan {
+                        requested_bank: CartridgeBank::Base,
                         bank: CartridgeBank::Base,
                         token_ids: ids.clone(),
                     }],

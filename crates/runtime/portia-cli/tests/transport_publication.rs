@@ -175,10 +175,7 @@ fn two_physical_receivers_consume_a_fit_and_guard_measured_transport() -> Result
             tie_word_embeddings: true,
             passthrough_rotary_dim: 0,
         }),
-        domain_spec: CircuitDomainSpec::Custom {
-            domain_name: "transport".into(),
-            metadata: BTreeMap::new(),
-        },
+        domain_spec: CircuitDomainSpec::DomainIndependent,
         circuit: Some(leaf("inject", 0).and(leaf("receive", 1))),
         capture_stages: vec![],
         sidecar_bindings: vec![binding],

@@ -7,12 +7,13 @@ pub mod bisimulation;
 pub mod captures;
 pub(crate) mod extract;
 mod staged;
+pub use staged::online;
 pub mod tables;
 
 pub use audit::chordal::min_positive_chordal_push_cosine;
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use extract::coalesce::build_union_forbidden_subspace;
-pub use staged::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort, ArchivedStage, ArchivedStagePass, ArchivedReceiverRows, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive, verify_stage_interference, CapturedStageInputs, compile_circuit_staged, compile_circuit_staged_with_profile, CaptureBankSpan, CaptureHistory, InputHistories,
+pub use staged::{project_stage_manifest, HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort, ArchivedStage, ArchivedStagePass, ArchivedReceiverRows, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive, verify_stage_interference, CapturedStageInputs, compile_circuit_staged, compile_circuit_staged_with_profile, CaptureBankSpan, CaptureHistory, InputHistories,
     ReceiverInput, StagePass, StageReplay, StageCaptureRequest, StageInterferenceReceipt, StageInterferenceReport};
 pub use tables::{
     AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,
@@ -374,7 +375,7 @@ fn compile_circuit_with_leak_ceiling(
     verify_group_triggers_linked(&group_refs, &plan.allocated_wires, registry)?;
     verify_seq_causality_and_provenance(circuit, registry)?;
 
-    let bus_meta = prebuild_bus_codebooks(&plan, geom)?;
+    let bus_meta = prebuild_bus_codebooks(&plan,None, geom)?;
     let codebooks_only: BTreeMap<EpistemicBusId, PrebuiltBusCodebook> = bus_meta
         .iter()
         .map(|(&id, (_, pre, _, _))| (id, pre.clone()))
@@ -412,15 +413,17 @@ pub fn realize_allocated_native_groups(
         let leaf = plan.allocated_wires.get(*member)
             .filter(|w| w.coalesce_group_id == *id && w.host_mlp_layer == group.host_mlp_layer)
             .ok_or_else(|| V2CompilerError::WireIntegrity(format!("native group {id} lacks its allocated leaf")))?;
-        if !matches!(leaf.wire.organ(), Organ::MarginAssist { .. } | Organ::DampHeadwind { .. } | Organ::PinIntent { .. }) {
+        if !matches!(leaf.wire.organ(), Organ::MarginAssist { .. } | Organ::DampHeadwind { .. } | Organ::PinIntent { .. } | Organ::EpistemicRead{..}|Organ::EpistemicStamp{..}|Organ::DeltaNetControl{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..},..}) {
             return Err(V2CompilerError::WireIntegrity(format!("group {id} is not a native physical organ")));
         }
         Ok(group)
     }).collect::<Result<Vec<_>, _>>()?;
     verify_group_triggers_linked(&groups, &plan.allocated_wires, registry)?;
-    let artifacts = compile_groups_parallel(&groups, &plan.allocated_wires, registry, geom, &BTreeMap::new(), false)?;
+    let bus_meta=prebuild_bus_codebooks(plan,Some(group_ids),geom)?;
+    let codebooks=bus_meta.iter().map(|(&id,(_,projection,_,_))|(id,projection.clone())).collect();
+    let artifacts = compile_groups_parallel(&groups, &plan.allocated_wires, registry, geom, &codebooks, false)?;
     let artifacts = group_ids.iter().copied().zip(artifacts).collect();
-    assemble_compiled_circuit(plan.clone(), artifacts, BTreeMap::new(), |_,t,l|registry.resolve(t,l),
+    assemble_compiled_circuit(plan.clone(), artifacts, bus_meta, |_,t,l|registry.resolve(t,l),
         geom, DEFAULT_SWIGLU_LEAK_CEILING, None)
 }
 

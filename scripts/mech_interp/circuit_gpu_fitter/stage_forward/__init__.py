@@ -1,0 +1,153 @@
+"""Measure a Rust-selected stage on a locally installed stock model."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+import torch
+from safetensors.torch import save
+
+from portia_schemas._json import Field, parse_json
+from worker_common.banks import canonical_manifest_bank
+from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
+
+from ..wire import identifier, members, sha256
+from ..worker import _atomic_write, _load_local_model, _load_model, _verify_checkpoint_identity
+from .hooks import HOOKS, capture_receivers
+
+
+def _read_request(path):
+    raw = path.read_bytes()
+    req = Field(parse_json(raw, path))
+    members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
+                  "installed_substrate_sha256", "stage_index", "pass", "mounted_groups", "executable_sha256",
+                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint"})
+    req.get("schema_version").one_of({"portia-stage-forward-v1"})
+    for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
+        sha256(req.get(name))
+    req.get("stage_index").uint()
+    req.get("pass").one_of({"predecessors", "deployed"})
+    groups = [i.uint() for i in req.get("mounted_groups").items()]
+    manifest = req.get("manifest").value
+    digest = req.get("executable_sha256")
+    if bool(groups) != (manifest is not None) or bool(groups) != (digest.value is not None) or sorted(set(groups)) != groups:
+        raise ValueError("stage groups and executable projection disagree")
+    if groups:
+        req.get("manifest").obj()
+        sha256(digest)
+    checkpoint = req.get("checkpoint")
+    members(checkpoint, {"compatibility", "revision"})
+    identifier(checkpoint.get("revision"))
+    compat = checkpoint.get("compatibility")
+    sha256(compat.get("tokenizer_sha256"))
+    if sha256(compat.get("checkpoint_config_sha256")) != req.get("checkpoint_config_sha256").value:
+        raise ValueError("stage and fit checkpoint identities differ")
+    compat.get("compute_dtype").one_of({"bfloat16", "float32", "float16"})
+    native = req.get("installed_native_checkpoint", None)
+    if native.value is not None:
+        members(native, {"path", "installed_substrate_sha256", "executable_sha256"})
+        sha256(native.get("installed_substrate_sha256"))
+        if sha256(native.get("executable_sha256")) != digest.value or not Path(identifier(native.get("path"))).is_absolute():
+            raise ValueError("invalid physical native stage installation")
+    for h in req.get("histories").items():
+        members(h, {"world_id", "pack", "fold", "role", "spans"})
+        identifier(h.get("world_id"))
+        identifier(h.get("pack"))
+        h.get("fold").one_of({"fit", "guard"})
+        h.get("role").one_of({"positive", "negative", "background"})
+        spans = list(h.get("spans").items())
+        if not spans:
+            h.fail("empty consumed history")
+        previous = None
+        for s in spans:
+            members(s, {"bank", "token_ids"})
+            bank = canonical_manifest_bank(s.get("bank").text())
+            if bank == previous:
+                s.fail("adjacent spans for the same effective bank must be coalesced")
+            previous = bank
+            if not [i.uint(2**32 - 1) for i in s.get("token_ids").items()]:
+                s.fail("empty token span")
+    count = len(req.get("histories").value)
+    names = set()
+    for field in req.get("inputs").items():
+        members(field, {"tensor", "layer", "hook", "history_indices"})
+        name = identifier(field.get("tensor"))
+        if name in names or name == "__metadata__":
+            field.fail("invalid or duplicate receiver tensor")
+        names.add(name)
+        field.get("layer").uint()
+        field.get("hook").one_of(HOOKS)
+        if not [i.uint(count - 1) for i in field.get("history_indices").items()]:
+            field.fail("receiver has no cursor histories")
+    if not names:
+        req.fail("no receiver inputs")
+    return hashlib.sha256(raw).hexdigest(), req.obj()
+
+
+def _fingerprint(checkpoint, manifest, native_path):
+    # Rust is authoritative for float serde, shard selection and exported native provenance.
+    with TemporaryDirectory(prefix="portia-stage-readback-") as tmp:
+        argv = [str(resolve_portia_cli_binary()), "fingerprint", "--stage-forward-checkpoint", str(checkpoint)]
+        if manifest is not None:
+            path = Path(tmp) / "readback.json"
+            path.write_text(json.dumps(manifest, allow_nan=False, separators=(",", ":")))
+            argv.extend(("--stage-forward-manifest", str(path)))
+        if native_path is not None:
+            argv.extend(("--stage-forward-native-checkpoint", str(native_path)))
+        call = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if call.returncode:
+            raise ValueError(f"physical stage fingerprint failed: {call.stderr.strip()}")
+        return json.loads(call.stdout)
+
+
+def _check_installation(receipt, request, checkpoint):
+    native = request.get("installed_native_checkpoint")
+    expected_source = request["installed_substrate_sha256"]
+    if (receipt.get("installed_substrate_sha256") != (native["installed_substrate_sha256"] if native else expected_source)
+        or receipt.get("source_substrate_sha256", receipt.get("installed_substrate_sha256")) != expected_source
+        or receipt.get("source_config_sha256", receipt.get("checkpoint_config_sha256")) != hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
+        or receipt.get("executable_sha256") != request["executable_sha256"]):
+        raise ValueError("actual checkpoint or mounted stage executable differs from the Rust allocation")
+
+
+def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
+    from .mount import checked_exported_stage_mount, checked_stage_mount
+
+    request_path, response_path = Path(request_path).resolve(), Path(response_path).resolve()
+    if checkpoint_path is None:
+        raise ValueError("stage measurement requires a local checkpoint")
+    checkpoint_path = Path(checkpoint_path).resolve(strict=True)
+    digest, request = _read_request(request_path)
+    native = request.get("installed_native_checkpoint")
+    native_path = Path(native["path"]).resolve(strict=True) if native else None
+    if response_path == request_path or any(response_path.is_relative_to(p) for p in (checkpoint_path, native_path) if p):
+        raise ValueError("measurement output would overwrite the request or checkpoint")
+    manifest = request["manifest"]
+    _check_installation(_fingerprint(checkpoint_path, manifest, native_path), request, checkpoint_path)
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if native_path:
+        _verify_checkpoint_identity(checkpoint_path, request["checkpoint"])
+        model = _load_local_model(native_path, request["checkpoint"]["compatibility"]["compute_dtype"], device)
+        mount = checked_exported_stage_mount
+    else:
+        model = _load_model(checkpoint_path, request["checkpoint"], device)
+        mount = checked_stage_mount
+    with torch.inference_mode(), mount(model, manifest) as (activate, readback):
+        histories, rows = capture_receivers(model, activate, request["inputs"], request["histories"])
+        installed = _fingerprint(checkpoint_path, readback, native_path)
+        _check_installation(installed, request, checkpoint_path)
+    encoded = save(rows)
+    sidecar_sha = hashlib.sha256(encoded).hexdigest()
+    sidecar = response_path.with_name(f"{sidecar_sha}.stage.safetensors")
+    if sidecar in {request_path, response_path}:
+        raise ValueError("receiver sidecar aliases the request or response")
+    result = dict(schema_version="portia-stage-forward-result-v1", request_sha256=digest,
+                  installed_substrate_sha256=installed["installed_substrate_sha256"],
+                  executable_sha256=installed["executable_sha256"], histories=histories,
+                  sidecar={"path": sidecar.name, "sha256": sidecar_sha})
+    _atomic_write(sidecar, encoded)
+    _atomic_write(response_path, json.dumps(result, allow_nan=False).encode())
+    return result

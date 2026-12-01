@@ -40,4 +40,6 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-exo && CARGO_BUILD_JOBS
 
 `engine/cold_replay.rs` reconstructs a selected slot in canonical DOM wire order, including Visit-41 interventions nested inside other nodes. Fold rejects a splice before touching the slot if its prefix or retained output would depend on a recorded intervention. Rewind rejects retained interventions before sandbox mutation; successful Rewind records its replayed action without deflation. Persisted intervention-bearing histories always rebuild, checking action tokens and worker cursors and binding intervention-bearing checkpoints at their DOM boundaries. Cold replay and warm catchup propagate transport errors; `engine/tests/replay.rs` covers boundary parity and unsupported transports.
 
-`ExoEpistemicState::epistemic_reading` projects the actor’s checked mutation epoch and pending children. Forensic tooling retains the native posture alongside those cross-domain coordinates.
+`ExoEpistemicState::epistemic_reading` projects successful Read/Rg inspections of the current epoch, the actor’s checked mutation posture and pending children. Forensic tooling retains the native posture alongside those cross-domain coordinates.
+
+`MarkdownDoc::GENERATION_LARK` exposes the worker’s compiled language for retained orient and plan spans. The parser preserves prose and nested sections, including bracket-keyed headings, fenced code and the optional action footer.

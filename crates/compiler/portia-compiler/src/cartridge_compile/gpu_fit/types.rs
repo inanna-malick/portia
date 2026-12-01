@@ -171,12 +171,15 @@ pub struct EvidenceRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalFitHistories {
+    /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
     pub tapes: Vec<crate::lowering::CaptureHistory>,
     pub rows: BTreeMap<String,Vec<Option<usize>>>,
 }
 
 impl PhysicalFitHistories {
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();
@@ -201,11 +204,11 @@ pub struct FitSiblingPair {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
-    #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
-    pub physical_histories: PhysicalFitHistories,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
+    pub physical_histories: PhysicalFitHistories,
     /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paired_midpoints: BTreeMap<String, Vec<FitSiblingPair>>,
@@ -214,6 +217,9 @@ pub struct FitEvidence {
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Independent token histories and phase interventions for the installed recurrent register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_request: Option<TensorFile>,
     /// Native token IDs, offsets, frames and other typed numerical operands bound by the capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operands: Option<TensorFile>,
@@ -254,6 +260,9 @@ pub struct FitRequest {
     pub source_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Independent token histories and phase interventions for the installed recurrent register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_request: Option<TensorFile>,
     pub checkpoint: FitCheckpoint,
     pub capture: CaptureFile,
     #[serde(skip_serializing_if = "Option::is_none")]

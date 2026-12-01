@@ -462,6 +462,7 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
         span_close: port(4, &[("close", 3), ("cancel", 6)]),
         slots: vec![
             PinIntentSlot {
+                phase_roles:Default::default(),
                 id: fixture_clipboard_slot(1),
                 latch: port(0, &[("open_both", 0), ("open_a", 7)]),
                 discharge: port(1, &[("done_a", 1)]),
@@ -469,6 +470,7 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
                 readout: PinReadout::PhysicalVector { direction: a },
             },
             PinIntentSlot {
+                phase_roles:Default::default(),
                 id: fixture_clipboard_slot(2),
                 latch: port(2, &[("open_both", 0), ("open_b", 8)]),
                 discharge: port(3, &[("done_b", 2)]),
@@ -907,12 +909,44 @@ fn native_options_preserve_authenticated_replacements_and_host_witnesses_across_
 
 #[test]
 fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null() {
+    verify_transport_case("prepare_rail");
+}
+
+#[test]
+fn transported_token_zero_rail_accepts_exact_paired_columns_with_nonlinear_guard() {
+    verify_transport_case("prepare_rail_exact");
+}
+
+#[test]
+fn transported_token_zero_rail_rejects_observable_downstream_attention_reader() {
+    verify_transport_case("prepare_rail_leaky");
+}
+
+#[test]
+fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_constraints() {
+    verify_transport_case("prepare_rail_spectral");
+}
+
+fn verify_transport_case(prepare: &str) {
     use portia_arch::wire::{
         DarkReadoutClaim, OmegaDarkFrame, RailConsumerWitness, RailInitPolicy,
     };
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    stock_pin("prepare_rail", dir);
+    stock_pin(prepare, dir);
+    if prepare=="prepare_rail_spectral" {
+        use portia_arch::wire::{CoactiveFrameOperand,RailFramePlan};
+        let plan=RailFramePlan{baseline_checkpoint:"base".into(),rank:1,consumer_layers:vec![1],
+            coactive_operands:vec![CoactiveFrameOperand::Reader{tensor:"model.layers.0.mlp.gate_proj.weight".into(),index:0,norm_tensor:"model.layers.0.post_attention_layernorm.weight".into()},
+                CoactiveFrameOperand::Writer{tensor:"model.layers.0.mlp.down_proj.weight".into(),index:0}],
+            max_word_projection:1e-5,max_reader_norm:2.,amplitude:1e-5,probe_count:32};
+        let req=prepare_rail_frame(&plan,dir).unwrap();
+        std::fs::write(dir.join("spectral_request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
+        stock_pin("propose",dir);
+        let proposal:serde_json::Value=serde_json::from_reader(std::fs::File::open(dir.join("proposal.json")).unwrap()).unwrap();
+        assert!(proposal["max_bf16_word_projection"].as_f64().unwrap()<1e-5);
+        std::fs::write(dir.join("frame.json"),serde_json::to_vec(&proposal["frame"]).unwrap()).unwrap();
+    }
     let frame: OmegaDarkFrame =
         serde_json::from_slice(&std::fs::read(dir.join("frame.json")).unwrap()).unwrap();
     let stage = frame.bootstrap_slots(&[0.; 32], 32, 1e-5).unwrap();
@@ -958,9 +992,31 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
         )
     };
     export(&manifest, "base", "producer").unwrap();
+    let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
+        baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
+        layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
+    },dir).unwrap();
+    std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
     stock_pin("capture_rail", dir);
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
+    // The downstream MLP applies its own norm after attention. The Delta input
+    // reader is not interchangeable with its gain-compensated margin projection.
+    let consumer=portia_core::LayerIndex::new(1);
+    let checkpoint=dir.join("producer");
+    let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
+        "model.layers.1.post_attention_layernorm.weight").unwrap();
+    let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
+    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{homogeneous_rail:Some(Box::new(original.clone())),
+        unit_bias_readout:row.into_iter().map(f64::from).collect(),native_margin_readout:vec![0.;gamma.len()],
+        commitment_readout:vec![0.;gamma.len()],target_margin:1.,saturation_deficit:1.};
+    let mut registry=crate::lowering::CaptureRegistry::new();
+    let trigger=crate::ir::Locus::new().into();
+    registry.bind_installed_margin_assist(trigger,consumer,env.clone(),&checkpoint).unwrap();
+    assert!(registry.bind_installed_margin_assist(trigger,consumer,env.clone(),&dir.join("base")).is_err());
+    env.unit_bias_readout[0]+=0.5;
+    assert!(registry.bind_installed_margin_assist(trigger,consumer,env,&checkpoint).is_err());
+
     let mut spec = fixture_with_measured_readouts(dir);
     spec.layer = portia_core::LayerIndex::new(1);
     let event = |name: &str, id| portia_arch::wire::PulseDriver::Layer0Lexical {
@@ -979,6 +1035,12 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
             ..Default::default()
         }
     };
+    if prepare=="prepare_rail_leaky" {
+        let err = export(&make(original), "producer", "leaky").unwrap_err();
+        assert!(format!("{err:#}").contains("disarmed guard logit drift"),"{err:#}");
+        return;
+    }
+    if prepare=="prepare_rail" {
     let mut false_null = original.clone();
     false_null.frame.claim = DarkReadoutClaim::ExactLinearNull;
     let err = export(&make(false_null), "producer", "false_null").unwrap_err();
@@ -986,6 +1048,7 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
         format!("{err:#}").contains("observable at word row"),
         "{err:#}"
     );
+    }
     let mut tampered = original.clone();
     tampered.capture_sha256 = "0".repeat(64);
     let err = export(&make(tampered), "producer", "tampered").unwrap_err();
@@ -993,7 +1056,7 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
         format!("{err:#}").contains("capture digest mismatch"),
         "{err:#}"
     );
-    for case in ["short", "duplicate", "reversed"] {
+    for case in ["short", "duplicate", "reversed", "reverse_inputs"] {
         let mut bad = original.clone();
         bad.capture_file = format!("{case}.safetensors");
         bad.capture_sha256 = format!("{:x}", sha2::Sha256::digest(std::fs::read(dir.join(&bad.capture_file)).unwrap()));
@@ -1002,6 +1065,17 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
     }
     let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
     export(&fitted,"producer","semantic").unwrap();
+    let fingerprint=verify_stage_forward(&dir.join("producer"),Some(&cart),Some(&dir.join("semantic"))).unwrap();
+    assert_eq!(fingerprint.executable_sha256.as_deref(),Some(fitted.physical_executable_sha256().unwrap().as_str()));
+    assert!(verify_stage_forward(&dir.join("producer"),Some(&cart),None).is_err());
+    let predecessor=fitted.physical_executable_sha256().unwrap();
+    let mut descendant=fitted.clone();
+    let RailInitPolicy::FittedSemantic(f)=&mut descendant.pin_intents[0].rail_init else {unreachable!()};
+    f.request_sha256="c".repeat(64);
+    assert_eq!(predecessor,descendant.physical_executable_sha256().unwrap());
+    let RailInitPolicy::FittedSemantic(f)=&mut descendant.pin_intents[0].rail_init else {unreachable!()};
+    f.slots.values_mut().next().unwrap().readout[0]+=0.5;
+    assert_ne!(predecessor,descendant.physical_executable_sha256().unwrap());
     let mut foreign=fitted.clone();
     foreign.compilation.as_mut().unwrap().capture_sha256="a".repeat(64);
     assert!(export(&foreign,"producer","foreign").is_err());

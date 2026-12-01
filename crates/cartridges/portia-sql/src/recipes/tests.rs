@@ -14,7 +14,7 @@ pub(super) fn test_plan(family: Option<&str>, d_model: usize, aux: Option<usize>
         layer_attention_kinds: (0..=target).map(|i| if i % 4 == 3 {LayerAttentionKind::FullGqa} else {LayerAttentionKind::GatedDeltaNet}).collect(),
         tie_word_embeddings: true, passthrough_rotary_dim: 32,
     };
-    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, d_model, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
+    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, SqlRecipeHardware{d_model,query_heads:Some(4),key_value_heads:Some(2)}, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
         tie_word_embeddings: true, passthrough_rotary_dim: 32,
     };
     let plan = |topo: &portia_compiler::ir::PlanTopologyWitness| elaborate_sql_scale_circuit_plan(
-        &test_tokenizer(),topo,32,Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
+        &test_tokenizer(),topo,SqlRecipeHardware{d_model:32,query_heads:Some(4),key_value_heads:Some(2)},Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
     let hybrid=plan(&topo);
     assert_eq!(hybrid.relay_layers.unwrap(),SqlRelayLayers{next_gqa:Some(2),next_deltanet:Some(3)});
     assert_eq!(hybrid,serde_json::from_value(serde_json::to_value(&hybrid).unwrap()).unwrap());
@@ -437,7 +437,7 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
     topo.passthrough_rotary_dim=0;
     let dense=plan(&topo);
     assert!(dense.gqa_habit_unblend.is_none() && dense.deltanet_observation.is_none() && dense.relational_epistemic_bridge.is_none());
-    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,32,Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
+    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,SqlRecipeHardware{d_model:32,query_heads:Some(4),key_value_heads:Some(2)},Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
 }
 
 #[test]

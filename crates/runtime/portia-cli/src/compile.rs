@@ -167,7 +167,7 @@ pub(crate) fn plan_for_model(
     let plan = elaborate_sql_scale_circuit_plan(
         &checkpoint.tokenizer,
         &checkpoint.topology,
-        config.d_model,
+        config.into(),
         None,
         config.resolve_router_layer(None)?,
         None,

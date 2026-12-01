@@ -1,4 +1,6 @@
 //! Bind named, checksummed activation tensors to the actual circuit before physical lowering.
+mod calibration;
+pub use calibration::bind_stage_calibration;
 use super::native_replace::hydrate_native_blocks_and_base_inter;
 use super::spec::{
     BoundCapture, NativeRealization, CategoryCompileOptions,
@@ -68,14 +70,22 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
     let source = std::fs::read_to_string(input)?;
     ensure!(format!("{:x}", Sha256::digest(source.as_bytes())) == prepared.request.source_sha256, "native and numerical inputs differ");
     let spec: super::CategoryV2CompileInputSpec = serde_json::from_str(&source)?;
-    let mut plan = spec.plan.lowered().clone();
-    ensure!(super::verify_installed_category(&spec.options, &plan, installed)? == prepared.base_intermediate_size, "mixed native checkpoint width differs from allocated bank geometry");
+    realize_bound_native_groups(input,&source,spec.plan.lowered(),&spec.options,prepared,group_ids,installed)
+}
+
+/// Domain-independent physical realization, using the exact allocation computed
+/// by the numerical frontend and the archive bound by the same signed plan.
+#[allow(clippy::too_many_arguments)]
+pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomain>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
+    ensure!(format!("{:x}",Sha256::digest(source.as_bytes()))==prepared.request.source_sha256,"native source differs from the fitting request");
+    let mut plan=plan.clone();
+    ensure!(super::verify_installed_category(options, &plan, installed)? == prepared.base_intermediate_size, "mixed native checkpoint width differs from allocated bank geometry");
     let topology = plan.topology.as_ref().context("missing checkpoint topology")?;
     ensure!(topology.compatibility == prepared.request.checkpoint.compatibility
-        && spec.options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
+        && options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
         "mixed numerical and native checkpoint identities differ");
     let model_family = Some(topology.compatibility.canonical_model_family().to_owned());
-    let mut capture = super::bind_sidecar_if_present(input, &spec.options, &plan)?.context("missing native physical sidecar")?;
+    let mut capture = super::bind_sidecar_if_present(input, options, &plan)?.context("missing native physical sidecar")?;
     ensure!(capture.receipt.logical_capture_sha256 == prepared.request.capture.logical_sha256
         && capture.receipt.raw_safetensors_sha256 == prepared.request.capture.sha256,
         "native and numerical sidecar bindings differ");
@@ -84,8 +94,8 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
     plan.capture_stages = prepared.circuit.capture_plan()?.stages;
     plan.circuit = Some(prepared.circuit.clone());
     ensure!(!group_ids.is_empty(), "empty native category group selection");
-    ensure!(spec.options.emit_sham_c1_out.is_none() && spec.options.emit_slot_ablations_dir.is_none()
-        && spec.options.emit_label_permuted_out.is_none() && spec.options.vocab_patches.is_empty(),
+    ensure!(options.emit_sham_c1_out.is_none() && options.emit_slot_ablations_dir.is_none()
+        && options.emit_label_permuted_out.is_none() && options.vocab_patches.is_empty(),
         "mixed groups require organ-specific controls and cannot absorb auxiliary vocabulary edits");
     let physical_rules = prepared.circuit.capture_plan()?.candidates;
     let mut stance = BTreeSet::new();
@@ -94,7 +104,7 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
         let group = prepared.allocation.coalesced_groups.get(id).filter(|g| g.group_id==id).context("unknown allocated native group")?;
         let [index] = group.member_wire_indices.as_slice() else {bail!("native realization requires a single declared leaf per group")};
         let name = &physical_rules.get(*index).context("missing allocated circuit leaf")?.rule;
-        let ob = spec.options.slot_obligations.iter().find(|ob| &ob.obligation_id==name).context("missing native stage obligation")?;
+        let ob = options.slot_obligations.iter().find(|ob| &ob.obligation_id==name).context("missing native stage obligation")?;
         match (&ob.contrastive_stance,&ob.physical_capture) {
             (Some(_), None) => { stance.insert(id); }
             (None, Some(_)) => { physical.insert(id); }
@@ -102,12 +112,12 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
         }
     }
     let mut direct = if physical.is_empty() { None } else {
-        Some(emit(&source, &plan, &spec.options, Some(&capture), None, model_family, Some((&prepared.allocation, &physical)))?)
+        Some(emit(source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, &physical,installed)))?)
     };
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
     } else {
-        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, &spec.options, &mut capture, prepared, &stance)?;
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance)?;
         if let Some(direct) = direct {
             join_physical_stance(&mut projected, direct)?;
         }
@@ -162,14 +172,14 @@ fn join_physical_stance(stance: &mut NativeRealization, physical: NativeRealizat
     Ok(())
 }
 
-pub(super) fn emit(
+pub(super) fn emit<D>(
     source: &str,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     options: &CategoryCompileOptions,
     capture: Option<&BoundCapture>,
     profile: Option<crate::ir::PlacementProfileReceipt>,
     model_family: Option<String>,
-    selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>)>,
+    selected: Option<(&RegisterAllocationPlan, &BTreeSet<usize>, &Path)>,
 ) -> Result<NativeRealization> {
     ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
         "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
@@ -202,14 +212,14 @@ pub(super) fn emit(
         "declared capture stages disagree with physical circuit"
     );
     let computed;
-    let allocations = if let Some((allocation, _)) = selected {
+    let allocations = if let Some((allocation, _,_)) = selected {
         allocation
     } else {
         computed = crate::ir::regalloc::allocate_neural_registers(circuit, usize::MAX)?;
         &computed
     };
     let selected_leaves = || stages.candidates.iter().zip(&allocations.allocated_wires)
-        .filter(|(_, a)| selected.is_none_or(|(_, groups)| groups.contains(&a.coalesce_group_id)));
+        .filter(|(_, a)| selected.is_none_or(|(_, groups,_)| groups.contains(&a.coalesce_group_id)));
     let supplied: BTreeMap<_, _> = options
         .slot_obligations
         .iter()
@@ -325,13 +335,7 @@ pub(super) fn emit(
             "physical tensor rows/widths differ for {}",
             leaf.rule
         );
-        if let Some(name) = &ev.target_direction {
-            ensure!(matches!(alloc.wire.organ(), Organ::ResidualRotation {..} | Organ::MarginAssist {..} | Organ::DampHeadwind {..}),
-                "unexpected delegated direction for {}",leaf.rule);
-            let target = matrix(name)?;
-            ensure!(target.nrows()==1 && target.hidden_dim()==d,"physical direction for {} must be a single checkpoint-width row",leaf.rule);
-            registry.bind_target_direction(&alloc.label,layer,target.row(0).to_vec())?;
-        }
+        calibration::bind_direction(&mut registry,alloc,ev,&bound.matrices,d)?;
         let expected_stage = stages.stages.iter()
             .find(|stage| stage.triggers.contains(&(alloc.wire.trigger(), layer)))
             .context("missing physical circuit capture stage")?;
@@ -398,9 +402,12 @@ pub(super) fn emit(
                 if let Some(previous) = margin_by_site.insert((alloc.wire.trigger(), layer), envelope) {
                     ensure!(previous == envelope, "conflicting margin readouts at one circuit trigger and site");
                 }
-                registry.bind_margin_assist(alloc.wire.trigger(), layer, envelope.clone());
+                if let Some((_,_,dir))=selected.filter(|_|envelope.homogeneous_rail.is_some()) {
+                    registry.bind_installed_margin_assist(alloc.wire.trigger(),layer,envelope.clone(),dir)?;
+                } else {registry.bind_model_margin_assist(alloc.wire.trigger(), layer, envelope.clone(),model_family.as_deref())?;}
             }
             Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
+            Organ::EpistemicStamp{..}|Organ::EpistemicRead{..}|Organ::SubmergedPointer{actuation:crate::ir::PointerActuation::FocusHeadGates{..},..}|Organ::DeltaNetControl{..} if selected.is_some()=>{}
             other => bail!(
                 "physical category leaf {} needs {} checkpoint geometry that is absent from the category capture",
                 leaf.rule, organ_tag(other)
@@ -415,7 +422,7 @@ pub(super) fn emit(
         width.context("empty physical circuit")?,
         convention,
     )?;
-    let geometry = ModelGeometryTables {
+    let mut geometry = ModelGeometryTables {
         model_id: model_family
             .clone()
             .context("physical circuit requires model family")?,
@@ -424,9 +431,29 @@ pub(super) fn emit(
         downstream_mlps: blocks.into_iter().map(|(l, b)| (l, b.block)).collect(),
         ..Default::default()
     };
+    if let Some((_,_,dir))=selected {
+        use crate::numerics::checkpoint::{io,qwen_config::QwenCheckpointConfig,wu_svd};
+        let config=QwenCheckpointConfig::from_checkpoint_dir(dir)?;
+        let layout=io::resolve_checkpoint_layout(dir,&config)?;
+        let mut mlps=BTreeSet::new();let mut gqas=BTreeSet::new();let mut deltas=BTreeSet::new();
+        for (_,alloc) in selected_leaves(){match alloc.wire.organ(){
+            Organ::DampHeadwind{layer,..}=>{mlps.insert(layer.get());},
+            Organ::SubmergedPointer{window,..}=>{gqas.insert(window.target_gqa().get());},
+            Organ::EpistemicStamp{bus,..}|Organ::EpistemicRead{bus,..}=>{gqas.insert(bus.window().target_gqa().get());},
+            Organ::DeltaNetControl{window,..}=>{deltas.insert(window.target_deltanet().get());},
+            _=>{}
+        }}
+        if !gqas.is_empty() || !deltas.is_empty(){geometry.w_u_top_basis=Some(wu_svd::load_w_u_top_singular_subspace_with_layout(dir,96,&layout,convention)?);}
+        for layer in mlps{
+            let native=io::load_downstream_swiglu_block_with_convention(dir,&layout.layer_prefix,layer,convention)?;
+            if let Some(raw)=geometry.downstream_mlps.insert(layer,native.clone()){ensure!(raw.w_gate.as_slice()==native.w_gate.as_slice() && raw.w_up.as_slice()==native.w_up.as_slice() && raw.w_down_cols.as_slice()==native.w_down_cols.as_slice() && raw.post_attn_norm_scale==native.post_attn_norm_scale,"native fit source conflicts with installed MLP {layer}");}
+        }
+        for layer in gqas{geometry.gqa_layers.insert(layer,io::load_qwen35_gqa_pointer_layer(dir,layer,config.partial_rotary_factor)?);}
+        for layer in deltas{geometry.deltanet_layers.insert(layer,io::load_qwen35_deltanet_layer(dir,layer)?);}
+    }
     registry.selected_placement=profile;
     let mut manifest = match selected {
-        Some((plan, groups)) => crate::lowering::realize_allocated_native_groups(plan, groups, &registry, &geometry)?,
+        Some((plan, groups,_)) => crate::lowering::realize_allocated_native_groups(plan, groups, &registry, &geometry)?,
         None => compile_circuit(circuit, &registry, &geometry)?,
     }.manifest;
     manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
@@ -467,7 +494,7 @@ pub(super) fn emit(
         native_replaced_slots,
         source_sha256: String::new(),
         installed: false,
-        realized_groups: selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids)| ids.clone()),
+        realized_groups: selected.map_or_else(|| allocations.coalesced_groups.iter().map(|g|g.group_id).collect(), |(_, ids,_)| ids.clone()),
         annotations,
         controls: vec![],
         bisimulation_holds,

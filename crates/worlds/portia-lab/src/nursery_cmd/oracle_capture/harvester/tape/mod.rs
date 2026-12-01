@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 mod mode_label;
 mod observation;
+mod stage;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
 
@@ -481,32 +482,12 @@ impl DecisionTape {
     }
 
     fn check_capture_rows(&self, spans: &[EpisodeWireSpan], rows: &[u32]) -> Result<()> {
-        let positions = &self.capture_positions;
-        let router_ids = &spans[self.router.span].token_ids;
-        let first_mode = self.router.token + 1;
-        let plan = &spans[self.turn[1]].token_ids;
-        let body = &spans[self.payload.span].token_ids;
-        let close = &spans[self.turn[3]].token_ids;
-        let mut expected = vec![router_ids[first_mode]];
-        expected.extend_from_slice(
-            &router_ids[first_mode..first_mode + positions.router_background_count],
-        );
-        if let Some([lo, hi]) = positions.plan_tokens {
-            expected.extend_from_slice(plan.get(lo..hi).context("plan rows exceed worker span")?);
+        let positions=self.row_positions(spans)?;
+        ensure!(positions.len()==rows.len(), "activation row labels have the wrong count");
+        for (pos, id) in positions.into_iter().zip(rows) {
+            let span=spans.get(self.turn[pos.turn]).context("missing stage receiver span")?;
+            ensure!(span.token_ids.get(pos.label) == Some(id), "activation row label differs from the worker-consumed token ID");
         }
-        for offset in &positions.payload_offsets {
-            let index = self.payload.tokens[0] + offset;
-            let id = if index < body.len() {
-                body.get(index)
-            } else {
-                close.get(index - body.len())
-            };
-            expected.push(*id.context("payload capture row exceeds worker span")?);
-        }
-        ensure!(
-            rows == expected,
-            "activation row labels do not match the worker-consumed token IDs"
-        );
         Ok(())
     }
 }

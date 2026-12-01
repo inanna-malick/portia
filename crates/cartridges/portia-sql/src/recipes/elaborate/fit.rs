@@ -1,0 +1,123 @@
+//! Bind solver operations to the physical leaves that consume their tensors.
+use super::*;
+use portia_compiler::cartridge_compile::gpu_fit::{
+    FitKernel, FitProgram, FitReceiver, PlannedKernel,
+};
+
+fn operation(
+    key: String,
+    layer: LayerIndex,
+    kernel: FitKernel,
+    receivers: Vec<FitReceiver>,
+) -> PlannedKernel {
+    let inputs = kernel
+        .inputs()
+        .iter()
+        .map(|&port| (port.to_owned(), format!("operands.{key}.{port}")))
+        .collect();
+    PlannedKernel {
+        key,
+        layer,
+        kernel,
+        inputs,
+        receivers,
+        depends_on: Vec::new(),
+    }
+}
+
+pub(in crate::recipes) fn sql_fit_program(
+    recipe: &SqlRecipe,
+) -> Result<FitProgram, V2CompilerError> {
+    let mut kernels = Vec::new();
+    if let Some(source) = recipe.aux_layer {
+        let paired: Vec<_> = recipe
+            .ribbon_bridge
+            .wires
+            .iter()
+            .filter(|w| {
+                w.dual_seat_at_target && !recipe.orient_router.margin_assists.contains_key(&w.rule)
+            })
+            .collect();
+        // A d-dimensional model cannot measure more than d orthogonal columns
+        // at once. Retain every paired seat in successive finite-rank solves.
+        for (batch, group) in paired.chunks(recipe.d_model.clamp(1, 48)).enumerate() {
+            let mut receivers = Vec::new();
+            for (column, wire) in group.iter().enumerate() {
+                receivers.push(FitReceiver::Transport {
+                    leaf: format!("ribbon_{}", wire.rule),
+                    column,
+                    at_destination: false,
+                });
+                receivers.push(FitReceiver::Transport {
+                    leaf: wire.rule.to_string(),
+                    column,
+                    at_destination: true,
+                });
+            }
+            kernels.push(operation(
+                format!("sql_laminar_{batch}"),
+                LayerIndex::new(source),
+                FitKernel::LaminarTransport {
+                    dst_layer: LayerIndex::new(recipe.target_layer),
+                    channels: group.len(),
+                    probe_rank: recipe.d_model.min(48),
+                    fd_eps: 0.05,
+                },
+                receivers,
+            ));
+        }
+    }
+    if recipe.stance.is_some() {
+        if let Some(bridge) = recipe
+            .relational_epistemic_bridge
+            .as_ref()
+            .filter(|b| b.enabled)
+        {
+            if bridge.rank_r != 1 {
+                return Err(V2CompilerError::WireIntegrity(
+                    "SQL S2 requires one physical key and query pair per rank".into(),
+                ));
+            }
+            let gqa = recipe
+                .relay_layers
+                .ok_or_else(|| {
+                    V2CompilerError::WireIntegrity("SQL S2 lacks measured relay topology".into())
+                })?
+                .gqa()?;
+            let source = gqa.get().checked_sub(1).ok_or_else(|| {
+                V2CompilerError::WireIntegrity("SQL S2 requires a preceding native MLP".into())
+            })?;
+            kernels.push(operation(
+                "sql_schema_nope".into(),
+                LayerIndex::new(source),
+                FitKernel::NopeRelationalBridge {
+                    rank: 1,
+                    gqa_layer: gqa,
+                    copy_heads: (0..bridge.copy_head_count).collect(),
+                },
+                vec![
+                    FitReceiver::Key {
+                        leaf: "schema_identifier_key".into(),
+                        channel: 0,
+                    },
+                    FitReceiver::Query {
+                        leaf: "select_identifier_query".into(),
+                        channel: 0,
+                    },
+                ],
+            ));
+        }
+    }
+    let required_stages = recipe.circuit.capture_plan()?.candidates.into_iter()
+        .map(|candidate| candidate.rule)
+        .chain(kernels.iter().map(|kernel| kernel.key.clone()))
+        .collect();
+    Ok(FitProgram {
+        required_stages,
+        required_packs: ["original", "logbook", "journal", "docket"]
+            .map(str::to_owned)
+            .into(),
+        kernels,
+        grammar_only: None,
+    })
+}

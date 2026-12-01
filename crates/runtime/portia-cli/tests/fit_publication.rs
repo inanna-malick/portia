@@ -96,10 +96,7 @@ fn capture(dir: &Path, n: usize, with_missing: bool) -> anyhow::Result<std::path
             tie_word_embeddings: true,
             passthrough_rotary_dim: 0,
         }),
-        domain_spec: CircuitDomainSpec::Custom {
-            domain_name: "cpu-validation".into(),
-            metadata: BTreeMap::new(),
-        },
+        domain_spec: CircuitDomainSpec::DomainIndependent,
         capture_stages: vec![],
         sidecar_bindings: vec![binding],
         circuit: Some(circuit),

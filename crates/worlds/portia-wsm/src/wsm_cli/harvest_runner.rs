@@ -351,47 +351,6 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 
     let has_post_midpoints = sibling_pairs.iter().any(|p| p.post_means.is_some());
-    let mut domain_meta = BTreeMap::new();
-    domain_meta.insert("total_roots".to_string(), roots.to_string());
-    domain_meta.insert("lanes_per_root".to_string(), lanes.to_string());
-    domain_meta.insert(
-        "zero_pass_root_count".to_string(),
-        zero_pass_roots.len().to_string(),
-    );
-    domain_meta.insert(
-        "zero_pass_root_ids".to_string(),
-        zero_pass_roots
-            .iter()
-            .map(|r| r.world_id.as_str())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    domain_meta.insert("inspect_layer".to_string(), inspect_layer.to_string());
-    domain_meta.insert("hook_point".to_string(), "pre_mlp_normalized".to_string());
-    domain_meta.insert(
-        "measured_capture_dtype".to_string(),
-        effective_dtype.as_str().to_string(),
-    );
-    domain_meta.insert(
-        "world_source".to_string(),
-        world_source.as_str().to_string(),
-    );
-    domain_meta.insert(
-        "magnitude_band".to_string(),
-        magnitude_band.to_string(),
-    );
-    if exact_bf16_zero {
-        domain_meta.insert("exact_bf16_zero".to_string(), "true".to_string());
-        domain_meta.insert(
-            "background_prefixes_captured".to_string(),
-            background.prefixes_captured.to_string(),
-        );
-        domain_meta.insert(
-            "background_activation_rows".to_string(),
-            bg_rows.len().to_string(),
-        );
-    }
-
     let plan = LoweredCircuitPlan {
         fitting: Some(supervision::fit_program(world_source, hosts, equation_trigger_cursor)),
         bank_routing: None,
@@ -400,9 +359,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
         },
         topology: Some(topo.clone()),
-        domain_spec: CircuitDomainSpec::Custom {
-            domain_name: "wsm_category_harvest".to_string(),
-            metadata: domain_meta,
+        domain_spec: match world_source {
+            WsmWorldSource::Category => CircuitDomainSpec::CategoryTwins { require_exact_bf16_zero: exact_bf16_zero },
+            WsmWorldSource::Quantitative => CircuitDomainSpec::QuantitativeTwins { require_exact_bf16_zero: exact_bf16_zero },
         },
         circuit: Some(circuit),
         capture_stages,
@@ -446,7 +405,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         roots: root_records,
         divergent_pairs_count: sibling_pairs.len(),
         quantitative_boundaries: boundaries.receipts,
-        measured_capture_dtype: effective_dtype.as_str().to_string(),
+        measured_capture_dtype: effective_dtype,
+        world_source,
+        magnitude_band,
         supervision: groups.into_iter().map(|(mode, rows)| rows.receipt(mode)).collect(),
         exact_bf16_zero,
         background_prefixes_captured: background.prefixes_captured,

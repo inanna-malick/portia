@@ -542,14 +542,18 @@ pub(super) struct BoundCapture {
     pub matrices: SidecarRowMatrices,
 }
 
-pub(super) fn bind_sidecar_if_present(
+pub(super) fn bind_sidecar_if_present<D>(
     input_json: &Path,
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
 ) -> Result<Option<BoundCapture>> {
+    bind_capture_bindings(input_json,spec,&plan.sidecar_bindings)
+}
+
+pub(super) fn bind_capture_bindings(input_json:&Path,spec:&CategoryCompileOptions,bindings:&[SidecarBindingReceipt])->Result<Option<BoundCapture>> {
     let Some(ref sc_rel) = spec.activations_safetensors else {
         anyhow::ensure!(
-            plan.sidecar_bindings.is_empty()
+            bindings.is_empty()
                 && spec.activations_safetensors_sha256.is_none()
                 && spec.activations_logical_sha256.is_none(),
             "orphaned sidecar binding or digest without `activations_safetensors`"
@@ -567,7 +571,7 @@ pub(super) fn bind_sidecar_if_present(
     }
     let base = input_json.parent().unwrap_or_else(|| Path::new("."));
     let sc_path = base.join(sc_rel);
-    let binding = match plan.sidecar_bindings.as_slice() {
+    let binding = match bindings {
         [] => None,
         [binding] => {
             let path = base.join(&binding.sidecar_rel_path);
@@ -887,9 +891,9 @@ fn is_canonical_qwen3_5_family(raw: &str) -> bool {
         || lower.contains("models--qwen--qwen3.5-")
 }
 
-pub(super) fn resolve_rmsnorm_convention(
+pub(super) fn resolve_rmsnorm_convention<D>(
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     model_family: Option<&str>,
 ) -> Result<RmsNormWeightConvention> {
     if let (Some(exp_c), Some(topo)) = (spec.rmsnorm_convention, plan.topology.as_ref()) {
@@ -943,9 +947,9 @@ pub(super) fn resolve_rmsnorm_convention(
         }))
 }
 
-pub(super) fn hydrate_top_level_geometry(
+pub(super) fn hydrate_top_level_geometry<D>(
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     model_family: Option<&str>,
     allow_synthetic: bool,
     obligations: &[CategorySlotObligationSpec],

@@ -51,11 +51,14 @@ fn stage_replay(
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
     use portia_compiler::lowering::ReceiverInput;
     let mut spans: Vec<CaptureBankSpan> = Vec::new();
-    for &(bank, id) in tokens {
-        if let Some(last) = spans.last_mut().filter(|last| last.bank == bank) {
+    for &(requested_bank, id) in tokens {
+        let bank = manifest.filter(|m| m.banks.contains_key(&WireBankKey(requested_bank)))
+            .map_or(CartridgeBank::Base, |_| requested_bank);
+        if let Some(last) = spans.last_mut().filter(|last| last.requested_bank == requested_bank) {
             last.token_ids.push(id);
         } else {
             spans.push(CaptureBankSpan {
+                requested_bank,
                 bank,
                 token_ids: vec![id],
             });
@@ -1312,6 +1315,15 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
             *report
         );
         let read_fit = |a: &StageEvidenceArchive| a.predecessor_fit_rows(&circuit, &alloc, id["orient_exit"], tmp.path(), &plan_sha, &checkpoint_sha);
+        let root_group = *schedule.stages[0].receiver_groups.first().unwrap();
+        let mut prefix = reopened.clone();
+        prefix.stages.truncate(1);
+        prefix.predecessor_fit_rows(&circuit, &alloc, root_group, tmp.path(), &plan_sha, &checkpoint_sha).unwrap();
+        assert!(read_fit(&prefix).is_err());
+        assert!(prefix.measure(&circuit,&alloc,&out.manifest,tmp.path(),&plan_sha,&checkpoint_sha).is_err());
+        let subset=portia_compiler::lowering::project_stage_manifest(&out.manifest,&alloc,&std::collections::BTreeSet::from([id["reader"]])).unwrap().unwrap();
+        let captured=&report.stages.iter().find(|s| s.receiver_groups.contains(&id["orient_exit"])).unwrap().predecessor_executable_sha256;
+        assert_eq!(captured.as_deref(),Some(subset.physical_executable_sha256().unwrap().as_str()));
         let paired = read_fit(&reopened).unwrap();
         assert_eq!((paired.on[0].world_id.as_str(), paired.on[0].pack.as_str()), ("world-0", "synthetic"));
         assert_ne!(paired.on[0].history_index, paired.off[0].history_index);
@@ -1523,10 +1535,7 @@ fn detached_capture_references_bind_canonical_plan_and_fragment_instantiation_is
                 schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
                 placement: CircuitPlacementKind::DynamicRuntimeSpan,
                 topology: None,
-                domain_spec: CircuitDomainSpec::Custom {
-                    domain_name: "hygiene".into(),
-                    metadata: Default::default(),
-                },
+                domain_spec: CircuitDomainSpec::DomainIndependent,
                 circuit: Some(c),
                 capture_stages: stages,
                 sidecar_bindings: Vec::new(),
