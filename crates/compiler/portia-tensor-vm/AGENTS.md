@@ -16,7 +16,9 @@ The in-weight backend lowers native head payloads through safetensors-surgeon. T
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
 - `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle in `tests/stock_qwen35.rs` measures recurrent state drift and disarmed logits after 1,000 hold tokens.
 - `src/in_weight/ifeval/` minimizes the reachable turn and prompt-latch transitions for
-  the comma and ASCII-case fragment and lowers them to delayed native DeltaNet states, SwiGLU
+  comma, ASCII case and postscript requests. The layout and auxiliary tables track assistant word,
+  sentence and postscript counts for premature-stop suppression, including configured minima.
+  The backend lowers the resulting machine to delayed native DeltaNet states, SwiGLU
   transitions and vocabulary penalties on a physically verified FP32 lexical bus. When cue and
   header automata admit reset-or-hold writes, an exhaustive reachable-product comparison proves
   equivalence to three persistent DeltaNet stages. The stock CPU gate covers 1,024 tokens. Other

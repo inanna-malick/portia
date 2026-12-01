@@ -25,15 +25,20 @@ fn stock(action: &str, dir: &Path) {
 
 #[test]
 fn persistent_rules_survive_a_thousand_tokens_and_stock_cached_generation() {
-    exercise(false);
+    exercise(false, false);
 }
 
 #[test]
 fn split_subwords_lower_to_the_bounded_native_transition_stack() {
-    exercise(true);
+    exercise(true, false);
 }
 
-fn exercise(split: bool) {
+#[test]
+fn raw_postscript_and_layout_counters_gate_stock_eos() {
+    exercise(false, true);
+}
+
+fn exercise(split: bool, layout_rules: bool) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     fs::create_dir(&base).unwrap();
@@ -67,6 +72,21 @@ fn exercise(split: bool) {
         pieces.retain(|s| s != " lowercase");
         pieces.extend([" lower".into(), "case".into()]);
     }
+    if layout_rules {
+        pieces.retain(|s| {
+            !matches!(
+                s.as_str(),
+                " no" | " comma" | " in" | " lowercase" | " uppercase"
+            )
+        });
+        pieces.extend([
+            " a".into(),
+            " postscript".into(),
+            "P.".into(),
+            "S.".into(),
+            " neat.".into(),
+        ]);
+    }
     let vocab: BTreeMap<_, _> = pieces
         .iter()
         .cloned()
@@ -76,14 +96,16 @@ fn exercise(split: bool) {
     let added:Vec<_>=pieces.iter().enumerate().map(|(i,s)|json!({"id":i,"content":s,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":s.starts_with("<|")})).collect();
     let tokenizer = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":vocab,"unk_token":"0"}});
     fs::write(base.join("tokenizer.json"), tokenizer.to_string()).unwrap();
-    let bundle = compile_tensor_vm_from_tokenizer_json(
-        &base.join("tokenizer.json"),
-        TensorVmConfig::ifeval_universal(NormWeightKind::OnePlusOffset),
-    )
-    .unwrap();
+    let mut config = TensorVmConfig::ifeval_universal(NormWeightKind::OnePlusOffset);
+    if layout_rules {
+        config.constraints.min_words_before_stop = Some(2);
+        config.constraints.min_sentences_before_stop = Some(1);
+    }
+    let bundle =
+        compile_tensor_vm_from_tokenizer_json(&base.join("tokenizer.json"), config).unwrap();
     let machine = IFEvalLexicalMachine::compile(&bundle).unwrap();
     let n = machine.transitions()[0].len();
-    let h = (1 + n + 2 * machine.state_masks().len() + 3)
+    let h = (1 + n + 2 * machine.state_masks().len() + if layout_rules { 4 } else { 3 })
         .next_power_of_two()
         .max(64);
     let ports = IfevalPorts {
@@ -91,9 +113,15 @@ fn exercise(split: bool) {
         unit: 1.,
         ballast: 128.,
     };
-    let horizon = if split { 13 } else { 1024 };
-    let linear_layers = if split { 13 } else { 3 };
-    fs::write(dir.path().join("abi.json"),json!({"horizon":horizon,"linear_layers":linear_layers,"classes":machine.token_classes(),"token_mask":machine.token_masks(),"states":machine.state_masks().len(),"width":h,"num_classes":n,"ports":ports}).to_string()).unwrap();
+    let horizon = if split || layout_rules { 16 } else { 1024 };
+    let linear_layers = if split || layout_rules { 16 } else { 3 };
+    let ranking = if layout_rules {
+        vec!["<|im_end|>", " neat.", "P.", "0"]
+    } else {
+        vec!["Xx,", ",", "ABC", "abc", "0"]
+    };
+    let ranks = ranking.iter().map(|s| vocab[*s]).collect::<Vec<_>>();
+    fs::write(dir.path().join("abi.json"),json!({"ranking":ranks,"readouts":if layout_rules{4}else{3},"horizon":horizon,"linear_layers":linear_layers,"classes":machine.token_classes(),"token_mask":machine.token_masks(),"states":machine.state_masks().len(),"width":h,"num_classes":n,"ports":ports}).to_string()).unwrap();
     stock("prepare", dir.path());
     let (_, layout) = machine
         .lower(&Qwen35GeometryWitness::read(&base).unwrap(), ports)
@@ -104,7 +132,7 @@ fn exercise(split: bool) {
         .is_err());
     let out = dir.path().join("wide");
     let receipt = bundle.export_qwen35_ifeval(&base, &out, ports).unwrap();
-    assert_eq!(receipt.persistent, !split);
+    assert_eq!(receipt.persistent, !split && !layout_rules);
     assert_eq!(receipt.max_sequence_tokens, horizon);
     let mut tests = Vec::new();
     let mut scenarios = vec![
@@ -117,11 +145,28 @@ fn exercise(split: bool) {
         vec![" mixed"],
     ];
     let mut long = vec![" no", " comma", " in", " lowercase"];
-    if !split {
+    if !split && !layout_rules {
         long.resize(1016, " mixed");
         scenarios.push(long);
     }
-    for words in scenarios {
+    let prompts = if layout_rules {
+        vec![
+            (vec![" mixed"], vec![]),
+            (vec![" mixed"], vec![" neat.", " neat."]),
+            (vec![" a", " postscript"], vec![" neat.", " neat."]),
+            (
+                vec![" a", " postscript"],
+                vec![" neat.", " neat.", "P.", "S."],
+            ),
+            (
+                vec![" a", " fruit", " postscript"],
+                vec![" neat.", " neat."],
+            ),
+        ]
+    } else {
+        scenarios.into_iter().map(|s| (s, vec![])).collect()
+    };
+    for (scenario, (words, answer)) in prompts.into_iter().enumerate() {
         let mut prompt = vec!["<|im_start|>", "user\n", " reply"];
         for word in words {
             if split && word == " lowercase" {
@@ -131,6 +176,7 @@ fn exercise(split: bool) {
             }
         }
         prompt.extend(["<|im_end|>", "<|im_start|>", "assistant\n"]);
+        prompt.extend(answer);
         let ids = prompt.iter().map(|s| vocab[*s] as u32).collect::<Vec<_>>();
         let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
         let mut state = 0;
@@ -139,6 +185,13 @@ fn exercise(split: bool) {
             state = machine.transitions()[state][machine.token_classes()[t as usize]];
         }
         let mask = vm.current_step_output().constraint_mask.remove(0);
+        if layout_rules {
+            assert_eq!(
+                mask[vocab["<|im_end|>"]],
+                [false, true, false, true, true][scenario],
+                "unexpected reference stop obligation for {prompt:?}"
+            );
+        }
         for (t, candidate) in pieces.iter().enumerate() {
             assert_eq!(
                 mask[t],
@@ -146,7 +199,17 @@ fn exercise(split: bool) {
                 "{prompt:?} {candidate}"
             );
         }
-        tests.push(json!({"text":prompt.concat(),"ids":ids,"allowed":mask}));
+        let mut expected = Vec::new();
+        for _ in 0..2 {
+            let permitted = vm.current_step_output().constraint_mask.remove(0);
+            let next = *ranks.iter().find(|&&t| permitted[t]).unwrap();
+            expected.push(next);
+            if next == vocab["<|im_end|>"] {
+                break;
+            }
+            vm.step_batch(&[next as u32]).unwrap();
+        }
+        tests.push(json!({"text":prompt.concat(),"ids":ids,"allowed":mask,"expected":expected}));
     }
     fs::write(
         dir.path().join("cases.json"),

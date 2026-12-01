@@ -1,4 +1,4 @@
-//! Native lowering for the punctuation and capitalization fragment of IFEval.
+//! Native lowering for lexical, postscript and count constraints in IFEval.
 //! The physical token stream drives both turn recognition and the compiled
 //! rule latch. No request-specific rule or target is supplied at inference.
 use crate::automaton::{
@@ -10,19 +10,21 @@ use crate::{TensorVmBundle, TensorVmError};
 use std::collections::BTreeMap;
 
 mod cascade;
+mod layout;
 mod physical;
 mod registers;
 pub use physical::{IfevalPorts, NativeIfevalLayout};
 
-const OUTPUT_BITS: [i32; 3] = [
+const OUTPUT_BITS: [i32; 4] = [
     TOK_BIT_HAS_COMMA,
     TOK_BIT_HAS_ASCII_UPPER,
     TOK_BIT_HAS_ASCII_LOWER,
+    crate::automaton::TOK_BIT_IS_STOP | crate::automaton::TOK_BIT_EMOJI_OR_SUPERSCRIPT,
 ];
 
-/// Deterministic Moore machine projected from the checkpoint's two Mealy tables.
-/// `next[state][class]` consumes one BPE token. Each state's three output bits
-/// inhibit the comma, uppercase and lowercase vocabulary rows, respectively.
+/// Deterministic Moore machine projected from the checkpoint's compiled Mealy tables.
+/// `next[state][class]` consumes one BPE token. The output bits suppress
+/// comma, uppercase, lowercase and premature stop/emoji vocabulary rows.
 #[derive(Debug)]
 pub struct IFEvalLexicalMachine {
     cascade: Option<cascade::Cascade>,
@@ -34,6 +36,7 @@ pub struct IFEvalLexicalMachine {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct State {
+    layout: layout::LayoutState,
     turn: usize,
     latch: usize,
     flags: u8,
@@ -47,14 +50,24 @@ impl State {
     fn advance(
         self,
         tables: &CompiledMealyTables,
-        (turn_class, latch_class): (usize, usize),
+        cfg: &crate::automaton::ConstraintSpec,
+        (turn_class, latch_class, l_class, a_class): (usize, usize, usize, usize),
     ) -> Result<Self, TensorVmError> {
         let turn_idx = self.turn * tables.num_turn_classes + turn_class;
         let turn = tables.turn_next_state[turn_idx] as usize;
         let prompt = |s| tables.turn_state_flags[s] & TURN_FLAG_IN_PROMPT != 0;
         if !prompt(self.turn) || !prompt(turn) || tables.turn_events[turn_idx] != TURN_EVT_NONE {
             // Once assistant generation starts the prompt rule machine is disarmed.
+            let mut layout = self.layout;
+            if tables.turn_state_flags[turn] & TURN_FLAG_IN_ASSISTANT != 0
+                && tables.turn_events[turn_idx] == TURN_EVT_NONE
+            {
+                layout.step(tables, cfg, self.flags, l_class, a_class);
+            } else {
+                layout = Default::default();
+            }
             return Ok(Self {
+                layout,
                 turn,
                 latch: 0,
                 flags: self.flags,
@@ -64,7 +77,9 @@ impl State {
         let hits = tables.prompt_rule_hits_u64(cell);
         let supported = PromptRuleId::NoComma.bit()
             | PromptRuleId::LowercaseEnglish.bit()
-            | PromptRuleId::UppercaseEnglish.bit();
+            | PromptRuleId::UppercaseEnglish.bit()
+            | PromptRuleId::Postscript.bit()
+            | PromptRuleId::PostscriptPps.bit();
         if hits & !supported != 0 {
             return Err(invalid(format!(
                 "lexical IFEval lowering cannot realize reachable prompt rule bits {:#x}",
@@ -81,7 +96,14 @@ impl State {
         if hits & PromptRuleId::UppercaseEnglish.bit() != 0 {
             flags = (flags & !2) | 4;
         }
+        if hits & PromptRuleId::Postscript.bit() != 0 {
+            flags |= layout::POSTSCRIPT;
+        }
+        if hits & PromptRuleId::PostscriptPps.bit() != 0 {
+            flags |= layout::POSTSCRIPT | layout::PPS;
+        }
         Ok(Self {
+            layout: Default::default(),
             turn,
             latch: tables.prompt_latch_next_state[cell] as usize,
             flags,
@@ -105,12 +127,26 @@ impl IFEvalLexicalMachine {
 
     pub fn compile(bundle: &TensorVmBundle) -> Result<Self, TensorVmError> {
         let cfg = &bundle.manifest.config;
+        let allowed = crate::automaton::ConstraintSpec {
+            ban_commas: cfg.constraints.ban_commas,
+            min_words_before_stop: cfg.constraints.min_words_before_stop,
+            min_sentences_before_stop: cfg.constraints.min_sentences_before_stop,
+            ..Default::default()
+        };
         if !cfg.step_prompt_tokens
             || !cfg.enable_ifeval_prompt_latches
-            || cfg.constraints != Default::default()
+            || cfg.constraints != allowed
+            || cfg
+                .constraints
+                .min_words_before_stop
+                .is_some_and(|n| n <= 0)
+            || cfg
+                .constraints
+                .min_sentences_before_stop
+                .is_some_and(|n| n <= 0)
         {
             return Err(invalid(
-                "native lexical IFEval requires prompt latches and default static constraints",
+                "unsupported static constraint or prompt mode for native IFEval",
             ));
         }
         let tables = &bundle.mealy;
@@ -119,8 +155,14 @@ impl IFEvalLexicalMachine {
         let initial_classes = tables
             .tok_ifeval_cls
             .chunks_exact(NUM_IFEVAL_TOK_COLS)
-            .map(|row| {
-                let class = (row[2] as usize, ((row[3] >> 15) & 0x7fff) as usize);
+            .enumerate()
+            .map(|(tid, row)| {
+                let class = (
+                    row[2] as usize,
+                    ((row[3] >> 15) & 0x7fff) as usize,
+                    tables.tok_layout_class[tid] as usize,
+                    ((row[0] >> 15) & 0x7fff) as usize,
+                );
                 *class_ids.entry(class).or_insert_with(|| {
                     classes.push(class);
                     classes.len() - 1
@@ -140,14 +182,14 @@ impl IFEvalLexicalMachine {
             let s = states[next.len()];
             mask.push(
                 if tables.turn_state_flags[s.turn] & TURN_FLAG_IN_ASSISTANT != 0 {
-                    s.flags
+                    s.layout.mask(tables, &cfg.constraints, s.flags)?
                 } else {
                     0
                 },
             );
             let mut row = Vec::with_capacity(classes.len());
             for &c in &classes {
-                let dst = s.advance(tables, c)?;
+                let dst = s.advance(tables, &cfg.constraints, c)?;
                 row.push(*ids.entry(dst).or_insert_with(|| {
                     states.push(dst);
                     states.len() - 1
@@ -185,7 +227,12 @@ impl IFEvalLexicalMachine {
             .map(|&s| next[s].iter().map(|&t| partition[t]).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let masks = representatives.iter().map(|&s| mask[s]).collect::<Vec<_>>();
-        let mut cascade = cascade::Cascade::prove(tables, &classes, &compact, &masks);
+        let mut cascade = cascade::Cascade::prove(
+            tables,
+            &classes.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(),
+            &compact,
+            &masks,
+        );
         // Merge columns only when both the observable program and all native
         // switch inputs agree. Physically indistinguishable tokens share a port.
         let mut seen = BTreeMap::new();

@@ -29,6 +29,7 @@ pub struct NativeIfevalLayout {
     pub state: usize,
     pub delayed: usize,
     pub readout: usize,
+    pub readout_count: usize,
     pub classes: usize,
     pub states: usize,
     pub max_sequence_tokens: usize,
@@ -73,12 +74,17 @@ impl IFEvalLexicalMachine {
         let max_sequence_tokens = (0..g.num_hidden_layers())
             .filter(|&i| g.layer_type(i) == Some(Qwen35LayerType::LinearAttention))
             .count();
+        let readout_count = if self.mask.iter().any(|m| m & 8 != 0) {
+            4
+        } else {
+            3
+        };
         if readout
-            .checked_add(3)
+            .checked_add(readout_count)
             .is_none_or(|end| end > g.hidden_size())
             || max_sequence_tokens == 0
         {
-            return Err(invalid(format!("native lexical IFEval needs {} lexical ports and two banks of {} states plus three readouts",classes,states)));
+            return Err(invalid(format!("native lexical IFEval needs {} lexical ports and two banks of {} states plus {} readouts",classes,states,readout_count)));
         }
         let persistent = self.cascade.as_ref().is_some_and(|m| {
             max_sequence_tokens >= 3
@@ -93,6 +99,7 @@ impl IFEvalLexicalMachine {
             state,
             delayed,
             readout,
+            readout_count,
             classes,
             states,
             max_sequence_tokens: if persistent {
@@ -184,7 +191,7 @@ impl IFEvalLexicalMachine {
             let dst = |s: usize, sign: f32| -> Terms {
                 let mut wires = vec![(abi.state + s, sign * ports.unit)];
                 if last {
-                    for bit in 0..3 {
+                    for bit in 0..abi.readout_count {
                         if self.mask[s] & (1 << bit) != 0 {
                             wires.push((abi.readout + bit, sign * ports.unit));
                         }
@@ -341,7 +348,7 @@ fn verify_ports(
                 hi = hi.max(base);
                 return true;
             }
-            if (abi.readout..abi.readout + 3).contains(&wire)
+            if (abi.readout..abi.readout + abi.readout_count).contains(&wire)
                 && machine.token_mask[t] & (1 << (wire - abi.readout)) != 0
             {
                 min_penalty = min_penalty.min(-value * ports.unit);
