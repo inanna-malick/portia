@@ -99,3 +99,5 @@ The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its 
 `gpu_fit/operations/guard.rs` replays co-mounted fitted rows at each held-out cursor. Its one-sided bounds use the worst signed write or OFF leak for each independent world. The order-statistic coverage assumes exchangeable new worlds.
 
 The staged forward planner in `lowering/staged/online/relational.rs` binds both ends of a joint attention fit to the same physical precursor, checkpoint and registered token histories. It checks the staged activation sidecar again during fit preparation.
+
+`export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
