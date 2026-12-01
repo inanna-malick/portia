@@ -4,7 +4,7 @@
 
 ---
 
-User-authored text is a single `Prefill:User` message, including literal schema markup. The typed session socket and warm permission transition retain their dedicated framing.
+User-authored text is a single `Prefill:User` message, including literal schema markup. The typed session socket and warm permission transition retain their dedicated framing. Receipts keep the logical prefill bank (User or ToolObs) alongside the resolved worker bank even when both prefill routes execute on Base. Stage replay uses the logical route to select a newly installed bank.
 
 ## Module Map (`<= 8` `.rs` Files per Directory)
 

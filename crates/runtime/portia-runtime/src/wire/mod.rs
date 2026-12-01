@@ -193,7 +193,7 @@ pub fn partition_task_prompt_prefill_spans(
             segment: PrefillSegmentKind::User,
             access_change: transition,
         },
-        requested_bank: if resolved_bank == user_bank { user_bank } else { CartridgeBank::Base },
+        requested_bank: user_bank,
         resolved_bank,
         kv_disposition: initial_disposition,
         chunk: NormalizedWireChunk::from_user_prompt_envelope(&envelope),

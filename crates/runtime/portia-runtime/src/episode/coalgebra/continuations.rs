@@ -415,13 +415,8 @@ impl<
         }
 
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
-        let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let res_bank = ledger.bank_resolution.resolve(raw_req);
-        let req_bank = if res_bank == raw_req {
-            raw_req
-        } else {
-            CartridgeBank::Base
-        };
+        let req_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let res_bank = ledger.bank_resolution.resolve(req_bank);
         let prefill_req = PrefillDemand {
             requested_bank: req_bank,
             resolved_bank: res_bank,

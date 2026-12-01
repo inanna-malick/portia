@@ -301,13 +301,8 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     ) -> Result<()> {
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let text = obs_chunk.as_str().to_string();
-        let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let res = worker.bank_resolution_policy().resolve(raw_req);
-        let req = if res == raw_req {
-            raw_req
-        } else {
-            CartridgeBank::Base
-        };
+        let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let res = worker.bank_resolution_policy().resolve(req);
         let out = worker.prefill(
             res,
             PenOwner::HarnessPen,

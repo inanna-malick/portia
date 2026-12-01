@@ -370,13 +370,8 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
                 || (ev.mode == Mode::Ask
                     && final_ask == FinalAskReplayPolicy::OmitCompletedRoomReply));
         if !yielded_without_obs {
-            let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-            let res = bank_policy.resolve(raw_req);
-            let req = if res == raw_req {
-                raw_req
-            } else {
-                CartridgeBank::Base
-            };
+            let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+            let res = bank_policy.resolve(req);
             out.push(EpisodeWireSpan {
                 kind: EpisodeSpanKind::ToolObservation {
                     turn_index: turn_idx,
@@ -489,13 +484,8 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
     ).to_vec();
     if !matches!(mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation() {
         let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
-        let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let res = bank_policy.resolve(raw_req);
-        let req = if res == raw_req {
-            raw_req
-        } else {
-            CartridgeBank::Base
-        };
+        let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
+        let res = bank_policy.resolve(req);
         spans.push(EpisodeWireSpan {
             kind: EpisodeSpanKind::ToolObservation {
                 turn_index,
