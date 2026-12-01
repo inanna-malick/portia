@@ -10,6 +10,7 @@ mod controls;
 mod native_replace;
 mod physical;
 pub mod stance_capture;
+pub mod topic_fence;
 pub use physical::CategoryCircuitEvidence;
 mod slot_fit;
 mod spec;

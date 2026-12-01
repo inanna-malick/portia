@@ -277,7 +277,7 @@ class CompiledWriterTest(unittest.TestCase):
                         },
                         "compilation": {
                             "plan_sha256": sha(b"plan"),
-                            "request_sha256": sha(b"request"),
+                            "numerical": {"request_sha256": sha(b"request")},
                         },
                     },
                 )

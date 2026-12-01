@@ -29,6 +29,13 @@ pub fn verify_wire_cartridge_bisimulation(
     capture: &TensorPipeCaptureResponse,
     obligations: &[PipeSlotObligationSpec],
 ) -> Result<WireBisimulationReceipt> {
+    verify_with_companions(cartridge,capture,obligations,&BTreeSet::new())
+}
+
+/// Companion slots are verified against their own typed physical response (for example a GQA NoPE pair).
+/// Ordinary cosine audits still evaluate the entire co-mounted program.
+pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,capture:&TensorPipeCaptureResponse,obligations:&[PipeSlotObligationSpec],
+    companions:&BTreeSet<(MountPolicy,portia_core::LayerIndex,usize,usize)>)->Result<WireBisimulationReceipt>{
     if obligations.is_empty() {
         bail!("verify_wire_cartridge_bisimulation requires at least 1 obligation");
     }
@@ -71,7 +78,10 @@ pub fn verify_wire_cartridge_bisimulation(
     let mode_readout_bases = mode_readout_bases(obligations)?;
 
     let mut margin_assists = Vec::new();
-    let mut covered: BTreeSet<CoveredEntry> = BTreeSet::new();
+    let mut covered:BTreeSet<CoveredEntry>=companions.iter().map(|&(policy,layer,lo,hi)|{
+        let source=match policy{MountPolicy::PermanentStatic=>CoveredEntrySource::PermanentStaticMap,MountPolicy::DynamicBank(_)=>CoveredEntrySource::BankMap(policy)};
+        (source,layer,lo,hi)
+    }).collect();
     let mut positive_rows_checked = 0usize;
     let mut negative_rows_checked = 0usize;
     let mut min_positive_gate_pre_silu = f64::INFINITY;

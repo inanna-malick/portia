@@ -37,17 +37,28 @@ pub enum FitDisposition {
     Omitted { reason: FitOmission },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericalFitTransaction {
+    pub request_sha256: String,
+    pub response_sha256: String,
+    pub coefficients_sha256: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompilationReceipt {
     pub mode: CompilationMode,
     pub plan_sha256: String,
     pub capture_sha256: String,
-    pub request_sha256: String,
-    pub response_sha256: String,
-    pub coefficients_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numerical: Option<NumericalFitTransaction>,
     pub executable_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interference: Option<crate::wire::stage_replay::StageInterferenceReport>,
+    /// Rust-recomputed physical response of derived numerical operations, keyed by authored rule.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub measurements: BTreeMap<String,BTreeMap<String,f64>>,
     pub required_packs: BTreeSet<String>,
     pub packs: BTreeMap<String, WorldFolds>,
     pub stages: BTreeMap<String, FitDisposition>,
@@ -75,9 +86,6 @@ impl CompilationReceipt {
         if [
             &self.plan_sha256,
             &self.capture_sha256,
-            &self.request_sha256,
-            &self.response_sha256,
-            &self.coefficients_sha256,
             &self.executable_sha256,
         ]
         .iter()
@@ -86,6 +94,33 @@ impl CompilationReceipt {
             return Err(invalid(
                 "malformed plan, capture, request, response, coefficient or executable digest",
             ));
+        }
+        let pure_grammar = self.stages.len() == 1
+            && matches!(
+                self.stages.values().next(),
+                Some(FitDisposition::GrammarOnly { .. })
+            );
+        match &self.numerical {
+            None if pure_grammar
+                && self.mode == CompilationMode::ReleaseSealed
+                && self.interference.is_none() => {}
+            Some(artifacts)
+                if !pure_grammar
+                    && [
+                        &artifacts.request_sha256,
+                        &artifacts.response_sha256,
+                        &artifacts.coefficients_sha256,
+                    ]
+                    .into_iter()
+                    .all(|sha| is_valid_sha256_hex(sha)) => {}
+            _ => {
+                return Err(invalid(
+                    "numerical artifacts must match the actual compilation disposition",
+                ))
+            }
+        }
+        if self.measurements.iter().any(|(k,m)|!matches!(self.stages.get(k),Some(FitDisposition::Fitted{..}))||m.is_empty()||m.values().any(|v|!v.is_finite())){
+            return Err(invalid("physical measurement belongs to an absent stage or is nonfinite"));
         }
         if let Some(proof) = &self.interference {
             proof
