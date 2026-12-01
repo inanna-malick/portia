@@ -219,7 +219,7 @@ fn install(
             fit_request: request,
             fit_response: response,
             installed_checkpoint: Some(source.clone()),
-            fit_device: args.fit_device.clone(),
+            fit_device: args.fit_device,
             native_source_pass: true,
             ..Default::default()
         },

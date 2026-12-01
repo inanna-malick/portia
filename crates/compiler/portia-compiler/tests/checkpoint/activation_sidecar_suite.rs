@@ -106,6 +106,7 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
         activations_safetensors_sha256: None,
         activations,
         residuals: Some(residuals),
+        slot_obligations: Vec::new(),
         obligations: Some(vec![
             mk_ob("pre_gqa_l18", "UnifiedStatic", None, 18, vec![0, 1], vec![2, 3], None),
             mk_ob("orient_read_l22", "OrientTrunk", Some(Mode::Read), 22, vec![0, 1], vec![2, 3], None),

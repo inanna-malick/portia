@@ -128,6 +128,7 @@ pub(super) fn record_native_origins(
         };
         let mut intern = |role, spans| -> Result<usize> {
             let h = CaptureHistory {
+                intervention: None,
                 world_id: world_id.clone(),
                 pack: pack.clone(),
                 fold,

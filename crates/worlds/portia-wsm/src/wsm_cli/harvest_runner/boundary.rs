@@ -37,8 +37,8 @@ impl BoundaryRows {
         if distinct {
             let Some(mode) = HarvestSupervisionMode::from_boundary(edge) else { continue };
             groups.entry(mode).or_default().push(
-                GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone(), stock_prefix:Some(edge.fail.evidence.prompt_token_ids.clone()) },
-                GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone(), stock_prefix:Some(edge.pass.evidence.prompt_token_ids.clone()) },
+                GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone(), cursor:Some(edge.fail.evidence.prompt_token_ids.clone().into()) },
+                GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone(), cursor:Some(edge.pass.evidence.prompt_token_ids.clone().into()) },
                 &edge.fail.seed.root, HarvestPack::Quantitative(edge.flipped_axis), HarvestFitWitness::Quantitative { boundary_row: i }, CorrectionObservation::Incoming);
         }
     }
@@ -393,6 +393,7 @@ for line in sys.stdin:
             equation_trigger_cursor: false,
             local_bpe: None,
             sidecar_dir: dir.path(),
+            capture_path: &dir.path().join("capture.json"),
         };
         use portia_compiler::{
             cartridge_compile::category_v2::stance_capture::StanceProbeConfig,
@@ -460,14 +461,14 @@ for line in sys.stdin:
         // One stochastic split must not consume the independent greedy label.
         let stochastic = HarvestSupervisionMode::StochasticRescue;
         let mut groups = BTreeMap::<_, GateRows>::new();
-        groups.entry(stochastic).or_default().push(GateActivation {stock_prefix:None, pre_mlp:vec![-4.0], residual:vec![3.0]}, GateActivation {stock_prefix:None, pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
+        groups.entry(stochastic).or_default().push(GateActivation {cursor:None, pre_mlp:vec![-4.0], residual:vec![3.0]}, GateActivation {cursor:None, pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
             HarvestFitWitness::Sibling { pair_id: "stochastic".into() },
             CorrectionObservation::BlockOutput { on: vec![-5.0], off: vec![3.0] });
         let mut held_out = pair.root_id.clone();
         held_out.partition = CategoryPartition::InternalDev;
         groups.get_mut(&stochastic).unwrap().push(
-            GateActivation { stock_prefix: None, pre_mlp: vec![100.0], residual: vec![100.0] },
-            GateActivation { stock_prefix: None, pre_mlp: vec![-100.0], residual: vec![-100.0] },
+            GateActivation { cursor: None, pre_mlp: vec![100.0], residual: vec![100.0] },
+            GateActivation { cursor: None, pre_mlp: vec![-100.0], residual: vec![-100.0] },
             &held_out, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: "guard".into() },
             CorrectionObservation::BlockOutput { on: vec![900.0], off: vec![-900.0] },
         );

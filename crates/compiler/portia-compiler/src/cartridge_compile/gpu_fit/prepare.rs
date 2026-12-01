@@ -493,7 +493,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
         if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
-                source.scoped_gates.matches(evidence_key, wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
+                source.scoped_gates.matches(evidence_key.as_str(), wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }

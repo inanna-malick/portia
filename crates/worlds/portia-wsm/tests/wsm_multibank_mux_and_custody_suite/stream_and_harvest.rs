@@ -558,6 +558,7 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
             "custom/qwen3",
             "--roots",
             "6",
+            "--guard-roots", "2",
             "--lanes",
             "4",
             "--inspect-layer",
@@ -617,6 +618,35 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
 
     let (_, tensors) = bind_and_verify_activation_sidecar(&sidecar_st, Some(raw_sha), Some(logical_sha)).unwrap();
     let stage = "stochastic_rescue";
+    use portia_compiler::{cartridge_compile::{category_v2::CategoryV2CompileInputSpec, gpu_fit::EvidenceFold},
+        lowering::{DeflationBasis, SiblingForward}};
+    let parsed: CategoryV2CompileInputSpec = serde_json::from_value(spec_val.clone()).unwrap();
+    let physical = &parsed.options.fit_evidence.physical_histories;
+    assert!(physical.rows[stage].iter().all(Option::is_some));
+    for fold in [EvidenceFold::Fit, EvidenceFold::Guard] {
+        assert!(physical.tapes.iter().any(|h| h.fold == fold
+            && matches!(&h.intervention, Some(SiblingForward::Deflated(d)) if d.preceding_siblings > 0)));
+    }
+    let bases = DeflationBasis::resolve(&spec_json, &physical.tapes).unwrap();
+    assert!(!bases.is_empty());
+    assert_eq!(tensors["deflation_history_sha256"][0], physical.deflation_binding().unwrap().unwrap());
+    let h = physical.tapes.iter().find(|h| matches!(h.intervention, Some(SiblingForward::Deflated(_)))).unwrap();
+    let mut other = h.clone();
+    other.intervention = Some(SiblingForward::Reference { reference_prompt_tokens: 1 });
+    assert!(!h.same_requested_cursor(&other));
+    let mut mixed = serde_json::to_value(h).unwrap();
+    mixed["intervention"]["reference_prompt_tokens"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<portia_compiler::lowering::CaptureHistory>(mixed).is_err());
+    let mut forged = parsed.clone();
+    for h in &mut forged.options.fit_evidence.physical_histories.tapes {
+        if let Some(SiblingForward::Deflated(d)) = h.intervention.as_mut() {
+            d.preceding_siblings += 1;
+            break;
+        }
+    }
+    assert!(format!("{:#}", forged.validate_scoped_siblings(&spec_json).unwrap_err())
+        .contains("deflation histories differ"));
+
     let pre_on = &tensors[&format!("{stage}.positive_residuals")];
     let pre_off = &tensors[&format!("{stage}.negative_residuals")];
     assert_eq!(pre_on, pre_off, "the intervention is downstream of the incoming residual");
@@ -636,7 +666,7 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
         "expected >= 1 divergent PASS vs FAIL same-world sibling pair"
     );
     for p in pairs {
-        assert_eq!(p["split"].as_str(), Some("calibration_fit"));
+        assert!(matches!(p["split"].as_str(), Some("calibration_fit" | "dev_guard")));
         assert!(p.get("k_div").and_then(serde_json::Value::as_u64).is_some());
     }
 

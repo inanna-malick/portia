@@ -109,6 +109,14 @@ impl CategoryV2CompileInputSpec {
         let capture = bind_sidecar_if_present(input, &self.options, self.plan.lowered())?;
         self.options
             .validate_scoped_rows(capture.as_ref().map(|c| &c.matrices))?;
+        let physical = &self.options.fit_evidence.physical_histories;
+        let binding = physical.deflation_binding()?;
+        let expected = binding.as_ref().map(std::slice::from_ref);
+        let recorded = capture.as_ref().and_then(|c| c.matrices.get("deflation_history_sha256")).map(Vec::as_slice);
+        ensure!(recorded == expected, "deflation histories differ from the recorded activation sidecar");
+        if binding.is_some() {
+            crate::lowering::DeflationBasis::resolve(input, &physical.tapes)?;
+        }
         let circuit = self
             .plan
             .lowered()

@@ -102,6 +102,9 @@ impl Run<'_> {
         directory: &Path,
         completed: &[FittedGroup],
     ) -> Result<(StageForwardResponse, String)> {
+        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(
+            self.input, &request.histories,
+        )?;
         let _native_tmp;
         if let Some(projected) = request.manifest.filter(|m| !m.pin_intents.is_empty()) {
             _native_tmp = tempfile::tempdir_in(directory)?;

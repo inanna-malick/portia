@@ -56,6 +56,8 @@ pub struct StageForwardRequest<'a> {
     pub manifest: Option<&'a WireCartridgeManifestJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_native_checkpoint: Option<InstalledNativeStage>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub deflation_bases: BTreeMap<String, PathBuf>,
     pub histories: Vec<CaptureHistory>,
     pub inputs: Vec<ForwardOperand>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
@@ -197,6 +199,7 @@ impl<'a> StageForwardRequest<'a> {
             manifest,
             bank_routing_plan,
             installed_native_checkpoint: None,
+            deflation_bases: BTreeMap::new(),
             histories,
             logit_contrasts:margin::requests(stage,alloc,&inputs,evidence)?,
             inputs,

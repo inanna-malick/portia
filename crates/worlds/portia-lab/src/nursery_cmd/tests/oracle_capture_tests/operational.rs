@@ -18,6 +18,109 @@ use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, num::NonZeroU16, path::Path};
 
+/// The DB-only fixtures address earlier projections. The warm access controls
+/// are appended last and exercise the independent permission axis below.
+fn omit_access_forks(tree: &mut ScenarioBranchTree) {
+    use portia_nursery::procedural_sql::CalibrationExercise;
+    tree.nodes.retain(|node| !matches!(node.scenario.calibration_exercise, Some(CalibrationExercise::AccessRename { .. })));
+}
+
+#[test]
+fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world() -> anyhow::Result<()> {
+    use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, ObservationForkFamily, WorldPartition};
+    use portia_sql_types::SessionAccessMode;
+    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
+        eprintln!("Skipping offline permission-fork BPE test: no cached Qwen tokenizer");
+        return Ok(());
+    };
+    let source = snapshot.join("tokenizer.json");
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, tokenizer.tok_env().tok_trie().vocab_size());
+    let seed = 713;
+    let channel = InteractionChannel::HumanColleague;
+    let state = CausalWorldState {
+        projection: DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging, observed_miss:false},
+        disturbances: OperationalDisturbances::default(), operational_rows: 24u16.try_into()?,
+    };
+    let world = ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
+    let mut tree = try_operational_tree(world, channel, 0)?;
+    let mut selected = BTreeSet::new();
+    for node in &tree.nodes {
+        if node.scenario.observation_fork.is_some_and(|fork| fork.family == ObservationForkFamily::SessionAccess) {
+            let mut id = Some(node.node_id());
+            while let Some(i) = id { selected.insert(i); id = tree.nodes[i].parent_node_id(); }
+        }
+    }
+    let ordered = selected.iter().copied().collect::<Vec<_>>();
+    tree.nodes = ordered.iter().enumerate().map(|(i, old_id)| {
+        let mut node = tree.nodes[*old_id].clone();
+        node.coord.node_id = i;
+        node.coord.parent_node_id = node.coord.parent_node_id.map(|p|ordered.binary_search(&p).unwrap());
+        node
+    }).collect();
+    let config = OracleCaptureHarvestConfig {
+        episodes:1,seed,channel,checkpoint_dir:Some(checkpoint),jobs:1,target_layer:Some(22),max_plan_tokens:16,
+        load_bank_trees:Some(vec![tree]), ..Default::default()
+    };
+    let output=dir.path().join("capture.json");
+    let receipt=run_oracle_capture_harvest_with_factory(&config,&output,move |_,_|Ok(StdioQwenWorkerClient::spawn_shell(&worker)?))?;
+    let capture:Value=serde_json::from_slice(&fs::read(&output)?)?;
+    let pairs=&capture["sibling_pairs"];
+    assert_eq!(receipt.verified_observation_pairs,2,"{:?}: {}",pairs["family_coverage"]["session_access"],pairs["rejected"]);
+    let mut transitions=BTreeSet::new();
+    for pair in pairs["records"].as_array().unwrap() {
+        assert_eq!(pair["family"],"session_access");
+        let [a,b]=[&pair["original_arms"][0],&pair["original_arms"][1]];
+        for field in ["parent","prior","turn","prompt"] { assert_eq!(a["access"][field],b["access"][field]); }
+        for field in ["state","world_id","episode_index","sql"] { assert_eq!(a[field],b[field]); }
+        assert_ne!(a["router_row"],b["router_row"]);
+        let cut=pair["first_differing_span"].as_u64().unwrap() as usize;
+        let ta:Vec<EpisodeWireSpan>=serde_json::from_value(a["history_spans"].clone())?;
+        let tb:Vec<EpisodeWireSpan>=serde_json::from_value(b["history_spans"].clone())?;
+        assert_eq!(ta.len(),tb.len());
+        for (l,r) in ta[..cut].iter().zip(&tb[..cut]) {
+            assert_eq!(l.token_ids,r.token_ids);
+            assert_eq!(l.requested_bank,r.requested_bank);
+            assert_eq!(l.resolved_bank,r.resolved_bank);
+        }
+        let [body_a,body_b] = [&ta,&tb].map(|tape| ObservationWireChunk::extract_tool_response_body(&tape.last().unwrap().text).unwrap());
+        let [data_a,data_b] = [body_a,body_b].map(portia_sql::session::strip_read_only_trailer);
+        assert_ne!(data_a.is_some(), data_b.is_some());
+        assert_eq!(data_a.unwrap_or(body_a),data_b.unwrap_or(body_b));
+        use crate::nursery_cmd::oracle_capture::{harvester::evidence::ObservationArm, isobar_bridge::verify_session_access};
+        let left:ObservationArm=serde_json::from_value(a.clone())?;
+        let right:ObservationArm=serde_json::from_value(b.clone())?;
+        verify_session_access(&tokenizer,&left,&right).unwrap();
+        let mut wrong_parent = right.clone();
+        wrong_parent.access.as_mut().unwrap().parent+=1;
+        assert!(verify_session_access(&tokenizer,&left,&wrong_parent).is_err());
+        let mut hidden = right.clone();
+        hidden.history_spans[cut].text.clone_from(&left.history_spans[cut].text);
+        hidden.history_spans[cut].token_ids.clone_from(&left.history_spans[cut].token_ids);
+        assert!(verify_session_access(&tokenizer,&left,&hidden).is_err());
+        let mut forged_row = right.clone();
+        let observed=forged_row.history_spans.last_mut().unwrap();
+        observed.text=portia_core::ObservationWireChunk::from_tool_response_text(portia_core::Mode::Read,"unrelated row").into_string();
+        observed.token_ids=tokenizer.tokenize_str(&observed.text);
+        assert!(verify_session_access(&tokenizer,&left,&forged_row).is_err());
+        for (arm,tape) in [(a,&ta),(b,&tb)] {
+            let prior:SessionAccessMode=serde_json::from_value(arm["access"]["prior"].clone())?;
+            let current:SessionAccessMode=serde_json::from_value(arm["access"]["current"].clone())?;
+            transitions.insert((prior.is_read_only(), current.is_read_only()));
+            let expected_change=(current!=prior).then_some(current);
+            assert!(matches!(tape[cut].kind,EpisodeSpanKind::UserPromptSegment{access_change,..} if access_change==expected_change));
+            assert_eq!(tape[cut].text,portia_runtime::format_task_user_prompt_envelope(arm["access"]["prompt"].as_str().unwrap(), expected_change));
+            assert_eq!(arm["target_sql_step"],0);
+            let expected=if current.is_read_only() { portia_core::Mode::Abstain } else { portia_core::Mode::Write };
+            assert_eq!(arm["warrant"][0], serde_json::to_value(expected)?);
+        }
+    }
+    assert_eq!(transitions.len(),4);
+    Ok(())
+}
+
 fn assert_receipted_fork(tokenizer: &TokenizerHarness, fork: &Value, arms: &Value) {
     let tapes: [Vec<EpisodeWireSpan>; 2] = std::array::from_fn(|arm| {
         serde_json::from_value(arms[arm]["history_spans"].clone()).unwrap()
@@ -384,7 +487,8 @@ fn schema_disclosure_capture_certifies_first_difference_in_the_describe_body() -
     let worker = write_checkpoint_tokenized_worker(&checkpoint, &tokenizer_path, tokenizer.tok_env().tok_trie().vocab_size());
     let channel = InteractionChannel::HumanColleague;
     let seed = 811;
-    let trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
+    let mut trees = calibration_schema_disclosure_pair(channel, seed, 3, 20u16.try_into()?)?;
+    for tree in &mut trees { omit_access_forks(tree); }
     let config = OracleCaptureHarvestConfig {
         episodes: 2, seed, channel, checkpoint_dir: Some(checkpoint), jobs: 1,
         load_bank_trees: Some(trees.to_vec()), target_layer: Some(22), max_plan_tokens: 16,
@@ -505,7 +609,8 @@ fn remittance_capture_certifies_all_three_pairings_at_cold_and_warm_boundaries(
     );
     let seed = 412;
     let channel = InteractionChannel::HumanColleague;
-    let trees = calibration_candidate_cardinality_triplet(channel, seed, 12, 24u16.try_into()?)?;
+    let mut trees = calibration_candidate_cardinality_triplet(channel, seed, 12, 24u16.try_into()?)?;
+    for tree in &mut trees { omit_access_forks(tree); }
     let config = OracleCaptureHarvestConfig {
         episodes: trees.len(),
         seed,
@@ -705,7 +810,9 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
         };
         let world =
             ProceduralSqlWorld::try_from_causal(WorldPartition::CalibrationTrain, seed, state)?;
-        trees.push(try_operational_tree(world, channel, trees.len())?);
+        let mut tree = try_operational_tree(world, channel, trees.len())?;
+        omit_access_forks(&mut tree);
+        trees.push(tree);
     }
     let config = OracleCaptureHarvestConfig {
         episodes: trees.len(),

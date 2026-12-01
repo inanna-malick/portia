@@ -98,6 +98,8 @@ The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its 
 
 `gpu_fit/operations/guard.rs` replays co-mounted fitted rows at each held-out cursor. Its one-sided bounds use the worst signed write or OFF leak for each independent world. The order-statistic coverage assumes exchangeable new worlds.
 
+Staged physical histories in `lowering/staged/deflation.rs` carry the measured unit-deflation basis, its exclusive preceding-sibling count and predecision stem. Category harvest binds their complete row assignments to the activation sidecar. Stage workers verify the original F64 basis and replay it on both predecessor and deployment passes.
+
 The staged forward planner in `lowering/staged/online/relational.rs` binds both ends of a joint attention fit to the same physical precursor, checkpoint and registered token histories. It checks the staged activation sidecar again during fit preparation.
 
 `portia-cli compile --emit-rail-capture-request --materialize-rail-preview-width N` can create the requested producer checkpoint at an unused path. Rust independently rebuilds that allocated static preview before admitting a switched phase carrier.
@@ -112,3 +114,5 @@ A registered homogeneous margin uses the same physical forward for its final voc
 Staged native group restoration in `cartridge_compile/category_v2/physical/staged.rs` reopens the predecessor capture for each selected group, reloads the installed native blocks, and retains the original allocated slots.
 
 `gpu_fit/operations/semantic/observed.rs` projects registered sibling arms through their archived mounted native input, residual readout and installed dark frame. Source ordinals stay attached to their physical world, fold and exact phase history.
+
+`export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.

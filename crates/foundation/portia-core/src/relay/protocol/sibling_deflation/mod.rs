@@ -58,7 +58,7 @@ pub enum LayerHookPoint {
 }
 
 /// Layer and `[stem_lo, stem_hi)` generated-token window for Qwen sibling intervention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QwenInterventionSiteSpec {
     pub layer: usize,
