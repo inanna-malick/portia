@@ -329,6 +329,10 @@ class OperationalReplayTests(unittest.TestCase):
                 self.assertEqual(a.spans[0].role, 'socket')
                 self.assertEqual([s.role for s in b.spans].count('socket'), 1)
                 self.assertIn('access changed to read-only.', b.spans[b.history_size - 1].text)
+                warm['tape']['driver_reply'] = dict(kind='write', rows_affected=1)
+                with self.assertRaisesRegex(ValueError, 'read-only room contains a successful Write'):
+                    load_operational_tapes(meta, ByteTokenizer())
+                warm['tape'].pop('driver_reply')
                 raw['spans'][socket]['requested_bank'] = 'Prefill:User'
                 sign()
                 with self.assertRaisesRegex(ValueError, 'socket provenance'):
