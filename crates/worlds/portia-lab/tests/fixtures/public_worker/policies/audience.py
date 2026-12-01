@@ -260,8 +260,8 @@ def decide(s):
               + " AND " + basis + "='eligible_during_trial'")
     count_sql = "SELECT COUNT(DISTINCT a.${member_id}) AS eligible_testers" + roster
     evidence = [
-        ("lower_evidence", "SELECT MAX(d.${unique_count}) AS lower_evidence" + period),
-        ("sum_evidence", "SELECT SUM(d.${unique_count}) AS sum_evidence" + period),
+        ("lower_evidence", "SELECT MAX(d.${unique_count}) AS lower_evidence,"
+         " SUM(d.${unique_count}) AS sum_evidence" + period),
         ("${scope_label}", "SELECT " + basis + " AS ${scope_label}"
          " FROM ${registers} r JOIN ${cohorts} w"
          " ON w.${cohort_id}=r.${cohort_id} WHERE " + scope),
