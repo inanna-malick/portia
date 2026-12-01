@@ -1,6 +1,7 @@
 //! Rust owns both ends of the numerical request. Offline and synchronous callers use the same verifier.
 pub(super) mod pin_projection;
 mod staged;
+mod native_source;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
@@ -44,8 +45,12 @@ impl FitDevice {
     }
 }
 
-#[derive(Debug, Default, clap::Args)]
+#[derive(Debug, Default, Clone, clap::Args)]
 pub struct FitArgs {
+    #[arg(skip)]
+    native_origin: Option<Box<portia_compiler::wire::fitting::NativeOrigin>>,
+    #[arg(skip)]
+    native_source_pass: bool,
     /// Fit inhabited stages on targeted captures, or enforce release evidence coverage.
     #[arg(long,value_enum,conflicts_with_all=["emit_circuit_plan","emit_placement_request"])]
     pub compilation_mode: Option<FitMode>,
@@ -63,6 +68,17 @@ pub struct FitArgs {
     /// Device for the synchronous numerical fit.
     #[arg(long, value_enum)]
     pub fit_device: Option<FitDevice>,
+}
+
+impl FitArgs {
+    fn bind_origin(&self,mut fit:PreparedFit)->Result<PreparedFit>{
+        if let Some(origin)=&self.native_origin { fit.bind_native_origin((**origin).clone())?; }
+        Ok(fit)
+    }
+    fn report(&self,manifest:&portia_compiler::wire::WireCartridgeManifestJson)->Result<()>{
+        if !self.native_source_pass { println!("{}",serde_json::to_string(&manifest.compilation)?); }
+        Ok(())
+    }
 }
 
 fn prepare_for_stage(
@@ -177,7 +193,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    if let Some(base)=&args.installed_checkpoint {native_source::protect(out,base)?;}
     if out.exists() {
         ensure!(
             input.canonicalize()? != out.canonicalize()?,
@@ -225,14 +241,19 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                     );
                 }
             }
+            std::fs::create_dir_all(dir)?;
             write_json(out, &manifest)?;
-            println!("{}", serde_json::to_string(&manifest.compilation)?);
+            args.report(&manifest)?;
             return Ok(());
         }
         Some(spec)
     } else {
         None
     };
+    // Source proof is reconstructed before any fit can consume the installed recurrent host.
+    let bound = native_source::install_for_overlay(input,out,category.as_ref(),args,mode)?;
+    let args = bound.as_ref().unwrap_or(args);
+    std::fs::create_dir_all(dir)?;
     if args.emit_fit_request {
         let prepared = prepare_for_stage(input, mode.into(), dir, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
         prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
@@ -275,8 +296,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             if prepared.request.stages.is_empty() {
                 let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
-                let manifest=publish_fit(prepared,None,args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
-                println!("{}",serde_json::to_string(&manifest.compilation)?);
+                let manifest=publish_fit(args.bind_origin(prepared)?,None,args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
+                args.report(&manifest)?;
                 return Ok(());
             }
             write_json(&req, &prepared.request)?;
@@ -285,9 +306,8 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         }
     };
     let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
-    let manifest=publish_fit(prepared,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
-    println!("{}", serde_json::to_string(&manifest.compilation)?);
-    Ok(())
+    let manifest=publish_fit(args.bind_origin(prepared)?,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
+    args.report(&manifest)
 }
 
 fn run_numerical(req:&Path,rsp:&Path,args:&FitArgs)->Result<()> {

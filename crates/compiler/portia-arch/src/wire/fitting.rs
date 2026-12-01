@@ -132,6 +132,9 @@ impl CompilationReceipt {
             return Err(invalid("physical measurement belongs to an absent stage or is nonfinite"));
         }
         if let Some(proof) = &self.interference {
+            if self.mode == CompilationMode::ReleaseSealed && !proof.omitted_groups.is_empty() {
+                return Err(invalid("a sealed compilation requires the full physical stage schedule"));
+            }
             proof
                 .verify(&self.executable_sha256, &proof.allocation_sha256)
                 .map_err(|msg| invalid(&msg))?;

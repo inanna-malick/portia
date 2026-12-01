@@ -1,14 +1,18 @@
 use super::write_test_capture_json;
-use crate::compile::{
-    CaptureStatus, CompileCartridgeInputSpec, MountTarget, PipeSlotObligationSpec, SlotRange,
-    TensorPipeCaptureResponse, DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
+use crate::*;
+use portia_compiler::cartridge_compile::{
+    realize_native_leaves, verify_wire_cartridge_bisimulation, CaptureSource, CaptureStatus,
+    CompileCartridgeInputSpec, CompileSessionMutability, MountTarget, ObligationSource,
+    PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy, TensorPipeCaptureResponse,
+    DEFAULT_QWEN35_08B_BASE_INTERMEDIATE_SIZE,
 };
 use crate::*;
 use portia_compiler::wire::{ResidualSource, WireCartridgeManifestJson, TOTAL_RESERVED_SLOTS};
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
-use portia_sql::{DbTarget, SessionMutability, SqlxMultiDbBackend};
+use portia_sql::{DbTarget, SqlxMultiDbBackend};
 
-const TOKENIZER: &[u8] = include_bytes!("../../../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json");
+const TOKENIZER: &[u8] =
+    include_bytes!("../../../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json");
 
 const DENSE_4B: &str = r#"{"_name_or_path":"Qwen/Qwen3.5-4B-Base","model_type":"qwen3_5","text_config":{"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9216}}"#;
 
@@ -442,12 +446,11 @@ fn compile_rejects_non_utf8_out_json_before_writing() {
 }
 
 #[test]
-fn compile_cartridge_preserves_original_plan_capture_sha256() {
-    use crate::compile::{
-        compile_cartridge_with_plan_validator, compute_canonical_capture_sha256,
-        CompileSessionMutability,
+fn native_realization_preserves_original_plan_capture_sha256() {
+    use portia_compiler::cartridge_compile::compute_canonical_capture_sha256;
+    use portia_sql::recipes::{
+        elaborate_sql_scale_circuit_plan, validate_sql_plan, SqlRecipeSnapshot,
     };
-    use portia_sql::recipes::{elaborate_sql_scale_circuit_plan, validate_sql_plan, SqlRecipeSnapshot};
 
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("capture.json");
@@ -467,58 +470,49 @@ fn compile_cartridge_preserves_original_plan_capture_sha256() {
     std::fs::write(&input, bytes).unwrap();
 
     let policy = TargetReadoutPolicy::AllowSyntheticFixtures;
-    let (cli, _) = compile_cartridge_for_target(
-        &input,
-        None,
-        SessionMutability::ReadWrite,
-        policy,
-        &dir.path().join("cli.json"),
-    )
-    .unwrap();
-    let (compiler, _) = compile_cartridge_with_plan_validator(
-        &input,
-        CompileSessionMutability::ReadWrite,
-        policy,
-        &dir.path().join("compiler.json"),
-        validate_sql_plan,
-    )
-    .unwrap();
-    for manifest in [cli, compiler] {
-        assert_eq!(
-            manifest.header.unwrap().capture_sha256.as_deref(),
-            Some(expected.as_str())
-        );
-    }
+    let capture =
+        CompileCartridgeInputSpec::read_with_plan_validator(&input, validate_sql_plan).unwrap();
+    let (candidate, _) =
+        realize_native_leaves(capture, &input, CompileSessionMutability::ReadWrite, policy)
+            .unwrap();
+    assert_eq!(
+        candidate.header.unwrap().capture_sha256.as_deref(),
+        Some(expected.as_str())
+    );
 }
 
 #[test]
-fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rust() {
+fn native_leaves_realize_a_verified_tensor_pipe_candidate() {
     let in_file = tempfile::NamedTempFile::new().unwrap();
     write_test_capture_json(in_file.path());
-    let out_file = tempfile::NamedTempFile::new().unwrap();
+
     // Production geometry gate (`TargetReadoutPolicy::ProductionCheckpointOnly`) must reject synthetic captures:
-    let prod_gate_err = compile_cartridge_for_target(
-        in_file.path(),
-        None,
-        SessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        out_file.path(),
-    )
-    .expect_err(
+    let prod_gate_err = CompileCartridgeInputSpec::read(in_file.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                in_file.path(),
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect_err(
         "synthetic capture must be rejected when allow_synthetic_fixture_targets is false",
     );
     assert!(prod_gate_err.to_string().contains(
         "Production compile requires `compiler_weight_geometry` or explicit `mode_target_vectors`"
     ));
 
-    let (cartridge, prov) = compile_cartridge_for_target(
-        in_file.path(),
-        None,
-        SessionMutability::ReadWrite,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        out_file.path(),
-    )
-    .unwrap();
+    let (cartridge, prov) = CompileCartridgeInputSpec::read(in_file.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                in_file.path(),
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .unwrap();
 
     cartridge.verify_schema_integrity().unwrap();
     assert!(prov.bisim.bisimulation_holds());
@@ -580,14 +574,17 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         )
         .unwrap();
     }
-    let (ro_cartridge, ro_prov) = compile_cartridge_for_target(
-        in_file.path(),
-        Some(tmp_db.path()),
-        SessionMutability::ReadOnly,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        out_file.path(),
-    )
-    .unwrap();
+    crate::compile::validate_target_database(Some(tmp_db.path())).unwrap();
+    let (ro_cartridge, ro_prov) = CompileCartridgeInputSpec::read(in_file.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                in_file.path(),
+                CompileSessionMutability::ReadOnly,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .unwrap();
     assert!(ro_prov.read_only);
     assert!(ro_prov.active_modes.contains(&Mode::Probe));
     assert!(ro_prov.active_modes.contains(&Mode::Read));
@@ -603,8 +600,8 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
     );
     assert_ne!(ro_cartridge.banks, cartridge.banks);
 
-    let disk_raw = std::fs::read_to_string(out_file.path()).unwrap();
-    let decoded: WireCartridgeManifestJson = serde_json::from_str(&disk_raw).unwrap();
+    let encoded = ro_cartridge.to_json_compact().unwrap();
+    let decoded: WireCartridgeManifestJson = serde_json::from_str(&encoded).unwrap();
     decoded.verify_schema_integrity().unwrap();
     assert_eq!(decoded.widened_slots, ro_cartridge.widened_slots);
     assert_eq!(decoded.banks, ro_cartridge.banks);
@@ -646,7 +643,7 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         gate_neg_target: -8.0,
     }];
     let falsify_in_file = tempfile::NamedTempFile::new().unwrap();
-    let falsify_out_file = tempfile::NamedTempFile::new().unwrap();
+
     let falsify_spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         activations: test_activations,
@@ -663,14 +660,16 @@ fn compile_cartridge_command_synthesizes_verified_tensor_pipe_bundle_in_pure_rus
         serde_json::to_string_pretty(&falsify_spec).unwrap(),
     )
     .unwrap();
-    let (valid_cart, _) = compile_cartridge_for_target(
-        falsify_in_file.path(),
-        None,
-        SessionMutability::ReadWrite,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        falsify_out_file.path(),
-    )
-    .unwrap();
+    let (valid_cart, _) = CompileCartridgeInputSpec::read(falsify_in_file.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                falsify_in_file.path(),
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .unwrap();
     let valid_summary =
         verify_wire_cartridge_bisimulation(&valid_cart, &test_capture, &test_obs).unwrap();
     assert!(valid_summary.bisimulation_holds());

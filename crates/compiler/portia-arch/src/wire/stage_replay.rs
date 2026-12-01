@@ -25,6 +25,10 @@ pub struct StageInterferenceReceipt {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageInterferenceReport {
+    /// Full registered physical allocation (including any explicitly omitted Rapid groups).
+    pub allocated_groups: usize,
+    #[serde(default,skip_serializing_if="BTreeSet::is_empty")]
+    pub omitted_groups: BTreeSet<usize>,
     pub executable_sha256: String,
     pub allocation_sha256: String,
     pub stages: Vec<StageInterferenceReceipt>,
@@ -47,7 +51,8 @@ impl StageInterferenceReport {
                 Some(d) => !ids.is_empty() && is_valid_sha256_hex(d),
                 None => ids.is_empty(),
             };
-            if s.stage_index != index
+            if (self.omitted_groups.is_empty() && s.stage_index != index)
+                || (index > 0 && s.stage_index <= self.stages[index-1].stage_index)
                 || s.allocation_sha256 != allocation_sha256
                 || s.receiver_groups.is_empty()
                 || !seen.is_disjoint(&s.receiver_groups)
@@ -83,7 +88,8 @@ impl StageInterferenceReport {
             }
             seen.extend(s.receiver_groups.iter().copied());
         }
-        if !seen.iter().copied().eq(0..seen.len())
+        if !self.omitted_groups.is_disjoint(&seen)
+            || !seen.union(&self.omitted_groups).copied().eq(0..self.allocated_groups)
             || self
                 .stages
                 .iter()

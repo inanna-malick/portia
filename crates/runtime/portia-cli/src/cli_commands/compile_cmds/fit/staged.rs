@@ -115,6 +115,7 @@ impl Run<'_> {
             &self.substrate,
             &self.layout.allocation,
             stage,
+            &self.stages[stage.stage_index],
             pass,
             groups,
             manifest,
@@ -291,6 +292,7 @@ pub(super) fn run(
         "physical capture plan has no receivers"
     );
     let mut archive = StageEvidenceArchive {
+        retained_groups: None,
         plan_sha256: layout.plan_sha256.clone(),
         checkpoint_config_sha256: layout
             .checkpoint
@@ -406,12 +408,11 @@ pub(super) fn run(
         "final fit coefficients differ from the actual frozen interventions"
     );
     let manifest = publish_fit(
-        prepared,
+        args.bind_origin(prepared)?,
         files(&numerical),
         Some(&installed),
         native.as_ref(),
         out,
     )?;
-    println!("{}", serde_json::to_string(&manifest.compilation)?);
-    Ok(())
+    args.report(&manifest)
 }

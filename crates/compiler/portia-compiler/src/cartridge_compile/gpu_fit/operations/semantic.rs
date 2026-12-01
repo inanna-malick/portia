@@ -22,6 +22,7 @@ use std::{
 
 pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
     wire: &AllocatedWireLeaf,
+    leaf: &str,
     allocation: &RegisterAllocationPlan,
     kernels: &[PlannedKernel],
     outcomes: &BTreeMap<String, FitDisposition>,
@@ -31,7 +32,6 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
     let Organ::PinIntent { clipboard } = wire.wire.organ() else {
         return Ok(None);
     };
-    let leaf = wire.wire.leaf_name.as_ref().unwrap_or(&wire.label);
     let claimed: Vec<_> = kernels
         .iter()
         .flat_map(|op| {
@@ -60,7 +60,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
         matches!(
             (&declared.rail_init, declared.layer.get()),
             (RailInitPolicy::DirectNative, 0) | (RailInitPolicy::Token0SwiGlu, 1..)
-        ) && evidence.pin_rails.contains_key(leaf) == (declared.layer.get() > 0),
+        ) && (declared.layer.get() > 0 || !evidence.pin_rails.contains_key(leaf)),
         "{leaf}: native rail initialization does not match its installed layer or capture"
     );
     let mut joined = WorldFolds::default();
@@ -77,6 +77,8 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
             }
         }
     }
+    ensure!(declared.layer.get() == 0 || evidence.pin_rails.contains_key(leaf),
+            "{leaf}: fitted transported clipboard lacks its measured installed rail");
     ensure!(
         evidence.stage_replay.is_some(),
         "semantic clipboard needs physical per-port histories"
@@ -142,7 +144,11 @@ impl Publication<'_> {
             let Organ::PinIntent { clipboard } = wire.wire.organ() else {
                 continue;
             };
-            let leaf = wire.wire.leaf_name.as_ref().unwrap_or(&wire.label);
+            let leaf = if prepared.outcomes.contains_key(&wire.label) {
+                &wire.label
+            } else {
+                wire.wire.leaf_name.as_ref().unwrap_or(&wire.label)
+            };
             let ops:Vec<_>=prepared.measured_kernels.iter().filter(|k| matches!(k.receivers.as_slice(), [FitReceiver::Clipboard{leaf:name,..}] if name==leaf)).collect();
             if ops.is_empty()
                 || !matches!(

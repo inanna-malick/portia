@@ -3,7 +3,7 @@
 
 pub mod batch_cmd;
 pub mod cli_commands;
-pub mod compile;
+mod compile;
 pub mod compile_garak;
 pub mod worker;
 
@@ -30,10 +30,6 @@ pub use cli_commands::{
 };
 #[cfg(feature = "tui")]
 pub use cli_commands::{execute_session_command, SessionRenderMode};
-pub use portia_compiler::cartridge_compile::{
-    verify_wire_cartridge_bisimulation,
-    CaptureSource, CompileProvenanceReceipt, ObligationSource, TargetReadoutPolicy,
-};
 pub use driver::{
     extract_ask_interaction_mode, parse_ask_user_reply, parse_clarification_reply,
     strip_markdown_code_fence, AskInteractionMode, AskUserReply, AskWidgetKind, ColumnSchemaInfo,
