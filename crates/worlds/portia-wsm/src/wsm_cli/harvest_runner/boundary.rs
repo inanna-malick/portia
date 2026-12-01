@@ -19,6 +19,21 @@ pub(super) struct BoundaryRows {
     pub failures: Vec<Vec<f64>>,
 }
 
+impl BoundaryRows {
+    pub(super) fn add_gate_rows(&self, groups: &mut BTreeMap<HarvestSupervisionMode, GateRows>, exact_bf16_zero: bool) {
+    for (i, edge) in self.receipts.iter().enumerate() {
+        let on = &self.failures[i];
+        let off = &self.passes[i];
+        let distinct = if exact_bf16_zero { rows_bf16_separable(on, off) } else { rows_l2_distinct(on, off) };
+        if distinct {
+            let mode = HarvestSupervisionMode::from_boundary(edge);
+            groups.entry(mode).or_default().push(on.clone(), off.clone(),
+                &edge.fail.seed.root, HarvestFitWitness::Quantitative { boundary_row: i });
+        }
+    }
+    }
+}
+
 impl HarvestCapture<'_> {
     fn quantitative_probe(
         &self,
@@ -427,6 +442,26 @@ for line in sys.stdin:
         assert_eq!(receipt.fail.evidence.prompt_token_ids, [202]);
         assert!(!receipt.fail.evidence.verdict.is_strict_pass());
         assert!(receipt.pass.evidence.verdict.is_strict_pass());
+        // One stochastic split must not consume the independent greedy label.
+        let stochastic = HarvestSupervisionMode::StochasticRescue;
+        let mut groups = BTreeMap::<_, GateRows>::new();
+        groups.entry(stochastic).or_default().push(vec![-4.0], vec![2.0], &pair.root_id,
+            HarvestFitWitness::Sibling { pair_id: "stochastic".into() });
+        measurements.add_gate_rows(&mut groups, false);
+        let (circuit, obligations) = supervision::declare_subcones(&groups, 1, 1, false, false).unwrap();
+        let stages = circuit.capture_plan().unwrap().stages;
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].triggers.len(), 2);
+        assert_eq!(obligations.len(), 2);
+        for (name, expected) in [("isolate_distractors", -1.0), ("stochastic_rescue", 1.0)] {
+            assert_eq!(obligations.iter().find(|o| o.obligation_id == name).unwrap().target_readout_vector, [expected]);
+        }
+        let greedy = groups.remove(&HarvestSupervisionMode::IsolateDistractor).unwrap();
+        assert_eq!(greedy.on, measurements.failures);
+        assert_eq!(greedy.off, measurements.passes);
+        let derived = greedy.receipt(HarvestSupervisionMode::IsolateDistractor);
+        assert_eq!(derived.habit, Some(portia_core::domain::epistemic::CognitiveHabit::IsolateDistractors));
+        assert_eq!(derived.rows[0].root, pair.root_id);
         let json = serde_json::to_vec(receipt).unwrap();
         let restored: QuantitativeBoundaryReceipt = serde_json::from_slice(&json).unwrap();
         assert_eq!(restored, *receipt);

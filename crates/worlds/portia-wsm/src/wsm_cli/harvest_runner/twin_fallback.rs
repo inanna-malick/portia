@@ -183,8 +183,8 @@ impl HarvestCapture<'_> {
                     rows_l2_distinct(&tp, &lp)
                 };
                 if ok {
-                    rows.pos_rows.push(tp);
-                    rows.neg_rows.push(lp);
+                    rows.groups.entry(HarvestSupervisionMode::TargetLookalike).or_default()
+                        .push(tp, lp, &pair.root_id, HarvestFitWitness::LabelPermutation);
                 }
             }
         }

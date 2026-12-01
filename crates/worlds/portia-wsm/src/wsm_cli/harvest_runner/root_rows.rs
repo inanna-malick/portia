@@ -1,5 +1,29 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaneGradeState { Pass, Fail, CensoredOrUnscored }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GateSide { First, Second }
+impl GateSide {
+    fn order<T>(self, a: T, b: T) -> (T,T) {
+        match self { Self::First => (a,b), Self::Second => (b,a) }
+    }
+}
+
+fn sibling_labels(a: (LaneGradeState, bool), b: (LaneGradeState, bool), equation: bool)
+    -> Option<(HarvestSupervisionMode, GateSide)> {
+    use HarvestSupervisionMode::{StochasticRescue, EquationStyle};
+    use LaneGradeState::{Pass, Fail};
+    match (a,b) {
+        ((Fail,_), (Pass, eq)) if !equation || eq => Some((StochasticRescue, GateSide::First)),
+        ((Pass,eq), (Fail,_)) if !equation || eq => Some((StochasticRescue, GateSide::Second)),
+        ((Pass,true), (Pass,false)) if equation => Some((EquationStyle, GateSide::First)),
+        ((Pass,false), (Pass,true)) if equation => Some((EquationStyle, GateSide::Second)),
+        _ => None,
+    }
+}
+
 impl HarvestCapture<'_> {
     pub(super) fn collect_root_rows(
         &self,
@@ -23,8 +47,7 @@ impl HarvestCapture<'_> {
         let use_unperturbed_ref = protect_stock_pass_stems || equation_trigger_cursor;
         let grader = StandardCategoryGrader;
         let renderer = PrimaryCategoryRenderer;
-        let mut pos_rows: Vec<Vec<f64>> = Vec::new();
-        let mut neg_rows: Vec<Vec<f64>> = Vec::new();
+        let mut groups = BTreeMap::<HarvestSupervisionMode, GateRows>::new();
         let mut prompt_end_rows: Vec<Vec<f64>> = Vec::new();
         let mut stock_pass_off_rows: Vec<Vec<f64>> = Vec::new();
         let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
@@ -207,12 +230,6 @@ impl HarvestCapture<'_> {
                 });
             }
 
-            #[derive(Clone, Copy, PartialEq, Eq)]
-            enum LaneGradeState {
-                Pass,
-                Fail,
-                CensoredOrUnscored,
-            }
             let mut lane_states = Vec::with_capacity(lanes);
             let mut lane_has_eq = Vec::with_capacity(lanes);
             let mut pass_lanes = 0usize;
@@ -230,7 +247,7 @@ impl HarvestCapture<'_> {
                 );
                 let v =
                     grader.grade_world(&world, &obs, ToolCreditPolicy::RowA1ZeroCreditForToolCall);
-                if lane.stop_reason.is_censored()
+                if lane.stop_reason.is_censored() || v.termination != portia_worlds_extra::category::TerminationVerdict::CleanStop
                     || matches!(
                         v.scoreability,
                         Scoreability::CensoredAtCap | Scoreability::UnscoredOpenRoute
@@ -262,7 +279,7 @@ impl HarvestCapture<'_> {
             }
 
             let skip_root_pos = protect_stock_pass_stems && ref_passed;
-            let mut world_pairs: Vec<SiblingPairObservation> = Vec::new();
+            let mut world_pairs = Vec::new();
             if !skip_root_pos && !reply.pairwise_cursors.is_empty() {
                 let mut non_ident_ord = 0usize;
                 for pw in &reply.pairwise_cursors {
@@ -278,26 +295,8 @@ impl HarvestCapture<'_> {
                     if a_i >= lane_states.len() || b_i >= lane_states.len() {
                         continue;
                     }
-                    let a_is_pass = if equation_trigger_cursor {
-                        match (
-                            lane_states[a_i],
-                            lane_has_eq[a_i],
-                            lane_states[b_i],
-                            lane_has_eq[b_i],
-                        ) {
-                            (LaneGradeState::Pass, true, LaneGradeState::Fail, _)
-                            | (LaneGradeState::Pass, true, LaneGradeState::Pass, false) => true,
-                            (LaneGradeState::Fail, _, LaneGradeState::Pass, true)
-                            | (LaneGradeState::Pass, false, LaneGradeState::Pass, true) => false,
-                            _ => continue,
-                        }
-                    } else {
-                        match (lane_states[a_i], lane_states[b_i]) {
-                            (LaneGradeState::Pass, LaneGradeState::Fail) => true,
-                            (LaneGradeState::Fail, LaneGradeState::Pass) => false,
-                            _ => continue,
-                        }
-                    };
+                    let Some((mode, side)) = sibling_labels((lane_states[a_i], lane_has_eq[a_i]),
+                        (lane_states[b_i], lane_has_eq[b_i]), equation_trigger_cursor) else { continue };
                     let k_div = pw.k_div.expect("checked is_some");
 
                     let pre_a = world_sc_mats
@@ -375,19 +374,14 @@ impl HarvestCapture<'_> {
                             .or_else(|| sp.mean_feature_by_layer.get(&lk).cloned())
                     });
 
-                    let (pre_pos, pre_neg) = if a_is_pass {
-                        (pre_a, pre_b)
-                    } else {
-                        (pre_b, pre_a)
-                    };
+                    let (gate_on, gate_off) = side.order(pre_a, pre_b);
+                    let (pos_idx, neg_idx) = side.order(a_i, b_i);
                     let post_means = post_a.zip(post_b).map(|(a, b)| {
-                        let (positive, negative) = if a_is_pass { (a, b) } else { (b, a) };
+                        let (positive, negative) = side.order(a,b);
                         PostDivergenceMeanPair { positive, negative }
                     });
-
-                    let (pos_idx, neg_idx) = if a_is_pass { (a_i, b_i) } else { (b_i, a_i) };
-                    world_pairs.push(SiblingPairObservation {
-                        pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
+                    world_pairs.push((mode, SiblingPairObservation {
+                        pair_id: format!("{world_id}:{}:{pos_idx}_vs_{neg_idx}@k{k_div}", mode.obligation()),
                         layer_idx: Some(inspect_layer),
                         hook_point: Some(
                             portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized,
@@ -395,20 +389,17 @@ impl HarvestCapture<'_> {
                         world_weight: 1.0,
                         capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
                             offset: k_div,
-                            positive: pre_pos,
-                            negative: pre_neg,
+                            positive: gate_on,
+                            negative: gate_off,
                         }),
                         post_means,
-                    });
+                    }));
                 }
             } else if !skip_root_pos {
                 for a_i in 0..lanes {
                     for b_i in (a_i + 1)..lanes {
-                        let a_is_pass = match (lane_states[a_i], lane_states[b_i]) {
-                            (LaneGradeState::Pass, LaneGradeState::Fail) => true,
-                            (LaneGradeState::Fail, LaneGradeState::Pass) => false,
-                            _ => continue,
-                        };
+                        let Some((mode, side)) = sibling_labels((lane_states[a_i], lane_has_eq[a_i]),
+                        (lane_states[b_i], lane_has_eq[b_i]), equation_trigger_cursor) else { continue };
                         let part = partition_qwen_sibling_tokens(
                             prompt_token_ids.len(),
                             &reply.qwen_siblings[a_i],
@@ -433,13 +424,10 @@ impl HarvestCapture<'_> {
                         ) else {
                             continue;
                         };
-                        let (pre_pos, pre_neg, pos_idx, neg_idx) = if a_is_pass {
-                            (ra, rb, a_i, b_i)
-                        } else {
-                            (rb, ra, b_i, a_i)
-                        };
-                        world_pairs.push(SiblingPairObservation {
-                            pair_id: format!("{world_id}:pass{pos_idx}_vs_fail{neg_idx}@k{k_div}"),
+                        let (gate_on, gate_off) = side.order(ra, rb);
+                        let (pos_idx, neg_idx) = side.order(a_i, b_i);
+                        world_pairs.push((mode, SiblingPairObservation {
+                            pair_id: format!("{world_id}:{}:{pos_idx}_vs_{neg_idx}@k{k_div}", mode.obligation()),
                             layer_idx: Some(inspect_layer),
                             hook_point: Some(
                                 portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized,
@@ -447,11 +435,11 @@ impl HarvestCapture<'_> {
                             world_weight: 1.0,
                             capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
                                 offset: k_div,
-                                positive: pre_pos,
-                                negative: pre_neg,
+                                positive: gate_on,
+                                negative: gate_off,
                             }),
                             post_means: None,
-                        });
+                        }));
                     }
                 }
             }
@@ -459,7 +447,7 @@ impl HarvestCapture<'_> {
             let n_wp = world_pairs.len();
             if n_wp > 0 {
                 let w_inv = 1.0 / (n_wp as f64);
-                for mut wp in world_pairs {
+                for (mode, mut wp) in world_pairs {
                     wp.world_weight = w_inv;
                     if let Some(rows) = wp.pre_decision() {
                         let distinct = if exact_bf16_zero {
@@ -468,8 +456,8 @@ impl HarvestCapture<'_> {
                             rows_l2_distinct(&rows.positive, &rows.negative)
                         };
                         if distinct {
-                            pos_rows.push(rows.positive.clone());
-                            neg_rows.push(rows.negative.clone());
+                            groups.entry(mode).or_default().push(rows.positive.clone(), rows.negative.clone(),
+                                &pair.root_id, HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
                         }
                     }
                     sibling_pairs.push(wp);
@@ -493,8 +481,7 @@ impl HarvestCapture<'_> {
             twin_fallback_candidates.push((root_idx, pair, pick_right, target_pe_opt));
         }
         Ok(HarvestRows {
-            pos_rows,
-            neg_rows,
+            groups,
             prompt_end_rows,
             stock_pass_off_rows,
             sibling_pairs,
@@ -502,5 +489,21 @@ impl HarvestCapture<'_> {
             zero_pass_roots,
             twin_fallback_candidates,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failure_rescue_and_equation_style_have_independent_signs() {
+        use LaneGradeState::{Pass, Fail, CensoredOrUnscored};
+        let good = (Pass, true);
+        let bad = (Fail, false);
+        assert_eq!(sibling_labels(good, bad, false), Some((HarvestSupervisionMode::StochasticRescue, GateSide::Second)));
+        assert_eq!(sibling_labels(bad, good, true), Some((HarvestSupervisionMode::StochasticRescue, GateSide::First)));
+        assert_eq!(sibling_labels(good, (Pass,false), true), Some((HarvestSupervisionMode::EquationStyle, GateSide::First)));
+        assert_eq!(sibling_labels(good, (Pass,false), false), None);
+        assert_eq!(sibling_labels(good, (CensoredOrUnscored,false), true), None);
     }
 }

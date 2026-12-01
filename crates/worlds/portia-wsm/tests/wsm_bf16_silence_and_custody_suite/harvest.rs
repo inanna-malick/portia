@@ -127,11 +127,16 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     //    `sibling_pairs` for covariance and MUST NEVER be copied into `positive_activations` or
     //    `negative_activations` (`v[7] == 0.0`)!
     let pos_acts = sc_mats
-        .get("positive_activations")
+        .get("stochastic_rescue.positive_activations")
         .expect("expected non-empty positive_activations in sidecar");
     let neg_acts = sc_mats
-        .get("negative_activations")
+        .get("stochastic_rescue.negative_activations")
         .expect("expected non-empty negative_activations in sidecar");
+    let pair = parsed_spec.options.sibling_pairs.iter().find_map(|p| p.pre_decision().filter(|r| r.positive != r.negative)).unwrap();
+    assert_eq!(pos_acts[0], pair.positive);
+    assert_eq!(neg_acts[0], pair.negative);
+    let write = &parsed_spec.options.slot_obligations[0].target_readout_vector;
+    assert!(write.iter().zip(&pos_acts[0]).zip(&neg_acts[0]).map(|((d,on),off)| d*(off-on)).sum::<f64>() > 0.);
     assert_eq!(
         pos_acts.len(),
         neg_acts.len(),
@@ -174,6 +179,17 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .manifest
         .verify_schema_integrity()
         .expect("compiled cartridge schema integrity");
+
+    // A valid root-level matrix cannot authorize a missing leaf, nor can another
+    // leaf's sibling samples be silently borrowed when its identity is wrong.
+    let mut tampered: serde_json::Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
+    let ids = &mut tampered["slot_obligations"][0]["gate_rows"]["sibling_pair_ids"];
+    assert!(!ids.as_array().unwrap().is_empty());
+    ids[0] = serde_json::json!("other-root/incorrect-cursor");
+    let bad_spec = spec_path.with_file_name("wrong_scoped_id.json");
+    fs::write(&bad_spec, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    let err = compile_category_v2_bundle(&bad_spec, false, &compiled_mixed).unwrap_err();
+    assert!(format!("{err:#}").contains("invalid scoped sibling IDs"));
 
     // `[witness 2]` Pure `k_div == 0` harvest (`all_kdiv0`, where every same-world pair has
     // `pre_a == pre_b` while `post_divergence_*_mean` has sentinel `dim 7 = ±99.5`):
@@ -221,10 +237,10 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
             .expect("parse spec_k0");
     let sc_k0_mats = read_activation_sidecar(&sc_k0_path).expect("read sc_k0");
     let pos_k0 = sc_k0_mats
-        .get("positive_activations")
+        .get("target_lookalike.positive_activations")
         .expect("k_div==0 harvest must populate pre-decision positive_activations");
     let neg_k0 = sc_k0_mats
-        .get("negative_activations")
+        .get("target_lookalike.negative_activations")
         .expect("k_div==0 harvest must populate pre-decision negative_activations");
     assert!(!pos_k0.is_empty());
     assert_eq!(pos_k0.len(), neg_k0.len());
@@ -237,7 +253,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let mut fallback_e0 = vec![0.0_f64; SYNTH_D];
     fallback_e0[0] = 1.0;
     assert_ne!(
-        spec_k0.options.target_readout_vector, fallback_e0,
+        spec_k0.options.slot_obligations[0].target_readout_vector, fallback_e0,
         "k_div==0 harvest must derive readout from counterfactual twin prompt_end contrast, never e_0 fallback"
     );
     let compiled_k0 = work_k0.join("sub_c/compiled_k0.json");

@@ -67,8 +67,7 @@ pub struct WsmHarvestMetadata {
     pub divergent_pairs_count: usize,
     #[serde(default)]
     pub measured_capture_dtype: String,
-    #[serde(default)]
-    pub supervision_source: String,
+    pub supervision: Vec<super::harvest_runner::supervision::HarvestSupervision>,
     #[serde(default)]
     pub exact_bf16_zero: bool,
     #[serde(default)]
