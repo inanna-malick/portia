@@ -539,6 +539,21 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 )
             })
             .transpose()?;
+        let original = if matches!(wire.wire.organ(), Organ::ResidualRotation { .. }) {
+            PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?
+        } else {
+            None
+        };
+        let mut declared_rows = BTreeSet::new();
+        if let Some(obligation) = original.filter(|_| physical_rows.is_some() && !scoped) {
+            for (role, indices) in [(EvidenceRole::Positive, &obligation.positive_prompt_indices),
+                (EvidenceRole::Negative, &obligation.negative_prompt_indices),
+                (EvidenceRole::Background, &obligation.background_prompt_indices)] {
+                declared_rows.extend(indices.iter().map(|&i| (role, i)));
+            }
+        }
+        let predecessor = source.evidence.stage_replay.as_ref().and_then(|archive| archive.stages.iter()
+            .find(|stage| stage.receiver_groups.contains(&wire.coalesce_group_id)));
         let mut seen_cursors = BTreeMap::new();
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
@@ -560,12 +575,14 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 known.insert((r.role, r.row)),
                 "{key}: duplicate evidence row within role"
             );
-            // Staged and obligation-scoped matrices use row indices local to each signed role.
-            let role_local = scoped || (registered.is_some() && physical_rows.is_some());
-            let bank = if role_local { Some(r.role) } else { None };
+            // A staged solver without a declared global source addresses its own role matrices.
+            let role_local = scoped || (registered.is_some() && physical_rows.is_some() && original.is_none());
+            let address = if role_local {
+                verification::EvidenceAddress::RoleLocal(r.role, r.row)
+            } else { verification::EvidenceAddress::Global(r.row) };
             ensure!(
                 seen_rows
-                    .insert((bank, r.row), (&r.world_id, r.fold, r.role))
+                    .insert(address, (&r.world_id, r.fold, r.role))
                     .is_none(),
                 "{key}: overlapping or conflicting supervision"
             );
@@ -582,6 +599,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 } else {
                     (format!("activations.{layer}"), format!("residuals.{layer}"))
                 };
+                let mut replayed_history = None;
                 let (pre,res)=if let (Some(Some(tape)),Some(physical))=(registered,&physical_rows) {
                     let measured=source.evidence.stage_replay.as_ref().context("missing stage archive")?;
                     let original=source.evidence.physical_histories.tapes.get(tape).context("registered tape out of range")?;
@@ -594,6 +612,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     // and cursor. They contribute one independent root's total mass.
                     let previous = seen_cursors.insert((r.role,actual.history_index), physical_sibling);
                     ensure!(previous.is_none_or(|verified| verified && physical_sibling), "{key}: repeated precursor tape");
+                    replayed_history = Some(&measured.histories[actual.history_index]);
                     (&actual.pre_mlp,&actual.residual)
                 }else {
                 let pre = geometry
@@ -632,9 +651,13 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 let origin = if !scoped && physical_rows.is_none() {
                     let history = registered.flatten().map(|id| source.evidence.physical_histories.tapes
                         .get(id).context("global receiver history index outside the capture")).transpose()?;
-                    Some((r, history))
+                    verification::VerificationOrigin::Captured { row: r, history }
+                } else if let (Some(history), Some(_)) = (replayed_history, original.filter(|_| !scoped)) {
+                    ensure!(declared_rows.contains(&(r.role,r.row)), "{key}: source row {} was not declared in its physical role", r.row);
+                    let pass = predecessor.context("measured receiver has no authenticated predecessor")?;
+                    verification::VerificationOrigin::Replayed { row:r, measured:history, executable:pass.predecessor.executable_sha256.as_deref() }
                 } else {
-                    None
+                    verification::VerificationOrigin::RoleLocal
                 };
                 verification_sources.push(origin);
                 pres.push(pre.clone());
@@ -690,7 +713,6 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         } = wire.wire.organ()
         {
             let radians = angle.radians();
-            let original = PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?;
             let sensor = sensors.archived_target(wire, source.evidence, physical_rows.as_ref(), &mut supplemental)?;
             let installed = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
             ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
