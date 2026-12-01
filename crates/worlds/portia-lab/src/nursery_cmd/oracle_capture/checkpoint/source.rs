@@ -105,6 +105,9 @@ pub(super) struct Source {
     version: u32,
     executable: String,
     workers: BTreeSet<String>,
+    // The job-to-worker schedule does not change the run digest.
+    #[serde(skip)]
+    pub(super) worker_slots: BTreeMap<usize, String>,
     checkpoint: BTreeMap<String, String>,
     effective_tokenizer_sha256: String,
     setup: String,
@@ -117,18 +120,19 @@ impl Source {
         setup: &HarvestGeometrySetup,
         cfg: &OracleCaptureHarvestConfig,
         units: &[ProceduralHarvestWorkUnit],
-        workers: impl IntoIterator<Item = &'a StdioQwenWorkerClient>,
+        workers: impl IntoIterator<Item = (usize, &'a StdioQwenWorkerClient)>,
     ) -> Result<Self> {
         let units = units
             .iter()
             .map(|u| digest(&(u.tree.as_ref(), &u.node_ids, &u.fold)))
             .collect::<Result<_>>()?;
-        let workers: Vec<_> = workers.into_iter().collect();
-        let known_invocations = workers.iter().all(|w| w.launch_command().is_some());
-        let workers: BTreeSet<_> = workers
-            .into_iter()
-            .map(worker_source)
-            .collect::<Result<_>>()?;
+        let mut known_invocations = true;
+        let mut worker_slots = BTreeMap::new();
+        for (slot, worker) in workers {
+            known_invocations &= worker.launch_command().is_some();
+            anyhow::ensure!(worker_slots.insert(slot, worker_source(worker)?).is_none(), "duplicate capture worker slot {slot}");
+        }
+        let workers: BTreeSet<_> = worker_slots.values().cloned().collect();
         // Queue scheduling does not bind a particular worker to a unit. Reuse across launches
         // requires a single identifiable producer for every physical tree.
         let stable_producer = known_invocations && workers.len() == 1;
@@ -142,6 +146,7 @@ impl Source {
             executable: hash_local_file_sha256(&executable)?.0,
             stable_producer,
             workers,
+            worker_slots,
             checkpoint: checkpoint_files(&setup.checkpoint_dir)?,
             setup: digest(&(
                 &setup.model_family,

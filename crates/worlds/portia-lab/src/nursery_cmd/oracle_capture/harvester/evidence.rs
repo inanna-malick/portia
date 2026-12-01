@@ -383,6 +383,37 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub r6_resolution: Option<ResolutionLocus>,
 }
 
+/// Source cursor for a worker response rejected before the router produced a decision.
+#[derive(Debug, Serialize)]
+pub(in crate::nursery_cmd::oracle_capture) struct RejectedThinkingSite {
+    tree_id: String,
+    node_id: usize,
+    variant: CalibrationTrajectoryVariant,
+    trajectory_id: String,
+    reference_step: usize,
+    rule: EpistemicRuleTag,
+}
+
+impl std::fmt::Display for RejectedThinkingSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rejected thought on {} node {} step {} ({})",
+            self.tree_id, self.node_id, self.reference_step, self.rule)
+    }
+}
+
+impl TeacherDecision<'_> {
+    pub(super) fn rejected_thinking_site(self, rule: EpistemicRuleTag) -> RejectedThinkingSite {
+        RejectedThinkingSite {
+            tree_id: self.trajectory.tree_id.clone(),
+            node_id: self.trajectory.node_id,
+            variant: self.trajectory.variant,
+            trajectory_id: self.trajectory.trajectory_id.clone(),
+            reference_step: self.reference_step,
+            rule,
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct DecisionEvidence {
     pub(in crate::nursery_cmd) tape: OperationalTape,
