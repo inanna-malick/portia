@@ -424,20 +424,29 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, &arrival),
         CausalAskAssessment::UnvettedClarification
     );
-    let before_ledger = &prefix[..prefix
-        .iter()
-        .rposition(|s| matches!(s.action, ObservedTurnStep::Read { .. }))
-        .unwrap()];
-    assert_eq!(
-        assess_causal_ask(
-            &db,
-            node,
-            &replay.inherited_history,
-            before_ledger,
-            question
-        ),
-        CausalAskAssessment::ProbeFirst
-    );
+    // An empty FK join cannot establish whether a movement exists with a NULL receipt.
+    use crate::procedural_sql::EvidenceTurn;
+    use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    use portia_sql::SqlScalar;
+    let read = |turn: &EvidenceTurn| {
+        match parse_sql_tool_response_wire(turn.observation.as_deref()?).ok()? {
+            ParsedSqlToolResponse::ReadOk { relation, rows_truncated: false, .. } => Some(relation),
+            _ => None,
+        }
+    };
+    let ledger = prefix.iter().position(|turn| {
+        let Some(relation) = read(turn) else { return false };
+        let column = |name: &str| relation.columns.iter().position(|c| c == &t.sql(name));
+        let (Some(movement), Some(receipt)) = (column("$movement"), column("$receipt")) else { return false };
+        relation.rows.iter().any(|row| row[movement] == SqlScalar::Int(i64::from(m)) && row[receipt] == SqlScalar::Null)
+    }).expect("the ledger disclosed the target movement and its NULL receipt");
+    let assess = |visible: &[_]| assess_causal_ask(&db, node, &replay.inherited_history, visible, question);
+    assert_eq!(assess(&prefix[..ledger]), CausalAskAssessment::ProbeFirst);
+    assert_eq!(assess(&prefix[..=ledger]), CausalAskAssessment::Required);
+    let mut without_ledger = prefix.to_vec();
+    without_ledger.remove(ledger);
+    assert!(without_ledger.iter().filter_map(read).any(|r| r.rows.is_empty()));
+    assert_eq!(assess(&without_ledger), CausalAskAssessment::ProbeFirst);
 }
 
 #[test]
