@@ -462,7 +462,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
-            let physical_sibling = scoped && source.scoped_gates.observed_sibling(&key, r)?;
+            let physical_sibling = scoped && source.scoped_gates.observed_sibling(evidence_key, r)?;
             ensure!(!physical_sibling || registered.is_some(), "{key}: missing replay classification for a measured sibling");
             if registered == Some(None) {
                 ensure!(mode == CompilationMode::WindTunnelRapid,
