@@ -748,7 +748,7 @@ mod tests {
             format_observation_wire_chunk(&observation).unwrap()
         };
         let first = EvidenceTurn::from_recorded(ObservedTurnStep::accepted(Mode::Read, &sql), &read(&mut driver));
-        let current = read(&mut driver);
+        let current = read(&mut driver).into_string();
         let old = current.replace(&"-".repeat(34), &"-".repeat(label.len() + 2))
             .replace("(1 row)", "(1 rows)");
         assert_ne!(current, old);
