@@ -6,6 +6,7 @@ pub use evidence::QuantitativeEvidence;
 mod render;
 mod seed;
 mod shrinking;
+pub use shrinking::QuantitativeFamilyBoundary;
 #[cfg(test)]
 mod tests;
 pub(crate) use shrinking::{shrink_pair, shrink_world};
@@ -55,6 +56,28 @@ impl Domain {
             CategoryPartition::InternalFresh => Err(QuantitativeError::Sealed),
         }
     }
+    pub const fn entity_slugs(self) -> [&'static str; 3] {
+        match self {
+            Self::CloudUsageAndBilling => ["reserved_compute_time", "virtual_machine", "invoice_id"],
+            Self::WarehouseAndFreight => ["dispatch_mass", "pallet", "dock_bay_id"],
+            Self::ClinicalAndLabReagents => ["reagent_volume", "assay_plate", "vial_id"],
+            Self::FleetAndTransitDispatch => ["service_hours", "relief_route", "depot_id"],
+            Self::BatchManufacturing => ["inspected_tray", "wafer_lot", "etcher_id"],
+            Self::TreasuryAndSettlement => ["settlement_amount", "wire_batch", "clearing_id"],
+            Self::SolarAndGridTelemetry => ["metered_energy", "inverter_string", "substation_id"],
+            Self::RetailPromotionsAndInventory => ["beverage_case", "store_display", "promotion_id"],
+        }
+    }
+
+    pub const fn conversion_factor(self) -> i64 {
+        match self {
+            Self::CloudUsageAndBilling | Self::FleetAndTransitDispatch => 60,
+            Self::WarehouseAndFreight | Self::ClinicalAndLabReagents | Self::SolarAndGridTelemetry => 1000,
+            Self::BatchManufacturing | Self::TreasuryAndSettlement => 100,
+            Self::RetailPromotionsAndInventory => 12,
+        }
+    }
+
     pub const fn symbol(self, scale: UnitScale) -> &'static str {
         let (large, small) = match self {
             Self::CloudUsageAndBilling => ("vCPU·h", "vCPU·min"),
@@ -102,6 +125,14 @@ pub enum Framing {
 }
 impl Framing {
     pub const ALL: [Self; 2] = [Self::Report, Self::Question];
+}
+
+/// Presentation of identical domain events; orthogonal to question/report order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NarrativeSkin { Ledger, Handover }
+impl NarrativeSkin {
+    pub const ALL: [Self; 2] = [Self::Ledger, Self::Handover];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -85,3 +85,45 @@ pub(crate) fn shrink_world(
         fails(&world, &prompt).then(|| (world, child.to_tape().expect("valid lower cover tape")))
     })
 }
+
+/// Search only fail-preserving nuisance removals, then the one authored family intervention.
+/// Passing on a nuisance removal establishes a different cause and supplies no target edge.
+pub struct QuantitativeFamilyBoundary {
+    family: QuantitativeTwinFamily,
+}
+
+impl QuantitativeFamilyBoundary {
+    pub fn new(family: QuantitativeTwinFamily) -> Self { Self { family } }
+
+    pub fn mine<E, Err>(
+        &self, seed: QuantitativeSeed,
+        mut grade: impl FnMut(&QuantitativeSeed) -> Result<portia_core::domain::epistemic::BoundaryGrade<E>, Err>,
+        distinct: impl FnMut(&E, &E) -> bool,
+    ) -> Result<Option<portia_core::domain::epistemic::BoundaryTwinFor<Self, E>>, Err> {
+        use portia_core::domain::epistemic::{BoundaryGrade, BoundaryShrinkSource};
+        if !seed.intervention(self.family) { return Ok(None); }
+        self.mine_boundary(seed, |candidate| {
+            Ok(match grade(candidate)? {
+                BoundaryGrade::Pass(_) if candidate.intervention(self.family) => BoundaryGrade::Inapplicable,
+                other => other,
+            })
+        }, distinct)
+    }
+}
+
+impl portia_core::domain::epistemic::BoundaryShrinkSource for QuantitativeFamilyBoundary {
+    type Seed = QuantitativeSeed;
+    type Axis = QuantitativeTwinFamily;
+
+    fn lower_covers(&self, seed: &QuantitativeSeed) -> Vec<(Self::Axis, Self::Seed)> {
+        use QuantitativeTwinFamily::{MagnitudeFlinch, RelevantDistractor};
+        if !seed.intervention(self.family) { return Vec::new(); }
+        let nuisance_present = [MagnitudeFlinch, RelevantDistractor].into_iter()
+            .any(|a| a != self.family && seed.intervention(a));
+        seed.lower_covers().into_iter().filter(|(axis, _)| {
+            if nuisance_present {
+                *axis != self.family && matches!(axis, MagnitudeFlinch | RelevantDistractor)
+            } else { *axis == self.family }
+        }).collect()
+    }
+}
