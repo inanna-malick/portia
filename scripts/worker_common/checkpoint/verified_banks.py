@@ -1,6 +1,7 @@
 """Bind a phase-switched overlay to the local installed checkpoint through Rust inspection."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -25,12 +26,13 @@ class VerifiedBankRelease:
         raise ValueError(f"Missing or unreachable released bank {requested!r}")
 
 
-def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False):
+def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, allow_mismatch=False, compute_dtype=None):
     if raw is None:
         return None
     release = raw.get("bank_release")
     compiled = raw.get("compilation")
-    measured = any(raw.get(k) is not None for k in ("placement_profile", "placement_study"))
+    from worker_common.banks import requires_placement_evidence
+    measured = requires_placement_evidence(raw)
     if release is None:
         if compiled is not None:
             raise ValueError("A fitted dynamic cartridge requires an exhaustive bank release")
@@ -40,14 +42,23 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False):
     if not isinstance(release, dict) or not isinstance(compiled, dict):
         raise ValueError("Dynamic bank release requires a Rust compilation receipt")
     mode = compiled.get("mode")
+    if release.get("mode") != mode:
+        raise ValueError("Compilation mode differs from bank release")
     rapid = mode == "wind_tunnel_rapid"
     if mode != "release_sealed" and not (rapid and os.environ.get("PORTIA_ALLOW_WIND_TUNNEL") == "1"):
         raise ValueError("Wind-tunnel mounting requires an explicit diagnostic worker")
+    if str(compute_dtype).removeprefix("torch.") != release.get("compute_dtype"):
+        raise ValueError("Released coefficients require the recorded compute dtype")
     protocols = {"inkling_exo"} if inkling else {"qwen_post_think_direct", "qwen_pre_think_with_plan"}
     if release.get("protocol") not in protocols:
         raise ValueError("Dynamic bank release uses another worker protocol")
     if not checkpoint or not Path(checkpoint).is_dir() or path is None:
         raise ValueError("Dynamic bank release requires an installed checkpoint and original manifest file")
+    if allow_mismatch:
+        raise ValueError("A dynamic bank release requires exact installed checkpoint identity")
+    opened = Path(path).read_bytes()
+    if hashlib.sha256(opened).hexdigest() != manifest_sha or json.loads(opened) != raw:
+        raise ValueError("In-memory bank coefficients differ from opened manifest")
     args = [str(resolve_portia_cli_binary()), "fingerprint", "--model", str(checkpoint), "--cartridge", str(path)]
     proof_sha = None
     if measured and not rapid:

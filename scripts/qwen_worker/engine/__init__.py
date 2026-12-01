@@ -151,8 +151,9 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             allow_mismatch=bool(allow_cartridge_model_mismatch),
         )
 
+        release = None
         if raw_bundle is not None:
-            release = inspect_bank_release(raw_bundle, resolved, cpath, hashlib.sha256(cartridge_bytes).hexdigest())
+            release = inspect_bank_release(raw_bundle, resolved, cpath, hashlib.sha256(cartridge_bytes).hexdigest(), allow_mismatch=allow_cartridge_model_mismatch, compute_dtype=self.load_dtype)
             validate_bundle_tensors(
                 raw_bundle,
                 d_model=self.d_model,
@@ -191,7 +192,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             "cartridge_sha256": hashlib.sha256(cartridge_bytes).hexdigest() if cartridge_bytes is not None else None,
             "cartridge_path": str(cpath.resolve()) if cpath else None,
             "model_mismatch_override": bool(allow_cartridge_model_mismatch),
-            "cartridge_mounted": bool(self.cartridges or self.permanent_static_layers),
+            "cartridge_mounted": bool(release or self.cartridges or self.permanent_static_layers),
+            "bank_release": raw_bundle["bank_release"] if release else None,
             "actual_model_loaded": True,
             "checkpoint_revision": loaded_revision,
             "effective_tokenizer_sha256": hashlib.sha256(self.effective_tokenizer_bytes).hexdigest(),
@@ -307,7 +309,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                     capabilities=_QWEN_CAPABILITIES,
                     allow_mismatch=allow_mismatch,
                 )
-            release = inspect_bank_release(raw_bundle, prov.get("resolved_model_path") or prov.get("resolved_local_path"), cpath, manifest_sha)
+            release = inspect_bank_release(raw_bundle, prov.get("resolved_model_path") or prov.get("resolved_local_path"), cpath, manifest_sha, allow_mismatch=allow_mismatch, compute_dtype=self.load_dtype)
             new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, release)
             if max_hi > self.extended_intermediate_size:
                 added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
@@ -372,7 +374,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
 
         available_banks = sorted(b for b in self.cartridges.keys() if b != "Base" and self.cartridges[b])
         has_perm = any(bool(v) for v in self.permanent_static_layers.values())
-        mounted = bool(available_banks or has_perm)
+        mounted = bool(release or available_banks or has_perm)
+        prov["bank_release"] = raw_bundle["bank_release"] if release else None
 
         prov["cartridge_model_family"] = artifact_family
         prov["cartridge_sha256"] = manifest_sha

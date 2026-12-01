@@ -170,13 +170,21 @@ def validate_mlp_slot_ownership(banks, permanent):
                 raise ValueError(f'Permanent static and dynamic slots overlap on layer {layer}')
 
 
-def require_dynamic_mountable(raw: dict[str, Any]) -> None:
+def requires_placement_evidence(raw: dict[str, Any]) -> bool:
     profile = raw.get("placement_profile") or {}
-    measured = profile.get("source") is not None or any(
+    return raw.get("placement_study") is not None or profile.get("source") is not None or any(
         leaf["requested"]["kind"] != "fixed" for leaf in profile.get("leaves", ())
     )
-    if raw.get("placement_study") is not None or measured:
-        raise ValueError("Measured placement requires verification for a dynamically mounted cartridge; only static export is supported")
+
+
+def require_dynamic_mountable(raw: dict[str, Any], verified_release=None) -> None:
+    if verified_release is not None and verified_release.manifest is not raw:
+        raise ValueError("Physical verification refers to a different manifest")
+    if verified_release is None:
+        if requires_placement_evidence(raw):
+            raise ValueError("Measured placement requires verification for a dynamically mounted cartridge")
+        if raw.get("compilation") is not None or raw.get("bank_release") is not None:
+            raise ValueError("A fitted dynamic cartridge requires an exhaustive verified bank release")
     for name in ("pin_intents", "native_slot_replacements"):
         if raw.get(name, []) != []:
             raise ValueError(f"{name} requires a physically exported checkpoint; run export-safetensors")
@@ -405,6 +413,14 @@ def canonical_manifest_bank(name: object) -> str:
     if isinstance(name, str) and name in WIRE_BANK_KEYS:
         return name
     raise ValueError(f"Unsupported cartridge bank {name!r}")
+
+
+def bind_replay_prefix(pairs_sha256: str, release) -> str:
+    """Bind the ordered effective bank/token digest to the installed release."""
+    if release is None:
+        return pairs_sha256
+    material = b"portia.kv_prefix.v1\0" + release.replay_sha256.encode("ascii") + pairs_sha256.encode("ascii")
+    return hashlib.sha256(material).hexdigest()
 
 
 def token_pair_wire_bytes(bank: Any, token_id: int) -> bytes:

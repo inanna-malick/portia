@@ -131,7 +131,7 @@ class _KvSlotLifecycle:
                 "existed": usable,
                 "reprefilled": False,
                 "seq_len": len(src.session_token_ids) if usable else 0,
-                "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None)) if usable else None,
+                "prefix_sha256": src.resident_prefix_sha256(getattr(self, "_mounted_banks_sha256", None), getattr(self, "_verified_release", None)) if usable else None,
             }
         if src is not None:
             self._assert_slot_not_poisoned(src, src_id)

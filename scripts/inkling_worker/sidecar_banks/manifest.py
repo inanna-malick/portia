@@ -82,6 +82,8 @@ class _ManifestLoader:
         manifest_base_m = raw.get("base_intermediate_size", hdr.get("base_intermediate_size", base_m))
         if not isinstance(manifest_base_m, int) or isinstance(manifest_base_m, bool) or manifest_base_m <= 0:
             raise ValueError(f"Invalid base_intermediate_size {manifest_base_m!r}")
+        if verified_release is not None and base_m != manifest_base_m:
+            raise ValueError("Released bank base width differs from loaded expert width")
         if base_m is not None and manifest_base_m != base_m and "base_intermediate_size" not in raw:
             manifest_base_m = base_m
         if any(k in hdr and hdr[k] != d_model for k in ("hidden_dim", "d_model")):

@@ -207,7 +207,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
                 cartridge_bundle,
                 verified_release=inspect_bank_release(cartridge_bundle, provenance.get("resolved_model_path"),
                                                       provenance.get("cartridge_path"), provenance.get("cartridge_sha256"),
-                                                      inkling=True),
+                                                      inkling=True, compute_dtype=self.load_dtype, allow_mismatch=provenance.get("model_mismatch_override", False)),
                 d_model=self.d_model,
                 base_m=self.base_intermediate_size,
                 topology=self.topology,
@@ -287,6 +287,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
                 mounted_sha = h_sb.hexdigest()
 
         release = getattr(getattr(self, "sidecar_bank", None), "verified_release", None)
+        prov["bank_release"] = release.manifest["bank_release"] if release else None
         if release is not None:
             mounted_sha = release.replay_sha256
         eff_cart_fam = (
@@ -404,7 +405,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_bundle,
             verified_release=inspect_bank_release(raw_bundle, self.runtime_provenance.get("resolved_model_path"),
-                                                  blob_path, valid, inkling=True),
+                                                  blob_path, valid, inkling=True, compute_dtype=self.load_dtype, allow_mismatch=self.runtime_provenance.get("model_mismatch_override", False)),
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
             topology=self.topology,
@@ -644,7 +645,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         new_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_bundle,
             verified_release=inspect_bank_release(raw_bundle, self.runtime_provenance.get("resolved_model_path"),
-                                                  blob_path, sha, inkling=True),
+                                                  blob_path, sha, inkling=True, compute_dtype=self.load_dtype, allow_mismatch=self.runtime_provenance.get("model_mismatch_override", False)),
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
             topology=self.topology,
