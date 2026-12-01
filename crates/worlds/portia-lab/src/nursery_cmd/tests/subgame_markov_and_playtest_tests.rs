@@ -614,7 +614,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
 
     let verify_out = step_playtest_session(&pt_dir, "read", &verify_sql).unwrap();
     assert!(
-        verify_out.contains("| 333") && verify_out.contains("(1 rows)"),
+        verify_out.contains("| 333") && verify_out.contains("(1 row)"),
         "rehydrated verification read must show the committed value: {verify_out}"
     );
 

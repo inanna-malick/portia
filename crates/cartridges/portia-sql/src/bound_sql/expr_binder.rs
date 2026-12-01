@@ -414,7 +414,7 @@ impl Visitor for AuxiliaryNodeBinder<'_, '_, '_> {
                 };
             let leaf = TableName::from_object_name_leaf(relation, self.binder.dialect);
             if !leaf.as_str().is_empty()
-                && !is_ignored_sqlite_system_table(leaf.as_str(), self.binder.dialect)
+                && (self.binder.schemas.is_some() || !is_ignored_sqlite_system_table(leaf.as_str(), self.binder.dialect))
             {
                 if relation.0.len() == 1 {
                     if let Some(&cte_id) = self.env.ctes.get(&leaf) {

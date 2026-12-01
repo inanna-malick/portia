@@ -397,6 +397,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
                 .unwrap();
             LiveSqlSessionDriver::open(file.path()).unwrap()
         };
+        assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!()).ok);
         for _ in 0..2 {
             let unchanged = driver.execute_turn(
                 Mode::Write,
@@ -407,13 +408,12 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
             assert_eq!(unchanged.rows_affected, 1);
             assert_eq!(driver.db_version(), 0);
             assert_eq!(unchanged.table_versions[&TableName::from("entries")], 0);
+            assert!(driver.task().last_read.is_none());
+            assert_eq!(driver.task().prior_read, crate::PriorReadState::Unread);
+            let read = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
+            assert_eq!(read.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
         }
         assert_eq!(driver.task_writes_committed(), 2);
-        let read = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
-        assert_eq!(
-            read.operation,
-            Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
-        );
         let changed = driver.execute_turn(
             Mode::Write,
             "UPDATE entries SET value = 11 WHERE id = 1;",
@@ -459,6 +459,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
          END;"
     )
     .unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!()).ok);
     for epoch in 1..=2 {
         let write = driver.execute_turn(
             Mode::Write,
@@ -470,6 +471,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         assert_eq!(driver.db_version(), epoch);
         assert_eq!(write.table_versions[&TableName::from("entries")], 0);
         assert_eq!(write.table_versions[&TableName::from("counters")], epoch);
+        assert!(driver.execute_turn(Mode::Read, "SELECT value FROM entries;", |_| unreachable!()).ok);
     }
     let mut blob_drv = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE tokens (key TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
@@ -478,6 +480,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
          INSERT INTO auto_t (value) VALUES ('same');"
     )
     .unwrap();
+    assert!(blob_drv.execute_turn(Mode::Probe, "DESCRIBE tokens, auto_t;", |_| unreachable!()).ok);
     assert!(blob_drv
         .execute_turn(
             Mode::Write,
@@ -486,6 +489,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         )
         .ok);
     assert_eq!(blob_drv.db_version(), 0);
+    assert!(blob_drv.execute_turn(Mode::Read, "SELECT key FROM tokens;", |_| unreachable!()).ok);
     assert!(blob_drv
         .execute_turn(
             Mode::Write,
@@ -494,6 +498,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
         )
         .ok);
     assert_eq!(blob_drv.db_version(), 1);
+    assert!(blob_drv.execute_turn(Mode::Read, "SELECT key FROM tokens;", |_| unreachable!()).ok);
     let ignored = blob_drv.execute_turn(
         Mode::Write,
         "INSERT OR IGNORE INTO auto_t (value) VALUES ('same');",
@@ -511,7 +516,7 @@ fn read_only_verification_purposes_and_revise_then_approve_follow_observed_versi
          INSERT INTO entries VALUES (1, 10);"
     )
     .unwrap();
-    driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!());
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries, unrelated;", |_| unreachable!()).ok);
     driver.set_read_only(true).unwrap();
     let readonly = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
     assert_eq!(
@@ -571,6 +576,7 @@ fn opened_read_only_refuses_unlock_and_invalid_sql_returns_observations() {
     assert!(ro.set_read_only(false).is_err());
 
     let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE entries;", |_| unreachable!()).ok);
     for sql in [
         "UPDATE entries SET missing = 1;",
         "INSERT INTO entries VALUES (1, 20);",

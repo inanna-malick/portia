@@ -356,6 +356,7 @@ fn verify_tree_slice(
                                 phase: EpistemicPhaseState::default(),
                                 mutability: SessionMutability::ReadWrite,
                                 executed_epoch_reads: &[],
+                                pending_write_targets: &[],
                                 rejected_epoch_writes: &[],
                             };
                             let GrammarCartridgeSpec::LarkGrammar(lark) =
@@ -401,6 +402,7 @@ fn verify_tree_slice(
                                 },
                                 mutability: SessionMutability::ReadWrite,
                                 executed_epoch_reads: &[],
+                                pending_write_targets: &[],
                                 rejected_epoch_writes: &[],
                             };
                             let GrammarCartridgeSpec::LarkGrammar(lark) =

@@ -114,7 +114,8 @@ pub struct LiveSqlSessionDriver {
     pub(super) catalog_discovered: bool,
     pub(super) catalog_page_blocked_by_budget: bool,
     pub(super) surfaced_table_names: BTreeSet<TableName>,
-    pub(super) probed_table_names: BTreeSet<TableName>,
+    /// The last complete DESCRIBE (or explicit schema preload) for each disclosed relation.
+    pub(super) disclosed_schemas: BTreeMap<TableName, crate::schema::TableSchema>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
     pub(super) write_policy: SessionWritePolicy,
@@ -284,7 +285,7 @@ impl LiveSqlSessionDriver {
             catalog_discovered: false,
             catalog_page_blocked_by_budget: false,
             surfaced_table_names: BTreeSet::new(),
-            probed_table_names: BTreeSet::new(),
+            disclosed_schemas: BTreeMap::new(),
             session_last_read: None,
             catalog_metadata_cache: Mutex::new(Some(initial_cache)),
             write_policy: policy,

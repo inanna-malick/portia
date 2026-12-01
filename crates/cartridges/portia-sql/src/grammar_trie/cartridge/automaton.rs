@@ -87,7 +87,7 @@ impl EpistemicPhaseState {
         if self.unverified_committed_write || !self.prior_read.is_last_read_non_empty() {
             (0, Some(0))
         } else {
-            (usize::from(!self.has_committed_write), None)
+            (1, None)
         }
     }
 }
@@ -109,6 +109,8 @@ pub struct EpistemicSqlGrammarCartridge<'a> {
     pub phase: EpistemicPhaseState,
     pub mutability: SessionMutability,
     pub executed_epoch_reads: &'a [String],
+    /// Durable direct targets that must be verified before a repeated mutation.
+    pub pending_write_targets: &'a [crate::TableName],
     pub rejected_epoch_writes: &'a [String],
 }
 
@@ -130,17 +132,14 @@ impl ResultForm<'_> {
         };
         const CURSOR_VETO: &str = "operator Veto is latched with zero committed writes";
         let vetoed = phase.write_confirm.is_vetoed();
+        if phase.unverified_committed_write {
+            return Err("Unverified committed write requires verification via Mode::Read before Result");
+        }
         if vetoed {
             if !phase.has_committed_write {
                 return Err(reason(
                     "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed",
                     CURSOR_VETO,
-                ));
-            }
-            if phase.unverified_committed_write {
-                return Err(reason(
-                    "Unverified committed write requires verification via Mode::Read before Result",
-                    "a committed write must be verified via Mode::Read before submitting partial-commit Result",
                 ));
             }
         } else if phase.pending_write != PendingWriteObligation::None {
@@ -348,7 +347,8 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if self.probed_schemas().is_empty() {
             return false;
         }
-        if (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
+        if self.pending_write_targets.is_empty()
+            && (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
             && self.unread_probed_tables_after_epoch_reads().is_empty()
             && (self.probe_available()
                 || self.write_legal()
@@ -371,7 +371,8 @@ impl EpistemicSqlGrammarCartridge<'_> {
             && self
                 .probed_schemas()
                 .iter()
-                .any(|schema| schema.relation_kind == crate::schema::RelationKind::BaseTable)
+                .any(|schema| schema.relation_kind == crate::schema::RelationKind::BaseTable
+                    && !self.pending_write_targets.contains(&crate::TableName::for_dialect(&schema.table_name, self.dialect)))
             && !self.phase.write_confirm.is_vetoed()
             && !self.phase.unverified_committed_write
             && !self.has_unprobed_rollback_seal()
@@ -429,11 +430,6 @@ impl EpistemicSqlGrammarCartridge<'_> {
             }
             Ok(ResultWireCommit::Explicit(_)) | Err(_) => {
                 ResultForm::Explicit(&phase).check().map_err(anyhow::Error::msg)?;
-                if let Ok(ResultWireCommit::Explicit(result)) = &commit {
-                    if phase.unverified_committed_write && !result.rows.is_empty() {
-                        bail!("Unverified write requires empty Result rows");
-                    }
-                }
             }
         }
         commit.map_err(Into::into)

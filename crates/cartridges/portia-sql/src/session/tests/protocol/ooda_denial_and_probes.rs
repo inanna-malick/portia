@@ -100,6 +100,7 @@ fn probe_write_confirm_external_mutation_and_session_reset_enforce_fail_closed_g
         |_| unreachable!(),
     );
     assert!(!stale_rows.ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT balance FROM accounts WHERE account_id = 101;", |_| unreachable!()).ok);
     let post_ext_write = driver.execute_turn(
         Mode::Write,
         "UPDATE accounts SET balance = 510 WHERE account_id = 101;",
@@ -166,8 +167,12 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
 
     // Plain `notes` supports INSERT / UPDATE / DELETE once prior committed writes are verified via `Mode::Read`:
     driver.begin_new_task();
-    // `begin_new_task()` preserves `SessionDbWriteLedger`: `Mode::Write` remains sealed until `accounts` is verified!
-    assert!(!driver
+    // A new task may write notes, but the unverified accounts mutation remains fenced.
+    assert!(driver.has_unverified_writes());
+    let blocked = driver.execute_turn(Mode::Write,
+        "UPDATE accounts SET balance = 10 WHERE account_id = 101;", |_| unreachable!());
+    assert!(!blocked.ok);
+    assert!(driver
         .legal_modes()
         .unwrap()
         .as_slice()
@@ -195,6 +200,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             )
             .ok
     );
+    assert!(driver.execute_turn(Mode::Read, "SELECT body FROM notes WHERE note_id = 2;", |_| unreachable!()).ok);
     assert!(
         driver
             .execute_turn(
@@ -204,6 +210,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
             )
             .ok
     );
+    assert!(driver.execute_turn(Mode::Read, "SELECT body FROM notes WHERE note_id = 2;", |_| unreachable!()).ok);
     assert!(
         driver
             .execute_turn(Mode::Write, "DELETE FROM notes WHERE note_id = 1;", |_| Ok(
@@ -330,10 +337,7 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
         .as_slice()
         .contains(&Mode::Write));
 
-    // Under CNF write verification (`T_1 = {primary_records, audit_events}`), reading
-    // `primary_records` alone (without needing to read `audit_events`) discharges
-    // `unverified_committed_write`, unlocks follow-up `Mode::Write`s, and unlocks `(0, None)`
-    // non-empty `Mode::Result` payloads:
+    // Reading the direct target discharges the write and produces a nonempty result cursor.
     let verify_read = driver.execute_turn(
         Mode::Read,
         "SELECT record_id, slug, archived_at FROM primary_records WHERE record_id = 10;",
@@ -384,9 +388,9 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
     );
     assert!(driver.task_epistemic_phase().unverified_committed_write);
 
-    // Conversely, reading trigger-touched `audit_events` ALSO discharges the CNF clause once
-    // (`ReadPurpose::Verification`), while a second identical read at the same `db_version`
-    // reports `ReadPurpose::Candidate`:
+    // Trigger side effects are visible in the commit receipt, but a read requires discovery.
+    assert!(!driver.execute_turn(Mode::Read, "SELECT event_id FROM audit_events;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE audit_events;", |_| unreachable!()).ok);
     let audit_verify = driver.execute_turn(
         Mode::Read,
         "SELECT event_id, record_id, event_kind FROM audit_events;",
@@ -395,9 +399,9 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
     assert!(audit_verify.ok && audit_verify.rows.len() == 2);
     assert_eq!(
         audit_verify.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
-    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
 
     let audit_repeat = driver.execute_turn(
         Mode::Read,
@@ -409,4 +413,7 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
     assert!(audit_repeat.repeated_read.is_some());
+    let verify = driver.execute_turn(Mode::Read, "SELECT archived_at FROM primary_records WHERE record_id = 11;", |_| unreachable!());
+    assert_eq!(verify.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
 }

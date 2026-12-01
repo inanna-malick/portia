@@ -170,6 +170,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         phase: portia_sql::EpistemicPhaseState { discovery: portia_sql::DiscoveryPhase::Probing, ..Default::default() },
         mutability: portia_sql::SessionMutability::ReadWrite,
         executed_epoch_reads: &[],
+        pending_write_targets: &[],
         rejected_epoch_writes: &[],
     };
     let completed = worker

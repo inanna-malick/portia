@@ -51,6 +51,31 @@ fn parse_wire_resp(wire: &str) -> portia_sql::session::ParsedSqlToolResponse {
 }
 
 #[test]
+fn inherited_verification_excludes_only_the_pending_mutation_target() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        "CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE TABLE b(id INTEGER PRIMARY KEY); INSERT INTO a VALUES(1); INSERT INTO b VALUES(1);",
+        SessionWritePolicy::YoloWrites,
+    ).unwrap();
+    let mut turn = |mode, sql: &str| driver.execute_turn(mode, sql, |_| unreachable!());
+    assert!(!turn(Mode::Read, "SELECT id FROM a;").ok);
+    assert!(!turn(Mode::Write, "DELETE FROM a WHERE id=1;").ok);
+    assert!(turn(Mode::Probe, "DESCRIBE a;").ok);
+    assert!(!turn(Mode::Read, "SELECT id FROM b;").ok);
+    assert!(!turn(Mode::Write, "DELETE FROM a WHERE id IN (SELECT id FROM b);").ok);
+    assert!(!turn(Mode::Read, "SELECT name FROM sqlite_schema;").ok);
+    assert!(turn(Mode::Probe, "DESCRIBE b;").ok);
+    assert!(turn(Mode::Write, "UPDATE a SET id=id WHERE id=1;").write_committed());
+    driver.begin_new_task();
+
+    let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Write).unwrap()
+        else { panic!("expected writable b"); };
+    let verifier = GrammarVerifier::new(synthetic_tokenizer(), GrammarUnderTest::Lark(grammar)).unwrap();
+    for (table, allowed) in [("a", false), ("b", true)] {
+        let sql = format!("DELETE FROM {table} WHERE id = 1;\n</sql>");
+        assert_eq!(verifier.verify_string_greedy(&sql).unwrap().is_accepted(), allowed, "{sql}");
+    }
+}
+#[test]
 fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, hostname TEXT NOT NULL);
@@ -100,11 +125,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
 
     assert_eq!(
         driver.write_ledger().pending_write_verifications,
-        vec![BTreeSet::from([
-            TableName::from("flap_events"),
-            TableName::from("flap_audit"),
-            TableName::from("routers"),
-        ])]
+        vec![TableName::from("routers")]
     );
     let cand = driver.execute_turn(
         Mode::Read,
@@ -117,9 +138,9 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
     );
     assert!(driver.has_unverified_writes());
     for (verify_tbl, purpose) in [
-        ("flap_events", ReadPurpose::Verification),
+        ("flap_events", ReadPurpose::Candidate),
         ("flap_audit", ReadPurpose::Candidate),
-        ("routers", ReadPurpose::Candidate),
+        ("routers", ReadPurpose::Verification),
     ] {
         let v_obs = driver.execute_turn(
             Mode::Read,
@@ -131,7 +152,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
             Some(ObservationOperation::SqlRead(purpose)),
             "incorrect purpose for `{verify_tbl}`"
         );
-        assert!(!driver.has_unverified_writes());
+        assert_eq!(driver.has_unverified_writes(), verify_tbl != "routers");
     }
 
     // Direct `execute_guarded_write` also populates exact `GuardedWriteOutcome.mutated_tables`:

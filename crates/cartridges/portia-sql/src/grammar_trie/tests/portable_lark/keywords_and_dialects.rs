@@ -180,6 +180,7 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             },
             mutability: SessionMutability::ReadWrite,
             executed_epoch_reads: &[],
+            pending_write_targets: &[],
             rejected_epoch_writes: &[],
         };
         assert!(cart.probe_available());

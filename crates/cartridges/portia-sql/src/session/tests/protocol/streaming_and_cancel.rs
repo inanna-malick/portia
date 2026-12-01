@@ -30,6 +30,7 @@ fn rejected_read_clears_the_prior_limit_unless_cancelled() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items(id INTEGER); INSERT INTO items VALUES (1), (2);",
     ).unwrap().with_execution_budget(SqlExecutionBudget { max_materialized_rows: 1, ..Default::default() });
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
     let read = driver.execute_turn(Mode::Read, "SELECT id FROM items ORDER BY id;", |_| unreachable!());
     assert!(read.ok, "{read:?}");
     let limit = SqlExecutionLimitHit::MaxRows { limit: 1 };

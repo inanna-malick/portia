@@ -5,7 +5,7 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 
 use super::automaton::{CatalogDiscovery, EpistemicSqlGrammarCartridge};
 use crate::grammar_trie::lark::{
-    compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas_with_tier,
+    compile_schema_ident_lark_rule_and_terminal, assemble_specialized_portable_lark,
     ReadGrammarTier,
 };
 
@@ -140,7 +140,7 @@ pub fn compile_epistemic_span_grammar_with_tier(
                 }
             };
             let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let unread = if !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
+                let unread = if cart.pending_write_targets.is_empty() && !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
                     || cart.phase.epoch_relations_saturated)
                 {
                     let set = cart.unread_probed_tables_after_epoch_reads();
@@ -152,13 +152,14 @@ pub fn compile_epistemic_span_grammar_with_tier(
             } else {
                 (&[][..], None)
             };
-            Ok(specialize_portable_lark_for_schemas_with_tier(
+            Ok(assemble_specialized_portable_lark(
                 cart.probed_schemas(),
                 start_rule,
                 mode,
                 cart.dialect,
                 epoch_reads,
                 required_unread.as_ref(),
+                cart.pending_write_targets,
                 if mode == Mode::Read {
                     read_tier
                 } else {

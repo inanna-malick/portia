@@ -737,7 +737,7 @@ fn strip_markdown_code_fence_and_wire_obs_preserve_projection_order_and_schema_s
     let wire_str = wire.as_str();
     assert!(wire_str.starts_with("<|im_start|>user\n<tool_response>\n"));
     assert!(
-        wire_str.contains(" z_col | a_col | z_col \n-------+-------+-------\n 'zeta' | 7 | 'dup' \n(1 rows)"),
+        wire_str.contains(" z_col | a_col | z_col \n-------+-------+-------\n 'zeta' | 7 | 'dup' \n(1 row)"),
         "{wire_str}"
     );
     assert!(!wire_str.contains("operator_note"));

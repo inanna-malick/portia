@@ -148,42 +148,24 @@ fn session_db_write_ledger_survives_begin_new_task_and_reset_and_emits_exact_com
     assert_eq!(driver.task_writes_committed(), 0);
     assert_eq!(driver.session_writes_committed(), 2);
     assert!(driver.has_unverified_writes());
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
-
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
     let turn0_modes = driver.legal_modes().unwrap();
-    assert!(
-        !turn0_modes.as_slice().contains(&Mode::Write),
-        "Turn 0 of Prompt 2 must seal Mode::Write while orders remains unverified: {turn0_modes:?}"
-    );
-    assert!(
-        !turn0_modes.as_slice().contains(&Mode::Result),
-        "Turn 0 of Prompt 2 must seal Mode::Result while orders remains unverified: {turn0_modes:?}"
-    );
+    assert!(turn0_modes.as_slice().contains(&Mode::Write));
+    assert!(!turn0_modes.as_slice().contains(&Mode::Result));
     assert!(turn0_modes.as_slice().contains(&Mode::Read));
+    assert!(!driver.execute_turn(Mode::Write, "UPDATE orders SET status='stale' WHERE order_id=1;", |_| unreachable!()).ok);
 
-    // Reading an UNRELATED table (`customers`) must NOT discharge `orders` and must keep
-    // `Mode::Write` and non-empty `Mode::Result` sealed!
-    let unrelated_read = driver.execute_turn(
-        Mode::Read,
-        "SELECT customer_id, name FROM customers;",
-        |_| unreachable!(),
-    );
-    assert!(unrelated_read.ok);
-    assert_eq!(
-        unrelated_read.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
-    );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
-    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-    let non_empty_res = driver.execute_turn(
-        Mode::Result,
-        r#"{"rows":[{"customer_id":10}],"summary":"Unverified orders still pending."}"#,
-        |_| unreachable!(),
-    );
-    assert!(
-        !non_empty_res.ok,
-        "non-empty Mode::Result must stay sealed while orders is unverified"
-    );
+    let unrelated_read = driver.execute_turn(Mode::Read, "SELECT customer_id, name FROM customers;", |_| unreachable!());
+    assert_eq!(unrelated_read.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
+    assert!(driver.has_unverified_writes());
+    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Customer 10.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Write, "UPDATE customers SET name='Adele' WHERE customer_id=10;", |_| unreachable!()).write_committed());
+    assert!(!driver.execute_turn(Mode::Result, "RETURN empty\nSummary: Updated.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT name FROM customers WHERE customer_id=10;", |_| unreachable!()).ok);
+    assert!(driver.has_unverified_writes());
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver.execute_turn(Mode::Result, "RETURN empty\nSummary: Updated.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Updated.", |_| unreachable!()).ok);
 
     // 3. `/reset` (`clear_session_candidate_rows`) clears probed tables while PRESERVING `SessionDbWriteLedger`:
     driver.clear_session_candidate_rows();

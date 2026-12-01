@@ -226,12 +226,14 @@ fn compile_required_pk_terms(
 fn compile_table_dml_specs(
     dedup: &[&TableSchema],
     dialect: SqlDialectKind,
+    excluded_write_targets: &[TableName],
 ) -> Vec<CompiledTableDmlSpec> {
     let mut specs = Vec::with_capacity(dedup.len());
     for (idx, sc) in dedup
         .iter()
         .copied()
-        .filter(|sc| sc.relation_kind == crate::schema::RelationKind::BaseTable)
+        .filter(|sc| sc.relation_kind == crate::schema::RelationKind::BaseTable
+            && !excluded_write_targets.contains(&TableName::for_dialect(&sc.table_name, dialect)))
         .enumerate()
     {
         let tbl_term_name = format!("SCHEMA_TBL_{idx}_IDENT");
@@ -788,13 +790,15 @@ fn emit_per_table_write_dml_rules(
     }
 }
 
-pub(super) fn assemble_specialized_portable_lark(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     schemas: &[TableSchema],
     start_rule: &str,
     mode: Mode,
     dialect: SqlDialectKind,
     executed_epoch_reads: &[String],
     required_unread_tables: Option<&BTreeSet<TableName>>,
+    excluded_write_targets: &[TableName],
     tier: super::ReadGrammarTier,
 ) -> GrammarCartridgeSpec {
     let Some(table_term_def) = compile_schema_ident_terminal(
@@ -827,7 +831,7 @@ pub(super) fn assemble_specialized_portable_lark(
 
     let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
     let dml_specs = if matches!(mode, Mode::Write) {
-        let specs = compile_table_dml_specs(&dedup, dialect);
+        let specs = compile_table_dml_specs(&dedup, dialect, excluded_write_targets);
         if specs.is_empty() {
             return sealed_mode_empty_payload_spec(mode);
         }
