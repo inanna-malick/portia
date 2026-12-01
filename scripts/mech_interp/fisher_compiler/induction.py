@@ -2,49 +2,13 @@
 from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
-from .capture import localized_abstain_openers
+from .capture import localized_abstain_openers, result_span_rules
 from portia_schemas.capture_and_plan import partition_observed_starters
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-
-
-def _result_span_rules(meta, runs, episodes, world_ids, fit_worlds):
-    """Bind each Result bank span to the retained physical R4 or R10 router decision."""
-    from .router import physical_orient_fit_rows
-
-    r4, r10 = "R4_result_readonly_answer", "R10_result_after_verify"
-    physical = physical_orient_fit_rows(meta, world_ids, fit_worlds)
-    eligible = {row: rule for rule in (r4, r10) for row in physical.get(rule, ())}
-    result_banks = {"ModePlan:Result", "ModePayload:Result"}
-    if "oracle_decisions" in meta:
-        # A replayed physical cursor can point to another canonical positive.
-        # Excluded decisions stay outside both signs of the result readout.
-        row_rule = {}
-        starts = [decision["router_row"] for decision in meta["oracle_decisions"]]
-        for start, end in zip(starts, starts[1:] + [len(world_ids)]):
-            if start in eligible:
-                row_rule.update(dict.fromkeys(range(start, end), eligible[start]))
-        return {lo: row_rule[lo] for bank, lo, _ in runs if bank in result_banks and lo in row_rule}
-
-    # Historic captures only identify the supervised router rows. Carry their
-    # rule through consecutive banks in that turn and stop at episode boundaries.
-    by_span = {}
-    active, episode = None, None
-    for bank, lo, _ in runs:
-        if episode != episodes[lo]:
-            active, episode = None, episodes[lo]
-        if bank == "OrientTrunk":
-            active = eligible.get(lo)
-        elif active is not None and bank in result_banks:
-            by_span[lo] = active
-            if bank == "ModePayload:Result":
-                active = None
-        elif bank != "Base":
-            active = None
-    return by_span
 
 
 def _extract_anti_echo_block(
@@ -424,7 +388,7 @@ class _SolveInduction:
                 if i_r == self.n_rows or self.row_banks[i_r] != self.row_banks[s_r] or self.ep_ids[i_r] != self.ep_ids[s_r]:
                     runs_r.append((self.row_banks[s_r], s_r, i_r))
                     s_r = i_r
-            result_rules = _result_span_rules(self.meta, runs_r, self.ep_ids, self.traj_ids, self.fit_trajs)
+            result_rules = result_span_rules(self.meta, runs_r, self.ep_ids, self.traj_ids, self.fit_trajs)
             pos_res: List[int] = []
             neg_r10_pos2: List[int] = []
             neg_res_pos0: List[int] = []
