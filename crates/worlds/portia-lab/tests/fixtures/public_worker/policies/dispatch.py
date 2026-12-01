@@ -67,7 +67,7 @@ def decide(s):
 
     p = s["prompt"].lower()
     callback = bool(re.search(r'callback|follow.up|closing batch', p))
-    roster_only = not callback and not re.search(r'miss|failed to (?:depart|leave)|departure', p) and not requested_clock_window(p)
+    roster_only = not callback and not re.search(r'\bmiss(?:ed|ing)?\b|\b(?:fail(?:ed)?\s+to|did(?:n.t| not))\s+(?:depart|leave)\b', p)
     scope = "h.${site_label}=" + q(site) + " AND r.${shift_number}=" + str(shift)
     roster = " FROM ${roster} r JOIN ${sites} h ON h.${site_id}=r.${site_id} WHERE " + scope
 
@@ -89,6 +89,10 @@ def decide(s):
             if alias in last_read.get("columns", []):
                 return finish(alias, summary)
     if roster_only:
+        interval = requested_clock_window(p)
+        if interval:
+            start, end = interval
+            roster += " AND r.${due_time}>=" + str(start) + " AND r.${due_time}<" + str(end)
         return read("SELECT COUNT(*) AS scheduled_runs" + roster)
 
     window = next((w for text in reversed(texts) if (w := requested_clock_window(text))), None)

@@ -136,7 +136,7 @@
   },
   {
     "file": "dispatch.py",
-    "sha256": "d8a2ff07d515c5f66150bf682ec2f659534cb1e7bd68b3937596e0134a223f63",
+    "sha256": "f2e256e617dea92ebf67de771966bdc31bd30a7fffd52e373d92e020326b9be4",
     "derived_from": {
       "sha256": "848ebe6bd8890f5b26d00ba8ed598eec8c09245d83051ae4cffe5040d9b92d9b",
       "model": "gpt-6.1-sol",
