@@ -177,20 +177,44 @@ def _is_terminal_yield_turn(canon_mode: str, action: Dict[str, Any], is_last_tur
     return False
 
 
-def infer_qwen_turn_wire_style(
-    model_id: Optional[str],
-    explicit_wire_style: Optional[str] = None,
-) -> str:
-    """Mirror `ModelFamily::default_qwen_wire_style` (`model_source.rs:187-208`)."""
-    if explicit_wire_style:
-        norm = str(explicit_wire_style).strip().lower().replace("-", "_")
-        if norm in ("post_think_direct", "pre_think_with_plan"):
-            return norm
-        raise ValueError(f"Unsupported QwenTurnWireStyle {explicit_wire_style!r}")
-    m = (model_id or "").strip().lower()
-    if ("qwen3" in m or "qwen3.5" in m) and "-base" not in m and not m.endswith("base"):
-        return "post_think_direct"
-    return "pre_think_with_plan"
+class MissingTurnFraming(ValueError):
+    """The recorded history cannot distinguish the two SQL relay schedules."""
+
+
+def _witnessed_wire_style(episode, chain):
+    pre, post = "pre_think_with_plan", "post_think_direct"
+    styles = set()
+    for record in [episode, *chain]:
+        explicit = record.get("wire_style")
+        if explicit is not None:
+            if explicit not in (pre, post):
+                raise ValueError(f"Invalid recorded QwenTurnWireStyle {explicit!r}")
+            styles.add(explicit)
+        for container in [record, *record.get("turns", ())]:
+            for span in container.get("spans", ()):
+                if not span.get("token_ids"):
+                    continue
+                kind = span.get("kind", {})
+                relay = kind.get("AssistantRelaySpan", {}) if isinstance(kind, dict) else {}
+                phase = relay.get("phase", span.get("phase"))
+                if phase in ("ThinkingBody", "PostThinkingPrefill"):
+                    styles.add(post)
+                if phase in ("PlanBody", "PostPlanPrefill"):
+                    styles.add(pre)
+                bank = span.get("requested_bank")
+                if isinstance(bank, str) and bank.startswith("ModePlan:"):
+                    styles.add(pre)
+                collapsed = kind.get("AssistantCollapsedSpan", {}) if isinstance(kind, dict) else {}
+                if collapsed.get("collapsed_index") == 0:
+                    if bank == "Base":
+                        styles.add(post)
+                    elif bank == "OrientTrunk":
+                        styles.add(pre)
+    if len(styles) > 1:
+        raise ValueError("conflicting turn framing in recorded wire_style and assistant spans")
+    if not styles:
+        raise MissingTurnFraming("SQL X-ray unavailable: history lacks a recorded wire_style or distinguishing assistant token spans")
+    return styles.pop()
 
 
 def _normalize_access_label(raw_access: Optional[str]) -> Optional[str]:
@@ -225,7 +249,7 @@ def emit_exact_turn_wire_spans(
     *,
     include_observation: bool,
     role_prefix: str = "",
-    wire_style: str = "pre_think_with_plan",
+    wire_style: str,
 ) -> List[BranchWireSpan]:
     """Mirror `crates/runtime/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn_with_style` byte-for-byte."""
     open_tag, close_tag = _pkg.MODE_ROUTE_TAGS[canon_mode]
@@ -357,10 +381,7 @@ def reconstruct_node_lineage_spans(
             "spans": spans_cat,
             "full_wire_text": wire_txt or f"<token_ids:{len(tok_tuple) + len(emit_prefix)}>",
         }
-    wire_style = infer_qwen_turn_wire_style(
-        target_node.get("model_id") or episode.get("model_id"),
-        target_node.get("wire_style") or episode.get("wire_style"),
-    )
+    wire_style = _witnessed_wire_style(episode, chain)
     spans: List[BranchWireSpan] = []
     disclosed_access: Optional[str] = None
     first_socket = chain[0].get("sql_socket") or target_node.get("sql_socket") or episode.get("sql_socket")
@@ -607,7 +628,11 @@ def spot_check_eval_report_context_windows(report: Dict[str, Any], *, sample_lim
                         f"{ep['tree_id']} n={n['node_id']} d={d} marked unbroken with empty inherited_history"
                     )
                 if lin == "unbroken" and passed and len(unbroken_samples) < sample_limit:
-                    rec = _pkg.reconstruct_node_lineage_spans(ep, int(n["node_id"]))
+                    try:
+                        rec = _pkg.reconstruct_node_lineage_spans(ep, int(n["node_id"]))
+                    except MissingTurnFraming as exc:
+                        anomalies.append(f"{ep['tree_id']} n={n['node_id']}: {exc}")
+                        continue
                     unbroken_samples.append(
                         {
                             "tree_id": ep["tree_id"],
