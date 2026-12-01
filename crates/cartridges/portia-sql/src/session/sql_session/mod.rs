@@ -101,8 +101,8 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
-    caller: portia_core::InteractionChannel,
-    last_disclosed_access: Option<portia_core::SessionAccessMode>,
+    caller: portia_sql_types::InteractionChannel,
+    last_disclosed_access: Option<portia_sql_types::SessionAccessMode>,
     pub(super) backend: SqlxMultiDbBackend,
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
@@ -134,18 +134,18 @@ fn db_access_for_policy(policy: SessionWritePolicy) -> DbAccessMode {
 }
 
 impl LiveSqlSessionDriver {
-    pub fn set_interaction_channel(&mut self, caller: portia_core::InteractionChannel) {
+    pub fn set_interaction_channel(&mut self, caller: portia_sql_types::InteractionChannel) {
         self.caller = caller;
     }
 
-    pub fn set_previous_task_access(&mut self, access: Option<portia_core::SessionAccessMode>) {
+    pub fn set_previous_task_access(&mut self, access: Option<portia_sql_types::SessionAccessMode>) {
         self.last_disclosed_access = access;
     }
 
     #[must_use]
-    pub fn session_socket(&self) -> portia_core::SqlSessionSocket {
-        use portia_core::SessionAccessMode::{ReadOnly, ReadWrite};
-        portia_core::SqlSessionSocket {
+    pub fn session_socket(&self) -> portia_sql_types::SqlSessionSocket {
+        use portia_sql_types::SessionAccessMode::{ReadOnly, ReadWrite};
+        portia_sql_types::SqlSessionSocket {
             dialect: self.dialect(),
             access: if self.backend.is_read_only() {
                 ReadOnly
@@ -519,13 +519,13 @@ impl LiveSqlSessionDriver {
 }
 
 impl EpistemicDomainEnv for LiveSqlSessionDriver {
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         Some(self.session_socket())
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.last_disclosed_access
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.set_previous_task_access(Some(access));
     }
 

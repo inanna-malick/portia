@@ -1,9 +1,10 @@
 //! The compiler projection of the nursery's verified observation forks.
 //! A lane is the raw post-observation router activation, before positive-row deduplication.
+use portia_sql_types::EpistemicRuleTag;
 use crate::cartridge_compile::CompileCartridgeInputSpec;
 use crate::wire::layer::LayerMap;
 use anyhow::{ensure, Context, Result};
-use portia_core::{CartridgeBank, EpistemicRuleTag, Mode, ResultRowPresence, WireBankKey};
+use portia_core::{CartridgeBank, Mode, ResultRowPresence, WireBankKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,7 +118,7 @@ impl CaptureSiblingPairs {
                         && arm.raw.world_id == world
                         && arm.warrant == record.warrants[sign]
                         && arm.warrant.0 == decision.expected_mode
-                        && arm.raw.rule.expected_mode() == decision.expected_mode
+                        && arm.raw.rule.expected_mode::<Mode>() == decision.expected_mode
                         && spec.row_trajectory_ids.get(row) == Some(&world)
                         && spec.capture_row_banks.get(row)
                             == Some(&WireBankKey(CartridgeBank::OrientTrunk)),

@@ -2,7 +2,7 @@
 //! contrast + `ModePlan`) for [`super::run_oracle_capture_harvest`].
 
 use super::harvester::OnPolicyOracleHarvester;
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
@@ -32,7 +32,7 @@ pub(in crate::nursery_cmd) fn admissible_router_cursors<K: Ord>(
     let mut cursors = BTreeMap::new();
     for (rule, row, key) in captures {
         let (_, modes) = cursors.entry(key).or_insert_with(|| (row, BTreeSet::new()));
-        modes.insert(rule.expected_mode());
+        modes.insert(rule.expected_mode::<Mode>());
     }
     cursors
 }
@@ -99,7 +99,7 @@ pub(super) fn assemble_oracle_obligations(
     for (_, _, rule, key) in &ordered_router_captures {
         canonical_mode_by_key
             .entry(key.clone())
-            .or_insert_with(|| rule.expected_mode());
+            .or_insert_with(|| rule.expected_mode::<Mode>());
     }
     let router_cursors = admissible_router_cursors(
         ordered_router_captures
@@ -108,7 +108,7 @@ pub(super) fn assemble_oracle_obligations(
     );
 
     for (rule_idx, rule) in router_rules.into_iter().enumerate() {
-        let mode = rule.expected_mode();
+        let mode = rule.expected_mode::<Mode>();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
             if targeted || (channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk)

@@ -217,7 +217,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
 
-    let relay_open = RelayMachine::new();
+    let relay_open = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(
         relay_open
             .active_span_cartridge(&portia_core::LegalModeSet::all())

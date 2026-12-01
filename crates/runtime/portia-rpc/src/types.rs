@@ -147,7 +147,7 @@ pub const fn ask_interaction_mode_slug(mode: &AskInteractionMode) -> &'static st
 pub struct OpenSessionArgs {
     pub db: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller: Option<portia_core::InteractionChannel>,
+    pub caller: Option<portia_sql_types::InteractionChannel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

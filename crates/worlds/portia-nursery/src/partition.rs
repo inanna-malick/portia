@@ -3,7 +3,7 @@ pub use portia_core::language::ScenarioLanguage;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub use portia_core::InteractionChannel;
+pub use portia_sql_types::InteractionChannel;
 
 /// Lexical partition isolating calibration (`--oracle-capture-out`) from held-out evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

@@ -237,7 +237,7 @@ impl RelayMachine<QwenChatMlProtocol> {
 
         let mut completed = false;
         if let Some((tag_pos, matched_tag)) =
-            find_any_close_tag_outside_literals(&candidate, mode, mode.route_tag())
+            find_any_close_tag_outside_literals(&candidate, mode, mode.route_tag(), self.state.inside_data_literal.0)
         {
             let after_tag = &candidate[tag_pos + matched_tag.len()..];
             if !after_tag.is_empty() {
@@ -295,7 +295,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             )));
         }
         let _ = self.flush_harness_prefill(encode_fn)?;
-        verify_single_pen_schedule(&self.state.spans)?;
+        verify_single_pen_schedule(&self.state.spans, self.state.inside_data_literal.0)?;
         let mode = self
             .state
             .selected_mode

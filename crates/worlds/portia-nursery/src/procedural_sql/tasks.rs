@@ -11,7 +11,7 @@ pub(crate) use state::{build_probe_steps, h_step};
 
 pub use causal::*;
 
-pub use portia_core::EpistemicRuleTag;
+pub use portia_sql_types::EpistemicRuleTag;
 pub use state::{
     AgentSessionMemory, FocusedPrimaryRecord, HoldBasis, NodeOracleSpec,
     NodeStateTransition, NodeWorldState, PreWriteReadRank, PreWriteTables, WriteAnswerObligation, ReferenceTurnStep,

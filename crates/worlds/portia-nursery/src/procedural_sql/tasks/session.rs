@@ -23,7 +23,7 @@ impl SchemaVisibility {
     }
 }
 
-pub use portia_core::SessionAccessMode;
+pub use portia_sql_types::SessionAccessMode;
 
 /// Pre-write / pre-abstention diagnostic `SELECT` projection width on a turn.
 #[derive(

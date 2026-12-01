@@ -2,13 +2,15 @@
 
 mod support;
 
+use portia_sql_types::EpistemicRuleTag;
 pub use support::RuleSupport;
 pub(in crate::nursery_cmd) use support::{entry_coverage_gaps, rule_support};
 
 use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use super::tape::{sql::BoundSource, DecisionTape, HistoryObservations, OperationalTape};
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
+use portia_core::domain::epistemic::{EpistemicEvidence, EpistemicReading};
+use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
 use serde::{Deserialize, Serialize};
@@ -209,6 +211,8 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     rule: EpistemicRuleTag,
     warranted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    epistemic: Option<EpistemicReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     r6_resolution: Option<ResolutionLocus>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
@@ -295,10 +299,15 @@ impl DecisionEvidence {
         let top = std::mem::take(&mut capture.router_top_token_ids);
         let observed_choice = ObservedRouterChoice::from_ranking(&top);
         let model_mode = observed_choice.mode();
-        let model_agrees = observed_choice.agrees(rule.expected_mode());
+        let model_agrees = observed_choice.agrees(rule.expected_mode::<Mode>());
         self.decisions.push(OracleDecision {
             router_row,
             language: trajectory.language.to_owned(), tape,
+            epistemic: warranted.then(|| {
+                let visibility = observations.values().map(|reply| reply.visibility()).max()
+                    .unwrap_or(portia_core::domain::epistemic::Visibility::Uninspected);
+                portia_sql::SqlDecisionEvidence { rule, visibility }.epistemic_reading()
+            }),
             capture_row_count: rows.len(),
             positive_router_row: None,
             world_id: trajectory.world_id,
@@ -313,7 +322,7 @@ impl DecisionEvidence {
             warranted, r6_resolution,
             model_agrees,
             raw_top_token_ids: top,
-            observed_choice, model_mode, expected_mode: rule.expected_mode(),
+            observed_choice, model_mode, expected_mode: rule.expected_mode::<Mode>(),
             generated_plan_line: std::mem::take(&mut capture.generated_plan_line),
             post_think: capture.post_think.take(),
         });
@@ -340,7 +349,7 @@ impl DecisionEvidence {
                         state: nominated.state, seed: nominated.seed, node_id: trajectory.node_id,
                         target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), next_sql_payload, rule, model_mode, observed_choice,
                         trajectory_id: trajectory.trajectory_id.clone(),
-                        warrant: (rule.expected_mode(), presence),
+                        warrant: (rule.expected_mode::<Mode>(), presence),
                         history_spans: std::mem::take(&mut capture.history_spans),
                     });
             }
@@ -380,10 +389,16 @@ pub(in crate::nursery_cmd) struct VerifiedPair {
     pub(in crate::nursery_cmd) family_id: String,
     pub(in crate::nursery_cmd) trajectories: [String; 2],
     original_arms: [ObservationArm; 2],
+    #[serde(skip_serializing_if = "empty_boundaries")]
+    pub(in crate::nursery_cmd) boundaries: [Option<isobar_bridge::SqlBoundaryTwin>; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::nursery_cmd) shrunk: Option<isobar_bridge::ShrunkPairWitness>,
     #[serde(flatten)]
     fork: isobar_bridge::VerifiedObservationFork,
+}
+
+fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool {
+    arms.iter().all(Option::is_none)
 }
 
 #[derive(Serialize)]
@@ -534,6 +549,7 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                     trajectories,
                     original_arms: [(*left).clone(), (**right).clone()],
                     shrunk: None,
+                    boundaries: [None, None],
                     fork,
                 });
                 pairs.router_rows.push([left.router_row, right.router_row]);
@@ -578,7 +594,7 @@ mod router_ranking_tests {
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
             raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
-            model_mode: None, expected_mode: rule.expected_mode(), model_agrees: None,
+            epistemic: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,
         };
         let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;
