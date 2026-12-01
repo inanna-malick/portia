@@ -3,6 +3,7 @@
 //! transition with the current lexical class. At depth d every position before
 //! d contains the exact state of the complete prefix (induction on d).
 use super::{invalid, NativeIfevalProgram};
+use crate::in_weight::ports::{config, io};
 use crate::in_weight::zeros;
 use crate::TensorVmError;
 use safetensors_surgeon::{
@@ -10,7 +11,10 @@ use safetensors_surgeon::{
     Qwen35GeometryWitness, Qwen35HybridWidenPlan, Qwen35LayerType,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Categorical embeddings and a constant ballast, in raw input-embedding units.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -30,6 +34,7 @@ pub struct NativeIfevalLayout {
     pub delayed: usize,
     pub readout: usize,
     pub readout_count: usize,
+    pub rescue_token_ids: Vec<u32>,
     pub classes: usize,
     pub states: usize,
     pub state_wires: usize,
@@ -93,6 +98,7 @@ impl NativeIfevalProgram {
         };
         if readout
             .checked_add(readout_count)
+            .and_then(|n| n.checked_add(self.rescue_tokens.len()))
             .is_none_or(|end| end > g.hidden_size())
             || max_sequence_tokens == 0
         {
@@ -112,6 +118,7 @@ impl NativeIfevalProgram {
             delayed,
             readout,
             readout_count,
+            rescue_token_ids: self.rescue_tokens.clone(),
             classes,
             states,
             state_wires,
@@ -123,10 +130,11 @@ impl NativeIfevalProgram {
         })
     }
 
-    pub fn lower(
+    fn lower(
         &self,
         g: &Qwen35GeometryWitness,
         ports: IfevalPorts,
+        raw_stop: bool,
     ) -> Result<(Qwen35HybridWidenPlan, NativeIfevalLayout), TensorVmError> {
         let abi = self.layout(g, ports)?;
         if let Some(cascade) = self.cascade.as_ref().filter(|_| abi.persistent) {
@@ -237,6 +245,15 @@ impl NativeIfevalProgram {
                             .map(|bit| (abi.readout + bit, ports.unit)),
                     );
                 }
+                if last && raw_stop {
+                    if let Some(tid) = self.emitted[target] {
+                        let index = self
+                            .rescue_tokens
+                            .binary_search(&tid)
+                            .map_err(|_| invalid("missing physical EOS rescue token"))?;
+                        word.push((abi.readout + abi.readout_count + index, ports.unit));
+                    }
+                }
                 for (offset, sign) in [(0.75, 1.), (0.25, -1.)] {
                     let mut gate = selector.clone();
                     gate.push((abi.constant, 64. * (offset - required) / nc));
@@ -339,18 +356,40 @@ impl crate::TensorVmBundle {
                 "IFEval checkpoint vocabulary disagrees with the compiled lexer or Mealy tables",
             ));
         }
-        let config_path = source.join("config.json");
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&config_path).map_err(|source| {
-                TensorVmError::Io {
-                    path: config_path.clone(),
-                    source,
-                }
-            })?)
-            .map_err(|source| TensorVmError::Json {
-                context: config_path.display().to_string(),
-                source,
-            })?;
+        let raw = config(&source.join("config.json"))?;
+        let generation = source.join("generation_config.json");
+        let overrides = if generation.try_exists().map_err(|e| io(&generation, e))? {
+            Some(config(&generation)?)
+        } else {
+            None
+        };
+        let eos_value = overrides
+            .as_ref()
+            .and_then(|c| c.get("eos_token_id"))
+            .or_else(|| raw.get("text_config").unwrap_or(&raw).get("eos_token_id"))
+            .ok_or_else(|| invalid("missing stock IFEval EOS token IDs"))?;
+        let eos_ids = eos_value
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(eos_value))
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&id| {
+                        self.mealy
+                            .tok_constraint_bits
+                            .get(id)
+                            .is_some_and(|b| b & crate::automaton::TOK_BIT_IS_STOP != 0)
+                    })
+                    .ok_or_else(|| {
+                        invalid("stock IFEval EOS disagrees with the compiled stop vocabulary")
+                    })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if eos_ids.is_empty() {
+            return Err(invalid("stock IFEval requires a nonempty EOS set"));
+        }
         let limit = raw
             .get("text_config")
             .unwrap_or(&raw)
@@ -371,8 +410,16 @@ impl crate::TensorVmBundle {
                 abi.max_sequence_tokens
             )));
         }
-        verify_ports(source, &g, ports, &abi, &machine)?;
-        let (plan, abi) = machine.lower(&g, ports)?;
+        let raw_stop = verify_ports(
+            source,
+            &g,
+            ports,
+            &abi,
+            &machine,
+            &self.mealy.tok_constraint_bits,
+            &eos_ids,
+        )?;
+        let (plan, abi) = machine.lower(&g, ports, raw_stop)?;
         safetensors_surgeon::apply_checkpoint_patch(
             source,
             destination,
@@ -388,10 +435,16 @@ fn verify_ports(
     ports: IfevalPorts,
     abi: &NativeIfevalLayout,
     machine: &NativeIfevalProgram,
-) -> Result<(), TensorVmError> {
+    constraint_bits: &[i32],
+    eos_ids: &BTreeSet<usize>,
+) -> Result<bool, TensorVmError> {
+    let mut best_id = usize::MAX;
+    let mut best_by_stop = [f32::NEG_INFINITY; 2];
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     let mut min_penalty = f32::INFINITY;
+    let mut max_penalty = 0.0_f32;
+    let mut min_rescue = f32::INFINITY;
     crate::in_weight::ports::verify_calibrated_fp32_bus(
         source,
         g,
@@ -409,6 +462,14 @@ fn verify_ports(
         |t, wire, value| {
             if wire == abi.constant {
                 let base = value * ports.ballast;
+                if !base.is_finite() {
+                    return false;
+                }
+                let stop = usize::from(constraint_bits[t] & crate::automaton::TOK_BIT_IS_STOP != 0);
+                best_by_stop[stop] = best_by_stop[stop].max(base);
+                if base > hi || (base == hi && t < best_id) {
+                    best_id = t;
+                }
                 lo = lo.min(base);
                 hi = hi.max(base);
                 return true;
@@ -417,7 +478,14 @@ fn verify_ports(
                 && machine.token_mask[t] & (1 << (wire - abi.readout)) != 0
             {
                 min_penalty = min_penalty.min(-value * ports.unit);
-                return value < 0.;
+                max_penalty = max_penalty.max(-value * ports.unit);
+                return value < 0. && (value * ports.unit).is_finite();
+            }
+            if let Some(i) = wire.checked_sub(abi.readout + abi.readout_count) {
+                if machine.rescue_tokens.get(i) == Some(&(t as u32)) {
+                    min_rescue = min_rescue.min(value * ports.unit);
+                    return value > 0. && (value * ports.unit).is_finite();
+                }
             }
             value == 0.
         },
@@ -428,5 +496,30 @@ fn verify_ports(
             "native IFEval suppression fails to dominate the measured unembedding spread",
         ));
     }
-    Ok(())
+    if min_rescue <= 2. * ((hi - lo) + abi.readout_count as f32 * max_penalty) {
+        return Err(invalid(
+            "native IFEval correction does not dominate the measured suppression and base logits",
+        ));
+    }
+    // The calibrated source readout is a common positive RMS scale times
+    // this constant column. Reject a cross-class near-tie that could collapse
+    // after multiplication. Exact ties share the stock lowest-index argmax.
+    let [continuation, stop] = best_by_stop;
+    if !machine.rescue_tokens.is_empty()
+        && stop.is_finite()
+        && continuation.is_finite()
+        && stop != continuation
+        && (stop - continuation).abs() <= 8. * f32::EPSILON * stop.abs().max(continuation.abs())
+    {
+        return Err(invalid(
+            "source stopping preference is unresolved at FP32 precision",
+        ));
+    }
+    let raw_stop = constraint_bits[best_id] & crate::automaton::TOK_BIT_IS_STOP != 0;
+    if raw_stop && !eos_ids.contains(&best_id) {
+        return Err(invalid(
+            "source prefers a VM stop token outside the stock generation EOS set",
+        ));
+    }
+    Ok(raw_stop)
 }

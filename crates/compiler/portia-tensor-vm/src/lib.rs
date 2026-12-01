@@ -68,6 +68,14 @@ pub enum TensorVmError {
     #[error("safetensors error in {context}: {detail}")]
     Safetensors { context: String, detail: String },
 
+    #[error("native IFEval cannot lower reachable instructions {rules:?} (bits {bits:#x}) at prompt state {state}, physical token {token}")]
+    UnsupportedNativeIfeval {
+        rules: Vec<automaton::PromptRuleId>,
+        bits: u64,
+        state: usize,
+        token: u32,
+    },
+
     #[error("invalid vocabulary specification: {0}")]
     InvalidVocabulary(String),
 
