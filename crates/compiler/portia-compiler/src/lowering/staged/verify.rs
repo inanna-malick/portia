@@ -48,6 +48,7 @@ pub(super) fn project_registered_groups<'a>(
         base_intermediate_size: header.base_intermediate_size,
         widened_slots: header.widened_slots,
         model_id: header.model_id.clone(),
+        placement_profile: header.placement_profile.clone(),
         ..Default::default()
     };
     for &id in groups {

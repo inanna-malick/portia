@@ -115,7 +115,7 @@ impl<'a> StageTraversal<'a> {
         circuit: &Circuit,
         allocation: &'a RegisterAllocationPlan,
         retained: BTreeSet<usize>,
-        initial: WireCartridgeManifestJson,
+        mut initial: WireCartridgeManifestJson,
         placement: Option<&'a PlacementProfileReceipt>,
     ) -> Result<Self, V2CompilerError> {
         if retained.is_empty()
@@ -125,6 +125,7 @@ impl<'a> StageTraversal<'a> {
         {
             return Err(invalid("no valid retained physical receivers"));
         }
+        initial.placement_profile = placement.cloned();
         let original = circuit.capture_plan()?.stages;
         let stages = circuit.capture_plan_for_groups(Some(&retained))?.stages;
         let batches = stages.iter().map(|s| vec![s.stage_index]).collect();
