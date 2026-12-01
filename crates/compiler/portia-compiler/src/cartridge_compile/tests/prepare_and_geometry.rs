@@ -241,3 +241,46 @@ fn prefill_segment_obligations_accept_both_base_and_matching_prefill_segment_row
     )
     .is_err());
 }
+
+#[test]
+fn measured_sql_readouts_use_fit_competitors_and_preserve_independent_nonzero_modes() {
+    use portia_core::TokenId;
+    use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow};
+    let g = CompilerWeightGeometrySpec {
+        norm_weight: vec![0., 0.],
+        named_token_unembeddings: [
+            ("PROBE", vec![1., 0.]), ("READ", vec![0., 0.]), ("ASK", vec![2., 0.]),
+            ("20", vec![0., 0.]), ("21", vec![0., 1.]), ("22", vec![1., 0.]),
+        ].into_iter().map(|(key,row)| (key.into(),row)).collect(),
+        ..Default::default()
+    };
+    let template: PipeSlotObligationSpec = serde_json::from_value(serde_json::json!({
+        "obligation_id":"payload_left", "bank_name":"ModePayload:Probe", "layer":1, "slot_lo":0,"slot_hi":2,
+        "positive_prompt_indices":[0,1], "negative_prompt_indices":[], "v_target":[], "theta_rad":0.5,
+        "gate_target":1., "gate_neg_target":-1.,
+        "readout_contrast":{"promote_token_ids":[20],"suppress_token_ids":[],"competitor_by_row":{"0":21,"1":22},"suppress_weight":0.6}
+    })).unwrap();
+    let mode_ob = |mode:Mode| PipeSlotObligationSpec {
+        obligation_id:mode.as_str().into(), readout_contrast:None,
+        mount:MountTarget::resolved(MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)),
+        expected_mode:Some(mode), ..template.clone()
+    };
+    let mut source = CompileCartridgeInputSpec {
+        compiler_weight_geometry:Some(g),
+        obligations:Some(vec![template.clone(),mode_ob(Mode::Probe),mode_ob(Mode::Read)]),
+        ..Default::default()
+    };
+    let row = |i,fold| EvidenceRow{world_id:format!("world-{i}"),pack:"original".into(),fold,role:EvidenceRole::Positive,row:i};
+    source.fit_evidence.stages.insert("payload_left".into(),vec![row(0,EvidenceFold::Fit),row(1,EvidenceFold::Guard)]);
+    let original = serde_json::to_vec(&source).unwrap();
+    source.hydrate_fit_readouts(std::path::Path::new("in-memory.json"),None).unwrap();
+    let measured = &source.fit_evidence.measured_readouts;
+    assert_eq!(measured["payload_left"].direction, Some(vec![0.,-1.]));
+    assert_eq!(measured["payload_left"].contrast.as_ref().unwrap().competitor_by_row,BTreeMap::from([(0,TokenId::new(21))]));
+    assert!(measured["PROBE"].direction.is_none());
+    assert_eq!(measured["READ"].direction,Some(vec![-1.,0.]));
+    assert_eq!(serde_json::to_vec(&source).unwrap(),original);
+    let mut guard_only: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
+    guard_only.fit_evidence.stages.get_mut("payload_left").unwrap()[0].fold=EvidenceFold::Guard;
+    assert!(guard_only.hydrate_fit_readouts(std::path::Path::new("in-memory.json"),None).unwrap_err().to_string().contains("no fit-world competitor"));
+}
