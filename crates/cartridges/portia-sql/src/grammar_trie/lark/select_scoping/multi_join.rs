@@ -249,7 +249,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
                 let any_rhs = format!("{self_prefix} any_name");
                 ScopedColumnTyping {
                     strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                    sqlite_functions: dialect == SqlDialectKind::Sqlite,
                     num_col_ref_rhs: None,
                     non_num_col_ref_rhs: Some(any_rhs.clone()),
                     text_col_ref_rhs: Some(any_rhs),
@@ -258,7 +258,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             } else {
                 ScopedColumnTyping {
                     strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                    sqlite_functions: dialect == SqlDialectKind::Sqlite,
                     num_col_ref_rhs: (!num_parts.is_empty()).then(|| num_parts.join(" | ")),
                     non_num_col_ref_rhs: (!non_num_parts.is_empty())
                         .then(|| non_num_parts.join(" | ")),

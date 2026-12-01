@@ -555,7 +555,10 @@ fn emit_per_table_write_dml_rules(
 
     let (mut max_exact_arity, mut has_arity_overflow) = (0usize, false);
 
-    if dml_specs.iter().any(|s| matches!(s.insert_spec, TableInsertSpec::UntypedAny)) {
+    if dml_specs
+        .iter()
+        .any(|s| matches!(s.insert_spec, TableInsertSpec::UntypedAny))
+    {
         out.push_str("untyped_val_tuple: insert_any_val ( \",\" insert_any_val )* \")\"\n");
     }
     let target_alias = match (analytical, dialect) {
@@ -563,15 +566,26 @@ fn emit_per_table_write_dml_rules(
         (true, SqlDialectKind::Sqlite) => " (K_AS IDENTIFIER)?",
         (true, SqlDialectKind::Postgres | SqlDialectKind::MySql) => " anal_alias?",
     };
-    let select_source = if analytical { " | insert_select::_" } else { "" };
+    let select_source = if analytical {
+        " | insert_select::_"
+    } else {
+        ""
+    };
     if analytical {
         out.push_str("insert_select::_: select_single_ordered | analytical_select | anal_body_stmt %if bit_set(0)\n");
-        let mut cte_targets: Vec<_> = updatable_indices.iter().map(|i| format!("cte_update_t{i}")).collect();
+        let mut cte_targets: Vec<_> = updatable_indices
+            .iter()
+            .map(|i| format!("cte_update_t{i}"))
+            .collect();
         if dialect != SqlDialectKind::MySql {
             cte_targets.extend(insertable_indices.iter().map(|i| format!("insert_t{i}::1")));
         }
         cte_targets.extend((0..dml_specs.len()).map(|i| format!("cte_delete_t{i}")));
-        let _ = writeln!(out, "cte_write_stmt: WITH_HEAD anal_first_cte ( \",\" anal_cte ){{0,2}} ( {} )", cte_targets.join(" | "));
+        let _ = writeln!(
+            out,
+            "cte_write_stmt: WITH_HEAD anal_first_cte ( \",\" anal_cte ){{0,2}} ( {} )",
+            cte_targets.join(" | ")
+        );
     }
     for (i, spec) in dml_specs.iter().enumerate() {
         terminal_defs.push(spec.tbl_term_def.clone());
@@ -586,7 +600,7 @@ fn emit_per_table_write_dml_rules(
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
             let any_col = format!("{qualifier} any_name");
             ScopedColumnTyping {
-            sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                sqlite_functions: dialect == SqlDialectKind::Sqlite,
                 strict_pg_operands: false,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(any_col.clone()),
@@ -607,7 +621,7 @@ fn emit_per_table_write_dml_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
-            sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                sqlite_functions: dialect == SqlDialectKind::Sqlite,
                 strict_pg_operands: false,
                 num_col_ref_rhs: spec
                     .expr_cols
@@ -631,12 +645,22 @@ fn emit_per_table_write_dml_rules(
                     .map(|(b, _)| format!("{qualifier} {b}")),
             }
         };
-        emit_expr_family(out, &wp, &dml_typing, false, false, analytical && has_catalog_columns);
+        emit_expr_family(
+            out,
+            &wp,
+            &dml_typing,
+            false,
+            false,
+            analytical && has_catalog_columns,
+        );
 
         if analytical {
             // A CTE reference may supply derived names only inside its enclosing WITH.
             let _ = writeln!(out, "{wp}cte_pred: {wp}cte_term ( ( K_AND | K_OR ) {wp}cte_term )*\n{wp}cte_term: {wp}expr | K_NOT? EXISTS_OPEN anal_body_stmt \")\" | {wp}expr IN_OP anal_body_stmt \")\" | {wp}expr cmp_op \"(\" anal_body_stmt \")\" | \"(\" {wp}cte_pred \")\"");
-            let _ = writeln!(out, "cte_delete_t{i}: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}cte_pred");
+            let _ = writeln!(
+                out,
+                "cte_delete_t{i}: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}cte_pred"
+            );
             if !matches!(spec.update_spec, TableUpdateSpec::Sealed) {
                 let _ = writeln!(out, "cte_update_t{i}: K_UPDATE {tbl}{target_alias} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}cte_pred");
             }
@@ -790,11 +814,17 @@ fn emit_per_table_write_dml_rules(
                         }
                     }
                 }
-                let _ = writeln!(out, "insert_t{i}::_\t: K_INSERT K_INTO {tbl} insert_tail_t{i}::_");
+                let _ = writeln!(
+                    out,
+                    "insert_t{i}::_\t: K_INSERT K_INTO {tbl} insert_tail_t{i}::_"
+                );
                 let _ = writeln!(out, "insert_tail_t{i}::_\t: {}", tail_branches.join(" | "));
             }
         }
-        let _ = writeln!(out, "delete_t{i}\t: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}expr");
+        let _ = writeln!(
+            out,
+            "delete_t{i}\t: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}expr"
+        );
     }
 
     if max_exact_arity >= 1 {
@@ -889,7 +919,10 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
                 .iter()
                 .any(|s| !matches!(s.insert_spec, TableInsertSpec::Sealed));
             let root = if tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases {
-                start_rule.replace("(update_stmt | insert_stmt | delete_stmt)", "((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt)")
+                start_rule.replace(
+                    "(update_stmt | insert_stmt | delete_stmt)",
+                    "((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt)",
+                )
             } else {
                 start_rule.to_string()
             };
@@ -907,8 +940,14 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     }
 
     if let Some(specs) = &dml_specs {
-        emit_per_table_write_dml_rules(&mut out, &mut terminal_defs, specs, dialect,
-            tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases, has_catalog_columns);
+        emit_per_table_write_dml_rules(
+            &mut out,
+            &mut terminal_defs,
+            specs,
+            dialect,
+            tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
+            has_catalog_columns,
+        );
         out.push('\n');
     }
 
@@ -939,7 +978,11 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         dialect,
     );
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
-    let text_cast = if dialect == SqlDialectKind::MySql { "CHAR" } else { "TEXT" };
+    let text_cast = if dialect == SqlDialectKind::MySql {
+        "CHAR"
+    } else {
+        "TEXT"
+    };
     if dialect == SqlDialectKind::Sqlite {
         out.push_str("temporal_end: ( \",\" STRING_LITERAL )* \")\"\n");
     } else {

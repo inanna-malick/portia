@@ -645,3 +645,33 @@ fn analytical_read_join_frames_and_cte_shadowing() {
         assert_eq!(sqlite.query_readonly(sql, SqlQueryBudget::default(), None).is_ok(), ok, "{sql}");
     }
 }
+
+#[test]
+fn live_sqlite_grammar_binds_and_executes_analytical_reads_and_writes() {
+    let (sqlite, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    for (mode, statements) in [
+        (Mode::Read, &[
+            "SELECT IFNULL(note,'?'),IIF(delta>0,'yes','no'),INSTR(CAST(ev_id AS TEXT),'1'),MAX(delta,0),MIN(delta,0) FROM events;",
+            "SELECT GROUP_CONCAT(note,','),TOTAL(delta),42,(SELECT MIN(a.score) FROM accounts a) AS floor FROM events HAVING COUNT(*) BETWEEN 1 AND 3;",
+            "SELECT TOTAL(delta) FROM events HAVING COUNT(*) IN (1,2);",
+            "SELECT LENGTH(COALESCE(note,'?')),LOWER(CAST(delta AS TEXT)),LOWER('TEXT') FROM events;",
+        ][..]),
+        (Mode::Write, &[
+            "UPDATE accounts AS a SET score=0 WHERE EXISTS (SELECT 1 FROM events e WHERE e.acct_id=a.acct_id);",
+            "WITH completed(key_id) AS (SELECT acct_id FROM accounts WHERE score=0) UPDATE events AS e SET delta=1 WHERE e.acct_id IN (SELECT key_id FROM completed);",
+            "INSERT INTO events (ev_id,acct_id,delta,note) SELECT 12,a.acct_id,3,'new' FROM accounts a WHERE a.acct_id=1;",
+            "WITH expired(key_id) AS (SELECT acct_id FROM accounts WHERE score=0) DELETE FROM events AS e WHERE e.acct_id IN (SELECT key_id FROM expired);",
+        ][..]),
+    ] {
+        let verifier = GrammarVerifier::new(
+            TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(),
+            GrammarUnderTest::Lark(lark_for(&schemas, mode)),
+        ).unwrap();
+        for &sql in statements {
+            let verdict = verifier.verify_string_greedy(sql).unwrap();
+            assert!(verdict.is_accepted(), "{sql}: {verdict:?}");
+            bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).unwrap();
+            sqlite.execute_raw_setup(sql).unwrap();
+        }
+    }
+}
