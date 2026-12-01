@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 mod subexpressions;
 
+#[path = "scoped_rules/projection.rs"]
+mod projection;
+
 #[derive(Clone, Copy)]
 struct ScopeRule<'a> {
     scope: usize,
@@ -82,14 +85,18 @@ fn atoms<'a>(mut s: &'a str, mut visit: impl FnMut(&'a str, bool)) {
 }
 
 fn condition(scopes: &[usize]) -> String {
+    condition_on("_", scopes)
+}
+
+fn condition_on(field: &str, scopes: &[usize]) -> String {
     match scopes {
-        [one] => format!("eq(_, {one})"),
+        [one] => format!("eq({field}, {one})"),
         [first, .., last] if last - first + 1 == scopes.len() => {
-            format!("and(ge(_, {first}), le(_, {last}))")
+            format!("and(ge({field}, {first}), le({field}, {last}))")
         }
         _ => {
             let (left, right) = scopes.split_at(scopes.len() / 2);
-            format!("or({}, {})", condition(left), condition(right))
+            format!("or({}, {})", condition_on(field, left), condition_on(field, right))
         }
     }
 }
@@ -261,7 +268,7 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
         let _ = writeln!(compiled.output, "scope_token_{id}: {word}");
     }
     let lexical = subexpressions::share_lexical_choices(&compiled.output);
-    subexpressions::share_repeated_groups(lexical)
+    projection::share(subexpressions::share_repeated_groups(lexical), scope_ids.len())
 }
 
 #[cfg(test)]
