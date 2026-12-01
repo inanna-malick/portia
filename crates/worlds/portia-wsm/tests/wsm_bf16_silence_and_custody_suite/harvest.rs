@@ -155,6 +155,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         assert!(p.world_id.starts_with("calibration_fit/"));
         assert!(evidence.iter().any(|r| r.row == p.gate_row && r.world_id == p.world_id && r.fold == EvidenceFold::Fit));
     }
+    parsed_spec.validate_scoped_siblings(&spec_path).unwrap();
     let options = &parsed_spec.options;
     let fit_source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
         plan: parsed_spec.plan.lowered(), input: &spec_path, checkpoint_revision: options.checkpoint_revision.as_deref().unwrap(),
@@ -249,13 +250,19 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     // A valid root-level matrix cannot authorize a missing leaf, nor can another
     // leaf's sibling samples be silently borrowed when its identity is wrong.
     let mut tampered: serde_json::Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
-    let ids = &mut tampered["slot_obligations"][0]["gate_rows"]["sibling_pair_ids"];
-    assert!(!ids.as_array().unwrap().is_empty());
-    ids[0] = serde_json::json!("other-root/incorrect-cursor");
+    let ids = tampered["slot_obligations"][0]["gate_rows"]["sibling_rows"].as_object_mut().unwrap();
+    let original = ids.keys().next().unwrap().clone();
+    let row = ids.remove(&original).unwrap();
+    ids.insert("other-root/incorrect-cursor".into(), row);
     let bad_spec = spec_path.with_file_name("wrong_scoped_id.json");
     fs::write(&bad_spec, serde_json::to_vec(&tampered).unwrap()).unwrap();
     let err = compile_category_v2_bundle(&bad_spec, false, &compiled_mixed).unwrap_err();
     assert!(format!("{err:#}").contains("invalid scoped sibling IDs"));
+    let mut switched = parsed_spec.clone();
+    switched.options.sibling_pairs.iter_mut().find(|s| s.pair_id == pair_index[0].pair_id).unwrap()
+        .post_means.as_mut().unwrap().positive[0] += 1.;
+    let error = switched.validate_scoped_siblings(&spec_path).unwrap_err();
+    assert!(format!("{error:#}").contains("captured post-divergence means"));
 
     // `[witness 2]` Pure `k_div == 0` harvest (`all_kdiv0`, where every same-world pair has
     // `pre_a == pre_b` while `post_divergence_*_mean` has sentinel `dim 7 = ±99.5`):

@@ -504,11 +504,12 @@ pub(super) fn declare_subcones(
                 .reduce(Circuit::then)
                 .context("empty motor sequence")?,
         );
-        let sibling_pair_ids = group
+        let sibling_rows = group
             .provenance
             .iter()
-            .filter_map(|row| match &row.witness {
-                HarvestFitWitness::Sibling { pair_id } => Some(pair_id.clone()),
+            .enumerate()
+            .filter_map(|(index, row)| match &row.witness {
+                HarvestFitWitness::Sibling { pair_id } => Some((pair_id.clone(), index)),
                 _ => None,
             })
             .collect();
@@ -517,7 +518,7 @@ pub(super) fn declare_subcones(
             layer_idx: hosts.inspect,
             mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
             stratum: Some(name.into()),
-            gate_rows: GateRowSource::ScopedSidecar { sibling_pair_ids },
+            gate_rows: GateRowSource::ScopedSidecar { sibling_rows },
             target_readout_vector: direction,
             write_scale: angle.radians(),
             require_exact_bf16_zero: Some(exact_bf16_zero),
