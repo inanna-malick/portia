@@ -13,14 +13,11 @@ pub use measure::{ClipboardPulse,SqlMeasurementDuty,SqlMeasurementLeaf,SqlObliga
 pub(super) use fit::sql_fit_program;
 pub use stance::SqlStanceRecipe;
 
-fn fold_parallel(mut parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
-    let Some(first) = parts.drain(..1).next() else {
-        return Err(V2CompilerError::InvalidConfig {
+fn fold_parallel(parts: Vec<Circuit>) -> Result<Circuit, V2CompilerError> {
+    parts.into_iter().reduce(|left, right| left & right).ok_or_else(|| V2CompilerError::InvalidConfig {
             context: "scale_recipe::fold_parallel",
             reason: "cannot fold an empty parallel circuit group".to_string(),
-        });
-    };
-    Ok(parts.into_iter().fold(first, |acc, next| acc & next))
+    })
 }
 
 /// Head and residual dimensions read from the same physical checkpoint as the tokenizer.
