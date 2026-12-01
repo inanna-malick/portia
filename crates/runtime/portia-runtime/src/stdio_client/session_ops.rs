@@ -339,6 +339,7 @@ impl StdioQwenWorkerClient {
         let inferred_mode = match bank {
             CartridgeBank::ModePayload(mode) | CartridgeBank::ModePlan(mode) => Some(mode),
             CartridgeBank::Base
+            | CartridgeBank::ThinkingStance
             | CartridgeBank::OrientTrunk
             | CartridgeBank::ExoRole(_)
             | CartridgeBank::ExoPlan(_)
