@@ -4,8 +4,8 @@ use portia_arch::wire::{DarkReadoutClaim, RailConsumerWitness};
 use portia_tensor_vm::in_weight::ports::LexicalReceiver;
 use safetensors::Dtype;
 use safetensors_surgeon::{
-    discover_checkpoint_shards, read_checkpoint_tensor_f64, read_safetensors_header,
-    resolve_checkpoint_tensor_shard, Qwen35GeometryWitness,
+    read_checkpoint_tensor_f64, read_safetensors_header, resolve_checkpoint_tensor_shard,
+    Qwen35GeometryWitness,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,20 +21,17 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", sum.finalize()))
 }
 
-/// Bind all source shards, the architecture and effective-tokenizer sources,
-/// including the exact upstream GQA, gated-DeltaNet and feed-forward writers.
-pub(super) fn source_identity(path: &Path) -> Result<BTreeMap<String, String>> {
-    let mut names = discover_checkpoint_shards(path)?.shard_filenames;
-    names.extend(["config.json".to_string(), "tokenizer.json".to_string()]);
-    for optional in ["tokenizer_config.json", "model.safetensors.index.json"] {
-        if path.join(optional).is_file() {
-            names.insert(optional.into());
-        }
-    }
-    names
-        .into_iter()
-        .map(|s| Ok((s.clone(), hash_file(&path.join(&s))?)))
-        .collect()
+/// Check the native rail producer against the same checkpoint inventory that
+/// attests mounted banks; verified pre-MLP or Delta rows must still come from
+/// their respective consumption site.
+pub fn verify_installed_rail_producer(source: &Path, witness: &RailConsumerWitness) -> Result<()> {
+    let identity = portia_arch::wire::deployment::InstalledSubstrate::read(source)?;
+    ensure!(
+        identity.files == witness.source_files,
+        "rail consumer archive does not match its complete physical source"
+    );
+    let geometry = Qwen35GeometryWitness::read(source)?;
+    check_producer(source, witness, &geometry)
 }
 
 struct Matrix {
@@ -142,6 +139,61 @@ fn check_producer(source: &Path, w: &RailConsumerWitness, g: &Qwen35GeometryWitn
     Ok(())
 }
 
+/// Every stored coefficient is a dyadic rational. Sum E*u + E*u*gamma
+/// in exponent bins: a rounded floating dot can cancel a nonzero middle term.
+fn exact_linear_null(word: impl Iterator<Item = f32>, gamma: &[f64], axis: &[f32]) -> Result<bool> {
+    fn split(x: f32) -> Result<(i128, i32)> {
+        ensure!(x.is_finite(), "nonfinite exact readout operand");
+        let bits = x.to_bits();
+        let exp = (bits >> 23) & 255;
+        let mantissa = bits & 0x7fffff;
+        let sign = if bits >> 31 == 0 { 1 } else { -1 };
+        Ok(if exp == 0 {
+            (sign * i128::from(mantissa), -149)
+        } else {
+            (sign * i128::from(mantissa | 0x800000), exp as i32 - 150)
+        })
+    }
+    // Three finite f32 factors have actual exponents in [-447, 312].
+    let mut bins = [0i128; 760];
+    for ((e, &g), &u) in word.zip(gamma).zip(axis) {
+        let gf = g as f32;
+        ensure!(f64::from(gf) == g, "unsupported exact final norm precision");
+        let (e, ee) = split(e)?;
+        let (u, eu) = split(u)?;
+        let (g, eg) = split(gf)?;
+        for (coefficient, exponent) in [(e * u, ee + eu), (e * u * g, ee + eu + eg)] {
+            let bin = &mut bins[(exponent + 447) as usize];
+            *bin = bin
+                .checked_add(coefficient)
+                .context("exact readout sum overflow")?;
+        }
+    }
+    let mut carry = 0i128;
+    for n in bins {
+        let v = n
+            .checked_add(carry)
+            .context("exact readout carry overflow")?;
+        if v % 2 != 0 {
+            return Ok(false);
+        }
+        carry = v / 2;
+    }
+    Ok(carry == 0)
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::exact_linear_null;
+    #[test]
+    fn tied_table_checks_unequal_exponents_before_cancellation() {
+        let e = [2f32.powi(120), 1., -2f32.powi(120)];
+        assert!(!exact_linear_null(e.into_iter(), &[0.; 3], &[1.; 3]).unwrap());
+        assert!(exact_linear_null(e.into_iter(), &[0., -1., 0.], &[1.; 3]).unwrap());
+        assert!(exact_linear_null([1., 1.].into_iter(), &[0.25, 0.25], &[0.5, -0.5]).unwrap());
+    }
+}
+
 fn check_readout(
     source: &Path,
     capture: &Path,
@@ -176,22 +228,30 @@ fn check_readout(
         for i in 0..word.rows {
             word.row_slice(i, 0, &mut raw)?;
             for u in std::iter::once(&w.frame.rail).chain(&w.frame.wires) {
-                let proj: f64 = numbers(&raw)
-                    .zip(&gamma)
-                    .zip(u)
-                    .map(|((e, g), u)| f64::from(e) * (1. + g) * f64::from(*u))
-                    .sum();
                 ensure!(
-                    proj == 0.,
+                    exact_linear_null(numbers(&raw), &gamma, u)?,
                     "claimed exact dark column is observable at word row {i}"
                 );
             }
         }
     }
+    let rows = w
+        .consumer_prefixes
+        .len()
+        .checked_mul(vocab)
+        .context("guard cursor extent overflow")?;
+    let (_, meta) = read_safetensors_header(capture)?;
+    let expected_digest = meta
+        .metadata()
+        .as_ref()
+        .and_then(|m| m.get("ordered_guard_sha256"))
+        .context("missing ordered guard cursor digest")?;
+    let mut guards = Sha256::new();
+    guards.update(b"portia.rail.guard.bf16.v1");
     let mut before = Matrix::capture(capture, "base_guard_logits")?;
     let mut after = Matrix::capture(capture, "producer_guard_logits")?;
     ensure!(
-        before.rows >= 2
+        before.rows == rows
             && after.rows == before.rows
             && after.cols == before.cols
             && after.cols == word.rows,
@@ -203,6 +263,14 @@ fn check_readout(
     for r in 0..before.rows {
         before.row_slice(r, 0, &mut a)?;
         after.row_slice(r, 0, &mut b)?;
+        let prefix = &w.consumer_prefixes[r / vocab];
+        guards.update((prefix.len() as u64).to_le_bytes());
+        for token in prefix {
+            guards.update(token.to_le_bytes());
+        }
+        guards.update(u32::try_from(r % vocab)?.to_le_bytes());
+        guards.update(&a);
+        guards.update(&b);
         for (x, y) in numbers(&a).zip(numbers(&b)) {
             ensure!(
                 x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-3,
@@ -211,6 +279,10 @@ fn check_readout(
             range = (range.0.min(x), range.1.max(x));
         }
     }
+    ensure!(
+        &format!("{:x}", guards.finalize()) == expected_digest,
+        "ordered guard row/cursor evidence mismatch"
+    );
     ensure!(range.1 - range.0 > 0.05, "vacuous disarmed guard output");
     Ok(())
 }
@@ -228,10 +300,7 @@ pub(super) fn receiver(
         layer > 0,
         "token-zero SwiGLU producer must precede DeltaNet consumer"
     );
-    ensure!(
-        w.source_files == source_identity(source)?,
-        "rail consumer archive does not match its complete physical source"
-    );
+    verify_installed_rail_producer(source, w)?;
     ensure!(
         Path::new(&w.capture_file).components().count() == 1
             && matches!(
@@ -279,7 +348,6 @@ pub(super) fn receiver(
         inventory == w.source_files,
         "capture source provenance mismatch"
     );
-    check_producer(source, w, g)?;
     check_readout(source, &capture, w, vocab)?;
     let gamma_names = ["model.", "model.language_model.", "model.llm."]
         .map(|p| format!("{p}layers.{layer}.input_layernorm.weight"));

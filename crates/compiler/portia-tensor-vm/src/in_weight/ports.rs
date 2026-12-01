@@ -159,6 +159,20 @@ impl LexicalReceiver {
         Ok(())
     }
 
+    /// Independently check a deployed positive BF16 reference across every
+    /// effective token and every witnessed prefix at its true consumer.
+    pub fn verify_positive_rail(&self, rail: &[f32]) -> Result<(), TensorVmError> {
+        if rail.len() != self.hidden {
+            return Err(invalid("wrong positive rail width"));
+        }
+        self.visit(|_, x| {
+            if !(0.25..=4.).contains(&rounded(dot(rail, x))) {
+                return Err(invalid("fitted rail fails on observed effective token"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn cards(
         &self,
         commands: &[LexicalCommands],

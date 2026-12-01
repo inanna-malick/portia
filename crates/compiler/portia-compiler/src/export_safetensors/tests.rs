@@ -993,6 +993,26 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
         format!("{err:#}").contains("capture digest mismatch"),
         "{err:#}"
     );
+    for case in ["short", "duplicate", "reversed"] {
+        let mut bad = original.clone();
+        bad.capture_file = format!("{case}.safetensors");
+        bad.capture_sha256 = format!("{:x}", sha2::Sha256::digest(std::fs::read(dir.join(&bad.capture_file)).unwrap()));
+        let err = export(&make(bad),"producer",case).unwrap_err();
+        assert!(format!("{err:#}").contains("guard"),"{err:#}");
+    }
+    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
+    export(&fitted,"producer","semantic").unwrap();
+    let mut foreign=fitted.clone();
+    foreign.compilation.as_mut().unwrap().capture_sha256="a".repeat(64);
+    assert!(export(&foreign,"producer","foreign").is_err());
     export(&make(original), "producer", "pinned").unwrap();
+    // Compare named and shaped tensors independent of safetensors header layout.
+    let tensor_digest = |dir:&Path| {
+        let bytes=std::fs::read(dir.join("model.safetensors")).unwrap();
+        let table=safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        table.tensors().into_iter().map(|(name,v)|(name,(v.dtype(),v.shape().to_vec(),sha2::Sha256::digest(v.data())))).collect::<BTreeMap<_,_>>()
+    };
+    assert_eq!(tensor_digest(&dir.join("semantic")), tensor_digest(&dir.join("pinned")));
+
     stock_pin("verify_pin", dir);
 }

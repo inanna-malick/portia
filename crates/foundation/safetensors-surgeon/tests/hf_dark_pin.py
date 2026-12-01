@@ -142,7 +142,8 @@ def verify_pin(root):
     recoveries=0
     for cases in groups.values():
         sequences,targets=zip(*cases)
-        out=live.generate(torch.tensor(sequences),max_new_tokens=1,do_sample=False,pad_token_id=95)
+        tokens=torch.tensor(sequences)
+        out=live.generate(tokens,attention_mask=torch.ones_like(tokens),max_new_tokens=1,do_sample=False,pad_token_id=95)
         assert out[:,-1].tolist()==list(targets),(targets,out[:,-1].tolist())
         recoveries+=len(cases)
     print(json.dumps({"native_fp32_active_relative_drift":max(relative),"native_fp32_sibling_max_abs":max(sibling),
@@ -155,7 +156,7 @@ def capture_rail(root):
     from safetensors.torch import save_file
     base,producer=[load(root/key,torch.bfloat16) for key in ("base","producer")]
     directory=root/"producer"
-    names=["config.json","tokenizer.json","tokenizer_config.json"]+[p.name for p in directory.glob("*.safetensors")]
+    names=[n for n in ["config.json","tokenizer.json","tokenizer_config.json","generation_config.json","special_tokens_map.json","added_tokens.json","chat_template.jinja","model.safetensors.index.json"] if (directory/n).exists()]+[p.name for p in directory.glob("*.safetensors")]
     inventory={k:hashlib.sha256((directory/k).read_bytes()).hexdigest() for k in names}
     prefixes=[[],[18,21]]
     ids=torch.arange(producer.config.vocab_size).reshape(-1,1)
@@ -172,9 +173,20 @@ def capture_rail(root):
     after=(torch.stack(captured).float()@(rail/gamma)).amin().item()
     assert after>0 and before<0.25*after, (before,after)
     file=root/"consumer.safetensors"
-    save_file({"consumer":torch.stack(captured),"base_guard_logits":torch.cat(original),
-               "producer_guard_logits":torch.cat(staged)},file,metadata={
-        "source_files":json.dumps(inventory),"prefixes":json.dumps(prefixes),"consumer_layer":"1"})
+    plain, altered = torch.cat(original),torch.cat(staged)
+    order=hashlib.sha256(b"portia.rail.guard.bf16.v1")
+    for i,prefix in enumerate(prefixes):
+        for token in range(len(ids)):
+            row=i*len(ids)+token
+            order.update(len(prefix).to_bytes(8,"little"))
+            for t in prefix: order.update(t.to_bytes(4,"little"))
+            order.update(token.to_bytes(4,"little"))
+            for matrix in (plain,altered): order.update(matrix[row].view(torch.uint8).numpy().tobytes())
+    meta={"source_files":json.dumps(inventory),"prefixes":json.dumps(prefixes),"consumer_layer":"1","ordered_guard_sha256":order.hexdigest()}
+    tensors={"consumer":torch.stack(captured),"base_guard_logits":plain,"producer_guard_logits":altered}
+    save_file(tensors,file,metadata=meta)
+    for name,indices in [("short", [0,1]),("duplicate", [0]*len(plain)),("reversed", range(len(plain)-1,-1,-1))]:
+        save_file({**tensors,"base_guard_logits":plain[list(indices)],"producer_guard_logits":altered[list(indices)]},root/(name+".safetensors"),metadata=meta)
     witness={"frame":json.loads((root/"frame.json").read_text()),"producer_slot_lo":32,"probe_count":32,
         "amplitude":1e-5,"consumer_prefixes":prefixes,"source_files":inventory,"capture_file":file.name,
         "capture_sha256":hashlib.sha256(file.read_bytes()).hexdigest()}

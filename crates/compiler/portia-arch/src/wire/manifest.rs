@@ -520,6 +520,10 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         for spec in &self.pin_intents {
             if inferred_d.is_none(){inferred_d=spec.physical_width();}
             spec.validate(inferred_d.unwrap_or_default())?;
+            if let super::RailInitPolicy::FittedSemantic(fit)= &spec.rail_init {
+                let receipt=self.compilation.as_ref().ok_or_else(|| V2CompilerError::WireIntegrity("semantic clipboard requires a signed fitter transaction".into()))?;
+                fit.validate_receipt(receipt)?;
+            }
         }
         let mut seen_vocab_ids = BTreeSet::new();
         for vp in &self.vocab_patches {
