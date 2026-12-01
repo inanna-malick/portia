@@ -217,6 +217,7 @@ where
         (0..allocation.coalesced_groups.len()).collect(),
         empty,
         receipt.as_ref(),
+        StageResident::Stock,
     )?;
     let mut driver = NativeStageDriver {
         callback: &mut capture_stage,

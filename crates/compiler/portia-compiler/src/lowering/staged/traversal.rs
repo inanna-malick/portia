@@ -102,9 +102,9 @@ impl<'a> StageTraversal<'a> {
                 checkpoint_compatibility: Some(layout.checkpoint.compatibility.clone()),
                 ..Default::default()
             },
-            None,
+            layout.placement_profile.as_ref(),
+            StageResident::Installed(Box::new(resident)),
         )?;
-        session.resident = StageResident::Installed(Box::new(resident));
         session.batches = super::online::relational::atomic_stage_batches(
             layout,
             &session.stages,
@@ -119,6 +119,7 @@ impl<'a> StageTraversal<'a> {
         retained: BTreeSet<usize>,
         mut initial: WireCartridgeManifestJson,
         placement: Option<&'a PlacementProfileReceipt>,
+        resident: StageResident,
     ) -> Result<Self, V2CompilerError> {
         if retained.is_empty()
             || retained
@@ -132,7 +133,7 @@ impl<'a> StageTraversal<'a> {
         let stages = circuit.capture_plan_for_groups(Some(&retained))?.stages;
         let batches = stages.iter().map(|s| vec![s.stage_index]).collect();
         Ok(Self {
-            resident: StageResident::Stock,
+            resident,
             allocation,
             original,
             stages,

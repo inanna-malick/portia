@@ -553,6 +553,7 @@ pub struct OnlineLayout {
     pub circuit: crate::ir::Circuit,
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
+    pub placement_profile: Option<crate::ir::PlacementProfileReceipt>,
     pub bank_routing: Option<BankRoutingPlan>,
     pub program: crate::cartridge_compile::gpu_fit::FitProgram,
     pub checkpoint: FitCheckpoint,
@@ -585,8 +586,8 @@ impl OnlineLayout {
             .ok_or_else(|| bad("physical forward requires the declared circuit"))?;
         let (circuit, profile) = authored.physical_for_compile(placement, capacity, None)?;
         let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, capacity)?;
-        if let Some(p) = profile {
-            crate::ir::placement::verify_selected_allocation(&p, &allocation)?;
+        if let Some(p) = &profile {
+            crate::ir::placement::verify_selected_allocation(p, &allocation)?;
         }
         let checkpoint = FitCheckpoint {
             compatibility: topo.compatibility.clone(),
@@ -596,6 +597,7 @@ impl OnlineLayout {
             circuit: circuit.into_owned(),
             allocation,
             evidence: evidence.clone(),
+            placement_profile: profile,
             bank_routing: plan.bank_routing.clone(),
             program: plan
                 .fitting
