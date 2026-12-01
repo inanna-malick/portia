@@ -260,6 +260,10 @@ impl ScenarioBranchNode {
                 | (Exercise::RecoverWrite | Exercise::Revise, NodeOracleSpec::CommitWrite { .. })
                 | (Exercise::RecoverRead | Exercise::RelatedCount | Exercise::FollowupLabel | Exercise::ChooseRecord, NodeOracleSpec::ReadQuery { .. }) => true,
                 (Exercise::StatementRecipient, NodeOracleSpec::ReadQuery { .. }) => matches!(world.causal_state().projection, super::DbProjectionOp::WorkspaceDirectory { .. }),
+                (Exercise::AccessRename { access }, NodeOracleSpec::CommitWrite { .. }) =>
+                    access == self.session.access_mode && !self.is_read_only(),
+                (Exercise::AccessRename { access }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) =>
+                    access == self.session.access_mode && self.is_read_only(),
                 (Exercise::ReadOnly, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }) => self.is_read_only(),
                 _ => false,
             }, "node {id} training exercise and physical oracle disagree");

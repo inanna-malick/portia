@@ -10,6 +10,7 @@ pub(super) struct BoundSlot<'a> {
     pub archive: &'a StageEvidenceArchive,
     pub staged: &'a StagedFitRows,
     pub rows: &'a [EvidenceRow],
+    pub history_indices: Option<&'a [usize]>,
 }
 
 impl BoundSlot<'_> {
@@ -59,7 +60,8 @@ impl BoundSlot<'_> {
             );
             let mut matched = captures.iter().filter(|(id, (value, _))| {
                 let h = &self.archive.histories[**id];
-                h.fold == e.fold
+                self.history_indices.is_none_or(|ids| ids.get(i)==Some(*id))
+                    && h.fold == e.fold
                     && h.pack == e.pack
                     && h.world_id == e.world_id
                     && h.role == e.role

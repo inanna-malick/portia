@@ -134,6 +134,9 @@ impl FitReceiver {
 /// Domain authoring metadata belongs to the serialized lowered circuit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitProgram {
+    /// Require every scoped leaf in the resolved allocation and every declared numerical kernel.
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub require_all_leaves: bool,
     /// Predeclared semantic duties remain visible even when a capture finds no target direction.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub required_stages: BTreeSet<String>,
@@ -143,6 +146,17 @@ pub struct FitProgram {
     pub kernels: Vec<PlannedKernel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar_only: Option<super::NativeGrammarProgram>,
+}
+
+impl FitProgram {
+    pub fn required_inventory(&self, allocation: &crate::ir::regalloc::RegisterAllocationPlan) -> BTreeSet<String> {
+        let mut duties=self.required_stages.clone();
+        if self.require_all_leaves {
+            duties.extend(allocation.allocated_wires.iter().map(|wire|wire.label.clone()));
+            duties.extend(self.kernels.iter().map(|kernel|kernel.key.clone()));
+        }
+        duties
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -200,6 +214,24 @@ pub struct RelationalCursors {
     pub background: usize,
 }
 
+/// A two-arm semantic measurement on one registered world and fold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticTwin {
+    pub source: String,
+    pub cursors: [usize; 2],
+}
+
+/// Per-slot control arms and independently registered diode supervision. Native
+/// port rows use the slot's ternary event. Each sensor has its own binary target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticControlHistories {
+    pub pairs: Vec<SemanticTwin>,
+    pub ports: BTreeMap<String, BTreeSet<usize>>,
+    pub sensors: BTreeMap<String, Vec<[usize; 2]>>,
+}
+
 /// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,11 +242,31 @@ pub struct PhysicalFitHistories {
     pub native_cursors: BTreeMap<String, Vec<usize>>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub relational: BTreeMap<String, Vec<RelationalCursors>>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub semantic_twins: BTreeMap<String, SemanticControlHistories>,
     /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
     pub tapes: Vec<crate::lowering::CaptureHistory>,
     pub rows: BTreeMap<String,Vec<Option<usize>>>,
+}
+
+impl FitEvidence {
+    /// Seal source lineage, row roles, operand file and per-scope rails before making the SQL capture visible.
+    pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        if self.physical_histories.semantic_twins.is_empty() { return Ok(None); }
+        let mut hash=Sha256::new();
+        hash.update(b"portia-semantic-twin-source-v1");
+        serde_json::to_writer(&mut hash,&(&self.physical_histories,&self.stages,&self.receiver_rails,&self.operands))?;
+        Ok(Some(hash.finalize().iter().copied().map(f64::from).collect()))
+    }
+    pub fn verify_semantic_binding(&self, observed:Option<&[Vec<f64>]>) -> anyhow::Result<()> {
+        let binding=self.semantic_binding()?;
+        anyhow::ensure!(binding.as_ref().map(std::slice::from_ref)==observed,
+            "semantic twins, cursor roles, rail or source operand digest differ from the measured activation sidecar");
+        Ok(())
+    }
 }
 
 impl PhysicalFitHistories {
@@ -228,7 +280,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();
@@ -409,6 +461,7 @@ pub struct PreparedFit {
     pub(super) active_groups: Option<BTreeSet<usize>>,
     pub(super) receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
+    pub(super) semantic_history_indices: BTreeMap<String, Vec<usize>>,
     pub native_groups:BTreeSet<usize>,
     pub(crate) partial:bool,
     pub circuit: crate::ir::Circuit,

@@ -83,7 +83,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn attach(
         let (_, raw) = read(base, &binding.request)?;
         let request: serde_json::Value = serde_json::from_slice(&raw)?;
         ensure!(request["schema_version"]=="portia-rail-capture-v1" && w.request_sha256==binding.request.sha256 &&
-            request["producer"]==serde_json::to_value(&substrate)? && request["consumer_prefixes"]==serde_json::to_value(&w.consumer_prefixes)? &&
+            request["producer"]==serde_json::to_value(&substrate)? && request["baseline"]==serde_json::to_value(&w.baseline)? && request["consumer_prefixes"]==serde_json::to_value(&w.consumer_prefixes)? &&
             request["frame"]==serde_json::to_value(&w.frame)? && request["producer_slot_lo"].as_u64()==Some(w.producer_slot_lo as u64) &&
             request["probe_count"].as_u64()==Some(w.probe_count as u64) && request["amplitude"].as_f64().is_some_and(|v|v as f32==w.amplitude),
             "rail request, checkpoint, frame or consumer prefixes differ from the signed observation");

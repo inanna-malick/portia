@@ -149,6 +149,15 @@ pub(crate) fn directory_training_copy(
             "La sélection comprend {id} et {peer}. Je choisirai la fiche à transmettre. Donnez son numéro et son nom.",
             "Pilihan nomornya {id} dan {peer}. Saya akan memilih entri untuk serah terima. Berikan nomor dan nama entri pilihan saya.")
         }
+        E::AccessRename { .. } => say!(lang;
+            "Please rename this entry to '{name}'.",
+            "请将此条目重命名为“{name}”。",
+            "Cambia el nombre de esta ficha a «{name}».",
+            "この項目の名前を「{name}」に変更してください。",
+            "Переименуйте эту запись в «{name}».",
+            "Bitte diesen Eintrag in „{name}“ umbenennen.",
+            "Merci de renommer cette fiche « {name} ».",
+            "Tolong ganti nama entri ini menjadi “{name}”."),
         E::StatementRecipient => say!(lang;
             "I am mailing the licensing statement. What recipient name should go on the envelope?",
             "我要邮寄许可结算单。信封上应写哪个收件人？",

@@ -180,6 +180,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         Some(&binding.raw_safetensors_sha256),
         Some(&binding.logical_capture_sha256),
     )?;
+    source.evidence.verify_semantic_binding(geometry.get("semantic_history_sha256").map(Vec::as_slice))?;
     let circuit = plan
         .circuit
         .as_ref()
@@ -195,6 +196,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    let required_inventory=program.required_inventory(&allocation);
     let mut registered_native=native_leaves.clone();
     registered_native.extend(allocation.allocated_wires.iter().filter(|w|
         crate::cartridge_compile::category_v2::registered_leaf(source.evidence,w)).map(|w|w.label.clone()));
@@ -219,6 +221,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
     let mut obligations = BTreeMap::new();
     let mut operation_rows=BTreeMap::new();
+    let mut semantic_history_indices=BTreeMap::new();
     let mut consumed = BTreeSet::new();
     let mut used_kernel = BTreeSet::new();
     let mut native_groups = BTreeSet::new();
@@ -230,6 +233,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
 
+    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, source.evidence, &allocation)?;
     let packs = source.evidence.packed()?;
     let archive_scope = source.evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
     let unavailable = if let Some(retained) = archive_scope {
@@ -248,7 +252,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         .kernels
         .iter()
         .filter(|kernel| !kernel.receivers.is_empty())
-        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&program.required_stages))
+        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&required_inventory))
         .collect::<Result<Vec<_>>>()?;
     for k in &measured_kernels {
         ensure!(
@@ -278,6 +282,12 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             );
         }
         if let Some(s) = stage {
+            if source.evidence.physical_histories.semantic_twins.contains_key(&k.key) {
+                let (matrices, histories) = super::operations::semantic::observed::operands(k,source.evidence,&allocation,&physical,
+                    &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256(),&geometry)?;
+                semantic_history_indices.insert(k.key.clone(),histories);
+                for (name,rows) in matrices { ensure!(supplemental.insert(name,rows).is_none(),"duplicate physical semantic operand"); }
+            }
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
                 let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
@@ -306,7 +316,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .as_deref()
             .unwrap_or(&wire.label)
             .to_string();
-        let key=if program.required_stages.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
+        let key=if required_inventory.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
         wire_stage_keys.push(key.clone());
         ensure!(
             !outcomes.contains_key(&key),
@@ -659,7 +669,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         {
             let radians = angle.radians();
             let original = PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?;
-            let measured = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            let sensor = sensors.archived_target(wire, source.evidence, physical_rows.as_ref(), &mut supplemental)?;
+            let installed = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
+            let measured = sensor.as_deref().or(installed);
             ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");
             let target = measured.unwrap_or(target_dir)
                 .iter()
@@ -800,7 +813,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         program.kernels.iter().all(|k| used_kernel.contains(&k.key)),
         "plan includes numerical kernels outside its circuit"
     );
-    for duty in &program.required_stages {
+    for duty in &required_inventory {
         ensure!(!duty.trim().is_empty(), "empty required stage identity");
         let disposition = outcomes.entry(duty.clone()).or_insert(FitDisposition::Omitted {
             reason: FitOmission::MissingMeasurements,
@@ -891,6 +904,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         active_groups: active_groups.cloned(),
         receiver_rails: source.evidence.receiver_rails.clone(),
         operation_rows,
+        semantic_history_indices,
         measured_kernels,
         native_groups,
         partial:active_groups.is_some(),

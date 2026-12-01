@@ -89,6 +89,7 @@ pub(super) fn record_native_origins(
     decisions: &super::super::evidence::DecisionEvidence,
     worlds: &BTreeMap<u32, (String, String)>,
     row_worlds: &[u32],
+    twins: &super::super::evidence::VerifiedPairs,
 ) -> Result<()> {
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, RelationalCursors};
     use portia_compiler::lowering::CaptureHistory;
@@ -104,6 +105,7 @@ pub(super) fn record_native_origins(
         known.insert(digest(h)?, i);
     }
     let duties = plan.native_measurement_duties();
+    let mut events = super::semantic::DecisionEvents::new();
     let close = plan.stance.as_ref().and_then(|s| s.thinking_close);
     let operations = plan
         .lowered()
@@ -168,6 +170,9 @@ pub(super) fn record_native_origins(
             }
             let i = intern(e.role, e.spans)?;
             for d in labels {
+                if matches!(&d.duty,Some(SqlMeasurementDuty::Clipboard{..}|SqlMeasurementDuty::AssistantPayloadClose)) {
+                    events.entry(decision.router_row).or_default().entry(d.scoped.clone()).or_default().push(i);
+                }
                 let ids = physical.native_cursors.entry(d.scoped.clone()).or_default();
                 if !ids.contains(&i) {
                     ids.push(i)
@@ -201,7 +206,7 @@ pub(super) fn record_native_origins(
             }
         }
     }
-    Ok(())
+    super::semantic::register(plan,physical,twins,&events)
 }
 
 pub(in crate::nursery_cmd::oracle_capture) fn bind(
@@ -265,6 +270,9 @@ pub(in crate::nursery_cmd::oracle_capture) fn bind(
         evidence.physical_histories.rows.insert(leaf.clone(),origins);
     }
     let mut tensors = BTreeMap::new();
+    for (name, ids) in super::semantic::register_fit_rows(evidence,program)? {
+        tensors.insert(name,Tensor::integers(ids));
+    }
     let protected:Vec<_>=["geometry.vocab_top_k_eigvecs","geometry.protected_sql_embeddings"].iter()
         .filter_map(|k|geometry.get(*k)).flatten().collect();
     for operation in &program.kernels {

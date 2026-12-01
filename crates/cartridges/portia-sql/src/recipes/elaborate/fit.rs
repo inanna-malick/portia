@@ -27,6 +27,7 @@ fn operation(
 
 pub(in crate::recipes) fn sql_fit_program(
     recipe: &SqlRecipe,
+    require_all_leaves: bool,
 ) -> Result<FitProgram, V2CompilerError> {
     let mut kernels = Vec::new();
     if let Some(source) = recipe.aux_layer {
@@ -125,7 +126,12 @@ pub(in crate::recipes) fn sql_fit_program(
         }
     }
     let authored = recipe.native_measurement_duties();
-    for kernel in &mut kernels {
+    for (index,kernel) in kernels.iter_mut().enumerate() {
+        if require_all_leaves {
+            // The kernel declaration already binds its scoped receiver and port names.
+            // Tensor keys address independent arrays within this one content-bound program.
+            for (port,address) in &mut kernel.inputs { *address=format!("fit.{index}.{port}"); }
+        }
         for receiver in &mut kernel.receivers {
             let name = match receiver {
                 FitReceiver::Transport { leaf, .. } | FitReceiver::Key { leaf, .. }
@@ -138,11 +144,12 @@ pub(in crate::recipes) fn sql_fit_program(
             name.clone_from(&leaf.scoped);
         }
     }
-    let required_stages = recipe.circuit.capture_plan()?.candidates.into_iter()
+    let required_stages = if require_all_leaves { Default::default() } else {recipe.circuit.capture_plan()?.candidates.into_iter()
         .map(|candidate| candidate.rule)
         .chain(kernels.iter().map(|kernel| kernel.key.clone()))
-        .collect();
+        .collect()};
     Ok(FitProgram {
+        require_all_leaves,
         required_stages,
         required_packs: ["original", "logbook", "journal", "docket"]
             .map(str::to_owned)

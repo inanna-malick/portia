@@ -220,6 +220,13 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
         raw.get("circuit").is_none(),
         "derived SQL circuit must be omitted from JSON wire"
     );
+    assert_eq!(raw["fitting"]["require_all_leaves"], true);
+    assert!(raw["fitting"].get("required_stages").is_none());
+    let mut enumerated=raw.clone();
+    enumerated["fitting"]=serde_json::to_value(elaborate::sql_fit_program(&plan,false).unwrap()).unwrap();
+    assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(enumerated.clone()).is_ok());
+    enumerated["fitting"]["required_stages"].as_array_mut().unwrap().pop();
+    assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(enumerated).is_err());
     let disp_obj = raw["domain_spec"]["gqa_habit_unblend"]["rules_by_disposition"]
         .as_object()
         .expect("rules_by_disposition object");
