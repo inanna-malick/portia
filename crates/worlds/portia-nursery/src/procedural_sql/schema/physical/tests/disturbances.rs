@@ -186,16 +186,11 @@ fn check_modified_reference_grammar(projection: DbProjectionOp, nodes: &[usize])
     for &node in nodes {
         replay_lineage_checking_target_steps(&tree, node, |driver, _, step| {
             if step.mode == Mode::Read {
-                let original = driver.read_grammar_tier();
-                for model in ["2b-base", "4b-base"] {
-                    driver.configure_for_model(model);
-                    let grammar = driver.payload_grammar_spec(step.mode)?;
-                    driver.set_read_grammar_tier(original);
-                    let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else { anyhow::bail!("missing read grammar") };
-                    let grammar = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
-                    let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
-                    ensure!(verdict.is_accepted(), "{model}: {verdict:?}: {}", step.payload);
-                }
+                let grammar = driver.payload_grammar_spec(step.mode)?;
+                let GrammarCartridgeSpec::LarkGrammar(lark) = grammar else { anyhow::bail!("missing read grammar") };
+                let grammar = GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark))?;
+                let verdict = grammar.verify_string_greedy(&format!("{}\n</sql>", step.payload))?;
+                ensure!(verdict.is_accepted(), "{verdict:?}: {}", step.payload);
                 reads += 1;
             }
             Ok(())

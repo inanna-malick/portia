@@ -289,9 +289,6 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path)?;
-    if worker.is_some() {
-        driver.configure_for_model(&cfg.model);
-    }
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
     if let Some(ledger) = inherited.write_ledger {
         driver.restore_write_ledger((*ledger).clone())?;

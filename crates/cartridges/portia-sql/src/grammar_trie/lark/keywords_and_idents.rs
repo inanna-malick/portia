@@ -350,7 +350,6 @@ pub(super) fn compile_non_reserved_identifier_terminal(_dialect: SqlDialectKind)
         concat!(
             "IDENTIFIER\t\t: /(?-u:[a-zA-Z_][a-zA-Z0-9_]*)/ & ~/{kw_excl}/ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*)/\n",
             "QUOTED_IDENT: /\"(?:[^\"\\r\\n]|\"\")+\"/\n",
-            "QUALIFIER_DOT: (/(?-u:[a-zA-Z_][a-zA-Z0-9_]*\\.)/ & ~/{kw_excl}\\./ & ~/(?-u:(?:{glue})[a-zA-Z0-9_]*\\.)/) | /\"(?:[^\"\\r\\n]|\"\")+\"\\./",
         ),
         kw_excl = kw_excl,
         glue = IDENT_UPPER_KW_GLUE,
@@ -481,7 +480,7 @@ fn specialize_portable_lark_for_schemas(
         dialect,
         executed_epoch_reads,
         required_unread_tables,
-        super::ReadGrammarTier::StrictContextFree,
+        super::ReadGrammarTier::AnalyticalWithCteAndAliases,
     )
 }
 

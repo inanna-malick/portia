@@ -96,7 +96,6 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                 "SELECT id FROM bogus_table;\n</sql>".to_string(),
                 format!("SELECT id FROM `{tbl_a}`;\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id == 1;\n</sql>"),
-                format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
                 format!("SELECT id FROM \"{tbl_a}\" WHERE id = ?1;\n</sql>"),
                 "VALUES (1);\n</sql>".to_string(),
                 format!("PRAGMA table_info(\"{tbl_a}\");\n</sql>"),
@@ -111,6 +110,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             }
             (
                 vec![
+                format!("SELECT IFNULL(\"view\", 'x') FROM \"{tbl_a}\";\n</sql>"),
                     format!(
                         "SELECT id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\" FROM \"{tbl_a}\" WHERE \"{other_kw}\" >= 1 AND \"view\" IS NOT NULL ORDER BY \"{kw}\" DESC LIMIT 5;\n</sql>"
                     ),
@@ -129,7 +129,6 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                 format!("UPDATE \"{tbl_a}\" SET \"{extra_kw}\" = X'ABCD' WHERE id = 1;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
                 format!("DELETE FROM \"{tbl_a}\" WHERE id = 1; SELECT id FROM {tbl_b};\n</sql>"),
-                format!("WITH c AS (SELECT id FROM {tbl_b}) DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
             ];
             if is_portable_sql_reserved_keyword(kw) {
                 inv.push(format!(
@@ -145,6 +144,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
                     format!(
                         "INSERT INTO \"{tbl_a}\" (id, \"{kw}\", \"{other_kw}\", \"{extra_kw}\", \"view\") VALUES (2, 'v', 7, 'k', 'vw');\n</sql>"
                     ),
+                    format!("WITH c AS (SELECT id FROM {tbl_b}) DELETE FROM {tbl_b} WHERE id = 2;\n</sql>"),
                     format!("DELETE FROM {tbl_b} WHERE id = 2 AND FALSE = FALSE;\n</sql>"),
                 ],
                 inv,

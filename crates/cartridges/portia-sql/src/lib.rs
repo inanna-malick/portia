@@ -26,7 +26,7 @@ pub use bound_sql::{
 };
 
 pub use grammar_trie::{
-    compile_epistemic_span_grammar, compile_epistemic_span_grammar_with_tier,
+    compile_epistemic_span_grammar,
     compile_portable_lark_grammar_for_schemas,
     compile_portable_lark_grammar_for_schemas_for_dialect, compile_sqlite_lark_grammar_for_schemas,
     inspect_all_table_schemas, inspect_table_schema, is_portable_sql_reserved_keyword,

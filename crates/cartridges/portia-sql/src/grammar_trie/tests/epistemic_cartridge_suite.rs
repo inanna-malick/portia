@@ -97,6 +97,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     assert!(past.probe_wire_sql().unwrap().contains("past the last of 5 matching tables"));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 40;", |_| unreachable!());
     assert_eq!(page.rows.len(), 5);
+    let describe = driver.execute_turn(Mode::Probe, "DESCRIBE log_44;", |_| unreachable!());
+    assert!(describe.probe_wire_sql().is_some());
     let read = driver.execute_turn(Mode::Read, "SELECT id FROM log_44;", |_| unreachable!());
     let wire = format_observation_wire_chunk(&read).unwrap();
     assert!(wire.contains("(0 rows)\n-- session_access: READ_ONLY (writes disabled)"));
@@ -497,7 +499,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
 
     assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("subquery_stmt"));
     assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("insert_num_val"));
-    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("%ignore /[ \\n]+/"));
+    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("%ignore /[ \\n]{1,4}/"));
 
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
@@ -546,7 +548,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
-    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\"?"));
+    assert!(write_lark.contains("start: ((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt) \";\"?"));
 
     let grammar = LegalModeSet::all();
     assert_eq!(grammar.legal_modes(), Mode::ALL.to_vec());
@@ -719,7 +721,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
-    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""));
+    assert!(write_lark.contains("start: ((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt) \";\\n</sql>\""));
     assert!(
         write_lark.contains("bgp_incidents") && !write_lark.contains("bgp_incidents_audit_log")
     );

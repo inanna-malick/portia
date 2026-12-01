@@ -12,7 +12,11 @@ pub(super) fn emit_scalar_args(
     allow_dialect_calls: bool,
 ) {
     let strict = typing.strict_pg_operands;
-    let text = typing.text_col_ref_rhs.is_some();
+    let text_leaf = if typing.text_col_ref_rhs.is_some() {
+        format!("STRING_LITERAL | {scope}text_col_ref")
+    } else {
+        "STRING_LITERAL".to_owned()
+    };
     for depth in 0..=1 {
         let arg = format!("{scope}arg{depth}_");
         let mut measures = vec![if strict {
@@ -43,17 +47,16 @@ pub(super) fn emit_scalar_args(
             let generic = if strict { "num" } else { "value" };
             let _ = writeln!(out, "{arg}num_call: NUM_FUNC1_OPEN {inner}num \")\" | ROUND_OPEN {inner}num ( \",\" {inner}num )? \")\" | CAST_OPEN {inner}value K_AS {cast} \")\" | COALESCE_OPEN {inner}{generic} ( \",\" {inner}{generic} )+ \")\" | NULLIF_OPEN {inner}{generic} \",\" {inner}{generic} \")\"");
             measures.push(format!("{arg}num_call"));
-            if text {
-                let _ = writeln!(out, "{arg}text_call: STR_FUNC1_OPEN {scope}text_col_ref \")\" | SUBSTR_OPEN {scope}text_col_ref \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {scope}text_col_ref \",\" ( STRING_LITERAL | {scope}text_col_ref ) \",\" ( STRING_LITERAL | {scope}text_col_ref ) \")\"");
-                measures.push(format!(
-                    "{arg}text_call | LENGTH_OPEN {scope}text_col_ref \")\""
-                ));
-                let _ = writeln!(out, "{arg}text: {scope}text_col_ref | {arg}text_call");
+            let _ = writeln!(out, "{arg}text_leaf: {text_leaf}\n{arg}text_call: STR_FUNC1_OPEN {arg}text_leaf \")\" | SUBSTR_OPEN {arg}text_leaf \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {arg}text_leaf \",\" {arg}text_leaf \",\" {arg}text_leaf \")\"");
+            measures.push(format!("{arg}text_call | LENGTH_OPEN {arg}text_leaf \")\""));
+            let _ = writeln!(out, "{arg}text: {arg}text_leaf | {arg}text_call | CAST_OPEN {inner}value K_AS text_cast_type \")\" | COALESCE_OPEN {arg}text_leaf ( \",\" {arg}text_leaf )+ \")\"");
+            if typing.sqlite_functions {
+                measures.push(format!("SQLITE_BINARY_OPEN {inner}value \",\" {inner}value \")\" | SQLITE_IIF_OPEN {inner}value \",\" {inner}value \",\" {inner}value \")\""));
             }
             if allow_dialect_calls {
                 let date_input = if strict { "date" } else { "value" };
-                let _ = write!(dates, " | temporal_prefix {inner}{date_input} \")\"");
-                measures.push(format!("temporal_prefix {inner}{date_input} \")\" | json_open {inner}{generic} \",\" json_key \")\""));
+                let _ = write!(dates, " | temporal_prefix {inner}{date_input} temporal_end");
+                measures.push(format!("temporal_prefix {inner}{date_input} temporal_end | json_open {inner}{generic} \",\" json_key \")\""));
             }
             dates.push_str(&format!(
                 " | CAST_OPEN {inner}value K_AS PG_TEMPORAL_CAST \")\""
@@ -82,7 +85,7 @@ pub(super) fn emit_scalar_args(
         }
         let nonliteral = values[1..].join(" | ");
         let _ = writeln!(out, "{arg}value: {arg}and ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP \"(\" ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ( \"-\" | \"+\" )? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
         if scope == "sc_" {
             let _ = writeln!(out, "{arg}projection: K_NOT? ( \"-\" | \"+\" )? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
             super::select_scoping::emit_window(

@@ -43,15 +43,6 @@ pub fn compile_epistemic_span_grammar(
     cart: &EpistemicSqlGrammarCartridge<'_>,
     mode: Mode,
 ) -> Result<GrammarCartridgeSpec> {
-    compile_epistemic_span_grammar_with_tier(cart, mode, ReadGrammarTier::StrictContextFree)
-}
-
-/// Compile the `llguidance` [`GrammarCartridgeSpec`] for `cart` under `mode` and `read_tier`.
-pub fn compile_epistemic_span_grammar_with_tier(
-    cart: &EpistemicSqlGrammarCartridge<'_>,
-    mode: Mode,
-    read_tier: ReadGrammarTier,
-) -> Result<GrammarCartridgeSpec> {
     match mode {
         Mode::Probe => {
             if !cart.probe_available() {
@@ -80,8 +71,8 @@ pub fn compile_epistemic_span_grammar_with_tier(
                         let def_suffix = term_def.map(|d| format!("\n{d}")).unwrap_or_default();
                         let max_extra = crate::bound_sql::MAX_DESCRIBE_TABLES - 1;
                         (
-                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]+/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
-                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]*(DESCRIBE|describe)[ \\t\\r\\n]+/\nprobe_tbl: {table_rhs}{def_suffix}"),
+                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{{1,4}}/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
+                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]{{0,4}}(DESCRIBE|describe)[ \\t\\r\\n]{{1,4}}/\nprobe_tbl: {table_rhs}{def_suffix}"),
                         )
                     }
                 };
@@ -160,11 +151,7 @@ pub fn compile_epistemic_span_grammar_with_tier(
                 epoch_reads,
                 required_unread.as_ref(),
                 cart.pending_write_targets,
-                if mode == Mode::Read {
-                    read_tier
-                } else {
-                    ReadGrammarTier::StrictContextFree
-                },
+                ReadGrammarTier::AnalyticalWithCteAndAliases,
             ))
         }
         Mode::Ask => {
