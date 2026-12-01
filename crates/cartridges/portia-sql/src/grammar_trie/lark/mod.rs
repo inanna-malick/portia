@@ -11,6 +11,7 @@ mod numeric_exprs;
 mod scalar_args;
 mod scoped_rules;
 mod select_scoping;
+pub(crate) use select_scoping::EpochReadScope;
 
 /// Branches of the SQL grammar. The catalog-only subset is audited in isolation; live SQL
 /// uses the complete grammar, including CTEs and table aliases.

@@ -876,8 +876,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     start_rule: &str,
     mode: Mode,
     dialect: SqlDialectKind,
-    executed_epoch_reads: &[String],
-    required_unread_tables: Option<&BTreeSet<TableName>>,
+    epoch_scope: &EpochReadScope,
     excluded_write_targets: &[TableName],
     tier: super::ReadGrammarTier,
 ) -> GrammarCartridgeSpec {
@@ -989,10 +988,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         &partition,
         dialect,
         emit_full_select,
-        EpochReadScope {
-            executed_reads: executed_epoch_reads,
-            required_unread_tables,
-        },
+        epoch_scope,
         tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
         has_catalog_columns,
         scoped_read,

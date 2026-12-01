@@ -9,6 +9,7 @@
 mod cartridge;
 mod catalog_bridge;
 mod lark;
+pub(crate) use lark::EpochReadScope;
 
 #[cfg(test)]
 mod tests;

@@ -24,7 +24,8 @@ use super::keywords_and_idents::compile_schema_ident_terminal;
 use super::numeric_exprs::{column_homonym_key, SelectExprColumnPartition};
 
 use epoch_anti_replay::CompiledReadRelationSpec;
-pub(super) use epoch_anti_replay::{EpochReadScope, QualifiedColumnRules};
+pub(crate) use epoch_anti_replay::EpochReadScope;
+pub(super) use epoch_anti_replay::QualifiedColumnRules;
 pub(super) use expr_family::{
     emit_agg_expr_rules, emit_expr_family, emit_scoped_expr_family, emit_window,
 };
@@ -387,7 +388,7 @@ pub(super) fn emit_select_scoping_rules(
     partition: &SelectExprColumnPartition,
     dialect: SqlDialectKind,
     emit_full_select_scoping: bool,
-    epoch_scope: EpochReadScope<'_>,
+    epoch_scope: &EpochReadScope,
     analytical: bool,
     has_catalog_columns: bool,
     scoped_read: bool,

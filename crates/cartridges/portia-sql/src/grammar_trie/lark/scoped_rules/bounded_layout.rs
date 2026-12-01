@@ -71,7 +71,7 @@ impl<'a> Lexemes<'a> {
     }
 }
 
-pub(super) fn literal_end(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn literal_end(bytes: &[u8], start: usize) -> usize {
     let delimiter = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() {

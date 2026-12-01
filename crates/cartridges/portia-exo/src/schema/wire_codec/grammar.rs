@@ -121,10 +121,10 @@ impl WireCodecAst {
                     description: "",
                     args_schema: args_schema.clone(),
                 })?
-                .to_grammar_cartridge_spec())
+                .into_grammar_cartridge_spec())
             }
             Self::FluentChain(_) => {
-                return Ok(compile_fold_fluent_lark().to_grammar_cartridge_spec())
+                return Ok(compile_fold_fluent_lark().into_grammar_cartridge_spec())
             }
             Self::FileSpanLocus(spec) => {
                 let range = if spec.allow_line_range {

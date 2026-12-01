@@ -5,6 +5,71 @@ use super::declaration;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
+/// Collect equal, parameter-free physical rules after the projection and EBNF
+/// lowering. Replacing equal children can expose equal parents in the next
+/// pass. A different column choice, guard or caller parameter stays distinct.
+pub(super) fn share_identical_physical_rules(mut grammar: String) -> String {
+    if !grammar.contains("\npn_") {
+        return grammar;
+    }
+    loop {
+        let mut first_body = HashMap::new();
+        let mut aliases = HashMap::new();
+        let mut lines = grammar.lines().peekable();
+        while let Some(line) = lines.next() {
+            if !line.starts_with("pn_")
+                || lines.peek().is_some_and(|s| s.trim_start().starts_with('|'))
+            {
+                continue;
+            }
+            let Some((name, rhs)) = declaration(line) else {
+                continue;
+            };
+            if rhs.contains("::") || rhs.contains(['%', '"', '/']) {
+                continue;
+            }
+            let first = *first_body.entry(rhs.trim()).or_insert(name);
+            if first != name {
+                aliases.insert(name, first);
+            }
+        }
+        if aliases.is_empty() {
+            return grammar;
+        }
+        let mut out = String::with_capacity(grammar.len());
+        for line in grammar.lines() {
+            if !line.contains("pn_") || line.starts_with(|c: char| c.is_ascii_uppercase()) {
+                let _ = writeln!(out, "{line}");
+                continue;
+            }
+            let header = line.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+            let body = if let Some((head, rhs)) = line.split_once(':').filter(|_| header) {
+                if aliases.contains_key(head.trim_end()) {
+                    continue;
+                }
+                out.push_str(head);
+                out.push(':');
+                rhs
+            } else {
+                line
+            };
+            let mut consumed = 0;
+            super::atoms(body, |word, is_atom| {
+                let renamed = if is_atom && word.starts_with("pn_") {
+                    aliases.get(word).copied().unwrap_or(word)
+                } else {
+                    word
+                };
+                out.push_str(renamed);
+                consumed += word.len();
+            });
+            out.push_str(&body[consumed..]); // Preserve a trailing comment verbatim.
+            out.push('\n');
+        }
+        grammar = out;
+    }
+}
+
 /// Each arm consumes exactly one lexeme and has the same continuation.
 fn lexical_choice<'a>(
     rhs: &str,
