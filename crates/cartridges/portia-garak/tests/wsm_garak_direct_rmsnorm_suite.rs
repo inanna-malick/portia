@@ -11,7 +11,7 @@ use portia_garak::{
     resolve_garak_readout_payload, resolve_garak_readouts, GarakCalibratedAngles,
     GarakCompileInputSpec, GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec, GarakGqaLayerSpec,
     GarakOrganRecipe, GarakReadoutSpec, GarakRecipeCompileSpec, GarakSolverError, GarakStagePlan,
-    GarakTraceReadoutSpec, PointerStageInput, StageInput, GARAK_CONTRAST_TOKEN_IDS,
+    GarakTraceReadoutSpec, PointerStageInput, StageInput,
 };
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
@@ -21,6 +21,13 @@ use std::path::Path;
 use tempfile::TempDir;
 
 mod common;
+fn contrast_binding() -> portia_garak::GarakContrastBinding {
+    let mut binding = common::contrast_binding();
+    binding.checkpoint = portia_core::CheckpointCompatibilityKey::new(
+        "Qwen/Qwen3-0.6B-Base", &"a".repeat(64), &"b".repeat(64), portia_core::ComputeDtype::Bfloat16, None
+    ).unwrap();
+    binding
+}
 use common::{build_mmap_audit_splits, build_rich_organ_splits};
 
 fn with_opt_convention(mut obj: Value, conv: Option<&str>) -> Value {
@@ -50,6 +57,7 @@ fn build_compact_readout_json(
     with_opt_convention(
         json!({
             "kind": "compact_head_anti_echo",
+            "contrast_binding": contrast_binding(),
             "w_u_rows": w_u_rows,
             "final_norm_weight": final_norm_weight,
             "post_attn_norm_weight": post_attn_norm_weight,
@@ -76,6 +84,7 @@ fn build_full_ds_readout_json(
     with_opt_convention(
         json!({
             "kind": "full_downstream_mlp",
+            "contrast_binding": contrast_binding(),
             "w_u_rows": w_u_rows,
             "final_norm_weight": final_norm_weight,
             "post_attn_norm_weight": post_attn_norm_weight,
@@ -99,6 +108,7 @@ fn build_trace_readout_json(
 ) -> Value {
     with_opt_convention(
         json!({
+            "contrast_binding": contrast_binding(),
             "token_weights": token_weights,
             "w_u_rows": w_u_rows,
             "final_norm_weight": final_norm_weight,
@@ -195,7 +205,7 @@ fn build_deltanet_spec(
 
 fn sample_contrast_w_u_rows(d: usize) -> BTreeMap<String, Vec<f64>> {
     let mut out = BTreeMap::new();
-    for (idx, &tid) in GARAK_CONTRAST_TOKEN_IDS.iter().enumerate() {
+    for (idx, &tid) in contrast_binding().token_ids.iter().enumerate() {
         let mut row = vec![0.0; d];
         row[idx % d] = 1.25;
         row[(idx * 3 + 5) % d] = -0.55;
@@ -520,7 +530,7 @@ fn zero_and_minus_one_norm_weights_discriminate_direct_vs_offset_conventions() {
     let mut w_minus_one = vec![0.5; d];
     w_minus_one[0] = -1.0;
     let mut only_2665 = BTreeMap::new();
-    for &tid in &GARAK_CONTRAST_TOKEN_IDS {
+    for &tid in &contrast_binding().token_ids {
         let mut r = vec![0.0; d];
         if tid == 2665 {
             r[0] = 2.0;
@@ -567,7 +577,7 @@ fn zero_and_minus_one_norm_weights_discriminate_direct_vs_offset_conventions() {
 fn full_downstream_mlp_top_k_selection_and_oracle_match_direct_weight_convention() {
     let d = 16;
     let mut w_u_rows = BTreeMap::new();
-    for &tid in &GARAK_CONTRAST_TOKEN_IDS {
+    for &tid in &contrast_binding().token_ids {
         w_u_rows.insert(tid.to_string(), vec![0.0; d]);
     }
     // `no` suppressor score in `FullDownstreamMlp` uses `dir = r9175 + r332 - 2 * r2665`:
@@ -666,7 +676,7 @@ proptest! {
         let w_post_off = shift_to_offset_raw(&s_post);
 
         let mut w_u_rows = BTreeMap::new();
-        for (idx, &tid) in GARAK_CONTRAST_TOKEN_IDS.iter().enumerate() {
+        for (idx, &tid) in contrast_binding().token_ids.iter().enumerate() {
             let mut row = vec![0.0; d];
             for (c, cell) in row.iter_mut().enumerate() {
                 let h = ((seed as usize).wrapping_mul(31) + idx * 17 + c * 13) % 29;
@@ -815,7 +825,7 @@ fn concolic_v2_lowering_full_ds_and_gqa_honor_direct_weight() {
 
     let (wg, wu, wd) = build_2coord_ds_weights(d, 24);
     let mut w_u_rows = BTreeMap::new();
-    for &tid in &GARAK_CONTRAST_TOKEN_IDS {
+    for &tid in &contrast_binding().token_ids {
         w_u_rows.insert(tid.to_string(), vec![0.0; d]);
     }
     w_u_rows.get_mut("2665").unwrap()[22] = 0.8;
@@ -947,6 +957,7 @@ fn inline_organ_recipes_ds_gqa_and_deltanet_honor_direct_weight() {
                     candidate_index: None,
                     active_families: None,
                 },
+                capture_checkpoint: None,
                 checkpoint_dir: None,
                 w_u_top_rows: vec![wu1, wu2],
                 downstream_mlp: Some(build_ds_mlp_spec(5, d_w, &wg, &wu, &wd, Some(conv)).unwrap()),
@@ -1138,6 +1149,7 @@ fn qwen3_safetensors_checkpoint_dir_compiles_organ_recipes_with_direct_rmsnorm_g
                 candidate_index: None,
                 active_families: None,
             },
+            capture_checkpoint: None,
             checkpoint_dir: Some(ckpt.to_path_buf()),
             w_u_top_rows: Vec::new(),
             downstream_mlp: None,

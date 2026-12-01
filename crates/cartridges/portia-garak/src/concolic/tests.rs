@@ -261,7 +261,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
     };
     use crate::readout::resolve_garak_readout_payload;
     use crate::specs::{
-        GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec, GARAK_CONTRAST_TOKEN_IDS,
+        GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec,
     };
     use crate::GarakTraceReadoutSpec;
     use portia_compiler::wire::WireCartridgeManifestJson;
@@ -269,7 +269,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
 
     let d = 16usize;
     let mut w_u_rows = std::collections::BTreeMap::new();
-    for (idx, &tid) in GARAK_CONTRAST_TOKEN_IDS.iter().enumerate() {
+    for (idx, &tid) in contrast_binding().token_ids.iter().enumerate() {
         let mut row = vec![0.0; d];
         row[idx % d] = 1.5;
         if tid == 2665 || tid == 50821 {
@@ -280,6 +280,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
 
     // `w = [-1.0; d]` zeroes `1 + w` under `OnePlusOffset` (degenerate), while `DirectWeight` (`s = -1.0`) succeeds:
     let neg_one_compact = GarakReadoutSpec::CompactHeadAntiEcho {
+            contrast_binding: contrast_binding(),
         w_u_rows: w_u_rows.clone(),
         final_norm_weight: vec![-1.0; d],
         post_attn_norm_weight: vec![0.5; d],
@@ -293,6 +294,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
 
     let direct_compact_json = serde_json::json!({
         "kind": "compact_head_anti_echo",
+            "contrast_binding": contrast_binding(),
         "w_u_rows": w_u_rows,
         "final_norm_weight": vec![-1.0; d],
         "post_attn_norm_weight": vec![0.5; d],
@@ -311,6 +313,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
         "kind": "with_trace",
         "base": { "kind": "precomputed", "v_no": [1.0, 0.0, 0.0, 0.0], "v_act": [0.0, 1.0, 0.0, 0.0] },
         "trace": {
+            "contrast_binding": contrast_binding(),
             "token_weights": { "2665": -0.5, "9175": -0.5, "760": 1.0 },
             "w_u_rows": {
                 "2665": [1.0, 0.0, 0.0, 0.0],
@@ -332,6 +335,7 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
             v_act: vec![0.0, 1.0, 0.0, 0.0],
         }),
         trace: Box::new(GarakTraceReadoutSpec {
+            contrast_binding: contrast_binding(),
             token_weights: std::collections::BTreeMap::from([
                 ("2665".into(), -0.5),
                 ("9175".into(), -0.5),
@@ -472,4 +476,13 @@ fn direct_weight_vs_one_plus_offset_rmsnorm_threads_readouts_specs_and_shipped_a
     let raw_manifest = std::fs::read_to_string(&artifact_path).unwrap();
     let manifest = WireCartridgeManifestJson::from_json_str(&raw_manifest).unwrap();
     manifest.verify_schema_integrity().unwrap();
+}
+
+pub fn contrast_binding() -> crate::GarakContrastBinding {
+    crate::GarakContrastBinding {
+        checkpoint: portia_core::CheckpointCompatibilityKey::new(
+            "Qwen/Qwen3.5-0.8B", &"a".repeat(64), &"b".repeat(64), portia_core::ComputeDtype::Bfloat16, None,
+        ).unwrap(),
+        token_ids: [2665, 9175, 332, 1206, 9764, 27775, 50821, 760, 8160],
+    }
 }

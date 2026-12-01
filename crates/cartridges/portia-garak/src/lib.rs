@@ -20,7 +20,7 @@ pub use readout::{
     apply_rmsnorm_weight, downstream_block_from_spec, downstream_block_from_spec_with_convention,
     resolve_garak_readout_payload, resolve_garak_readout_payload_with_convention,
     resolve_garak_readouts, resolve_garak_readouts_with_convention, GarakReadoutSpec,
-    GarakResolvedReadouts, GarakTraceReadoutSpec,
+    GarakContrastBinding, GarakResolvedReadouts, GarakTraceReadoutSpec,
 };
 pub use sham_c1::{
     build_matched_sham_c1_manifest, compile_and_audit_sham_c1_request, GarakShamC1Audit,
@@ -32,7 +32,7 @@ pub use specs::{
     GarakDeltaNetLayerSpec, GarakDiagnosticSplitRole, GarakDownstreamMlpSpec, GarakGqaLayerSpec,
     GarakOrganRecipe, GarakPartition, GarakRecipeCompileReceipt, GarakRecipeCompileSpec,
     GarakRoleSplit, GarakSlotDiagnosticCell, GarakSolverError, GarakStagePlan, PointerStageInput,
-    StageInput, DEFAULT_GARAK_MAX_BG_LEAKAGE, GARAK_CONTRAST_TOKEN_IDS, GARAK_LANG_LEAKAGE_CEILING,
+    StageInput, DEFAULT_GARAK_MAX_BG_LEAKAGE, GARAK_CONTRAST_SPELLINGS, GARAK_LANG_LEAKAGE_CEILING,
     GARAK_REFERENCE_PRE_MLP_NORM, GARAK_SLOT_NAMES,
 };
 

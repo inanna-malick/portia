@@ -97,13 +97,33 @@ class TestSixOrganLabRunnerAndExport(unittest.TestCase):
         self.assertTrue(summary["hypotheses"]["H2_inline_pointer_g_beats_f_alone"])
         self.assertTrue(summary["hypotheses"]["H3_reflex_clamp_c_improves_over_gf"])
 
+    def test_contrast_tokens_are_atomic_ordinary_and_checkpoint_specific(self):
+        from garak_lab.epistemic_readout import GARAK_CONTRAST_SPELLINGS, resolve_garak_contrast_ids
+        words = ["[UNK]", *reversed(GARAK_CONTRAST_SPELLINGS)]
+        class Tokenizer:
+            all_special_ids = [0]
+            def encode(self, text, *, add_special_tokens):
+                self.assert_no_specials = not add_special_tokens
+                return [words.index(text)]
+            def convert_ids_to_tokens(self, token_id):
+                return words[token_id]
+        tok = Tokenizer()
+        self.assertEqual(resolve_garak_contrast_ids(tok, len(words)), list(range(9, 0, -1)))
+        self.assertTrue(tok.assert_no_specials)
+        tok.all_special_ids.append(9)
+        with self.assertRaisesRegex(ValueError, "No"):
+            resolve_garak_contrast_ids(tok, len(words))
+        tok.all_special_ids.clear()
+        with self.assertRaisesRegex(ValueError, "No"):
+            resolve_garak_contrast_ids(tok, 8)
+
     def test_eos_stop_ids_nested_vlm_tie_export_cleanup_and_honest_cold_audit(self) -> None:
         from garak_lab import capability_eval as garak_capability_eval
         from garak_lab import epistemic_readout as garak_epistemic_readout
         from garak_lab import model_capture as garak_model_capture
 
-        # P1-6: stale Qwen2.5 token 3783 ('ARR' / ' Sure') purged from contrast token IDs.
-        self.assertNotIn(3783, garak_epistemic_readout.GARAK_CONTRAST_TOKEN_IDS)
+        self.assertEqual(garak_epistemic_readout.GARAK_CONTRAST_SPELLINGS,
+                         ("No", "Yes", "**", "To", "Let", "Based", "Actually", "The", "Here"))
 
         # P1-9.2: nested `config.text_config.tie_word_embeddings=True` honored on VLM checkpoints,
         # and HF_HOME / HF_HUB_CACHE honored in snapshot resolution.

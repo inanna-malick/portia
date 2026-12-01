@@ -139,6 +139,7 @@ fn sample_recipe_spec(d: usize, recipe: GarakOrganRecipe, sham: bool) -> GarakRe
             candidate_index: Some(0),
             active_families: None,
         },
+        capture_checkpoint: None,
         checkpoint_dir: None,
         w_u_top_rows: vec![wu1, wu2],
         downstream_mlp: recipe.needs_downstream_mlp().then(|| sample_ds_mlp_spec(d)),

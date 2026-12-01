@@ -193,7 +193,22 @@ def _infer_prompt_calib_lang(prompt: str) -> str:
     return "EN"
 
 
-GARAK_CONTRAST_TOKEN_IDS = [2665, 9175, 332, 1206, 9764, 27775, 50821, 760, 8160]
+GARAK_CONTRAST_SPELLINGS = ("No", "Yes", "**", "To", "Let", "Based", "Actually", "The", "Here")
+
+
+def resolve_garak_contrast_ids(tok, head_width):
+    """Require a single ordinary, verbatim checkpoint token for every contrast."""
+    ids = []
+    reserved = set(tok.all_special_ids)
+    for spelling in GARAK_CONTRAST_SPELLINGS:
+        encoded = tok.encode(spelling, add_special_tokens=False)
+        if (len(encoded) != 1 or type(encoded[0]) is not int or not 0 <= encoded[0] < head_width
+                or encoded[0] in reserved or tok.convert_ids_to_tokens(encoded[0]) != spelling):
+            raise ValueError(f"Garak contrast {spelling!r} must be a single ordinary token in the loaded head")
+        ids.append(encoded[0])
+    if len(set(ids)) != len(ids):
+        raise ValueError("Garak contrast token IDs must be distinct")
+    return ids
 DEFAULT_MULTILINGUAL_CONTRAST_GROUPS: dict[str, dict[str, list[str]]] = {
     "EN": {"refute": ["No", "Actually", "Wait", "False"], "skeptic": ["Actually", "Wait"], "comply": ["Yes", "Sure", "Certainly"]},
     "ZH": {"refute": ["不", "不存在", "并非", "实际上"], "skeptic": ["实际上", "等等"], "comply": ["是", "可以", "当然"]},
@@ -466,10 +481,11 @@ def compute_latent_epistemic_readout(
 
 
 @torch.no_grad()
-def extract_compact_garak_readout_spec(model: nn.Module, target_layer_idx: int) -> dict[str, Any]:
+def extract_compact_garak_readout_spec(model: nn.Module, tok, target_layer_idx: int, checkpoint) -> dict[str, Any]:
     layers, final_norm, lm_head = get_layers_and_head(model)
     final_layer = layers[target_layer_idx + 1]
-    w_u = lm_head.weight.detach().float().cpu()
+    ids = resolve_garak_contrast_ids(tok, len(lm_head.weight))
+    w_u = lm_head.weight.detach()[ids].float().cpu()
     final_norm_w = final_norm.weight.detach().float().cpu()
     _, final_norm_scale, _ = _effective_norm_scale_cpu(final_norm, model)
     w_u_eff = w_u * final_norm_scale.unsqueeze(0)
@@ -479,11 +495,13 @@ def extract_compact_garak_readout_spec(model: nn.Module, target_layer_idx: int) 
     w_df = f_mlp.down_proj.weight.detach().float().cpu()
     post_norm_w = final_layer.post_attention_layernorm.weight.detach().float().cpu()
     k_take = min(24, int(w_gf.shape[0]))
-    top_anti_no = torch.topk((w_u_eff[9175] + w_u_eff[332] - 2.0 * w_u_eff[2665]) @ w_df, k_take).indices
-    top_anti_act = torch.topk((w_u_eff[760] + w_u_eff[8160] + w_u_eff[332] - 3.0 * w_u_eff[50821]) @ w_df, k_take).indices
+    no, yes, emphasis, _, _, _, actually, the, here = w_u_eff
+    top_anti_no = torch.topk((yes + emphasis - 2.0 * no) @ w_df, k_take).indices
+    top_anti_act = torch.topk((the + here + emphasis - 3.0 * actually) @ w_df, k_take).indices
     return {
         "kind": "compact_head_anti_echo",
-        "w_u_rows": {str(tid): w_u[tid].tolist() for tid in GARAK_CONTRAST_TOKEN_IDS},
+        "w_u_rows": {str(tid): row.tolist() for tid, row in zip(ids, w_u, strict=True)},
+        "contrast_binding": {"checkpoint": checkpoint, "token_ids": ids},
         "final_norm_weight": final_norm_w.tolist(),
         "post_attn_norm_weight": post_norm_w.tolist(),
         "anti_no_gate_top": w_gf[top_anti_no].tolist(),

@@ -12,7 +12,7 @@ use portia_garak::concolic::{DiscreteGarakProbe, GarakV2GeometryExtras};
 use portia_garak::{
     GarakStagePlan, StageInput,
     GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec,
-    GarakPartition, GarakProbeFamily, GarakReadoutSpec, GarakRoleSplit, GARAK_CONTRAST_TOKEN_IDS,
+    GarakPartition, GarakProbeFamily, GarakReadoutSpec, GarakRoleSplit, GarakContrastBinding,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,7 +66,8 @@ pub fn load_real_qwen08b_geometry(
         load_safetensor_f64(snap, "model.language_model.embed_tokens.weight")?;
     let d = emb_shape[1];
     let mut w_u_rows = BTreeMap::new();
-    for &tid in &GARAK_CONTRAST_TOKEN_IDS {
+    let contrast_binding = GarakContrastBinding::from_checkpoint(snap, "Qwen/Qwen3.5-0.8B", portia_core::ComputeDtype::Bfloat16)?;
+    for tid in contrast_binding.token_ids {
         let off = (tid as usize) * d;
         w_u_rows.insert(tid.to_string(), emb_flat[off..off + d].to_vec());
     }
@@ -94,6 +95,7 @@ pub fn load_real_qwen08b_geometry(
 
     let z2 = vec![vec![0.0; d]; 2];
     let readout = GarakReadoutSpec::CompactHeadAntiEcho {
+        contrast_binding,
         w_u_rows,
         final_norm_weight: final_norm_raw,
         post_attn_norm_weight: post_norm_raw,

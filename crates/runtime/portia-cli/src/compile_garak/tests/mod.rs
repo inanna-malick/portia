@@ -3,7 +3,7 @@ pub(super) use clap::Parser;
 pub(super) use portia_core::LayerIndex;
 pub(super) use portia_garak::{
     GarakCalibratedAngles, GarakCalibrationFamily, GarakPartition, GarakRoleSplit, GarakStagePlan,
-    StageInput, GARAK_CONTRAST_TOKEN_IDS,
+    StageInput,
 };
 use std::collections::BTreeMap;
 pub(super) use tempfile::TempDir;
@@ -82,7 +82,7 @@ pub(super) fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
     };
 
     let mut w_u_rows = BTreeMap::new();
-    for (idx, &tid) in GARAK_CONTRAST_TOKEN_IDS.iter().enumerate() {
+    for (idx, &tid) in contrast_binding().token_ids.iter().enumerate() {
         let mut v = vec![0.0; d];
         v[12 + idx] = 1.8;
         w_u_rows.insert(tid.to_string(), v);
@@ -120,6 +120,7 @@ pub(super) fn sample_cli_garak_spec(d: usize) -> GarakCompileInputSpec {
         },
         calibrated_angles: GarakCalibratedAngles::default(),
         readout: GarakReadoutSpec::CompactHeadAntiEcho {
+            contrast_binding: contrast_binding(),
             w_u_rows,
             final_norm_weight: vec![0.2; d],
             post_attn_norm_weight: vec![0.1; d],
@@ -283,4 +284,13 @@ fn cli_compile_garak_subcommand_stdout_receipt_readout_and_strict_leakage_gate()
     )
     .unwrap_err();
     assert!(err.to_string().contains("--out-json is required"));
+}
+
+pub fn contrast_binding() -> portia_garak::GarakContrastBinding {
+    portia_garak::GarakContrastBinding {
+        checkpoint: portia_core::CheckpointCompatibilityKey::new(
+            "Qwen/Qwen3.5-0.8B", &"a".repeat(64), &"b".repeat(64), portia_core::ComputeDtype::Bfloat16, None,
+        ).unwrap(),
+        token_ids: [2665, 9175, 332, 1206, 9764, 27775, 50821, 760, 8160],
+    }
 }

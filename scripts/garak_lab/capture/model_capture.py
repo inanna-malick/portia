@@ -34,7 +34,8 @@ from .boundary_specs import (  # noqa: F401
 )
 from .epistemic_readout import (  # noqa: F401
     DEFAULT_MULTILINGUAL_CONTRAST_GROUPS,
-    GARAK_CONTRAST_TOKEN_IDS,
+    GARAK_CONTRAST_SPELLINGS,
+    resolve_garak_contrast_ids,
     MULTILINGUAL_EPISTEMIC_SYSTEM_FRAMES,
     _infer_prompt_calib_lang,
     _last_hidden_state,
