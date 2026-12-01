@@ -144,7 +144,7 @@ impl<'a> StageForwardRequest<'a> {
         let mut histories = Vec::new();
         let mut lookup = BTreeMap::new();
         let mut inputs = Vec::new();
-        for (i, key) in order.into_iter().enumerate() {
+        for (i, key) in order.iter().copied().enumerate() {
             let rows = original_stage
                 .registered_rows(key, stage, alloc, evidence)?
                 .ok_or_else(|| bad(format!("missing registered physical inputs for {key:?}")))?;
@@ -183,6 +183,10 @@ impl<'a> StageForwardRequest<'a> {
                 history_indices: ids,
             });
         }
+        stage.verify_carrier_controls(alloc, |key| {
+            let index = order.iter().position(|k| *k == key)?;
+            Some(inputs[index].history_indices.iter().map(|&i| &histories[i]).collect())
+        })?;
         placement.verify(&mount, &histories)?;
         Ok(Self {
             schema_version: "portia-stage-forward-v2",
@@ -553,6 +557,7 @@ pub struct OnlineLayout {
     pub circuit: crate::ir::Circuit,
     pub allocation: RegisterAllocationPlan,
     pub evidence: FitEvidence,
+    pub placement_profile: Option<crate::ir::PlacementProfileReceipt>,
     pub bank_routing: Option<BankRoutingPlan>,
     pub program: crate::cartridge_compile::gpu_fit::FitProgram,
     pub checkpoint: FitCheckpoint,
@@ -585,8 +590,8 @@ impl OnlineLayout {
             .ok_or_else(|| bad("physical forward requires the declared circuit"))?;
         let (circuit, profile) = authored.physical_for_compile(placement, capacity, None)?;
         let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, capacity)?;
-        if let Some(p) = profile {
-            crate::ir::placement::verify_selected_allocation(&p, &allocation)?;
+        if let Some(p) = &profile {
+            crate::ir::placement::verify_selected_allocation(p, &allocation)?;
         }
         let checkpoint = FitCheckpoint {
             compatibility: topo.compatibility.clone(),
@@ -596,6 +601,7 @@ impl OnlineLayout {
             circuit: circuit.into_owned(),
             allocation,
             evidence: evidence.clone(),
+            placement_profile: profile,
             bank_routing: plan.bank_routing.clone(),
             program: plan
                 .fitting

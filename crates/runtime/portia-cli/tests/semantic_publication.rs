@@ -250,7 +250,7 @@ fn verify_registered_projection(
     evidence.physical_histories.tapes=archived.histories.clone();
     let programs=&mut plan.fitting.as_mut().unwrap().kernels;
     for (i,op) in programs.iter_mut().enumerate(){
-        let mut registration=SemanticControlHistories::default();
+        let mut registration=SemanticControlHistories {reader_frame: Some(op.inputs["frame"].clone()), ..Default::default()};
         let mut origins=Vec::new();
         for (pair,events) in capture.events[i].chunks_exact(2).enumerate(){
             let mut ids=[0;2];
@@ -284,6 +284,16 @@ fn verify_registered_projection(
         .args(["--device","cpu"]).output()?)?;
     let result=realize_fitted_coefficients(&prepared,Some((&req,&rsp)),Some(installed),None)?;
     ensure!(result.manifest.pin_intents.len()==1,"registered semantic events produced no installed clipboard");
+    let mut swapped_plan = plan.clone();
+    let slots = &mut swapped_plan.fitting.as_mut().unwrap().kernels;
+    let foreign = slots[1].inputs["frame"].clone();
+    slots[0].inputs.insert("frame".into(), foreign);
+    let mut relabeled = evidence.clone();
+    relabeled.stage_replay.as_mut().unwrap().plan_sha256 = digest(&serde_json::to_vec(&swapped_plan)?);
+    let swapped = FitSource { plan: &swapped_plan, evidence: &relabeled, scoped_gates: Default::default(), ..source };
+    ensure!(prepare_fit(&swapped, CompilationMode::WindTunnelRapid, root)
+        .err().is_some_and(|e| format!("{e:#}").contains("reader frame differs from its registered operand")),
+        "swapping the two slot-local reader frames survived a newly hashed plan");
     let mut forged=evidence.clone();
     forged.physical_histories.semantic_twins.get_mut("control0").unwrap().pairs[0].cursors.swap(0,1);
     let different=FitSource{evidence:&forged,..source};

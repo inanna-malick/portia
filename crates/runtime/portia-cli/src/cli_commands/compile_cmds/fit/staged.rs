@@ -173,7 +173,7 @@ impl Run<'_> {
         let mut request = StageForwardRequest::new(
             &self.layout.plan_sha256,
             &self.layout.checkpoint,
-            &self.substrate,
+            self.substrate,
             &self.layout.allocation,
             stage,
             &self.original_stages[stage.stage_index],

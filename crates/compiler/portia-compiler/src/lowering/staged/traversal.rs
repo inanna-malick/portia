@@ -28,7 +28,10 @@ pub enum StageResident {
 
 impl StageResident {
     pub fn installed(&self) -> Option<&super::online::SubstrateMount> {
-        match self { Self::Stock => None, Self::Installed(source) => Some(source) }
+        match self {
+            Self::Stock => None,
+            Self::Installed(source) => Some(source),
+        }
     }
 }
 
@@ -80,15 +83,20 @@ impl<'a> StageTraversal<'a> {
         mode: CompilationMode,
         resident: super::online::SubstrateMount,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(layout.evidence.installed_substrate_sha256.as_deref() == Some(resident.sha256()), "installed checkpoint differs from capture");
+        anyhow::ensure!(
+            layout.evidence.installed_substrate_sha256.as_deref() == Some(resident.sha256()),
+            "installed checkpoint differs from capture"
+        );
         let missing = layout.evidence.uninhabited_groups(
             &layout.program,
             &layout.circuit,
             &layout.allocation,
             mode,
         )?;
-        anyhow::ensure!(mode == CompilationMode::WindTunnelRapid || missing.is_empty(),
-            "release has uninhabited physical groups: {missing:?}");
+        anyhow::ensure!(
+            mode == CompilationMode::WindTunnelRapid || missing.is_empty(),
+            "release has uninhabited physical groups: {missing:?}"
+        );
         let retained = (0..layout.allocation.coalesced_groups.len())
             .filter(|g| !missing.contains_key(g))
             .collect();
@@ -102,9 +110,9 @@ impl<'a> StageTraversal<'a> {
                 checkpoint_compatibility: Some(layout.checkpoint.compatibility.clone()),
                 ..Default::default()
             },
-            None,
+            layout.placement_profile.as_ref(),
+            StageResident::Installed(Box::new(resident)),
         )?;
-        session.resident = StageResident::Installed(Box::new(resident));
         session.batches = super::online::relational::atomic_stage_batches(
             layout,
             &session.stages,
@@ -119,6 +127,7 @@ impl<'a> StageTraversal<'a> {
         retained: BTreeSet<usize>,
         mut initial: WireCartridgeManifestJson,
         placement: Option<&'a PlacementProfileReceipt>,
+        resident: StageResident,
     ) -> Result<Self, V2CompilerError> {
         if retained.is_empty()
             || retained
@@ -132,7 +141,7 @@ impl<'a> StageTraversal<'a> {
         let stages = circuit.capture_plan_for_groups(Some(&retained))?.stages;
         let batches = stages.iter().map(|s| vec![s.stage_index]).collect();
         Ok(Self {
-            resident: StageResident::Stock,
+            resident,
             allocation,
             original,
             stages,
@@ -143,7 +152,9 @@ impl<'a> StageTraversal<'a> {
         })
     }
 
-    pub fn resident(&self) -> &StageResident { &self.resident }
+    pub fn resident(&self) -> &StageResident {
+        &self.resident
+    }
 
     pub fn original_stages(&self) -> &[CaptureStageSpec] {
         &self.original

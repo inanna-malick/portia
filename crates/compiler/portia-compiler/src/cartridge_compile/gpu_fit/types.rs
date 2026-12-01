@@ -227,6 +227,10 @@ pub struct SemanticTwin {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticControlHistories {
+    /// Optional slot-local reader basis in the bound activation file at this receiver.
+    /// Otherwise derive its span from the scoped fit-fold recurrent inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_frame: Option<String>,
     pub pairs: Vec<SemanticTwin>,
     pub ports: BTreeMap<String, BTreeSet<usize>>,
     pub sensors: BTreeMap<String, Vec<[usize; 2]>>,
