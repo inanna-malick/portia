@@ -242,7 +242,7 @@ fn pg_xact_deltas_mixed_case_views_and_short_secret_url_scrubber() {
     };
     use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
     let tokens = TokenizerHarness::synthetic_byte_bpe(&[b" FROM ".to_vec()], b"<eos>").unwrap();
-    let verifier = GrammarVerifier::new(tokens, GrammarUnderTest::Lark(lark)).unwrap();
+    let verifier = GrammarVerifier::new(tokens, GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(lark))).unwrap();
     for (sql, valid) in [
         (r#"SELECT "ID" FROM "Items";"#, true),
         (r#"SELECT "id" FROM "items";"#, true),
