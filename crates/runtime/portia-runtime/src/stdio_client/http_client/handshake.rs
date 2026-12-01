@@ -3,7 +3,7 @@
 use super::HttpInklingWorkerClient;
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use crate::stdio_client::mount_state::{
-    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
+    MountedCartridgeState, RuntimeProvenance,
 };
 use crate::stdio_client::protocol::{WorkerRequest, WorkerResponse};
 use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family};
@@ -93,7 +93,8 @@ impl HttpInklingWorkerClient {
                 let unpatched = provenance
                     .cartridge_path
                     .as_deref()
-                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
+                    .is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel)
+                    && provenance.cartridge_sha256.is_none()
                     && !provenance.cartridge_mounted;
                 if unpatched {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;

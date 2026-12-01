@@ -3,7 +3,7 @@
 
 use super::launch::resolve_explicit_cartridge_against_roots;
 use super::mount_state::{
-    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
+    MountedCartridgeState, RuntimeProvenance,
 };
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
 use super::StdioQwenWorkerClient;
@@ -122,7 +122,8 @@ impl StdioQwenWorkerClient {
                 let unpatched = provenance
                     .cartridge_path
                     .as_deref()
-                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
+                    .is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel)
+                    && provenance.cartridge_sha256.is_none()
                     && !provenance.cartridge_mounted;
                 if unpatched {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
