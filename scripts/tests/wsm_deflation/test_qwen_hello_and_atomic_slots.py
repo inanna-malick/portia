@@ -311,10 +311,13 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
             "w_up": [[2.0] * 32],
             "w_down": [[0.5] for _ in range(32)],
         }
-        eng.cartridges["GoodBank"] = {"0": [good_entry]}
+        valid_bank = "OrientTrunk"
+        malformed_bank = "ModePayload:Read"
+        copy_fault_bank = "ModePayload:Write"
+        eng.cartridges[valid_bank] = {"0": [good_entry]}
         eng.modified_layers = {0, 1}
-        eng._mount_bank("GoodBank")
-        self.assertEqual(eng.active_bank, "GoodBank")
+        eng._mount_bank(valid_bank)
+        self.assertEqual(eng.active_bank, valid_bank)
         layer0_gate_good = model.model.layers[0].mlp.gate_proj.weight[64:65].detach().clone()
 
         bad_entry_layer1 = {
@@ -324,13 +327,13 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
             "w_up": [[9.0] * 32],
             "w_down": [[9.0] for _ in range(32)],
         }
-        eng.cartridges["BadBank"] = {"0": [{**good_entry, "w_gate": [[-7.0] * 32]}], "1": [bad_entry_layer1]}
-        with self.assertRaises(ValueError):
-            eng._mount_bank("BadBank")
+        eng.cartridges[malformed_bank] = {"0": [{**good_entry, "w_gate": [[-7.0] * 32]}], "1": [bad_entry_layer1]}
+        with self.assertRaisesRegex(ValueError, r"Staged w_gate shape \(1, 32\) != expected \(2, 32\)"):
+            eng._mount_bank(malformed_bank)
         self.assertFalse(eng._worker_poisoned)
         self.assertTrue(torch.equal(model.model.layers[0].mlp.gate_proj.weight[64:65], layer0_gate_good))
 
-        eng.cartridges["CopyFailBank"] = {
+        eng.cartridges[copy_fault_bank] = {
             "0": [{**good_entry, "w_gate": [[-5.0] * 32]}],
             "1": [good_entry],
         }
@@ -343,17 +346,17 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
 
         with patch.object(eng, "_copy_slot_entries", side_effect=_fail_on_layer1):
             with self.assertRaisesRegex(RuntimeError, "GPU copy fault on layer 1"):
-                eng._mount_bank("CopyFailBank")
+                eng._mount_bank(copy_fault_bank)
         self.assertFalse(eng._worker_poisoned)
         self.assertEqual(eng.active_bank, "Uninitialized")
         self.assertTrue(torch.equal(model.model.layers[0].mlp.gate_proj.weight[64:65], layer0_gate_good))
-        eng._mount_bank("GoodBank")
-        self.assertEqual(eng.active_bank, "GoodBank")
+        eng._mount_bank(valid_bank)
+        self.assertEqual(eng.active_bank, valid_bank)
 
         input_lines = [
-            {"op": "prefill", "bank": "BadBank", "text": "first"},
+            {"op": "prefill", "bank": malformed_bank, "text": "first"},
             {"op": "runtime_metadata"},
-            {"op": "prefill", "bank": "CopyFailBank", "text": "second"},
+            {"op": "prefill", "bank": copy_fault_bank, "text": "second"},
             {"op": "runtime_metadata"},
         ]
         stdout = io.StringIO()
@@ -370,6 +373,7 @@ class TestQwenHelloAndAtomicSlots(unittest.TestCase):
         ordinary, ready, fatal, unhealthy = map(json.loads, stdout.getvalue().splitlines())
         self.assertEqual(ordinary["status"], "error")
         self.assertEqual(ordinary["error_kind"], "request_error")
+        self.assertIn("Staged w_gate shape", ordinary["message"])
         self.assertTrue(ready["executable_ready"])
         self.assertEqual(fatal["status"], "error")
         self.assertEqual(fatal["error_kind"], "worker_poisoned")

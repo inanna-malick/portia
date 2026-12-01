@@ -972,6 +972,12 @@ fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_con
 }
 
 #[test]
+fn native_readout_rejects_a_full_rank_source_with_confounded_word_nuisance() {
+    let root = tempfile::tempdir().unwrap();
+    StockPin::start().action("verify_confounded", &[root.path()]);
+}
+
+#[test]
 fn physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state() {
     verify_transport_case("prepare_intrinsic");
 }
@@ -1063,7 +1069,7 @@ fn verify_transport_case(prepare: &str) {
     moved_prefix.consumer_prefixes.reverse();
     assert!(receiver_rail_capture_layer(dir,&moved_prefix).is_err());
     let mut swapped_source=original.clone();
-    swapped_source.producer.sha256.clear();
+    std::mem::swap(&mut swapped_source.producer, &mut swapped_source.baseline);
     assert!(receiver_rail_capture_layer(dir,&swapped_source).is_err());
     let checkpoint=dir.join("producer");
     if prepare == "prepare_rail" {

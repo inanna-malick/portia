@@ -19,6 +19,12 @@ use std::{
     path::PathBuf,
 };
 
+/// Bind calibration against rows and cursor histories observed at the same physical hooks.
+pub type StageCalibrationBinder<'a> = dyn FnMut(
+    &mut crate::lowering::CaptureRegistry,
+    &[super::InputHistories],
+) -> Result<(), V2CompilerError> + 'a;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageForwardHook {
@@ -488,7 +494,7 @@ impl StageForwardRequest<'_> {
         directory: &std::path::Path,
         stages: &[CaptureStageSpec],
         allocation: &RegisterAllocationPlan,
-        bind: &mut dyn FnMut(&mut crate::lowering::CaptureRegistry) -> Result<(), V2CompilerError>,
+        bind: &mut StageCalibrationBinder<'_>,
     ) -> Result<(crate::lowering::CaptureRegistry, super::StageReplay), V2CompilerError> {
         use super::{ArchivedReceiverRows, ArchivedStagePass};
         use crate::solvers::swiglu::polarity::CursorPolarity;

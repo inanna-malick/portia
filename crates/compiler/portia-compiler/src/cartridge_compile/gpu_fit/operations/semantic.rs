@@ -1,6 +1,7 @@
 //! Fit and verify each physical DeltaNet clipboard slot on its declared recurrent-input hook.
 mod cursors;
 pub(in crate::cartridge_compile::gpu_fit) mod observed;
+pub(in crate::cartridge_compile::gpu_fit) mod sensors;
 pub(in crate::cartridge_compile::gpu_fit) mod precursor;
 mod rail;
 use super::super::{operands::Array, *};

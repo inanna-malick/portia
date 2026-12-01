@@ -231,6 +231,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
 
+    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, source.evidence, &allocation)?;
     let packs = source.evidence.packed()?;
     let archive_scope = source.evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
     let unavailable = if let Some(retained) = archive_scope {
@@ -394,12 +395,15 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                         let id=origins[ordinal].context("unregistered native source sample")?;
                         let origin=source.evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
                         ensure!(origin.world_id==row.world_id && origin.fold==row.fold && origin.pack==row.pack && origin.role==row.role,"native observation changed its physical supervision");
-                        ensure!(staged.on.iter().chain(&staged.off).map(|r|r.history_index).chain(staged.native.values().flatten().map(|r|r.history_index))
-                            .any(|n| archive.histories[n].same_requested_cursor(origin)), "native physical source was not present in the mounted predecessor pass");
-                        if is_carrier {
-                            let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
-                            let found=table.iter().find(|r|archive.histories[r.history_index].same_requested_cursor(origin)).context("carrier lacks its scoped physical pivot or released cursor")?;
-                            registered.push((found,&archive.histories[found.history_index]));
+                        let matches = |index| archive.histories.get(index)
+                            .is_some_and(|history: &crate::lowering::CaptureHistory| history.same_requested_cursor(origin));
+                        if let Some(candidate) = staged.on.iter().chain(&staged.off).find(|r| matches(r.history_index)) {
+                            if is_carrier {
+                                registered.push((candidate, &archive.histories[candidate.history_index]));
+                            }
+                        } else {
+                            ensure!(!is_carrier && staged.native.values().flatten().any(|r| matches(r.history_index)),
+                                "native physical source was not present in the mounted predecessor pass");
                         }
                         continue;
                     }
@@ -519,7 +523,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 )
             })
             .transpose()?;
-        let mut seen_cursors = BTreeSet::new();
+        let mut seen_cursors = BTreeMap::new();
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
@@ -569,7 +573,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     let table=if r.role==EvidenceRole::Positive{&physical.on}else{&physical.off};
                     let mut matching=table.iter().filter(|row|measured.histories.get(row.history_index).is_some_and(|measured|measured.same_requested_cursor(original)));
                     let actual=matching.next().context("registered physical tape absent from installed predecessor capture")?;
-                    ensure!(matching.next().is_none() && seen_cursors.insert((r.role,actual.history_index)), "{key}: repeated precursor tape");
+                    ensure!(matching.next().is_none(), "{key}: ambiguous measured precursor tape");
+                    // Several different authenticated pairs can share the same lane
+                    // and cursor. They contribute one independent root's total mass.
+                    let previous = seen_cursors.insert((r.role,actual.history_index), physical_sibling);
+                    ensure!(previous.is_none_or(|verified| verified && physical_sibling), "{key}: repeated precursor tape");
                     (&actual.pre_mlp,&actual.residual)
                 }else {
                 let pre = geometry
@@ -601,7 +609,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                                 && &p.residual == res
                         })
                         .collect::<Vec<_>>();
-                    ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index)), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
+                    ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index), false).is_none(), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
                 }
                     (pre,res)
                 };
@@ -659,7 +667,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         {
             let radians = angle.radians();
             let original = PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?;
-            let measured = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            let sensor = sensors.archived_target(wire, source.evidence, physical_rows.as_ref(), &mut supplemental)?;
+            let installed = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
+            let measured = sensor.as_deref().or(installed);
             ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");
             let target = measured.unwrap_or(target_dir)
                 .iter()

@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
@@ -217,7 +215,7 @@ impl ArchivedStagePass {
         allocation: &RegisterAllocationPlan,
         tapes: &[CaptureHistory],
         mut tensors: BTreeMap<String, Vec<Vec<f64>>>,
-        online: Option<&mut CalibrationBinder<'_>>,
+        online: Option<&mut super::online::StageCalibrationBinder<'_>>,
     ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let order = stage.receiver_inputs(allocation);
         if order.len() != self.inputs.len() {
@@ -350,7 +348,7 @@ impl ArchivedStagePass {
             if !tensors.is_empty() {
                 return Err(invalid("unrequested tensors from physical stage worker"));
             }
-            bind(&mut data)?;
+            bind(&mut data, &histories)?;
             use crate::solvers::mlp::headwind::HeadwindWorldRow as W;
             for &id in &stage.receiver_groups {
                 let group = &allocation.coalesced_groups[id];
