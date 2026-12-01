@@ -150,12 +150,30 @@ fn emit_args(
             values.push(query_atoms);
         }
         let nonliteral = values[1..].join(" | ");
-        // Inline the first operand spine. Later arithmetic, comparison, AND and
-        // OR tails retain their precedence without four simultaneous parser returns.
-        let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: {atoms} | \"(\" {arg}value \")\" | {arg}value_case");
+        // At a punctuation boundary the tokenizer speculates through several operators and
+        // opening parentheses. A complete numeric lexeme keeps those prefixes in the lexer.
+        // It takes the same typed continuation as the ordinary numeric atom.
+        let physical_numbers =
+            max_depth == 2 && depth > 0 && typing.dialect == SqlDialectKind::Sqlite;
+        let arithmetic_tail = if physical_numbers {
+            format!("( arg_arith_op {arg}atom | PHYSICAL_ARITH_NUMBER )*")
+        } else {
+            format!("( arg_arith_op {arg}atom )*")
+        };
+        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
+        let mut comparison = format!("cmp_op {arg}arith");
+        let mut parenthesized = format!(r#""(" {arg}value ")""#);
+        if physical_numbers {
+            let _ = write!(comparison, " | PHYSICAL_CMP_NUMBER {arithmetic_tail}");
+            let _ = write!(
+                parenthesized,
+                r#" | PHYSICAL_PAREN_NUMBER {value_tail} ")""#
+            );
+        }
+        let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom {value_tail}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
         if projection && (max_depth == 1 || depth == max_depth) {
-            let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
+            let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail}");
             super::select_scoping::emit_window(
                 out,
                 &arg,

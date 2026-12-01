@@ -75,7 +75,11 @@ table_or_subquery : table_name
 
 join_operator	: JOIN_OP
 
-cmp_op : "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="
+COMPARISON_OP: "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="
+cmp_op : COMPARISON_OP
+PHYSICAL_ARITH_NUMBER: VALUE_OP NUMERIC_LITERAL
+PHYSICAL_CMP_NUMBER: COMPARISON_OP NUMERIC_LITERAL
+PHYSICAL_PAREN_NUMBER: "(" NUMERIC_LITERAL
 
 type_name	: CAST_TYPE
 
