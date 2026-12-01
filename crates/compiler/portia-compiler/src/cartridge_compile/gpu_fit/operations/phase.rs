@@ -47,6 +47,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn register(
         anyhow::bail!("phase measurement attached to another organ")
     };
     let phase = bank(wire)?;
+    ensure!(m.rail.guard.admits(Some(*installed_slot)), "{name}: carrier guard excludes a different native register");
     ensure!(
         wire.host_mlp_layer == 0
             && frame == &m.rail.frame

@@ -166,6 +166,11 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         .context("lowered circuit has no fitting program or predeclared pack inventory")?;
     if let Some(routes) = &plan.bank_routing {
         routes.validate()?;
+        if let Some(archive) = &source.evidence.stage_replay {
+            for history in &archive.histories {
+                history.verify_requested_banks(routes)?;
+            }
+        }
     }
     let [binding] = plan.sidecar_bindings.as_slice() else {
         bail!("fitting requires one raw and logically bound activation archive")
@@ -416,6 +421,13 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     if is_carrier {registered.push((id,archive.histories.get(id.history_index).context("phase carrier history out of range")?));}
                 }
                 if let Some(m)=phase_measurement {
+                    // Every physical carrier row must have exactly one declared source.
+                    // In particular, an unregistered extra off row cannot borrow another slot's controls.
+                    let admitted = registered.iter().map(|(r, _)| r.history_index).collect::<BTreeSet<_>>();
+                    ensure!(registered.len() == admitted.len()
+                        && admitted.len() == staged.on.len() + staged.off.len()
+                        && staged.on.iter().chain(&staged.off).all(|r| admitted.contains(&r.history_index)),
+                        "{key}: physical carrier operands differ from the registered source cursors");
                     super::operations::phase::register(wire,&key,m,&registered)?;
                     phase_carriers.insert(key.clone(),super::operations::phase::Carrier{wire_index,measurement:m.clone()});
                 } else {native_groups.insert(wire.coalesce_group_id);}
