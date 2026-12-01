@@ -1,4 +1,6 @@
 //! Certify the observation that first separates two recorded calibration histories.
+mod access;
+pub(in crate::nursery_cmd) use access::{SessionAccessArm, verify_session_access};
 mod physical_size;
 mod shrink_replay;
 pub(in crate::nursery_cmd) use shrink_replay::{shrink_captured_pairs, take_boundary_matrices, ShrunkPairWitness, SqlBoundaryTwin};

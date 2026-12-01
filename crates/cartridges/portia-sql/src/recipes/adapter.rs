@@ -101,7 +101,7 @@ fn sql_bank_routing(recipe:&SqlRecipe) -> BankRoutingPlan {
 impl LoweredSqlCircuitPlan {
     pub(super) fn new(recipe: SqlRecipe, topology: PlanTopologyWitness) -> Result<Self, V2CompilerError> {
         Self::try_from(LoweredCircuitPlan {
-            fitting: Some(sql_fit_program(&recipe)?),
+            fitting: Some(sql_fit_program(&recipe,true)?),
             bank_routing: Some(sql_bank_routing(&recipe)),
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
             placement: CircuitPlacementKind::DynamicRuntimeSpan,
@@ -165,7 +165,7 @@ impl TryFrom<LoweredCircuitPlan<SqlPlanDomain>> for LoweredSqlCircuitPlan {
             }
         }
         if let Some(fit)=&plan.fitting {
-            if plan.bank_routing.is_none() || *fit!=sql_fit_program(recipe)? || recipe.target_layer>=3 && recipe.stance.is_none(){
+            if plan.bank_routing.is_none() || *fit!=sql_fit_program(recipe,fit.require_all_leaves)? || recipe.target_layer>=3 && recipe.stance.is_none(){
                 return Err(V2CompilerError::WireIntegrity("SQL fitting requires authenticated calibration packs and bank routing".into()));
             }
         }

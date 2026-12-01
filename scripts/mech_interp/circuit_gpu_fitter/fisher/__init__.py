@@ -69,19 +69,18 @@ from .induction import (
     resolve_obligation_readout_unit,
 )
 from .ribbon import (
+    compute_trajectory_pair_midpoint_gram,
+    fit_sibling_pair_g_pair_whitener,
     _extract_top_vocab_basis,
     _guarded_carry_gate,
     _stage_carry_deltas,
 )
-from .router import _orient_fit_indices
+from .router import _orient_fit_indices, build_orient_stage_tables
 from .subcones import (
     _fit_residual_median,
     _residual_scales,
     _solve_two_factor_span_diode,
     _split_subcones_centered_outliers,
-    build_orient_stage_tables,
-    compute_trajectory_pair_midpoint_gram,
-    fit_sibling_pair_g_pair_whitener,
     solve_fisher_reverse_bias_slot_pair,
     solve_positive_neutral_carrier,
     split_into_spherical_subcones,

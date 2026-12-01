@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::collections::BTreeMap;
 
 use portia_core::relay::{PayloadGrammarAutomaton, RelayMachine, RelayPhase};
@@ -401,7 +402,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     else {
         panic!("expected LarkGrammar");
     };
-    let pre_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(pre_lark)).unwrap();
+    let pre_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(pre_lark))).unwrap();
     assert!(pre_v
         .verify_string_greedy("SELECT * FROM items;\n</sql>")
         .unwrap()
@@ -431,7 +432,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     else {
         panic!("expected LarkGrammar");
     };
-    let mid_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(mid_lark)).unwrap();
+    let mid_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(mid_lark))).unwrap();
     for rejected in [
         "SELECT * FROM items;\n</sql>",
         "SELECT items.* FROM items;\n</sql>",
@@ -493,7 +494,7 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     else {
         panic!("expected LarkGrammar");
     };
-    let post_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(post_write_lark)).unwrap();
+    let post_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(Arc::unwrap_or_clone(post_write_lark))).unwrap();
     assert!(
         post_v
             .verify_string_greedy("SELECT * FROM items;\n</sql>")
@@ -618,7 +619,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     else {
         panic!("expected LarkGrammar");
     };
-    let scoped_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(scoped_lark)).unwrap();
+    let scoped_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(Arc::unwrap_or_clone(scoped_lark))).unwrap();
     for must_reject in [
         "SELECT order_id, amount FROM orders WHERE order_id = 10;\n</sql>",
         "SELECT order_id FROM orders;\n</sql>",

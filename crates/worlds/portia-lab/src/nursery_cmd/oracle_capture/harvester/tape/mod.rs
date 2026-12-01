@@ -80,6 +80,8 @@ pub(in crate::nursery_cmd) struct OperationalTape {
     prefix_ids: HashMap<(Option<usize>, usize), Vec<usize>>,
     #[serde(skip)]
     span_digests: Vec<[u8; 32]>,
+    #[serde(skip)]
+    tool_closer_ends: Vec<Option<usize>>,
 }
 
 impl Default for OperationalTape {
@@ -93,6 +95,7 @@ impl Default for OperationalTape {
             span_ids: HashMap::new(),
             prefix_ids: HashMap::new(),
             span_digests: Vec::new(),
+            tool_closer_ends: Vec::new(),
         }
     }
 }
@@ -328,6 +331,7 @@ impl OperationalTape {
         let mut offsets = Vec::with_capacity(self.spans.len());
         let mut widths = vec![None; trie.vocab_size()];
         self.span_digests.clear();
+        self.tool_closer_ends.clear();
         for (index, span) in self.spans.iter().enumerate() {
             ensure!(
                 !span.token_ids.is_empty()
@@ -347,6 +351,11 @@ impl OperationalTape {
                 trie.decode(&span.token_ids) == span.text.as_bytes(),
                 "worker BPE does not decode to operational span {index}"
             );
+            // Preserve the exact consumed prefix through the tool turn delimiter. The
+            // following newline is the separate ToolObs boundary that may write the slot.
+            let marker = span.text.strip_suffix('\n').filter(|text| text.ends_with("<|im_end|>"))
+                .and_then(|text| ends.binary_search(&text.len()).ok());
+            self.tool_closer_ends.push(marker);
             offsets.push(ends);
             self.span_digests.push(span_digest(span)?);
         }

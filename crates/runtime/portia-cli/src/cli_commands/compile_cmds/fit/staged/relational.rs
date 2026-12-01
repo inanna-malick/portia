@@ -50,7 +50,7 @@ pub(super) fn observe(
         let mut request = StageForwardRequest::new(
             &run.layout.plan_sha256,
             &run.layout.checkpoint,
-            &run.substrate,
+            run.substrate,
             &run.layout.allocation,
             peer,
             original,
@@ -60,7 +60,7 @@ pub(super) fn observe(
             run.layout.bank_routing.as_ref().into(),
         )?;
         probe.select(&mut request)?;
-        let (response, digest) = run.invoke(&request, &dir)?;
+        let (response, digest) = run.invoke(&mut request, &dir)?;
         let (mut binding, _) = request.verify_observation(&response, &digest, &dir)?;
         binding.sidecar_rel_path = format!("{name}/{}", binding.sidecar_rel_path);
         let observation = RelationalObservation {

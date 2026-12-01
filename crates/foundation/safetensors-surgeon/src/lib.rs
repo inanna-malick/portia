@@ -21,7 +21,7 @@ mod tensor;
 
 pub use output::{publish_checkpoint_dir_no_clobber, StagedCheckpointPublication};
 pub use plan::hybrid::{
-    Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GeometryWitness, Qwen35GqaPayload,
+    GroupedQueryHeadError, GroupedQueryHeads, Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GeometryWitness, Qwen35GqaPayload,
     Qwen35HybridWidenPlan, Qwen35LayerType,
 };
 pub use projection::{

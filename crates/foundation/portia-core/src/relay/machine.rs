@@ -198,7 +198,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         let grammar_spec = match self.state.phase {
             RelayPhase::ModeLabel => Self::mode_label_grammar(grammar),
             RelayPhase::PlanBody => {
-                GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string())
+                GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK)
             }
             RelayPhase::PayloadBody => self
                 .state

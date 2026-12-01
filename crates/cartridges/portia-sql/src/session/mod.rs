@@ -25,7 +25,7 @@ pub use ask_protocol::{
 pub use observation::{
     format_ddl_ident, format_fk_violation_hint, format_live_schema_summary,
     format_observation_wire_chunk, format_psql_cell, format_psql_read_body, format_psql_row_line,
-    parse_sql_tool_response_wire, project_wire_read_cells, render_describe_table_ddl_sketch,
+    parse_sql_tool_response_wire, strip_read_only_trailer, project_wire_read_cells, render_describe_table_ddl_sketch,
     render_describe_tables_ddl_sketch, render_show_tables_catalog_sql, strip_markdown_code_fence,
     render_show_tables_catalog_sql_paged, witnessed_catalog_entries, witnessed_catalog_page, WitnessedCatalogEntry, MAX_SHOW_TABLES_OFFSET, MAX_SHOW_TABLES_PAGE_ROWS,
     wire_visible_read_rows, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,

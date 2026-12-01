@@ -42,7 +42,7 @@ def facts(slot):
     return records
 
 
-def prepare(root):
+def prepare(root, *, bounded_nuisance=True):
     # The producer is subsequently exported by the Rust surgeon. At this point
     # the original tied table is the only source of intrinsic phase variation.
     root.mkdir(exist_ok=True, parents=True)
@@ -85,11 +85,11 @@ def prepare(root):
                 scale * (1 if states[slot] != (-1, 0, -1) else -1)
                 + lexical_noise[token, 8 + slot]
             )
-        if calibrating:
+        if calibrating and bounded_nuisance:
             row[10:12] = 0.1 * lexical_noise[token, 10:12]
         remaining = 0.115**2 - row[:12].square().sum()
         assert remaining > 0
-        if calibrating:
+        if calibrating and bounded_nuisance:
             # Hold the ballast direction nearly fixed across semantic contrasts.
             # Each token keeps its own ordinary residual components and prefix;
             # the signed readout must continue to point the same way on new words.
@@ -139,6 +139,10 @@ def prepare(root):
     (path / "config.json").write_bytes(config)
 
 
+class HeldOutReadoutReversal(ValueError):
+    """A fit residual direction reverses on independent physical guards."""
+
+
 def capture(root, installed, arm):
     from transformers import Qwen3_5ForCausalLM
 
@@ -183,13 +187,26 @@ def capture(root, installed, arm):
             fit, held_out = observed["residual"].split(6)
             direction = torch.nn.functional.normalize(readout_contrast(fit), dim=0)
             guard_dot = readout_contrast(held_out).dot(direction).item()
-            assert guard_dot > 0, (s, guard_dot)
+            if guard_dot <= 0:
+                raise HeldOutReadoutReversal(f"slot {s} held-out projection {guard_dot:.7f}")
             operands[f"{s}.readout"] = direction
             operands[f"{s}.twin_ids"] = torch.tensor([e["twin"] for e in rows])
     save_file(tensors, str(root / f"{arm}.safetensors"))
     if arm == "base":
         (root / "events.json").write_text(json.dumps(records))
         save_file(operands, str(root / "operands.safetensors"))
+
+
+def verify_confounded(root):
+    # Preserve the original arbitrary token-dependent ballast as a regression.
+    # Full column rank and a fitted signed control do not establish a readout.
+    prepare(root, bounded_nuisance=False)
+    try:
+        capture(root, root / "base", "base")
+    except HeldOutReadoutReversal as failure:
+        print(json.dumps({"confounded_full_rank_readout_rejected": str(failure)}))
+    else:
+        raise AssertionError("confounded control unexpectedly generalized to held-out words")
 
 
 def capture_overlay(root, installed, manifest):

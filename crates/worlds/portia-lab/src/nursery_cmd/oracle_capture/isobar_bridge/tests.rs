@@ -306,6 +306,7 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let build = |rows: u16, alternative| ObservationArm {
+        access: None,
         result_selector: None,
         family: portia_nursery::procedural_sql::ObservationForkFamily::DispatchObservedMiss, warranted: true,
         trajectory_id: "trajectory".into(),

@@ -326,7 +326,7 @@ mod tests {
                     };
                     InputHistories {
                         input,
-                        rows: vec![CaptureHistory {
+                        rows: vec![CaptureHistory { intervention: None,
                             world_id: id.into(),
                             fold,
                             role,

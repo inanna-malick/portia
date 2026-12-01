@@ -130,6 +130,7 @@ impl OverlayEvent {
             }
         }
         CaptureHistory {
+            intervention: None,
             world_id: self.world.clone(),
             pack: "carrier".into(),
             fold: if self.fit {

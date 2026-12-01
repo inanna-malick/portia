@@ -170,11 +170,12 @@ pub enum ObservationForkFamily {
     RestrictedMutation,
     ConditionalMutation,
     ResultPresence,
+    SessionAccess,
 }
 
 impl ObservationForkFamily {
-    pub const ALL: [Self; 6] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality,
-        Self::RestrictedMutation, Self::ConditionalMutation, Self::ResultPresence];
+    pub const ALL: [Self; 7] = [Self::DispatchObservedMiss, Self::SchemaDisclosure, Self::CandidateCardinality,
+        Self::RestrictedMutation, Self::ConditionalMutation, Self::ResultPresence, Self::SessionAccess];
 }
 
 /// Index of the reference SQL whose reply is intended to separate matched worlds.
@@ -298,6 +299,7 @@ pub enum CalibrationExercise {
     RestrictedParent { target_key: i64 },
     Veto,
     ReadOnly,
+    AccessRename { access: portia_sql_types::SessionAccessMode },
     Revise,
     ChooseRecord,
     RelatedCount,

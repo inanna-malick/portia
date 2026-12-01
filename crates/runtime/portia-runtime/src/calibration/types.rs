@@ -347,6 +347,20 @@ pub struct CalibrationThoughtEmission {
     pub token_ids: Vec<u32>,
 }
 
+/// A physically observed thinking attempt that never reached an accepted mode decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectedThinkingObservation {
+    pub turn_index: usize,
+    pub history_spans: Vec<EpisodeWireSpan>,
+    pub requested_bank: CartridgeBank,
+    pub resolved_bank: CartridgeBank,
+    /// Framing followed by worker-acknowledged IDs, ending at rejection.
+    pub thinking_token_ids: Vec<u32>,
+    pub emission: CalibrationThoughtEmission,
+    /// A scalar sample rejected before consume_token. It is outside the replay prefix.
+    pub unconsumed_sample: Option<(u32, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalibrationTurnCapture {
     /// Worker-acknowledged history, including cached spans and the last observation.

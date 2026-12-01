@@ -1,7 +1,7 @@
 //! Bind deferred SQL readouts to the captured output head and final normalization.
 use super::sources::is_orient_trunk;
 use crate::cartridge_compile::{
-    gpu_fit::{EvidenceFold, FitEvidence, MeasuredSqlReadout},
+    gpu_fit::{EvidenceFold, EvidenceRow, FitEvidence, MeasuredSqlReadout},
     CompileCartridgeInputSpec, CompilerWeightGeometrySpec, PipeSlotObligationSpec,
     TokenReadoutContrastSpec,
 };
@@ -47,7 +47,10 @@ impl CompilerWeightGeometrySpec {
             let mode = Mode::ALL
                 .into_iter()
                 .find(|mode| mode.as_str() == name.trim() || format!("{mode:?}") == *name);
-            let canonical = match mode { Some(mode) => mode.as_str(), None => name.as_str() };
+            let canonical = match mode {
+                Some(mode) => mode.as_str(),
+                None => name.as_str(),
+            };
             ensure!(
                 actual.get(canonical) == Some(row),
                 "captured W_U row {name:?} differs from installed tokenizer/output head"
@@ -175,9 +178,8 @@ fn fit_token_contrast(
 ) -> Result<TokenReadoutContrastSpec> {
     let mut contrast = raw.clone();
     if !raw.competitor_by_row.is_empty() {
-        let rows = evidence
-            .stages
-            .get(key)
+        let (_, rows) = evidence
+            .sql_stage(key)?
             .with_context(|| format!("{key}: observed competitors need registered fit rows"))?;
         for row in raw.competitor_by_row.keys() {
             let mut matching = rows.iter().filter(|r| r.row == *row);
@@ -202,6 +204,22 @@ fn fit_token_contrast(
 }
 
 impl FitEvidence {
+    /// Resolve the complete evidence address for a SQL obligation. Compact obligation names
+    /// require a single source throughout the plan; an explicitly scoped address is exact.
+    pub fn sql_stage(&self, key: &str) -> Result<Option<(&str, &[EvidenceRow])>> {
+        let mut candidates = self.stages.iter().filter(|(name, _)| {
+            name.as_str() == key
+                || (!key.contains('/')
+                    && name.rsplit_once('/').is_some_and(|(_, leaf)| leaf == key))
+        });
+        let first = candidates.next();
+        ensure!(
+            candidates.next().is_none(),
+            "{key}: ambiguous scoped SQL evidence"
+        );
+        Ok(first.map(|(name, rows)| (name.as_str(), rows.as_slice())))
+    }
+
     pub fn measured_sql_readout(
         &self,
         leaf: &AllocatedWireLeaf,
@@ -245,5 +263,46 @@ impl PipeSlotObligationSpec {
             );
         }
         Ok(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cartridge_compile::gpu_fit::EvidenceRole;
+
+    #[test]
+    fn compact_competitor_uses_only_fit_rows_from_one_scope() {
+        let mut e = FitEvidence::default();
+        let labels: Vec<_> = [EvidenceFold::Fit, EvidenceFold::Guard]
+            .into_iter()
+            .enumerate()
+            .map(|(row, fold)| EvidenceRow {
+                world_id: row.to_string(),
+                pack: "original".into(),
+                fold,
+                role: EvidenceRole::Positive,
+                row,
+            })
+            .collect();
+        let raw = TokenReadoutContrastSpec {
+            promote_token_ids: vec![TokenId::new(1)],
+            suppress_token_ids: vec![],
+            competitor_by_row: [(0, TokenId::new(2)), (1, TokenId::new(3))].into(),
+            suppress_weight: 1.0,
+        };
+        e.stages.insert("read/close".into(), labels.clone());
+        assert_eq!(
+            fit_token_contrast(&raw, &e, "close")
+                .unwrap()
+                .competitor_by_row,
+            [(0, TokenId::new(2))].into()
+        );
+        e.stages.insert("write/close".into(), labels);
+        assert!(fit_token_contrast(&raw, &e, "close")
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous"));
+        assert!(fit_token_contrast(&raw, &e, "read/close").is_ok());
     }
 }

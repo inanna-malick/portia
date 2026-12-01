@@ -4,6 +4,7 @@
 use super::normalize_wire_chunk;
 use crate::{CartridgeBank, Mode};
 use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, sync::Arc};
 
 /// Opaque witness newtype guaranteeing that an outbound worker wire chunk has been
 /// canonicalized through [`normalize_wire_chunk`] before crossing the JSON-over-stdio
@@ -197,7 +198,7 @@ pub enum GrammarCartridgeSpec {
     Unconstrained,
     /// Context-free grammar in `llguidance` Lark EBNF syntax (`start: ...`),
     /// loaded from a `.lark` grammar file and parameterized with live symbols (`PRAGMA table_info` / AST scope).
-    LarkGrammar(String),
+    LarkGrammar(Arc<String>),
     /// JSON Schema constraint (e.g. `Ask · Structured-GUI` widgets or typed JSON reports).
     JsonSchema(serde_json::Value),
     /// Closed, **non-empty** finite set of allowed literal strings/continuations (e.g. `ModeLabel`).
@@ -205,24 +206,29 @@ pub enum GrammarCartridgeSpec {
 }
 
 impl GrammarCartridgeSpec {
+    /// Share the original source buffer across cached specializations and mounted spans.
+    pub fn lark(source: impl Into<String>) -> Self {
+        Self::LarkGrammar(Arc::new(source.into()))
+    }
+
     pub fn result_payload() -> Self {
-        Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar())
+        Self::lark(portia_sql_types::ResultPayload::lark_grammar())
     }
 
     pub fn result_payload_with_row_limit(max: Option<usize>) -> Self {
-        Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar_with_row_limit(max))
+        Self::lark(portia_sql_types::ResultPayload::lark_grammar_with_row_limit(max))
     }
 
     pub fn result_payload_with_row_bounds(min: usize, max: Option<usize>) -> Self {
-        Self::LarkGrammar(portia_sql_types::ResultPayload::lark_grammar_with_row_bounds(min, max))
+        Self::lark(portia_sql_types::ResultPayload::lark_grammar_with_row_bounds(min, max))
     }
 
     pub fn sql_result_commit() -> Self {
-        Self::LarkGrammar(portia_sql_types::ResultPayload::sql_commit_lark_grammar())
+        Self::lark(portia_sql_types::ResultPayload::sql_commit_lark_grammar())
     }
 
     pub fn sql_result_commit_with_row_bounds(min: usize, max: Option<usize>) -> Self {
-        Self::LarkGrammar(
+        Self::lark(
             portia_sql_types::ResultPayload::sql_commit_lark_grammar_with_row_bounds(min, max),
         )
     }
@@ -234,11 +240,11 @@ impl GrammarCartridgeSpec {
     /// Lower any constrained [`GrammarCartridgeSpec`] into its canonical `llguidance` Lark string
     /// (`None` iff `Unconstrained`).
     #[must_use]
-    pub fn to_llguidance_lark(&self) -> Option<String> {
+    pub fn to_llguidance_lark(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Unconstrained => None,
-            Self::LarkGrammar(src) => Some(src.clone()),
-            Self::JsonSchema(schema) => Some(format!("start: %json {schema}")),
+            Self::LarkGrammar(src) => Some(Cow::Borrowed(src.as_str())),
+            Self::JsonSchema(schema) => Some(Cow::Owned(format!("start: %json {schema}"))),
             Self::LiteralSet(items) => {
                 let alts: Vec<String> = items
                     .as_slice()
@@ -252,7 +258,7 @@ impl GrammarCartridgeSpec {
                         format!("\"{escaped}\"")
                     })
                     .collect();
-                Some(format!("start: {}", alts.join(" | ")))
+                Some(Cow::Owned(format!("start: {}", alts.join(" | "))))
             }
         }
     }

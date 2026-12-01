@@ -3,7 +3,7 @@ mod layout;
 
 pub(crate) use layout::SourceLayout;
 use layout::PREFIXES;
-pub use layout::{Qwen35GeometryWitness, Qwen35LayerType};
+pub use layout::{GroupedQueryHeadError, GroupedQueryHeads, Qwen35GeometryWitness, Qwen35LayerType};
 
 use crate::{
     load_checkpoint_headers, Axis0SpliceBand, CheckpointPatchPlan, ColFill, LayerMlpAppendSpec,
@@ -135,7 +135,7 @@ impl Qwen35HybridWidenPlan {
         let dk = self.added_linear_key_heads;
         let dkv = self.added_kv_heads;
         let dv = mul(dk, g.linear_num_value_heads() / g.linear_num_key_heads())?;
-        let dq = mul(dkv, g.num_attention_heads() / g.num_key_value_heads())?;
+        let dq = mul(dkv, g.grouped_query_heads().queries_per_kv())?;
         let n = g.num_hidden_layers();
         let h = g.hidden_size();
         let m = g.intermediate_size();

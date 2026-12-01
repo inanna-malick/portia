@@ -269,7 +269,7 @@ fn span_cartridge_and_grammar_source_preserve_two_stage_spine_invariants() {
     assert!(!SpanGrammarSource::TurnStatefulAutomaton.embeds_in_manifest());
     assert!(SpanGrammarSource::StaticEmbeddedManifest.embeds_in_manifest());
 
-    let lark = GrammarCartridgeSpec::LarkGrammar("start: \"SELECT 1;\"".to_string());
+    let lark = GrammarCartridgeSpec::lark("start: \"SELECT 1;\"");
     let payload = SpanCartridge::mode_payload(Mode::Read, lark);
     assert_eq!(payload.weight_bank, CartridgeBank::ModePayload(Mode::Read));
     assert!(payload.is_constrained());

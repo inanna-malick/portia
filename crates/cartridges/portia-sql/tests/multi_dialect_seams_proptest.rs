@@ -5,6 +5,7 @@
 //! - `[Q-3a]` Zero `<tool_response>` coaching hints (`hint` deleted; veto messages clean)
 //! - `[Q-4b]` `> 10,000`-row SQLite exact `O(affected_rows)` write delta + `(epoch, schema_version)` catalog cache
 
+use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -69,7 +70,7 @@ fn inherited_verification_excludes_only_the_pending_mutation_target() {
 
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Write).unwrap()
         else { panic!("expected writable b"); };
-    let verifier = GrammarVerifier::new(synthetic_tokenizer(), GrammarUnderTest::Lark(grammar)).unwrap();
+    let verifier = GrammarVerifier::new(synthetic_tokenizer(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(grammar))).unwrap();
     for (table, allowed) in [("a", false), ("b", true)] {
         let sql = format!("DELETE FROM {table} WHERE id = 1;\n</sql>");
         assert_eq!(verifier.verify_string_greedy(&sql).unwrap().is_accepted(), allowed, "{sql}");
@@ -433,7 +434,7 @@ fn q1_column_generation_policy_enforces_dialect_invariant_lark_and_binder_rules(
 
         let suite = GrammarAuditSuite {
             name: format!("wave_m2_q1_{dialect:?}"),
-            grammar: GrammarUnderTest::Lark(lark),
+            grammar: GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark)),
             must_accept: must_accept.clone(),
             must_reject: must_reject.clone(),
             max_step_micros_budget: 250_000,
@@ -798,7 +799,7 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
     else {
         panic!("expected Probe LarkGrammar");
     };
-    let probe_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(probe_lark)).unwrap();
+    let probe_v = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(probe_lark))).unwrap();
     assert!(probe_v
         .verify_string_greedy("DESCRIBE dive_sites, dives, empty_notes;\n</sql>")
         .unwrap()
@@ -857,7 +858,7 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
     else {
         panic!("expected Read #2 LarkGrammar");
     };
-    let read2_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(read2_lark)).unwrap();
+    let read2_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(Arc::unwrap_or_clone(read2_lark))).unwrap();
     assert!(
         read2_v
             .verify_string_greedy("SELECT dive_id, site_code FROM dives WHERE max_depth_m >= 100;\n</sql>")

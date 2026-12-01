@@ -14,7 +14,7 @@ pub(super) fn test_plan(family: Option<&str>, d_model: usize, aux: Option<usize>
         layer_attention_kinds: (0..=target).map(|i| if i % 4 == 3 {LayerAttentionKind::FullGqa} else {LayerAttentionKind::GatedDeltaNet}).collect(),
         tie_word_embeddings: true, passthrough_rotary_dim: 32,
     };
-    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, SqlRecipeHardware{d_model,query_heads:Some(4),key_value_heads:Some(2)}, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
+    elaborate_sql_scale_circuit_plan(&test_tokenizer(), &topology, SqlRecipeHardware{d_model,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)}, aux, target, overlay, resolve_recipe_wire_style(Some(family)))
 }
 
 #[test]
@@ -220,6 +220,13 @@ fn lowered_sql_circuit_plan_json_stays_under_32kb_at_d_model_4096() {
         raw.get("circuit").is_none(),
         "derived SQL circuit must be omitted from JSON wire"
     );
+    assert_eq!(raw["fitting"]["require_all_leaves"], true);
+    assert!(raw["fitting"].get("required_stages").is_none());
+    let mut enumerated=raw.clone();
+    enumerated["fitting"]=serde_json::to_value(elaborate::sql_fit_program(&plan,false).unwrap()).unwrap();
+    assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(enumerated.clone()).is_ok());
+    enumerated["fitting"]["required_stages"].as_array_mut().unwrap().pop();
+    assert!(serde_json::from_value::<LoweredSqlCircuitPlan>(enumerated).is_err());
     let disp_obj = raw["domain_spec"]["gqa_habit_unblend"]["rules_by_disposition"]
         .as_object()
         .expect("rules_by_disposition object");
@@ -442,7 +449,21 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
         tie_word_embeddings: true, passthrough_rotary_dim: 32,
     };
     let plan = |topo: &portia_compiler::ir::PlanTopologyWitness| elaborate_sql_scale_circuit_plan(
-        &test_tokenizer(),topo,SqlRecipeHardware{d_model:32,query_heads:Some(4),key_value_heads:Some(2)},Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
+        &test_tokenizer(),topo,SqlRecipeHardware{d_model:32,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)},Some(1),5,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).unwrap();
+    use portia_arch::qwen_config::{GroupedQueryHeadError, GroupedQueryHeads};
+    let incomplete = Err(GroupedQueryHeadError::Missing);
+    let nonintegral = GroupedQueryHeads::try_new(5, 2);
+    let zero = GroupedQueryHeads::try_new(4, 0);
+    assert_eq!(nonintegral, Err(GroupedQueryHeadError::NonIntegral));
+    assert_eq!(zero, Err(GroupedQueryHeadError::ZeroCount));
+    assert_eq!(GroupedQueryHeads::try_new(4, 2).unwrap().queries_per_kv(), 2);
+    let elaborate = |topo: &portia_compiler::ir::PlanTopologyWitness, gqa| {
+        elaborate_sql_scale_circuit_plan(&test_tokenizer(), topo, SqlRecipeHardware { d_model: 32, gqa },
+            Some(1), 5, None, portia_core::QwenTurnWireStyle::PreThinkWithPlan)
+    };
+    for gqa in [incomplete, nonintegral, zero] {
+        assert!(elaborate(&topo, gqa).is_err());
+    }
     let hybrid=plan(&topo);
     assert_eq!(hybrid.relay_layers.unwrap(),SqlRelayLayers{next_gqa:Some(2),next_deltanet:Some(3)});
     assert_eq!(hybrid,serde_json::from_value(serde_json::to_value(&hybrid).unwrap()).unwrap());
@@ -450,8 +471,9 @@ fn sql_relay_targets_follow_the_supplied_attention_schedule() {
     topo.query_layout=QueryLayout::Plain;
     topo.passthrough_rotary_dim=0;
     let dense=plan(&topo);
+    assert_eq!(elaborate(&topo, incomplete).unwrap(), dense);
     assert!(dense.gqa_habit_unblend.is_none() && dense.deltanet_observation.is_none() && dense.relational_epistemic_bridge.is_none());
-    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,SqlRecipeHardware{d_model:32,query_heads:Some(4),key_value_heads:Some(2)},Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
+    assert!(elaborate_sql_scale_circuit_plan(&test_tokenizer(),&topo,SqlRecipeHardware{d_model:32,gqa:portia_arch::qwen_config::GroupedQueryHeads::try_new(4,2)},Some(1),6,None,portia_core::QwenTurnWireStyle::PreThinkWithPlan).is_err());
 }
 
 #[test]

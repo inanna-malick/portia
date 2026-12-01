@@ -65,6 +65,7 @@ struct HarvestCapture<'a> {
     equation_trigger_cursor: bool,
     local_bpe: Option<&'a HfPlainBpeEncoder>,
     sidecar_dir: &'a Path,
+    capture_path: &'a Path,
 }
 
 struct HarvestRows {
@@ -187,6 +188,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         equation_trigger_cursor,
         local_bpe: local_bpe.as_ref(),
         sidecar_dir: tmp_sc_dir.path(),
+        capture_path: out_spec_json,
     };
     let mut rows = capture.collect_root_rows(&mut worker, roots, CategoryPartition::CalibrationFit)?;
     let mut stance = if let Some(path) = stance_probe {
@@ -333,6 +335,10 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         sidecar_map.insert("quantitative_boundary_pass".into(), &boundaries.passes);
     }
     supervision::attach_histories(&mut fit_evidence, &groups, &background, hosts)?;
+    let history_receipt = fit_evidence.physical_histories.deflation_binding()?;
+    if let Some(row) = &history_receipt {
+        sidecar_map.insert("deflation_history_sha256".into(), std::slice::from_ref(row));
+    }
     write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
     let (mut binding_rcpt, _) =
         bind_and_verify_activation_sidecar(out_sidecar_safetensors, None, None)

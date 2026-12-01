@@ -13,7 +13,7 @@ pub use prefix_cache::{CalibrationPrefixSlotCache, MAX_CALIBRATION_PREFIX_SLOTS}
 pub use types::{
     CalibrationTurnTokens, classify_payload_capture_boundaries,
     validate_alternating_chatml_roles, validate_calibration_history, CalibrationHistoryEntry,
-    CalibrationPlanMode, CalibrationThinkingTrace, CalibrationThoughtEmission, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
+    CalibrationPlanMode, CalibrationThinkingTrace, CalibrationThoughtEmission, RejectedThinkingObservation, CalibrationTurnCapture, CaptureBoundary, CapturedPayloadBoundaryRow,
     CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
 };
 
@@ -289,13 +289,31 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let base_res = policy.resolve(CartridgeBank::Base);
     let mut span0_tids = Vec::new();
     let mut model_emission = None;
-    let generated_plan_line = step_post_think_untraced_thinking(
-        worker,
-        policy.resolve(CartridgeBank::ThinkingStance),
-        plan_mode,
-        &mut span0_tids,
-        &mut model_emission,
-    )?;
+    let requested_bank = CartridgeBank::ThinkingStance;
+    let resolved_bank = policy.resolve(requested_bank);
+    let mut unconsumed_sample = None;
+    let result = step_post_think_untraced_thinking(
+        worker, resolved_bank, plan_mode, &mut span0_tids, &mut model_emission, &mut unconsumed_sample,
+    );
+    let generated_plan_line = match result {
+        Ok(body) => body,
+        Err(source) => {
+            if source.downcast_ref::<portia_core::CoreProtocolError>().is_some()
+                || source.downcast_ref::<crate::SessionRunError>().is_some()
+            {
+                if let Some(emission) = model_emission {
+                    return Err(CalibrationError::RejectedThinking {
+                        observation: Box::new(RejectedThinkingObservation {
+                            turn_index, history_spans, requested_bank, resolved_bank,
+                            thinking_token_ids: span0_tids, emission, unconsumed_sample,
+                        }),
+                        source: Box::new(source),
+                    }.into());
+                }
+            }
+            return Err(source);
+        }
+    };
 
     // 3. Prefill `\n\n[MODE:` under `OrientTrunk` WITH `capture` -> `router_decision_layers`!
     let orient_res = policy.resolve(CartridgeBank::OrientTrunk);
@@ -443,6 +461,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     plan_mode: CalibrationPlanMode,
     span0_tids: &mut Vec<u32>,
     model_emission: &mut Option<CalibrationThoughtEmission>,
+    unconsumed_sample: &mut Option<(u32, String)>,
 ) -> Result<String> {
     let untraced = CaptureRequest::none();
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
@@ -515,15 +534,18 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             };
             let mut raw_think = match worker.generate_raw_tokens(raw_req) {
                 Ok(reply) => {
-                    crate::SessionRunError::check_raw_thinking_budget(&reply, 0, max_plan_tokens, POST_THINK_TURN_OPEN_PREFILL)?;
-                    let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids, reply.stop_reason)?;
+                    // The batch has already advanced KV. Record its acknowledged body before
+                    // strict budget and wire validation; the separate stop token is not consumed.
+                    let budget = crate::SessionRunError::check_raw_thinking_budget(&reply, 0, max_plan_tokens, POST_THINK_TURN_OPEN_PREFILL);
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
-                    *model_emission = Some(CalibrationThoughtEmission {
+                    let emission = model_emission.insert(CalibrationThoughtEmission {
                         stop_reason: Some(reply.stop_reason),
                         span_tokens: Some([emission_start, span0_tids.len()]),
                         text: reply.text.clone(),
                         token_ids: reply.emitted_token_ids,
                     });
+                    budget?;
+                    let body = thinking_tokens.checked_raw_body(&reply.text, &emission.token_ids, reply.stop_reason)?;
                     if let Some(body) = body {
                         return Ok(body.to_owned());
                     }
@@ -531,12 +553,13 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         .stop_reason.token_id()
                         .filter(|id| *id == thinking_tokens.think_close)
                     {
-                        let _ = worker.consume_token(
+                        let closed = worker.consume_token(
                             thinking_bank,
                             PenOwner::PayloadPen,
                             stop_tid,
                             &untraced,
                         )?;
+                        verify_consumed_id(stop_tid, &closed.token_ids)?;
                         span0_tids.push(stop_tid);
                         return Ok(reply.text);
                     }
@@ -548,7 +571,6 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     }) =>
                 {
                     let emitted = model_emission.insert(CalibrationThoughtEmission {
-                        stop_reason: Some(portia_core::relay::GenerationStopReason::LengthCapCensored),
                         span_tokens: Some([emission_start, emission_start]),
                         ..CalibrationThoughtEmission::default()
                     });
@@ -559,6 +581,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             (step == 0).then_some(GrammarCartridgeSpec::Unconstrained),
                             Some(decode_policy.thinking_sampling),
                         )?;
+                        *unconsumed_sample = Some((sampled.token_id, sampled.token_piece.clone()));
                         if sampled.token_id == thinking_tokens.im_end || sampled.token_id == thinking_tokens.endoftext {
                             emitted.stop_reason = Some(portia_core::relay::GenerationStopReason::StopToken { token_id: sampled.token_id });
                             let candidate = format!("{text}{}", sampled.token_piece);
@@ -568,12 +591,14 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         thinking_tokens.validate_close_piece(sampled.token_id, &sampled.token_piece)?;
                         text.push_str(&sampled.token_piece);
                         let body = thinking_tokens.checked_body(&text, &[sampled.token_id])?;
-                        worker.consume_token(
+                        let consumed = worker.consume_token(
                             thinking_bank,
                             PenOwner::PayloadPen,
                             sampled.token_id,
                             &untraced,
                         )?;
+                        verify_consumed_id(sampled.token_id, &consumed.token_ids)?;
+                        *unconsumed_sample = None;
                         span0_tids.push(sampled.token_id);
                         if sampled.token_id != thinking_tokens.think_close {
                             emitted.span_tokens = Some([emission_start, span0_tids.len()]);
@@ -585,6 +610,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             return Ok(body.to_owned());
                         }
                     }
+                    emitted.stop_reason.get_or_insert(portia_core::relay::GenerationStopReason::LengthCapCensored);
                     text
                 }
                 Err(err) => return Err(err),
