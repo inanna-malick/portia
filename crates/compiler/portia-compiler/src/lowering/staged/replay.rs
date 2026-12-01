@@ -33,6 +33,9 @@ pub struct StageCaptureRequest<'a> {
 /// Contiguous tokens actually consumed under one bank, including the receiver cursor.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CaptureBankSpan {
+    /// The phase selected by the protocol before installing a particular executable.
+    pub requested_bank: CartridgeBank,
+    /// The bank physically selected for these tokens in this observation.
     pub bank: CartridgeBank,
     pub token_ids: Vec<u32>,
 }
@@ -59,6 +62,48 @@ pub struct CaptureHistory {
     pub spans: Vec<CaptureBankSpan>,
 }
 
+impl CaptureHistory {
+    /// Match the source trajectory across physically different stage projections.
+    pub fn same_requested_cursor(&self, other: &Self) -> bool {
+        self.world_id == other.world_id
+            && self.pack == other.pack
+            && self.fold == other.fold
+            && self.role == other.role
+            && self.spans.len() == other.spans.len()
+            && self
+                .spans
+                .iter()
+                .zip(&other.spans)
+                .all(|(a, b)| a.requested_bank == b.requested_bank && a.token_ids == b.token_ids)
+    }
+
+    pub(crate) fn verify_effective_banks(
+        &self,
+        installed: &BTreeSet<CartridgeBank>,
+    ) -> Result<(), V2CompilerError> {
+        for span in &self.spans {
+            let expected = if installed.contains(&span.requested_bank) {
+                span.requested_bank
+            } else {
+                CartridgeBank::Base
+            };
+            if expected != span.bank {
+                return Err(err(format!("requested {:?} resolves to {expected:?} under the projected executable, worker observed {:?}", span.requested_bank, span.bank)));
+            }
+        }
+        if self.spans.is_empty()
+            || self.spans.iter().any(|s| s.token_ids.is_empty())
+            || self
+                .spans
+                .windows(2)
+                .any(|w| w[0].requested_bank == w[1].requested_bank)
+        {
+            return Err(err("empty or uncoalesced physical bank history"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputHistories {
     pub input: ReceiverInput,
@@ -78,6 +123,17 @@ fn err(reason: impl Into<String>) -> V2CompilerError {
         context: "physical capture replay",
         reason: reason.into(),
     }
+}
+
+pub(super) fn installed_banks(
+    manifest: Option<&crate::wire::WireCartridgeManifestJson>,
+) -> BTreeSet<CartridgeBank> {
+    manifest
+        .into_iter()
+        .flat_map(|m| &m.banks)
+        .filter(|(_, layers)| layers.values().any(|rows| !rows.is_empty()))
+        .map(|(key, _)| key.bank())
+        .collect()
 }
 
 impl CaptureStageSpec {
@@ -184,6 +240,7 @@ impl StageReplay {
     pub(super) fn verify(
         &mut self,
         expected: Option<&str>,
+        installed_banks: &BTreeSet<CartridgeBank>,
         stage: &CaptureStageSpec,
         registry: &CaptureRegistry,
         stages: &[CaptureStageSpec],
@@ -319,11 +376,7 @@ impl StageReplay {
                 let Some(last) = row.last() else {
                     return Err(err("empty replay history"));
                 };
-                if row.iter().any(|span| span.token_ids.is_empty())
-                    || row.windows(2).any(|p| p[0].bank == p[1].bank)
-                {
-                    return Err(err("bank history is empty or uncoalesced"));
-                }
+                origin.verify_effective_banks(installed_banks)?;
                 // Natural key states are read at their own earlier cursor, potentially during a
                 // different prefill bank, before the downstream reader's predecessors have fired.
                 if matches!(
@@ -334,7 +387,7 @@ impl StageReplay {
                 }
                 if !stage
                     .mount
-                    .co_mounted_with(MountPolicy::DynamicBank(last.bank))
+                    .co_mounted_with(MountPolicy::DynamicBank(last.requested_bank))
                 {
                     return Err(err("wrong receiver bank at the physical cursor"));
                 }
@@ -404,8 +457,9 @@ impl StageReplay {
                                                 crate::ir::Organ::PinIntent { .. }
                                             )
                                         })))
-                                    && g.mount_policy
-                                        .co_mounted_with(MountPolicy::DynamicBank(span.bank))
+                                    && g.mount_policy.co_mounted_with(MountPolicy::DynamicBank(
+                                        span.requested_bank,
+                                    ))
                             })
                             .map(|g| g.group_id),
                     );
@@ -424,7 +478,20 @@ pub(super) fn compare(
     groups: BTreeSet<usize>,
     (alloc, allocation_sha256): (&RegisterAllocationPlan, &str),
 ) -> Result<StageInterferenceReceipt, V2CompilerError> {
-    if reference.histories != deployed.histories {
+    if reference.histories.len() != deployed.histories.len()
+        || !reference
+            .histories
+            .iter()
+            .zip(&deployed.histories)
+            .all(|(a, b)| {
+                a.input == b.input
+                    && a.rows.len() == b.rows.len()
+                    && a.rows
+                        .iter()
+                        .zip(&b.rows)
+                        .all(|(a, b)| a.same_requested_cursor(b))
+            })
+    {
         return Err(err(
             "counterfactual replay used different token or bank histories",
         ));
@@ -480,16 +547,15 @@ pub(super) fn compare(
             stage.stage_index
         )));
     }
-    let mut history = Sha256::new();
-    serde_json::to_writer(
-        &mut history,
-        &reference
-            .histories
-            .iter()
-            .map(|h| &h.rows)
-            .collect::<Vec<_>>(),
-    )
-    .map_err(|e| err(e.to_string()))?;
+    let history_digest = |replay: &StageReplay| {
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            &mut hash,
+            &replay.histories.iter().map(|h| &h.rows).collect::<Vec<_>>(),
+        )
+        .map_err(|e| err(e.to_string()))?;
+        Ok::<_, V2CompilerError>(format!("{:x}", hash.finalize()))
+    };
     let [a, b] = hashes;
     Ok(StageInterferenceReceipt {
         stage_index: stage.stage_index,
@@ -499,7 +565,8 @@ pub(super) fn compare(
         allocation_sha256: allocation_sha256.into(),
         predecessor_executable_sha256: reference.executable_sha256.clone(),
         deployed_executable_sha256: deployed.executable_sha256.clone(),
-        history_sha256: format!("{:x}", history.finalize()),
+        predecessor_history_sha256: history_digest(reference)?,
+        deployed_history_sha256: history_digest(deployed)?,
         predecessor_inputs_sha256: format!("{:x}", a.finalize()),
         deployed_inputs_sha256: format!("{:x}", b.finalize()),
         min_signed_bf16_input_delta: min_signed,

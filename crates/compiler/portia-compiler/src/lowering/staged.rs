@@ -315,6 +315,7 @@ where
         )?;
         replay.verify(
             sha.as_deref(),
+            &replay::installed_banks(partial.as_ref()),
             stage,
             &registry,
             &cap_plan.stages,
@@ -378,6 +379,7 @@ where
             )?;
             observed.verify(
                 sha.as_deref(),
+                &replay::installed_banks(partial.as_ref()),
                 stage,
                 &physical,
                 &cap_plan.stages,

@@ -119,6 +119,7 @@ impl Run<'_> {
             groups,
             manifest,
             &self.layout.evidence,
+            self.layout.bank_routing.as_ref(),
         )?;
         let _native_tmp;
         if let Some(projected) = manifest.filter(|m| !m.pin_intents.is_empty()) {
@@ -271,7 +272,7 @@ pub(super) fn run(
             .evidence
             .installed_substrate_sha256
             .as_ref()
-            .is_none_or(|expected| expected == &substrate),
+            .is_some_and(|expected| expected == &substrate),
         "installed checkpoint differs from capture"
     );
     let work = workdir.canonicalize()?;
