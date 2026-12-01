@@ -1089,7 +1089,7 @@ fn qwen3_direct_weight_rectangular_gqa_untied_guard_tool_tokens_and_r2_16_export
     base_vocab.insert("<|fim_prefix|>".into(), row);
     std::fs::write(tok_collide_dir.join("tokenizer.json"), serde_json::to_vec(&collision).unwrap()).unwrap();
     let error = verify_qwen3_tool_and_stop_tokens(&tok_collide_dir, &layout).unwrap_err();
-    assert!(error.to_string().contains("conflicts with added token bindings"), "{error}");
+    assert!(error.to_string().contains(r#"model token "<|fim_prefix|>" conflicts with added token ID 151659"#), "{error}");
 
     // `static_only == true` with non-empty `include_banks` & `NativeSlotReplace` with `include_banks` fail closed:
     assert!(export_cartridge_to_safetensors_dir_with_receipt(
