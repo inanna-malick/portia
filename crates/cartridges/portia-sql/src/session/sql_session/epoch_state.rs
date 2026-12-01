@@ -144,9 +144,12 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn probed_table_names(&self) -> BTreeSet<TableName> {
-        self.inspect_epistemic_schema_state().map(|(_, current)| {
-            current.into_iter().map(|table| self.dialect_table_name(table.table_name)).collect()
-        }).unwrap_or_default()
+        if self.disclosed_schemas.is_empty() {
+            return BTreeSet::new();
+        }
+        self.inspect_epistemic_schema_state()
+            .map(|(_, current)| current.into_iter().map(|table| self.dialect_table_name(table.table_name)).collect())
+            .unwrap_or_default()
     }
 
     #[must_use]
@@ -242,7 +245,7 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
-        self.phase_at_observed_epoch(self.active_epoch(), self.disclosed_schemas.len())
+        self.phase_at_observed_epoch(self.active_epoch(), self.probed_table_names().len())
     }
 
     fn phase_at_observed_epoch(

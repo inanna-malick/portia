@@ -248,8 +248,8 @@ impl LiveSqlSessionDriver {
         .with_message(exec_limit_msg);
         let repeat = repeated.then(|| {
             let unread_probed_tables: Vec<String> = self
-                .disclosed_schemas
-                .keys()
+                .probed_table_names()
+                .iter()
                 .filter(|table| !self.task.read_tables.contains(*table))
                 .map(ToString::to_string)
                 .collect();
