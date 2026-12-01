@@ -161,7 +161,6 @@ pub fn bind_stage_calibration(
         }
         let Some(ob) = declared.get(leaf.label.as_str()) else {
             if matches!(leaf.wire.organ(), Organ::MarginAssist { .. }) {
-                let (evidence, _) = sql_readouts.as_ref().context("a measured margin needs its registered native readout")?;
                 let rail = evidence.receiver_rails.get(&leaf.label).context("missing rail for the scoped pre-MLP receiver")?;
                 let index = allocation.allocated_wires.iter().position(|w| w.label==leaf.label).context("unallocated margin receiver")?;
                 let trace = registry.observed_margins.get(&index).context("missing actual final-logit observations at the registered pivot")?;
