@@ -441,6 +441,39 @@ mod tests {
     };
 
     #[test]
+    fn label_scoped_pages_prove_joined_and_filtered_facts_only_for_visible_columns() {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup("CREATE TABLE bays(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+            CREATE TABLE receipts(id INTEGER PRIMARY KEY, bay INTEGER REFERENCES bays(id));
+            CREATE TABLE moves(id INTEGER PRIMARY KEY, bay INTEGER REFERENCES bays(id), receipt INTEGER);
+            INSERT INTO bays VALUES(1,'Oak'),(2,'Ash');
+            INSERT INTO receipts VALUES(11,1),(12,1),(21,2);
+            INSERT INTO moves VALUES(100,1,12),(200,2,21);").unwrap();
+        let mut turn = CausalTurn::new(ArcTemplate::GovernedRemediation, StoryBeat::Resolution,
+            ResolutionLocus::DbSettled);
+        turn.mutants.push(PredicateMutant {
+            kind: PredicateBoundary::MissingLineage,
+            sql: "UPDATE moves SET receipt=11 WHERE id=100; INSERT INTO receipts VALUES(13,1);".into(),
+        });
+        let page = |sql| WireVisiblePage {
+            relation: query_sqlite_relation(&db, sql).unwrap(), rows_truncated: false,
+        };
+        let receipts = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak'";
+        let movements = "SELECT m.receipt,m.bay FROM moves m JOIN bays b ON m.bay=b.id WHERE b.name='Oak'";
+        let fact = "SELECT r.id,m.receipt FROM receipts r JOIN moves m ON r.bay=m.bay WHERE r.bay=1";
+        let prove = |reads: Reads<'_>, wanted| observed_relation(&db, &turn, reads, wanted).unwrap();
+        assert!(prove(&[(receipts, &page(receipts)), (movements, &page(movements))], fact));
+        let missing = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak' AND r.id=11";
+        assert!(!prove(&[(missing, &page(missing)), (movements, &page(movements))], fact));
+        let clipped = WireVisiblePage { rows_truncated: true, ..page(receipts) };
+        assert!(!prove(&[(receipts, &clipped), (movements, &page(movements))], fact));
+        let subset = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak' AND r.id=12";
+        assert!(prove(&[(receipts, &page(receipts))], subset));
+        let hidden = "SELECT r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak'";
+        assert!(!prove(&[(hidden, &page(hidden))], subset));
+    }
+
+    #[test]
     fn parent_key_substitution_keeps_the_disclosed_identity_after_rekeying() {
         let db = SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteMemory).unwrap();
         db.execute_raw_setup("CREATE TABLE teams(id INTEGER PRIMARY KEY, name TEXT);
