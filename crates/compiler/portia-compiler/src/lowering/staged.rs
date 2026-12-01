@@ -27,7 +27,7 @@ pub use replay::{
     StageInterferenceReport, StagePass, StageReplay,
 };
 use std::collections::{BTreeMap, BTreeSet};
-pub use verify::{verify_stage_interference, CapturedStageInputs};
+pub use verify::{project_stage_manifest, verify_stage_interference, CapturedStageInputs};
 use portia_arch::ir_id::EpistemicBusId;
 
 pub(crate) type PrebuiltBusMap = BTreeMap<

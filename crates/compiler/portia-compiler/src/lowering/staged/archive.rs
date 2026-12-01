@@ -402,9 +402,16 @@ impl StageEvidenceArchive {
             ));
         }
         let plan = circuit.capture_plan()?;
-        if plan.requires_binding || self.stages.len() != plan.stages.len() {
+        if plan.requires_binding
+            || self.stages.len() > plan.stages.len()
+            || self
+                .stages
+                .iter()
+                .zip(&plan.stages)
+                .any(|(actual, planned)| actual.receiver_groups != planned.receiver_groups)
+        {
             return Err(invalid(
-                "fit source does not cover the resolved capture plan",
+                "fit source is not an ordered prefix of the resolved capture plan",
             ));
         }
         let stage = plan
@@ -412,7 +419,10 @@ impl StageEvidenceArchive {
             .iter()
             .find(|s| s.receiver_groups.contains(&group_id))
             .ok_or_else(|| invalid("unknown fit receiver group"))?;
-        let archive = &self.stages[stage.stage_index];
+        let archive = self
+            .stages
+            .get(stage.stage_index)
+            .ok_or_else(|| invalid("fit source lacks this receiver's measured predecessor pass"))?;
         if archive.receiver_groups != stage.receiver_groups {
             return Err(invalid("fit source belongs to alternate receivers"));
         }

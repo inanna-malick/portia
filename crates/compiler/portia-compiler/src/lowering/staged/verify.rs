@@ -20,16 +20,20 @@ fn invalid(reason: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(reason.into())
 }
 
-fn projected_executable(
+/// Materialize exactly the specified allocated groups, preserving their absolute slots and
+/// document-canonical IDs. An empty mount uses the unmodified checkpoint.
+pub fn project_stage_manifest(
     manifest: &WireCartridgeManifestJson,
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
-) -> Result<Option<String>, V2CompilerError> {
+) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
     if groups.is_empty() {
         return Ok(None);
     }
     let symbols = crate::ir::IrDocument::from_allocation(allocation);
     let mut projection = WireCartridgeManifestJson {
+        header: manifest.header.clone(),
+        checkpoint_compatibility: manifest.checkpoint_compatibility.clone(),
         base_intermediate_size: manifest.base_intermediate_size,
         widened_slots: manifest.widened_slots,
         ..Default::default()
@@ -119,7 +123,17 @@ fn projected_executable(
             }
         }
     }
-    Ok(Some(projection.physical_executable_sha256()?))
+    Ok(Some(projection))
+}
+
+fn projected_executable(
+    manifest: &WireCartridgeManifestJson,
+    allocation: &RegisterAllocationPlan,
+    groups: &BTreeSet<usize>,
+) -> Result<Option<String>, V2CompilerError> {
+    project_stage_manifest(manifest, allocation, groups)?
+        .map(|p| p.physical_executable_sha256())
+        .transpose()
 }
 
 /// Re-derive the schedule and projected group bytes, then replay both measured arms against the
