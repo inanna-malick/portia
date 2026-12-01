@@ -69,8 +69,6 @@ pub(in crate::cartridge_compile::gpu_fit) fn register(
     );
     let mut custody = BTreeMap::new();
     let mut signed = BTreeSet::new();
-    let mut on = BTreeSet::new();
-    let mut off = BTreeSet::new();
     for (row, h) in rows {
         let positive = row.role == EvidenceRole::Positive;
         let requested = h
@@ -105,19 +103,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn register(
                 && signed.insert((&row.pack, &row.world_id, row.fold, requested)),
             "{name}: repeated or relabelled phase carrier history"
         );
-        if row.role != EvidenceRole::Background {
-            let k = (&row.pack, &row.world_id, row.fold);
-            if positive {
-                on.insert(k);
-            } else {
-                off.insert(k);
-            }
-        }
     }
-    ensure!(
-        on == off && !on.is_empty(),
-        "{name}: each physical carrier world must supply both active and disarmed cursors"
-    );
     Ok(())
 }
 pub(in crate::cartridge_compile::gpu_fit) fn install(

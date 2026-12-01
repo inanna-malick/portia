@@ -144,7 +144,7 @@ impl<'a> StageForwardRequest<'a> {
         let mut histories = Vec::new();
         let mut lookup = BTreeMap::new();
         let mut inputs = Vec::new();
-        for (i, key) in order.into_iter().enumerate() {
+        for (i, key) in order.iter().copied().enumerate() {
             let rows = original_stage
                 .registered_rows(key, stage, alloc, evidence)?
                 .ok_or_else(|| bad(format!("missing registered physical inputs for {key:?}")))?;
@@ -183,6 +183,10 @@ impl<'a> StageForwardRequest<'a> {
                 history_indices: ids,
             });
         }
+        stage.verify_carrier_controls(alloc, |key| {
+            let index = order.iter().position(|k| *k == key)?;
+            Some(inputs[index].history_indices.iter().map(|&i| &histories[i]).collect())
+        })?;
         placement.verify(&mount, &histories)?;
         Ok(Self {
             schema_version: "portia-stage-forward-v2",
