@@ -89,40 +89,6 @@ pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<(
     Ok(())
 }
 
-/// Compare row indices for exact world-local deduplication, preserving the original unsigned-bit
-/// lexicographic order for negative values and signed zero.
-#[derive(Clone)]
-pub(super) struct WorldActivation<'a> {
-    world: u32,
-    first: Option<u64>,
-    rows: &'a CaptureRows,
-    index: usize,
-}
-
-impl Ord for WorldActivation<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.world.cmp(&other.world)
-            .then_with(|| self.first.cmp(&other.first))
-            .then_with(|| {
-                self.rows.row(self.index).iter().map(|v| v.to_bits())
-                    .cmp(other.rows.row(other.index).iter().map(|v| v.to_bits()))
-            })
-    }
-}
-
-impl PartialOrd for WorldActivation<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for WorldActivation<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for WorldActivation<'_> {}
 
 pub(in crate::nursery_cmd) fn execute_verified_driver_step(
     driver: &mut LiveSqlSessionDriver,
@@ -307,32 +273,6 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
 }
 
 impl<'a> OnPolicyOracleHarvester<'a> {
-    pub(super) fn activation_key(&self, row: usize) -> WorldActivation<'_> {
-        WorldActivation {
-            world: self.row_trajectory_ids[row],
-            first: self.pre_rows.row(row).first().map(|v| v.to_bits()),
-            rows: &self.pre_rows,
-            index: row,
-        }
-    }
-
-    pub(super) fn distinct_rows(&self, indices: impl Iterator<Item = usize>) -> Vec<usize> {
-        self.distinct_suppression_rows(indices, &BTreeSet::new())
-    }
-
-    #[allow(clippy::mutable_key_type, reason = "only the file-window cache mutates; world IDs and captured row bits are immutable")]
-    pub(super) fn distinct_suppression_rows(
-        &self,
-        indices: impl Iterator<Item = usize>,
-        positives: &BTreeSet<WorldActivation<'_>>,
-    ) -> Vec<usize> {
-        let mut seen = BTreeSet::new();
-        indices.filter(|&row| {
-            let key = self.activation_key(row);
-            !positives.contains(&key) && seen.insert(key)
-        }).collect()
-    }
-
     pub(in crate::nursery_cmd) fn new_with_aux_layer(
         worker: &'a mut StdioQwenWorkerClient,
         aux_layer: Option<usize>,

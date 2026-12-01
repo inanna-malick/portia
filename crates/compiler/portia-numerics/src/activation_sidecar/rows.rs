@@ -7,14 +7,18 @@ use portia_arch::error::V2CompilerError;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::ops::{Deref, Index, Range};
+use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 enum Segment {
     Owned(Vec<Vec<f64>>),
-    Mapped { file: File, data: Mmap, cols: usize },
+    Mapped {
+        file: File,
+        bytes: usize,
+        cols: usize,
+    },
 }
 
 /// A collection of row-major matrix segments. Active workers own their rows. Completed
@@ -34,7 +38,7 @@ const WINDOW_COUNT: usize = 4;
 #[derive(Debug)]
 struct ReadWindow {
     segment: usize,
-    first: usize,
+    offset: usize,
     mapping: Arc<Mmap>,
 }
 
@@ -43,7 +47,10 @@ pub struct CaptureRow<'a>(RowData<'a>);
 
 enum RowData<'a> {
     Owned(&'a [f64]),
+    #[cfg(target_endian = "little")]
     Mapped(Arc<Mmap>, Range<usize>),
+    #[cfg(target_endian = "big")]
+    Decoded(Vec<f64>),
 }
 
 impl<'a> From<&'a [f64]> for CaptureRow<'a> {
@@ -57,11 +64,15 @@ impl Deref for CaptureRow<'_> {
     fn deref(&self) -> &[f64] {
         match &self.0 {
             RowData::Owned(row) => row,
+            #[cfg(target_endian = "big")]
+            RowData::Decoded(data) => data,
+            #[cfg(target_endian = "little")]
             RowData::Mapped(mapping, range) => native_row(mapping, range.clone()),
         }
     }
 }
 
+#[cfg(target_endian = "little")]
 fn native_row(map: &Mmap, range: Range<usize>) -> &[f64] {
     // SAFETY: all maps contain immutable, validated little-endian F64 shards; window offsets
     // are multiples of eight. Slicing first bounds-checks every access. Maps used here exist
@@ -99,48 +110,113 @@ impl CaptureRows {
 
     /// Read a row while keeping at most four 1 MiB windows across all completed segments.
     /// A concurrent reader keeps its current window until the returned lease is dropped.
-    pub fn row(&self, index: usize) -> CaptureRow<'_> {
+    pub fn row(&self, index: usize) -> Result<CaptureRow<'_>, V2CompilerError> {
         let (segment, local) = self.locate(index);
-        let Segment::Mapped { file, data, cols } = &self.segments[segment].1 else {
-            return CaptureRow::from(&self[index]);
+        let (_, source) = self
+            .segments
+            .get(segment)
+            .ok_or_else(|| wire_err(format!("capture row {index} outside shard")))?;
+        let (file, bytes, stride) = match source {
+            Segment::Owned(rows) => return Ok(CaptureRow::from(rows[local].as_slice())),
+            Segment::Mapped { file, bytes, cols } => (file, *bytes, cols * size_of::<f64>()),
         };
-        let stride = cols * 8;
-        let rows_per_window = (WINDOW_BYTES / stride).max(1);
-        let first = (local / rows_per_window) * rows_per_window;
+        let row_offset = local * stride;
+        // Round down in bytes, independently of the row width. Keep enough overlap for one
+        // straddling row. memmap2 also observes the platform's native allocation granularity.
+        let offset = row_offset / WINDOW_BYTES * WINDOW_BYTES;
         let mut windows = self.windows.lock().unwrap_or_else(|err| err.into_inner());
-        let mapping = if let Some(slot) = windows
+        let mapping = if let Some(window) = windows
             .iter()
-            .position(|w| w.segment == segment && w.first == first)
+            .find(|w| w.segment == segment && w.offset == offset)
         {
-            Arc::clone(&windows[slot].mapping)
+            Arc::clone(&window.mapping)
         } else {
-            let offset = first * stride;
-            let len = (data.len() - offset).min(rows_per_window * stride);
-            // SAFETY: caller-owned shard files remain immutable for the entire capture.
-            let window = unsafe {
+            let len = (bytes - offset).min(WINDOW_BYTES.saturating_add(stride - size_of::<f64>()));
+            // SAFETY: each completed shard is immutable until every outstanding lease is dropped.
+            let map = unsafe {
                 memmap2::MmapOptions::new()
                     .offset(offset as u64)
                     .len(len)
                     .map(file)
-            };
-            let Ok(window) = window else {
-                // The shard's validated mapping remains available if OS resources prevent an
-                // additional mmap (e.g. a process at its mapping limit).
-                return CaptureRow::from(&self[index]);
-            };
-            let mapping = Arc::new(window);
+            }
+            .map_err(|err| {
+                wire_err(format!(
+                    "mapping capture row {index} at byte {offset}: {err}"
+                ))
+            })?;
             if windows.len() == WINDOW_COUNT {
                 windows.pop_front();
             }
+            let mapping = Arc::new(map);
             windows.push_back(ReadWindow {
                 segment,
-                first,
+                offset,
                 mapping: Arc::clone(&mapping),
             });
             mapping
         };
-        let offset = (local - first) * stride;
-        CaptureRow(RowData::Mapped(mapping, offset..offset + stride))
+        let start = row_offset - offset;
+        #[cfg(target_endian = "little")]
+        {
+            Ok(CaptureRow(RowData::Mapped(mapping, start..start + stride)))
+        }
+        #[cfg(target_endian = "big")]
+        {
+            Ok(CaptureRow(RowData::Decoded(
+                mapping[start..start + stride]
+                    .chunks_exact(8)
+                    .map(|word| f64::from_le_bytes(word.try_into().expect("eight-byte chunk")))
+                    .collect(),
+            )))
+        }
+    }
+
+    /// Give equal rows one class number, ordered lexicographically by canonical F64 bits.
+    /// The compiler can subsequently compare integers without performing fallible I/O in Ord.
+    pub fn lexical_row_classes(&self) -> Result<Vec<usize>, V2CompilerError> {
+        use std::cmp::Ordering;
+        let bits = |v: &f64| super::canonicalize_zero_f64(*v).to_bits();
+        let first = (0..self.len())
+            .map(|i| Ok(self.row(i)?.first().map(bits)))
+            .collect::<Result<Vec<_>, V2CompilerError>>()?;
+        let compare = |a: usize, b: usize| -> Result<Ordering, V2CompilerError> {
+            match first[a].cmp(&first[b]) {
+                Ordering::Equal => Ok(self
+                    .row(a)?
+                    .iter()
+                    .map(bits)
+                    .cmp(self.row(b)?.iter().map(bits))),
+                order => Ok(order),
+            }
+        };
+        // Fallible merge sort keeps only indices in memory, even when every first word is equal.
+        let mut order: Vec<_> = (0..self.len()).collect();
+        let mut merged = Vec::with_capacity(order.len());
+        let mut width = 1;
+        while width < order.len() {
+            for pair in order.chunks(width.saturating_mul(2)) {
+                let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+                while let (Some(&a), Some(&b)) = (left.first(), right.first()) {
+                    if compare(a, b)?.is_le() {
+                        merged.push(a);
+                        left = &left[1..];
+                    } else {
+                        merged.push(b);
+                        right = &right[1..];
+                    }
+                }
+                merged.extend_from_slice(left);
+                merged.extend_from_slice(right);
+            }
+            std::mem::swap(&mut order, &mut merged);
+            merged.clear();
+            width = width.saturating_mul(2);
+        }
+        let mut classes = vec![0; order.len()];
+        for pair in order.windows(2) {
+            classes[pair[1]] = classes[pair[0]] + usize::from(!compare(pair[0], pair[1])?.is_eq());
+        }
+        Ok(classes)
     }
 
     /// Transfer ownership of segments, rebasing their row numbers once.
@@ -158,12 +234,12 @@ impl CaptureRows {
     /// only completed shards. An unsuccessful spill leaves the source rows usable.
     pub fn spill(&mut self, path: &Path) -> Result<(), V2CompilerError> {
         let rows = self.len();
-        let cols = if rows == 0 { 0 } else { self.row(0).len() };
+        let cols = if rows == 0 { 0 } else { self.row(0)?.len() };
         let file = File::create_new(path)
             .map_err(|e| wire_err(format!("creating capture shard {}: {e}", path.display())))?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         for idx in 0..rows {
-            let row = self.row(idx);
+            let row = self.row(idx)?;
             if row.len() != cols || cols == 0 {
                 return Err(wire_err(format!(
                     "invalid capture shard {} row {idx} width {} (expected {cols})",
@@ -175,9 +251,11 @@ impl CaptureRows {
                 if !value.is_finite() {
                     return Err(super::non_finite_err(path, "capture shard", idx, col));
                 }
-                writer.write_all(&value.to_le_bytes()).map_err(|e| {
-                    wire_err(format!("writing capture shard {}: {e}", path.display()))
-                })?;
+                writer
+                    .write_all(&super::canonicalize_zero_f64(value).to_le_bytes())
+                    .map_err(|e| {
+                        wire_err(format!("writing capture shard {}: {e}", path.display()))
+                    })?;
             }
         }
         writer
@@ -210,30 +288,10 @@ impl CaptureRows {
         if rows == 0 {
             return Ok(Self::default());
         }
-        // SAFETY: the capture directory owner publishes immutable files by rename and never
-        // rewrites or truncates the mapped inode. The mapping is read-only and nonempty.
-        let data = unsafe { Mmap::map(&file) }
-            .map_err(|e| wire_err(format!("mapping capture shard {}: {e}", path.display())))?;
-        #[cfg(target_endian = "little")]
-        {
-            Ok(Self {
-                segments: vec![(rows, Segment::Mapped { file, data, cols })],
-                ..Self::default()
-            })
-        }
-        #[cfg(target_endian = "big")]
-        {
-            // On big-endian hosts convert once so indexing can still return native f64 slices.
-            let owned = data
-                .chunks_exact(cols * 8)
-                .map(|row| {
-                    row.chunks_exact(8)
-                        .map(|word| f64::from_le_bytes(word.try_into().expect("eight-byte chunk")))
-                        .collect()
-                })
-                .collect();
-            Ok(Self::from(owned))
-        }
+        Ok(Self {
+            segments: vec![(rows, Segment::Mapped { file, bytes, cols })],
+            ..Self::default()
+        })
     }
 }
 
@@ -245,21 +303,6 @@ impl From<Vec<Vec<f64>>> for CaptureRows {
             Self {
                 segments: vec![(rows.len(), Segment::Owned(rows))],
                 ..Self::default()
-            }
-        }
-    }
-}
-
-impl Index<usize> for CaptureRows {
-    type Output = [f64];
-
-    fn index(&self, index: usize) -> &Self::Output {
-        let (segment, local) = self.locate(index);
-        match &self.segments[segment].1 {
-            Segment::Owned(rows) => &rows[local],
-            Segment::Mapped { data, cols, .. } => {
-                let start = local * cols * 8;
-                native_row(data, start..start + cols * 8)
             }
         }
     }
@@ -278,7 +321,7 @@ mod tests {
         let mut truncated = CaptureRows::from(original[..2].to_vec());
         let path = dir.path().join("one");
         truncated.spill(&path).unwrap();
-        assert_eq!(truncated[0][0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(truncated.row(0).unwrap()[0].to_bits(), 0.0_f64.to_bits());
         let mut merged = CaptureRows::default();
         merged.append(CaptureRows::open(&path, 2, 2).unwrap());
         let mut tail = CaptureRows::from(vec![original[2].clone()]);
@@ -289,7 +332,7 @@ mod tests {
         absent.spill(&empty).unwrap();
         merged.append(CaptureRows::open(&empty, 0, 2).unwrap());
         assert_eq!(merged.len(), 3);
-        assert_eq!(&merged[2], &original[2]);
+        assert_eq!(&*merged.row(2).unwrap(), &original[2]);
         let geometry = vec![vec![100.0]];
         let reference = dir.path().join("reference.safetensors");
         let output = dir.path().join("output.safetensors");
@@ -328,9 +371,9 @@ mod tests {
         file.set_len((count * WINDOW_BYTES) as u64).unwrap();
         drop(file);
         let rows = CaptureRows::open(&path, count * WINDOW_BYTES / 8, 1).unwrap();
-        let first = rows.row(0);
+        let first = rows.row(0).unwrap();
         for window in 1..count {
-            assert_eq!(&*rows.row(window * WINDOW_BYTES / 8), &[0.0]);
+            assert_eq!(&*rows.row(window * WINDOW_BYTES / 8).unwrap(), &[0.0]);
         }
         assert_eq!(rows.windows.lock().unwrap().len(), WINDOW_COUNT);
         assert_eq!(&*first, &[0.0]);
@@ -348,5 +391,46 @@ mod tests {
             assert!(rows.spill(&dir.path().join(idx.to_string())).is_err());
             assert_eq!(rows.len(), len);
         }
+    }
+
+    #[test]
+    fn straddling_rows_and_signed_zero_classes_survive_window_eviction() {
+        use std::io::{Seek, SeekFrom};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seven-cols");
+        let stride = 7 * 8;
+        let edge = WINDOW_BYTES / stride;
+        let count = edge * 7;
+        let mut file = File::create_new(&path).unwrap();
+        file.set_len((count * stride) as u64).unwrap();
+        file.seek(SeekFrom::Start((edge * stride) as u64)).unwrap();
+        for v in 1..=7 {
+            file.write_all(&(v as f64).to_le_bytes()).unwrap();
+        }
+        drop(file);
+        let rows = CaptureRows::open(&path, count, 7).unwrap();
+        let lease = rows.row(edge).unwrap();
+        for i in 1..7 {
+            rows.row(i * edge).unwrap();
+        }
+        assert_eq!(&*lease, &[1., 2., 3., 4., 5., 6., 7.]);
+        assert!(rows
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|w| w.offset % WINDOW_BYTES == 0));
+        assert!(rows.row(count).is_err());
+
+        let mut small = CaptureRows::from(vec![
+            vec![0., 2.],
+            vec![-0., 1.],
+            vec![0., 1.],
+            vec![-3., 0.],
+        ]);
+        let ranks = small.lexical_row_classes().unwrap();
+        assert_eq!(ranks, [1, 0, 0, 2]);
+        small.spill(&dir.path().join("classes")).unwrap();
+        assert_eq!(small.lexical_row_classes().unwrap(), ranks);
     }
 }
