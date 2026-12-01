@@ -274,14 +274,12 @@ fn grade(
                 else {
                     return Err(F::InvalidSql);
                 };
-                if commits.is_empty() {
-                    if is_trace {
-                        for reference in &node.scenario.evidence_sql {
-                            evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
-                        }
-                        if let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &node.oracle {
-                            evidence::operational_probe(node, &db, &ledger, index, causal_probe_sql)?;
-                        }
+                if commits.is_empty() && is_trace {
+                    for reference in &node.scenario.evidence_sql {
+                        evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
+                    }
+                    if let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &node.oracle {
+                        evidence::operational_probe(node, &db, &ledger, index, causal_probe_sql)?;
                     }
                 }
                 let snap_before_step = TypedDbSnapshot::capture(&candidate)?;

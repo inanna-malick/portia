@@ -136,7 +136,7 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
             "--out-dir",
             &gate1_tmp.path().to_string_lossy(),
         ]);
-        if let Some(ref cart) = cart_file_opt {
+        if let Some(cart) = cart_file_opt {
             g1_cmd.args(["--cartridge", &cart.to_string_lossy()]);
         }
         if let Some(sk) = sk_file_opt {
