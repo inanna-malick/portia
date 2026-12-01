@@ -179,12 +179,20 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
                 return grammar;
             };
             if let Some(s) = current {
-                groups
-                    .entry(s.family)
-                    .or_default()
-                    .entry(rhs)
-                    .or_default()
-                    .push(s.position.into());
+                let alternatives = groups.entry(s.family).or_default();
+                let position = usize::from(s.position);
+                // The capped projection ends with the same FROM rule at every column.
+                // At earlier columns it follows a comma continuation as the final
+                // top-level arm. A single trailing symbol is outside every EBNF group.
+                if let Some((continuation, exit)) = rhs.rsplit_once(" | ").filter(|(_, exit)| {
+                    !exit.is_empty() && exit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }) {
+                    for arm in [continuation, exit] {
+                        alternatives.entry(arm.to_owned()).or_default().push(position);
+                    }
+                } else {
+                    alternatives.entry(rhs).or_default().push(position);
+                }
             } else {
                 let _ = writeln!(out, "{name}{params}: {rhs}");
             }
@@ -196,6 +204,7 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
         let _ = write!(out, "projection_{family}::_: ");
         for (index, (rhs, mut positions)) in productions.into_iter().enumerate() {
             positions.sort_unstable();
+            positions.dedup();
             let guard = condition_on(POSITION, &positions);
             if index > 0 {
                 out.push_str(" | ");
