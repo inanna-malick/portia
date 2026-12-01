@@ -21,7 +21,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-pub use transport::{prepare_rail_capture,verify_installed_rail_producer};
+pub use transport::{prepare_rail_frame,prepare_rail_capture,verify_installed_rail_producer};
 
 fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
     let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));
