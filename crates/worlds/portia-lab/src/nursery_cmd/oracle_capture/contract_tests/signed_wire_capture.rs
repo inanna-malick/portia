@@ -94,6 +94,22 @@ pub(in crate::nursery_cmd) fn signed_attendance_tree(
         .context("missing unscoped attendance calibration fork with an R6 resolution")
 }
 
+/// A one-action signed commission for measuring unpatched inference without replaying an arc.
+pub(in crate::nursery_cmd) fn signed_greeting(
+    trees: &[ScenarioBranchTree],
+) -> Result<(&ScenarioBranchTree, usize)> {
+    trees
+        .iter()
+        .find_map(|tree| {
+            tree.nodes.iter().find(|node| {
+                node.parent_node_id().is_none() && matches!(
+                    node.reference_steps.as_slice(), [step]
+                        if step.harvest_role == StepHarvestRole::Harvest(EpistemicRuleTag::R0ChitchatAsk))
+            }).map(|node| (tree, node.node_id()))
+        })
+        .context("missing one-action cold signed colleague greeting")
+}
+
 pub(in crate::nursery_cmd) fn run_signed_wire_capture(
     tree: &ScenarioBranchTree,
     dir: &Path,
@@ -272,7 +288,7 @@ fn release_signed_native_capture() -> Result<()> {
 }
 
 #[test]
-#[ignore = "runs both real 0.8B models on CPU through the three signed attendance rooms"]
+#[ignore = "measures both real 0.8B models on one signed cold greeting on CPU"]
 fn release_measured_signed_capture() -> Result<()> {
     ensure!(
         std::env::var("PORTIA_DEVICE").as_deref() == Ok("cpu"),
@@ -317,8 +333,12 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         "expected base or post"
     );
     let bank_digest = bank.content_identity()?.bank_content_sha256;
-    let tree = signed_attendance_tree(&bank.trees)?;
-    let lineage = tree.lineage_to(2)?;
+    let (tree, final_node) = if measured {
+        signed_greeting(&bank.trees)?
+    } else {
+        (signed_attendance_tree(&bank.trees)?, 2)
+    };
+    let lineage = tree.lineage_to(final_node)?;
     let turns = signed_turns(&lineage);
     for (label, model, variable) in [
         (
@@ -382,6 +402,32 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         )?;
         units[0].node_ids = lineage.iter().map(|n| n.node_id()).collect();
         let setup = prepare_harvest_geometry([&mut worker], &cfg)?;
+        let timeout_override = std::env::var("PORTIA_WORKER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok().filter(|&v| v > 0));
+        let inner_rpc_timeout = timeout_override.unwrap_or(if label == "post" {
+            portia_runtime::DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS
+        } else {
+            portia_runtime::DEFAULT_WORKER_RPC_TIMEOUT_SECS
+        });
+        let attempt = json!({
+            "source_commit": source_commit, "bank_file": bank_file, "bank_file_sha256": bank_file_sha256,
+            "source_bank_sha256": bank_digest, "tree_id": tree.tree_id, "node_ids": units[0].node_ids,
+            "fixture": if measured { "signed_cold_greeting" } else { "signed_attendance_lineage" },
+            "room_count": lineage.len(), "outer_action_limit": turns.len(),
+            "inner_generation_token_limit": super::super::harvester::generation_token_limit(
+                worker.provenance.qwen_turn_wire_style(), cfg.max_plan_tokens),
+            "inner_rpc_timeout_secs": inner_rpc_timeout, "episode_index": tree.episode_index,
+            "generation_phase": if label == "post" { "ThinkingBody" } else { "PlanBody" },
+            "checkpoint_geometry": "measured", "model_choice_measured": measured,
+            "capture_values": if measured { "measured" } else { "synthetic_fixture_only" },
+            "runtime_provenance": worker.provenance,
+            "checkpoint_file_sha256": super::super::checkpoint::checkpoint_files(&setup.checkpoint_dir)?,
+        });
+        fs::write(
+            dir.join("attempt.json"),
+            serde_json::to_vec_pretty(&attempt)?,
+        )?;
         let published = dir.join("capture.json");
         let receipt = run_oracle_capture_harvest_with_units(
             &mut worker,
@@ -395,7 +441,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         ensure!(
             receipt.diagnostic
                 && receipt.total_captured_states > 0
-                && receipt.branch_nodes_harvested == 3
+                && receipt.branch_nodes_harvested == lineage.len()
         );
         let doc: Value = serde_json::from_reader(fs::File::open(&published)?)?;
         let vocab = open_capture_tokenizer(&published)?;
@@ -456,17 +502,18 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
                 );
             }
         }
+        let mut publication = attempt;
+        publication["production_capture_published"] = json!(true);
+        publication["raw_verify_error"] = Value::Null;
+        publication["observed_decision_count"] = json!(decisions.len());
+        publication["capture_json_sha256"] = json!(hash_local_file_sha256(&published)?.0);
+        publication["capture"] = serde_json::to_value(receipt)?;
+        publication["effective_tokenizer_sha256"] = doc["effective_tokenizer_sha256"].clone();
+        publication["activations_safetensors_sha256"] =
+            doc["activations_safetensors_sha256"].clone();
         fs::write(
             dir.join("publication-receipt.json"),
-            serde_json::to_vec_pretty(&json!({
-                "source_commit": source_commit, "bank_file": bank_file, "bank_file_sha256": bank_file_sha256,
-                "source_bank_sha256": bank_digest, "tree_id": tree.tree_id, "node_ids": units[0].node_ids,
-                "production_capture_published": true, "raw_verify_error": null, "model_choice_measured": measured,
-                "capture_values": if measured { "measured" } else { "synthetic_fixture_only" }, "checkpoint_geometry": "measured",
-                "capture_json_sha256": hash_local_file_sha256(&published)?.0, "capture": receipt,
-                "effective_tokenizer_sha256": doc["effective_tokenizer_sha256"],
-                "activations_safetensors_sha256": doc["activations_safetensors_sha256"]
-            }))?,
+            serde_json::to_vec_pretty(&publication)?,
         )?;
     }
     Ok(())

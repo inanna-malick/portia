@@ -21,7 +21,7 @@ pub use checkpoint::open_capture_tokenizer;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
-pub(in crate::nursery_cmd) use contract_tests::signed_wire_capture::{run_signed_wire_capture, signed_attendance_tree};
+pub(in crate::nursery_cmd) use contract_tests::signed_wire_capture::{run_signed_wire_capture, signed_attendance_tree, signed_greeting};
 pub(in crate::nursery_cmd) mod isobar_bridge;
 pub(in crate::nursery_cmd) mod harvester;
 pub(crate) mod obligations;

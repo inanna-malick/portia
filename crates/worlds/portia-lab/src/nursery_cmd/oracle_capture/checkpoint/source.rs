@@ -15,7 +15,7 @@ pub(super) fn digest(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
-fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
+pub(in crate::nursery_cmd::oracle_capture) fn checkpoint_files(path: &Path) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     let mut names = safetensors_surgeon::discover_checkpoint_shards(path)?.shard_filenames;
     for name in [

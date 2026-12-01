@@ -1,6 +1,8 @@
 //! A completed physical tree is independent of the worker's KV cache. Save its measured rows
 //! and evidence as one immutable directory, then resume in the original tree and row order.
 mod source;
+#[cfg(test)]
+pub(super) use source::checkpoint_files;
 mod tokenizer;
 pub use tokenizer::open_capture_tokenizer;
 pub(super) use tokenizer::{CaptureTokenizer, TokenizerBinding};

@@ -26,6 +26,15 @@ use portia_sql::session::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn generation_token_limit(style: QwenTurnWireStyle, configured: usize) -> usize {
+    if style.is_post_think() {
+        configured.max(512)
+    } else {
+        configured.max(1)
+    }
+}
+
+
 /// Positive domain sum type returned by [`validate_calibration_payload`], making `Mode::Result`
 /// row presence (`EmptyRows | NonEmptyRows`) and void-payload modes (`Write | Read | Probe | Ask | Abstain`)
 /// explicit without overloaded `Option<bool>` states.
@@ -473,11 +482,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         };
         let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
         let plan_mode = CalibrationPlanMode::OnPolicy {
-            max_plan_tokens: if self.wire_style.is_post_think() {
-                self.max_plan_tokens.max(512)
-            } else {
-                self.max_plan_tokens
-            },
+            max_plan_tokens: generation_token_limit(self.wire_style, self.max_plan_tokens),
         };
         let worker_ref = self
             .worker

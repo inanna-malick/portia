@@ -1,6 +1,6 @@
 //! Release-gated CPU replay of sealed operational rooms through the normal live worker runner.
 use crate::nursery_cmd::{
-    oracle_capture::{run_signed_wire_capture, signed_attendance_tree},
+    oracle_capture::{run_signed_wire_capture, signed_attendance_tree, signed_greeting},
     scenario_tree::{
         bank_io::{load_scenario_bank_json, NurseryScenarioBankJson},
         node_runner::{execute_single_scenario_node, with_phase_observer, NodeParentFrontier},
@@ -542,27 +542,10 @@ fn release_wire_baseline() -> Result<()> {
                 }
             }
             if channel == InteractionChannel::HumanColleague {
-                let (episode, id) = calibration
-                    .bank
-                    .trees
-                    .iter()
-                    .find_map(|tree| {
-                        tree.nodes
-                            .iter()
-                            .find(|n| {
-                                n.reference_steps.first().is_some_and(|step| {
-                                    step.harvest_role
-                                        == portia_nursery::procedural_sql::StepHarvestRole::Harvest(
-                                            portia_core::EpistemicRuleTag::R0ChitchatAsk,
-                                        )
-                                })
-                            })
-                            .map(|n| (tree.episode_index, n.node_id()))
-                    })
-                    .context("no signed colleague greeting")?;
+                let (greeting, id) = signed_greeting(&calibration.bank.trees)?;
                 run.branch(
                     &calibration,
-                    episode,
+                    greeting.episode_index,
                     "calibration-greeting",
                     &[(id, Case::TaskstartGreeting)],
                 )?;
