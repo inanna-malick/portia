@@ -354,7 +354,7 @@ fn visit_circuit<P: PlacementSymbols>(c: &mut Circuit<P>, map: &mut impl Remap) 
                     ..
                 }
                 | Organ::SubmergedPointer { .. }
-                | Organ::MarginAssist { .. }
+                | Organ::PhaseCarrier { .. } | Organ::MarginAssist { .. }
                 | Organ::DeltaNetControl { .. }
                 | Organ::ResidualRotation { .. } => {}
             }

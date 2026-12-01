@@ -1,6 +1,7 @@
 //! Automatic Neural Register Allocator, Distributive Scope Resolver, & $\mathfrak{so}(d)$ Coalesce
 //! Equivalence Planner (`ir::regalloc`).
 
+mod phase_carrier;
 mod slots;
 
 use self::slots::finalize_register_plan;
@@ -127,6 +128,7 @@ impl RegisterAllocationPlan {
                     | crate::ir::Organ::EpistemicRead { bus, .. } => {
                         serde_json::to_value((bus.window(), bus.symbolic_copy_heads()))
                     }
+                    organ @ crate::ir::Organ::PhaseCarrier { .. } => serde_json::to_value(organ),
                     crate::ir::Organ::PinIntent { clipboard } => serde_json::to_value(symbols.published_clipboard(clipboard.clone())?),
                     crate::ir::Organ::DeltaNetControl {
                         window, actuation, ..
