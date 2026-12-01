@@ -5,7 +5,7 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 
 use super::automaton::{CatalogDiscovery, EpistemicSqlGrammarCartridge};
 use crate::grammar_trie::lark::{
-    compile_schema_ident_lark_rule_and_terminal, assemble_specialized_portable_lark,
+    compile_describe_batch, assemble_specialized_portable_lark,
     ReadGrammarTier,
 };
 
@@ -92,12 +92,6 @@ pub fn compile_epistemic_span_grammar(
                 if cart.phase.write_confirm.is_vetoed() { bail!("Mode::Probe is sealed: operator Veto is latched for the current task"); }
                 bail!("Mode::Probe is sealed: catalog is already fully probed");
             }
-            let unprobed = cart.unprobed_tables();
-            let compiled_probe_tables = compile_schema_ident_lark_rule_and_terminal(
-                unprobed.iter().map(|s| s.as_str()),
-                "PROBE_TABLE_IDENT",
-                cart.dialect,
-            );
             let paged = match cart.catalog {
                 CatalogDiscovery::Undiscovered => false,
                 CatalogDiscovery::PaginationEligible => true,
@@ -107,19 +101,17 @@ pub fn compile_epistemic_span_grammar(
                 }
             };
             let catalog_rule = if paged { "catalog_page" } else { "(\"SHOW TABLES\" | \"show tables\")" };
-            let (start_rhs, term_suffix) =
-                match (cart.catalog.is_discovered(), compiled_probe_tables) {
-                    (false, _) | (true, None) => (catalog_rule.to_string(), String::new()),
-                    (true, Some((table_rhs, term_def))) => {
-                        let def_suffix = term_def.map(|d| format!("\n{d}")).unwrap_or_default();
-                        let max_extra = crate::bound_sql::MAX_DESCRIBE_TABLES - 1;
-                        (
-                            format!("(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{{1,4}}/ probe_tbl (probe_next probe_tbl){{0,{max_extra}}}"),
-                            format!("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]{{0,4}}(DESCRIBE|describe)[ \\t\\r\\n]{{1,4}}/\nprobe_tbl: {table_rhs}{def_suffix}"),
-                        )
-                    }
-                };
-            let start_rhs = if paged && start_rhs != catalog_rule { format!("({catalog_rule} | ({start_rhs}))") } else { start_rhs };
+            let batch = if cart.catalog.is_discovered() {
+                compile_describe_batch(cart.unprobed_tables().into_iter().map(String::as_str), cart.dialect)?
+            } else {
+                None
+            };
+            let describe = "(\"DESCRIBE\" | \"describe\") /[ \\t\\r\\n]{1,4}/ probe_at_0";
+            let (start_rhs, term_suffix) = match batch {
+                Some(rules) if paged => (format!("({catalog_rule} | ({describe}))"), rules),
+                Some(rules) => (describe.to_string(), rules),
+                None => (catalog_rule.to_string(), String::new()),
+            };
             let page_rules = if paged { concat!(
                 "\ncatalog_page: (\"SHOW TABLES\" | \"show tables\") ((\" LIKE \" | \" like \") LIKE_PATTERN)? ((\" LIMIT \" | \" limit \") PAGE_LIMIT)? ((\" OFFSET \" | \" offset \") PAGE_OFFSET)?",
                 "\nLIKE_PATTERN: /'(?:[^'\\p{Cc}]|''){1,64}'/",

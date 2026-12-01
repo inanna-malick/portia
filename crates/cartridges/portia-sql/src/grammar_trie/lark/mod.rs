@@ -29,4 +29,4 @@ pub use keywords_and_idents::{
     specialize_portable_lark_for_schemas_with_tier,
     PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS, SQLITE_RESERVED_KEYWORDS,
 };
-pub(in crate::grammar_trie) use keywords_and_idents::compile_schema_ident_lark_rule_and_terminal;
+pub(in crate::grammar_trie) use keywords_and_idents::compile_describe_batch;

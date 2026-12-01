@@ -2,6 +2,7 @@
 //! 3-dialect reserved keyword tables, and programmatic schema-parameterized `llguidance` lowering.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use crate::schema::TableSchema;
 
@@ -474,18 +475,63 @@ fn schema_ident_terminal<'a>(
     ))
 }
 
-/// Compatibility helper returning `(terminal_name, Some(terminal_def))` for callers in
-/// `epistemic_cartridge`.
-pub(in crate::grammar_trie) fn compile_schema_ident_lark_rule_and_terminal<'a, I>(
-    idents: I,
-    terminal_name: &str,
+/// A path through the batch remembers the physical identities of its previous
+/// targets. With four targets only three indices need to cross a separator.
+pub(in crate::grammar_trie) fn compile_describe_batch<'a>(
+    idents: impl IntoIterator<Item = &'a str>,
     dialect: SqlDialectKind,
-) -> Option<(String, Option<String>)>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let term_def = schema_ident_terminal(idents, terminal_name, dialect, true)?;
-    Some((terminal_name.to_string(), Some(term_def)))
+) -> anyhow::Result<Option<String>> {
+    use crate::bound_sql::MAX_DESCRIBE_TABLES;
+
+    const FIELD_BITS: usize = u64::BITS as usize / (MAX_DESCRIBE_TABLES - 1);
+    let tables: BTreeSet<_> = idents.into_iter()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| crate::TableName::for_dialect(name, dialect))
+        .collect();
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(tables.len() <= 1 << FIELD_BITS, "too many distinct DESCRIBE targets for the native batch grammar");
+    let mut rules = String::from("\nprobe_next: \", \" | \",\" | /;[ \\t\\r\\n]{0,4}(DESCRIBE|describe)[ \\t\\r\\n]{1,4}/\n");
+    for (index, table) in tables.iter().enumerate() {
+        let terminal = format!("PROBE_TABLE_{index}");
+        if let Some(def) = schema_ident_terminal([table.as_str()], &terminal, dialect, true) {
+            let _ = writeln!(rules, "{def}");
+        }
+    }
+    let depth = tables.len().min(MAX_DESCRIBE_TABLES);
+    for position in 0..depth {
+        let parameter = if position == 0 { "" } else { "::_" };
+        let _ = write!(rules, "probe_at_{position}{parameter}: ");
+        for index in 0..tables.len() {
+            if index > 0 {
+                rules.push_str(" | ");
+            }
+            let _ = write!(rules, "( PROBE_TABLE_{index}");
+            if position + 1 < depth {
+                let next = position + 1;
+                if position == 0 {
+                    let _ = write!(rules, " probe_more_{next}::{index}");
+                } else {
+                    let with_index = (index as u64) << (position * FIELD_BITS);
+                    let _ = write!(rules, " probe_more_{next}::bit_or({with_index:#x})");
+                }
+            }
+            rules.push_str(" )");
+            if let Some(guard) = (0..position).map(|previous| {
+                let start = previous * FIELD_BITS;
+                format!("ne([{start}:{}], {index})", start + FIELD_BITS)
+            }).reduce(|left, right| format!("and({left}, {right})")) {
+                let _ = write!(rules, " %if {guard}");
+            }
+        }
+        rules.push('\n');
+        if position > 0 {
+            // EBNF applies inside the rule, after the previous index has been stored.
+            let _ = writeln!(rules, "probe_more_{position}::_: (probe_next probe_at_{position}::_)? %if le(_, 0xffffffffffffffff)");
+        }
+    }
+    Ok(Some(rules))
 }
 
 fn specialize_portable_lark_for_schemas(
