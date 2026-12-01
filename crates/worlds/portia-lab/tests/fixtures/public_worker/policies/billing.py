@@ -75,6 +75,11 @@ def retained_requested(text):
     )
 
 
+def credit_requested(text):
+    return bool(re.search(r"\b(?:credits?|refunds?|reimbursements?)\b|"
+                          r"\b(?:due|owed|payable|paid)\s+back\b", text, re.I))
+
+
 def full_history_requested(text):
     return bool(
         re.search(r"\b(?:report|show|give|return|list)\b", text, re.I)
@@ -89,7 +94,7 @@ def full_history_requested(text):
             r"|\b(?:all|every)\s+historical\s+(?:tiers?|plans?)\b",
             text, re.I
         )
-        and not re.search(r"\bcredit\b|\bunit prices?\b", text, re.I)
+        and not credit_requested(text) and not re.search(r"\bunit prices?\b", text, re.I)
     )
 
 
@@ -269,7 +274,7 @@ def decide(s):
     history_report = full_history_requested(instruction)
     retained_report = retained_requested(instruction)
     credit_alternatives = bool(
-        re.search(r"\bcredit\b", instruction, re.I)
+        credit_requested(instruction)
         and (
             wants_interval(instruction)
             or conditional_requested(instruction)
@@ -367,7 +372,7 @@ def decide(s):
         base += " AND date(i.${consumed_date})=" + q(days[0])
 
     kind = (
-        "credit" if re.search(r"\bcredit", prompt, re.I) else
+        "credit" if credit_requested(prompt) else
         "price" if re.search(r"\btier|\bplan\b|unit price|pricing", prompt, re.I)
         else "total"
     )
