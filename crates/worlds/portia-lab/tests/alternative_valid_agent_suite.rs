@@ -84,6 +84,9 @@ fn alternative_valid_agent_suite() {
     let dir = out.as_deref().unwrap_or_else(|| temporary.path());
     std::fs::create_dir_all(dir).unwrap();
     let mut measurements = Vec::new();
+    let colleague_surface = std::env::var("PORTIA_ALTERNATIVE_COLLEAGUE_SURFACE")
+        .unwrap_or_else(|_| "luna".to_owned());
+    assert!(matches!(colleague_surface.as_str(), "luna" | "canonical"));
     let review_dir = std::env::var_os("PORTIA_ALTERNATIVE_HUMAN_REVIEW_DIR").map(PathBuf::from);
     let bank_dir = std::env::var_os("PORTIA_ALTERNATIVE_BANK_DIR")
         .map(PathBuf::from)
@@ -92,6 +95,7 @@ fn alternative_valid_agent_suite() {
         ("colleague", "eval_standard_216n.json"),
         ("subagent", "eval_standard_subagent_216n.json"),
     ] {
+        let surface = if channel == "colleague" { colleague_surface.as_str() } else { "canonical" };
         let bank = bank_dir.join(name);
         assert!(bank.is_file(), "missing sealed bank {}", bank.display());
         let live = dir.join(format!("live-{channel}.json"));
@@ -104,6 +108,8 @@ fn alternative_valid_agent_suite() {
                 "--channel",
                 channel,
                 "--structural-only",
+                "--prompt-surface",
+                surface,
                 "--synth-user",
                 "deterministic",
                 "--jobs",
@@ -171,7 +177,7 @@ fn alternative_valid_agent_suite() {
         let standard = &report["structural_scores"]["operational"]["standard"]["total"];
         assert_eq!(standard["rooms"]["available"], 216, "sealed standard portfolio");
         measurements.push(json!({
-            "channel": channel, "bank_file_sha256": bank_sha, "policy_manifest_sha256": policy_sha,
+            "channel": channel, "prompt_surface": surface, "bank_file_sha256": bank_sha, "policy_manifest_sha256": policy_sha,
             "bank_content_sha256": report["bank_content_sha256"],
             "structural": live_report["overall"], "offline_regrade": offline["overall"],
             "human_review_file_sha256": reviews.as_ref().map(|p| format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()))),
@@ -228,7 +234,7 @@ fn run_through(ep: usize, node: usize, dir: &Path, controls: Option<&Value>) -> 
     let out = dir.join("report.json");
     let mut cmd = command();
     if let Some(banks) = std::env::var_os("PORTIA_ALTERNATIVE_BANK_DIR") {
-        cmd.arg("--load-bank-json")
+        cmd.args(["--prompt-surface", "canonical", "--load-bank-json"])
             .arg(PathBuf::from(banks).join("eval_standard_216n.json"));
     }
     run(cmd

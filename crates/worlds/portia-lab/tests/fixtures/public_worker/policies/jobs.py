@@ -23,7 +23,7 @@ def decide(s):
     if scope is None:
         cases = " ".join(
             "WHEN instr(lower(%s),lower(${release_label}))>0 THEN %d"
-            % (lit(p), i) for i, p in enumerate(texts)
+            % (lit(" ".join(p.splitlines())), i) for i, p in enumerate(texts)
         )
         return read(
             "scope",
