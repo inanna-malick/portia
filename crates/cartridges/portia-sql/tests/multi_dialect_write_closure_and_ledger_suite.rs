@@ -369,7 +369,83 @@ fn verify_native_aggregate_inputs(db: &SqlxMultiDbBackend, dialect: SqlDialectKi
         .unwrap();
     assert_eq!(volatile.columns, ["total"]);
     assert_eq!(volatile.rows, [[serde_json::json!(4.0)]]);
-    assert_eq!(volatile.null_elimination, NullElimination::Eliminated);
+    assert_eq!(volatile.null_elimination, NullElimination::Unobserved);
+
+    db.execute_raw_setup("CREATE VIEW aggregate_view AS SELECT v FROM aggregate_sample")
+        .unwrap();
+    let view = db
+        .query_readonly("SELECT SUM(v) FROM aggregate_view", Default::default(), None)
+        .unwrap();
+    assert_eq!(view.rows, [[serde_json::json!(25.0)]]);
+    assert_eq!(view.null_elimination, NullElimination::Unobserved);
+
+    let session = SqlxMultiDbBackend::open(db.target().clone()).unwrap();
+    match session.pool() {
+        portia_sql::LiveSqlxPool::Postgres(pool) => verify_aggregate_counter(&session, pool),
+        portia_sql::LiveSqlxPool::MySql(pool) => verify_aggregate_counter(&session, pool),
+        portia_sql::LiveSqlxPool::Sqlite(_) => unreachable!("server fixture"),
+    }
+}
+
+fn verify_aggregate_counter<DB: sqlx::Database>(session: &SqlxMultiDbBackend, pool: &sqlx::Pool<DB>) {
+    // Setup, the public read-only query and the final independent counter read
+    // must share one server session. Reserve every other connection in this private pool.
+    let (release, returned) = session.block_on(async {
+        let mut reserved = Vec::new();
+        for _ in 1..pool.options().get_max_connections() {
+            reserved.push(pool.acquire().await.unwrap());
+        }
+        // SQLx returns connections asynchronously on the runtime that owns this pool.
+        let (release, done) = tokio::sync::oneshot::channel::<()>();
+        let returned = tokio::spawn(async move {
+            let _ = done.await;
+            drop(reserved);
+        });
+        (release, returned)
+    });
+    let dialect = session.dialect();
+    let (advance, read_counter) = match dialect {
+        SqlDialectKind::Postgres => {
+            let statement_text = session.query_readonly(
+                "SELECT COUNT(CASE WHEN current_query() LIKE 'SELECT COUNT(%' THEN id END) FROM aggregate_sample",
+                Default::default(),
+                None,
+            ).unwrap();
+            assert_eq!(statement_text.rows, [[serde_json::json!(4)]]);
+            assert_eq!(statement_text.null_elimination, portia_sql::NullElimination::Unobserved);
+            session
+                .execute_raw_setup("CREATE TEMP SEQUENCE portia_aggregate_seq START 1")
+                .unwrap();
+            (
+                "nextval('pg_temp.portia_aggregate_seq')",
+                "SELECT currval('pg_temp.portia_aggregate_seq')",
+            )
+        }
+        SqlDialectKind::MySql => {
+            let initial = session
+                .query_readonly("SELECT LAST_INSERT_ID(0)", Default::default(), None)
+                .unwrap();
+            assert_eq!(initial.rows, [[serde_json::json!(0)]]);
+            (
+                "LAST_INSERT_ID(LAST_INSERT_ID() + 1)",
+                "SELECT LAST_INSERT_ID()",
+            )
+        }
+        SqlDialectKind::Sqlite => unreachable!("this fixture is for the two server backends"),
+    };
+    let inspected = session.query_readonly(
+        &format!("SELECT COUNT(CASE WHEN {advance} = 2 THEN NULL ELSE 1 END) FROM aggregate_sample WHERE id <= 3"),
+        Default::default(),
+        None,
+    ).unwrap();
+    assert_eq!(inspected.rows, [[serde_json::json!(2)]]);
+    assert_eq!(inspected.null_elimination, portia_sql::NullElimination::Eliminated);
+    let terminal = session
+        .query_readonly(read_counter, Default::default(), None)
+        .unwrap();
+    assert_eq!(terminal.rows, [[serde_json::json!(3)]]);
+    drop(release);
+    session.block_on(returned).unwrap();
 }
 
 #[test]
