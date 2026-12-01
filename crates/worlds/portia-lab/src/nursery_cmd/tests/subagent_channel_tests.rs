@@ -19,10 +19,6 @@ use portia_nursery::procedural_sql::{
     WorldPartition,
 };
 use portia_sql_types::EpistemicRuleTag;
-use portia_nursery::procedural_sql::{
-    BranchTreeConfig, FloorRelic, InteractionChannel, PersonaCard,
-    SubagentBriefStyle, WorldPartition,
-};
 use std::sync::{Arc, Mutex};
 
 #[test]
