@@ -24,7 +24,7 @@ pub struct CandidateCapture {
     pub sites: Vec<LoopSiteCoord>,
 }
 
-fn candidates(
+pub(crate) fn candidates(
     w: &WireLeaf,
     topology: Option<RecurrentLoopTopology>,
 ) -> Result<Vec<LoopSiteCoord>, V2CompilerError> {
@@ -249,6 +249,10 @@ impl Solver<'_> {
                     requested,
                     chosen: req.sites[0],
                     upstream_of: w.organ.upstream_of(),
+                    calibrated_layer: match &w.organ {
+                        Organ::PinIntent { clipboard } => Some(clipboard.layer),
+                        _ => None,
+                    },
                     curve,
                 });
                 Ok(table)
@@ -320,6 +324,45 @@ impl Solver<'_> {
 }
 
 impl Circuit {
+    /// Bind a measured program, or remap explicit fixed sites without calibration.
+    pub(crate) fn physical_for_compile(
+        &self,
+        measurements: Option<&PlacementMeasurements>,
+    ) -> Result<(std::borrow::Cow<'_, Circuit>, Option<PlacementProfileReceipt>), V2CompilerError> {
+        use std::borrow::Cow;
+        if let Some(m) = measurements {
+            let (bound, receipt) = self.place(m)?;
+            return Ok((Cow::Owned(bound.into_physical()?), Some(receipt)));
+        }
+        if self.has_canonical_hosts() {
+            return Ok((Cow::Borrowed(self), None));
+        }
+        let physical = self.map_wires(&mut |w| {
+            let StagePlacement::Fixed { site } = w.placement else {
+                return Err(error("profile-guided placement requires measured candidate scores"));
+            };
+            if site.visit.get() != 0 {
+                return Err(error("physical layer manifest cannot erase a nonzero loop visit"));
+            }
+            Ok(WireLeaf {
+                placement: w.placement,
+                trigger: w.trigger,
+                organ: w.organ.at_layer(site.layer)?,
+                leaf_name: w.leaf_name.clone(),
+            })
+        })?;
+        Ok((Cow::Owned(physical), None))
+    }
+
+    fn has_canonical_hosts(&self) -> bool {
+        match self {
+            Circuit::Wire(w) => w.placement == StagePlacement::from(w.organ.host_mlp_layer()),
+            Circuit::Parallel(a, b) | Circuit::Seq(a, b) | Circuit::Inhibit { high: a, low: b } =>
+                a.has_canonical_hosts() && b.has_canonical_hosts(),
+            Circuit::Scoped { inner, .. } | Circuit::Mounted { inner, .. } => inner.has_canonical_hosts(),
+        }
+    }
+
     pub fn place(
         &self,
         m: &PlacementMeasurements,

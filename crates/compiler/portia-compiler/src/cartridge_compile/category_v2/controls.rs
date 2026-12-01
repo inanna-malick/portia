@@ -446,16 +446,16 @@ pub(super) fn emit_label_permuted_control_bundle(
         }
     }
 
-    let base_groups: Vec<TwinFamilyFitGroup> = spec
-        .twin_family_groups
-        .iter()
-        .filter(|g| params.stratum_filter.is_none_or(|sf| g.stratum_key == sf))
-        .cloned()
-        .collect();
     let mut perm_slots: Vec<Option<CompiledSlotBf16>> = Vec::with_capacity(compiled.len());
     let mut lp_rcpts: Vec<LabelPermutedControlReceipt> = Vec::with_capacity(compiled.len());
 
     for (ord, rec) in compiled.iter().enumerate() {
+        let base_groups: Vec<TwinFamilyFitGroup> = spec
+            .twin_groups_at(rec.obligation.layer_idx)
+            .iter()
+            .filter(|g| params.stratum_filter.is_none_or(|sf| g.stratum_key == sf))
+            .cloned()
+            .collect();
         let ob_groups: Vec<TwinFamilyFitGroup> = if let Some(ref ob_s) = rec.obligation.stratum {
             let scoped: Vec<TwinFamilyFitGroup> = base_groups
                 .iter()

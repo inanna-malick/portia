@@ -395,7 +395,14 @@ pub fn compile_category_v2_bundle(
         bound_plan.capture_stages = capture.stages;
         bound_plan.circuit = Some(physical);
         Some(receipt)
-    } else { None };
+    } else {
+        if let Some(circuit) = &bound_plan.circuit {
+            if let std::borrow::Cow::Owned(bound) = circuit.physical_for_compile(None)?.0 {
+                bound_plan.circuit = Some(bound);
+            }
+        }
+        None
+    };
     let plan = &bound_plan;
     let has_obs = !spec.slot_obligations.is_empty()
         || !spec.positive_activations.is_empty()

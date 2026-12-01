@@ -992,6 +992,38 @@ fn e2e_widened_category_v2_sidecar_sibling_cov_rmsnorm_and_controls() {
         assert_eq!(parse_manifest_or_nested(&emitted).placement_profile.as_ref(), Some(receipt));
     }
 
+    // The two selected hosts now differ. Each uses its own RMSNorm and decision captures.
+    measured["placement_measurements"]["curves"]["profile_0"][0]["readability"] = json!(4.0);
+    let options = measured.as_object_mut().unwrap();
+    for key in ["activations_safetensors", "activations_safetensors_sha256", "activations_logical_sha256",
+                "emit_sham_c1_out", "emit_label_permuted_out", "emit_slot_ablations_dir",
+                "twin_family_groups", "sibling_pairs", "sibling_cov_gamma"] {
+        options.remove(key);
+    }
+    measured["lowered_circuit_plan_v2"]["sidecar_bindings"] = json!([]);
+    measured["norm_weight_by_layer"] = json!({"0":vec![1.; d], "1":vec![0.8; d]});
+    measured["twin_family_groups_by_layer"] = json!({"0":fx.twin_groups, "1":fx.twin_groups});
+    measured["emit_label_permuted_out"] = json!(perm_out);
+    measured["slot_obligations"] = json!((0..2).map(|layer| json!({
+        "obligation_id":format!("profile_{layer}"), "layer_idx":layer, "pos0_activations":fx.pos0,
+        "positive_activations":fx.pos, "negative_activations":fx.neg, "background_activations":fx.bg,
+        "promote_unembed":promote, "suppress_unembed":suppress
+    })).collect::<Vec<_>>());
+    std::fs::write(&mpath, serde_json::to_vec(&measured).unwrap()).unwrap();
+    let both = compile_category_v2_bundle(&mpath, false, &active_out).unwrap();
+    assert_eq!(both.manifest.permanent_static.keys().map(|k| k.get()).collect::<Vec<_>>(), [0,1]);
+    let perm: Value = serde_json::from_slice(&std::fs::read(&perm_out).unwrap()).unwrap();
+    assert_eq!(parse_manifest_or_nested(&perm).placement_profile, both.manifest.placement_profile);
+    measured["positive_activations"] = json!(fx.pos);
+    std::fs::write(&mpath, serde_json::to_vec(&measured).unwrap()).unwrap();
+    let err = compile_category_v2_bundle(&mpath, false, &active_out).unwrap_err();
+    assert!(format!("{err:#}").contains("layer-tagged fit"));
+    measured.as_object_mut().unwrap().remove("positive_activations");
+    measured["norm_weight_by_layer"].as_object_mut().unwrap().remove("1");
+    std::fs::write(&mpath, serde_json::to_vec(&measured).unwrap()).unwrap();
+    let err = compile_category_v2_bundle(&mpath, false, &active_out).unwrap_err();
+    assert!(format!("{err:#}").contains("norm_weight for selected layer 1"));
+
     let mut sc_bytes = std::fs::read(&sidecar_path).unwrap();
     let last_idx = sc_bytes.len() - 1;
     sc_bytes[last_idx] ^= 0x01;

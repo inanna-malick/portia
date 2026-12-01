@@ -170,6 +170,23 @@ fn build_partial_stage_manifest(
 pub fn compile_circuit_staged<F>(
     circuit: &Circuit,
     geom: &ModelGeometryTables,
+    capture_stage: F,
+) -> Result<CompiledCircuit, V2CompilerError>
+where
+    F: FnMut(
+        &CaptureStageSpec,
+        Option<&WireCartridgeManifestJson>,
+        &mut CaptureRegistry,
+    ) -> Result<(), V2CompilerError>,
+{
+    compile_circuit_staged_with_profile(circuit, geom, None, capture_stage)
+}
+
+/// Resolve placement before the first capture, then carry that schedule through each mounted pass.
+pub fn compile_circuit_staged_with_profile<F>(
+    circuit: &Circuit,
+    geom: &ModelGeometryTables,
+    measurements: Option<&crate::ir::PlacementMeasurements>,
     mut capture_stage: F,
 ) -> Result<CompiledCircuit, V2CompilerError>
 where
@@ -179,6 +196,8 @@ where
         &mut CaptureRegistry,
     ) -> Result<(), V2CompilerError>,
 {
+    let (physical, receipt) = circuit.physical_for_compile(measurements)?;
+    let circuit = physical.as_ref();
     let cap_plan = circuit.capture_plan()?;
     let kv_groups: BTreeMap<usize, usize> = geom
         .gqa_layers
@@ -228,7 +247,9 @@ where
             for (g, art) in needed.into_iter().zip(new_arts) {
                 cached_arts.insert(g.group_id, art);
             }
-            partial_manifest = Some(build_partial_stage_manifest(&cached_arts, geom));
+            let mut partial = build_partial_stage_manifest(&cached_arts, geom);
+            partial.placement_profile = receipt.clone();
+            partial_manifest = Some(partial);
         }
     }
 
@@ -254,12 +275,15 @@ where
     let ordered_arts: Vec<CompiledGroupArtifact> = (0..reg_plan.coalesced_groups.len())
         .map(|gid| cached_arts.remove(&gid).expect("all groups compiled"))
         .collect();
-    assemble_compiled_circuit(
+    let mut compiled = assemble_compiled_circuit(
         reg_plan,
         ordered_arts,
         bus_meta,
         &registry,
         geom,
         crate::wire::DEFAULT_SWIGLU_LEAK_CEILING,
-    )
+    )?;
+    compiled.manifest.placement_profile = receipt;
+    compiled.manifest.verify_schema_integrity()?;
+    Ok(compiled)
 }

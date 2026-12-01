@@ -139,7 +139,27 @@ fn validate_leaf_topology(
     model_family: &str,
 ) -> Result<(), V2CompilerError> {
     let num_layers = topo.layer_attention_kinds.len();
-    let host_layer = leaf.host_mlp_layer()?.get();
+    if let crate::ir::StagePlacement::ProfileGuided { constraint, .. } = leaf.placement {
+        if constraint.topology.total_physical_layers() != num_layers {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "LoweredCircuitPlan::validate_topology_and_placement",
+                reason: "measurement band and checkpoint disagree on the physical layer count".into(),
+            });
+        }
+    }
+    for site in crate::ir::capture_plan::placement::candidates(leaf, None)? {
+        validate_host_topology(leaf, topo, model_family, site.layer.get())?;
+    }
+    Ok(())
+}
+
+fn validate_host_topology(
+    leaf: &WireLeaf,
+    topo: &PlanTopologyWitness,
+    model_family: &str,
+    host_layer: usize,
+) -> Result<(), V2CompilerError> {
+    let num_layers = topo.layer_attention_kinds.len();
     let name = organ_tag(leaf.organ());
     if num_layers == 0 || host_layer >= num_layers {
         return Err(V2CompilerError::UnsupportedTopologyOrgan {
@@ -589,6 +609,16 @@ mod tests {
             capture_stages: Vec::new(),
             sidecar_bindings: Vec::new(),
         };
+        let mut profiled = dn_plan.clone();
+        let topology = portia_core::RecurrentLoopTopology::feed_forward(8);
+        let band = crate::ir::StageBand::new(topology, portia_core::VisitStepIndex::new(3), portia_core::VisitStepIndex::new(5)).unwrap();
+        profiled.circuit = Some(Circuit::wire(WireLeaf::new(loc.into(), Organ::ResidualRotation {
+            layer: LayerIndex::new(9), target_dir: vec![1.0], angle,
+        }).with_placement(crate::ir::StagePlacement::ProfileGuided { role: crate::ir::OrganRole::CausalLeverage, constraint: band })));
+        profiled.validate_topology_and_placement().unwrap();
+        profiled.topology = Some(qwen3_dense_topology(7, 0));
+        assert!(profiled.validate_topology_and_placement().is_err());
+
         assert!(matches!(
             dn_plan.validate_topology_and_placement(),
             Err(V2CompilerError::UnsupportedTopologyOrgan { .. })
