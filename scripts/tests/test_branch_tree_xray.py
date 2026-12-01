@@ -157,6 +157,9 @@ class TestBranchTreeXray(unittest.TestCase):
         ep = _sample_branch_report()['episodes'][0]
         pair = dict(episode=ep, pass_node_id=1, fail_node_id=2, pair_kind='explicit')
         self.assertEqual(comparison_labels(pair), ('Sibling PASS', 'Sibling FAIL', 'ΔPrefix=0 Adjacent-Branch X-Ray'))
+        recorded = ep['nodes'][1].pop('inherited_history')
+        self.assertEqual(comparison_labels(pair)[2], 'Shared-Parent Branch X-Ray')
+        ep['nodes'][1]['inherited_history'] = recorded
         ep['nodes'][1]['lineage'] = 'checkpoint_rescued'
         self.assertEqual(comparison_labels(pair)[2], 'Shared-Parent Branch X-Ray')
         for reference_parent, target_parent in ((None, None), (0, 1), (None, 0)):
