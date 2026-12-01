@@ -32,8 +32,8 @@ pub fn receiver_rail_capture_layer(dir:&Path,w:&RailConsumerWitness)->Result<por
     let meta=header.metadata().as_ref().context("missing consumer rail metadata")?;
     ensure!(meta.get("request_sha256")==Some(&w.request_sha256) &&
         serde_json::from_str::<Vec<Vec<u32>>>(meta.get("prefixes").context("missing rail prefixes")?)?==w.consumer_prefixes &&
-        serde_json::from_str::<BTreeMap<String,String>>(meta.get("source_files").context("missing rail source")?)?==w.source_files &&
-        serde_json::from_str::<BTreeMap<String,String>>(meta.get("baseline_files").context("missing rail baseline")?)?==w.baseline_files,
+        meta.get("producer_sha256")==Some(&w.producer.sha256) &&
+        meta.get("baseline_sha256")==Some(&w.baseline.sha256),
         "rail capture request, source or consumer prefixes differ from witness");
     Ok(portia_core::LayerIndex::new(meta.get("consumer_layer").context("missing physical rail layer")?.parse()?))
 }
