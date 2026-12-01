@@ -319,8 +319,17 @@ mod tests {
     #[test]
     fn homogeneous_threshold_survives_rms_changes_and_requires_positive_held_out_rail() {
         use portia_arch::wire::{DarkReadoutClaim,OmegaDarkFrame,RailConsumerWitness};
+        // The numerical envelope only consumes the rail axis; installed identity is
+        // checked separately by the stock checkpoint binder.
+        let substrate = portia_arch::wire::deployment::InstalledSubstrate {
+            base_intermediate_size: 2,
+            files: Default::default(),
+            worker_tokenizer_sha256: String::new(),
+            recurrent_host: None,
+            sha256: String::new(),
+        };
         let reference=RailConsumerWitness{frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
-            rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],baseline_files:Default::default(),request_sha256:String::new(),source_files:Default::default(),capture_file:String::new(),capture_sha256:String::new()};
+            rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],baseline:substrate.clone(),request_sha256:String::new(),producer:substrate,capture_file:String::new(),capture_sha256:String::new()};
         let envelope=MarginAssistCapture{homogeneous_rail:Some(Box::new(reference)),unit_bias_readout:vec![1.,0.,0.,0.],
             native_margin_readout:vec![0.,1.,0.,0.],commitment_readout:vec![0.,0.,1.,0.],target_margin:1.,saturation_deficit:1.};
         let rows=|name,input:&[[f64;4]]| StateMatrix::from_rows(name,&input.iter().map(|x|x.to_vec()).collect::<Vec<_>>()).unwrap();
