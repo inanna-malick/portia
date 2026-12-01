@@ -419,7 +419,7 @@ proptest! {
             }
 
             let mut plan = CheckpointPatchPlan::default();
-            plan.insert_edit("w", TensorEdit::ReplaceCols2D { cols_by_index: cols_by_index.clone() })
+            plan.insert_edit("w", TensorEdit::ReplaceCols2D { cols_by_index: cols_by_index.clone(), append: None })
                 .unwrap();
             let receipt = apply_checkpoint_patch(input.path(), &output, &plan).unwrap();
             prop_assert_eq!(receipt.tensor_byte_delta, 0);
