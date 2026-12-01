@@ -453,6 +453,19 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             forced_payload,
             &capture_req,
         )
+        .map_err(|error| {
+            let rejected = matches!(&error, portia_runtime::RuntimeError::Calibration(
+                portia_runtime::CalibrationError::RejectedThinking { .. }));
+            let original = anyhow::Error::new(error);
+            if let Some(teacher) = source.filter(|_| rejected) {
+                match super::checkpoint::worker_source(worker_ref) {
+                    Ok(worker) => original.context(teacher.rejected_thinking_site(rule, worker)),
+                    Err(e) => original.context(format!("identifying rejected thinking worker: {e:#}")),
+                }
+            } else {
+                original
+            }
+        })
         .with_context(|| format!("failed dumb-tensor calibration capture for {rule}"))?;
 
         let decision_tok_id = turn_cap

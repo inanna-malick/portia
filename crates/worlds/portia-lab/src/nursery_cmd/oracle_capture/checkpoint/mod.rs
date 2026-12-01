@@ -1,6 +1,8 @@
 //! A completed physical tree is independent of the worker's KV cache. Save its measured rows
 //! and evidence as one immutable directory, then resume in the original tree and row order.
+mod rejected;
 mod source;
+pub(super) use source::worker_source;
 #[cfg(test)]
 pub(super) use source::checkpoint_files;
 mod tokenizer;
@@ -125,6 +127,7 @@ impl Checkpoints {
     pub(super) fn run(
         &self,
         index: usize,
+        unit: &ProceduralHarvestWorkUnit,
         harvest: impl FnOnce() -> Result<HarvesterShard>,
     ) -> Result<HarvesterShard> {
         let dir = self.dir.join(format!("tree_{index:04}"));
@@ -142,7 +145,15 @@ impl Checkpoints {
             );
             return Ok(shard);
         }
-        let mut shard = harvest()?;
+        let mut shard = match harvest() {
+            Ok(shard) => shard,
+            Err(error) => {
+                if let Err(write_error) = self.record_rejected_thinking(index, unit, &error) {
+                    return Err(error.context(format!("persisting rejected thinking observation: {write_error:#}")));
+                }
+                return Err(error);
+            }
+        };
         let staging = tempfile::Builder::new()
             .prefix(".tree-pending-")
             .tempdir_in(&self.dir)?;

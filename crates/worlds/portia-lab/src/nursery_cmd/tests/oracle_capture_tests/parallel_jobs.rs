@@ -95,6 +95,79 @@ fn interrupt_and_resume(
     Ok(receipt)
 }
 
+#[test]
+fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<()> {
+    use portia_runtime::{CalibrationError, RejectedThinkingObservation, RuntimeError};
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir()?;
+    let ckpt = tmp.path().join("checkpoint");
+    write_synthetic_oracle_checkpoint_dir(&ckpt);
+    let worker = tmp.path().join("worker");
+    let seed = DEFAULT_ORACLE_CAPTURE_SEED;
+    let cmd = write_procedural_oracle_mock_worker_cmd(&worker, &ckpt, 1, seed);
+    let trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, seed, None);
+    let tree_id = trees[0].tree_id.clone();
+    let cfg = OracleCaptureHarvestConfig {
+        model_family: "Qwen/Qwen3.5-0.8B".into(),
+        checkpoint_dir: Some(ckpt),
+        load_bank_trees: Some(trees),
+        episodes: 1,
+        seed,
+        target_layer: Some(22),
+        jobs: 1,
+        ..Default::default()
+    };
+    let output = tmp.path().join("capture.json");
+    let parts = output.with_added_extension("parts");
+    let mut observations = std::collections::BTreeSet::new();
+    for (piece, count) in [(b"x", 1), (b"x", 1), (b"y", 2)] {
+        fs::write(worker.join("reject-thinking"), piece)?;
+        let cmd = cmd.clone();
+        let err = run_oracle_capture_harvest_with_factory(&cfg, &output, move |_, _| {
+            Ok(StdioQwenWorkerClient::spawn_shell(&cmd)?)
+        }).expect_err("worker overran the registered thinking budget");
+        let Some(RuntimeError::Calibration(CalibrationError::RejectedThinking { observation, .. })) =
+            err.downcast_ref::<RuntimeError>() else { anyhow::bail!("lost original rejection: {err:#}") };
+        observations.insert(observation.emission.text.clone());
+        assert!(!output.exists());
+        let receipts = fs::read_dir(parts.join("rejected"))?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(receipts.len(), count);
+        let mut recorded = std::collections::BTreeSet::new();
+        for receipt in receipts {
+            let bytes = fs::read(receipt.path())?;
+            assert_eq!(receipt.path().file_stem().unwrap().to_str().unwrap(), format!("{:x}", Sha256::digest(&bytes)));
+            let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(record["schema"], "portia.calibration.rejected_thinking.v1");
+            assert_eq!(record["source"]["units"][0], record["unit_sha256"]);
+            let source = parts.join(format!("run_{}", record["source_sha256"].as_str().unwrap()));
+            assert!(!source.join("tree_0000").exists());
+            let original = fs::read(source.join("source.json"))?;
+            assert_eq!(format!("{:x}", Sha256::digest(&original)), record["source_sha256"]);
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&original)?, record["source"]);
+            assert!(record["source"]["workers"].as_array().unwrap().contains(&record["cursor"]["worker_sha256"]));
+            assert_eq!(record["cursor"]["tree_id"], tree_id);
+            assert_eq!(record["cursor"]["reference_step"], 0);
+            assert_eq!(record["cursor"]["trajectory_id"].as_str().unwrap().len(), 64);
+            assert!(!record["world"]["pack"].as_str().unwrap().is_empty());
+            let id = record["world"]["world_id"].as_u64().unwrap();
+            assert_eq!(record["fold"], if id % 2 == 0 { "fit" } else { "guard" });
+            let actual: RejectedThinkingObservation = serde_json::from_value(record["observation"].clone())?;
+            assert_eq!(actual.requested_bank, portia_core::CartridgeBank::ThinkingStance);
+            assert_eq!(actual.resolved_bank, portia_core::CartridgeBank::Base);
+            assert!(!actual.history_spans.is_empty());
+            let [lo, hi] = actual.emission.span_tokens.unwrap();
+            assert_eq!(actual.thinking_token_ids[lo..hi], actual.emission.token_ids);
+            let reason = &record["failure"]["reason"];
+            assert_eq!(reason["kind"], "token_budget_exceeded");
+            assert_eq!(reason["tokens_generated"], actual.emission.token_ids.len());
+            assert_eq!(reason["token_budget"].as_u64().unwrap() + 1, reason["tokens_generated"].as_u64().unwrap());
+            recorded.insert(actual.emission.text);
+        }
+        assert_eq!(recorded, observations);
+    }
+    Ok(())
+}
+
 fn sorted_router_log(path: &Path) -> Vec<String> {
     let log = fs::read_to_string(path).unwrap();
     let mut routers: Vec<_> = log.lines().map(str::to_owned).collect();

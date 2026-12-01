@@ -49,7 +49,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     decision_evidence: &super::evidence::DecisionEvidence,
     plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
-    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence};
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
     for unit in units {
         let witness = &unit.fold;
@@ -72,7 +72,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
             for &row in indices {
                 let trajectory = rows.get(row).context("obligation references a missing trajectory row")?;
                 let (world_id,pack) = worlds.get(trajectory).context("trajectory has no physical world")?;
-                let fold = if trajectory % 2 == 0 {EvidenceFold::Fit} else {EvidenceFold::Guard};
+                let fold = CalibrationWorldFingerprint::evidence_fold(*trajectory);
                 let history = match interned.entry((row, role)) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.map(|spans| {
@@ -105,6 +105,15 @@ fn sqlite_input_digest(ddl: &str, seed_sql: &str) -> String {
 }
 
 impl CalibrationWorldFingerprint {
+    fn evidence_fold(world: u32) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
+        use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+        if world % 2 == 0 { EvidenceFold::Fit } else { EvidenceFold::Guard }
+    }
+
+    pub(super) fn fold(&self) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
+        Self::evidence_fold(self.world_id)
+    }
+
     fn new(tree: &ScenarioBranchTree) -> Result<Self> {
         let physical_sha256 = sqlite_input_digest(&tree.world.ddl_sql(), &tree.world.seed_sql());
         let (ddl, seeds) = tree.world.operational().calibration_baseline_sql();

@@ -304,7 +304,7 @@ where
         let tokenizer = setup.tokenizer.harness.clone();
         let (shards, mut returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
-                worker_checkpoints.run(idx, || execute_work_unit_into_shard(&tokenizer, worker, &unit, aux_l, layer, hidden_dim, max_plan))
+                worker_checkpoints.run(idx, &unit, || execute_work_unit_into_shard(&tokenizer, worker, &unit, aux_l, layer, hidden_dim, max_plan))
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;

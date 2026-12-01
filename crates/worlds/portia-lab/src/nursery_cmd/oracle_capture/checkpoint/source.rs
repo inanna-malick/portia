@@ -56,7 +56,7 @@ fn python_sources(dir: &Path, files: &mut BTreeMap<PathBuf, String>) -> Result<(
     Ok(())
 }
 
-fn worker_source(worker: &StdioQwenWorkerClient) -> Result<String> {
+pub(in crate::nursery_cmd::oracle_capture) fn worker_source(worker: &StdioQwenWorkerClient) -> Result<String> {
     let invocation = worker.launch_command();
     let mut files = BTreeMap::new();
     if let Some(args) = invocation {
