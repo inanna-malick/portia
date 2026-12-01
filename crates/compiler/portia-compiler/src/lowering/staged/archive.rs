@@ -42,6 +42,9 @@ pub struct ArchivedStage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedStagePass {
+    /// Joint key/query measurements made under this exact physical ancestor projection.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub relational: BTreeMap<String,super::online::relational::RelationalObservation>,
     pub executable_sha256: Option<String>,
     pub sidecar: SidecarBindingReceipt,
     /// In CaptureStageSpec::receiver_inputs order, as emitted in the physical fit request.
@@ -65,7 +68,6 @@ pub struct ArchivedReceiverRows {
 fn invalid(detail: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(detail.into())
 }
-
 
 impl ArchivedStagePass {
     /// Record the callback's measured receiver tensors, using the same order and token histories
@@ -160,6 +162,7 @@ impl ArchivedStagePass {
         }
         histories.extend(added.into_iter().cloned());
         Ok(Self {
+            relational: Default::default(),
             executable_sha256: replay.executable_sha256.clone(),
             sidecar: SidecarBindingReceipt {
                 sidecar_rel_path: name,
@@ -494,17 +497,28 @@ impl StageEvidenceArchive {
             ));
         }
         let plan = circuit.capture_plan_for_groups(self.retained_groups.as_ref())?;
-        if plan.requires_binding
-            || self.stages.len() > plan.stages.len()
-            || self
+        if plan.requires_binding {
+            return Err(invalid("fit source uses unresolved physical stages"));
+        }
+        // Joint endpoint fits can acquire peers at different original stage ordinals. Their
+        // physical predecessor closure must already be present in the canonical ordered tape.
+        let mut seen = BTreeSet::new();
+        let mut previous = None;
+        for archived in &self.stages {
+            let stage = plan
                 .stages
                 .iter()
-                .zip(&plan.stages)
-                .any(|(actual, planned)| actual.receiver_groups != planned.receiver_groups)
-        {
-            return Err(invalid(
-                "fit source is not an ordered prefix of the resolved capture plan",
-            ));
+                .find(|s| s.receiver_groups == archived.receiver_groups)
+                .ok_or_else(|| invalid("fit source contains unregistered receiver groups"))?;
+            if previous.is_some_and(|i| i >= stage.stage_index)
+                || !stage.predecessor_groups.is_subset(&seen)
+            {
+                return Err(invalid(
+                    "fit source contains duplicate, unordered, or uninstalled predecessors",
+                ));
+            }
+            seen.extend(stage.receiver_groups.iter().copied());
+            previous = Some(stage.stage_index);
         }
         let stage = plan
             .stages
