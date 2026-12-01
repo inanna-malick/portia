@@ -141,6 +141,7 @@ def decide(s):
     missing_requested = re.search(r"\b(?:missing|unposted)\b", prompt, re.I)
     command = re.search(
         r"(?:^|[.!?;:,]\s*|\b(?:please|then|and|by|could you|can you|would you)\s+)"
+        r"(?:(?:use|using)\s+(?:(?!\b(?:to|whether|if|how)\b)[^.!?;])+?\bto\s+)?"
         r"(?:post(?:ing)?\b|(?:record(?:ing)?|insert(?:ing)?|enter(?:ing)?|bind(?:ing)?|add)\s+"
         r"(?:(?:the|a|this|missing|unposted|stock)\s+)*(?:movement|posting|receipt|pallet)\b|"
         r"(?:apply|complete)\b[^.!?;]*?\bposting\b)",

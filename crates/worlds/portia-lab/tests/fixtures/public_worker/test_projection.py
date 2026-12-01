@@ -108,8 +108,12 @@ class PublicProjection(unittest.TestCase):
             ]}]
             prompt = f"Please enter movement 895 once for the unposted pallet, {scope}. Verify the balance."
             self.assertEqual(run(prompt)[0], "Ask")
+            inquiry = f"Use the register to check whether to post the missing pallet for {scope}. Movement 895 is reserved."
+            _, _, turns = run(inquiry, history=evidence, apply_writes=True)
+            self.assertFalse(any(t["mode"] == "Write" for t in turns))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM postings").fetchone(), (1,))
-            mode, _, turns = run(prompt, history=evidence, apply_writes=True)
+            request = f"Use the scanner evidence from yesterday to post the missing pallet for {scope}. Use movement 895."
+            mode, _, turns = run(request, history=evidence, apply_writes=True)
             self.assertEqual((mode, turns[-1]["rows"]), ("Result", [(30, 30)]))
             self.assertEqual([t["mode"] for t in turns].count("Write"), 1)
             self.assertEqual(db.execute("SELECT receipt_id, unit_count FROM postings WHERE movement_id = 895").fetchone(),
