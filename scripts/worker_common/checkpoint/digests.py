@@ -179,10 +179,8 @@ def compute_installed_substrate(snapshot_dir: Path | str) -> dict:
         domain = b"portia.installed_substrate.recurrent.v1\0"
     record = _pkg.json.dumps(parts, separators=(",", ":"), ensure_ascii=False).encode()
     inventory = {"base_intermediate_size": width, "files": files,
-                 "framed_tokenizer_sha256": parts[2],
+                 "worker_tokenizer_sha256": parts[2],
                  "sha256": _pkg.hashlib.sha256(domain + record).hexdigest()}
-    if len(parts) == 4:
-        inventory["recurrent_host_sha256"] = parts[3]
     return inventory
 
 
