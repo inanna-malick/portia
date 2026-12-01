@@ -93,6 +93,67 @@ mod tests {
     }
 
     #[test]
+    fn phase_carrier_replay_requires_active_and_disarmed_requested_cursors_in_each_arm() {
+        use crate::ir::HostSpan;
+        use portia_arch::wire::{deployment::recurrent::ShutterRole, DarkReadoutClaim, OmegaDarkFrame};
+        use portia_core::Mode;
+        let layer = LayerIndex::new(0);
+        let locus = Locus::new();
+        let active = CartridgeBank::ModePayload(Mode::Read);
+        let passive = CartridgeBank::ThinkingStance;
+        let circuit = locus.drives(Organ::PhaseCarrier {
+            installed_slot: ClipboardSlotId::new_local(),
+            role: ShutterRole::WriteRead,
+            frame: OmegaDarkFrame { claim: DarkReadoutClaim::CheckedLowLeakage, rail: vec![1., 0.], wires: vec![] },
+            probe_count: 1, amplitude: 1.,
+        }).mounted_on(HostSpan::dynamic_bank(active));
+        let allocation = allocate_neural_registers(&circuit, 2).unwrap();
+        let stages = circuit.capture_plan().unwrap().stages;
+        let stage = &stages[0];
+        let mut registry = CaptureRegistry::new();
+        registry.bind_locus_slice(locus, layer, RuleCaptureData::standard_positive(
+            matrix(1.), matrix(2.), matrix(3.), Default::default(),
+        ));
+        registry.bind_off_residuals(locus.into(), layer, matrix(4.));
+        let check = |positive, negative, installed: bool| {
+            let sha = installed.then_some("physical");
+            let banks = if installed { [active].into() } else { Default::default() };
+            let histories = stage.receiver_inputs(&allocation).into_iter().map(|input| {
+                let (requested_bank, role) = match input {
+                    ReceiverInput::On(..) | ReceiverInput::Residual(..) => (positive, EvidenceRole::Positive),
+                    ReceiverInput::Off(..) | ReceiverInput::OffResidual(..) => (negative, EvidenceRole::Negative),
+                    _ => unreachable!(),
+                };
+                let bank = if installed && requested_bank == active { active } else { CartridgeBank::Base };
+                let history = serde_json::from_value(serde_json::json!({
+                    "world_id": "world-1", "pack": "phase", "fold": "guard", "role": role,
+                    "spans": [{ "requested_bank": requested_bank, "bank": bank, "token_ids": [15] }],
+                })).unwrap();
+                InputHistories { input, rows: vec![history] }
+            }).collect();
+            StageReplay { executable_sha256: sha.map(str::to_owned), histories }
+                .verify(sha, &banks, stage, &registry, &stages, &allocation)
+        };
+        for installed in [false, true] {
+            check(active, passive, installed).unwrap();
+            assert!(check(passive, active, installed).unwrap_err().to_string().contains("wrong receiver bank"));
+            assert!(check(active, active, installed).unwrap_err().to_string().contains("carrier control"));
+        }
+        // One shared matrix cannot simultaneously represent the carrier's disarmed controls
+        // and the measured contrast of an ordinary leaf in its active bank.
+        let ordinary = locus.drives(Organ::ResidualRotation { layer, target_dir: vec![0., 1.], angle: crate::numerics::sod::ChordalAngleRad::try_new(0.1).unwrap() })
+            .mounted_on(HostSpan::dynamic_bank(active));
+        let allocation = allocate_neural_registers(&ordinary, 2).unwrap();
+        let ordinary_stage = ordinary.capture_plan().unwrap().stages.remove(0);
+        let policy = ordinary_stage.receiver_cursors(&allocation).unwrap();
+        assert!(policy[&ReceiverInput::Off(locus.into(), layer)].verify(passive).is_err());
+        let shared = circuit.and(ordinary);
+        let allocation = allocate_neural_registers(&shared, 4).unwrap();
+        let stage = shared.capture_plan().unwrap().stages.remove(0);
+        assert!(stage.receiver_cursors(&allocation).unwrap_err().to_string().contains("incompatible"));
+    }
+
+    #[test]
     fn actual_semantic_ports_keep_slot_identity_and_use_distinct_native_hooks() {
         let declaration = Locus::new();
         let sensor = Locus::new();

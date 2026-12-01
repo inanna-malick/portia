@@ -42,6 +42,8 @@ pub struct ArchivedStage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedStagePass {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub observed_margins:BTreeMap<usize,super::online::margin::NativeContrast>,
     /// Joint key/query measurements made under this exact physical ancestor projection.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub relational: BTreeMap<String,super::online::relational::RelationalObservation>,
@@ -141,6 +143,11 @@ impl ArchivedStagePass {
         for (name, row) in &calibration.rows {
             views.insert(name.clone(), SidecarRows::Single(row));
         }
+        let mut observed_margins=BTreeMap::new();
+        for (&i,trace) in &registry.observed_margins {
+            observed_margins.insert(i,trace.contrast.clone());
+            views.insert(super::online::margin::NativeMarginTrace::tensor_name(i),SidecarRows::Single(&trace.logits));
+        }
         let temporary =
             tempfile::NamedTempFile::new_in(directory).map_err(|e| invalid(e.to_string()))?;
         let logical = write_f64_sidecar_views(temporary.path(), &views)?;
@@ -162,6 +169,7 @@ impl ArchivedStagePass {
         }
         histories.extend(added.into_iter().cloned());
         Ok(Self {
+            observed_margins,
             relational: Default::default(),
             executable_sha256: replay.executable_sha256.clone(),
             sidecar: SidecarBindingReceipt {
@@ -337,6 +345,7 @@ impl ArchivedStagePass {
                 )?,
             );
         }
+        super::online::margin::restore(&mut data,stage,allocation,&histories,&self.observed_margins,&mut tensors,online.is_some())?;
         if let Some(bind) = online {
             if !tensors.is_empty() {
                 return Err(invalid("unrequested tensors from physical stage worker"));
@@ -401,6 +410,11 @@ impl ArchivedStagePass {
                 self.margin_calibration.clone(),
             )?;
         }
+        for (&index,trace) in &data.observed_margins {
+            let w=&allocation.allocated_wires[index];
+            let key=(w.wire.trigger(), portia_core::LayerIndex::new(w.host_mlp_layer));
+            trace.rows(data.resolve(key.0,key.1)?)?.verify(data.margin_assists.get(&key).ok_or_else(||invalid("observed output margin has no fitted local readout"))?)?;
+        }
         Ok((
             data,
             StageReplay {
@@ -437,6 +451,7 @@ pub struct StagedFitRows {
     pub native: BTreeMap<ReceiverInput, Vec<StagedNativeRow>>,
     pub measured_targets: BTreeMap<String, Vec<f64>>,
     pub margin: Option<crate::solvers::mlp::margin::MarginAssistCapture>,
+    pub observed_margin: Option<super::online::margin::NativeContrast>,
 }
 
 impl StageEvidenceArchive {
@@ -470,17 +485,12 @@ impl StageEvidenceArchive {
         base_dir.canonicalize().map_err(|e| invalid(e.to_string()))
     }
 
-    /// Read the same stage's isolated precursor operands used by the final physical interference check.
-    /// Publication additionally verifies the precursor's executable digest against the fitted coefficients.
-    pub fn predecessor_fit_rows(
-        &self,
-        circuit: &Circuit,
-        allocation: &RegisterAllocationPlan,
-        group_id: usize,
-        base_dir: &Path,
-        expected_plan_sha256: &str,
-        expected_checkpoint_sha256: &str,
-    ) -> Result<StagedFitRows, V2CompilerError> {
+    /// Restore the exact measured ancestor pass on the original allocation. The
+    /// fitted executable is independently checked against this digest at publication.
+    pub fn predecessor_registry(
+        &self,circuit:&Circuit,allocation:&RegisterAllocationPlan,group_id:usize,base_dir:&Path,
+        expected_plan_sha256:&str,expected_checkpoint_sha256:&str,
+    )->Result<(CaptureRegistry,CaptureStageSpec,&ArchivedStagePass),V2CompilerError>{
         let dir = self.bound_directory(
             allocation,
             base_dir,
@@ -560,6 +570,21 @@ impl StageEvidenceArchive {
             &plan.stages,
             allocation,
         )?;
+        Ok((registry,stage.clone(),arm))
+    }
+
+    /// Read the same stage's isolated precursor operands used by the final physical interference check.
+    /// Publication additionally verifies the precursor's executable digest against the fitted coefficients.
+    pub fn predecessor_fit_rows(
+        &self,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        group_id: usize,
+        base_dir: &Path,
+        expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<StagedFitRows, V2CompilerError> {
+        let (registry,stage,arm)=self.predecessor_registry(circuit,allocation,group_id,base_dir,expected_plan_sha256,expected_checkpoint_sha256)?;
         let group = &allocation.coalesced_groups[group_id];
         let trigger = group.trigger;
         let layer = portia_core::LayerIndex::new(group.host_mlp_layer);
@@ -604,6 +629,8 @@ impl StageEvidenceArchive {
         for &key in &order {
             let applies = match key {
                 ReceiverInput::Pin(p) => p.group == group_id,
+                ReceiverInput::On(t,l) => l==layer && group.member_wire_indices.iter().any(|&i|
+                    matches!(allocation.allocated_wires[i].wire.organ(),crate::ir::Organ::DampHeadwind{passed_twin,..} if TriggerHandle::from(*passed_twin)==t)),
                 ReceiverInput::HeadwindGuard(t, l, _) => t == trigger && l == layer,
                 _ => false,
             };
@@ -635,6 +662,18 @@ impl StageEvidenceArchive {
                         .map(|v| (label.clone(), v.clone()))
                 })
                 .collect(),
+            observed_margin: {
+                let mut traces=group.member_wire_indices.iter().filter_map(|i|registry.observed_margins.get(i));
+                let first=traces.next();
+                if traces.next().is_some(){return Err(invalid("two fitted native margins share one group"));}
+                if let Some(trace)=first {
+                    let env=registry.margin_assists.get(&(group.trigger,layer)).ok_or_else(||invalid("native fit lacks a margin envelope"))?;
+                    let rail=env.homogeneous_rail.as_deref().ok_or_else(||invalid("measured margin has no native rail"))?;
+                    let fitted=trace.rows(fiber)?.fit(rail,env.unit_bias_readout.clone())?;
+                    if !fitted.same_measured_readouts(env) {return Err(invalid("archived native margin is not the independent fit-fold solution"));}
+                }
+                first.map(|trace|trace.contrast.clone())
+            },
             margin: registry
                 .margin_assists
                 .get(&(group.trigger, layer))

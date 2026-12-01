@@ -1,5 +1,6 @@
 //! Compile the clipped native-margin deficit into two ordinary SwiGLU neurons.
 //! A capture supplies the checkpoint's affine unit and one-token commitment readouts.
+pub(crate) mod observed;
 use crate::error::V2CompilerError;
 use crate::lowering::RuleCaptureData;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec};

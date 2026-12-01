@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub(crate) observed_margins:BTreeMap<usize,super::staged::online::margin::NativeMarginTrace>,
     pub(crate) expected_headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindEvidence>,
     pub(crate) measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
     pub(crate) checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
@@ -46,7 +47,7 @@ impl CaptureRegistry {
 
     // Stage calibration is transactional. Captured world matrices can be large
     // and are immutable throughout this operation.
-    pub(crate) fn calibration_operands(&self) -> Self {
+    pub fn calibration_operands(&self) -> Self {
         Self {
             expected_headwind: self.expected_headwind.clone(),
             checked_margin_rails: self.checked_margin_rails.clone(),
@@ -56,7 +57,7 @@ impl CaptureRegistry {
         }
     }
 
-    pub(crate) fn accept_calibration_operands(&mut self, calibrated: Self) {
+    pub fn accept_calibration_operands(&mut self, calibrated: Self) {
         self.expected_headwind = calibrated.expected_headwind;
         self.checked_margin_rails = calibrated.checked_margin_rails;
         self.measured_directions = calibrated.measured_directions;
@@ -112,17 +113,22 @@ impl CaptureRegistry {
     /// explicitly calibrated programs which make no installed-rail claim.
     pub fn bind_installed_margin_assist(&mut self, trigger: TriggerHandle, layer: LayerIndex, envelope: crate::solvers::mlp::margin::MarginAssistCapture, checkpoint: &std::path::Path) -> Result<(), V2CompilerError> {
         let witness=envelope.homogeneous_rail.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("missing homogeneous rail witness".into()))?;
-        crate::export_safetensors::verify_installed_rail_producer(checkpoint,witness).map_err(|err|V2CompilerError::WireIntegrity(format!("installed margin rail: {err:#}")))?;
-        if layer.get()==0 {return Err(V2CompilerError::WireIntegrity("pre-MLP margin reader must follow the native rail producer".into()));}
-        let (shape,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(checkpoint,&format!("model.layers.{}.post_attention_layernorm.weight",layer.get()))?;
-        if shape != [witness.frame.rail.len()] {return Err(V2CompilerError::WireIntegrity("margin rail consumer norm width disagrees with frame".into()));}
-        let reader=witness.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>())?;
+        let reader=Self::installed_margin_reader(checkpoint,layer,witness)?;
         if reader.len()!=envelope.unit_bias_readout.len() || reader.iter().zip(&envelope.unit_bias_readout).any(|(&actual,&given)|f64::from(actual)!=given) {
             return Err(V2CompilerError::WireIntegrity("margin readout differs from the installed gain-compensated rail at its pre-MLP consumer".into()));
         }
         self.bind_margin_assist(trigger,layer,envelope);
         self.checked_margin_rails.insert((trigger,layer));
         Ok(())
+    }
+
+    pub(crate) fn installed_margin_reader(checkpoint:&std::path::Path,layer:LayerIndex,witness:&portia_arch::wire::RailConsumerWitness)->Result<Vec<f32>,V2CompilerError> {
+        crate::export_safetensors::verify_installed_rail_producer(checkpoint,witness).map_err(|err|V2CompilerError::WireIntegrity(format!("installed margin rail: {err:#}")))?;
+        if layer.get()==0 {return Err(V2CompilerError::WireIntegrity("pre-MLP margin reader must follow the native rail producer".into()));}
+        let (shape,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(checkpoint,&format!("model.layers.{}.post_attention_layernorm.weight",layer.get()))?;
+        if shape != [witness.frame.rail.len()] {return Err(V2CompilerError::WireIntegrity("margin rail consumer norm width disagrees with frame".into()));}
+        let reader=witness.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>())?;
+        Ok(reader)
     }
 
     pub(crate) fn bind_model_margin_assist(&mut self, trigger:TriggerHandle, layer:LayerIndex, envelope:crate::solvers::mlp::margin::MarginAssistCapture, family:Option<&str>) -> Result<(),V2CompilerError> {

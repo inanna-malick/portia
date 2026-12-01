@@ -50,7 +50,10 @@ pub struct SqlMeasurementLeaf {
     pub scoped: String,
     pub name: String,
     pub mount: MountPolicy,
+    pub consumes_native_rail: bool,
     pub duty: Option<SqlMeasurementDuty>,
+    /// Source of the deferred W_U direction for the reader or a fractionated motor.
+    pub decision_readout: Option<EpistemicRuleTag>,
 }
 
 impl SqlRecipe {
@@ -137,10 +140,17 @@ impl SqlRecipe {
             match c {
                 Circuit::Wire(w) => {
                     if let Some(name) = w.leaf_name() {
+                        let decision_readout = match declared.get(name) {
+                            Some(D::Decision { rule }) if matches!(w.organ(), Organ::MarginAssist { .. })
+                                || matches!((w.organ(), w.requested_placement()), (Organ::ResidualRotation { .. }, portia_compiler::ir::StagePlacement::ProfileGuided { role: portia_compiler::ir::OrganRole::Readability, .. })) => Some(*rule),
+                            _ => None,
+                        };
                         duties.push(SqlMeasurementLeaf {
+                            decision_readout,
                             scoped: format!("{path}{name}"),
                             name: name.to_owned(),
                             mount,
+                            consumes_native_rail: matches!(w.organ(), Organ::MarginAssist{..}|Organ::PinIntent{..}),
                             duty: declared.get(name).cloned(),
                         });
                     }

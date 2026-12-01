@@ -11,6 +11,7 @@ mod native_replace;
 mod physical;
 pub mod stance_capture;
 pub mod topic_fence;
+pub(crate) use physical::registered_leaf;
 pub use physical::{bind_stage_calibration, realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
 mod scoped;
 pub use scoped::VerifiedScopedGates;

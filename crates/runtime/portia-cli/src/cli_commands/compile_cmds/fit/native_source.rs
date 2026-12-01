@@ -192,6 +192,25 @@ fn install(
         .prefix("native-source-")
         .tempdir_in(&work)?;
     let manifest_path = run.path().join("native.json");
+    let source_mode = match &offline {
+        Some((request, _)) => {
+            let recorded: portia_compiler::cartridge_compile::gpu_fit::FitRequest =
+                serde_json::from_reader(fs::File::open(request)?)?;
+            match recorded.compilation_mode {
+                portia_compiler::wire::fitting::CompilationMode::ReleaseSealed => {
+                    FitMode::ReleaseSealed
+                }
+                portia_compiler::wire::fitting::CompilationMode::WindTunnelRapid => {
+                    ensure!(
+                        matches!(mode, FitMode::WindTunnelRapid),
+                        "a sealed overlay requires a sealed native source"
+                    );
+                    FitMode::WindTunnelRapid
+                }
+            }
+        }
+        None => mode,
+    };
     let (request, response) = offline.unzip();
     super::compile(
         &capture,
@@ -204,7 +223,7 @@ fn install(
             native_source_pass: true,
             ..Default::default()
         },
-        mode,
+        source_mode,
         false,
     )?;
     let published = fs::read(&manifest_path)?;

@@ -56,11 +56,10 @@ pub(super) fn layout(
             opts.placement_measurements.as_ref(),
         )?);
     }
-    let mut spec = portia_sql::recipes::read_sql_capture(input)?;
+    let spec = portia_sql::recipes::read_sql_fit_capture(input, installed)?;
     if spec.fit_evidence.physical_histories.is_empty() {
         return Ok(None);
     }
-    spec.hydrate_fit_readouts(input, installed)?;
     let raw = spec
         .lowered_circuit_plan
         .as_ref()
@@ -157,6 +156,7 @@ impl Run<'_> {
         groups: &BTreeSet<usize>,
         manifest: Option<&WireCartridgeManifestJson>,
         completed: &[FittedGroup],
+        fixed_calibration: Option<&CaptureRegistry>,
     ) -> Result<Captured> {
         let name = match pass {
             StagePass::Predecessors => "predecessors",
@@ -187,6 +187,7 @@ impl Run<'_> {
             &self.stages,
             &self.layout.allocation,
             &mut |registry| {
+                if let Some(precursor)=fixed_calibration {registry.accept_calibration_operands(precursor.calibration_operands());}
                 portia_compiler::cartridge_compile::category_v2::bind_stage_calibration(
                     self.input,
                     self.category,
@@ -194,6 +195,7 @@ impl Run<'_> {
                     stage,
                     registry,
                     self.installed,
+                    &self.layout.evidence,
                 )
                 .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))
             },
@@ -367,6 +369,7 @@ pub(super) fn run(
                 predecessors,
                 projected.as_ref(),
                 &completed,
+                None,
             )?;
             let predecessor = ArchivedStagePass::record(
                 stage,
@@ -382,7 +385,7 @@ pub(super) fn run(
                 deployed: None,
             });
             groups.extend(stage.receiver_groups.iter().copied());
-            references.insert(index, captured.replay);
+            references.insert(index,(captured.replay,captured.registry.calibration_operands()));
         }
         archive
             .stages
@@ -410,7 +413,7 @@ pub(super) fn run(
         completed.push((prepared, realized));
     }
     for (ordinal, stage) in run.stages.iter().enumerate() {
-        let groups = references[&stage.stage_index]
+        let groups = references[&stage.stage_index].0
             .visible_groups(stage, &layout.allocation)
             .intersection(&retained)
             .copied()
@@ -423,6 +426,7 @@ pub(super) fn run(
                 &groups,
                 projected.as_ref(),
                 &completed,
+                Some(&references[&stage.stage_index].1),
             )?;
             archive.stages[ordinal].deployed = Some(ArchivedStagePass::record(
                 stage,
