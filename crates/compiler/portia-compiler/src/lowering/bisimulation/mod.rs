@@ -50,7 +50,10 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
         || cartridge
             .bisimulation_receipt
             .as_ref()
-            .is_some_and(|r| !r.headwind_audits.is_empty())
+            .is_some_and(|r| r.headwind_audits.iter().any(|audit| {
+                let crate::wire::HeadwindTarget::Conditional { mount, slot_lo } = audit.target else { return true };
+                audit.replay.is_none() || !slot_lo.get().checked_add(2).is_some_and(|end| companions.contains(&(mount, LayerIndex::new(audit.layer), slot_lo.get(), end)))
+            }))
     {
         bail!("slot-only obligations cannot authenticate headwind or recurrent effects; verify with the physical circuit captures");
     }
