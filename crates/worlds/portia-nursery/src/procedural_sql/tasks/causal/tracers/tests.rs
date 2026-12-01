@@ -229,7 +229,43 @@ fn swapping_the_private_history_leaves_the_database_and_public_question_fixed() 
         let rdb = open_node_pre_state_backend(&hi.world, right).unwrap();
         assert_eq!(sqlite_image(&ldb).unwrap(), sqlite_image(&rdb).unwrap());
         if projection == off_db {
+            use crate::procedural_sql::{replay_lineage_on_live_driver, StepHarvestRole};
+            use portia_core::{EpistemicRuleTag, Mode};
+            use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+            use portia_sql::SqlScalar::{Int, Null};
             let t = Tracer::from_world(lo.world.operational().unwrap());
+            let a = Int(t.receipt_a().into());
+            let b = Int(t.receipt_b().into());
+            let movement = Int(t.movement().into());
+            let ipc = lo.project_subagent_twin().unwrap();
+            for tree in [&lo, &ipc] {
+                let node = &tree.nodes[1];
+                let ask = node.reference_steps.iter().position(|s|
+                    s.harvest_role == StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates)
+                ).unwrap();
+                let replay = replay_lineage_on_live_driver(tree, node.node_id()).unwrap();
+                let rows = (ask-3..ask).map(|index| {
+                    assert_eq!(node.reference_steps[index].mode, Mode::Read);
+                    let wire = replay.observed_steps[index].observation.as_deref().unwrap();
+                    let ParsedSqlToolResponse::ReadOk { relation, rows_truncated: false, .. } =
+                        parse_sql_tool_response_wire(wire).unwrap() else { panic!("incomplete receipt evidence: {wire}") };
+                    relation.rows
+                }).collect::<Vec<_>>();
+                assert_eq!(rows, [
+                    vec![vec![a.clone(), Int(12)], vec![b.clone(), Int(12)]],
+                    vec![vec![movement.clone(), Null, Int(12)]],
+                    vec![],
+                ]);
+            }
+            // The same final SELECT recovers either candidate when the physical link is present.
+            let lookup = left.scenario.as_ref().unwrap().evidence_sql.last().unwrap();
+            for (db, receipt) in [(&ldb, t.receipt_a()), (&rdb, t.receipt_b())] {
+                db.execute_raw_setup(&t.sql(&format!(
+                    "UPDATE $movements SET $receipt={receipt} WHERE $movement={};", t.movement()
+                ))).unwrap();
+                assert_eq!(query_sqlite_relation(db, lookup).unwrap().rows,
+                    [vec![Int(receipt.into()), Int(12)]]);
+            }
             assert!(left
                 .ask_reply
                 .as_ref()
