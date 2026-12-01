@@ -272,7 +272,25 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         std::env::var_os("PORTIA_WIRE_BASELINE_BANK_DIR")
             .context("set PORTIA_WIRE_BASELINE_BANK_DIR")?,
     );
-    let bank = load_scenario_bank_json(&banks.join("calibration_operational_24w_colleague.json"))?;
+    let bank_file = "calibration_operational_24w_colleague.json";
+    let bank_path = banks.join(bank_file);
+    let bank = load_scenario_bank_json(&bank_path)?;
+    let bank_file_sha256 = hash_local_file_sha256(&bank_path)?.0;
+    let revision = std::process::Command::new("git")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .context("identifying native capture source commit")?;
+    ensure!(
+        revision.status.success(),
+        "git failed to identify the proof source commit"
+    );
+    let source_commit = std::str::from_utf8(&revision.stdout)?.trim();
+    let only = std::env::var("PORTIA_WIRE_BASELINE_MODEL").ok();
+    ensure!(
+        matches!(only.as_deref(), None | Some("base" | "post")),
+        "expected base or post"
+    );
     let bank_digest = bank.content_identity()?.bank_content_sha256;
     let tree = bank
         .trees
@@ -293,6 +311,9 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
             "PORTIA_WIRE_BASELINE_POST_TOKENIZER",
         ),
     ] {
+        if only.as_deref().is_some_and(|selected| selected != label) {
+            continue;
+        }
         let tokenizer =
             PathBuf::from(std::env::var_os(variable).with_context(|| format!("set {variable}"))?);
         let dir = out.join(label);
@@ -417,6 +438,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
         fs::write(
             dir.join("publication-receipt.json"),
             serde_json::to_vec_pretty(&json!({
+                "source_commit": source_commit, "bank_file": bank_file, "bank_file_sha256": bank_file_sha256,
                 "source_bank_sha256": bank_digest, "tree_id": tree.tree_id, "node_ids": units[0].node_ids,
                 "production_capture_published": true, "raw_verify_error": null, "model_choice_measured": measured,
                 "capture_values": if measured { "measured" } else { "synthetic_fixture_only" }, "checkpoint_geometry": "measured",
