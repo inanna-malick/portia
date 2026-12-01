@@ -819,7 +819,11 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
     assert!(ddl_wire.contains("-- table: dives (7 rows)\nCREATE TABLE dives ("), "{ddl_wire}");
     assert!(ddl_wire.contains("-- table: empty_notes (0 rows)"), "{ddl_wire}");
     // Inline S2_ddl_sketch value/range comments:
-    assert!(ddl_wire.contains("-- vals: 'KELP-1', 'TRENCH-9'"), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- pk, 0 distinct, 0 nulls"), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- pk, referenced key, 2 distinct, 0 nulls"), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- fk -> dive_sites.site_code, 2 distinct, 0 nulls"), "{ddl_wire}");
+    assert!(!ddl_wire.contains("KELP-1") && !ddl_wire.contains("TRENCH-9"), "{ddl_wire}");
+    assert!(ddl_wire.contains("-- vals: 'Abyss', 'North'"), "{ddl_wire}");
     assert!(ddl_wire.contains("-- range: 42..233 (7 distinct)"), "{ddl_wire}");
     // Rule 1A: `CHECK (...)` and `FOREIGN KEY (...)` appear as trailing table-level constraint lines:
     let col_pos = ddl_wire.find("max_depth_m INTEGER NOT NULL,").expect("max_depth_m column line");

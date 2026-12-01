@@ -488,6 +488,47 @@ fn batch_describe_marks_composite_pk_order_with_and_without_stats() {
 }
 
 #[test]
+fn describe_key_sketches_follow_composite_edges_nullable_references_and_incoming_unique_keys() {
+    use crate::session::{render_describe_table_ddl_sketch, witnessed_describe_prefix, LiveSqlSessionDriver};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        r#"CREATE TABLE anchors(x INTEGER, y INTEGER NOT NULL, "LinkToken" TEXT UNIQUE,
+                                misleading_id TEXT UNIQUE, PRIMARY KEY(y, x));
+           CREATE TABLE uses_anchor(x_ref INTEGER, y_ref INTEGER, tag_ref TEXT REFERENCES anchors(linktoken),
+                                    unused_ref TEXT REFERENCES anchors(linktoken), loose_id TEXT,
+                                    FOREIGN KEY(y_ref, x_ref) REFERENCES anchors(y, x));
+           INSERT INTO anchors VALUES(701, 999, 'secret-A', 'one'), (702, 999, 'secret-B', 'two'),
+                                     (NULL, 999, 'secret-C', 'three');
+           INSERT INTO uses_anchor VALUES(701, 999, 'secret-A', NULL, 'visible'),
+                                         (701, 999, 'secret-A', NULL, 'other'),
+                                         (NULL, NULL, NULL, NULL, 'other');"#,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    let obs = driver.execute_turn(Mode::Probe, "DESCRIBE anchors, uses_anchor;", |_| unreachable!());
+    let wire = obs.probe_wire_sql().unwrap();
+    let column_sketch = |name: &str| wire.lines()
+        .find_map(|line| line.strip_prefix(&format!("  {name} "))?.split_once("  -- ").map(|(_, sketch)| sketch))
+        .unwrap();
+    assert_eq!(column_sketch("x"), "pk 2/2, referenced key, 2 distinct, 1 null");
+    assert_eq!(column_sketch("y"), "pk 1/2, referenced key, 1 distinct, 0 nulls");
+    assert_eq!(column_sketch(r#""LinkToken""#), "referenced key, 3 distinct, 0 nulls");
+    assert_eq!(column_sketch("x_ref"), "fk -> anchors.x, 1 distinct, 1 null");
+    assert_eq!(column_sketch("y_ref"), "fk -> anchors.y, 1 distinct, 1 null");
+    assert_eq!(column_sketch("tag_ref"), "fk -> anchors.linktoken, 1 distinct, 1 null");
+    assert_eq!(column_sketch("unused_ref"), "fk -> anchors.linktoken, 0 distinct, 3 nulls");
+    assert_eq!(column_sketch("loose_id"), "vals: 'other', 'visible'");
+    assert_eq!(column_sketch("misleading_id"), "vals: 'one', 'three', 'two'");
+    assert!(!wire.contains("secret-") && !wire.contains("701") && !wire.contains("999"));
+    assert!(wire.contains("FOREIGN KEY (y_ref, x_ref) REFERENCES anchors(y, x)"));
+    let schemas = driver.inspect_schema_metadata().unwrap();
+    let target = |name: &str| schemas.iter().find(|s| s.table_name == name).unwrap();
+    assert_eq!(witnessed_describe_prefix(wire, &[target("anchors"), target("uses_anchor")]), 2);
+    let offline = render_describe_table_ddl_sketch(None, target("uses_anchor"));
+    assert!(offline.contains("-- fk -> anchors.x\n"));
+    assert!(!offline.contains(" distinct"));
+}
+
+#[test]
 fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let bgp_schema = TableSchema::new(
         "bgp_incidents",
