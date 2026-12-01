@@ -333,11 +333,17 @@ impl SqlPromptLexemeScanner {
                     break;
                 }
             }
+            let unit_suffix = if chars.get(i) == Some(&'-') {
+                let end = chars[i+1..].iter().position(|c|!Self::is_word_script_char(*c))
+                    .map_or(chars.len(),|n|i+1+n);
+                end > i+1 && chars.get(end) != Some(&'-') &&
+                    Self::quantity_unit(&chars[i+1..end].iter().collect::<String>())
+            } else { false };
             let next_attached = i < chars.len()
                 && (Self::is_word_script_char(chars[i])
                     || (chars[i] == '-'
                         && i + 1 < chars.len()
-                        && chars[i + 1].is_ascii_alphanumeric()));
+                        && chars[i + 1].is_ascii_alphanumeric() && !unit_suffix));
             if !prev_attached && !next_attached && (!whole || (start == 0 && i == chars.len())) {
                 for norm in Self::normalize_number_interpretations(&raw) {
                     out.insert(norm);
@@ -399,6 +405,10 @@ impl SqlPromptLexemeScanner {
         }
     }
 
+    fn quantity_unit(unit: &str) -> bool {
+        matches!(unit,"cent"|"cents"|"dollar"|"dollars"|"second"|"seconds"|"minute"|"minutes"|"hour"|"hours"|"day"|"days"|"unit"|"units"|"person")
+    }
+
     fn public_numeric_atoms(text: &str) -> Vec<&str> {
         text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | ':' | '.' | '/' | ',' | '%')))
             .map(|s|s.trim_matches(['.', ',', ':']))
@@ -408,7 +418,7 @@ impl SqlPromptLexemeScanner {
                 // the value. Lexical business codes such as PAL-123 or X-041 stay whole.
                 if let Some((number,unit)) = s.rsplit_once('-') {
                     if !number.is_empty() && number.chars().all(|c|c.is_ascii_digit() || matches!(c,'-'|'+'|'.'|','))
-                        && matches!(unit, "cent"|"cents"|"dollar"|"dollars"|"second"|"seconds"|"minute"|"minutes"|"hour"|"hours"|"day"|"days"|"unit"|"units") { return number; }
+                        && Self::quantity_unit(unit) { return number; }
                 }
                 s
             }).collect()
@@ -576,6 +586,15 @@ impl SqlPromptLexemeScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyphenated_units_count_as_public_quantities_but_business_codes_remain_opaque() {
+        let contract = PromptContract { required_literals:vec![SqlLiteralToken::int(154)], ..Default::default() };
+        for (text, has_amount) in [("a 154-cent rate correction",true),("a 154 cents rate",true),
+            ("a 154-cent-review identifier",false),("case SKU-154-cent",false),("case 154-xyz",false)] {
+            assert_eq!(SqlPromptLexemeScanner::verify_prompt_contract(&contract,text).is_ok(),has_amount,"{text}");
+        }
+    }
 
     #[test]
     fn seal_preserves_literal_spelling_dates_clock_and_magnitude() {
