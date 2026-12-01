@@ -45,7 +45,7 @@ def _csr(data, offsets):
 
 
 def _fisher(stage, data):
-    from .fisher.subcones import solve_fisher_reverse_bias_slot_pair, split_into_spherical_subcones
+    from .fisher.subcones import solve_fisher_reverse_bias_slot_pair
 
     _roles(data, {"activations", "residuals", "target"}, {"world_ids", "pair_gram"})
     tunables = {
@@ -110,18 +110,10 @@ def _fisher(stage, data):
             k.fail("angle_rad must be below pi/2")
         scale = math.tan(scale) * _indices(residual, selected.fit_positive).norm(dim=1).median().item()
     direction = F.normalize(target, dim=0) * scale
-    cones = split_into_spherical_subcones(pos, max_subcones=slots) if slots > 1 else [pos]
-    gates, carriers, writes = [], [], []
-    for i, cone in enumerate(cones):
-        siblings = [other for j, other in enumerate(cones) if i != j]
-        g, u = solve_fisher_reverse_bias_slot_pair(cone, [neg, *siblings], bg, within, gram, **cfg)
-        # Use exactly the Rust-declared channel count. Repeated channels divide
-        # their write, preserving the fit when a cone is already unimodal.
-        copies = slots // len(cones) + int(i < slots % len(cones))
-        gates += [g] * copies
-        carriers += [u] * copies
-        writes += [direction / copies] * copies
-    out = dict(gate=torch.stack(gates), up=torch.stack(carriers), down=torch.stack(writes))
+    # A Rust stage represents one signed locus. Its physical slot span encodes
+    # one actuator; distinct semantic subcones have their own issued stages.
+    gate, up = solve_fisher_reverse_bias_slot_pair(pos, [neg], bg, within, gram, **cfg)
+    out = dict(gate=gate.repeat(slots, 1), up=up.repeat(slots, 1), down=(direction / slots).repeat(slots, 1))
     metrics = {}
     for key, indices in vars(selected).items():
         if not indices:
