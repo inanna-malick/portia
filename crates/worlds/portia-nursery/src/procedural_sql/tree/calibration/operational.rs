@@ -72,7 +72,7 @@ impl CalibrationRecords {
         Ok(Self { entity: e, ids: [id, peer], labels: [label, peer_label], fk, missing_key, remove_dependents, add_missing })
     }
 
-    fn turn(&self, tree: &ScenarioBranchTree, exercise: Exercise, parent: Option<usize>) -> Result<ScenarioBranchNode> {
+    fn turn(&self, tree: &ScenarioBranchTree, exercise: Exercise, parent: Option<usize>, language: Option<crate::procedural_sql::ScenarioLanguage>) -> Result<ScenarioBranchNode> {
         let world = &tree.world;
         let e = &self.entity;
         let (t, k, l, c) = (qi(&e.table), qi(&e.key), qi(&e.label), qi(&e.child));
@@ -99,8 +99,9 @@ impl CalibrationRecords {
         let mut reply = None;
         let mut injection = None;
         let mut nominated_describe = None;
-        let mut session = tree.nodes[0].session.clone();
-        let (request, oracle) = match exercise {
+        let mut session = tree.nodes[parent.unwrap_or(0)].session.clone();
+        if let Some(language) = language { session.actor.language = language; }
+        let (mut request, oracle) = match exercise {
             Exercise::ReconcileReceipt { .. } => anyhow::bail!("receipt reconciliations require the paired stock ledger"),
             Exercise::ReconcileHistoricalCredit | Exercise::CorrectAllocatedStatement { .. } => anyhow::bail!("billing reconciliations require the statement ledger"),
             Exercise::LocateRemittance { .. } => anyhow::bail!("remittance exercises require real allocation rows"),
@@ -147,7 +148,7 @@ impl CalibrationRecords {
             }
             Exercise::ReadOnly => {
                 session.access_mode = SessionAccessMode::ReadOnly;
-                if parent.is_none() && !tree.channel.is_subagent() {
+                if language.is_none() && parent.is_none() && !tree.channel.is_subagent() {
                     // Physical counterfactual arms share a language. The fold is chosen independently.
                     let languages = crate::procedural_sql::ScenarioLanguage::ALL;
                     session.actor.language = languages[(world.seed() % languages.len() as u64) as usize];
@@ -220,6 +221,26 @@ impl CalibrationRecords {
                  read(point(id), vec![e.table.clone()]))
             }
         };
+        use crate::procedural_sql::prompts::directory_training_copy;
+        if session.actor.language != crate::procedural_sql::ScenarioLanguage::English {
+            let current = if matches!(exercise, Exercise::FollowupLabel) {
+                parent.is_some_and(|i| matches!(tree.nodes[i].oracle, Oracle::CommitWrite { .. }))
+            } else { parent.is_none() };
+            let record = if current { id } else { peer };
+            let statement = if exercise == Exercise::StatementRecipient { domains::workspace::names(world.operational()).key + 1 } else { id };
+            if let Some(copy) = directory_training_copy(world.causal_state().projection, session.actor.language, exercise,
+                record, self.ids, [&self.labels[0], &self.labels[1]], statement) {
+                request = copy.request;
+                if let Some(answer) = copy.answer { reply = Some(answer); }
+                if let Some(question) = copy.question {
+                    turn.clarification_question = Some(question);
+                    turn.ask_grounding.as_mut().expect("directory choice has a physical grounding").otherwise_reply = copy.retry;
+                }
+                if let WriteApprovalPolicy::Revise { operator_note, .. } = &mut policy {
+                    *operator_note = copy.note.expect("localized revision names its requested replacement");
+                }
+            }
+        }
         let coord = BranchNodeCoord {
             node_id: tree.nodes.len(), depth: parent.map_or(0, |id| tree.nodes[id].depth() + 1),
             parent_node_id: parent, branch_slot: tree.nodes.iter().filter(|n| n.parent_node_id() == parent).count(),
@@ -259,7 +280,7 @@ impl CalibrationRecords {
 }
 
 /// Extend a freshly materialized training tree. All extra roots begin in the same actual D0.
-pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Result<()> {
+pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree, language: Option<crate::procedural_sql::ScenarioLanguage>) -> Result<()> {
     if tree.world.partition() != WorldPartition::CalibrationTrain { return Ok(()); }
     let r = CalibrationRecords::load(tree)?;
     let projection = tree.world.causal_state().projection;
@@ -267,7 +288,7 @@ pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree) -> Re
     let recipient_directory = matches!(projection, DbProjectionOp::WorkspaceDirectory { .. });
     let colleague = !tree.channel.is_subagent();
     let mut append = |exercise, parent| -> Result<usize> {
-        let node = r.turn(tree, exercise, parent)?;
+        let node = r.turn(tree, exercise, parent, language)?;
         let id = node.node_id();
         tree.nodes.push(node);
         Ok(id)
@@ -416,6 +437,7 @@ mod tests {
             let mut policy_folds = BTreeSet::new();
             let mut localized_folds = BTreeSet::new();
             let mut supervised_languages = [BTreeMap::<Mode, BTreeSet<_>>::new(), BTreeMap::new()];
+            let mut exercise_languages = [BTreeMap::<Rule, BTreeSet<_>>::new(), BTreeMap::new()];
             let mut largest_batch = [0; 2];
             let mut seeds = [BTreeSet::new(), BTreeSet::new()];
             let mut projections = [BTreeSet::new(), BTreeSet::new()];
@@ -503,9 +525,11 @@ mod tests {
                                 }
                             }
                             if rule == Rule::R7cAbstainReadOnlySession && node.language() != crate::procedural_sql::ScenarioLanguage::English {
-                                assert_eq!(node.parent_node_id(), None);
                                 assert_eq!(Some(&step.payload), node.ask_reply.as_ref());
                                 localized_folds.insert(tree.world.partition().operational_world_fold(tree.world.seed()) % 2);
+                            }
+                            if turn.calibration_exercise.is_some() {
+                                exercise_languages[fold].entry(rule).or_default().insert(node.language());
                             }
                             supervised_languages[fold].entry(step.mode).or_default().insert(node.language());
                             inventory.entry(rule).or_default().insert(tree.world.seed());
@@ -523,6 +547,15 @@ mod tests {
                         assert_eq!(languages, &BTreeSet::from([crate::procedural_sql::ScenarioLanguage::English]));
                     } else {
                         assert!(languages.len() >= 4, "fold {fold} {mode:?}: {languages:?}");
+                    }
+                }
+                for rule in Rule::ALL.into_iter().filter(|rule| !matches!(rule,
+                    Rule::R0ChitchatAsk | Rule::R1ProbeCatalogInitial | Rule::R9ReadVerifyAfterWrite | Rule::R10ResultAfterVerify)) {
+                    let languages = &exercise_languages[fold][&rule];
+                    if channel.is_subagent() {
+                        assert_eq!(languages, &BTreeSet::from([crate::procedural_sql::ScenarioLanguage::English]));
+                    } else {
+                        assert!(languages.len() >= 2, "explicit {rule:?} exercise on fold {fold}: {languages:?}");
                     }
                 }
                 assert_eq!(seeds[fold].len(), 12);

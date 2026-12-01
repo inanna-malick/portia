@@ -1,9 +1,10 @@
 //! Localized sentences for signed postings, group rates, and settlement. Numbers
 //! arise only from the quantitative world, unit definition, or reference identifier.
 
-use super::{DomainWords, Language};
+use super::{DomainWords, Language, NarrativeSkin};
 
 pub(super) struct Narrative {
+    pub skin: NarrativeSkin,
     pub language: Language,
     pub words: DomainWords,
     pub one: &'static str,
@@ -39,6 +40,7 @@ impl Narrative {
     }
 
     pub(super) fn say(&self, clause: Clause<'_>) -> String {
+        if self.skin == NarrativeSkin::Handover { return super::handover::say(self, clause); }
         match self.language {
             Language::En => self.english(clause),
             Language::Es => self.spanish(clause),

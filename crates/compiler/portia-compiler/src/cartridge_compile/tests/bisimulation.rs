@@ -36,7 +36,7 @@ fn explicit_obligations_populate_orient_targets_and_contextual_anti_echo() {
 
     let mut named = BTreeMap::new();
     for (idx, m) in Mode::ALL.into_iter().enumerate() {
-        named.insert(m.qwen35_first_token_id().to_string(), unit_vec(d, 4 + idx));
+        named.insert(m.as_str().to_owned(), unit_vec(d, 4 + idx));
     }
     let geom = CompilerWeightGeometrySpec {
         rmsnorm_convention: Default::default(),
@@ -189,6 +189,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         model_id: Some("Qwen/Qwen3.5-0.8B".into()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: 16,
@@ -264,6 +265,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: 16,
@@ -272,6 +274,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         permanent_static: [(l0, vec![mk_leak_entry(16, 0, 2)])].into_iter().collect(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: Some(WireBisimulationReceipt {
             total_leaves_verified: 2,

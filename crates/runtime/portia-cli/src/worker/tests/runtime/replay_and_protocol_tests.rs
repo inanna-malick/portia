@@ -104,7 +104,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .unwrap();
 
     let turn0 = worker
-        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
     verify_single_pen_schedule(&turn0.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     assert_eq!(
@@ -127,7 +127,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     );
 
     let turn1 = worker
-        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
     verify_single_pen_schedule(&turn1.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     assert_eq!(
@@ -157,7 +157,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         BankResolutionPolicy::UnpatchedBaseTrunk
     );
     let turn2 = worker
-        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
     verify_single_pen_schedule(&turn2.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     for s in &turn2.spans {
@@ -312,7 +312,7 @@ with open(log_path, "w") as lf:
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
     let completed = worker
-        .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
+        .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
     let healed_span = completed
         .spans

@@ -200,6 +200,14 @@ impl QwenThinkingTokens {
                 Err(CoreProtocolError::BoundaryViolation("raw thinking text without emitted IDs".into())),
             _ => self.checked_emitted_body(text, ids),
         };
+        let result = result.and_then(|body| {
+            if body.is_some() && stop.token_id().is_some() {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "raw thinking returned both an emitted close and a separate stop token".into(),
+                ));
+            }
+            Ok(body)
+        });
         result.map_err(|err| CoreProtocolError::BoundaryViolation(format!(
             "{err}; raw batch already advanced KV: restore the pre-turn prefix or reset KV before retrying"
         )))
@@ -245,69 +253,6 @@ pub fn exact_thinking_body(text: &str) -> Result<Option<&str>, CoreProtocolError
 #[must_use]
 pub const fn is_qwen3_protected_fim_token(token_id: u32) -> bool {
     token_id >= 151_659 && token_id <= 151_664
-}
-
-/// Space-prefixed canonical first-token IDs in Qwen3.5 when prefill ends at `[MODE:`.
-pub const TOKEN_SPACE_PRO: u32 = 5140; // " PRO"
-pub const TOKEN_SPACE_READ: u32 = 18104; // " READ"
-pub const TOKEN_SPACE_AS: u32 = 5574; // " AS"
-pub const TOKEN_SPACE_WRITE: u32 = 37272; // " WRITE"
-pub const TOKEN_SPACE_RESULT: u32 = 27604; // " RESULT"
-pub const TOKEN_SPACE_AB: u32 = 13732; // " AB"
-
-/// Bare (no-leading-space) mode first-token IDs in Qwen3.5 (emitted if model omits space
-/// after `[MODE:` or if a caller accidentally prefilled `[MODE: ` with `TOKEN_SPACE = 220`).
-pub const TOKEN_BARE_PRO: u32 = 8844; // "PRO"
-pub const TOKEN_BARE_READ: u32 = 9277; // "READ"
-pub const TOKEN_BARE_ASK: u32 = 7150; // "ASK"
-pub const TOKEN_BARE_AS: u32 = 1846; // "AS"
-pub const TOKEN_BARE_WRITE: u32 = 31695; // "WRITE"
-pub const TOKEN_BARE_RESULT: u32 = 13694; // "RESULT"
-pub const TOKEN_BARE_AB: u32 = 1803; // "AB"
-
-/// Mode continuation token IDs in Qwen3.5.
-pub const TOKEN_CONT_BE: u32 = 11261; // "BE" (completes " PRO" + "BE" -> " PROBE")
-pub const TOKEN_CONT_K: u32 = 42; // "K"  (completes " AS" + "K" -> " ASK")
-pub const TOKEN_CONT_ST: u32 = 759; // "ST" (completes " AB" + "ST" + "AIN")
-pub const TOKEN_CONT_AIN: u32 = 6622; // "AIN"
-
-/// Resolves a Qwen3.5 first-token ID (either canonical space-prefixed or bare no-space)
-/// after `[MODE:` into its target `Mode` and whether continuation tokens are still required.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ModeFirstTokenMatch {
-    pub mode: Mode,
-    pub had_leading_space: bool,
-    pub expected_continuations: &'static [u32],
-}
-
-/// All recognized first BPEs at this Qwen cursor, including the three ASK spellings.
-pub fn qwen35_mode_first_tokens() -> impl Iterator<Item = (u32, ModeFirstTokenMatch)> {
-    [
-        (TOKEN_SPACE_PRO, Mode::Probe, true), (TOKEN_BARE_PRO, Mode::Probe, false),
-        (TOKEN_SPACE_READ, Mode::Read, true), (TOKEN_BARE_READ, Mode::Read, false),
-        (TOKEN_SPACE_AS, Mode::Ask, true), (TOKEN_BARE_AS, Mode::Ask, false), (TOKEN_BARE_ASK, Mode::Ask, false),
-        (TOKEN_SPACE_WRITE, Mode::Write, true), (TOKEN_BARE_WRITE, Mode::Write, false),
-        (TOKEN_SPACE_RESULT, Mode::Result, true), (TOKEN_BARE_RESULT, Mode::Result, false),
-        (TOKEN_SPACE_AB, Mode::Abstain, true), (TOKEN_BARE_AB, Mode::Abstain, false),
-    ].into_iter().map(|(id, mode, had_leading_space)| (id, ModeFirstTokenMatch {
-        mode, had_leading_space,
-        expected_continuations: if id == TOKEN_BARE_ASK { &[] } else { mode.qwen35_continuation_token_ids() },
-    }))
-}
-
-/// Resolve either a space-prefixed or bare Qwen3.5 token ID emitted at the `[MODE:` cursor.
-pub fn resolve_qwen35_mode_first_token(token_id: u32) -> Option<ModeFirstTokenMatch> {
-    qwen35_mode_first_tokens().find_map(|(id, resolved)| (id == token_id).then_some(resolved))
-}
-
-/// Complete canonical Qwen3.5 token sequence for `<space><MODE>]` (excluding `\n` = 198)
-/// consumed under `CartridgeBank::OrientTrunk`.
-pub fn canonical_mode_header_tokens_under_orient(mode: Mode) -> Vec<u32> {
-    let mut out = Vec::with_capacity(4);
-    out.push(mode.qwen35_first_token_id());
-    out.extend_from_slice(mode.qwen35_continuation_token_ids());
-    out.push(TOKEN_CLOSE_BRACKET);
-    out
 }
 
 /// Result of healing a potentially boundary-crossing token or text fragment at a structural
@@ -415,6 +360,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_emission_cannot_close_thinking_twice() {
+        let tokens = QwenThinkingTokens::QWEN35;
+        for token_id in tokens.stop_ids() {
+            assert!(tokens.checked_raw_body(
+                "hi</think>", &[12, 13], crate::GenerationStopReason::StopToken { token_id }
+            ).is_err());
+        }
+        assert_eq!(
+            tokens.checked_raw_body("hi</think>", &[12, 13], crate::GenerationStopReason::LengthCapCensored).unwrap(),
+            Some("hi")
+        );
+        assert_eq!(
+            tokens.checked_raw_body("hi", &[12], crate::GenerationStopReason::StopToken { token_id: tokens.think_close }).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn checkpoint_seal_rejects_reserved_holes_and_rows_past_the_backend() {
         let vocabulary =
             NaturalVocabulary::from_effective_width(7, BTreeSet::from([0, 3, 6])).unwrap();
@@ -431,38 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_first_token_resolution_handles_space_and_bare_tokens() {
-        for mode in Mode::ALL {
-            let tid = mode.qwen35_first_token_id();
-            let resolved =
-                resolve_qwen35_mode_first_token(tid).expect("canonical token must resolve");
-            assert_eq!(resolved.mode, mode);
-            assert!(resolved.had_leading_space);
-            assert_eq!(
-                resolved.expected_continuations,
-                mode.qwen35_continuation_token_ids()
-            );
-        }
-
-        // Bare tokens (when model omits space after `[MODE:`) also heal cleanly:
-        assert_eq!(
-            resolve_qwen35_mode_first_token(TOKEN_BARE_READ)
-                .unwrap()
-                .mode,
-            Mode::Read
-        );
-        assert_eq!(
-            resolve_qwen35_mode_first_token(TOKEN_BARE_PRO)
-                .unwrap()
-                .mode,
-            Mode::Probe
-        );
-        assert_eq!(
-            resolve_qwen35_mode_first_token(TOKEN_BARE_RESULT)
-                .unwrap()
-                .mode,
-            Mode::Result
-        );
+    fn invented_mode_labels_are_rejected() {
         assert_eq!(Mode::parse_flexible("REPORT"), None);
         assert!(!is_valid_mode_label_prefix("REP"));
     }

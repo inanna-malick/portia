@@ -328,7 +328,7 @@ impl InklingCheckpointExportPlan {
         plan.output_strategy = if copy_unmodified_shards {
             safetensors_surgeon::OutputStrategy::CopyUnmodifiedShards
         } else {
-            safetensors_surgeon::OutputStrategy::HardlinkUnmodifiedShards
+            safetensors_surgeon::OutputStrategy::ShareUnmodifiedShards
         };
         Ok(plan)
     }

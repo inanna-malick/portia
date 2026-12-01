@@ -669,7 +669,7 @@ class TestBranchTreeXray(unittest.TestCase):
             )
 
     def test_wave4_socket_access_transition_post_think_and_psql_spin_tags(self) -> None:
-        psql_zero = "<|im_start|>user\n<tool_response>\n-- (0 rows)\n</tool_response><|im_end|>\n"
+        psql_zero = "-- (0 rows)\n"
         psql_two = "<|im_start|>user\n<tool_response>\nid | qty\n---+----\n1 | 10\n2 | 20\n-- (2 rows)\n</tool_response><|im_end|>\n"
         rep = _sample_branch_report("unbroken")
         rep["model_id"] = "Qwen/Qwen3.5-0.8B"

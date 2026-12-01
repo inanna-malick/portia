@@ -3,8 +3,9 @@
 
 mod domains;
 mod narrative;
+mod handover;
 
-use super::{ComputationDag, Domain, Framing, Language, Operands};
+use super::{ComputationDag, Domain, Framing, Language, NarrativeSkin, Operands};
 use domains::DomainWords;
 use narrative::{Clause, Narrative};
 
@@ -33,22 +34,6 @@ fn language_index(language: Language) -> usize {
     }
 }
 
-pub(super) const fn conversion_factor(domain: Domain) -> i64 {
-    match domain {
-        Domain::CloudUsageAndBilling | Domain::FleetAndTransitDispatch => 60,
-        Domain::WarehouseAndFreight
-        | Domain::ClinicalAndLabReagents
-        | Domain::SolarAndGridTelemetry => 1000,
-        Domain::BatchManufacturing | Domain::TreasuryAndSettlement => 100,
-        Domain::RetailPromotionsAndInventory => 12,
-    }
-}
-
-pub(super) fn labels(domain: Domain, language: Language) -> [&'static str; 3] {
-    let words = vocabulary(domain, language);
-    [words.bundle, words.group, words.reference]
-}
-
 fn one_bundle(domain: Domain, language: Language, words: DomainWords) -> &'static str {
     match (domain, language) {
         (Domain::BatchManufacturing, Language::En) => "inspection tray",
@@ -70,6 +55,7 @@ pub(super) fn render(
     domain: Domain,
     language: Language,
     framing: Framing,
+    skin: NarrativeSkin,
     dag: ComputationDag,
     n: &Operands,
     debit_first: bool,
@@ -80,6 +66,7 @@ pub(super) fn render(
     let one = one_bundle(domain, language, words);
     let (incoming, outgoing) = domains::posting_labels(domain, language_index(language));
     let narrative = Narrative {
+        skin,
         language,
         words,
         one,
@@ -100,7 +87,7 @@ pub(super) fn render(
         }
     };
     let debit_amount = if scaled {
-        narrative.amount(n.debit * conversion_factor(domain), words.unit)
+        narrative.amount(n.debit * domain.conversion_factor(), words.unit)
     } else {
         amount(n.debit)
     };
@@ -122,9 +109,9 @@ pub(super) fn render(
     if framing == Framing::Question {
         clauses.push(question.clone());
     }
-    clauses.push(narrative.say(Clause::Opening(&amount(n.opening))));
+    if n.opening != 0 { clauses.push(narrative.say(Clause::Opening(&amount(n.opening)))); }
     if scaled {
-        clauses.push(narrative.say(Clause::Conversion(conversion_factor(domain))));
+        clauses.push(narrative.say(Clause::Conversion(domain.conversion_factor())));
     }
     if debit_first {
         clauses.extend([debit, credit]);

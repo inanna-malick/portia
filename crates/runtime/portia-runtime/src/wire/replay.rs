@@ -46,7 +46,7 @@ pub fn emit_replay_spans_for_turn(
 ///   2. `ModePayload(mode)` (`PayloadPen`, producer `Some(ModePayload(mode))`): `</think>\n<{sql|to_user|result}>\n<payload>\n`
 ///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
 /// - `PostThinkDirect`:
-///   0. `Base` (`PayloadPen`, producer `Some(Base)`): `<|im_start|>assistant\n<think>\n{think_body}</think>`
+///   0. `ThinkingStance` (`PayloadPen`, producer `Some(ThinkingStance)`): `<|im_start|>assistant\n<think>\n{think_body}</think>`
 ///   1. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `\n\n[MODE: <M>]`
 ///   2. `ModePayload(mode)` (`PayloadPen`, producer `Some(ModePayload(mode))`): `\n<{sql|to_user|result}>\n<payload>\n`
 ///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
@@ -125,8 +125,8 @@ pub fn emit_replay_spans_for_turn_with_style(
             mk(
                 0,
                 PenOwner::PayloadPen,
-                CartridgeBank::Base,
-                Some(CartridgeBank::Base),
+                CartridgeBank::ThinkingStance,
+                Some(CartridgeBank::ThinkingStance),
                 None,
                 format!("{POST_THINK_TURN_OPEN_PREFILL}{plan}</think>"),
             ),

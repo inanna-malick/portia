@@ -611,10 +611,8 @@ impl CompilerWeightGeometrySpec {
 
         let mut ordered_modes: Vec<(Mode, Vec<f64>)> = Vec::new();
         for mode in Mode::ALL {
-            let tid_key = mode.qwen35_first_token_id().to_string();
             let candidates = [
                 format!("{mode:?}"),
-                tid_key,
                 mode.as_str().to_string(),
                 format!(" {}", mode.as_str()),
             ];

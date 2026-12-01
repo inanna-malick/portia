@@ -3,6 +3,8 @@
 
 mod boundary;
 mod root_rows;
+pub(super) mod supervision;
+use supervision::{GateRows, HarvestFitWitness, HarvestSupervisionMode};
 mod twin_fallback;
 
 use super::prompt::CheckpointChatTemplateStyle;
@@ -68,8 +70,7 @@ struct HarvestCapture<'a> {
 }
 
 struct HarvestRows {
-    pos_rows: Vec<Vec<f64>>,
-    neg_rows: Vec<Vec<f64>>,
+    groups: BTreeMap<HarvestSupervisionMode, GateRows>,
     prompt_end_rows: Vec<Vec<f64>>,
     stock_pass_off_rows: Vec<Vec<f64>>,
     sibling_pairs: Vec<SiblingPairObservation>,
@@ -212,41 +213,13 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         capture.collect_stance_guards(&mut worker, roots, &mut stance)?;
         stance.finish()?;
     }
-    let supervision_source = if !rows.pos_rows.is_empty() {
-        "same_world_pre_divergence"
-    } else if world_source == WsmWorldSource::Quantitative {
-        // The gate detects the measured failure. Its write direction is computed toward PASS below.
-        for (fail, pass) in boundaries.failures.iter().zip(&boundaries.passes) {
-            let distinct = if exact_bf16_zero {
-                rows_bf16_separable(fail, pass)
-            } else {
-                rows_l2_distinct(fail, pass)
-            };
-            if distinct {
-                rows.pos_rows.push(fail.clone());
-                rows.neg_rows.push(pass.clone());
-            }
-        }
-        "measured_quantitative_boundary"
-    } else {
+    boundaries.add_gate_rows(&mut rows.groups, exact_bf16_zero);
+    if rows.groups.is_empty() && world_source == WsmWorldSource::Category {
         capture.collect_twin_fallback(&mut worker, &mut rows)?;
-        "twin_prompt_end"
-    };
-    let HarvestRows {
-        pos_rows,
-        neg_rows,
-        prompt_end_rows,
-        stock_pass_off_rows,
-        sibling_pairs,
-        root_records,
-        zero_pass_roots,
-        ..
-    } = rows;
-
-    ensure!(
-        !pos_rows.is_empty() && pos_rows.len() == neg_rows.len(),
-        "wsm harvest found no distinct pre-decision (positive, negative) activation pairs across {roots} root(s)"
-    );
+    }
+    let HarvestRows { groups, prompt_end_rows, stock_pass_off_rows, sibling_pairs, root_records,
+        zero_pass_roots, .. } = rows;
+    ensure!(!groups.is_empty(), "wsm harvest found no distinct paired pre-decision activations across {roots} roots");
     let d = norm_vec.len();
     let (background_prefixes_captured, bg_rows) = if let Some(num_background_prefixes) = bf16_background_prefixes {
         let cap = capture_harvest_bf16_background_rows(
@@ -262,8 +235,6 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         (0usize, Vec::new())
     };
     for (label, rows) in [
-        ("positive_activations", &pos_rows),
-        ("negative_activations", &neg_rows),
         ("prompt_end_activations", &prompt_end_rows),
         ("stock_pass_off_activations", &stock_pass_off_rows),
         ("background_activations", &bg_rows),
@@ -279,31 +250,18 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         }
     }
 
-    let mut readout = vec![0.0_f64; d];
-    let inv_n = 1.0 / (pos_rows.len() as f64);
-    for (pr, nr) in pos_rows.iter().zip(neg_rows.iter()) {
-        for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
-            *dst += (p_i - n_i) * inv_n;
-        }
-    }
-    if supervision_source == "measured_quantitative_boundary" {
-        for value in &mut readout { *value = -*value; }
-    }
-    let norm_r = readout.iter().map(|v| v * v).sum::<f64>().sqrt();
-    ensure!(
-        norm_r > 1e-12 && norm_r.is_finite(),
-        "wsm harvest produced degenerate zero/near-zero pre-decision readout vector (norm={norm_r:.3e})"
-    );
-    for v in &mut readout {
-        *v /= norm_r;
-    }
-
+    let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;
+    let (circuit, slot_obligations) = supervision::declare_subcones(&groups, inspect_layer, d, exact_bf16_zero, protect_stems)?;
+    let capture_stages = circuit.capture_plan()?.stages;
+    let widened_slots = groups.len();
     let inline_norm_weight = norm_vec.clone();
     let norm_mat = vec![norm_vec];
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
     sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
-    sidecar_map.insert("positive_activations".to_string(), pos_rows.as_slice());
-    sidecar_map.insert("negative_activations".to_string(), neg_rows.as_slice());
+    for (&mode, group) in &groups {
+        sidecar_map.insert(format!("{}.positive_activations", mode.obligation()), group.on.as_slice());
+        sidecar_map.insert(format!("{}.negative_activations", mode.obligation()), group.off.as_slice());
+    }
     if !prompt_end_rows.is_empty() {
         sidecar_map.insert(
             "prompt_end_activations".to_string(),
@@ -371,10 +329,6 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         "magnitude_band".to_string(),
         magnitude_band.to_string(),
     );
-    domain_meta.insert(
-        "supervision_source".to_string(),
-        supervision_source.to_string(),
-    );
     if exact_bf16_zero {
         domain_meta.insert("exact_bf16_zero".to_string(), "true".to_string());
         domain_meta.insert(
@@ -388,17 +342,19 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     }
 
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
-            static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
         },
         topology: Some(topo.clone()),
         domain_spec: CircuitDomainSpec::Custom {
             domain_name: "wsm_category_harvest".to_string(),
             metadata: domain_meta,
         },
-        circuit: None,
-        capture_stages: Vec::new(),
+        circuit: Some(circuit),
+        capture_stages,
         sidecar_bindings: vec![binding_rcpt.clone()],
     };
 
@@ -430,41 +386,6 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
                 })
         });
 
-    let all_pre_distinct = !sibling_pairs.is_empty()
-        && sibling_pairs.iter().all(|p| {
-            p.pre_decision().is_some_and(|rows| {
-                if exact_bf16_zero {
-                    rows_bf16_separable(&rows.positive, &rows.negative)
-                } else {
-                    rows_l2_distinct(&rows.positive, &rows.negative)
-                }
-            })
-        });
-
-    let protect_stems = protect_stock_pass_stems || equation_trigger_cursor;
-    let slot_obligations = if exact_bf16_zero {
-        vec![CategorySlotObligationSpec {
-            obligation_id: "category_v2_slot_0".to_string(),
-            layer_idx: inspect_layer,
-            mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
-            stratum: None,
-            pos0_activations: Vec::new(),
-            positive_activations: Vec::new(),
-            negative_activations: Vec::new(),
-            background_activations: Vec::new(),
-            target_readout_vector: readout.clone(),
-            promote_unembed: None,
-            suppress_unembed: None,
-            write_scale: 0.25,
-            require_exact_bf16_zero: Some(true),
-            protect_stock_pass_stems: protect_stems.then_some(true),
-            explicit_native_slot_index: None,
-            ..Default::default()
-        }]
-    } else {
-        Vec::new()
-    };
-
     let spec = CategoryV2CompileInputSpec {
         plan: PlanInput::Nested {
             lowered_circuit_plan_v2: plan,
@@ -473,15 +394,13 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             model_family: Some(resolved_family),
             checkpoint_revision,
             base_intermediate_size: base_inter,
-            widened_slots: Some(1),
+            widened_slots: Some(widened_slots),
             activations_safetensors: Some(sidecar_ref_path),
             activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
             activations_logical_sha256: Some(binding_rcpt.logical_capture_sha256.clone()),
-            use_strict_pre_divergence_cursors: all_pre_distinct,
             sibling_cov_gamma: if has_post_midpoints { 1.0 } else { 0.0 },
             sibling_pairs: sibling_pairs.clone(),
             target_layer: Some(inspect_layer),
-            target_readout_vector: readout,
             norm_weight: inline_norm_weight,
             write_scale: 0.25,
             protect_stock_pass_stems: protect_stems,
@@ -502,30 +421,13 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         divergent_pairs_count: sibling_pairs.len(),
         quantitative_boundaries: boundaries.receipts,
         measured_capture_dtype: effective_dtype.as_str().to_string(),
-        supervision_source: supervision_source.to_string(),
+        supervision: groups.into_iter().map(|(mode, rows)| rows.receipt(mode)).collect(),
         exact_bf16_zero,
         background_prefixes_captured,
         background_activation_rows: bg_rows.len(),
     };
 
     let mut spec_doc = serde_json::to_value(&spec)?;
-    let mut pairs_json = serde_json::to_value(&sibling_pairs)?;
-    if let Some(arr) = pairs_json.as_array_mut() {
-        for obj_val in arr {
-            if let Some(map) = obj_val.as_object_mut() {
-                map.insert("layer_idx".to_string(), serde_json::json!(inspect_layer));
-                map.insert(
-                    "hook_point".to_string(),
-                    serde_json::to_value(LayerHookPoint::PreMlpNormalized)?,
-                );
-            }
-        }
-    }
-    if !sibling_pairs.is_empty() {
-        spec_doc["sibling_pairs"] = pairs_json;
-    } else {
-        spec_doc["harvested_sibling_pairs"] = pairs_json;
-    }
     spec_doc["harvest_metadata"] = serde_json::to_value(&harvest_meta)?;
 
     let _: CategoryV2CompileInputSpec = serde_json::from_value(spec_doc.clone()).context(

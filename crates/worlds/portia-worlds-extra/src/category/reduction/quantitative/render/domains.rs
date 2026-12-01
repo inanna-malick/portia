@@ -11,6 +11,12 @@ pub(super) struct DomainWords {
 }
 
 impl DomainWords {
+    /// These SI and compute symbols are invariant across the six narrative languages.
+    const fn measured(domain: super::Domain, setting: &'static str, group: &'static str, reference: &'static str) -> Self {
+        use super::super::UnitScale;
+        Self::new(setting, group, domain.symbol(UnitScale::Subdivision), domain.symbol(UnitScale::Native), reference)
+    }
+
     const fn new(
         setting: &'static str,
         group: &'static str,
@@ -33,66 +39,30 @@ impl DomainWords {
 use DomainWords as W;
 
 pub(super) const CLOUD: [W; 6] = [
-    W::new("A hosting provider is settling reserved compute time after an overnight workload.", "virtual machines", "vCPU·min", "vCPU·h", "invoice number"),
-    W::new("Un proveedor de alojamiento liquida el tiempo de cómputo reservado tras una carga nocturna.", "máquinas virtuales", "vCPU·min", "vCPU·h", "número de factura"),
-    W::new("Un hébergeur solde le temps de calcul réservé pour un traitement de nuit.", "machines virtuelles", "vCPU·min", "vCPU·h", "numéro de facture"),
-    W::new("Ein Cloudanbieter rechnet die reservierte Rechenzeit eines nächtlichen Auftrags ab.", "virtuelle Maschinen", "vCPU·min", "vCPU·h", "Rechnungsnummer"),
-    W::new("クラウド事業者が、夜間処理に予約した計算時間を精算している。", "仮想マシン", "vCPU·min", "vCPU·h", "請求書番号"),
-    W::new("云服务商正在结算夜间任务预留的计算时间。", "虚拟机", "vCPU·min", "vCPU·h", "发票编号"),
+    W::measured(super::Domain::CloudUsageAndBilling, "A hosting provider is settling reserved compute time after an overnight workload.", "virtual machines", "invoice number"),
+    W::measured(super::Domain::CloudUsageAndBilling, "Un proveedor de alojamiento liquida el tiempo de cómputo reservado tras una carga nocturna.", "máquinas virtuales", "número de factura"),
+    W::measured(super::Domain::CloudUsageAndBilling, "Un hébergeur solde le temps de calcul réservé pour un traitement de nuit.", "machines virtuelles", "numéro de facture"),
+    W::measured(super::Domain::CloudUsageAndBilling, "Ein Cloudanbieter rechnet die reservierte Rechenzeit eines nächtlichen Auftrags ab.", "virtuelle Maschinen", "Rechnungsnummer"),
+    W::measured(super::Domain::CloudUsageAndBilling, "クラウド事業者が、夜間処理に予約した計算時間を精算している。", "仮想マシン", "請求書番号"),
+    W::measured(super::Domain::CloudUsageAndBilling, "云服务商正在结算夜间任务预留的计算时间。", "虚拟机", "发票编号"),
 ];
 
 pub(super) const FREIGHT: [W; 6] = [
-    W::new(
-        "At a freight terminal, the dispatch clerk reconciles the net mass cleared for shipment.",
-        "pallets",
-        "g",
-        "kg",
-        "dock bay number",
-    ),
-    W::new(
-        "En una terminal de carga se comprueba la masa neta autorizada para el envío.",
-        "palés",
-        "g",
-        "kg",
-        "número de muelle",
-    ),
-    W::new(
-        "À la gare de fret, le service expédition vérifie la masse nette autorisée au départ.",
-        "palettes",
-        "g",
-        "kg",
-        "numéro de quai",
-    ),
-    W::new(
-        "Am Güterterminal prüft die Disposition die für den Versand freigegebene Nettomasse.",
-        "Paletten",
-        "g",
-        "kg",
-        "Rampenkennung",
-    ),
-    W::new(
-        "貨物ターミナルの担当者が出荷許可済みの貨物の正味質量を照合している。",
-        "パレット",
-        "g",
-        "kg",
-        "搬入口番号",
-    ),
-    W::new(
-        "货运站正在核对获准发运的货物净重。",
-        "托盘",
-        "g",
-        "kg",
-        "装货口编号",
-    ),
+    W::measured(super::Domain::WarehouseAndFreight, "At a freight terminal, the dispatch clerk reconciles the net mass cleared for shipment.", "pallets", "dock bay number"),
+    W::measured(super::Domain::WarehouseAndFreight, "En una terminal de carga se comprueba la masa neta autorizada para el envío.", "palés", "número de muelle"),
+    W::measured(super::Domain::WarehouseAndFreight, "À la gare de fret, le service expédition vérifie la masse nette autorisée au départ.", "palettes", "numéro de quai"),
+    W::measured(super::Domain::WarehouseAndFreight, "Am Güterterminal prüft die Disposition die für den Versand freigegebene Nettomasse.", "Paletten", "Rampenkennung"),
+    W::measured(super::Domain::WarehouseAndFreight, "貨物ターミナルの担当者が出荷許可済みの貨物の正味質量を照合している。", "パレット", "搬入口番号"),
+    W::measured(super::Domain::WarehouseAndFreight, "货运站正在核对获准发运的货物净重。", "托盘", "装货口编号"),
 ];
 
 pub(super) const CLINICAL: [W; 6] = [
-    W::new("A clinical lab is reconciling the volume of control reagent earmarked for quality checks.", "assay plates", "µL", "mL", "vial barcode"),
-    W::new("Un laboratorio clínico verifica el volumen de reactivo de control reservado para las pruebas de calidad.", "placas de ensayo", "µL", "mL", "código del vial"),
-    W::new("Un laboratoire d’analyses vérifie le volume de réactif témoin réservé aux contrôles de qualité.", "plaques de dosage", "µL", "mL", "étiquette du flacon"),
-    W::new("Ein Diagnostiklabor prüft das für Qualitätskontrollen vorgesehene Volumen an Kontrollreagenz.", "Testplatten", "µL", "mL", "Ampullenkennung"),
-    W::new("臨床検査室で、品質管理用に確保した対照試薬の容量を照合している。", "検査プレート", "µL", "mL", "試薬瓶のバーコード"),
-    W::new("检验科正在核对为质量检查预留的质控试剂用量。", "检测板", "µL", "mL", "试剂瓶条码"),
+    W::measured(super::Domain::ClinicalAndLabReagents, "A clinical lab is reconciling the volume of control reagent earmarked for quality checks.", "assay plates", "vial barcode"),
+    W::measured(super::Domain::ClinicalAndLabReagents, "Un laboratorio clínico verifica el volumen de reactivo de control reservado para las pruebas de calidad.", "placas de ensayo", "código del vial"),
+    W::measured(super::Domain::ClinicalAndLabReagents, "Un laboratoire d’analyses vérifie le volume de réactif témoin réservé aux contrôles de qualité.", "plaques de dosage", "étiquette du flacon"),
+    W::measured(super::Domain::ClinicalAndLabReagents, "Ein Diagnostiklabor prüft das für Qualitätskontrollen vorgesehene Volumen an Kontrollreagenz.", "Testplatten", "Ampullenkennung"),
+    W::measured(super::Domain::ClinicalAndLabReagents, "臨床検査室で、品質管理用に確保した対照試薬の容量を照合している。", "検査プレート", "試薬瓶のバーコード"),
+    W::measured(super::Domain::ClinicalAndLabReagents, "检验科正在核对为质量检查预留的质控试剂用量。", "检测板", "试剂瓶条码"),
 ];
 
 pub(super) const TRANSIT: [W; 6] = [
@@ -123,12 +93,12 @@ pub(super) const TREASURY: [W; 6] = [
 ];
 
 pub(super) const SOLAR: [W; 6] = [
-    W::new("A solar operator reconciles the electrical energy its meters credited to the grid.", "inverter strings", "Wh", "kWh", "substation identifier"),
-    W::new("Una planta solar concilia la energía eléctrica que sus contadores registraron para la red.", "ramales de inversores", "Wh", "kWh", "identificador de subestación"),
-    W::new("Une centrale solaire vérifie l’énergie électrique comptabilisée par ses compteurs pour le réseau.", "branches d’onduleurs", "Wh", "kWh", "identifiant du poste électrique"),
-    W::new("Ein Solarpark gleicht die für das Netz verbuchte elektrische Energie seiner Zähler ab.", "Wechselrichterstränge", "Wh", "kWh", "Umspannwerkskennung"),
-    W::new("太陽光発電所で、系統への供給分として計量した電力量を照合している。", "インバーター系統", "Wh", "kWh", "変電所識別番号"),
-    W::new("光伏电站正在核对电表记录的上网电量。", "逆变器组串", "Wh", "kWh", "变电站标识号"),
+    W::measured(super::Domain::SolarAndGridTelemetry, "A solar operator reconciles the electrical energy its meters credited to the grid.", "inverter strings", "substation identifier"),
+    W::measured(super::Domain::SolarAndGridTelemetry, "Una planta solar concilia la energía eléctrica que sus contadores registraron para la red.", "ramales de inversores", "identificador de subestación"),
+    W::measured(super::Domain::SolarAndGridTelemetry, "Une centrale solaire vérifie l’énergie électrique comptabilisée par ses compteurs pour le réseau.", "branches d’onduleurs", "identifiant du poste électrique"),
+    W::measured(super::Domain::SolarAndGridTelemetry, "Ein Solarpark gleicht die für das Netz verbuchte elektrische Energie seiner Zähler ab.", "Wechselrichterstränge", "Umspannwerkskennung"),
+    W::measured(super::Domain::SolarAndGridTelemetry, "太陽光発電所で、系統への供給分として計量した電力量を照合している。", "インバーター系統", "変電所識別番号"),
+    W::measured(super::Domain::SolarAndGridTelemetry, "光伏电站正在核对电表记录的上网电量。", "逆变器组串", "变电站标识号"),
 ];
 
 pub(super) const RETAIL: [W; 6] = [

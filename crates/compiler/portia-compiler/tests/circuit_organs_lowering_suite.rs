@@ -10,7 +10,7 @@ use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::ir::{
     Axis, Circuit, CircuitFrame, DeltaNetActuation, DeltaNetWindow, DownstreamMlpTarget,
     EpistemicBus, GqaWindow, HostSpan, KeySpanLocus, Locus, NonEmptyHeads, Organ, PointerActuation,
-    WireSymbolTable,
+    IrDocument,
 };
 use portia_compiler::lowering::{
     compile_circuit, compile_circuit_staged_with_profile, AxisCapture, CaptureRegistry, KeySpanCapture,
@@ -710,11 +710,11 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
         .and(bus_g0_b.read(EpistemicAxis::Provenance, b, ChordalAngleRad::new(0.25)));
     assert!(matches!(compile_circuit(&collide, &reg_empty, &geom), Err(V2CompilerError::EpistemicBusChannelCollision { kv_head: 0, .. })));
 
-    // 4. Scoped `WireSymbolTable` & `compile_circuit_staged`:
+    // 4. Scoped `IrDocument` & `compile_circuit_staged`:
     let (l1, l2) = (Locus::new(), Locus::new());
     let c1 = l1.drives(Organ::ResidualRotation { layer: LayerIndex::new(10), target_dir: basis_vec(d, 130, 1.0), angle: ChordalAngleRad::new(0.25) }).named("leaf_a");
     let c2 = l2.drives(Organ::ResidualRotation { layer: LayerIndex::new(22), target_dir: basis_vec(d, 131, 1.0), angle: ChordalAngleRad::new(0.25) }).named("leaf_b");
-    let mut sym = WireSymbolTable::new();
+    let mut sym = IrDocument::new();
     let wire_json = sym.serialize_circuit_json(&c1.then(c2).scoped("pkg")).unwrap();
     let round = sym.deserialize_circuit_json(&wire_json).unwrap();
     assert_eq!(round.capture_plan().unwrap().stages.len(), 2);
@@ -1003,9 +1003,7 @@ fn six_organ_bipolar_axis_deltanet_shield_scrub_and_sign_fixed_reflex_clamp() {
 #[test]
 fn scoped_locus_names_distinguish_numeric_recipes_from_local_handles_in_either_order() {
     let local = Locus::new();
-    let recipe = Locus::deterministic_wire(local.id());
-    let numeric_key = format!("locus#{}", local.id());
-    let local_key = format!("locus#local:{}", local.id());
+    let recipe = Locus::deterministic_wire(local.id().symbol());
     assert_ne!(recipe, local);
     let organ = Organ::ResidualRotation {
         layer: LayerIndex::new(3),
@@ -1023,66 +1021,50 @@ fn scoped_locus_names_distinguish_numeric_recipes_from_local_handles_in_either_o
     }
     assert!(Circuit::try_subcone_union([local, local], organ.clone()).is_err());
     assert!(Circuit::try_named_subcone_union([(recipe, "a"), (recipe, "b")], organ).is_err());
+    let organ = Organ::ResidualRotation {
+        layer: LayerIndex::new(1),
+        target_dir: vec![1.],
+        angle: ChordalAngleRad::new(0.05),
+    };
     for pair in [[local, recipe], [recipe, local]] {
-        let mut symbols = WireSymbolTable::new();
-        // An input may already use the local handle's proposed wire spelling.
-        let authored = symbols.locus_for_key(&local_key);
-        let handles = [pair[0], authored, pair[1], authored];
-        let encoded = symbols
-            .with_scope(|| serde_json::to_value(handles))
-            .unwrap();
-        let names: Vec<String> = serde_json::from_value(encoded.clone()).unwrap();
-        assert_eq!(names[1], local_key);
-        assert_eq!(names[1], names[3]);
-        assert!(names.contains(&numeric_key));
-        assert_ne!(names[0], names[1]);
-        assert_ne!(names[1], names[2]);
-        assert_ne!(names[2], names[0]);
-        let decoded: [Locus; 4] = symbols
-            .with_scope(|| serde_json::from_value(encoded.clone()))
-            .unwrap();
-        assert_eq!(decoded, handles);
-
-        let mut fresh = WireSymbolTable::new();
-        let decoded: [Locus; 4] = fresh
-            .with_scope(|| serde_json::from_value(encoded.clone()))
-            .unwrap();
-        assert_eq!(decoded[1], decoded[3]);
-        assert_ne!(decoded[0], decoded[1]);
-        assert_ne!(decoded[0], decoded[2]);
-        assert_ne!(decoded[1], decoded[2]);
-        assert_eq!(fresh.locus_for_key(&numeric_key), recipe);
+        let make = |[a, b]: [Locus; 2]| {
+            a.drives(organ.clone())
+                .and(b.drives(organ.clone()))
+                .and(a.drives(organ.clone()))
+        };
+        let original = make(pair);
+        let wire = serde_json::to_value(&original).unwrap();
         assert_eq!(
-            fresh.with_scope(|| serde_json::to_value(decoded)).unwrap(),
-            encoded
+            wire,
+            serde_json::to_value(make([Locus::new(), Locus::new()])).unwrap()
         );
+        let first: Circuit = serde_json::from_value(wire.clone()).unwrap();
+        let second: Circuit = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(wire, serde_json::to_value(&first).unwrap());
+        let ids: Vec<_> = first.leaves().iter().map(|w| w.trigger()).collect();
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(first.leaves()[0].trigger(), second.leaves()[0].trigger());
     }
-
-    // The full numeric domain remains usable independently of the process allocator.
     let max = Locus::deterministic_wire(std::num::NonZeroU64::MAX);
     let canonical = format!("locus#{}", u64::MAX);
-    let user_alias = format!("locus#0{}", u64::MAX);
-    for names in [[&user_alias, &canonical], [&canonical, &user_alias]] {
-        let mut symbols = WireSymbolTable::new();
-        let handles = names.map(|key| symbols.locus_for_key(key));
-        assert_ne!(handles[0], handles[1]);
-        assert_eq!(symbols.locus_for_key(&canonical), max);
-        assert_eq!(
-            symbols
-                .with_scope(|| serde_json::to_value(handles))
-                .unwrap(),
-            serde_json::to_value(names).unwrap()
-        );
-    }
+    assert_eq!(serde_json::to_value(max).unwrap(), canonical);
+    assert_eq!(
+        serde_json::from_value::<Locus>(serde_json::json!(canonical)).unwrap(),
+        max
+    );
+    assert_ne!(
+        serde_json::from_value::<Locus>(serde_json::json!(format!("locus#0{}", u64::MAX))).unwrap(),
+        max
+    );
 }
 
 #[test]
 fn capture_registry_links_each_trigger_kind_and_namespace_to_its_own_rows() {
-    let mut symbols = WireSymbolTable::new();
-    let axis = symbols.axis_for_key("signed reader");
-    let axis_number = symbols.locus_for_key(&format!("locus#{}", axis.id()));
-    let local = symbols.locus_for_key("local reader");
-    let local_number = symbols.locus_for_key(&format!("locus#{}", local.id()));
+    let axis = Axis::new();
+    let axis_number = Locus::deterministic_wire(axis.id().symbol());
+    let local = Locus::new();
+    let local_number = Locus::deterministic_wire(local.id().symbol());
     let layer = LayerIndex::new(3);
     let other_layer = LayerIndex::new(4);
     let data = |value: f64| {
@@ -1541,4 +1523,75 @@ fn replay_verifies_cross_phase_predecessors_priority_and_prior_token_residency()
     ] {
         assert!(run(bad).unwrap_err().to_string().contains(expected));
     }
+}
+
+#[test]
+fn detached_capture_references_bind_canonical_plan_and_fragment_instantiation_is_explicit() {
+    use portia_compiler::ir::{
+        CircuitDomainSpec, CircuitPlacementKind, IrBindings, LoweredCircuitPlan,
+        CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    };
+    let make = || {
+        let reader = Locus::new();
+        let writer = Axis::new();
+        let c = reader
+            .rotates_to(LayerIndex::new(1), vec![1., 0.], ChordalAngleRad::new(0.1))
+            .named("reader")
+            .then(
+                writer
+                    .forks(LayerIndex::new(3), vec![0., 1.], ChordalAngleRad::new(0.1))
+                    .named("writer"),
+            );
+        let stages = c.capture_plan().unwrap().stages;
+        (
+            reader,
+            writer,
+            LoweredCircuitPlan {
+                schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+                placement: CircuitPlacementKind::DynamicRuntimeSpan,
+                topology: None,
+                domain_spec: CircuitDomainSpec::Custom {
+                    domain_name: "hygiene".into(),
+                    metadata: Default::default(),
+                },
+                circuit: Some(c),
+                capture_stages: stages,
+                sidecar_bindings: Vec::new(),
+            },
+        )
+    };
+    let (reader, writer, original) = make();
+    let (other_reader, _, same_plan) = make();
+    let reference = original.publish_symbol(reader.id()).unwrap();
+    assert_eq!(
+        same_plan.resolve_symbol(&reference).unwrap(),
+        other_reader.id()
+    );
+    let bytes = serde_json::to_vec(&original).unwrap();
+    assert_eq!(bytes, serde_json::to_vec(&same_plan).unwrap());
+    let imported: LoweredCircuitPlan = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&imported).unwrap(), bytes);
+    let imported_id = imported.resolve_symbol(&reference).unwrap();
+    assert_ne!(imported_id, reader.id());
+    assert!(imported.capture_stages[0]
+        .triggers
+        .contains(&(Locus::from_id(imported_id).into(), LayerIndex::new(1))));
+    let mut changed = imported.clone();
+    changed.schema_version.push_str("-other");
+    assert!(changed.resolve_symbol(&reference).is_err());
+    let mut bad = serde_json::to_value(&original).unwrap();
+    bad["capture_stages"][0]["triggers"][0][0]["Locus"] = serde_json::json!("locus#local:999");
+    assert!(serde_json::from_value::<LoweredCircuitPlan>(bad).is_err());
+    let c = original.circuit.as_ref().unwrap();
+    let independent = IrBindings::default().instantiate(c).unwrap();
+    assert_ne!(independent.leaves()[0].trigger(), reader.into());
+    let mut bindings = IrBindings::default();
+    bindings.bind(reader.id(), other_reader.id()).unwrap();
+    let shared = bindings.instantiate(c).unwrap();
+    assert_eq!(shared.leaves()[0].trigger(), other_reader.into());
+    assert_ne!(shared.leaves()[1].trigger(), writer.into());
+    let mut missing = IrBindings::default();
+    missing.bind(Locus::new().id(),other_reader.id()).unwrap();
+    assert!(missing.instantiate(c).is_err());
+    assert!(bindings.bind(reader.id(), Locus::new().id()).is_err());
 }

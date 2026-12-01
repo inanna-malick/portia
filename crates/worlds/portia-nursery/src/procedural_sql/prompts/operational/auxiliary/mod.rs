@@ -37,7 +37,7 @@ macro_rules! forms {
     };
 }
 
-mod calibration;
+pub(super) mod calibration;
 mod controls;
 mod custody;
 mod directory;
@@ -64,6 +64,7 @@ pub(super) fn variants(
         }
         custody::calibration(world, node)?;
         return calibration::forms(source, ipc)
+            .or_else(|| calibration::localized::forms(node.language(), source))
             .or_else(|| directory::rename(source, ipc))
             .or_else(|| directory::greeting(node.language(), source))
             .map(Some)

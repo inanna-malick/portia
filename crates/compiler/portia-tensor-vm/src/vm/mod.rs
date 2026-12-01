@@ -3,7 +3,6 @@
 mod decode_guards;
 mod prompt_capture;
 mod prompt_rules;
-pub(crate) use prompt_capture::PromptCountCapture;
 
 use crate::{
     alu::AluLaneState,

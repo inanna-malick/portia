@@ -6,7 +6,6 @@ use portia_core::bpe::{
     TOKEN_IM_END, TOKEN_IM_START, TOKEN_THINK_CLOSE, TOKEN_THINK_OPEN, TURN_PREFIX_MODE_OPEN_IDS,
 };
 use portia_core::relay::RelayPhase;
-use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
 /// Known `Qwen3.5` control / structural token annotation for the right-hand Context Window pane.
@@ -51,7 +50,8 @@ pub fn extract_control_token_badges(
     }
     let mut badges = Vec::new();
 
-    for &tid in token_ids {
+    let mode_header = matches!(kind, ContextSpanKind::RelayPenSpan { phase: RelayPhase::ModeLabel, .. });
+    for (index, &tid) in token_ids.iter().enumerate() {
         match tid {
             TOKEN_IM_START => badges.push(ControlTokenBadge {
                 token_id: TOKEN_IM_START,
@@ -77,54 +77,6 @@ pub fn extract_control_token_badges(
                 label: "CoT Think Close".to_string(),
                 role: ControlTokenRole::ThinkDelimiter,
             }),
-            5140 => badges.push(ControlTokenBadge {
-                token_id: 5140,
-                raw_piece: " PRO".to_string(),
-                label: "Mode::Probe First-Tok".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
-            }),
-            18104 => badges.push(ControlTokenBadge {
-                token_id: 18104,
-                raw_piece: " READ".to_string(),
-                label: "Mode::Read First-Tok".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
-            }),
-            5574 => badges.push(ControlTokenBadge {
-                token_id: 5574,
-                raw_piece: " AS".to_string(),
-                label: "Mode::Ask First-Tok".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
-            }),
-            37272 => badges.push(ControlTokenBadge {
-                token_id: 37272,
-                raw_piece: " WRITE".to_string(),
-                label: "Mode::Write First-Tok".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
-            }),
-            27604 => badges.push(ControlTokenBadge {
-                token_id: 27604,
-                raw_piece: " RESULT".to_string(),
-                label: "Mode::Result First-Tok".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
-            }),
-            13732 => badges.push(ControlTokenBadge {
-                token_id: 13732,
-                raw_piece: " AB".to_string(),
-                label: "Mode::Abstain First-Tok".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
-            }),
-            11261 | 42 | 759 | 6622 => badges.push(ControlTokenBadge {
-                token_id: tid,
-                raw_piece: match tid {
-                    11261 => "BE",
-                    42 => "K",
-                    759 => "ST",
-                    _ => "AIN",
-                }
-                .to_string(),
-                label: "Mode Continuation".to_string(),
-                role: ControlTokenRole::ModeContinuation,
-            }),
             60 if matches!(
                 kind,
                 ContextSpanKind::RelayPenSpan {
@@ -146,18 +98,18 @@ pub fn extract_control_token_badges(
                 label: "Merged Double-LF (BPE Healed -> 198)".to_string(),
                 role: ControlTokenRole::HealedMergedDelimiter,
             }),
-            248077..=248082 => badges.push(ControlTokenBadge {
+            _ if mode_header => badges.push(ControlTokenBadge {
                 token_id: tid,
-                raw_piece: format!("<|op_reg_{tid}|>"),
-                label: "1-Token Orthogonal Opcode Register".to_string(),
-                role: ControlTokenRole::ModeDecisionToken,
+                raw_piece: if token_ids.len() == 1 { raw_text.to_owned() } else { String::new() },
+                label: format!("Mode label token {tid}"),
+                role: if index == 0 { ControlTokenRole::ModeDecisionToken } else { ControlTokenRole::ModeContinuation },
             }),
             _ => {}
         }
     }
 
     if badges.is_empty() {
-        fallback_text_control_badges(raw_text, &kind, &mut badges);
+        fallback_text_control_badges(raw_text, &mut badges);
     }
 
     badges
@@ -165,7 +117,6 @@ pub fn extract_control_token_badges(
 
 fn fallback_text_control_badges(
     raw_text: &str,
-    kind: &ContextSpanKind,
     badges: &mut Vec<ControlTokenBadge>,
 ) {
     if raw_text.contains("<|im_start|>") {
@@ -196,29 +147,6 @@ fn fallback_text_control_badges(
             label: "HarnessPen H=0 Mode Anchor".to_string(),
             role: ControlTokenRole::ModeHeaderFraming,
         });
-    }
-    if matches!(
-        kind,
-        ContextSpanKind::RelayPenSpan {
-            phase: RelayPhase::ModeLabel,
-            ..
-        }
-    ) {
-        let trimmed = raw_text.trim().trim_end_matches(']');
-        if let Some(m) = Mode::parse_flexible(trimmed) {
-            badges.push(ControlTokenBadge {
-                token_id: m.qwen35_first_token_id(),
-                raw_piece: format!(" {}", m.as_str()),
-                label: format!("Mode::{:?} (FirstTok={})", m, m.qwen35_first_token_id()),
-                role: ControlTokenRole::ModeDecisionToken,
-            });
-            badges.push(ControlTokenBadge {
-                token_id: 60,
-                raw_piece: "]".to_string(),
-                label: "Mode Close Bracket (tid=60)".to_string(),
-                role: ControlTokenRole::ModeHeaderFraming,
-            });
-        }
     }
     if raw_text.starts_with("\nPlan:") {
         badges.push(ControlTokenBadge {

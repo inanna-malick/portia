@@ -18,7 +18,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         token_id: u32,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
-        let base_bank = self.resolve_bank(CartridgeBank::Base);
+        let thinking_bank = self.resolve_bank(CartridgeBank::ThinkingStance);
         self.state.thinking_tokens.validate_close_piece(token_id, token_piece)?;
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(token_piece);
@@ -34,8 +34,8 @@ impl RelayMachine<QwenChatMlProtocol> {
             step_index: self.state.spans.len(),
             phase: RelayPhase::ThinkingBody,
             pen: PenOwner::PayloadPen,
-            producer_bank: Some(base_bank),
-            consumer_bank: base_bank,
+            producer_bank: Some(thinking_bank),
+            consumer_bank: thinking_bank,
             text: token_piece.to_string(),
             token_ids: vec![token_id],
         };
@@ -45,7 +45,7 @@ impl RelayMachine<QwenChatMlProtocol> {
     }
 
     /// Record a batched 1-RTT `ThinkingBody` span (`<think>` body + closing `"</think>"`) under
-    /// [`CartridgeBank::Base`] and advance directly to [`RelayPhase::PostThinkingPrefill`]
+    /// [`CartridgeBank::ThinkingStance`] and advance directly to [`RelayPhase::PostThinkingPrefill`]
     /// without consuming any of the router opener.
     pub fn step_thinking_body_span(
         &mut self,
@@ -82,14 +82,14 @@ impl RelayMachine<QwenChatMlProtocol> {
         };
 
         token_ids.extend(close_token_id);
-        let base_bank = self.resolve_bank(CartridgeBank::Base);
+        let thinking_bank = self.resolve_bank(CartridgeBank::ThinkingStance);
         self.state.plan_buf = body.to_owned();
         let record = PenSpanRecord {
             step_index: self.state.spans.len(),
             phase: RelayPhase::ThinkingBody,
             pen: PenOwner::PayloadPen,
-            producer_bank: Some(base_bank),
-            consumer_bank: base_bank,
+            producer_bank: Some(thinking_bank),
+            consumer_bank: thinking_bank,
             text: span_text.clone(),
             token_ids,
         };

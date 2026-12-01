@@ -177,6 +177,7 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
     let (right_text, right_color) = match mode {
         SidebarMode::RawTokenTrace => {
             let bank_str = match state.last_mounted_bank {
+                Some(CartridgeBank::ThinkingStance) => "ThinkingStance",
                 Some(CartridgeBank::OrientTrunk) => "OrientTrunk",
                 Some(CartridgeBank::ModePayload(m)) => m.as_str(),
                 Some(

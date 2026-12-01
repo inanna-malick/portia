@@ -121,7 +121,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
     let mut obligations = Vec::new();
     let mut named = BTreeMap::new();
     for (idx, mode) in Mode::ALL.into_iter().enumerate() {
-        named.insert(mode.qwen35_first_token_id().to_string(), unit_vec(d, idx));
+        named.insert(mode.as_str().to_owned(), unit_vec(d, idx));
         named.insert((100 + 2 * idx).to_string(), unit_vec(d, 6 + 2 * idx));
         named.insert((101 + 2 * idx).to_string(), unit_vec(d, 7 + 2 * idx));
         activations.push(unit_vec(d, idx));
@@ -181,6 +181,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
     }
     let spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        fit_evidence: Default::default(),
         capture_scope: None,
         placement_measurements: None,
         sibling_pairs: None,

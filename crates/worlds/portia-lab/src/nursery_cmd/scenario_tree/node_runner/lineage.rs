@@ -643,6 +643,7 @@ mod tests {
             _: RelayPhase,
             _: Option<Vec<u32>>,
             _: Option<GrammarCartridgeSpec>,
+            _sampling: Option<portia_runtime::ThinkingSampling>,
         ) -> portia_runtime::Result<SampledTokenOutcome> {
             Err(WorkerFatalError::UnexpectedEof(String::new()).into())
         }

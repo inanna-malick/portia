@@ -118,11 +118,9 @@ fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_wid
     assert_eq!(rec.patch_receipt.tensor_byte_delta, 0);
 
     let (_, g1) =
-        read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.gate_proj.weight"])
-            .unwrap();
+        read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.gate_proj.weight"]).unwrap();
     let (_, d1) =
-        read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.down_proj.weight"])
-            .unwrap();
+        read_checkpoint_tensor_f64(&out_native, &["model.layers.1.mlp.down_proj.weight"]).unwrap();
     assert_eq!(&g1[2 * d..3 * d], &[-100.0; 4]);
     assert_eq!(&g1[4 * d..5 * d], &[3.0; 4]);
     assert_eq!(g1[0], 0.5);
@@ -348,8 +346,7 @@ fn b2_tied_duplicate_lm_head_dense_edits_reject_onesided_and_mirror_canonical_em
     verify_tied_vocab_tensors_equal(&out_mirrored).unwrap();
     let (_, emb_after) =
         read_checkpoint_tensor_f64(&out_mirrored, &["model.embed_tokens.weight"]).unwrap();
-    let (_, head_after) =
-        read_checkpoint_tensor_f64(&out_mirrored, &["lm_head.weight"]).unwrap();
+    let (_, head_after) = read_checkpoint_tensor_f64(&out_mirrored, &["lm_head.weight"]).unwrap();
     assert_eq!(emb_after, head_after);
     assert!((emb_after[2 * d] - 0.75).abs() < 1e-6);
 }
@@ -399,8 +396,11 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
     };
 
     let ok_manifest = tmp.path().join("b11_ok.json");
-    std::fs::write(&ok_manifest, serde_json::to_vec(&mk_manifest(&matching_sha)).unwrap())
-        .unwrap();
+    std::fs::write(
+        &ok_manifest,
+        serde_json::to_vec(&mk_manifest(&matching_sha)).unwrap(),
+    )
+    .unwrap();
     export_cartridge_to_safetensors_dir_with_receipt(
         &ckpt_dir,
         &ok_manifest,
@@ -415,8 +415,11 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
     .expect("matching expected_base_triplet_sha256 must succeed");
 
     let bad_manifest = tmp.path().join("b11_bad.json");
-    std::fs::write(&bad_manifest, serde_json::to_vec(&mk_manifest(&wrong_sha)).unwrap())
-        .unwrap();
+    std::fs::write(
+        &bad_manifest,
+        serde_json::to_vec(&mk_manifest(&wrong_sha)).unwrap(),
+    )
+    .unwrap();
     let err = export_cartridge_to_safetensors_dir_with_receipt(
         &ckpt_dir,
         &bad_manifest,
@@ -432,10 +435,18 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
     assert!(err.to_string().contains("B11"), "{err:#}");
 }
 
+fn fixture_clipboard_slot(number: u64) -> portia_arch::ir_id::ClipboardSlotId {
+    portia_arch::ir_id::ClipboardSlotId::recipe(
+        portia_arch::ir_id::IrScope::recipe("portia.test.export.clipboard"),
+        std::num::NonZeroU64::new(number).unwrap(),
+    )
+}
+
 pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
-    use portia_arch::wire::{PinIntentPort, PinIntentSlot, PinIntentSpec};
-    let port = |wire, bindings: &[(&str, u32)]| PinIntentPort {
-        wire,
+    use portia_arch::wire::{
+        PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy,
+    };
+    let port = |_event, bindings: &[(&str, u32)]| PulseDriver::Layer0Lexical {
         tokens: bindings
             .iter()
             .map(|&(piece, id)| (piece.to_owned(), id))
@@ -447,22 +458,100 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
     b[9] = -0.25;
     PinIntentSpec {
         layer: portia_core::LayerIndex::new(0),
+        rail_init: RailInitPolicy::DirectNative,
         span_close: port(4, &[("close", 3), ("cancel", 6)]),
         slots: vec![
             PinIntentSlot {
+                id: fixture_clipboard_slot(1),
                 latch: port(0, &[("open_both", 0), ("open_a", 7)]),
                 discharge: port(1, &[("done_a", 1)]),
                 read: port(5, &[("read", 4)]),
-                readout: a,
+                readout: PinReadout::PhysicalVector { direction: a },
             },
             PinIntentSlot {
+                id: fixture_clipboard_slot(2),
                 latch: port(2, &[("open_both", 0), ("open_b", 8)]),
                 discharge: port(3, &[("done_b", 2)]),
                 read: port(5, &[("read", 4)]),
-                readout: b,
+                readout: PinReadout::PhysicalVector { direction: b },
             },
         ],
     }
+}
+
+#[test]
+fn semantic_clipboard_import_and_publication_share_sensor_and_readout_identities() {
+    use crate::ir::{IrBindings, IrDocument, Locus, Organ};
+    use crate::wire::{PinReadout, PulseDriver};
+
+    let latch = Locus::new();
+    let readout = Locus::new();
+    let mut clipboard = fixture_pin_intent();
+    clipboard.slots[0].latch = PulseDriver::SemanticTwinDiode { locus: latch.id() };
+    clipboard.slots[0].readout = PinReadout::CapturedLocus {
+        locus: readout.id(),
+    };
+    let circuit = latch.drives(Organ::PinIntent {
+        clipboard: clipboard.clone(),
+    });
+    let mut author = IrDocument::new();
+    let source = author.serialize_circuit_json(&circuit).unwrap();
+    let published = author.published_clipboard(clipboard.clone()).unwrap();
+    assert_eq!(
+        published.slots[0].latch,
+        PulseDriver::SemanticTwinDiode {
+            locus: author.published_id(latch.id()).unwrap()
+        }
+    );
+    assert_eq!(
+        published.slots[0].readout,
+        PinReadout::CapturedLocus {
+            locus: author.published_id(readout.id()).unwrap()
+        }
+    );
+
+    let mut reader = IrDocument::new();
+    let imported = reader.deserialize_circuit_json(&source).unwrap();
+    let leaf = imported.leaves()[0];
+    let Organ::PinIntent {
+        clipboard: imported_pin,
+    } = leaf.organ()
+    else {
+        panic!("expected clipboard")
+    };
+    let PulseDriver::SemanticTwinDiode {
+        locus: imported_latch,
+    } = imported_pin.slots[0].latch
+    else {
+        panic!("expected sensor")
+    };
+    let PinReadout::CapturedLocus {
+        locus: imported_readout,
+    } = imported_pin.slots[0].readout
+    else {
+        panic!("expected readout")
+    };
+    assert_eq!(leaf.trigger(), Locus::from_id(imported_latch).into());
+    assert_ne!(imported_latch, latch.id());
+    assert_ne!(imported_readout, readout.id());
+    assert_ne!(imported_readout, imported_latch);
+    assert_eq!(serde_json::to_string(&imported).unwrap(), source);
+
+    let mut share = IrBindings::default();
+    share.bind(readout.id(), imported_readout).unwrap();
+    let graft = share.instantiate(&circuit).unwrap();
+    let Organ::PinIntent {
+        clipboard: graft_pin,
+    } = graft.leaves()[0].organ()
+    else {
+        panic!("expected clipboard")
+    };
+    assert_eq!(graft_pin.slots[0].readout, imported_pin.slots[0].readout);
+    assert_ne!(graft_pin.slots[0].latch, imported_pin.slots[0].latch);
+    clipboard.slots[0].readout = PinReadout::CapturedLocus {
+        locus: Locus::new().id(),
+    };
+    assert!(author.published_clipboard(clipboard).is_err());
 }
 
 #[test]
@@ -525,7 +614,7 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     let dir = tempfile::tempdir().unwrap();
     let hf = |action: &str| {
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../foundation/safetensors-surgeon/tests/hf_qwen35.py");
+            .join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
         let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
         assert!(Command::new(python)
             .arg("-I")
@@ -539,7 +628,16 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
             .success());
     };
     hf("prepare_pin");
-    let spec = fixture_pin_intent();
+    let mut spec = fixture_pin_intent();
+    let directions: Vec<Vec<f32>> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("readout.json")).unwrap()).unwrap();
+    for (slot, direction) in spec.slots.iter_mut().zip(directions) {
+        slot.readout = portia_arch::wire::PinReadout::PhysicalVector { direction };
+    }
+    spec.slots[1].read = portia_arch::wire::PulseDriver::Layer0Lexical {
+        tokens: BTreeMap::from([("read_b".to_string(), 9)]),
+    };
+
     let family = "custom/qwen3.5";
     let base = dir.path().join("base");
     let manifest = WireCartridgeManifestJson {
@@ -549,7 +647,6 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         ..Default::default()
     };
     let path = dir.path().join("cartridge.json");
-    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let options = ExportSafetensorsOptions {
         launch_options: WorkerLaunchOptions {
             model_family: Some(family.into()),
@@ -558,15 +655,44 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         ..Default::default()
     };
     let out = dir.path().join("pinned");
-    export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &out, &[], true, &options)
-        .unwrap();
+    // Author order differs from the canonical ID order used to assign hardware.
+    let mut reordered = manifest.clone();
+    reordered.pin_intents[0].slots.reverse();
+    std::fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+    let receipt =
+        export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &out, &[], true, &options)
+            .unwrap();
+    let assignments: Vec<_> = receipt
+        .clipboard_slots
+        .iter()
+        .map(|s| (s.id, s.layer.get(), s.key_head, s.value_head, s.address))
+        .collect();
+    assert_eq!(
+        assignments,
+        [
+            (fixture_clipboard_slot(1), 0, 1, 2, 0),
+            (fixture_clipboard_slot(2), 0, 2, 4, 0),
+        ]
+    );
     hf("verify_pin");
 
+    let refused = dir.path().join("refused");
+    let error = export_cartridge_to_safetensors_dir_with_receipt(
+        &dir.path().join("antipodal"),
+        &path,
+        &refused,
+        &[],
+        true,
+        &options,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("positive rail"), "{error:#}");
+    assert!(!refused.exists());
+
     let mut wrong = manifest.clone();
-    wrong.pin_intents[0].slots[0]
-        .latch
-        .tokens
-        .insert("open_both".into(), 15);
+    wrong.pin_intents[0].slots[0].latch = portia_arch::wire::PulseDriver::Layer0Lexical {
+        tokens: BTreeMap::from([("open_both".into(), 15)]),
+    };
     let reject = |cart: &WireCartridgeManifestJson, name: &str, reason: &str| {
         std::fs::write(&path, serde_json::to_vec(cart).unwrap()).unwrap();
         let output = dir.path().join(name);
@@ -585,16 +711,7 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
     reject(&wrong, "wrong_token", "requires checkpoint tokenizer row");
     let mut late = manifest.clone();
     late.pin_intents[0].layer = portia_core::LayerIndex::new(1);
-    reject(&late, "live_prefix", "live upstream writer");
-    let mut missing = manifest.clone();
-    missing.pin_intents[0].slots[0]
-        .latch
-        .tokens
-        .remove("open_a");
-    reject(&missing, "undeclared_pulse", "unverified PinIntent pulse");
-    let mut absent = manifest.clone();
-    absent.pin_intents[0].slots[0].latch.wire = 12;
-    reject(&absent, "absent_pulse", "unverified PinIntent pulse");
+    reject(&late, "live_prefix", "requires consumer evidence");
     let mut mixed_hold = manifest.clone();
     let mut background = vec![0.; 32];
     background[0] = 0.01;
@@ -779,69 +896,4 @@ fn native_options_preserve_authenticated_replacements_and_host_witnesses_across_
     assert!(down
         .chunks_exact(m + 1)
         .all(|row| row[2] == 0. && row[m] == 5. && row[0] == 0.25));
-}
-
-#[test]
-#[ignore = "requires the local Qwen3.5-0.8B-Base checkpoint"]
-fn unported_pretrained_qwen35_rejects_shape_valid_clipboard() {
-    use portia_arch::{
-        hf_cache,
-        model_identity::EffectiveTokenizer,
-        wire::{PinIntentPort, PinIntentSlot, PinIntentSpec},
-    };
-    let model = "Qwen/Qwen3.5-0.8B-Base";
-    let checkpoint = hf_cache::resolve_cached_snapshot_with(model, |p| {
-        hf_cache::has_checkpoint_weights(p, false)
-    })
-    .unwrap();
-    let geometry = safetensors_surgeon::Qwen35GeometryWitness::read(&checkpoint).unwrap();
-    let tokenizer = EffectiveTokenizer::read(&checkpoint).unwrap();
-    let port = |wire: usize, token: &str| PinIntentPort {
-        wire,
-        tokens: BTreeMap::from([(token.to_owned(), tokenizer.token_id(token).unwrap())]),
-    };
-    let mut direction = vec![0.0; geometry.hidden_size()];
-    direction[8] = 1.;
-    let manifest = WireCartridgeManifestJson {
-        model_id: Some(model.into()),
-        base_intermediate_size: geometry.intermediate_size(),
-        pin_intents: vec![PinIntentSpec {
-            layer: portia_core::LayerIndex::new(0),
-            span_close: port(4, ";"),
-            slots: vec![
-                PinIntentSlot {
-                    latch: port(0, "A"),
-                    discharge: port(1, "a"),
-                    read: port(5, "?"),
-                    readout: direction.clone(),
-                },
-                PinIntentSlot {
-                    latch: port(2, "B"),
-                    discharge: port(3, "b"),
-                    read: port(5, "?"),
-                    readout: direction,
-                },
-            ],
-        }],
-        ..Default::default()
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("clipboard.json");
-    std::fs::write(&file, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    let output = tmp.path().join("published");
-    let err = export_cartridge_to_safetensors_dir_with_receipt(
-        &checkpoint,
-        &file,
-        &output,
-        &[],
-        true,
-        &ExportSafetensorsOptions::default(),
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("unverified PinIntent pulse"),
-        "{err:#}"
-    );
-    eprintln!("unported {model}: {err:#}");
-    assert!(!output.exists());
 }

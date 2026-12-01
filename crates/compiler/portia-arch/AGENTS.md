@@ -11,7 +11,8 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 - `src/model_identity/chat_template.rs`: select and compile the default checkpoint Jinja template from standalone files or tokenizer metadata. The shared renderer probes actual role delimiter surfaces and formats checkpoint-native chat messages. Standalone Jinja templates participate in the framed tokenizer digest.
 - `src/model_identity/inspect.rs`: fail-closed manifest inspection and worker hello verification.
 - `src/qwen_config.rs`, `src/inkling/mod.rs`: typed architecture config parsing; Inkling also hydrates Visit-41 basis files.
-- `src/wire/`: runtime manifest and receipt serde, including validated `audit/` types. `wire/pin_intent.rs` binds the latch, discharge, read and span-close residual ports to named effective-tokenizer rows for native Qwen3.5 clipboards. Coordinate-keyed serde and cartridge headers belong to `portia-core`.
+- `src/wire/`: runtime manifest and receipt serde, including validated `audit/` types. `wire/pin_intent.rs` binds lexical events to effective-tokenizer rows and semantic pulses and readouts to scoped circuit loci for native Qwen3.5 clipboards. Coordinate-keyed serde and cartridge headers belong to `portia-core`.
+- `src/ir_id.rs` defines the solver-free scoped symbol IDs used in compiler documents and executable clipboard slot manifests.
 - `src/inkling/d1_bundle/`: `states_io/` (checked tensor views, owned tensors, optional rows, hydration, atomic writes and slab append), hydrated lab states, and the one reentrant lock table used by both append and compiler publication.
 - `src/error.rs`: shared typed failure contract, re-exported at the compiler's original path.
 - `src/report.rs`: atomic JSON report writer shared by WSM and Exo lab.
@@ -25,3 +26,5 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 - Placement measurements can carry checkpoint, hook, target polarity, and disjoint fit/guard world provenance. The compiled manifest records studies selected outside the DP in `placement_study`. A donor observation certifies only its own intervention.
 
 `wire/stage_replay.rs` carries immutable receiver interference reports bound to the final executable and physical allocation. The compiler checks their raw paired matrices and token/bank histories against the resolved circuit before publication.
+- `wire/fitting.rs` records the Rust fitting mode, per-stage evidence and omissions, pack/fold custody, and the digests of the exact request, coefficient response and executable. Release requires at least twelve disjoint fit and guard worlds and coverage of every declared pack.
+- `wire/deployment/` binds an exhaustive protocol bank policy and its executable coefficients to the full installed shard and tokenizer identity. Replay uses that binding across layer/site manifest conversions.

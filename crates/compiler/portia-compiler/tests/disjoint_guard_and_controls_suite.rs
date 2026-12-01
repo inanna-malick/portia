@@ -71,6 +71,8 @@ fn qwen3_topo(num_layers: usize) -> PlanTopologyWitness {
 
 fn widened_plan(num_layers: usize, circuit: portia_compiler::ir::Circuit) -> LoweredCircuitPlan {
     LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -477,6 +479,8 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
     let (ckpt_dir, block_jsons) =
         mini_qwen_ckpt_with_dormant_slots(tmp.path(), "guard_native", d, m, &[6, 7]);
     let native_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
@@ -1130,6 +1134,8 @@ fn label_permuted_inconclusive_inert_writes_infeasible_receipt_and_never_publish
         ),
     ] {
         let two_plan = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement,
             topology: Some(PlanTopologyWitness {

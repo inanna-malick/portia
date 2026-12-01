@@ -22,7 +22,7 @@ pub use controls::{ablate_manifest_slot, compile_label_permuted_control};
 pub use slot_fit::{condition_readout_with_sibling_cov, whiten_readout_against_norm_weight};
 pub use spec::{
     is_category_v2_compile_input, CategoryCompileBundleOutput, CategoryCompileOptions,
-    CategoryNativeMlpBlockSpec, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
+    CategoryNativeMlpBlockSpec, GateRowSource, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
 
 use crate::cartridge_compile::MountTarget;
@@ -80,6 +80,7 @@ fn emit_zero_widen_identity_bundle(
             )
         })?;
     let manifest = WireCartridgeManifestJson {
+        compilation: None,
         placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {
@@ -309,6 +310,7 @@ fn emit_widened_or_dynamic_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        compilation: None,
         placement_study: spec.placement_study,
         placement_profile: placement_profile.cloned(),
         header: model_family.as_ref().map(|fam| WireCartridgeHeader {

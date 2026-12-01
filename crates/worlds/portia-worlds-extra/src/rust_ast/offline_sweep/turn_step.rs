@@ -92,7 +92,7 @@ impl TurnDecisionSource for WorkerTurnDecisionSource<'_> {
         let completed = self
             .worker
             .generate_turn_streaming_with_grammar_cancellable(
-                self.max_tokens_per_turn,
+                portia_runtime::TurnDecodePolicy::with_equal_limits(self.max_tokens_per_turn),
                 &grammar,
                 None,
                 |_| {},

@@ -38,14 +38,14 @@ use crate::wire::layer::LayerMap;
 use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy, WireBankKey};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 pub(crate) fn compile_groups_parallel(
     groups: &[&AllocatedCoalescedGroup],
     all_wires: &[AllocatedWireLeaf],
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
-    bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+    bus_codebooks: &BTreeMap<EpistemicBusId, PrebuiltBusCodebook>,
     build_concolic_lenses: bool,
 ) -> Result<Vec<CompiledGroupArtifact>, V2CompilerError> {
     groups
@@ -105,7 +105,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     let mut resolved_target_dirs = BTreeMap::new();
     let mut deltanet_controls = Vec::new();
     let mut reflex_clamps = Vec::new();
-    let mut post_bf16_bus_leaks: BTreeMap<NonZeroU64, f64> = BTreeMap::new();
+    let mut post_bf16_bus_leaks: BTreeMap<EpistemicBusId, f64> = BTreeMap::new();
 
     let mut total_leaves_verified = 0usize;
     let mut total_pos_checked = 0usize;
@@ -118,6 +118,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     let mut min_pos_cos = f64::INFINITY;
     let mut any_active_entry = false;
 
+    let symbols = crate::ir::IrDocument::from_allocation(&plan);
     let mut headwind_audits = Vec::new();
     let mut margin_assists = Vec::new();
     let mut native_slot_replacements = Vec::new();
@@ -150,7 +151,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         }
         if let Some(pin) = art.pin_intent {
             // Recurrent latching is exercised on the exported checkpoint, outside the MLP audit.
-            pin_intents.push(pin);
+            pin_intents.push(symbols.published_clipboard(pin)?);
             continue;
         }
         total_leaves_verified += art.member_labels.len();
@@ -251,7 +252,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     for (bus_id, (bus, pre, axes, reader_count)) in bus_meta {
         let min_matched_qk_gain = pre.codebook.min_matched_qk_gain_for(axes.iter());
         epistemic_bridges.push(EpistemicBridgeAudit {
-            bridge_name: bus.to_string(),
+            bridge_name: symbols.published_id(bus_id).ok_or_else(|| V2CompilerError::WireIntegrity("compiled bus absent from allocated document".into()))?.to_string(),
             window: bus.window(),
             axes_stamped: axes.into_iter().collect(),
             reader_count,
@@ -261,6 +262,8 @@ pub(crate) fn assemble_compiled_circuit<'a>(
             max_post_bf16_wv_leakage: post_bf16_bus_leaks.get(&bus_id).copied().unwrap_or(0.0),
         });
     }
+
+    epistemic_bridges.sort_by(|a,b|a.bridge_name.cmp(&b.bridge_name));
 
     let exclusively_stance =
         !any_active_entry && (!headwind_audits.is_empty() || !margin_assists.is_empty());
@@ -306,6 +309,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        compilation: None,
         placement_study: None,
         placement_profile,
         base_intermediate_size: geom.base_intermediate_size,
@@ -316,6 +320,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
     };
@@ -370,7 +375,7 @@ fn compile_circuit_with_leak_ceiling(
     verify_seq_causality_and_provenance(circuit, registry)?;
 
     let bus_meta = prebuild_bus_codebooks(&plan, geom)?;
-    let codebooks_only: BTreeMap<NonZeroU64, PrebuiltBusCodebook> = bus_meta
+    let codebooks_only: BTreeMap<EpistemicBusId, PrebuiltBusCodebook> = bus_meta
         .iter()
         .map(|(&id, (_, pre, _, _))| (id, pre.clone()))
         .collect();

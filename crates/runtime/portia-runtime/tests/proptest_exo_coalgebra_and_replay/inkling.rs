@@ -357,7 +357,7 @@ proptest! {
         };
         let cfg = EpisodeConfig {
             max_turns: 10,
-            max_tokens_per_turn: 512,
+            decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(512),
             ..EpisodeConfig::default()
         };
 
@@ -485,7 +485,7 @@ fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() 
         init_prefill.clone(),
         EpisodeConfig {
             max_turns: 4,
-            max_tokens_per_turn: 5,
+            decode_policy: portia_runtime::TurnDecodePolicy { max_thinking_tokens: 3, max_payload_tokens: 5, ..Default::default() },
             ..EpisodeConfig::default()
         },
     )
@@ -500,7 +500,7 @@ fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() 
     .expect_err("must exceed token budget");
     assert!(matches!(
         budget_err.downcast_ref::<SessionRunError>(),
-        Some(SessionRunError::TokenBudgetExceeded { token_budget: 5, .. })
+        Some(SessionRunError::TokenBudgetExceeded { token_budget: 3, .. })
     ));
 
     // Identical tools may run repeatedly in an unchanged Exo workspace.
@@ -517,7 +517,7 @@ fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() 
             init_prefill.clone(),
             EpisodeConfig {
                 max_turns: 3,
-                max_tokens_per_turn: 64,
+                decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(64),
                 ..EpisodeConfig::default()
             },
         )
@@ -555,7 +555,7 @@ fn coalgebra_enforces_token_and_turn_budgets_and_replays_repeated_exo_actions() 
         init_prefill,
         EpisodeConfig {
             max_turns: 1,
-            max_tokens_per_turn: 64,
+            decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(64),
             ..EpisodeConfig::default()
         },
     )

@@ -255,6 +255,7 @@ pub fn describe_epoch_mount_trigger<S: EpochCoalesceableSpan>(
             "Turn {turn_index} obs {event_id}: Consumed <tool_response> into {ctx_bus} under {}",
             seg.wire_key()
         ),
+        (_, CartridgeBank::ThinkingStance) => "Mounted ThinkingStance for post-training reasoning".into(),
         (_, CartridgeBank::OrientTrunk) => {
             format!("Mounted OrientTrunk ({})", scale.format_orient_slots())
         }
@@ -283,6 +284,7 @@ pub fn describe_coalesced_epoch_summary<S: EpochCoalesceableSpan>(
     bank: CartridgeBank,
 ) -> String {
     match bank {
+        CartridgeBank::ThinkingStance => "Post thinking span".into(),
         CartridgeBank::OrientTrunk => spans
             .iter()
             .find(|s| {

@@ -187,7 +187,6 @@ fn operational_calibration_covers_all_rules_with_candidate_reads_before_result_a
 
 #[test]
 fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
-    use portia_core::bpe::{canonical_mode_header_tokens_under_orient, TOKEN_CLOSE_BRACKET};
     use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
     use portia_runtime::format_user_prompt_envelope;
 
@@ -234,10 +233,6 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
 
     let status_json = serde_json::to_string(&OracleCaptureHarvestStatus::Ok).unwrap();
     assert_eq!(status_json, "\"ORACLE_CAPTURE_OK\"");
-    for mode in Mode::ALL {
-        let tids = canonical_mode_header_tokens_under_orient(mode);
-        assert_eq!(tids.last().copied(), Some(TOKEN_CLOSE_BRACKET));
-    }
 
     let u1 = format_user_prompt_envelope("Inspect table.");
     validate_alternating_chatml_roles(&u1).unwrap();
