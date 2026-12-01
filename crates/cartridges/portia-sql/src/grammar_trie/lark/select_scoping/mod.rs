@@ -472,13 +472,14 @@ pub(super) fn emit_select_scoping_rules(
                 dedup_schemas,
                 dialect,
                 has_catalog_columns,
+                false,
             );
         }
         return qual_rules;
     }
 
     let extra = if analytical && epoch_scope.required_unread_tables.is_none() {
-        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns);
+        analytical::emit_analytical_select(out, &rel_specs, dedup_schemas, dialect, has_catalog_columns, rel_specs.len() >= 2);
         " | analytical_select"
     } else {
         ""
