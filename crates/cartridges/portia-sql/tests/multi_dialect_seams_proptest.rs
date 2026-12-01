@@ -881,7 +881,7 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
     // 4. cursor-based `Mode::Result` (`RETURN rows\n...`) attaches verified `last_read` rows at H = 0:
     let res_obs = driver.execute_turn(
         Mode::Result,
-        "RETURN rows\nReturned 3 shallow dives.",
+        "RETURN rows\nSummary: Returned 3 shallow dives.",
         |_| unreachable!(),
     );
     assert!(res_obs.ok);

@@ -55,7 +55,7 @@ fn failed_catalog_page_is_not_an_empty_catalog_witness() {
         LiveSqlSessionDriver::from_setup_sql(&format!("CREATE TABLE {oversized}(id INTEGER);")).unwrap();
     assert!(!driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     driver.backend().execute_raw_setup(&format!("DROP TABLE {oversized};")).unwrap();
-    let cursor = "RETURN empty\nNo tables.";
+    let cursor = "RETURN empty\nSummary: No tables.";
     assert!(driver.payload_grammar_spec(Mode::Result).is_err());
     assert!(!driver.execute_turn(Mode::Result, cursor, |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);

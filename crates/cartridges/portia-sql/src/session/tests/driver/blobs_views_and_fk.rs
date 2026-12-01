@@ -415,7 +415,7 @@ fn wire_budget_keeps_complete_rows_or_aborts_without_replacing_the_cursor() {
             crate::session::ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. }));
         assert_eq!(driver.session_last_read(), Some(&prior));
     }
-    let commit = driver.execute_turn(Mode::Result, "RETURN rows\nPreviously observed rows.", |_| unreachable!());
+    let commit = driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Previously observed rows.", |_| unreachable!());
     assert_eq!(commit.resolved_result.unwrap().rows.len(), kept);
 
     let probe_obs = DriverObservation::ok_probe(obs.event_id, obs.db_version, obs.table_versions, obs.columns, obs.rows, obs.write_confirm);

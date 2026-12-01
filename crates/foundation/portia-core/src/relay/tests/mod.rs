@@ -147,7 +147,7 @@ fn typestate_single_pen_turn_enforces_phase_order_and_parses_typed_action() {
         .unwrap()
         .payload_body(
             2000,
-            "RETURN rows\nMatched 5\" valve row.",
+            "RETURN rows\nSummary: Matched 5\" valve row.",
             |_| vec![248046, 198],
         )
         .unwrap();

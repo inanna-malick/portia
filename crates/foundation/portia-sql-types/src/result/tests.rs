@@ -8,13 +8,14 @@ fn relation(rows: &str) -> TypedRelation {
 
 proptest::proptest! {
     #[test]
-    fn anchored_and_legacy_commits_return_identical_prose(text in "[A-Za-z]{1,50}", rows in proptest::bool::ANY, crlf in proptest::bool::ANY) {
+    fn commit_headers_require_the_summary_anchor(text in "[A-Za-z]{1,50}", rows in proptest::bool::ANY, crlf in proptest::bool::ANY) {
         let head = if rows { "RETURN rows" } else { "RETURN empty" };
         let newline = if crlf { "\r\n" } else { "\n" };
         let expected = if rows { ResultWireCommit::ReturnRows { summary: text.clone() } } else { ResultWireCommit::ReturnEmpty { summary: text.clone() } };
-        for prefix in ["", "Summary: "] {
-            proptest::prop_assert_eq!(ResultPayload::parse_wire_commit(&format!("{head}{newline}{prefix}{text}")), Ok(expected.clone()));
-        }
+        let anchored = format!("{head}{newline}Summary: {text}");
+        let unanchored = format!("{head}{newline}{text}");
+        proptest::prop_assert_eq!(ResultPayload::parse_wire_commit(&anchored), Ok(expected));
+        proptest::prop_assert_eq!(ResultPayload::parse_wire_commit(&unanchored), Err(ResultPayloadError::MissingSummaryPrefix));
     }
 }
 

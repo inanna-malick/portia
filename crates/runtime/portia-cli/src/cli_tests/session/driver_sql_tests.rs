@@ -91,7 +91,7 @@ fn headless_kv_witness_does_not_survive_a_chat_only_reset_task() {
     ] {
         let mut worker = super::spawn_test_stdio_worker_for_turns(&[
             (Mode::Probe, "Inspect.", "SHOW TABLES;"),
-            (Mode::Result, "Report.", "RETURN empty\nNo tables."),
+            (Mode::Result, "Report.", "RETURN empty\nSummary: No tables."),
             (Mode::Ask, "Clarify.", "What topic?"),
             (Mode::Ask, "Clarify.", "What next?"),
         ]);

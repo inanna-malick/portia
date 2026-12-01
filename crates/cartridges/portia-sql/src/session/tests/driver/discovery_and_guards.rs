@@ -223,7 +223,7 @@ fn direct_result_forms_preserve_discovery_rules_and_error_precedence() {
         LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(id INTEGER PRIMARY KEY);")
             .unwrap();
     let explicit = r#"{"rows":[],"summary":"Done."}"#;
-    let cursor = "RETURN empty\nDone.";
+    let cursor = "RETURN empty\nSummary: Done.";
     assert!(
         driver
             .execute_turn(Mode::Result, explicit, |_| unreachable!())
@@ -318,8 +318,8 @@ fn first_read_aborted_after_commit_keeps_all_result_forms_sealed() {
         expected
     );
     for cursor in [
-        "RETURN empty\nInserted one item.",
-        "RETURN rows\nInserted one item.",
+        "RETURN empty\nSummary: Inserted one item.",
+        "RETURN rows\nSummary: Inserted one item.",
     ] {
         let denied = driver.execute_turn(Mode::Result, cursor, |_| unreachable!());
         assert!(!denied.ok);
@@ -342,7 +342,7 @@ fn only_parsed_cursors_consult_the_result_grammar() {
             parse_error.to_string()
         );
     }
-    for cursor in ["RETURN empty\nDone.", "RETURN rows\nDone."] {
+    for cursor in ["RETURN empty\nSummary: Done.", "RETURN rows\nSummary: Done."] {
         assert_eq!(
             validate(phase, cursor, unavailable)
                 .unwrap_err()

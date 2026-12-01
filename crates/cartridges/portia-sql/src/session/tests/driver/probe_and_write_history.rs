@@ -356,7 +356,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     let write = driver.execute_turn(Mode::Write, "UPDATE sites SET capacity = 15 WHERE id = 1;", |_| unreachable!());
     assert!(write.ok, "{write:?}");
     assert!(driver.task_epistemic_phase().unverified_committed_write);
-    let premature = driver.execute_turn(Mode::Result, "RETURN rows\nDone", |_| unreachable!());
+    let premature = driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Done", |_| unreachable!());
     assert!(!premature.ok);
     let verification = driver.execute_turn(Mode::Read, select, |_| unreachable!());
     assert_eq!(verification.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
@@ -436,7 +436,7 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
     };
     assert!(sec_rep && sec_trunc);
     assert_eq!(sec_rel.rows.len(), MAX_REPEATED_READ_INLINE_ROWS);
-    let committed = driver.execute_turn(Mode::Result, "RETURN rows\nObserved metrics.", |_| unreachable!());
+    let committed = driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Observed metrics.", |_| unreachable!());
     let committed = crate::TypedRelation::try_from(committed.resolved_result.unwrap().rows.as_slice()).unwrap();
     assert_eq!(committed, first_rel);
     assert_eq!(
@@ -448,13 +448,13 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
 #[test]
 fn empty_catalog_result_requires_discovery_and_rejects_the_rows_cursor() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql("").unwrap();
-    let empty = "RETURN empty\nNo tables.";
+    let empty = "RETURN empty\nSummary: No tables.";
     assert!(driver.payload_grammar_spec(Mode::Result).is_err());
     assert!(!driver.execute_turn(Mode::Result, empty, |_| unreachable!()).ok);
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     assert!(driver.payload_grammar_spec(Mode::Result).is_ok());
     assert!(driver.execute_turn(Mode::Result, empty, |_| unreachable!()).ok);
-    assert!(!driver.execute_turn(Mode::Result, "RETURN rows\nNo tables.", |_| unreachable!()).ok);
+    assert!(!driver.execute_turn(Mode::Result, "RETURN rows\nSummary: No tables.", |_| unreachable!()).ok);
 }
 
 #[test]
@@ -565,7 +565,7 @@ fn observed_trigger_targets_and_direct_targets_have_independent_verification() {
     );
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
     assert!(driver.has_unverified_writes());
-    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nCurrent notes.", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nSummary: Current notes.", |_| unreachable!()).ok);
     let other_member = driver.execute_turn(
         Mode::Read,
         "SELECT status FROM routers;",
@@ -603,8 +603,8 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
         |_| unreachable!(),
     );
     assert!(empty_obs.ok && empty_obs.rows.is_empty());
-    let rows_action = portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, "RETURN rows\nObserved rows.").unwrap();
-    let empty_action = portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, "RETURN empty\nNo rows.").unwrap();
+    let rows_action = portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, "RETURN rows\nSummary: Observed rows.").unwrap();
+    let empty_action = portia_core::relay::TypedTurnAction::parse_for_mode(Mode::Result, "RETURN empty\nSummary: No rows.").unwrap();
     assert!(!driver.execute_typed_action(&rows_action, |_| unreachable!()).ok);
     assert!(driver.execute_typed_action(&empty_action, |_| unreachable!()).ok);
     assert_eq!(

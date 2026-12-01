@@ -935,8 +935,19 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
     replay_wire_spans_into_worker(&mut exact_worker, &live_spans, KvPrefillDisposition::ResetSessionKv).unwrap();
     let replay_spans = emit_replay_spans_for_episode(0, "Inspect accounts.", KvPrefillDisposition::ResetSessionKv, &events, &policy).unwrap();
     assert_eq!(replay_spans.len(), 15);
-    let (_, ff_spans) = fast_forward_turn_in_env(&mut MockDomainEnv::default(), 0, Mode::Probe, "Fast-forward.", "SHOW TABLES;", None, &policy).unwrap();
-    validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
+    use portia_core::relay::QwenTurnWireStyle::{PostThinkDirect, PreThinkWithPlan};
+    for style in [PreThinkWithPlan, PostThinkDirect] {
+        let plan = "Fast-forward.\n";
+        let (event, ff_spans) = fast_forward_turn_in_env(
+            &mut MockDomainEnv::default(), 0, Mode::Probe, plan, "SHOW TABLES;", None, &policy, style,
+        ).unwrap();
+        let emitted = portia_runtime::emit_replay_spans_for_turn_with_style(
+            0, event.mode, &event.plan, &event.payload, &policy, style,
+        );
+        assert_eq!(&ff_spans[..4], &emitted);
+        assert_eq!(event.plan.ends_with('\n'), style == PostThinkDirect);
+        validate_alternating_chatml_roles(&format!("{}{}", format_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
+    }
 
     // 3. Stdio 8 MiB line cap, crash stderr tail, timeout, wire helpers, & untraced `<tool_response>` history guard:
     assert_eq!(MAX_WORKER_LINE_BYTES, 8 * 1024 * 1024);
