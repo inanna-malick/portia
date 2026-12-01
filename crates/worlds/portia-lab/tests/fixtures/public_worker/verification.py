@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 import sys
 import struct
+from wire import evidence_key
 
 
 TAGS = {"probe": "sql", "read": "sql", "write": "sql", "ask": "to_user", "abstain": "to_user", "result": "result"}
@@ -40,7 +41,23 @@ def verify_spans(report, root, channel):
     from checkpoint import Checkpoint
     import os
     checkpoint = Checkpoint(os.environ.get("PORTIA_PUBLIC_TOKENIZER", "Qwen/Qwen3.5-0.8B-Base"))
-    expected = Counter(action_span(t["action"]) for e in report["episodes"] for n in e["nodes"] for t in n["turns"])
+    def public_turn(turn):
+        mode, span = action_span(turn["action"])
+        obs = turn.get("observation") or ""
+        return {"mode": mode, "payload": span.removesuffix("\n</" + TAGS[mode] + ">"),
+                "observation": obs.removeprefix("<|im_start|>user\n<tool_response>")
+                                  .removesuffix("</tool_response><|im_end|>\n").strip()}
+
+    expected = Counter()
+    for episode in report["episodes"]:
+        for room in episode["nodes"]:
+            history = [{"prompt": h["request"], "turns": [public_turn(t) for t in h["turns"]]}
+                       for h in room.get("inherited_history", [])]
+            prefix = []
+            for turn in room["turns"]:
+                key = evidence_key(history, room["user_prompt"], prefix)
+                expected[(key, *action_span(turn["action"]))] += 1
+                prefix.append(public_turn(turn))
     seen, by_mode = Counter(), Counter()
     mask_chains = {}
     tokens = 0
@@ -68,7 +85,7 @@ def verify_spans(report, root, channel):
                 require(matcher.is_accepting(), f"incomplete replayed {mode} payload")
                 mask_chains[key] = chain.hexdigest()
             require(mask_chains[key] == receipt["token_masks_sha256"], "live and replayed matcher masks differ")
-            seen[(mode, span)] += 1
+            seen[(receipt["public_evidence_sha256"], mode, span)] += 1
             by_mode[mode] += 1
             tokens += len(ids)
     require(expected == seen, f"{channel} missing/excess executed spans: {expected - seen}, {seen - expected}")

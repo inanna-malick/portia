@@ -15,6 +15,17 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+def evidence_key(history, prompt, turns):
+    """Join a sampled action to its exact disclosed path without giving the policy a room ID."""
+    def turn(t):
+        mode = t["mode"].lower()
+        obs = "" if mode in ("result", "abstain") else t["observation"]
+        return [mode, t["payload"], obs]
+    parents = [[h["prompt"], [turn(t) for t in h["turns"] if t["mode"].lower() != "probe"]]
+               for h in history]
+    return digest([parents, prompt, [turn(t) for t in turns]])
+
+
 def cell(value):
     value = value.strip()
     if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
