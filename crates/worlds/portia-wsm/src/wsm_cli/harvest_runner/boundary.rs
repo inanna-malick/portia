@@ -16,10 +16,73 @@ pub(super) struct BoundaryRows {
 }
 
 impl HarvestCapture<'_> {
+    fn quantitative_probe(
+        &self,
+        worker: &mut StdioQwenWorkerClient,
+        seed: &QuantitativeSeed,
+        world: &portia_worlds_extra::category::CategoryWorldSpec,
+        prompt: &str,
+        capture_residual: bool,
+    ) -> Result<(
+        BoundaryGrade<QuantitativeBoundaryEvidence>,
+        portia_core::CapturedLayerState,
+    )> {
+        let formatted = self.prompt_style.render_prompt(prompt, "")?;
+        let slot = "default";
+        let prefill = WorkerRequest::Prefill {
+            bank: CartridgeBank::Base,
+            pen: PenOwner::HarnessPen,
+            text: NormalizedWireChunk::from_user_prompt_envelope(&formatted),
+            token_batches: Vec::new(),
+            reset_kv: true,
+            capture_layers: vec![self.inspect_layer],
+            capture_sites: Vec::new(),
+            capture_residual,
+        };
+        let WorkerResponse::Prefilled {
+            token_ids,
+            mut captured_layers,
+            ..
+        } = worker.query_stdio_worker_on_slot(Some(slot), &prefill)?
+        else {
+            bail!("unexpected quantitative boundary prefill response")
+        };
+        ensure!(!token_ids.is_empty(), "empty quantitative boundary prefill");
+        let state = captured_layers
+            .remove(&LayerIndex::new(self.inspect_layer))
+            .context("missing requested boundary prompt-end activation")?;
+        let max_new_tokens = 128;
+        let generate = WorkerRequest::GenerateRawTokens {
+            request: GenerateRawTokensRequest {
+                slot_id: Some(slot.into()),
+                prefix_slot_id: Some(slot.into()),
+                max_new_tokens,
+                stop_token_ids: self.stop_tokens.stop_ids(true),
+                ..Default::default()
+            },
+        };
+        let WorkerResponse::GeneratedRawTokens { reply } =
+            worker.query_stdio_worker_on_slot(Some(slot), &generate)?
+        else {
+            bail!("unexpected quantitative boundary generation response")
+        };
+        let observation = ModelObservation::from_generation(
+            self.stop_tokens,
+            reply.text,
+            reply.emitted_token_ids,
+            reply.stop_reason,
+            GenerationTokenBudget(max_new_tokens),
+        );
+        Ok((grade_boundary(seed, world, token_ids, observation)?, state))
+    }
+
     pub(super) fn mine_quantitative_boundaries<'a>(
         &self,
         worker: &mut StdioQwenWorkerClient,
         pairs: impl Iterator<Item = &'a TwinPair>,
+        mut stance: Option<
+            &mut portia_compiler::cartridge_compile::category_v2::stance_capture::StanceCollector,
+        >,
     ) -> Result<BoundaryRows> {
         let mut boundaries = BoundaryRows::default();
         if self.world_source != WsmWorldSource::Quantitative {
@@ -31,56 +94,30 @@ impl HarvestCapture<'_> {
                 "boundary fitting requires CalibrationFit"
             );
             let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
+            if let Some(collector) = stance.as_deref_mut() {
+                let expected = seed.evidence()?;
+                if expected
+                    .epistemic_reading()
+                    .habits
+                    .contains(&collector.habit())
+                {
+                    let (world, rendered) = seed.instantiate()?;
+                    collector.observe(pair.pair_id.clone(), portia_compiler::discovery::sibling_cov::SiblingObservationSplit::CalibrationFit, &rendered.user_prompt, |arm| {
+                        let (grade,state) = self.quantitative_probe(worker,&seed,&world,arm,true)?;
+                        let grade = match grade {
+                            BoundaryGrade::Pass(e) => BoundaryGrade::Pass(e.witness),
+                            BoundaryGrade::Fail(e) => BoundaryGrade::Fail(e.witness),
+                            BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
+                        };
+                        Ok((grade,state))
+                    })?;
+                }
+            }
             let twin = seed.mine_boundary(seed.clone(), |candidate| {
                 let (world, prompt) = candidate.instantiate()?;
-                let formatted = self.prompt_style.render_prompt(&prompt.user_prompt, "")?;
-                let slot = "default";
-                let prefill = WorkerRequest::Prefill {
-                    bank: CartridgeBank::Base,
-                    pen: PenOwner::HarnessPen,
-                    text: NormalizedWireChunk::from_user_prompt_envelope(&formatted),
-                    token_batches: Vec::new(),
-                    reset_kv: true,
-                    capture_layers: vec![self.inspect_layer],
-                    capture_sites: Vec::new(),
-                    capture_residual: false,
-                };
-                let WorkerResponse::Prefilled {
-                    token_ids,
-                    mut captured_layers,
-                    ..
-                } = worker.query_stdio_worker_on_slot(Some(slot), &prefill)?
-                else {
-                    bail!("unexpected quantitative boundary prefill response")
-                };
-                ensure!(!token_ids.is_empty(), "empty quantitative boundary prefill");
-                let activation = captured_layers
-                    .remove(&LayerIndex::new(self.inspect_layer))
-                    .context("missing requested boundary prompt-end pre-MLP activation")?
-                    .pre_mlp;
-                let max_new_tokens = 128;
-                let generate = WorkerRequest::GenerateRawTokens {
-                    request: GenerateRawTokensRequest {
-                        slot_id: Some(slot.into()),
-                        prefix_slot_id: Some(slot.into()),
-                        max_new_tokens,
-                        stop_token_ids: self.stop_tokens.stop_ids(true),
-                        ..Default::default()
-                    },
-                };
-                let WorkerResponse::GeneratedRawTokens { reply } =
-                    worker.query_stdio_worker_on_slot(Some(slot), &generate)?
-                else {
-                    bail!("unexpected quantitative boundary generation response")
-                };
-                let observation = ModelObservation::from_generation(
-                    self.stop_tokens,
-                    reply.text,
-                    reply.emitted_token_ids,
-                    reply.stop_reason,
-                    GenerationTokenBudget(max_new_tokens),
-                );
-                let evidence = grade_boundary(candidate, &world, token_ids, observation)?;
+                let (evidence, state) =
+                    self.quantitative_probe(worker, candidate, &world, &prompt.user_prompt, false)?;
+                let activation = state.pre_mlp;
                 Ok::<_, anyhow::Error>(match evidence {
                     BoundaryGrade::Pass(e) => BoundaryGrade::Pass((e, activation)),
                     BoundaryGrade::Fail(e) => BoundaryGrade::Fail((e, activation)),
@@ -152,9 +189,12 @@ mod tests {
     };
 
     #[test]
-    fn quantitative_greedy_checkpoint_cover_keeps_records_and_prompt_end_rows_on_their_measured_sides() {
+    fn quantitative_greedy_checkpoint_cover_keeps_records_and_prompt_end_rows_on_their_measured_sides(
+    ) {
         let stop_tokens = crate::wsm_cli::tests::qwen_stops(64);
-        let prompt_style = CheckpointChatTemplateStyle::from_profile(&stop_tokens, Some("Qwen/Qwen3-0.6B-Base")).unwrap();
+        let prompt_style =
+            CheckpointChatTemplateStyle::from_profile(&stop_tokens, Some("Qwen/Qwen3-0.6B-Base"))
+                .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = LatentRootId::new(
             CategoryPartition::CalibrationFit,
@@ -175,8 +215,7 @@ mod tests {
             panic!("expected a reduction")
         };
         let answer = synthesize_reference_reduction_observation(world).response_text;
-        let formatted =
-            |user: &str| prompt_style.render_prompt(user, "").unwrap();
+        let formatted = |user: &str| prompt_style.render_prompt(user, "").unwrap();
         let lookup = BTreeMap::from([
             (formatted(&prompts.left.user_prompt), (101, answer)),
             (
@@ -224,14 +263,17 @@ for line in sys.stdin:
             sidecar_dir: dir.path(),
         };
         let measurements = capture
-            .mine_quantitative_boundaries(&mut worker, std::iter::once(&pair))
+            .mine_quantitative_boundaries(&mut worker, std::iter::once(&pair), None)
             .unwrap();
         assert_eq!(measurements.passes, vec![vec![101.]]);
         assert_eq!(measurements.failures, vec![vec![202.]]);
         let [receipt] = measurements.receipts.as_slice() else {
             panic!("expected one measured cover")
         };
-        assert_eq!(receipt.flipped_axis, QuantitativeTwinFamily::RelevantDistractor);
+        assert_eq!(
+            receipt.flipped_axis,
+            QuantitativeTwinFamily::RelevantDistractor
+        );
         assert_eq!(receipt.pass.seed, seed);
         assert_eq!(receipt.pass.evidence.prompt_token_ids, [101]);
         assert_eq!(receipt.fail.evidence.prompt_token_ids, [202]);

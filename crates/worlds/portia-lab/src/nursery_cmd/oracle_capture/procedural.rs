@@ -1,6 +1,8 @@
 //! Procedural `CalibrationTrain` counterfactual scenario-tree harvester driving
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
+pub(super) mod stance;
+
 use super::harvester::{
     evidence::{world_fold, TeacherDecision}, execute_verified_driver_step, validate_calibration_payload,
     tape::{sql::BoundSource, HistoryObservations, ToolReceipt}, OnPolicyOracleHarvester,

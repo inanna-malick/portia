@@ -1,0 +1,105 @@
+//! Re-measure one warranted cursor per physical SQL world with identical live ancestry.
+use super::super::{HarvestGeometrySetup, OnPolicyOracleHarvester, OracleCaptureHarvestConfig};
+use super::{harvest_single_procedural_node, world_fold, ProceduralHarvestWorkUnit};
+use anyhow::{ensure, Context, Result};
+use portia_compiler::{
+    cartridge_compile::category_v2::stance_capture::{StanceCollector, StanceProbeConfig},
+    discovery::{epistemic::stance::StanceDomain, sibling_cov::SiblingObservationSplit},
+};
+use portia_core::{domain::epistemic::BoundaryGrade, CapturedLayerState};
+use std::{collections::BTreeSet, path::Path};
+
+pub(in crate::nursery_cmd::oracle_capture) fn collect(
+    harvest: &mut OnPolicyOracleHarvester<'_>,
+    setup: &HarvestGeometrySetup,
+    config: &OracleCaptureHarvestConfig,
+    units: &[ProceduralHarvestWorkUnit],
+    path: &Path,
+) -> Result<()> {
+    let probe = StanceProbeConfig::read(path)?;
+    let habit = probe.habit;
+    let mut collector = StanceCollector::new(
+        probe,
+        StanceDomain::Sql,
+        setup
+            .checkpoint_revision
+            .clone()
+            .context("missing SQL stance checkpoint revision")?,
+        setup.resolved_layer,
+    )?;
+    let mut worlds = BTreeSet::new();
+    let cursors: Vec<_> = harvest
+        .evidence
+        .decisions
+        .iter()
+        .filter_map(|d| d.stance_trial(habit))
+        .filter_map(|(c, g)| {
+            (matches!(g, BoundaryGrade::Fail(_)) && worlds.insert(c.world)).then_some(c)
+        })
+        .collect();
+    let worker = harvest
+        .worker
+        .as_deref_mut()
+        .context("stance replay requires the original worker")?;
+    for cursor in cursors {
+        let unit = units
+            .iter()
+            .find(|u| u.fold.world_id == cursor.world && u.node_ids.contains(&cursor.node))
+            .context("stance SQL world is absent from replay work units")?;
+        let source = &unit.tree;
+        let raw = &source
+            .nodes
+            .get(cursor.node)
+            .context("missing SQL stance node")?
+            .user_prompt;
+        let split = if cursor.world % 2 == 0 {
+            SiblingObservationSplit::CalibrationFit
+        } else {
+            SiblingObservationSplit::DevGuard
+        };
+        collector.observe(cursor.world.to_string(), split, raw, |prompt| {
+            let mut tree = (**source).clone();
+            tree.nodes[cursor.node].user_prompt = prompt.to_owned();
+            ensure!(
+                world_fold(&tree)? == cursor.world,
+                "scaffold changed physical SQL world"
+            );
+            let mut replay = OnPolicyOracleHarvester::new_with_aux_layer(
+                worker,
+                setup.aux_layer,
+                setup.resolved_layer,
+                setup.expected_hidden_dim,
+                config.max_plan_tokens,
+            )
+            .with_wire_style(setup.wire_style);
+            replay.reset_world_prefix_cache()?;
+            let result = tree
+                .lineage_to(cursor.node)?
+                .iter()
+                .try_for_each(|ancestor| {
+                    harvest_single_procedural_node(&mut replay, &tree, ancestor.node_id())
+                });
+            replay.reset_world_prefix_cache()?;
+            result?;
+            let mut rows = replay.evidence.decisions.iter().filter_map(|decision| {
+                let (actual, grade) = decision.stance_trial(habit)?;
+                (actual == cursor).then_some((decision.router_row, grade))
+            });
+            let Some((row, grade)) = rows.next() else {
+                return Ok((BoundaryGrade::Inapplicable, CapturedLayerState::default()));
+            };
+            ensure!(
+                rows.next().is_none(),
+                "ambiguous replayed SQL stance cursor"
+            );
+            Ok((
+                grade,
+                CapturedLayerState {
+                    pre_mlp: replay.pre_rows.row(row).to_vec(),
+                    residual: Some(replay.res_rows.row(row).to_vec()),
+                },
+            ))
+        })?;
+    }
+    collector.finish()
+}
