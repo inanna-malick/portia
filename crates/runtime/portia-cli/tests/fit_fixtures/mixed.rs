@@ -527,7 +527,7 @@ pub(super) fn overlay(
         revision: "installed".into(),
     };
     use portia_compiler::lowering::online::{StageMount, StagePlacement, SubstrateMount};
-    let authority = SubstrateMount::from_installed(&stock)?;
+    let authority = SubstrateMount::read(&installed)?;
     let issue = |evidence: &FitEvidence| {
         portia_compiler::lowering::online::StageForwardRequest::new(
             "phase fixture",
