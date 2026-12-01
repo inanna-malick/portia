@@ -1,5 +1,5 @@
 """Thread-safe LRU `llguidance` `LLMatcher.deep_copy` cache, NUL-guarded synthetic EOS + hole-free `LLTokenizer`,
-`PlainVocabCodec` (`< 199_998`), and batch-indexed `[B_max, ceil(V/32)]` pinned PCIe H2D bitmask ring (`ADR-06`, `ADR-12`, `S2-2B`, `D-10`, `A2 P1-6`)."""
+checkpoint-bound `PlainVocabCodec`, and batch-indexed `[B_max, ceil(V/32)]` pinned PCIe H2D bitmask ring (`ADR-06`, `ADR-12`, `S2-2B`, `D-10`, `A2 P1-6`)."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -23,8 +23,7 @@ except ImportError:
     llguidance = None  # type: ignore[assignment]
 
 INKLING_NATURAL_VOCAB_LIMIT: int = 199_998
-TOK_ENDOFTEXT_DEFAULT: int = 199_999
-TOK_END_MESSAGE_DEFAULT: int = 200_010
+INKLING_ENDOFTEXT_ID: int = 199_999
 SYNTHETIC_LLG_EOS_TOKEN: str = "\x00__llg_eos__\x00"
 DEFAULT_PINNED_BITMASK_RING_SLOTS: int = 32
 MATCHER_PARSER_LIMITS = {"step_max_items": 250_000, "max_items_in_row": 6_000, "step_lexer_fuel": 500_000}
@@ -94,12 +93,15 @@ def _make_special_added_token_entry(tid: int, content: str) -> dict[str, Any]:
 def _sanitize_tokenizer_json_with_eos(
     raw_json_str: str,
     *,
-    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
-    keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+    natural_vocab_limit: int,
+    keep_eos_token_id: int | None = None,
     synthetic_eos_token: str = SYNTHETIC_LLG_EOS_TOKEN,
 ) -> tuple[str, int | None]:
-    """Strip reserved tokens `>= natural_vocab_limit`, replace `<|endoftext|>` (`199_999`) with NUL-guarded
-    `"\x00__llg_eos__\x00"`, fill `< natural_vocab_limit` vocab holes, and prune dangling BPE merges (`D-10`, `A2 P1-6`)."""
+    """Keep checkpoint-native tokens below the ceiling and the requested EOS.
+
+    Replace the EOS surface with a NUL-guarded token, fill vocabulary holes, and
+    prune merges that refer to removed tokens.
+    """
     if not isinstance(raw_json_str, str) or not raw_json_str.lstrip().startswith("{"):
         return raw_json_str, None
     try:
@@ -110,7 +112,6 @@ def _sanitize_tokenizer_json_with_eos(
         return raw_json_str, None
 
     limit = int(natural_vocab_limit)
-    keep_eos = int(keep_eos_token_id)
     changed = False
     resolved_eos_id: int | None = None
 
@@ -123,20 +124,6 @@ def _sanitize_tokenizer_json_with_eos(
         [dict(e) for e in added_raw if isinstance(e, dict)] if isinstance(added_raw, list) else []
     )
 
-    raw_ids_present: set[int] = set()
-    if model_vocab is not None:
-        for tid in model_vocab.values():
-            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
-                raw_ids_present.add(int(tid))
-    for entry in added_list:
-        tid = entry.get("id")
-        if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
-            raw_ids_present.add(int(tid))
-
-    has_keep_eos = keep_eos in raw_ids_present or any(
-        entry.get("content") == "<|endoftext|>" and int(entry.get("id", -1)) == keep_eos for entry in added_list
-    )
-
     # Filter `added_tokens` to `< limit` (plus synthetic NUL EOS at `keep_eos` when present):
     filtered_added: list[dict[str, Any]] = []
     added_by_id: dict[int, dict[str, Any]] = {}
@@ -145,21 +132,12 @@ def _sanitize_tokenizer_json_with_eos(
         if isinstance(tid_raw, bool) or not isinstance(tid_raw, int) or tid_raw < 0:
             continue
         tid = int(tid_raw)
-        content = str(entry.get("content", ""))
-        if tid == keep_eos or (content == "<|endoftext|>" and tid >= limit):
-            target_eos_id = keep_eos if has_keep_eos else tid
-            eos_entry = _make_special_added_token_entry(target_eos_id, synthetic_eos_token)
-            added_by_id[target_eos_id] = eos_entry
-            resolved_eos_id = target_eos_id
+        if tid == keep_eos_token_id:
+            added_by_id[tid] = _make_special_added_token_entry(tid, synthetic_eos_token)
+            resolved_eos_id = tid
             changed = True
             continue
         if tid >= limit:
-            changed = True
-            continue
-        if content == "<|endoftext|>":
-            eos_entry = _make_special_added_token_entry(tid, synthetic_eos_token)
-            added_by_id[tid] = eos_entry
-            resolved_eos_id = tid
             changed = True
             continue
         added_by_id[tid] = entry
@@ -171,25 +149,14 @@ def _sanitize_tokenizer_json_with_eos(
             if isinstance(tid_raw, bool) or not isinstance(tid_raw, int) or tid_raw < 0:
                 continue
             tid = int(tid_raw)
-            if tid == keep_eos or (tok_str == "<|endoftext|>" and tid >= limit):
-                target_eos_id = keep_eos if has_keep_eos else tid
-                new_vocab[synthetic_eos_token] = target_eos_id
-                occupied_ids.add(target_eos_id)
-                added_by_id.setdefault(
-                    target_eos_id, _make_special_added_token_entry(target_eos_id, synthetic_eos_token)
-                )
-                resolved_eos_id = target_eos_id
-                if tok_str != synthetic_eos_token:
-                    changed = True
-                continue
-            if tid >= limit:
-                changed = True
-                continue
-            if tok_str == "<|endoftext|>":
+            if tid == keep_eos_token_id:
                 new_vocab[synthetic_eos_token] = tid
                 occupied_ids.add(tid)
                 added_by_id[tid] = _make_special_added_token_entry(tid, synthetic_eos_token)
                 resolved_eos_id = tid
+                changed = True
+                continue
+            if tid >= limit:
                 changed = True
                 continue
             new_vocab[tok_str] = tid
@@ -255,11 +222,10 @@ def _sanitize_tokenizer_json_with_eos(
 def _strip_reserved_special_tokens_json(
     raw_json_str: str,
     *,
-    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
-    keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+    natural_vocab_limit: int,
+    keep_eos_token_id: int | None = None,
 ) -> str:
-    """Strip reserved tokens `>= natural_vocab_limit`, replace `<|endoftext|>` with NUL-guarded synthetic EOS,
-    fill `< natural_vocab_limit` vocab holes, and prune dangling BPE merges (`D-10`, `A2 P1-6`)."""
+    """Build the bounded grammar vocabulary, preserving an explicitly requested EOS."""
     out_str, _ = _sanitize_tokenizer_json_with_eos(
         raw_json_str,
         natural_vocab_limit=natural_vocab_limit,
@@ -269,18 +235,18 @@ def _strip_reserved_special_tokens_json(
 
 
 class _NaturalVocabTokenizerProxy:
-    """Fallback `llguidance.TokenizerWrapper` adapter stripping reserved special tokens `>= 199_998`."""
+    """Fallback `llguidance.TokenizerWrapper` adapter stripping reserved special tokens `>= natural_vocab_limit`."""
 
     def __init__(
         self,
         inner: Any,
         *,
-        natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
-        keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+        natural_vocab_limit: int,
+        keep_eos_token_id: int | None = None,
     ) -> None:
         self._inner = inner
         self._limit = int(natural_vocab_limit)
-        self._keep_eos = int(keep_eos_token_id)
+        self._keep_eos = keep_eos_token_id
 
         raw_tokens = getattr(inner, "tokens", None)
         if isinstance(raw_tokens, (list, tuple)):
@@ -293,14 +259,14 @@ class _NaturalVocabTokenizerProxy:
 
         eff_v = min(raw_v, self._limit)
         raw_eos = getattr(inner, "eos_token_id", None)
-        if isinstance(raw_eos, int) and 0 <= raw_eos < eff_v:
-            self.eos_token_id = int(raw_eos)
-        elif raw_v > self._keep_eos:
-            eff_v = self._keep_eos + 1
+        if self._keep_eos is not None and 0 <= self._keep_eos < raw_v:
             self.eos_token_id = self._keep_eos
+            eff_v = max(eff_v, self._keep_eos + 1)
+        elif isinstance(raw_eos, int) and 0 <= raw_eos < eff_v:
+            self.eos_token_id = int(raw_eos)
         else:
-            eff_v = max(1, eff_v)
-            self.eos_token_id = eff_v - 1
+            self.eos_token_id = eff_v
+            eff_v += 1
 
         raw_bos = getattr(inner, "bos_token_id", None)
         self.bos_token_id: int | None = (
@@ -315,7 +281,7 @@ class _NaturalVocabTokenizerProxy:
         }
         eos_bytes = SYNTHETIC_LLG_EOS_TOKEN.encode("utf-8")
         for tid in range(eff_v):
-            if tid >= self._limit:
+            if tid >= self._limit or tid >= raw_v:
                 special_ids.add(tid)
                 if tid == self.eos_token_id:
                     tokens_out.append(eos_bytes)
@@ -331,7 +297,7 @@ class _NaturalVocabTokenizerProxy:
                 except TypeError:
                     piece = inner.decode([tid])
                 b_piece = str(piece).encode("utf-8")
-            if b_piece == b"<|endoftext|>" and tid == self.eos_token_id:
+            if tid == self.eos_token_id:
                 b_piece = eos_bytes
             tokens_out.append(b_piece)
         special_ids.add(self.eos_token_id)
@@ -360,14 +326,17 @@ class _NaturalVocabTokenizerProxy:
 def build_ll_tokenizer(
     tokenizer: Any,
     *,
-    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
-    keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+    natural_vocab_limit: int,
+    keep_eos_token_id: int | None = None,
 ) -> Any:
-    """Construct an `llguidance.LLTokenizer` with reserved special tokens `>= 199_998` stripped and NUL-guarded EOS (`ADR-06`, `ADR-12`, `D-10`)."""
+    """Construct an `llguidance.LLTokenizer` with reserved special tokens `>= natural_vocab_limit` stripped and NUL-guarded EOS (`ADR-06`, `ADR-12`, `D-10`)."""
     if llguidance is None:
         raise RuntimeError("llguidance is required to build LLTokenizer")
     if isinstance(tokenizer, llguidance.LLTokenizer):
         return tokenizer
+
+    if keep_eos_token_id is None:
+        keep_eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
     def _from_json_str(raw: str) -> Any:
         sanitized, eos_id = _sanitize_tokenizer_json_with_eos(
@@ -434,10 +403,19 @@ def build_ll_tokenizer(
 
 @dataclass(slots=True)
 class PlainVocabCodec:
-    """Natural-vocabulary BPE codec enforcing `< INKLING_NATURAL_VOCAB_LIMIT` (`199_998`, `ADR-12`)."""
+    """Natural-vocabulary BPE codec bound to the loaded checkpoint."""
 
     tokenizer: Any
-    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT
+    natural_vocab_limit: int
+    _special_ids: frozenset[int] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        declared = set(getattr(self.tokenizer, "all_special_ids", None) or ())
+        backend = getattr(self.tokenizer, "backend_tokenizer", self.tokenizer)
+        decoder = getattr(backend, "get_added_tokens_decoder", None)
+        if decoder is not None:
+            declared.update(tid for tid, token in decoder().items() if token.special)
+        self._special_ids = frozenset(declared)
 
     def validate_plain_ids(self, token_ids: Iterable[int]) -> list[int]:
         out: list[int] = []
@@ -449,6 +427,8 @@ class PlainVocabCodec:
                 raise ValueError(
                     f"Plain BPE token at index {idx} carries reserved/control ID {raw_tid} >= {limit}"
                 )
+            if raw_tid in self._special_ids:
+                raise ValueError(f"Plain BPE token at index {idx} carries special ID {raw_tid}")
             out.append(raw_tid)
         return out
 
@@ -480,10 +460,10 @@ class PlainVocabCodec:
 class GrammarCache:
     """Thread-safe bounded LRU cache of compiled `llguidance` matchers cloned via `deep_copy()`."""
 
+    natural_vocab_limit: int
     max_entries: int = 64
     ll_tokenizer: Any = None
     tokenizer: Any = None
-    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT
     _cache: OrderedDict[tuple[Any, str], Any] = field(default_factory=OrderedDict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
@@ -492,11 +472,10 @@ class GrammarCache:
         tokenizer: Any,
         ll_tokenizer: Any = None,
         *,
-        natural_vocab_limit: int | None = None,
+        natural_vocab_limit: int,
     ) -> None:
         with self._lock:
-            if natural_vocab_limit is not None:
-                self.natural_vocab_limit = int(natural_vocab_limit)
+            self.natural_vocab_limit = int(natural_vocab_limit)
             self.tokenizer = tokenizer
             self.ll_tokenizer = (
                 ll_tokenizer
@@ -627,7 +606,7 @@ class PinnedGpuBitmaskBuffer:
         vocab_size: int,
         device: str | Any = "cuda",
         *,
-        natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
+        natural_vocab_limit: int,
         ll_tokenizer: Any = None,
         max_slots: int = DEFAULT_PINNED_BITMASK_RING_SLOTS,
     ) -> None:
@@ -680,10 +659,10 @@ class PinnedGpuBitmaskBuffer:
         logits_1d: Any,
         *,
         allow_stop: bool,
-        legal_stop_token_ids: Iterable[int] = (TOK_END_MESSAGE_DEFAULT,),
+        legal_stop_token_ids: Iterable[int] = (),
         slot_idx: int | None = None,
     ) -> Any:
-        """Mask `>= natural_vocab_limit` (`199_998`) to `-inf`, preserving `legal_stop_token_ids` iff `allow_stop`."""
+        """Mask `>= natural_vocab_limit` to `-inf`, preserving `legal_stop_token_ids` iff `allow_stop`."""
         _ = slot_idx
         v_len = int(logits_1d.shape[-1])
         limit = min(self.natural_vocab_limit, v_len)
@@ -704,7 +683,7 @@ class PinnedGpuBitmaskBuffer:
         matcher: Any,
         logits_1d: Any,
         *,
-        legal_stop_token_ids: Iterable[int] = (TOK_END_MESSAGE_DEFAULT,),
+        legal_stop_token_ids: Iterable[int] = (),
         slot_idx: int | None = None,
     ) -> Any:
         """Apply `llguidance` token bitmask in-place using an isolated `[B_max, ceil(V/32)]` DMA slot (`S2-2B`),

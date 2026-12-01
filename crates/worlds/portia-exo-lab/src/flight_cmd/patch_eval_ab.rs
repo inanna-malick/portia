@@ -78,7 +78,7 @@ impl PatchEvalArmBinding {
         };
         let cartridge = resolve_and_inspect_worker_cartridge(
             &cfg.model,
-            &cfg.cartridge_request_spec(),
+            &cfg.cartridge,
             &options,
         )?;
         let checkpoint_revision = cartridge.provenance().checkpoint_revision.clone();
@@ -323,7 +323,7 @@ pub fn derive_patch_eval_arm_config(
         (
             D1ExperimentArm::Stock,
             CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase,
-        ) => Some(PathBuf::from("none")),
+        ) => CartridgeRequestSpec::UnpatchedBase,
         (
             D1ExperimentArm::Sham | D1ExperimentArm::Patch,
             CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase,
@@ -337,7 +337,7 @@ pub fn derive_patch_eval_arm_config(
                 ),
             )));
         }
-        (_, _) => arm_spec.cartridge.clone(),
+        (_, _) => cart_spec,
     };
 
     let mut arm_cfg = base_cfg.clone();

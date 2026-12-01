@@ -123,6 +123,7 @@ fn eval_bf16_arm(
     ctrl_cfg: &Qwen35CheckpointConfig,
     ctrl_layout: &ResolvedCheckpointLayout,
     arm_dir: &Path,
+    effective_vocab_size: usize,
     prefixes: &[Vec<usize>],
 ) -> Result<PhysicalArmEval> {
     let arm_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(arm_dir)?;
@@ -296,8 +297,12 @@ fn eval_bf16_arm(
 
     let mut wu_proj_sq = 0.0_f64;
     let mut row_cursor = 0usize;
-    while row_cursor < vocab_rows {
-        let take = WU_STREAM_CHUNK_ROWS.min(vocab_rows - row_cursor);
+    ensure!(
+        effective_vocab_size > 0 && effective_vocab_size <= vocab_rows,
+        "effective vocabulary ({effective_vocab_size}) exceeds the output head ({vocab_rows}) or is empty"
+    );
+    while row_cursor < effective_vocab_size {
+        let take = WU_STREAM_CHUNK_ROWS.min(effective_vocab_size - row_cursor);
         let row_ids: Vec<usize> = (row_cursor..row_cursor + take).collect();
         let ctrl_chunk = load_exact_selective_bf16_rows(
             ctrl_dir,
@@ -504,15 +509,35 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
     let (vocab_rows, _) =
         inspect_exact_safetensor_matrix_2d_shape(stock_dir, &stock_layout.embed_tensor_key)?;
     ensure!(vocab_rows > 0, "stock checkpoint embedding table has 0 rows");
-    let stops = crate::wsm_cli::checkpoint_stop_tokens(
+    let tokenizer = portia_arch::model_identity::EffectiveTokenizer::read(stock_dir)?;
+    for dir in [Some(zero_widen_dir), Some(active_dir), sham_dir]
+        .into_iter()
+        .flatten()
+    {
+        if dir != stock_dir {
+            ensure!(
+                tokenizer == portia_arch::model_identity::EffectiveTokenizer::read(dir)?,
+                "checkpoint {} has a different effective tokenizer from stock",
+                dir.display()
+            );
+        }
+    }
+    let stops = portia_arch::model_identity::ResolvedStopProfile::resolve(
+        &tokenizer,
         Some(stock_dir),
         None,
         None,
-        crate::wsm_cli::RoleBoundaryRequirement::StopTokensOnly,
+        portia_arch::model_identity::RoleBoundaryRequirement::StopTokensOnly,
     )?;
-    let prefixes: Vec<Vec<usize>> = static_silent_background_prefixes(
-        u32::try_from(vocab_rows)?, stops.im_start.first().copied(),
-    ).into_iter().map(|row| row.into_iter().map(|id| id as usize).collect()).collect();
+    let effective_vocab_size = stops.effective_vocab_size();
+    ensure!(
+        effective_vocab_size <= vocab_rows,
+        "effective vocabulary ({effective_vocab_size}) exceeds stock embedding rows ({vocab_rows})"
+    );
+    let prefixes: Vec<Vec<usize>> = static_silent_background_prefixes(&stops)?
+        .into_iter()
+        .map(|row| row.into_iter().map(|id| id as usize).collect())
+        .collect();
 
     let zw_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(zero_widen_dir)?;
     let zw_layout = resolve_checkpoint_layout(zero_widen_dir, &zw_cfg)?;
@@ -523,6 +548,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
         &stock_cfg,
         &stock_layout,
         zero_widen_dir,
+        effective_vocab_size,
         &prefixes,
     )?;
     let active_eval = eval_bf16_arm(
@@ -531,6 +557,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
         &zw_cfg,
         &zw_layout,
         active_dir,
+        effective_vocab_size,
         &prefixes,
     )?;
     let mut sham_vs_zero_widen = match sham_dir {
@@ -541,6 +568,7 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
                 &zw_cfg,
                 &zw_layout,
                 sd,
+                effective_vocab_size,
                 &prefixes,
             )?
             .receipt,

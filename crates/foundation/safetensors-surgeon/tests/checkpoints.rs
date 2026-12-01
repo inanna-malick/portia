@@ -89,6 +89,80 @@ fn checkpoint_tokenizer_checks_decoder_ids_and_preserves_matching_flags() {
     }
 }
 
+#[test]
+fn decoder_inherits_every_omitted_match_flag_and_rejects_explicit_conflicts() {
+    let (_root, input, _) = dirs();
+    let path = input.join("tokenizer.json");
+    let config = input.join("tokenizer_config.json");
+    // normalized intentionally differs from the default for a special token.
+    let original = json!({"id": 1, "content": "<s>", "special": true, "normalized": true,
+                          "single_word": true, "lstrip": true, "rstrip": true});
+    write_json(
+        &path,
+        &json!({"model": {"vocab": {"a": 0}}, "added_tokens": [original]}),
+    );
+    write_json(
+        &config,
+        &json!({"added_tokens_decoder": {"1":{"content":"<s>"}}}),
+    );
+    let merged = read_checkpoint_tokenizer_value(&input).unwrap();
+    assert_eq!(merged["added_tokens"][0], original);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&read_checkpoint_tokenizer(&path).unwrap()).unwrap(),
+        merged
+    );
+    for flag in ["special", "normalized", "single_word", "lstrip", "rstrip"] {
+        let mut token = json!({"content": "<s>"});
+        token[flag] = json!(false);
+        write_json(&config, &json!({"added_tokens_decoder": {"1":token}}));
+        assert!(read_checkpoint_tokenizer(&input)
+            .unwrap_err()
+            .to_string()
+            .contains(flag));
+    }
+}
+
+#[test]
+fn every_tokenizer_source_checks_model_bijection_and_added_rows() {
+    let (_root, input, _) = dirs();
+    let file = input.join("tokenizer.json");
+    let standalone = input.join("effective_tokenizer.json");
+    let config = input.join("tokenizer_config.json");
+    for doc in [
+        json!({"model":{"vocab":{"a":0, "b":0}}}),
+        json!({"model":{"vocab":{"a":0, "b":2}}}),
+        json!({"model":{"vocab":[["a", 0.0], ["a", -1.0]]}}),
+        json!({"model":{"vocab":{"a":0}}, "added_tokens":[{"content":"b", "id":0}]}),
+        json!({"model":{"vocab":{"a":0}}, "added_tokens":[{"content":"b", "id":3}]}),
+    ] {
+        assert!(validate_effective_tokenizer(&doc).is_err(), "{doc}");
+        write_json(&file, &doc);
+        write_json(&standalone, &doc);
+        assert!(read_checkpoint_tokenizer_value(&input).is_err());
+        for cfg in [
+            json!({}),
+            json!({"added_tokens_decoder":{}}),
+            json!({"added_tokens_decoder":{"1":{"content":"c"}}}),
+        ] {
+            write_json(&config, &cfg);
+            assert!(
+                read_checkpoint_tokenizer(&file).is_err(),
+                "{doc}, config {cfg}"
+            );
+            assert!(read_checkpoint_tokenizer(&standalone).is_err());
+        }
+        fs::remove_file(&config).unwrap();
+    }
+    let reordered = json!({"model":{"vocab":{"a":0}},
+        "added_tokens":[{"content":"c","id":2},{"content":"b","id":1}]});
+    assert!(validate_effective_tokenizer(&reordered).is_err());
+    assert!(
+        validate_effective_tokenizer(&json!({"model":{"vocab":[["a", 0.0], ["b", -1.0]]},
+        "added_tokens":[{"content":"b","id":1},{"content":"c","id":2}]}))
+        .is_ok()
+    );
+}
+
 fn index(input: &Path, weights: Value) {
     write_json(
         &input.join("model.safetensors.index.json"),

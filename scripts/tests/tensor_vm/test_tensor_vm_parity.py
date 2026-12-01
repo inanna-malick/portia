@@ -780,7 +780,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
                 )
             self.assertEqual(vm_out["text"], "23 * 7 = 161")
             self.assertTrue(vm_out["tensor_vm_any_active"])
-            self.assertEqual(vm_out["raw_stop_token_id"], tok.eos_token_id)
+            self.assertEqual(vm_out["stop_reason"], {"kind": "stop_token", "token_id": tok.eos_token_id})
 
     def test_generate_raw_tokens_ifeval_step0_ban_commas_min_words_and_prompt_latching(self) -> None:
         """3. `IFEval` `ban_commas=True` + `min_words_before_stop=3` at `step_i=0..3` + `step_prompt_tokens=True`."""
@@ -828,7 +828,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             )
             self.assertEqual(ifeval_out["text"], " Step Item Total")
             self.assertEqual(ifeval_out["emitted_token_ids"], [tok.tid(" Step"), tok.tid(" Item"), tok.tid(" Total")])
-            self.assertEqual(ifeval_out["raw_stop_token_id"], tok.eos_token_id)
+            self.assertEqual(ifeval_out["stop_reason"], {"kind": "stop_token", "token_id": tok.eos_token_id})
             self.assertTrue(ifeval_out["tensor_vm_any_active"])
             self.assertTrue(torch.equal(eng._kv_slots["ifeval_pfx"].last_logits, snap_pfx_logits))
 
@@ -875,7 +875,7 @@ class TestTensorVmParityAndCompliance(unittest.TestCase):
             )
             # With `step_prompt_tokens=True`, `" strawberry"` in prompt already satisfies keyword 0 -> immediate stop:
             self.assertEqual(latched_resp["emitted_token_ids"], [])
-            self.assertEqual(latched_resp["raw_stop_token_id"], tok.eos_token_id)
+            self.assertEqual(latched_resp["stop_reason"], {"kind": "stop_token", "token_id": tok.eos_token_id})
             # With `step_prompt_tokens=False`, assistant must emit `" strawberry"` itself before stopping:
             self.assertEqual(unlatched_resp["text"], " strawberry")
             self.assertTrue(unlatched_resp["tensor_vm_any_active"])

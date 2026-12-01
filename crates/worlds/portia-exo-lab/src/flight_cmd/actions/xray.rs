@@ -117,7 +117,7 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
         })
         .unwrap_or_default();
 
-    let cart_file_opt = match state.cartridge_request_spec() {
+    let cart_file_opt = match &state.cartridge {
         CartridgeRequestSpec::ExplicitFile(p) if p.is_file() => Some(p),
         CartridgeRequestSpec::ExplicitFile(_)
         | CartridgeRequestSpec::AutoDefaultForModel

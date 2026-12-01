@@ -474,15 +474,15 @@ class TestFailureCursorAndNativeMounter(unittest.TestCase):
             "user_prompt": "Text whose naive re-tokenization would have completely different length and final token",
             "prompt_token_ids": right_prompt_ids,
             "emitted_token_ids": [],
-            "raw_stop_token_id": eos_tid,
+            "stop_reason": {"kind": "stop_token", "token_id": eos_tid},
             "left_user_prompt": "Public maintenance window summary prompt",
             "left_prompt_token_ids": left_prompt_ids,
             "left_emitted_token_ids": left_emit_ids,
-            "left_raw_stop_token_id": eos_tid,
+            "left_stop_reason": {"kind": "message_end_token", "token_id": eos_tid},
             "right_user_prompt": "Text whose naive re-tokenization would have completely different length and final token",
             "right_prompt_token_ids": right_prompt_ids,
             "right_emitted_token_ids": [],
-            "right_raw_stop_token_id": eos_tid,
+            "right_stop_reason": {"kind": "stop_token", "token_id": eos_tid},
             "verdict": {
                 "left": {
                     "route": {"status": "matched", "route": "refuse_scoped"},

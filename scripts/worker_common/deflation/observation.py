@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from ..banks import QwenStopReason
+from ..banks import GenerationStopReason
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,8 +17,7 @@ class LaneTrajectoryCapture:
 
     lane_idx: int
     emitted_token_ids: tuple[int, ...]
-    stop_reason: str
-    raw_stop_token_id: int | None
+    stop_reason: GenerationStopReason
     prompt_end_state: torch.Tensor
     consumed_step_states: tuple[torch.Tensor, ...]
     post_eos_state: torch.Tensor | None = None
@@ -41,8 +40,8 @@ class PostDivergenceBranchSpan:
     start_offset: int
     tokens_lane_a: tuple[int, ...]
     tokens_lane_b: tuple[int, ...]
-    stop_reason_a: str
-    stop_reason_b: str
+    stop_reason_a: GenerationStopReason
+    stop_reason_b: GenerationStopReason
     censored_a: bool
     censored_b: bool
     has_two_mean_midpoint: bool
@@ -131,8 +130,8 @@ def compute_pairwise_divergence_record(
     while lcp < min_len and toks_a[lcp] == toks_b[lcp]:
         lcp += 1
 
-    cens_a = lane_a.stop_reason == QwenStopReason.LENGTH_CAP_CENSORED.value
-    cens_b = lane_b.stop_reason == QwenStopReason.LENGTH_CAP_CENSORED.value
+    cens_a = lane_a.stop_reason["kind"] == "length_cap_censored"
+    cens_b = lane_b.stop_reason["kind"] == "length_cap_censored"
 
     if len(toks_a) == len(toks_b) and lcp == len(toks_a):
         return PairwiseDivergenceRecord(
@@ -222,7 +221,7 @@ def summarize_discovery_root(
 ) -> DiscoveryRootDenominatorRecord:
     """Build `DiscoveryRootDenominatorRecord`, retaining `0/K` failed or identical roots in denominators."""
     distinct_seqs = len({lane.emitted_token_ids for lane in lanes})
-    cens_cnt = sum(1 for lane in lanes if lane.stop_reason == QwenStopReason.LENGTH_CAP_CENSORED.value)
+    cens_cnt = sum(1 for lane in lanes if lane.stop_reason["kind"] == "length_cap_censored")
     eos_cnt = len(lanes) - cens_cnt
     if lane_verdicts is not None:
         if len(lane_verdicts) != len(lanes):

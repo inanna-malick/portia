@@ -1,20 +1,23 @@
 use super::*;
 
 impl StdioQwenWorkerClient {
-    pub fn spawn_default(model: &str, cartridge: Option<&Path>) -> Result<Self> {
-        Self::spawn_default_with_options(model, cartridge, &WorkerLaunchOptions::default())
+    pub fn spawn_default(model: &str, cartridge: &CartridgeRequestSpec) -> Result<Self> {
+        Self::spawn_default_with_options(
+            model,
+            cartridge,
+            &WorkerLaunchOptions::default(),
+        )
     }
 
     pub fn spawn_default_with_options(
         model: &str,
-        cartridge: Option<&Path>,
+        cartridge: &CartridgeRequestSpec,
         options: &WorkerLaunchOptions,
     ) -> Result<Self> {
         let roots = candidate_asset_roots();
         let norm_opts = normalize_launch_options_family(options);
-        let req_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge);
         let resolved =
-            resolve_and_inspect_worker_cartridge_with_roots(&roots, model, &req_spec, &norm_opts)?;
+            resolve_and_inspect_worker_cartridge_with_roots(&roots, model, cartridge, &norm_opts)?;
         Self::spawn_default_from_resolved(&roots, model, &resolved, &norm_opts)
     }
 
@@ -29,7 +32,7 @@ impl StdioQwenWorkerClient {
             roots,
             normalize_model_identifier(model),
             resolved.provenance().resolved_model_family.as_ref(),
-            &resolved.resolved_path,
+            resolved.resolved_path.as_deref(),
             norm_opts,
         );
         let mut worker = Self::spawn_argv(
@@ -73,7 +76,7 @@ pub fn is_inkling_worker_model(model: &str, options: &WorkerLaunchOptions) -> Re
 /// hot-mounted cartridge on Inkling `"stock"` / `None` runs) and verifying `RuntimeMetadata`.
 pub fn connect_configured_http_worker(
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
     raw_url: &str,
     cartridge_label: &str,
     read_only: bool,
@@ -126,9 +129,7 @@ pub fn connect_configured_http_worker(
         } else {
             let _ = client.try_handshake_runtime_metadata(model)?;
         }
-        let effective_spec = resolve_effective_cartridge_request_spec(
-            &CartridgeRequestSpec::from_optional_cli_path(cartridge),
-        );
+        let effective_spec = resolve_effective_cartridge_request_spec(cartridge);
         match &effective_spec {
             CartridgeRequestSpec::UnpatchedBase => {
                 client
@@ -162,14 +163,11 @@ pub fn connect_worker_from_specs(
     read_only: bool,
     options: &WorkerLaunchOptions,
 ) -> Result<ConfiguredWorkerClient> {
-    let normalized_spec =
-        CartridgeRequestSpec::from_optional_cli_path(cartridge_req.as_sentinel_or_path());
-    let cartridge = normalized_spec.as_sentinel_or_path();
     match endpoint {
         WorkerEndpointSpec::ResidentHttp(url) => {
             let http = connect_configured_http_worker(
                 model,
-                cartridge,
+                cartridge_req,
                 url,
                 cartridge_label,
                 read_only,
@@ -180,7 +178,7 @@ pub fn connect_worker_from_specs(
         WorkerEndpointSpec::CustomShellStdio(cmd) => {
             let stdio = spawn_configured_worker(
                 model,
-                cartridge,
+                cartridge_req,
                 Some(cmd.as_str()),
                 cartridge_label,
                 read_only,
@@ -191,7 +189,7 @@ pub fn connect_worker_from_specs(
         WorkerEndpointSpec::ManagedLocalStdio => {
             let stdio = spawn_configured_worker(
                 model,
-                cartridge,
+                cartridge_req,
                 None,
                 cartridge_label,
                 read_only,
@@ -200,29 +198,6 @@ pub fn connect_worker_from_specs(
             Ok(ConfiguredWorkerClient::Stdio(stdio))
         }
     }
-}
-
-/// Spawn or connect any configured worker (`--worker-url http://...`, `http://` in `--worker-cmd`,
-/// shell/SSH `--worker-cmd`, or default local Python stdio worker).
-pub fn spawn_configured_worker_any(
-    model: &str,
-    cartridge: Option<&Path>,
-    worker_cmd: Option<&str>,
-    worker_url: Option<&str>,
-    cartridge_label: &str,
-    read_only: bool,
-    options: &WorkerLaunchOptions,
-) -> Result<ConfiguredWorkerClient> {
-    let cartridge_req = CartridgeRequestSpec::from_optional_cli_path(cartridge);
-    let endpoint = WorkerEndpointSpec::try_from_cli(worker_url, worker_cmd)?;
-    connect_worker_from_specs(
-        model,
-        &cartridge_req,
-        &endpoint,
-        cartridge_label,
-        read_only,
-        options,
-    )
 }
 
 /// Spawn a stdio worker from a pre-resolved [`ResolvedWorkerCartridge`] (enforcing fail-closed
@@ -297,7 +272,7 @@ pub fn spawn_configured_worker_with_resolved(
 /// worker, logging `"worker_starting"` / `"worker_initialization_failed"` trace events.
 pub fn spawn_configured_worker(
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
     worker_cmd: Option<&str>,
     cartridge_label: &str,
     read_only: bool,
@@ -308,8 +283,7 @@ pub fn spawn_configured_worker(
         model_mismatch_override: options.allow_cartridge_model_mismatch,
         ..Default::default()
     };
-    let req_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge);
-    let resolved = match resolve_and_inspect_worker_cartridge(model, &req_spec, options) {
+    let resolved = match resolve_and_inspect_worker_cartridge(model, cartridge, options) {
         Ok(r) => r,
         Err(error) => {
             eprintln!(

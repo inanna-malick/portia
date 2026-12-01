@@ -17,7 +17,7 @@ from worker_common.banks import (
     DiscoveryArm,
     _clone_past_key_values,
     _normalize_kv_slot_id,
-    classify_qwen_stop_token,
+    token_or_length_stop,
 )
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.deflation import (

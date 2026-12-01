@@ -52,7 +52,7 @@ def _extract_unforced_mask(
 ) -> list[bool]:
     n_toks = len(bundle.token_ids)
     if grammar_spec is not None and ll_tokenizer is not None:
-        matcher = GrammarCache(ll_tokenizer=ll_tokenizer).acquire_matcher(grammar_spec)
+        matcher = GrammarCache(natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT, ll_tokenizer=ll_tokenizer).acquire_matcher(grammar_spec)
         if matcher is None:
             return [int(tid) < INKLING_NATURAL_VOCAB_LIMIT for tid in bundle.token_ids]
         mask: list[bool] = []

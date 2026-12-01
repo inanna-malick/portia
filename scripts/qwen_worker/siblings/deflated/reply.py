@@ -15,14 +15,13 @@ def _siblings_reply(
     lane_trajs: list[_pkg.LaneTrajectoryCapture] = []
     qwen_siblings_wire: list[dict[str, Any]] = []
     for idx in range(plan.total_lanes):
-        stop_r = _pkg.classify_qwen_stop_token(lanes.lane_raw_stop[idx])
+        stop_r = _pkg.token_or_length_stop(lanes.lane_raw_stop[idx])
         p_end = lanes.lane_prompt_end_state[idx]
         assert p_end is not None
         traj = _pkg.LaneTrajectoryCapture(
             lane_idx=idx,
             emitted_token_ids=tuple(lanes.lane_emitted[idx]),
             stop_reason=stop_r,
-            raw_stop_token_id=lanes.lane_raw_stop[idx],
             prompt_end_state=p_end,
             consumed_step_states=tuple(lanes.lane_consumed_states[idx]),
             post_eos_state=lanes.lane_post_eos_state[idx],
@@ -40,8 +39,6 @@ def _siblings_reply(
         }
         if plan.lane_is_ref[idx]:
             lane_entry["is_unperturbed_reference"] = True
-        if lanes.lane_raw_stop[idx] is not None:
-            lane_entry["raw_stop_token_id"] = int(lanes.lane_raw_stop[idx])
         qwen_siblings_wire.append(lane_entry)
 
     valid_q_cols = [col for col, ok in zip(lanes.q_sibling_cols, lanes.rank_valid_mask, strict=True) if ok]
@@ -168,8 +165,6 @@ def _siblings_reply(
         }
         if abs_positions:
             span_wire["absolute_positions"] = abs_positions
-        if lane_trajs[lane_i].raw_stop_token_id is not None:
-            span_wire["raw_stop_token_id"] = int(lane_trajs[lane_i].raw_stop_token_id)
         if not want_sidecar:
             mean_by_layer = _lane_mean_feature_by_layer_from(lane_i, k_div, bool(suf_list))
             if mean_by_layer:

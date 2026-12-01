@@ -1,188 +1,146 @@
-//! Pluggable natural-vocabulary BPE encoder (`PlainBpeEncoder`) unifying Rust `ContextTree` /
-//! `Collar4SplicePlan` / `SnapshotReplayPlan` token counts with Python's `PlainVocabCodec`
-//! (`< INKLING_NATURAL_VOCAB_LIMIT = 199_998`, `ADR-08`, `ADR-12`).
+//! Checkpoint tokenizer selection and plain or explicitly framed encoding.
+use crate::model_identity::EffectiveTokenizer;
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use tokenizers::Tokenizer;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{detail}")]
 pub struct PlainBpeError {
     pub detail: String,
 }
-use portia_core::exo::{PlainBpeTokens, INKLING_NATURAL_VOCAB_LIMIT};
-use std::path::{Path, PathBuf};
-use tokenizers::Tokenizer;
 
-/// Natural-vocabulary BPE encoder producing sealed [`PlainBpeTokens`] (`< 199_998`) with zero
-/// `tml_v0` control-token injection.
-pub trait PlainBpeEncoder: Send + Sync + std::fmt::Debug {
-    /// Encode plain UTF-8 text without adding special framing tokens, rejecting any token ID
-    /// `>= INKLING_NATURAL_VOCAB_LIMIT`.
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, PlainBpeError>;
+fn encoding_error(detail: impl ToString) -> PlainBpeError {
+    PlainBpeError {
+        detail: detail.to_string(),
+    }
 }
 
-/// Deterministic `byte + 1` (`1..=256`) encoder strictly for offline mock-worker unit and
-/// `proptest` suites that synthesize `1`-token-per-byte mock responses without a checkpoint on disk.
+/// Exclusive upper bound of ordinary tokens in an effective checkpoint vocabulary.
+/// Individual special tokens can also occur below this bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NaturalVocabCeiling(NonZeroU32);
+
+impl NaturalVocabCeiling {
+    pub(crate) fn from_width(width: usize, special: &BTreeSet<u32>) -> Result<Self, PlainBpeError> {
+        let width = u32::try_from(width).map_err(encoding_error)?;
+        (0..width)
+            .rev()
+            .find(|id| !special.contains(id))
+            .and_then(|last| NonZeroU32::new(last + 1))
+            .map(Self)
+            .ok_or_else(|| encoding_error("checkpoint has no natural vocabulary"))
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Encode unframed text into ordinary tokens of the loaded checkpoint.
+pub trait PlainBpeEncoder: Send + Sync + std::fmt::Debug {
+    fn encode_plain(&self, text: &str) -> Result<Vec<u32>, PlainBpeError>;
+}
+
+/// One ordinary token per byte for deterministic mock workers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BytePlusOneBpeEncoder;
 
-impl BytePlusOneBpeEncoder {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
 impl PlainBpeEncoder for BytePlusOneBpeEncoder {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, PlainBpeError> {
-        if text.is_empty() {
-            return Ok(PlainBpeTokens::empty());
-        }
-        let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
-        PlainBpeTokens::try_new(ids).map_err(|err| PlainBpeError {
-            detail: err.to_string(),
-        })
+    fn encode_plain(&self, text: &str) -> Result<Vec<u32>, PlainBpeError> {
+        Ok(text.bytes().map(|b| u32::from(b) + 1).collect())
     }
 }
 
-/// Real HuggingFace `tokenizers::Tokenizer` natural-vocabulary BPE encoder matching Python's
-/// `PlainVocabCodec` (`encode(text, add_special_tokens=False, split_special_tokens=True)` and
-/// `< INKLING_NATURAL_VOCAB_LIMIT`).
 pub struct HfPlainBpeEncoder {
-    tokenizer: Tokenizer,
-    natural_vocab_limit: u32,
+    wire: Tokenizer,
+    plain: OnceLock<Tokenizer>,
+    special: BTreeSet<u32>,
+    natural_ceiling: NaturalVocabCeiling,
 }
 
 impl std::fmt::Debug for HfPlainBpeEncoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HfPlainBpeEncoder")
-            .field("natural_vocab_limit", &self.natural_vocab_limit)
+            .field("natural_ceiling", &self.natural_ceiling)
             .finish_non_exhaustive()
     }
 }
 
-fn strip_reserved_special_added_tokens(
-    raw_bytes: &[u8],
-    natural_vocab_limit: u32,
-) -> Result<Vec<u8>, PlainBpeError> {
-    let mut doc: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|err| {
-        PlainBpeError {
-            detail: format!("invalid tokenizer.json: {err}"),
-        }
-    })?;
-    if let Some(added) = doc
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("added_tokens"))
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        added.retain(|entry| {
-            let is_special = entry
-                .get("special")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let id = entry.get("id").and_then(serde_json::Value::as_u64);
-            !matches!(id, Some(raw_id) if is_special && raw_id >= u64::from(natural_vocab_limit))
-        });
-    }
-    serde_json::to_vec(&doc).map_err(|err| PlainBpeError {
-        detail: format!("re-serializing filtered tokenizer.json failed: {err}"),
-    })
-}
-
 impl HfPlainBpeEncoder {
-    /// Wrap an in-memory [`Tokenizer`], disabling padding and truncation and enforcing
-    /// `< INKLING_NATURAL_VOCAB_LIMIT`.
-    pub fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self, PlainBpeError> {
-        Self::from_tokenizer_with_limit(tokenizer, INKLING_NATURAL_VOCAB_LIMIT)
-    }
-
-    /// Wrap an in-memory [`Tokenizer`] with an explicit `natural_vocab_limit <= INKLING_NATURAL_VOCAB_LIMIT`.
-    pub fn from_tokenizer_with_limit(
+    pub(crate) fn from_tokenizer(
         mut tokenizer: Tokenizer,
-        natural_vocab_limit: u32,
+        special: BTreeSet<u32>,
     ) -> Result<Self, PlainBpeError> {
-        if natural_vocab_limit == 0 || natural_vocab_limit > INKLING_NATURAL_VOCAB_LIMIT {
-            return Err(PlainBpeError {
-                detail: format!(
-                    "natural_vocab_limit {natural_vocab_limit} must lie in 1..={INKLING_NATURAL_VOCAB_LIMIT}"
-                ),
-            });
-        }
         tokenizer.with_padding(None);
-        tokenizer
-            .with_truncation(None)
-            .map_err(|err| PlainBpeError {
-                detail: format!("disabling tokenizer truncation failed: {err}"),
-            })?;
+        tokenizer.with_truncation(None).map_err(encoding_error)?;
+        tokenizer.set_encode_special_tokens(false);
+        let natural_ceiling =
+            NaturalVocabCeiling::from_width(tokenizer.get_vocab_size(true), &special)?;
         Ok(Self {
-            tokenizer,
-            natural_vocab_limit,
+            wire: tokenizer,
+            plain: OnceLock::new(),
+            special,
+            natural_ceiling,
         })
     }
 
-    /// Load a `tokenizer.json` byte buffer, stripping `special == true` added tokens
-    /// `>= INKLING_NATURAL_VOCAB_LIMIT` so `encode(text, false)` matches Python's
-    /// `split_special_tokens=True` behavior.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, PlainBpeError> {
-        let filtered = strip_reserved_special_added_tokens(bytes, INKLING_NATURAL_VOCAB_LIMIT)?;
-        let tokenizer =
-            Tokenizer::from_bytes(&filtered).map_err(|err| PlainBpeError {
-                detail: format!("loading tokenizer from JSON bytes failed: {err}"),
-            })?;
-        Self::from_tokenizer(tokenizer)
+        EffectiveTokenizer::from_worker(bytes)
+            .and_then(EffectiveTokenizer::encoder)
+            .map_err(encoding_error)
     }
 
-    /// Load `<checkpoint_dir>/tokenizer.json` (or a direct `tokenizer.json` file path).
     pub fn from_file(path: &Path) -> Result<Self, PlainBpeError> {
-        let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path).map_err(|err| PlainBpeError {
-            detail: err.to_string(),
-        })?;
-        Self::from_json_bytes(&bytes)
+        EffectiveTokenizer::read(path)
+            .and_then(EffectiveTokenizer::encoder)
+            .map_err(encoding_error)
     }
 
-    /// Resolve `model` as a local `tokenizer.json`, local checkpoint directory, or cached
-    /// HuggingFace Hub repository ID (`thinkingmachines/Inkling-2-Mini`) and load its BPE encoder.
     pub fn from_model_or_cache(model: &str) -> Result<Self, PlainBpeError> {
-        let tok_path = resolve_tokenizer_json_for_model(model).ok_or_else(|| {
-            PlainBpeError {
-                detail: format!(
-                    "could not locate tokenizer.json for model {model:?} locally or in HuggingFace Hub cache"
-                ),
-            }
+        let path = resolve_tokenizer_json_for_model(model).ok_or_else(|| {
+            encoding_error(format!("could not locate tokenizer.json for {model:?}"))
         })?;
-        Self::from_file(&tok_path)
+        Self::from_file(&path)
     }
 
-    #[must_use]
-    pub const fn natural_vocab_limit(&self) -> u32 {
-        self.natural_vocab_limit
+    /// Encode already framed wire exactly as worker prefill does, retaining role
+    /// delimiters without applying a second template or adding BOS/EOS.
+    pub fn encode_checkpoint_wire(&self, text: &str) -> Result<Vec<u32>, PlainBpeError> {
+        let encoding = self.wire.encode(text, false).map_err(encoding_error)?;
+        Ok(encoding.get_ids().to_vec())
     }
 }
 
 impl PlainBpeEncoder for HfPlainBpeEncoder {
-    fn encode_plain(&self, text: &str) -> Result<PlainBpeTokens, PlainBpeError> {
-        if text.is_empty() {
-            return Ok(PlainBpeTokens::empty());
-        }
-        let encoding = self.tokenizer.encode(text, false).map_err(|err| {
-            PlainBpeError {
-                detail: format!("tokenizers encode failed: {err}"),
+    fn encode_plain(&self, text: &str) -> Result<Vec<u32>, PlainBpeError> {
+        let tokenizer = self.plain.get_or_init(|| {
+            let mut tokenizer = self.wire.clone();
+            let protocol: Vec<_> = tokenizer
+                .get_added_tokens_decoder()
+                .into_iter()
+                .filter(|(id, token)| !token.special && self.special.contains(id))
+                .map(|(_, token)| token.special(true))
+                .collect();
+            if !protocol.is_empty() {
+                tokenizer.add_special_tokens(&protocol);
             }
-        })?;
-        let ids: Vec<u32> = encoding.get_ids().to_vec();
-        if let Some((idx, &tid)) = ids
+            tokenizer.set_encode_special_tokens(true);
+            tokenizer
+        });
+        let encoded = tokenizer.encode(text, false).map_err(encoding_error)?;
+        let ids = encoded.get_ids();
+        if let Some(id) = ids
             .iter()
-            .enumerate()
-            .find(|(_, &t)| t >= self.natural_vocab_limit)
+            .find(|id| **id >= self.natural_ceiling.get() || self.special.contains(*id))
         {
-            return Err(PlainBpeError {
-                detail: format!(
-                    "plain BPE token at index {idx} carries reserved/control ID {tid} >= {}",
-                    self.natural_vocab_limit
-                ),
-            });
+            return Err(encoding_error(format!(
+                "plain text encoded as reserved ID {id}"
+            )));
         }
-        PlainBpeTokens::try_new(ids).map_err(|err| PlainBpeError {
-            detail: err.to_string(),
-        })
+        Ok(ids.to_vec())
     }
 }
 
@@ -216,4 +174,36 @@ pub fn resolve_tokenizer_json_for_model(model: &str) -> Option<PathBuf> {
         dir.join("tokenizer.json").is_file()
     })
     .map(|dir| dir.join("tokenizer.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn high_ordinary_token_and_role_have_different_plain_and_wire_access() {
+        let high_id = 200_002;
+        let mut vocab = serde_json::Map::new();
+        for id in 0..=high_id {
+            vocab.insert(format!("word{id}"), Value::from(id));
+        }
+        let mut tokenizer = Tokenizer::from_bytes(
+            serde_json::to_vec(&json!({
+                "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "word0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        tokenizer.add_special_tokens(&[tokenizers::AddedToken::from("word1", true)]);
+        tokenizer.add_special_tokens(&[tokenizers::AddedToken::from("<role>", true)]);
+        let doc: Value = serde_json::from_str(&tokenizer.to_string(false).unwrap()).unwrap();
+        let enc = HfPlainBpeEncoder::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(enc.natural_ceiling.get(), high_id + 1);
+        assert_eq!(enc.encode_plain("word200002").unwrap(), [high_id]);
+        assert!(enc.encode_plain("word1").is_err());
+        assert_eq!(enc.encode_checkpoint_wire("word1").unwrap(), [1]);
+        assert_eq!(enc.encode_checkpoint_wire("<role>").unwrap(), [high_id + 1]);
+        assert!(!enc.encode_plain("<role>").unwrap().contains(&(high_id + 1)));
+    }
 }

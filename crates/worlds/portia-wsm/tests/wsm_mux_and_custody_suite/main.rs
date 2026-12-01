@@ -500,7 +500,7 @@ fn batched_raw_tokens_and_cross_family_falcon_scale_row_a2_custody_parity() {
     //    with ragged lengths + `stop_text_delimiters` + `register_mux`) vs `B = 1` `generate_raw_tokens`:
     let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
         &ckpt_dir.to_string_lossy(),
-        Some(&cart_path),
+        &portia_core::CartridgeRequestSpec::ExplicitFile(cart_path.clone()),
         &WorkerLaunchOptions {
             model_family: Some(family.to_string()),
             ..Default::default()

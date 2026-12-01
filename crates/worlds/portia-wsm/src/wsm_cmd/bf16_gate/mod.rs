@@ -7,13 +7,14 @@ mod physical_gate;
 #[cfg(test)]
 mod tests;
 
+use anyhow::{ensure, Result};
+use portia_arch::model_identity::ResolvedStopProfile;
 use portia_core::CartridgeBank;
 use serde::{Deserialize, Serialize};
 
 pub use live_worker_gate::{
     run_live_worker_bf16_silence_gate, run_live_worker_bf16_silence_gate_with_exported_checkpoint,
-    run_live_worker_bf16_silence_gate_with_model_and_options,
-    run_live_worker_bf16_silence_gate_with_options,
+    run_live_worker_bf16_silence_gate_with_options, Bf16BackgroundPrefixes,
 };
 pub use physical_gate::run_bf16_physical_gate;
 
@@ -148,33 +149,42 @@ pub struct Bf16SilenceGateReport {
     pub gate_holds: bool,
 }
 
+// Random rows must also exclude special tokens that overlap the backend model vocabulary.
+fn plain_background_ids(profile: &ResolvedStopProfile) -> Result<Vec<u32>> {
+    let ids: Vec<_> = (0..profile.natural_vocab_ceiling().get())
+        .filter(|&id| profile.is_plain(id))
+        .collect();
+    ensure!(!ids.is_empty(), "tokenizer has no plain background token");
+    Ok(ids)
+}
+
 /// Four deterministic prefixes shared by physical checkpoint evaluation and harvest.
 pub(crate) fn static_silent_background_prefixes(
-    vocab_rows: u32,
-    role_start: Option<u32>,
-) -> Vec<Vec<u32>> {
+    profile: &ResolvedStopProfile,
+) -> Result<Vec<Vec<u32>>> {
+    let ids = plain_background_ids(profile)?;
     let mut prefixes: Vec<Vec<u32>> = (0..NUM_SILENT_PREFIXES)
         .map(|p| {
             (0..SILENT_PREFIX_LEN)
-                .map(|t| (p * 7 + t * 3 + 1) as u32 % vocab_rows.max(1))
+                .map(|t| ids[(p * 7 + t * 3 + 1) % ids.len()])
                 .collect()
         })
         .collect();
-    if let Some(start) = role_start.filter(|&id| id < vocab_rows) {
+    if let Some(start) = profile.role_token_ids().next() {
         prefixes[0][0] = start;
     }
-    prefixes
+    Ok(prefixes)
 }
 
 /// Include the checkpoint's role opener at alternating initial and mid-context positions.
-#[must_use]
 pub fn default_live_bf16_background_prefixes(
     count: usize,
-    vocab_rows: u32,
-    role_start: Option<u32>,
-) -> Vec<Vec<u32>> {
+    profile: &ResolvedStopProfile,
+) -> Result<Vec<Vec<u32>>> {
+    let ids = plain_background_ids(profile)?;
     let n = count.max(MIN_LIVE_BF16_SILENCE_PREFIXES);
-    let span = vocab_rows.min(151_600).saturating_sub(1);
+    let skip_zero = usize::from(ids[0] == 0 && ids.len() > 1);
+    let pool = &ids[skip_zero..];
     let mut state = 0x2026_1126_02C5_BF16_u64;
     let mut next_u64 = || -> u64 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -183,11 +193,11 @@ pub fn default_live_bf16_background_prefixes(
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
-    let role_start = role_start.filter(|&id| id < vocab_rows);
-    (0..n)
+    let role_start = profile.role_token_ids().next();
+    let batches = (0..n)
         .map(|idx| {
             let mut seq: Vec<u32> = (0..DEFAULT_LIVE_SILENT_PREFIX_LEN)
-                .map(|_| if span == 0 { 0 } else { 1 + (next_u64() % u64::from(span)) as u32 })
+                .map(|_| pool[(next_u64() % pool.len() as u64) as usize])
                 .collect();
             if let Some(start) = role_start {
                 if idx % 2 == 0 {
@@ -198,5 +208,6 @@ pub fn default_live_bf16_background_prefixes(
             }
             seq
         })
-        .collect()
+        .collect();
+    Ok(batches)
 }

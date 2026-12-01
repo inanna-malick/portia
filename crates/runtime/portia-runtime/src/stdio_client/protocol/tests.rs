@@ -1,5 +1,5 @@
 use super::*;
-use portia_core::relay::QwenStopReason;
+use portia_core::relay::GenerationStopReason;
 
 #[test]
 fn generate_raw_tokens_batch_wire_request_and_response_serde() {
@@ -33,7 +33,7 @@ fn generate_raw_tokens_batch_wire_request_and_response_serde() {
             {
                 "emitted_token_ids": [42, 43],
                 "text": "#### 18",
-                "stop_reason": "other_stop_token",
+                "stop_reason": {"kind": "stop_delimiter"},
                 "seq_len_after": 4,
                 "mux_any_active": true,
                 "final_mux_state": 1,
@@ -42,8 +42,7 @@ fn generate_raw_tokens_batch_wire_request_and_response_serde() {
             {
                 "emitted_token_ids": [99],
                 "text": "#### 9",
-                "stop_reason": "endoftext_151643",
-                "raw_stop_token_id": 151643,
+                "stop_reason": {"kind": "stop_token", "token_id": 151643},
                 "seq_len_after": 3
             }
         ]
@@ -53,10 +52,10 @@ fn generate_raw_tokens_batch_wire_request_and_response_serde() {
         WorkerResponse::GeneratedRawTokensBatch { ref reply } => {
             assert_eq!(reply.items.len(), 2);
             assert_eq!(reply.items[0].text, "#### 18");
-            assert_eq!(reply.items[0].stop_reason, QwenStopReason::OtherStopToken);
+            assert_eq!(reply.items[0].stop_reason, GenerationStopReason::StopDelimiter);
             assert_eq!(reply.items[0].final_mux_state, Some(1));
             assert_eq!(reply.items[0].tensor_vm_any_active, Some(true));
-            assert_eq!(reply.items[1].raw_stop_token_id, Some(151_643));
+            assert_eq!(reply.items[1].stop_reason.token_id(), Some(151_643));
         }
         other => panic!("expected GeneratedRawTokensBatch, got {other:?}"),
     }

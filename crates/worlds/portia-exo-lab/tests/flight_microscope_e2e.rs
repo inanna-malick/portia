@@ -1038,7 +1038,7 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         target,
         "Keep src/calc.txt equal to 42 and verify.",
         "thinkingmachines/Inkling-2-Mini",
-        None,
+        portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
         Some(20261124),
@@ -2311,7 +2311,7 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         target,
         "Update src/val.txt cleanly.",
         "thinkingmachines/Inkling-2-Mini",
-        None,
+        portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
         Some(99),
@@ -2813,7 +2813,7 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
         target,
         "Update VAL to 42.",
         "thinkingmachines/Inkling-2-Mini",
-        None,
+        portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
         Some(123),
@@ -3092,7 +3092,7 @@ async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_i
         target,
         "Update X to 50.",
         "thinkingmachines/Inkling-2-Mini",
-        None,
+        portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         None,
         TmlReasoningEffort::XHigh099,
         Some(7),
@@ -3241,7 +3241,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         },
         "test",
         "thinkingmachines/Inkling-2-Mini",
-        Some(dummy_cart.clone()),
+        portia_core::CartridgeRequestSpec::ExplicitFile(dummy_cart.clone()),
         None,
         TmlReasoningEffort::XHigh099,
         Some(1),
@@ -3310,7 +3310,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
         },
         "Inspect src/x.txt.",
         "thinkingmachines/Inkling-2-Mini",
-        Some(dummy_cart.clone()),
+        portia_core::CartridgeRequestSpec::ExplicitFile(dummy_cart.clone()),
         None,
         TmlReasoningEffort::XHigh099,
         Some(42),
@@ -3470,7 +3470,7 @@ async fn b7_b9_b11_shortened_warm_prefix_resume_live_child_fork_guard_patch_eval
     .expect("derive stock arm");
     assert_eq!(
         stock_derived.cartridge,
-        Some(PathBuf::from("none")),
+        portia_core::CartridgeRequestSpec::UnpatchedBase,
         "B9: omitted stock cartridge MUST resolve to explicit `\"none\"` (`UnpatchedBase`), not `AutoDefaultForModel`!"
     );
     assert!(

@@ -37,6 +37,8 @@ Result parsing passes the untrimmed relay payload to `ResultPayload::parse_wire_
 
 The shared SQL dialect, interaction channel, socket and access descriptor live in `src/domain/sql_session.rs`.
 
+`GenerationStopReason` is the shared tagged raw-generation termination reason. Only its stop-token arm carries a token ID.
+
 ## Verification
 
 ```bash

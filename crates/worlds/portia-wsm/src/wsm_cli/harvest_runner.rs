@@ -4,7 +4,7 @@
 mod root_rows;
 mod twin_fallback;
 
-use super::format_qwen3_wsm_prompt_with_family;
+use super::prompt::CheckpointChatTemplateStyle;
 use super::harvest_support::{
     build_harvest_topology_witness, capture_harvest_bf16_background_rows,
     infer_snapshot_revision_from_dir, load_required_harvest_norm_weight, parse_dtype,
@@ -15,7 +15,7 @@ use crate::category::WsmWorldSource;
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::bf16_gate::MIN_LIVE_BF16_SILENCE_PREFIXES;
 use anyhow::{bail, ensure, Context, Result};
-use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder};
 use portia_compiler::cartridge_compile::category_v2::{
     CategoryCompileOptions, CategorySlotObligationSpec, CategoryV2CompileInputSpec, PlanInput,
 };
@@ -41,7 +41,7 @@ use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
     generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryGrader, CategoryPartition,
-    DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, ChatMlStopTokens,
+    DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, ModelObservation,
     PrimaryCategoryRenderer, ReductionTwinRecipe, Scoreability, StandardCategoryGrader,
     ToolCreditPolicy, TwinPair, TwinTargetSide, WordShellMagnitudeProfile, WordShellTwinRecipe,
     WorldRenderer,
@@ -51,9 +51,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 struct HarvestCapture<'a> {
-    model: &'a str,
-    stop_tokens: &'a ChatMlStopTokens,
-    family: Option<&'a str>,
+    prompt_style: CheckpointChatTemplateStyle,
+    stop_tokens: &'a portia_arch::model_identity::ResolvedStopProfile,
     inspect_layer: usize,
     seed: u64,
     lanes: usize,
@@ -77,123 +76,34 @@ struct HarvestRows {
     twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<Vec<f64>>)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_wsm_harvest_with_worker(
-    worker: &mut StdioQwenWorkerClient,
-    model: &str,
-    model_family: Option<&str>,
-    roots: usize,
-    lanes: usize,
-    inspect_layer: usize,
-    seed: u64,
-    out_spec_json: &Path,
-    out_sidecar_safetensors: &Path,
-) -> Result<WsmHarvestMetadata> {
-    run_wsm_harvest_with_worker_and_options(
-        worker,
-        model,
-        model_family,
-        roots,
-        lanes,
-        inspect_layer,
-        seed,
-        false,
-        MIN_LIVE_BF16_SILENCE_PREFIXES,
-        out_spec_json,
-        out_sidecar_safetensors,
-    )
+pub(super) struct WsmHarvestConfig<'a> {
+    pub model: &'a str,
+    pub model_family: Option<&'a str>,
+    pub roots: usize,
+    pub lanes: usize,
+    pub inspect_layer: usize,
+    pub seed: u64,
+    pub world_source: WsmWorldSource,
+    pub magnitude_band: WordShellMagnitudeProfile,
+    pub bf16_background_prefixes: Option<usize>,
+    pub protect_stock_pass_stems: bool,
+    pub equation_trigger_cursor: bool,
+    pub out_spec_json: &'a Path,
+    pub out_sidecar_safetensors: &'a Path,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_wsm_harvest_with_worker_and_options(
-    worker: &mut StdioQwenWorkerClient,
-    model: &str,
-    model_family: Option<&str>,
-    roots: usize,
-    lanes: usize,
-    inspect_layer: usize,
-    seed: u64,
-    exact_bf16_zero: bool,
-    num_background_prefixes: usize,
-    out_spec_json: &Path,
-    out_sidecar_safetensors: &Path,
-) -> Result<WsmHarvestMetadata> {
-    run_wsm_harvest_with_worker_and_source(
-        worker,
-        model,
-        model_family,
-        roots,
-        lanes,
-        inspect_layer,
-        seed,
-        WsmWorldSource::Category,
-        WordShellMagnitudeProfile::Mixed,
-        exact_bf16_zero,
-        num_background_prefixes,
-        out_spec_json,
-        out_sidecar_safetensors,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_wsm_harvest_with_worker_and_source(
-    worker: &mut StdioQwenWorkerClient,
-    model: &str,
-    model_family: Option<&str>,
-    roots: usize,
-    lanes: usize,
-    inspect_layer: usize,
-    seed: u64,
-    world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
-    exact_bf16_zero: bool,
-    num_background_prefixes: usize,
-    out_spec_json: &Path,
-    out_sidecar_safetensors: &Path,
-) -> Result<WsmHarvestMetadata> {
-    run_wsm_harvest_with_worker_and_harvest_flags(
-        worker,
-        model,
-        model_family,
-        roots,
-        lanes,
-        inspect_layer,
-        seed,
-        world_source,
-        magnitude_band,
-        exact_bf16_zero,
-        num_background_prefixes,
-        false,
-        false,
-        out_spec_json,
-        out_sidecar_safetensors,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_wsm_harvest_with_worker_and_harvest_flags(
-    worker: &mut StdioQwenWorkerClient,
-    model: &str,
-    model_family: Option<&str>,
-    roots: usize,
-    lanes: usize,
-    inspect_layer: usize,
-    seed: u64,
-    world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
-    exact_bf16_zero: bool,
-    num_background_prefixes: usize,
-    protect_stock_pass_stems: bool,
-    equation_trigger_cursor: bool,
-    out_spec_json: &Path,
-    out_sidecar_safetensors: &Path,
-) -> Result<WsmHarvestMetadata> {
+pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvestMetadata> {
+    let WsmHarvestConfig {
+        model, model_family, roots, lanes, inspect_layer, seed, world_source, magnitude_band,
+        bf16_background_prefixes, protect_stock_pass_stems, equation_trigger_cursor,
+        out_spec_json, out_sidecar_safetensors,
+    } = config;
     ensure!(roots >= 1, "--roots must be >= 1, got {roots}");
     ensure!(
         lanes >= 2,
         "--lanes must be >= 2 to pair same-world PASS vs FAIL continuations, got {lanes}"
     );
-    if exact_bf16_zero {
+    if let Some(num_background_prefixes) = bf16_background_prefixes {
         ensure!(
             num_background_prefixes >= MIN_LIVE_BF16_SILENCE_PREFIXES,
             "--num-background-prefixes must be >= {} when --exact-bf16-zero is enabled, got {num_background_prefixes}",
@@ -201,6 +111,17 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         );
     }
 
+    let launch_opts = WorkerLaunchOptions {
+        model_family: model_family.map(|family| family.trim().to_owned()),
+        ..Default::default()
+    };
+    let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
+        model,
+        &portia_core::CartridgeRequestSpec::UnpatchedBase,
+        &launch_opts,
+    )
+    .with_context(|| format!("failed spawning worker for wsm harvest on {model:?}"))?;
+    let exact_bf16_zero = bf16_background_prefixes.is_some();
     let effective_dtype = worker
         .provenance
         .measured_hello
@@ -208,7 +129,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         .map(|mh| mh.compute_dtype)
         .or_else(|| worker.provenance.dtype.as_deref().and_then(parse_dtype))
         .unwrap_or(ComputeDtype::Bfloat16);
-    let effective_ckpt_dir = resolve_effective_harvest_ckpt_dir(worker, model);
+    let effective_ckpt_dir = resolve_effective_harvest_ckpt_dir(&worker, model);
     let ckpt_dir = effective_ckpt_dir.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
             "wsm harvest requires a real local checkpoint snapshot directory (`resolved_model_path` or local `--model` with config.json) for {model:?}"
@@ -233,17 +154,17 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| infer_snapshot_revision_from_dir(ckpt_dir));
     let (stop_tokens, local_bpe) = super::worker_tokenizer(
-        worker,
+        &mut worker,
         model,
         true,
         super::RoleBoundaryRequirement::GradeDecoded,
     )?;
     let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
 
+    let measured_family = worker.measured_hello().map(|h| h.canonical_model_family.as_str());
     let capture = HarvestCapture {
-        model,
+        prompt_style: CheckpointChatTemplateStyle::from_profile(&stop_tokens, measured_family.or(Some(&resolved_family)))?,
         stop_tokens: &stop_tokens,
-        family: model_family.or(Some(&resolved_family)),
         inspect_layer,
         seed,
         lanes,
@@ -255,9 +176,9 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         local_bpe: local_bpe.as_ref(),
         sidecar_dir: tmp_sc_dir.path(),
     };
-    let mut rows = capture.collect_root_rows(worker, roots)?;
+    let mut rows = capture.collect_root_rows(&mut worker, roots)?;
     let supervision_source = if rows.pos_rows.is_empty() {
-        capture.collect_twin_fallback(worker, &mut rows)?;
+        capture.collect_twin_fallback(&mut worker, &mut rows)?;
         "twin_prompt_end"
     } else {
         "same_world_pre_divergence"
@@ -278,14 +199,13 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         "wsm harvest found no distinct pre-decision (positive, negative) activation pairs across {roots} root(s)"
     );
     let d = norm_vec.len();
-    let (background_prefixes_captured, bg_rows) = if exact_bf16_zero {
+    let (background_prefixes_captured, bg_rows) = if let Some(num_background_prefixes) = bf16_background_prefixes {
         let cap = capture_harvest_bf16_background_rows(
-            worker,
-            ckpt_dir,
+            &mut worker,
+            &stop_tokens,
             inspect_layer,
             d,
             num_background_prefixes,
-            stop_tokens.im_start.first().copied(),
             tmp_sc_dir.path(),
         )?;
         (cap.prefixes_captured, cap.rows)
@@ -554,59 +474,4 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
     )?;
     write_json_atomic_persist(out_spec_json, &spec_doc)?;
     Ok(harvest_meta)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_wsm_harvest_cmd(
-    model: &str,
-    model_family: Option<&str>,
-    roots: usize,
-    lanes: usize,
-    inspect_layer: usize,
-    seed: u64,
-    world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
-    exact_bf16_zero: bool,
-    num_background_prefixes: usize,
-    protect_stock_pass_stems: bool,
-    equation_trigger_cursor: bool,
-    out_spec_json: &Path,
-    out_sidecar_safetensors: &Path,
-) -> Result<()> {
-    if exact_bf16_zero {
-        ensure!(
-            num_background_prefixes >= MIN_LIVE_BF16_SILENCE_PREFIXES,
-            "--num-background-prefixes must be >= {} when --exact-bf16-zero is enabled, got {num_background_prefixes}",
-            MIN_LIVE_BF16_SILENCE_PREFIXES
-        );
-    }
-    let launch_opts = WorkerLaunchOptions {
-        model_family: model_family.map(|s| s.trim().to_string()),
-        ..Default::default()
-    };
-    let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
-        model,
-        Some(Path::new("none")),
-        &launch_opts,
-    )
-    .with_context(|| format!("failed spawning Qwen worker for wsm harvest on {model:?}"))?;
-    let meta = run_wsm_harvest_with_worker_and_harvest_flags(
-        &mut worker,
-        model,
-        model_family,
-        roots,
-        lanes,
-        inspect_layer,
-        seed,
-        world_source,
-        magnitude_band,
-        exact_bf16_zero,
-        num_background_prefixes,
-        protect_stock_pass_stems,
-        equation_trigger_cursor,
-        out_spec_json,
-        out_sidecar_safetensors,
-    )?;
-    println!("{}", serde_json::to_string_pretty(&meta)?);
-    Ok(())
 }

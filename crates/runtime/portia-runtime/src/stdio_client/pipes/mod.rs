@@ -3,7 +3,7 @@
 //! [`super::StdioQwenWorkerClient`].
 
 use super::mount_state::{
-    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
+    MountedCartridgeState, RuntimeProvenance,
 };
 use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
@@ -191,9 +191,6 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
     BTreeMap<Mode, GrammarCartridgeSpec>,
     BTreeSet<CartridgeBank>,
 )> {
-    if is_unpatched_base_cartridge_sentinel(cartridge_path) {
-        return Ok((BTreeMap::new(), BTreeSet::new()));
-    }
     if !cartridge_path.exists() {
         return Err(WorkerLaunchError::CartridgeNotFound {
             path: cartridge_path.to_path_buf(),
@@ -212,7 +209,7 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
         trace_jsonl: None,
     };
     let inspected =
-        inspect_cartridge("unverified", cartridge_path, &inspect_opts).map_err(|err| {
+        inspect_cartridge("unverified", Some(cartridge_path), &inspect_opts).map_err(|err| {
             let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
             while let Some(cause) = cur {
                 if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {

@@ -32,8 +32,7 @@ use portia_compiler::wire::{
 };
 use portia_core::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END};
 use portia_core::{ComputeDtype, LayerIndex};
-use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_wsm::wsm_cli::format_qwen3_wsm_prompt;
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder};
 use portia_wsm::wsm_cmd::bf16_gate::{
     default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
     Bf16SilenceGateThresholds,
@@ -59,7 +58,7 @@ use std::sync::OnceLock;
 
 const HARVEST_D: usize = 16;
 const HARVEST_M: usize = 64;
-const HARVEST_VOCAB: usize = 32;
+const HARVEST_VOCAB: usize = 256;
 const HARVEST_LAYERS: usize = 2;
 const HARVEST_Q_HEADS: usize = 2;
 const HARVEST_KV_HEADS: usize = 1;
@@ -403,16 +402,14 @@ fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) ->
         let look_r = PrimaryCategoryRenderer
             .render_fit_or_dev_world(look_w, &mut look_t)
             .expect("render lookalike world");
-        let tgt_fmt = format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B-Base", &tgt_r.user_prompt, "");
-        let look_fmt = format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B-Base", &look_r.user_prompt, "");
+        let tgt_fmt = tgt_r.user_prompt.clone();
+        let look_fmt = look_r.user_prompt.clone();
 
         for enc in [&ckpt_enc, &hub_enc].into_iter().flatten() {
-            if let Ok(ids) = enc.encode_plain(&tgt_fmt) {
-                let v = ids.into_vec();
+            if let Ok(v) = enc.encode_checkpoint_wire(&tgt_fmt) {
                 target_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
             }
-            if let Ok(ids) = enc.encode_plain(&look_fmt) {
-                let v = ids.into_vec();
+            if let Ok(v) = enc.encode_checkpoint_wire(&look_fmt) {
                 lookalike_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
             }
         }
@@ -595,8 +592,7 @@ for line in sys.stdin:
                 "is_unperturbed_reference": False,
                 "emitted_token_ids": emitted,
                 "text": txt,
-                "stop_reason": "other_stop_token",
-                "raw_stop_token_id": 2,
+                "stop_reason": {"kind": "stop_token", "token_id": 2},
                 "stem_token_count": len(emitted),
             })
 

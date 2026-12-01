@@ -23,7 +23,7 @@ fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
         default_model: Some(
             portia_core::ModelSourceSpec::parse_wire_strict("/client/checkpoint").unwrap(),
         ),
-        default_cartridge: Some("none".into()),
+        default_cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         worker_cmd: Some("worker --stdio".into()),
         model_family: Some("2b-base".into()),
         allow_cartridge_model_mismatch: true,
@@ -33,7 +33,7 @@ fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
     assert_eq!(
         serde_json::to_value(open).unwrap(),
         json!({
-            "db": ":memory:", "model": server.default_model, "cartridge": server.default_cartridge,
+            "db": ":memory:", "model": server.default_model, "cartridge": "none",
             "worker_cmd": server.worker_cmd, "model_family": server.model_family,
             "allow_cartridge_model_mismatch": true
         })
@@ -43,6 +43,22 @@ fn worker_defaults_lower_to_flat_open_params_without_inventing_overrides() {
         "db": ":memory:", "isolate_copy": true
     }))
     .is_err());
+}
+
+#[test]
+fn explicit_file_named_stock_stays_a_file_on_both_daemon_wires() {
+    let config = crate::DaemonSpawnConfig {
+        default_cartridge: portia_core::CartridgeRequestSpec::ExplicitFile("stock".into()),
+        ..Default::default()
+    };
+    let expected = std::env::current_dir().unwrap().join("stock");
+    let open = config.to_open_session_args(":memory:".into()).unwrap();
+    assert_eq!(open.cartridge.as_deref(), expected.to_str());
+    assert!(config.daemon_argv(Path::new("/tmp/socket")).unwrap().iter().any(|arg| {
+        arg == std::ffi::OsStr::new(&format!("--default-cartridge={}", expected.display()))
+    }));
+    let server = RpcServerCliArgs::try_from(config).unwrap();
+    assert_eq!(server.default_cartridge, portia_core::CartridgeRequestSpec::ExplicitFile(expected));
 }
 
 #[test]
@@ -91,7 +107,7 @@ fn resolved_model_paths_must_round_trip_before_daemon_contact() {
 fn daemon_argv_binds_each_value_to_its_own_option() {
     let config = crate::DaemonSpawnConfig {
         default_model: Some(portia_core::ModelSourceSpec::parse_wire_strict("-org/model").unwrap()),
-        default_cartridge: Some("/client/-cartridge".into()),
+        default_cartridge: portia_core::CartridgeRequestSpec::ExplicitFile("/client/-cartridge".into()),
         worker_cmd: Some("--worker --stdio".into()),
         model_family: Some("-org/family".into()),
         allow_cartridge_model_mismatch: true,
@@ -145,7 +161,7 @@ fn unix_socket_server_handles_requests_protects_regular_files_and_validates_sun_
         &long_path,
         RpcServerCliArgs {
             default_model: "0.8b-base".to_string(),
-            default_cartridge: None,
+            default_cartridge: Default::default(),
             worker_cmd: None,
             model_family: None,
             allow_cartridge_model_mismatch: false,
@@ -162,7 +178,7 @@ fn unix_socket_server_handles_requests_protects_regular_files_and_validates_sun_
             &precious_db,
             RpcServerCliArgs {
                 default_model: "0.8b-base".to_string(),
-                default_cartridge: None,
+                default_cartridge: Default::default(),
                 worker_cmd: None,
                 model_family: None,
                 allow_cartridge_model_mismatch: false,
@@ -181,7 +197,7 @@ fn unix_socket_server_handles_requests_protects_regular_files_and_validates_sun_
             &sock_bg,
             RpcServerCliArgs {
                 default_model: "0.8b-base".to_string(),
-                default_cartridge: None,
+                default_cartridge: Default::default(),
                 worker_cmd: None,
                 model_family: None,
                 allow_cartridge_model_mismatch: false,
@@ -229,7 +245,7 @@ fn unix_socket_tokio_loop_serves_sqlx_sessions_and_wakes_idle_clients_on_shutdow
             &sock_bg,
             RpcServerCliArgs {
                 default_model: "0.8b-base".to_string(),
-                default_cartridge: None,
+                default_cartridge: Default::default(),
                 worker_cmd: Some(worker_cmd),
                 model_family: None,
                 allow_cartridge_model_mismatch: false,

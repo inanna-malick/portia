@@ -5,9 +5,8 @@ pub(super) fn prepare_prompt(
     text: String,
 ) -> RowA2PreparedPrompt {
     let cpu_token_ids = local_bpe.and_then(|enc| {
-        enc.encode_plain(&text)
+        enc.encode_checkpoint_wire(&text)
             .ok()
-            .map(portia_core::exo::PlainBpeTokens::into_vec)
             .filter(|v| !v.is_empty())
     });
     RowA2PreparedPrompt {
@@ -23,7 +22,7 @@ pub(super) fn encode_gsm_shot_prefix_ids(
     let enc = local_bpe?;
     let mut joined = Vec::new();
     for seg in shot_segments {
-        let toks = enc.encode_plain(seg).ok()?.into_vec();
+        let toks = enc.encode_checkpoint_wire(seg).ok()?;
         joined.extend(toks);
     }
     Some(joined)
@@ -37,7 +36,7 @@ pub(super) fn prepare_segmented_tail_prompt(
 ) -> RowA2PreparedPrompt {
     let cpu_token_ids = match (local_bpe, shot_prefix_ids) {
         (Some(enc), Some(prefix_ids)) => enc
-            .encode_plain(tail_segment)
+            .encode_checkpoint_wire(tail_segment)
             .ok()
             .map(|tail_toks| {
                 let tail_slice = tail_toks.as_slice();
@@ -156,7 +155,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_raw_mux_prompt_on_worker(
     stop_token_ids: Vec<u32>,
     mux_spec: Option<&BranchlessBankMuxWireSpec>,
     tensor_vm_bundle_dir: Option<&Path>,
-) -> Result<(String, QwenStopReason, usize, bool)> {
+) -> Result<(String, GenerationStopReason, usize, bool)> {
     let prepared = prepare_prompt(local_bpe, formatted_prompt.to_owned());
     let out = generate_single_prepared_prompt_on_worker(
         worker,
@@ -296,12 +295,9 @@ pub(super) fn execute_row_a2_prompts_chunked(
     Ok(outputs)
 }
 
-pub(super) fn stop_reason_to_finish_str(stop: QwenStopReason) -> &'static str {
+pub(super) fn stop_reason_to_finish_str(stop: GenerationStopReason) -> &'static str {
     match stop {
-        QwenStopReason::LengthCapCensored => "length",
-        QwenStopReason::ImEnd151645
-        | QwenStopReason::EndOfText151643
-        | QwenStopReason::ImStart151644
-        | QwenStopReason::OtherStopToken => "stop",
+        GenerationStopReason::LengthCapCensored => "length",
+        GenerationStopReason::StopToken { .. } | GenerationStopReason::StopDelimiter => "stop",
     }
 }

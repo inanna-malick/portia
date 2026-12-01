@@ -1,9 +1,10 @@
 //! `portia-lab wsm` subcommands for unbounded single-PID per-epoch category streaming,
-//! continuation-only `0.6B` onset-cue & live-worker `bf16` gates, `CalibrationFit` harvest &
+//! continuation-only onset-cue & live-worker `bf16` gates, `CalibrationFit` harvest &
 //! bank export, and sealed untouched WSM scorer execution (`lab_cli::wsm_cli`, `Brick 2B6` / `2C5`).
 
 mod cue_and_fit_bank;
 mod epoch_executor;
+pub(crate) mod prompt;
 mod harvest_runner;
 mod harvest_support;
 mod tensor_vm_and_custody;
@@ -15,37 +16,31 @@ use crate::category::{
 };
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes,
-    run_live_worker_bf16_silence_gate_with_model_and_options, Bf16SilenceGateThresholds,
+    run_live_worker_bf16_silence_gate_with_exported_checkpoint, Bf16BackgroundPrefixes, Bf16SilenceGateThresholds,
     MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
-use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
+use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::CartridgeBank;
 use portia_runtime::StdioQwenWorkerClient;
 use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute, WordShellMagnitudeProfile};
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub use cue_and_fit_bank::{
     run_export_fit_bank_cmd, run_export_fit_bank_with_options, WsmCueFalsifierOutputReport,
     WsmExportedFitBank, WsmExportedFitTwinRecord,
 };
-pub(crate) use epoch_executor::checkpoint_stop_tokens;
-pub(crate) use epoch_executor::{worker_tokenizer, RoleBoundaryRequirement};
+pub(crate) use portia_arch::model_identity::RoleBoundaryRequirement;
+pub(crate) use epoch_executor::worker_tokenizer;
 pub use epoch_executor::LiveQwenEpochExecutor;
-pub use harvest_runner::{
-    run_wsm_harvest_with_worker, run_wsm_harvest_with_worker_and_options,
-    run_wsm_harvest_with_worker_and_source,
-};
 pub use harvest_support::{WsmHarvestMetadata, WsmHarvestRootRecord};
 
 use cue_and_fit_bank::run_cue_cmd;
 use epoch_executor::load_register_mux_json;
-use harvest_runner::run_wsm_harvest_cmd;
+use harvest_runner::{run_wsm_harvest, WsmHarvestConfig};
 use tensor_vm_and_custody::*;
 
 #[derive(Subcommand, Debug, Clone)]
@@ -85,10 +80,10 @@ pub enum WsmSubcommand {
         #[arg(long)]
         tensor_vm_bundle_dir: Option<PathBuf>,
     },
-    /// Run the continuation-only, recipe-aware `0.6B` onset-cue falsifier (`StockFree | ValidActionOnset | NeutralCue` + `64` tok).
+    /// Run the continuation-only, recipe-aware onset-cue falsifier (`StockFree | ValidActionOnset | NeutralCue` + `64` tok).
     #[command(alias = "cue")]
     CueFalsifier {
-        #[arg(long, default_value = "Qwen/Qwen3-0.6B")]
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         model: String,
         #[arg(long)]
         model_family: Option<String>,
@@ -331,77 +326,6 @@ pub fn select_active_bank_from_manifest(
     }
 }
 
-/// Detect whether `model` (and optional `model_family`) is a `Qwen3` `-Base` model:
-/// 1. Returns `true` if `model_family` (or resolved family) or `model` contains `"base"`,
-/// 2. Otherwise checks `<model>/tokenizer_config.json` when present on disk: Chat iff a non-empty
-///    `chat_template` is present, Base when `chat_template` is absent/null/empty,
-/// 3. Falls back to `false` (Chat) for non-filesystem model strings without `"base"`.
-#[must_use]
-pub fn is_qwen3_base_model(model: &str, model_family: Option<&str>) -> bool {
-    if model.to_ascii_lowercase().contains("base") {
-        return true;
-    }
-    if let Some(fam) = model_family {
-        if fam.to_ascii_lowercase().contains("base") {
-            return true;
-        }
-    }
-    if let Ok(Some(resolved)) = resolve_model_family(model, model_family) {
-        if resolved.canonical_id().to_ascii_lowercase().contains("base") {
-            return true;
-        }
-    }
-    let tok_cfg = Path::new(model.trim()).join("tokenizer_config.json");
-    if let Ok(raw) = fs::read(&tok_cfg) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
-            let has_chat_template = match val.get("chat_template") {
-                Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
-                Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
-                Some(serde_json::Value::Object(obj)) => !obj.is_empty(),
-                Some(
-                    serde_json::Value::Null
-                    | serde_json::Value::Bool(_)
-                    | serde_json::Value::Number(_),
-                )
-                | None => false,
-            };
-            return !has_chat_template;
-        }
-    }
-    false
-}
-
-/// Format prompts cleanly for `Qwen3`:
-/// - Raw prompt text on `-Base` models (`is_qwen3_base_model(model, None)`),
-/// - `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n` on `Qwen3` Chat/Instruct (`enable_thinking=False` parity with WSM).
-#[must_use]
-pub fn format_qwen3_wsm_prompt(model: &str, user_prompt: &str, assistant_prefix: &str) -> String {
-    format_qwen3_wsm_prompt_with_family(model, None, user_prompt, assistant_prefix)
-}
-
-/// Format prompts cleanly for `Qwen3` honoring explicit `--model-family` and `<model>/tokenizer_config.json` `chat_template`.
-#[must_use]
-pub fn format_qwen3_wsm_prompt_with_family(
-    model: &str,
-    model_family: Option<&str>,
-    user_prompt: &str,
-    assistant_prefix: &str,
-) -> String {
-    if is_qwen3_base_model(model, model_family) {
-        if assistant_prefix.is_empty() {
-            user_prompt.to_owned()
-        } else if user_prompt.ends_with('\n') || assistant_prefix.starts_with('\n') {
-            format!("{user_prompt}{assistant_prefix}")
-        } else {
-            format!("{user_prompt}\n{assistant_prefix}")
-        }
-    } else {
-        format!(
-            "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{assistant_prefix}"
-        )
-    }
-}
-
 /// Derive a short route-appropriate onset cue strictly from `ExpectedRoute` (`0` hardcoded left/right assumption).
 #[must_use]
 pub const fn valid_onset_cue_for_route(route: ExpectedRoute) -> &'static str {
@@ -524,29 +448,21 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             };
             let mut worker = StdioQwenWorkerClient::spawn_default_with_options(
                 &model,
-                Some(Path::new("none")),
+                &portia_core::CartridgeRequestSpec::UnpatchedBase,
                 &launch_opts,
             )
             .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
-            let snapshot = harvest_support::resolve_effective_harvest_ckpt_dir(&worker, &model);
-            let vocab_rows = harvest_support::background_vocab_rows(&worker, snapshot.as_deref())?;
-            let (stops, _) = worker_tokenizer(
-                &mut worker,
-                &model,
-                false,
-                RoleBoundaryRequirement::StopTokensOnly,
-            )?;
-            let prefix_batches = default_live_bf16_background_prefixes(num_prefixes, vocab_rows, stops.im_start.first().copied());
             let thresholds = Bf16SilenceGateThresholds::default();
-            let report = run_live_worker_bf16_silence_gate_with_model_and_options(
+            let report = run_live_worker_bf16_silence_gate_with_exported_checkpoint(
                 &mut worker,
                 &cartridge,
                 &inspect_layers,
-                &prefix_batches,
+                Bf16BackgroundPrefixes::Deterministic { count: num_prefixes },
                 &thresholds,
                 allow_fp16_dev,
                 Some(model.as_str()),
                 model_family.as_deref(),
+                None,
             )?;
             write_json_atomic_persist(&out_json, &report)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -580,22 +496,23 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
         } => {
             let parsed_world_source = parse_wsm_world_source(&world_source)?;
             let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
-            run_wsm_harvest_cmd(
-                &model,
-                model_family.as_deref(),
+            let metadata = run_wsm_harvest(WsmHarvestConfig {
+                model: &model,
+                model_family: model_family.as_deref(),
                 roots,
                 lanes,
                 inspect_layer,
                 seed,
-                parsed_world_source,
-                parsed_magnitude_band,
-                exact_bf16_zero,
-                num_background_prefixes,
+                world_source: parsed_world_source,
+                magnitude_band: parsed_magnitude_band,
+                bf16_background_prefixes: exact_bf16_zero.then_some(num_background_prefixes),
                 protect_stock_pass_stems,
                 equation_trigger_cursor,
-                &out_spec_json,
-                &out_sidecar_safetensors,
-            )
+                out_spec_json: &out_spec_json,
+                out_sidecar_safetensors: &out_sidecar_safetensors,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&metadata)?);
+            Ok(())
         }
         WsmSubcommand::CustodyEval {
             wsm_repo_dir,

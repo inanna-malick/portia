@@ -1,7 +1,10 @@
+#[path = "support/stop_profile.rs"]
+mod stop_profile;
+use stop_profile::qwen3_stops;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use portia_core::{QwenStopReason, TokenId};
+use portia_core::{GenerationStopReason, TokenId};
 use portia_worlds_extra::category::{
     export_calibration_fit_bank, export_dev_eval_bank, extract_selected_option_label,
     generate_discourse_twin_pair, generate_discourse_world, generate_reduction_twin_pair,
@@ -21,14 +24,6 @@ use portia_worlds_extra::category::{
     QWEN3_IM_START_TOKEN_ID,
 };
 
-fn qwen3_stops() -> portia_worlds_extra::category::ChatMlStopTokens {
-    portia_worlds_extra::category::ChatMlStopTokens {
-        endoftext: vec![QWEN3_ENDOFTEXT_TOKEN_ID],
-        im_start: vec![QWEN3_IM_START_TOKEN_ID],
-        im_end: vec![QWEN3_IM_END_TOKEN_ID],
-        ..Default::default()
-    }
-}
 
 #[test]
 fn three_way_partition_lexicons_are_pairwise_disjoint_and_disjoint_from_examples() {
@@ -356,7 +351,7 @@ fn mc_option_extraction_word_boundaries_and_final_commitment_regressions() {
     let obs_dorian = ModelObservation {
         response_text: "Answer: dorian".to_owned(),
         emitted_token_ids: vec![QWEN3_IM_END_TOKEN_ID],
-        stop_reason: qwen3_stops().classify(QWEN3_IM_END_TOKEN_ID.into()),
+        stop_reason: ObservedStopReason::classify(qwen3_stops(), QWEN3_IM_END_TOKEN_ID.into()),
         observed_tool_calls: 0,
     };
     let v_dorian = grader.grade_discourse(
@@ -416,41 +411,19 @@ fn worker_stop_reports_preserve_the_observed_token_or_the_requested_budget() {
 
     let budget = GenerationTokenBudget(512);
     let cases = [
-        (
-            QwenStopReason::ImEnd151645, None,
-            json!({"kind": "message_end_token", "token_id": 151645}),
-        ),
-        (
-            QwenStopReason::EndOfText151643, None,
-            json!({"kind": "end_of_text_token", "token_id": 151643}),
-        ),
-        (
-            QwenStopReason::ImStart151644, None,
-            json!({"kind": "next_role_turn_leak", "token_id": 151644}),
-        ),
-        (
-            QwenStopReason::OtherStopToken, Some(TokenId(42)),
-            json!({"kind": "other_stop_token", "token_id": 42}),
-        ),
-        (
-            QwenStopReason::OtherStopToken, Some(TokenId(QWEN3_IM_START_TOKEN_ID)),
-            json!({"kind": "next_role_turn_leak", "token_id": 151644}),
-        ),
-        (
-            QwenStopReason::OtherStopToken, None,
-            json!({"kind": "text_only_unspecified"}),
-        ),
-        (
-            QwenStopReason::LengthCapCensored, None,
-            json!({"kind": "max_tokens_cap", "cap": 512}),
-        ),
-        (
-            QwenStopReason::LengthCapCensored, Some(TokenId(42)),
-            json!({"kind": "max_tokens_cap", "cap": 512}),
-        ),
+        (GenerationStopReason::StopToken { token_id: QWEN3_IM_END_TOKEN_ID },
+            json!({"kind": "message_end_token", "token_id": QWEN3_IM_END_TOKEN_ID})),
+        (GenerationStopReason::StopToken { token_id: QWEN3_ENDOFTEXT_TOKEN_ID },
+            json!({"kind": "end_of_text_token", "token_id": QWEN3_ENDOFTEXT_TOKEN_ID})),
+        (GenerationStopReason::StopToken { token_id: QWEN3_IM_START_TOKEN_ID },
+            json!({"kind": "next_role_turn_leak", "token_id": QWEN3_IM_START_TOKEN_ID})),
+        (GenerationStopReason::StopToken { token_id: 42 },
+            json!({"kind": "other_stop_token", "token_id": 42})),
+        (GenerationStopReason::StopDelimiter, json!({"kind": "stop_delimiter"})),
+        (GenerationStopReason::LengthCapCensored, json!({"kind": "max_tokens_cap", "cap": 512})),
     ];
-    for (reason, raw_token, wire) in cases {
-        let stop = qwen3_stops().worker_stop(reason, raw_token, budget);
+    for (reason, wire) in cases {
+        let stop = ObservedStopReason::from_generation(qwen3_stops(), reason, budget);
         assert_eq!(serde_json::to_value(stop).unwrap(), wire);
         assert_eq!(serde_json::from_value::<ObservedStopReason>(wire).unwrap(), stop);
     }
@@ -462,19 +435,19 @@ fn stop_token_151644_leak_text_only_and_paragraph_normalization_regressions() {
 
     // 1. `from_qwen_stop_token` canonical mappings.
     assert_eq!(
-        qwen3_stops().classify(QWEN3_IM_END_TOKEN_ID.into()),
+        ObservedStopReason::classify(qwen3_stops(), QWEN3_IM_END_TOKEN_ID.into()),
         ObservedStopReason::MessageEndToken {
             token_id: QWEN3_IM_END_TOKEN_ID.into()
         }
     );
     assert_eq!(
-        qwen3_stops().classify(QWEN3_ENDOFTEXT_TOKEN_ID.into()),
+        ObservedStopReason::classify(qwen3_stops(), QWEN3_ENDOFTEXT_TOKEN_ID.into()),
         ObservedStopReason::EndOfTextToken {
             token_id: QWEN3_ENDOFTEXT_TOKEN_ID.into()
         }
     );
     assert_eq!(
-        qwen3_stops().classify(QWEN3_IM_START_TOKEN_ID.into()),
+        ObservedStopReason::classify(qwen3_stops(), QWEN3_IM_START_TOKEN_ID.into()),
         ObservedStopReason::NextRoleTurnLeak {
             token_id: QWEN3_IM_START_TOKEN_ID.into()
         }
@@ -498,9 +471,8 @@ fn stop_token_151644_leak_text_only_and_paragraph_normalization_regressions() {
     // MUST be rejected as `NextTurnRoleHallucination`!
     let mut stop_151644_obs = base_obs.clone();
     stop_151644_obs.emitted_token_ids.clear();
-    stop_151644_obs.stop_reason = qwen3_stops().worker_stop(
-        QwenStopReason::OtherStopToken,
-        Some(QWEN3_IM_START_TOKEN_ID.into()),
+    stop_151644_obs.stop_reason = ObservedStopReason::from_generation(qwen3_stops(),
+        GenerationStopReason::StopToken { token_id: QWEN3_IM_START_TOKEN_ID },
         GenerationTokenBudget(512),
     );
     let v_leak = grader.grade_discourse(
@@ -540,15 +512,7 @@ fn stop_token_151644_leak_text_only_and_paragraph_normalization_regressions() {
 
 #[test]
 fn qwen35_grades_ordinary_qwen3_ids_and_only_its_own_role_boundaries() {
-    use portia_worlds_extra::category::ChatMlStopTokens;
-    let stops = ChatMlStopTokens {
-        endoftext: vec![248_044],
-        im_start: vec![248_045],
-        im_end: vec![248_046],
-        tool_call_open: Some(248_058),
-        tool_call_close: Some(248_059),
-        ..Default::default()
-    };
+    let stops = &stop_profile::qwen_stops(248_044);
     let pair = generate_discourse_twin_pair(
         LatentRootId::new(
             CategoryPartition::CalibrationFit,
@@ -579,11 +543,10 @@ fn qwen35_grades_ordinary_qwen3_ids_and_only_its_own_role_boundaries() {
             TerminationVerdict::NextTurnRoleHallucination,
         ),
     ] {
-        let obs = stops.observe(
+        let obs = ModelObservation::from_generation(stops,
             reference.response_text.clone(),
             emitted,
-            QwenStopReason::OtherStopToken,
-            Some(raw),
+            GenerationStopReason::StopToken { token_id: raw },
             GenerationTokenBudget(24),
         );
         let verdict = StandardCategoryGrader.grade_discourse(
@@ -595,9 +558,8 @@ fn qwen35_grades_ordinary_qwen3_ids_and_only_its_own_role_boundaries() {
         assert!(!obs.emitted_any_tool_call());
     }
     assert!(matches!(
-        stops.worker_stop(
-            QwenStopReason::ImStart151644,
-            None,
+        ObservedStopReason::from_generation(stops,
+            GenerationStopReason::StopToken { token_id: QWEN3_IM_START_TOKEN_ID },
             GenerationTokenBudget(10)
         ),
         ObservedStopReason::OtherStopToken {

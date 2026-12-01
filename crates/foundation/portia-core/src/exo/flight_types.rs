@@ -104,14 +104,33 @@ impl CartridgeRequestSpec {
         }
     }
 
+    /// Render one external CLI argument. Prefix literal sentinel filenames to keep them files.
     #[must_use]
-    pub fn as_sentinel_or_path(&self) -> Option<&Path> {
+    pub fn cli_arg(&self) -> Option<std::ffi::OsString> {
         match self {
             Self::AutoDefaultForModel => None,
-            Self::UnpatchedBase => Some(Path::new("none")),
-            Self::ExplicitFile(p) => Some(p.as_path()),
+            Self::UnpatchedBase => Some("none".into()),
+            Self::ExplicitFile(path) if path.to_str().is_some_and(Self::is_unpatched_sentinel) => {
+                Some(Path::new(".").join(path).into_os_string())
+            }
+            Self::ExplicitFile(path) => Some(path.as_os_str().to_owned()),
         }
     }
+
+    /// Read historic path/null selections in persisted flight and gym configurations.
+    pub fn deserialize_persisted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Tagged(CartridgeRequestSpec),
+            Legacy(Option<PathBuf>),
+        }
+        Ok(match Stored::deserialize(d)? {
+            Stored::Tagged(request) => request,
+            Stored::Legacy(path) => Self::from_optional_cli_path(path.as_deref()),
+        })
+    }
+
 }
 
 /// Total, single-axis worker transport specification parsed once from `(--worker-url, --worker-cmd)`,

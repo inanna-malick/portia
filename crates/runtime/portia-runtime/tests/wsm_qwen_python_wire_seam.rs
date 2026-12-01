@@ -14,7 +14,7 @@ use portia_core::relay::protocol::{
     partition_qwen_sibling_tokens, DeflatedSiblingsWireRequest, GenerateRawTokensRequest,
     InspectBf16ForwardRequest, LayerHookPoint, PreDivergenceCursorSource,
     QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec, QwenSiblingTurnSpec,
-    QwenStopReason, SiblingDivergenceVerdict, SiblingPairVerdictKind, WhitenerArtifactRef,
+    GenerationStopReason, SiblingDivergenceVerdict, SiblingPairVerdictKind, WhitenerArtifactRef,
 };
 use portia_core::{CartridgeBank, KvPrefillDisposition, PenOwner};
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
@@ -600,7 +600,7 @@ impl SharedQwen3WorkerEnv {
         };
         StdioQwenWorkerClient::spawn_default_with_options(
             model_str,
-            Some(Path::new("none")),
+            &portia_core::CartridgeRequestSpec::UnpatchedBase,
             &opts,
         )
         .unwrap_or_else(|err| {
@@ -636,7 +636,7 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
     // R2-19 negative guard: claiming a 2-layer synthetic checkpoint is `Qwen/Qwen3-0.6B-Base` (28 layers) MUST fail closed!
     let Err(spoof_err) = StdioQwenWorkerClient::spawn_default_with_options(
         env.checkpoint_dir.to_str().expect("utf-8"),
-        Some(Path::new("none")),
+        &portia_core::CartridgeRequestSpec::UnpatchedBase,
         &WorkerLaunchOptions {
             model_family: Some("Qwen/Qwen3-0.6B-Base".to_string()),
             allow_cartridge_model_mismatch: false,
@@ -800,17 +800,11 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
         QWEN3_IM_END,
         "prompt [50] emits 151645 first, proving empty stop_token_ids did not censor 151645"
     );
-    assert_eq!(empty_stops_reply.stop_reason, QwenStopReason::LengthCapCensored);
-    assert_eq!(empty_stops_reply.raw_stop_token_id, None);
+    assert_eq!(empty_stops_reply.stop_reason, GenerationStopReason::LengthCapCensored);
     assert_eq!(empty_stops_reply.seq_len_after, 4);
 
-    // 2b. Explicit `stop_token_ids` `[151645, 151643, 151644]` disambiguates all 3 Qwen3 stop tokens.
     let explicit_stops = vec![QWEN3_IM_END, QWEN3_EOS_ENDOFTEXT, QWEN3_IM_START];
-    for (prompt_tok, expected_reason, expected_stop_id) in [
-        (50_u32, QwenStopReason::ImEnd151645, QWEN3_IM_END),
-        (51_u32, QwenStopReason::EndOfText151643, QWEN3_EOS_ENDOFTEXT),
-        (52_u32, QwenStopReason::ImStart151644, QWEN3_IM_START),
-    ] {
+    for (prompt_tok, expected_stop_id) in (50u32..).zip(explicit_stops.iter().copied()) {
         let rep = worker
             .generate_raw_tokens(GenerateRawTokensRequest {
                 phase: None,
@@ -833,8 +827,7 @@ fn test_2_live_generate_raw_tokens_and_inspect_bf16_forward_roundtrip() {
             rep.emitted_token_ids.is_empty(),
             "immediate stop token {expected_stop_id} must not leak into emitted_token_ids"
         );
-        assert_eq!(rep.stop_reason, expected_reason);
-        assert_eq!(rep.raw_stop_token_id, Some(expected_stop_id));
+        assert_eq!(rep.stop_reason, GenerationStopReason::StopToken { token_id: expected_stop_id });
     }
 
     // 2c. Incremental `prefix_slot_id` + `append_token_ids` (`seed = 0`) matches full-prompt KV exactly.

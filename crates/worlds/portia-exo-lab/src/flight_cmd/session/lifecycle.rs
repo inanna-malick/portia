@@ -18,7 +18,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         target: FlightTargetSpec,
         goal_markdown: &str,
         model: impl Into<String>,
-        cartridge: Option<PathBuf>,
+        cartridge: CartridgeRequestSpec,
         skeleton_path: Option<PathBuf>,
         effort: TmlReasoningEffort,
         seed: Option<u64>,
@@ -58,7 +58,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         target: FlightTargetSpec,
         goal_markdown: &str,
         model: impl Into<String>,
-        cartridge: Option<PathBuf>,
+        cartridge: CartridgeRequestSpec,
         skeleton_path: Option<PathBuf>,
         effort: TmlReasoningEffort,
         seed: Option<u64>,
@@ -76,29 +76,11 @@ impl<P: GuestExecPort> FlightSession<P> {
             ))
         })?;
 
-        let cart_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
-        if explicit_arm == Some(D1ExperimentArm::Stock)
-            && matches!(cart_spec, CartridgeRequestSpec::ExplicitFile(_))
-        {
-            return Err(GymError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "conflicting flight arm: `--arm stock` cannot mount an explicit file cartridge (B9)",
-            )));
-        }
-        let eff_cartridge = match (explicit_arm, &cart_spec) {
-            (Some(D1ExperimentArm::Stock), CartridgeRequestSpec::AutoDefaultForModel) => {
-                Some(PathBuf::from("none"))
-            }
-            _ => cartridge,
-        };
-        let resolved_arm = explicit_arm.unwrap_or(
-            match CartridgeRequestSpec::from_optional_cli_path(eff_cartridge.as_deref()) {
-                CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
-                    D1ExperimentArm::Stock
-                }
-                CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
-            },
-        );
+        let cartridge = FlightSessionState::start_cartridge(explicit_arm, cartridge)?;
+        let resolved_arm = explicit_arm.unwrap_or(match &cartridge {
+            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => D1ExperimentArm::Stock,
+            CartridgeRequestSpec::ExplicitFile(_) => D1ExperimentArm::Patch,
+        });
 
         let run_dir_buf = run_dir.into();
         std::fs::create_dir_all(&run_dir_buf)?;
@@ -168,7 +150,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             last_pause_reason: None,
             model: model_str,
             arm: resolved_arm,
-            cartridge: eff_cartridge,
+            cartridge,
             skeleton_path,
             worker_url: None,
             worker_cmd: None,

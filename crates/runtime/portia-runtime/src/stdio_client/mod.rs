@@ -21,13 +21,13 @@ pub use launch::{
     resolve_and_inspect_worker_cartridge, resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
     resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
-    spawn_configured_worker, spawn_configured_worker_any, spawn_configured_worker_with_resolved,
+    spawn_configured_worker, spawn_configured_worker_with_resolved,
     ResolvedWorkerCartridge,
 };
 pub use mount_state::{
-    is_unpatched_base_cartridge_sentinel, is_unpatched_base_or_stock_sentinel,
+    is_unpatched_base_cartridge_sentinel,
     resolve_cartridge_request_spec_with_env, resolve_effective_cartridge_request_spec,
-    validate_explicit_cartridge_path, MountedCartridgeState, RuntimeProvenance,
+    validate_cartridge_request, MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{
     SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
@@ -123,17 +123,16 @@ impl StdioQwenWorkerClient {
         self.child.id()
     }
 
-    /// Hot-reload or unmount (`None` / `"none"`) a `WireCartridgeManifestJson` in place on the
+    /// Hot-reload or unmount (`None`) a `WireCartridgeManifestJson` in place on the
     /// live child worker without respawning Python or reallocating base-model GPU weights.
     pub fn reload_cartridge_in_place(
         &mut self,
         cartridge_path: Option<&Path>,
         expected_sha256: Option<&str>,
     ) -> Result<ReloadCartridgeReply> {
-        let normalized_path = cartridge_path.filter(|p| !is_unpatched_base_or_stock_sentinel(p));
         let req = WorkerRequest::ReloadCartridge {
             request: ReloadCartridgeRequest {
-                cartridge_path: normalized_path.map(Path::to_path_buf),
+                cartridge_path: cartridge_path.map(Path::to_path_buf),
                 expected_sha256: expected_sha256.map(str::to_owned),
             },
         };

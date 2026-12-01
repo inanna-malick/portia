@@ -112,11 +112,7 @@ def _prepare_siblings(engine: Any, req: dict[str, Any]) -> _SiblingPlan:
     else:
         seed_base = 20261126
 
-    stop_ids = _pkg._resolve_stop_ids(
-        engine,
-        q_turn.get("stop_token_ids"),
-        translate_default_qwen3_on_qwen35=True,
-    )
+    stop_ids = _pkg._resolve_stop_ids(engine, q_turn.get("stop_token_ids"))
     stop_set = frozenset(stop_ids)
     turn_bank = q_turn.get("bank", "Base")
     prefill_bank = q_turn.get("prefill_bank", turn_bank)

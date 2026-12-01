@@ -100,7 +100,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     );
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
     worker
-        .load_manifest_from_cartridge_path(manifest_file.path())
+        .load_manifest_from_cartridge_path(Some(manifest_file.path()))
         .unwrap();
 
     let turn0 = worker
@@ -150,7 +150,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     );
 
     worker
-        .load_manifest_from_cartridge_path( std::path::Path::new("none"))
+        .load_manifest_from_cartridge_path(None)
         .unwrap();
     assert_eq!(
         worker.bank_resolution_policy(),

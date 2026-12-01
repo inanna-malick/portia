@@ -121,7 +121,8 @@ def _parse_verdict_and_failure(
         if ab:
             ak = ab.get("abort_kind")
             abort_kind = ak.get("kind") if isinstance(ak, dict) else (str(ak) if ak else None)
-            in_flight = ab.get("in_flight_mode")
+            raw_if = ab.get("in_flight_mode")
+            in_flight = str(raw_if).strip().capitalize() if raw_if else None
 
     return tier, passed, perfect, clearance, (f_class or "unknown_failure"), f_detail, abort_kind, in_flight
 

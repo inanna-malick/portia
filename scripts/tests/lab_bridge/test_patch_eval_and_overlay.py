@@ -401,13 +401,31 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
             self.assertTrue(summary["ok"])
             self.assertIn("exomonad", summary["arms"])
 
+    def test_checkpoint_plain_ceiling_and_explicit_grammar_eos(self) -> None:
+        from types import SimpleNamespace
+        from worker_common.grammar import PlainVocabCodec, SYNTHETIC_LLG_EOS_TOKEN, _strip_reserved_special_tokens_json
+
+        tokenizer = SimpleNamespace(all_special_ids=[3], get_added_tokens_decoder=lambda: {2: SimpleNamespace(special=True)})
+        codec = PlainVocabCodec(tokenizer, natural_vocab_limit=200_002)
+        self.assertEqual(codec.validate_plain_ids([200_001]), [200_001])
+        for reserved in (2, 3, 200_002):
+            with self.assertRaises(ValueError):
+                codec.validate_plain_ids([reserved])
+
+        backend = {"model": {"vocab": {"ordinary": 0, "<|endoftext|>": 1, "stop": 2}}}
+        sanitized = json.loads(_strip_reserved_special_tokens_json(
+            json.dumps(backend), natural_vocab_limit=3, keep_eos_token_id=2
+        ))
+        self.assertEqual(sanitized["model"]["vocab"]["<|endoftext|>"], 1)
+        self.assertEqual(sanitized["model"]["vocab"][SYNTHETIC_LLG_EOS_TOKEN], 2)
+
     def test_chunked_prefill_grouped_mm_bmm_cap_zero_and_ll_tokenizer_fallbacks(self) -> None:
         from unittest import mock
         from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
         from worker_common.grammar import (
             INKLING_NATURAL_VOCAB_LIMIT,
             SYNTHETIC_LLG_EOS_TOKEN,
-            TOK_ENDOFTEXT_DEFAULT,
+            INKLING_ENDOFTEXT_ID,
             _strip_reserved_special_tokens_json,
             build_ll_tokenizer,
         )
@@ -511,7 +529,7 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
         #    and `added_tokens` even when `len(model.vocab) == 200_058`, across all fallback branches:
         vocab_small = {chr(97 + i): i for i in range(8)}
         vocab_small["<|unused_199998|>"] = INKLING_NATURAL_VOCAB_LIMIT
-        vocab_small["<|endoftext|>"] = TOK_ENDOFTEXT_DEFAULT
+        vocab_small["<|endoftext|>"] = INKLING_ENDOFTEXT_ID
         vocab_small["<|unused_200050|>"] = 200_050
         tk = Tokenizer(models.BPE(vocab=vocab_small, merges=[]))
         tk.pre_tokenizer = pre_tokenizers.ByteLevel()
@@ -524,13 +542,15 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
             ]
         )
         raw_tok_json = tk.to_str()
-        stripped_obj = json.loads(_strip_reserved_special_tokens_json(raw_tok_json))
+        stripped_obj = json.loads(_strip_reserved_special_tokens_json(
+            raw_tok_json, natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT, keep_eos_token_id=INKLING_ENDOFTEXT_ID
+        ))
         self.assertNotIn("<|unused_199998|>", stripped_obj["model"]["vocab"])
         self.assertNotIn("<|unused_200050|>", stripped_obj["model"]["vocab"])
         self.assertNotIn("<|endoftext|>", stripped_obj["model"]["vocab"])
-        self.assertEqual(stripped_obj["model"]["vocab"][SYNTHETIC_LLG_EOS_TOKEN], TOK_ENDOFTEXT_DEFAULT)
+        self.assertEqual(stripped_obj["model"]["vocab"][SYNTHETIC_LLG_EOS_TOKEN], INKLING_ENDOFTEXT_ID)
         kept_added_ids = {int(e["id"]) for e in stripped_obj["added_tokens"]}
-        self.assertEqual(kept_added_ids, {TOK_ENDOFTEXT_DEFAULT})
+        self.assertEqual(kept_added_ids, {INKLING_ENDOFTEXT_ID})
 
         # Fallback branch check: custom Python tokenizer without `.to_str()` or `.save_pretrained()`
         class _SlowMockTokenizer:

@@ -8,7 +8,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -89,28 +89,23 @@ class DiscoveryArm(StrEnum):
     SHAM_DEFLATE = "sham_deflate"
 
 
-class QwenStopReason(StrEnum):
-    """Exact Qwen3 / Qwen3.5 decode termination classification (`151645`, `151643`, `151644`, other stop, length cap)."""
-
-    IM_END_151645 = "im_end_151645"
-    ENDOFTEXT_151643 = "endoftext_151643"
-    IM_START_151644 = "im_start_151644"
-    OTHER_STOP_TOKEN = "other_stop_token"
-    LENGTH_CAP_CENSORED = "length_cap_censored"
+class _StopToken(TypedDict):
+    kind: Literal["stop_token"]
+    token_id: int
 
 
-def classify_qwen_stop_token(stop_tid: int | None) -> str:
-    """Classify an emitted stop token ID (or `None` when capped at `max_new_tokens`) into `QwenStopReason`."""
-    if stop_tid is None:
-        return QwenStopReason.LENGTH_CAP_CENSORED.value
-    tid = int(stop_tid)
-    if tid == 151645:
-        return QwenStopReason.IM_END_151645.value
-    if tid == 151643:
-        return QwenStopReason.ENDOFTEXT_151643.value
-    if tid == 151644:
-        return QwenStopReason.IM_START_151644.value
-    return QwenStopReason.OTHER_STOP_TOKEN.value
+class _NonTokenStop(TypedDict):
+    kind: Literal["stop_delimiter", "length_cap_censored"]
+
+
+GenerationStopReason = _StopToken | _NonTokenStop
+
+
+def token_or_length_stop(token_id: int | None) -> GenerationStopReason:
+    """Record the sampled terminal ID, or that the token budget ran out."""
+    if token_id is None:
+        return {"kind": "length_cap_censored"}
+    return {"kind": "stop_token", "token_id": token_id}
 
 
 _SIMPLE_BANKS: dict[str, str] = {BASE_BANK: BASE_BANK, ORIENT_TRUNK_BANK: ORIENT_TRUNK_BANK}
@@ -176,14 +171,17 @@ def cartridge_family(raw: dict[str, Any]) -> str | None:
 def _load_explicit_cartridge_file(cartridge_arg: str | None) -> Path | None:
     """Resolve explicit `--cartridge-json` or `$PORTIA_CARTRIDGE_JSON` file path."""
     raw = cartridge_arg if cartridge_arg is not None else os.environ.get("PORTIA_CARTRIDGE_JSON")
-    if raw is None or not raw.strip() or raw.strip().lower() == "none":
+    if raw is None or not raw.strip() or raw.strip().lower() in ("none", "stock"):
         return None
-    cand = Path(raw.strip())
+    return resolve_cartridge_file(Path(raw.strip()))
+
+
+def resolve_cartridge_file(cand: Path) -> Path:
     if not cand.is_absolute() and not cand.is_file() and (rc := _REPO_ROOT / cand).is_file():
         return rc
     if cand.is_file():
         return cand
-    raise FileNotFoundError(f"Cartridge JSON file not found: {raw!r}")
+    raise FileNotFoundError(f"Cartridge JSON file not found: {str(cand)!r}")
 
 
 def validate_mlp_slot_ownership(banks, permanent):

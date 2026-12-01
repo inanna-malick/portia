@@ -505,7 +505,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             let mut raw_think = match worker.generate_raw_tokens(raw_req) {
                 Ok(reply) => {
                     crate::SessionRunError::check_raw_thinking_budget(&reply, 0, max_plan_tokens, POST_THINK_TURN_OPEN_PREFILL)?;
-                    let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids)?;
+                    let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids, reply.stop_reason)?;
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
                     *model_emission = Some(CalibrationThoughtEmission {
                         span_tokens: Some([emission_start, span0_tids.len()]),
@@ -516,7 +516,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         return Ok(body.to_owned());
                     }
                     if let Some(stop_tid) = reply
-                        .raw_stop_token_id
+                        .stop_reason.token_id()
                         .filter(|id| *id == thinking_tokens.think_close)
                     {
                         let _ = worker.consume_token(

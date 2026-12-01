@@ -14,7 +14,8 @@ use crate::category::discourse::DiscourseWorldSpec;
 use crate::category::morphism::TwinPair;
 use crate::category::reduction::{Certificate, OpenScorePolicy, ReductionWorldSpec};
 use crate::category::world::{CategoryWorldSpec, OptionLabel};
-use portia_core::{QwenStopReason, TokenId};
+use portia_arch::model_identity::ResolvedStopProfile;
+use portia_core::{GenerationStopReason, TokenId};
 use serde::{Deserialize, Serialize};
 
 pub use portia_core::bpe::{
@@ -48,104 +49,59 @@ pub enum ObservedStopReason {
     NextRoleTurnText,
     MaxTokensCap { cap: GenerationTokenBudget },
     OtherStopToken { token_id: TokenId },
+    StopDelimiter,
     TextOnlyUnspecified,
 }
 
-/// Semantic boundaries of one loaded tokenizer. A model can declare several EOS or
-/// role tokens (for example Phi has separate user, assistant and system openers).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChatMlStopTokens {
-    pub endoftext: Vec<u32>,
-    pub im_start: Vec<u32>,
-    pub im_end: Vec<u32>,
-    pub text_role_markers: Vec<String>,
-    pub tool_call_open: Option<u32>,
-    pub tool_call_close: Option<u32>,
+impl ObservedStopReason {
+    pub fn classify(profile: &ResolvedStopProfile, token_id: TokenId) -> Self {
+        let id = token_id.get();
+        if profile.role_token_ids().any(|role| role == id) {
+            Self::NextRoleTurnLeak { token_id }
+        } else if profile.is_message_end(id) {
+            Self::MessageEndToken { token_id }
+        } else if profile.is_end_of_text(id) {
+            Self::EndOfTextToken { token_id }
+        } else {
+            Self::OtherStopToken { token_id }
+        }
+    }
+
+    pub fn from_generation(profile: &ResolvedStopProfile, reason: GenerationStopReason, cap: GenerationTokenBudget) -> Self {
+        match reason {
+            GenerationStopReason::StopToken { token_id } => Self::classify(profile, token_id.into()),
+            GenerationStopReason::StopDelimiter => Self::StopDelimiter,
+            GenerationStopReason::LengthCapCensored => Self::MaxTokensCap { cap },
+        }
+    }
 }
 
-impl ChatMlStopTokens {
-    #[must_use]
-    pub fn stop_ids(&self, include_turn_open: bool) -> Vec<u32> {
-        let mut ids = Vec::new();
-        for &id in self
-            .endoftext
-            .iter()
-            .chain(&self.im_end)
-            .chain(self.im_start.iter().filter(|_| include_turn_open))
-        {
-            if !ids.contains(&id) && (include_turn_open || !self.im_start.contains(&id)) {
-                ids.push(id);
-            }
-        }
-        ids
-    }
-
-    #[must_use]
-    pub fn classify(&self, token_id: TokenId) -> ObservedStopReason {
-        let id = token_id.get();
-        if self.im_start.contains(&id) {
-            ObservedStopReason::NextRoleTurnLeak { token_id }
-        } else if self.im_end.contains(&id) {
-            ObservedStopReason::MessageEndToken { token_id }
-        } else if self.endoftext.contains(&id) {
-            ObservedStopReason::EndOfTextToken { token_id }
-        } else {
-            ObservedStopReason::OtherStopToken { token_id }
-        }
-    }
-
-    #[must_use]
-    pub fn worker_stop(
-        &self,
-        reason: QwenStopReason,
-        raw_id: Option<TokenId>,
-        cap: GenerationTokenBudget,
-    ) -> ObservedStopReason {
-        // These legacy wire variants attest a particular *number*. Its meaning
-        // still comes from the loaded tokenizer, including when the worker strips it.
-        let legacy = match reason {
-            QwenStopReason::ImEnd151645 => Some(QWEN3_IM_END_TOKEN_ID),
-            QwenStopReason::EndOfText151643 => Some(QWEN3_ENDOFTEXT_TOKEN_ID),
-            QwenStopReason::ImStart151644 => Some(QWEN3_IM_START_TOKEN_ID),
-            QwenStopReason::OtherStopToken => None,
-            QwenStopReason::LengthCapCensored => return ObservedStopReason::MaxTokensCap { cap },
-        };
-        raw_id
-            .or_else(|| legacy.map(TokenId::new))
-            .map_or(ObservedStopReason::TextOnlyUnspecified, |id| {
-                self.classify(id)
-            })
-    }
-
+impl ModelObservation {
     /// Normalize tokenizer-specific evidence before storing or grading the
     /// continuation. The worker may omit the terminal ID from its emitted span.
     #[must_use]
-    pub fn observe(
-        &self,
+    pub fn from_generation(
+        profile: &ResolvedStopProfile,
         response_text: String,
         emitted_token_ids: Vec<u32>,
-        reason: QwenStopReason,
-        raw_id: Option<u32>,
+        reason: GenerationStopReason,
         cap: GenerationTokenBudget,
     ) -> ModelObservation {
         let stop_reason = if let Some(&id) = emitted_token_ids
             .iter()
-            .find(|id| self.im_start.contains(id))
+            .find(|&&id| profile.role_token_ids().any(|role_id| role_id == id))
         {
             ObservedStopReason::NextRoleTurnLeak {
                 token_id: id.into(),
             }
-        } else if self
-            .text_role_markers
-            .iter()
-            .any(|marker| response_text.contains(marker))
+        } else if profile.role_markers().any(|marker| response_text.contains(marker))
         {
             ObservedStopReason::NextRoleTurnText
         } else {
-            self.worker_stop(reason, raw_id.map(TokenId::new), cap)
+            ObservedStopReason::from_generation(profile, reason, cap)
         };
         // Some workers strip the stop ID and some include it in the span.
-        let stripped = raw_id.filter(|id| emitted_token_ids.last() != Some(id));
+        let stripped = reason.token_id().filter(|id| emitted_token_ids.last() != Some(id));
         let count = |marker: Option<u32>| {
             marker.map_or(0, |marker| {
                 emitted_token_ids.iter().filter(|&&id| id == marker).count()
@@ -153,7 +109,7 @@ impl ChatMlStopTokens {
             })
         };
         let observed_tool_calls =
-            u16::try_from(count(self.tool_call_open).max(count(self.tool_call_close)))
+            u16::try_from(count(profile.tool_call_open()).max(count(profile.tool_call_close())))
                 .unwrap_or(u16::MAX);
         ModelObservation {
             response_text,

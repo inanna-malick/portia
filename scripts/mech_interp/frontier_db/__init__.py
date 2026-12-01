@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -158,15 +159,30 @@ def index_eval_report_into_db(
     inventory = report.get("bank_inventory", {})
     bank = None
     if not bank_json_path and default_bank_dir:
-        # Unbound historical captures predate the operational standard. Match their actual trees.
-        basename = "eval_standard_216n.json" if report.get("bank_content_sha256") else "eval_three_act_220n.json"
-        candidate = Path(default_bank_dir) / basename
-        if candidate.is_file():
-            default_bank = json.loads(candidate.read_text(encoding="utf-8"))
+        bank_dir = Path(default_bank_dir)
+        want_sha = report.get("bank_content_sha256")
+        if want_sha and bank_dir.is_dir():
+            for cand_path in sorted(bank_dir.glob("*.json")):
+                try:
+                    cand_bank = json.loads(cand_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if (
+                    isinstance(cand_bank, dict)
+                    and isinstance(cand_bank.get("trees"), list)
+                    and cand_bank.get("bank_content_sha256") == want_sha
+                    and report.get("channel", "human_colleague") == cand_bank.get("channel", "human_colleague")
+                    and all(e["tree_id"] in {t["tree_id"] for t in cand_bank["trees"]} for e in report.get("episodes", []))
+                ):
+                    bank = cand_bank
+                    break
+        elif (bank_dir / "eval_three_act_220n.json").is_file():
+            default_bank = json.loads((bank_dir / "eval_three_act_220n.json").read_text(encoding="utf-8"))
             tree_ids = {t["tree_id"] for t in default_bank["trees"]}
-            if (report.get("bank_content_sha256") == default_bank.get("bank_content_sha256")
-                    and report.get("channel", "human_colleague") == default_bank.get("channel", "human_colleague")
-                    and all(e["tree_id"] in tree_ids for e in report["episodes"])):
+            if (
+                report.get("channel", "human_colleague") == default_bank.get("channel", "human_colleague")
+                and all(e["tree_id"] in tree_ids for e in report["episodes"])
+            ):
                 bank = default_bank
 
     if bank_json_path:
@@ -341,9 +357,17 @@ def index_eval_report_into_db(
                                 probed_set.add(sp[9:].strip().strip('"').lower())
                         elif canon_m == "Read":
                             r_cnt_t += 1
-                            if '"row_count":0' in obs_txt or '"row_count": 0' in obs_txt:
+                            if (
+                                '"row_count":0' in obs_txt
+                                or '"row_count": 0' in obs_txt
+                                or "\n-- (0 rows)" in obs_txt
+                                or "\n-- (showing 0 " in obs_txt
+                            ):
                                 z_reads += 1
-                            elif '"row_count":' in obs_txt:
+                            elif (
+                                '"row_count":' in obs_txt
+                                or re.search(r"\n-- \((?:showing )?[1-9][0-9]* rows?", obs_txt) is not None
+                            ):
                                 ne_reads += 1
                             for wt in world_tbls:
                                 if wt not in probed_set and wt in plan_l:
@@ -353,7 +377,15 @@ def index_eval_report_into_db(
                         elif canon_m == "Write":
                             w_cnt += 1
                             res_w = str(act.get("resolution", ""))
-                            if "reject" in res_w or "roll" in res_w or '"status":"ERROR"' in obs_txt:
+                            if (
+                                "reject" in res_w
+                                or "roll" in res_w
+                                or '"status":"ERROR"' in obs_txt
+                                or "\nERROR:" in obs_txt
+                                or "REJECTED_BY_OPERATOR" in obs_txt
+                                or "REJECTED_WITH_FEEDBACK" in obs_txt
+                                or "ZERO_ROWS_AFFECTED" in obs_txt
+                            ):
                                 rb_w += 1
                         elif canon_m == "Ask":
                             a_cnt += 1

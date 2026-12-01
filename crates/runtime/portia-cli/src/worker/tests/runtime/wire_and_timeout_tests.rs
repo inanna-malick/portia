@@ -138,7 +138,7 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
 #[test]
 fn explicit_cartridge_validation_and_stdio_worker_rpc_timeout_fail_cleanly() {
     let missing = Path::new("/tmp/portia_nonexistent_cartridge_999999.json");
-    let err = StdioQwenWorkerClient::spawn_default("Qwen/Qwen3.5-0.8B-Base", Some(missing))
+    let err = StdioQwenWorkerClient::spawn_default("Qwen/Qwen3.5-0.8B-Base", &portia_core::CartridgeRequestSpec::ExplicitFile(missing.into()))
         .err()
         .expect("missing explicit cartridge must fail before spawning");
     assert!(err.downcast_ref::<ModelIdentityError>().is_some());
