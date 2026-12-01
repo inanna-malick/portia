@@ -8,6 +8,7 @@ description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + 
 
 [dependencies]
 portia-sql-types.workspace = true
+lark-bpe-proptest.workspace = true
 portia-compiler-inkling.workspace = true
 portia-numerics.workspace = true
 

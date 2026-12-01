@@ -151,7 +151,7 @@ pub(in super::super) fn compile_one_category_slot_with_options(
     } else {
         if req_exact_zero {
             return Err(V2CompilerError::InvalidConfig {
-                context: "compile_category_v2_bundle",
+                context: "realize_native_category",
                 reason: format!("`{rule_id}` sets require_exact_bf16_zero=true without off-states"),
             });
         }
