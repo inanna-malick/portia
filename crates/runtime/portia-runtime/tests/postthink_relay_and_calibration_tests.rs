@@ -791,13 +791,53 @@ fn calibration_rejects_crossing_before_prefill_or_consume() {
         ] {
             let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Unsupported);
             worker.sampled_queue.push_back((RelayPhase::ThinkingBody, 301, crossing.clone()));
+            let on_policy = matches!(plan_mode, CalibrationPlanMode::OnPolicy { .. });
             let err = drive_teacher_forced_or_on_policy_capture_turn(&mut worker, 0,
                 &[CalibrationHistoryEntry::UserPrompt("Inspect".into())], common::calibration_header(Mode::Probe), plan_mode, probe_payload(), &CaptureRequest::none()).unwrap_err();
             assert!(matches!(err.downcast_ref::<CoreProtocolError>(), Some(CoreProtocolError::BoundaryViolation(_))));
+            if on_policy {
+                let Some(portia_runtime::CalibrationError::RejectedThinking { observation, .. }) = err.downcast_ref::<portia_runtime::CalibrationError>() else { panic!("missing rejected scalar sample: {err}") };
+                assert_eq!(observation.unconsumed_sample, Some((301, crossing.clone())));
+                assert!(observation.emission.token_ids.is_empty());
+                assert!(observation.emission.stop_reason.is_none());
+            }
             assert!(worker.consumes.is_empty());
             assert!(worker.prefills.iter().all(|(bank, _, text, _)| *bank != CartridgeBank::OrientTrunk && !text.contains("note")));
         }
     }
+}
+
+#[test]
+fn rejected_own_thinking_preserves_acknowledged_history_without_advancing_to_router() {
+    let reply = GenerateRawTokensReply {
+        emitted_token_ids: vec![501, 502], text: "two tokens".into(),
+        stop_reason: GenerationStopReason::LengthCapCensored, seq_len_after: 8,
+        final_mux_state: None, tensor_vm_any_active: None,
+    };
+    let mut worker = PostThinkMockWorker::new_post_think(
+        BankResolutionPolicy::UnpatchedBaseTrunk, RawMode::Reply(reply),
+    );
+    let err = drive_teacher_forced_or_on_policy_capture_turn(
+        &mut worker, 3, &[CalibrationHistoryEntry::UserPrompt("Inspect".into())],
+        common::calibration_header(Mode::Probe),
+        CalibrationPlanMode::OnPolicy {decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(1)},
+        probe_payload(), &CaptureRequest::none(),
+    ).unwrap_err();
+    let Some(portia_runtime::CalibrationError::RejectedThinking { observation, .. }) =
+        err.downcast_ref::<portia_runtime::CalibrationError>() else { panic!("missing rejected attempt: {err}") };
+    assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded{ tokens_generated:2, token_budget:1, ..})));
+    assert_eq!(observation.turn_index, 3);
+    assert!(!observation.history_spans.is_empty());
+    assert!(observation.history_spans.iter().all(|span| span.resolved_bank == CartridgeBank::Base && !span.token_ids.is_empty()));
+    assert_eq!((observation.requested_bank,observation.resolved_bank),(CartridgeBank::ThinkingStance,CartridgeBank::Base));
+    let [lo,hi]=observation.emission.span_tokens.unwrap();
+    assert!(lo > 0);
+    assert_eq!(hi,observation.thinking_token_ids.len());
+    assert_eq!(&observation.thinking_token_ids[lo..hi], &[501,502]);
+    assert_eq!(observation.emission.token_ids, [501,502]);
+    assert_eq!(observation.emission.stop_reason,Some(GenerationStopReason::LengthCapCensored));
+    assert!(worker.consumes.is_empty());
+    assert!(worker.prefills.iter().all(|(_,_,text,_)| !text.contains("[MODE:")));
 }
 
 #[test]
