@@ -190,8 +190,10 @@ impl Run<'_> {
             &directory,
             &self.stages,
             &self.layout.allocation,
-            &mut |registry| {
+            &mut |registry, histories| {
                 if let Some(precursor)=fixed_calibration {registry.accept_calibration_operands(precursor.calibration_operands());}
+                self.layout.evidence.bind_semantic_sensor_targets(&self.layout.program, &self.layout.allocation, stage, registry, histories, fixed_calibration.is_some())
+                    .map_err(|e| portia_compiler::V2CompilerError::WireIntegrity(e.to_string()))?;
                 portia_compiler::cartridge_compile::category_v2::bind_stage_calibration(
                     self.input,
                     self.category,

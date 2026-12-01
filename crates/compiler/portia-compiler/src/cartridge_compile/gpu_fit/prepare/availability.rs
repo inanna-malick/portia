@@ -10,6 +10,7 @@ impl FitEvidence {
         allocation: &RegisterAllocationPlan,
         mode: CompilationMode,
     ) -> Result<BTreeMap<usize, FitOmission>> {
+        let sensors = super::super::operations::semantic::sensors::SensorPairs::resolve(program, self, allocation)?;
         let mut unavailable = BTreeMap::new();
         let mut links = Vec::new();
         let mut measured = BTreeSet::new();
@@ -17,6 +18,9 @@ impl FitEvidence {
         let mut group_by_key = BTreeMap::new();
         for wire in &allocation.allocated_wires {
             group_by_key.insert(wire.label.as_str(), wire.coalesce_group_id);
+            if sensors.uninhabited(&wire.label, &self.physical_histories.tapes) {
+                unavailable.insert(wire.coalesce_group_id, FitOmission::MissingMeasurements);
+            }
             if self.measured_sql_readout(wire)?.is_some_and(|r| r.direction.is_none())
             {
                 unavailable.insert(wire.coalesce_group_id, FitOmission::DegenerateReadout);

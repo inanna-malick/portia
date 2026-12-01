@@ -228,6 +228,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
     }
 
+    let sensors = super::operations::semantic::sensors::SensorPairs::resolve(program, source.evidence, &allocation)?;
     let packs = source.evidence.packed()?;
     let archive_scope = source.evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
     let unavailable = if let Some(retained) = archive_scope {
@@ -657,7 +658,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         {
             let radians = angle.radians();
             let original = PipeSlotObligationSpec::for_allocated_leaf(source.obligations, wire)?;
-            let measured = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            let sensor = sensors.archived_target(wire, source.evidence, physical_rows.as_ref(), &mut supplemental)?;
+            let installed = source.evidence.measured_sql_readout(wire)?.and_then(|r| r.direction.as_deref());
+            ensure!(sensor.is_none() || installed.is_none(), "{key}: paired sensor and installed token readout both claim the receiver");
+            let measured = sensor.as_deref().or(installed);
             ensure!(target_dir.is_empty() || measured.is_none_or(|direction| direction == target_dir), "{key}: declared target differs from measured SQL readout");
             let target = measured.unwrap_or(target_dir)
                 .iter()

@@ -94,7 +94,7 @@ The same installed-rail verifier checks entire checkpoint custody and reads the 
 
 A dynamic fit targeting an installed recurrent register pins its stock replay request in `FitEvidence.recurrent_shutter_request`. The common publisher replays the measured active and off-phase interventions before sealing banks.
 
-The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its signed native input histories and residual readout. Its `precursor.rs` verifies the source transactions and complete allocated projection before the ordinary Qwen exporter installs a private checkpoint for staged capture.
+The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its signed native input histories and residual readout. Its `sensors/` measures declared binary reader directions from same-world residual-after-attention pairs at the allocated sensor layer, weights fit worlds equally, and verifies every independent guard pair on the fixed axis. Its `precursor.rs` verifies the source transactions and complete allocated projection before the ordinary Qwen exporter installs a private checkpoint for staged capture.
 
 `gpu_fit/prepare/availability.rs` derives Rapid receiver eligibility from registered fit rows, complete physical inputs, joint numerical consumers and their causal predecessors. Rust verifies that the archive covers exactly these receivers on their original allocation.
 
