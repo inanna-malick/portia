@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..model_hooks import _get_layers
+from ...model_hooks import _get_layers
 from .types import TransportBasisReceipt
 
 _CANDIDATE_SEED: int = 0x5636_5331_4441_524B
@@ -63,7 +63,7 @@ def _build_model_forward_caller(model: nn.Module) -> Callable[[torch.Tensor], An
 
 
 def _orthonormalize_in_nullspace(mat_f64: torch.Tensor, v_act_f64: torch.Tensor) -> torch.Tensor:
-    work = mat_f64.to(device="cpu", dtype=torch.float64)
+    work = mat_f64.to(dtype=torch.float64)
     has_forb = v_act_f64.numel() > 0
     for _ in range(2):
         if has_forb:
@@ -81,7 +81,7 @@ def _build_candidate_nullspace_basis(
     probe_subspace_rank: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if v_forb_basis.shape[0] > 0:
-        f_mat = v_forb_basis.detach().to(device="cpu", dtype=torch.float64)
+        f_mat = v_forb_basis.detach().to(dtype=torch.float64)
         _, s_forb, vh_forb = torch.linalg.svd(f_mat, full_matrices=False)
         if s_forb.numel() > 0 and float(s_forb[0].item()) > 0.0:
             v_act = vh_forb[s_forb > (_FORB_REL_SV_TOL * s_forb[0])].contiguous()
@@ -95,7 +95,7 @@ def _build_candidate_nullspace_basis(
         raise ValueError(f"Available nullspace dimension ({null_dim}) < num_carriers ({num_carriers})")
     r = min(int(probe_subspace_rank), null_dim)
 
-    gen = torch.Generator(device="cpu")
+    gen = torch.Generator(device=v_forb_basis.device)
     gen.manual_seed(_CANDIDATE_SEED)
     raw_probes = torch.randn((d, r + _CANDIDATE_OVERSAMPLE), generator=gen, dtype=torch.float64)
     if v_act.numel() > 0:
@@ -143,6 +143,7 @@ def fit_laminar_transport_basis(
     num_carriers: int,
     probe_subspace_rank: int = 48,
     fd_eps: float = 0.05,
+    fixed_basis: torch.Tensor | None = None,
 ) -> TransportBasisReceipt:
     """Measure `src_layer -> dst_layer` transport at final sequence positions and extract `B_dark`."""
     try:
@@ -177,7 +178,15 @@ def fit_laminar_transport_basis(
     if num_carriers > d:
         raise ValueError(f"num_carriers ({num_carriers}) exceeds hidden size ({d})")
 
-    q_cand, v_act = _build_candidate_nullspace_basis(d, v_forb_basis, num_carriers, probe_subspace_rank)
+    if fixed_basis is None:
+        q_cand, v_act = _build_candidate_nullspace_basis(d, v_forb_basis, num_carriers, probe_subspace_rank)
+    else:
+        q_cand = fixed_basis.double()
+        if q_cand.shape != (d, num_carriers) or not torch.allclose(
+            q_cand.T @ q_cand, torch.eye(num_carriers, dtype=q_cand.dtype, device=q_cand.device), atol=1e-5
+        ):
+            raise ValueError("invalid fixed transport basis")
+        v_act = v_forb_basis.new_empty((0, d))
     r = int(q_cand.shape[1])
     first_param = next(model.parameters(), None)
     device = first_param.device if first_param is not None else down_w.device
@@ -212,7 +221,7 @@ def fit_laminar_transport_basis(
     def _src_mlp_pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         if capture_src_scale[0]:
             inp = args[0] if args else next(iter(kwargs.values()))
-            src_mlp_in_box.append(_slice_final_token(inp).detach().to(device="cpu", dtype=torch.float64))
+            src_mlp_in_box.append(_slice_final_token(inp).detach().to(dtype=torch.float64))
 
     def _src_mlp_fwd_hook(_mod: nn.Module, _args: tuple[Any, ...], output: Any) -> Any:
         delta = active_delta[0]
@@ -230,11 +239,11 @@ def fit_laminar_transport_basis(
                 output[0] if isinstance(output, (tuple, list)) and output and isinstance(output[0], torch.Tensor) else None
             )
             if out_t is not None and out_t.shape[-1] == d:
-                src_post_box.append(_slice_final_token(out_t).detach().to(device="cpu", dtype=torch.float64))
+                src_post_box.append(_slice_final_token(out_t).detach().to(dtype=torch.float64))
 
     def _dst_pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         inp = args[0] if args else next(iter(kwargs.values()))
-        dst_pre_box.append(_slice_final_token(inp).detach().to(device="cpu", dtype=torch.float64))
+        dst_pre_box.append(_slice_final_token(inp).detach().to(dtype=torch.float64))
 
     n_total = len(sequences)
     src_norms = torch.zeros((n_total,), dtype=torch.float64)
@@ -293,20 +302,20 @@ def fit_laminar_transport_basis(
     if int(s_vals.numel()) < num_carriers or float(s_vals[num_carriers - 1].item()) <= _MIN_CARRIER_GAIN:
         raise ValueError(f"Insufficient laminar transport rank for num_carriers={num_carriers}")
 
-    b_dark_f64 = _orthonormalize_in_nullspace(q_cand @ vh[:num_carriers].T.contiguous(), v_act)
+    b_dark_f64 = q_cand if fixed_basis is not None else _orthonormalize_in_nullspace(q_cand @ vh[:num_carriers].T.contiguous(), v_act)
     transported_f64 = j_cand @ (q_cand.T @ b_dark_f64)
-    b_dark_cpu = b_dark_f64.to(device="cpu", dtype=torch.float32).contiguous()
-    transported_cpu = transported_f64.to(device="cpu", dtype=torch.float32).contiguous()
+    b_dark = b_dark_f64.to(dtype=torch.float32).contiguous()
+    transported = transported_f64.to(dtype=torch.float32).contiguous()
 
     if v_forb_basis.numel() > 0:
-        f_cpu = v_forb_basis.detach().to(device="cpu", dtype=torch.float64)
-        forb_fro = float(torch.linalg.norm(f_cpu @ b_dark_cpu.double(), ord="fro").item())
-        act_fro = float(torch.linalg.norm(v_act @ b_dark_cpu.double(), ord="fro").item()) if v_act.numel() > 0 else 0.0
+        forbidden = v_forb_basis.detach().to(dtype=torch.float64)
+        forb_fro = float(torch.linalg.norm(forbidden @ b_dark.double(), ord="fro").item())
+        act_fro = float(torch.linalg.norm(v_act @ b_dark.double(), ord="fro").item()) if v_act.numel() > 0 else 0.0
         max_forb_leak = max(forb_fro, act_fro)
     else:
         max_forb_leak = 0.0
 
-    u_f64, t_f64 = b_dark_cpu.double(), transported_cpu.double()
+    u_f64, t_f64 = b_dark.double(), transported.double()
     denoms = torch.linalg.norm(u_f64, dim=0) * torch.linalg.norm(t_f64, dim=0)
     dots = (u_f64 * t_f64).sum(dim=0)
     cos_vec = torch.where(denoms > 1e-12, (dots / denoms.clamp_min(1e-12)).clamp(-1.0, 1.0), torch.zeros_like(dots))
@@ -314,8 +323,8 @@ def fit_laminar_transport_basis(
     return TransportBasisReceipt(
         src_layer=int(src_layer),
         dst_layer=int(dst_layer),
-        b_dark=b_dark_cpu,
-        transported_b_dark=transported_cpu,
+        b_dark=b_dark,
+        transported_b_dark=transported,
         singular_gains=tuple(float(s_vals[c].item()) for c in range(num_carriers)),
         max_forb_leak=max_forb_leak,
         identity_cos_by_carrier=tuple(float(v.item()) for v in cos_vec),

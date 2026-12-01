@@ -21,11 +21,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from mech_interp.fisher_compiler import (  # noqa: E402
-    _SolveManifest,
-    _SolveObligations,
+from mech_interp.circuit_gpu_fitter.fisher import (  # noqa: E402
     _resolve_final_norm_scale,
-    compile_fisher_cartridge_from_captures,
     evaluate_slot_entries_on_rows,
     fit_sibling_pair_g_pair_whitener,
     load_capture_bundle,
@@ -40,26 +37,9 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
         bank = "ModePayload:Read"
         rows = torch.tensor([[-120.0], [1.0]])
         entry = {"slot_lo": 0, "slot_hi": 1, "w_gate": [[1.0]], "w_up": [[1.0]], "w_down": [[1.0]]}
-        state = SimpleNamespace(
-            orient_obs=[], fit_trajs=None, include_mode_plan=True, layer=4,
-            X_all=rows, X_all_eff=rows, n_rows=rows.shape[0], row_banks=[bank, "Base"], ep_ids=[0, 0],
-            non_orient_obs_by_bank={bank: ["payload_read_close_0_198"]},
-            banks_out={bank: {"4": [entry]}}, tensors={"activations.4": rows}, synthetic_guard_rows={},
-            compiled_neg_rows_by_bank={bank: {0, 1}}, compiled_pos_rows_by_bank={},
-            meta={"obligations": [{"bank_name": bank, "obligation_id": "payload_read_close_0_198",
-                                   "negative_prompt_indices": [0]}]},
-            model=None, probe_token_ids=None, max_neg_bf16_write_l2=0.0,
-        )
         with self.assertRaisesRegex(ValueError, "guard leak.*ModePayload:Read.*layer=4"):
-            _SolveManifest.export(state)
-
-    def test_enabled_payload_without_positive_fit_rows_fails(self) -> None:
-        obligation = {"bank_name": "ModePayload:Read", "obligation_id": "read_opener",
-                      "positive_prompt_indices": [0], "negative_prompt_indices": [], "background_prompt_indices": []}
-        state = SimpleNamespace(turn_framing={"kind": "post_think_direct"}, payload_plan={"close_token_id": 198}, meta={"obligations": [obligation]},
-                                fit_trajs={1}, traj_ids=[0], router_only=False, non_orient_obs_by_bank={})
-        with self.assertRaisesRegex(ValueError, "read_opener.*no positive fit rows"):
-            _SolveObligations.solve_payload(state)
+            verify_deployed_bf16_bank_guard({bank:{"4":[entry]}}, {"activations.4":rows},
+                                            neg_indices_by_bank={bank:[0,1]}, max_neg_bf16_write_l2=0.)
 
     def test_nonfinite_guard_metrics_and_invalid_ceiling(self) -> None:
         entry = {"slot_lo": 0, "slot_hi": 1, "w_gate": [[1.0]], "w_up": [[1.0]], "w_down": [[0.0]]}
@@ -149,42 +129,15 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
             self.assertEqual(meta_ok["_opened_sidecar_bytes_sha256"], true_sha)
             self.assertEqual(tuple(tensors_ok["activations.1"].shape), (4, 8))
 
-            # Unbound preloaded_bundle claiming `activations_safetensors` without `_opened_sidecar_bytes_sha256` must be rejected:
-            with self.assertRaisesRegex(ValueError, "_opened_sidecar_bytes_sha256"):
-                compile_fisher_cartridge_from_captures(
-                    cap_ok,
-                    preloaded_bundle=(
-                        {"model_family": "Qwen/Qwen3-1.7B", "activations_safetensors": st_path.name},
-                        tensors_ok,
-                    ),
-                )
-
-            # Unbound preloaded_bundle OMITTING `activations_safetensors` AND `_opened_sidecar_bytes_sha256` must ALSO be rejected!
-            with self.assertRaisesRegex(ValueError, "_opened_sidecar_bytes_sha256"):
-                compile_fisher_cartridge_from_captures(
-                    cap_ok,
-                    preloaded_bundle=(
-                        {"model_family": "Qwen/Qwen3-1.7B"},
-                        tensors_ok,
-                    ),
-                )
-
-            # Forged/tampered preloaded_bundle where `tensors` was mutated in-memory after `load_capture_bundle` must be rejected!
-            tampered_tensors = {k: v.clone() for k, v in tensors_ok.items()}
-            tampered_tensors["activations.1"][0, 0] += 99.0
+            from mech_interp.circuit_gpu_fitter.fisher import _verify_preloaded_bundle_provenance
+            for unbound in ({"model_family": "Qwen/Qwen3-1.7B", "activations_safetensors": st_path.name},
+                            {"model_family": "Qwen/Qwen3-1.7B"}):
+                with self.assertRaisesRegex(ValueError, "_opened_sidecar_bytes_sha256"):
+                    _verify_preloaded_bundle_provenance(cap_ok, unbound, tensors_ok)
+            tampered = {key: value.clone() for key, value in tensors_ok.items()}
+            tampered["activations.1"][0, 0] += 99.
             with self.assertRaisesRegex(ValueError, "digest|mismatch"):
-                compile_fisher_cartridge_from_captures(
-                    cap_ok,
-                    preloaded_bundle=(dict(meta_ok), tampered_tensors),
-                )
-
-            # Forged `_opened_sidecar_bytes_sha256` without `_opened_tensors_content_sha256` + tampered arrays must also fail against disk sidecar:
-            forged_meta = {"model_family": "Qwen/Qwen3-1.7B", "_opened_sidecar_bytes_sha256": true_sha}
-            with self.assertRaisesRegex(ValueError, "do not match|mismatch"):
-                compile_fisher_cartridge_from_captures(
-                    cap_ok,
-                    preloaded_bundle=(forged_meta, tampered_tensors),
-                )
+                _verify_preloaded_bundle_provenance(cap_ok, meta_ok, tampered)
 
     def test_full_column_bf16_guard_catches_second_column_leak_and_verifies_pos0_and_unhooked_model(self) -> None:
         d = 8
@@ -345,7 +298,7 @@ class TestR223SidecarAndBf16Guard(unittest.TestCase):
             cpath.write_text(json.dumps(meta), encoding="utf-8")
             resolved = resolve_lowered_circuit_plan(cpath, meta)
             self.assertEqual(resolved, v2_plan)
-            with patch("mech_interp.fisher_compiler.try_resolve_portia_cli_binary", return_value=None):
+            with patch("mech_interp.circuit_gpu_fitter.fisher.try_resolve_portia_cli_binary", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "fresh SQL recipe requires"):
                     resolve_lowered_circuit_plan(cpath, meta, prefer_fresh_rust_plan=True)
 

@@ -1,11 +1,11 @@
-//! A fitted placement selects an actuator for inspection. Static release additionally replays
-//! the registered operator's independent paired evidence against this exact physical manifest.
+//! Bind an independent installed-checkpoint test to the exact fitted candidate and mounting policy.
 use super::super::ExportSafetensorsOptions;
 use crate::model_identity::RuntimeProvenance;
-use crate::wire::{placement::PlacementIntervention, WireCartridgeManifestJson};
+use crate::wire::{placement::PlacementIntervention, ManifestCoordKey, WireCartridgeManifest};
 use anyhow::{bail, ensure, Context, Result};
-use portia_core::{CheckpointCompatibilityKey, LayerIndex, Mode};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use portia_arch::wire::fitting::{CompilationMode, FitDisposition};
+use portia_core::{CheckpointCompatibilityKey, WireBankKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +16,7 @@ use std::{
 mod confirmation;
 #[cfg(test)]
 mod tests;
-use confirmation::{ArchiveIdentity, Confirmation};
+use confirmation::{GuardWorld, Registration};
 
 #[derive(Clone, Debug, Default)]
 pub enum PlacementExportUse {
@@ -29,103 +29,70 @@ pub enum PlacementExportUse {
     },
 }
 
+/// A statically fused bank selection and a live phase-switched executable have different behavior.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlacementMount {
+    StaticExport {
+        banks: BTreeSet<WireBankKey>,
+    },
+    DynamicBanks {
+        banks: BTreeSet<WireBankKey>,
+        replay_sha256: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "use", rename_all = "snake_case")]
 pub enum PlacementCustody {
     Diagnostic {
         candidate_sha256: String,
     },
-    VerifiedStaticWriter {
+    VerifiedPlacement {
         candidate_sha256: String,
         registration_sha256: String,
-        selection_sha256: String,
-        confirmation_receipt_sha256: String,
-        fresh_worlds: usize,
+        confirmation_sha256: String,
+        allocation_sha256: String,
+        mount: PlacementMount,
+        fit_worlds: usize,
+        guard_worlds: usize,
     },
 }
 
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Hook {
-    PostAttentionLayernorm,
-}
-
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum Scope {
-    PermanentStatic,
-}
-
 #[derive(Deserialize)]
-struct RegisteredWriter {
+#[serde(deny_unknown_fields)]
+struct Confirmation {
     schema: String,
-    checkpoint_revision: String,
-    source_worlds_sha256: String,
-    reader_layer: LayerIndex,
-    candidate_writer_layers: Vec<LayerIndex>,
-    confirmation_worlds: usize,
-}
-
-#[derive(Deserialize)]
-struct Selection {
+    candidate_sha256: String,
     registration_sha256: String,
-    transfer_registration_sha256: String,
-    original_worlds_sha256: String,
+    plan_sha256: String,
+    request_sha256: String,
+    allocation_sha256: String,
     checkpoint_revision: String,
-    compatibility: CheckpointCompatibilityKey,
-    hook: Hook,
-    scope: Scope,
-    closed_target: Mode,
-    open_target: Mode,
-    mode_first_token_ids: BTreeMap<Mode, u32>,
-    reader_layer: LayerIndex,
-    chosen_layer: Option<LayerIndex>,
-    curve: BTreeMap<LayerIndex, f64>,
-    fit_world_ids: Vec<String>,
-    fit_archive: ArchiveIdentity,
-    fit_wire_sha256: BTreeMap<String, BTreeMap<String, String>>,
-    artifacts: BTreeMap<String, Artifact>,
-}
-
-#[derive(Deserialize)]
-struct Artifact {
-    sha256: String,
-}
-
-#[derive(Deserialize)]
-struct ResultLedger {
-    registration_sha256: String,
-    selection_sha256: String,
-    matched_count_registration_sha256: String,
-    cohorts: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-struct TransferRegistration {
-    schema: String,
-    primary_registration_sha256: String,
+    installed_substrate_sha256: String,
+    checkpoint_compatibility: CheckpointCompatibilityKey,
+    mount: PlacementMount,
+    sham_manifest_sha256: String,
+    ablated_manifest_sha256: String,
+    stages: BTreeMap<String, BTreeMap<String, GuardWorld>>,
 }
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-
-fn is_digest(s: &str) -> bool {
-    portia_core::provenance::is_valid_sha256_hex(s)
-}
-
-fn checked_file<T: DeserializeOwned>(dir: &Path, file: &str, sha: &str) -> Result<T> {
-    let bytes =
-        fs::read(dir.join(file)).with_context(|| format!("reading placement evidence {file}"))?;
+fn checked_bytes(path: &Path, expected: &str) -> Result<Vec<u8>> {
+    let data =
+        fs::read(path).with_context(|| format!("reading placement evidence {}", path.display()))?;
     ensure!(
-        digest(&bytes) == sha,
-        "placement evidence digest mismatch for {file}"
+        digest(&data) == expected,
+        "placement evidence digest mismatch at {}",
+        path.display()
     );
-    serde_json::from_slice(&bytes).with_context(|| format!("decoding placement evidence {file}"))
+    Ok(data)
 }
 
-pub(in crate::export_safetensors) fn checked_placement_custody(
-    manifest: &WireCartridgeManifestJson,
+pub(in crate::export_safetensors) fn checked_placement_custody<K: ManifestCoordKey>(
+    manifest: &WireCartridgeManifest<K>,
     checkpoint_dir: &Path,
     source: &RuntimeProvenance,
     include_banks: &[String],
@@ -136,210 +103,228 @@ pub(in crate::export_safetensors) fn checked_placement_custody(
             .placement_profile
             .as_ref()
             .is_some_and(|p| p.uses_measured_sites());
-    if !measured
-        && matches!(
-            options.placement_evidence,
-            PlacementExportUse::RequireEvidence
-        )
-    {
-        return Ok(None);
-    }
-    let candidate = source
-        .cartridge_sha256
-        .clone()
-        .filter(|s| is_digest(s))
-        .context("missing SHA-256 of inspected candidate bytes")?;
     match &options.placement_evidence {
-        PlacementExportUse::RequireEvidence => bail!("measured placement requires independent physical release evidence or --placement-diagnostic"),
-        PlacementExportUse::Diagnostic => Ok(Some(PlacementCustody::Diagnostic {candidate_sha256:candidate})),
-        PlacementExportUse::Verify{result:proof, expected_sha256} => {
-            ensure!(manifest.placement_study != Some(PlacementIntervention::DonorSwap), "donor swaps cannot attest a physical writer");
-            ensure!(include_banks.is_empty() && manifest.banks.is_empty() && !source.model_mismatch_override
-                && options.projected_dense_edits.is_empty() && options.native_slot_edits.is_empty()
-                && !options.patch_exo_tokenizer && options.placement.is_none(),
-                "deployment must reproduce the exact permanent static confirmation export");
-            let tokenizer = portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&checkpoint_dir.join("tokenizer.json"))?;
-            let mut tokens = BTreeMap::new();
-            for mode in Mode::ALL {
-                let piece = tokenizer.encode_checkpoint_wire(&format!(" {}", mode.as_str()))?;
-                tokens.insert(mode, *piece.first().context("empty checkpoint mode tag")?);
-            }
-            verify_physical_writer(proof, expected_sha256, &candidate, manifest, source, &tokens).map(Some)
+        PlacementExportUse::RequireEvidence if !measured => Ok(None),
+        PlacementExportUse::RequireEvidence => bail!(
+            "measured placement requires a pinned physical confirmation or --placement-diagnostic"
+        ),
+        PlacementExportUse::Diagnostic => Ok(Some(PlacementCustody::Diagnostic {
+            candidate_sha256: inspected_candidate(source)?.into(),
+        })),
+        PlacementExportUse::Verify {
+            result,
+            expected_sha256,
+        } => {
+            ensure!(
+                options.projected_dense_edits.is_empty()
+                    && options.native_slot_edits.is_empty()
+                    && !options.patch_exo_tokenizer
+                    && options.placement.is_none(),
+                "additional edits would change the confirmed executable"
+            );
+            let banks = include_banks
+                .iter()
+                .map(|bank| bank.parse::<WireBankKey>())
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            ensure!(
+                banks.len() == include_banks.len()
+                    && banks.iter().all(|b| manifest.banks.contains_key(b)),
+                "static export has duplicate or unknown selected banks"
+            );
+            verify_placement(
+                result,
+                expected_sha256,
+                manifest,
+                checkpoint_dir,
+                source,
+                PlacementMount::StaticExport { banks },
+            )
+            .map(Some)
         }
     }
 }
 
-fn verify_physical_writer(
+fn inspected_candidate(source: &RuntimeProvenance) -> Result<&str> {
+    source
+        .cartridge_sha256
+        .as_deref()
+        .filter(|s| portia_core::provenance::is_valid_sha256_hex(s))
+        .context("missing SHA-256 of inspected candidate bytes")
+}
+
+/// Called by the fingerprint command after inspecting the actual local checkpoint and candidate.
+pub fn verify_dynamic_placement<K: ManifestCoordKey>(
     proof: &Path,
     expected_sha256: &str,
-    candidate: &str,
-    manifest: &WireCartridgeManifestJson,
+    manifest: &WireCartridgeManifest<K>,
+    checkpoint_dir: &Path,
     source: &RuntimeProvenance,
-    tokens: &BTreeMap<Mode, u32>,
 ) -> Result<PlacementCustody> {
-    let dir = proof
-        .parent()
-        .context("missing placement evidence directory")?;
-    let result = fs::read(proof)?;
+    let release = manifest
+        .bank_release
+        .as_ref()
+        .context("dynamic placement lacks its installed bank-release receipt")?;
+
     ensure!(
-        digest(&result) == expected_sha256,
-        "result differs from operator-pinned confirmation receipt"
+        !manifest.banks.is_empty(),
+        "dynamic placement has no switchable banks"
     );
-    let ledger: ResultLedger = serde_json::from_slice(&result)?;
-    let registration: RegisteredWriter =
-        checked_file(dir, "registration.json", &ledger.registration_sha256)?;
-    let transfer: TransferRegistration = checked_file(
-        dir,
-        "mode_transfer_registration.json",
-        &ledger.matched_count_registration_sha256,
-    )?;
-    let selection: Selection = checked_file(dir, "selection.json", &ledger.selection_sha256)?;
+    let mount = PlacementMount::DynamicBanks {
+        banks: manifest.banks.keys().copied().collect(),
+        replay_sha256: release.replay_sha256.clone(),
+    };
+    verify_placement(
+        proof,
+        expected_sha256,
+        manifest,
+        checkpoint_dir,
+        source,
+        mount,
+    )
+}
+
+fn verify_placement<K: ManifestCoordKey>(
+    path: &Path,
+    expected: &str,
+    manifest: &WireCartridgeManifest<K>,
+    checkpoint: &Path,
+    source: &RuntimeProvenance,
+    mount: PlacementMount,
+) -> Result<PlacementCustody> {
+    let physical: Confirmation = serde_json::from_slice(&checked_bytes(path, expected)?)?;
+    let candidate = inspected_candidate(source)?;
+    ensure!(physical.schema == "portia.placement.confirmation.v2" && physical.candidate_sha256 == candidate
+        && physical.mount == mount && !source.model_mismatch_override
+        && manifest.placement_study != Some(PlacementIntervention::DonorSwap),
+        "confirmation differs from the installed candidate, mounting policy or physical intervention");
+    let substrate = portia_arch::wire::deployment::InstalledSubstrate::read(checkpoint)?;
     ensure!(
-        registration.schema == "portia.sql.compiled_sensor_writer.v1"
-            && transfer.schema == "portia.sql.compiled_writer.mode_transfer.v1"
-            && registration.confirmation_worlds == 12
-            && is_digest(&registration.source_worlds_sha256)
-            && transfer.primary_registration_sha256 == ledger.registration_sha256
-            && selection.registration_sha256 == ledger.registration_sha256
-            && selection.transfer_registration_sha256 == ledger.matched_count_registration_sha256
-            && selection.original_worlds_sha256 == registration.source_worlds_sha256,
-        "inconsistent placement registrations"
+        physical.installed_substrate_sha256 == substrate.sha256,
+        "placement checkpoint files changed after confirmation"
     );
+    if let PlacementMount::DynamicBanks { .. } = &mount {
+        ensure!(
+            manifest
+                .bank_release
+                .as_ref()
+                .is_some_and(|r| r.installed_substrate == substrate),
+            "release and measured dynamic placement refer to different installed substrates"
+        );
+    }
+    let compatibility = &physical.checkpoint_compatibility;
     ensure!(
-        source.compatibility_key.as_deref() == Some(&selection.compatibility)
-            && manifest.checkpoint_compatibility.as_ref() == Some(&selection.compatibility)
-            && source.checkpoint_revision.as_ref() == Some(&selection.checkpoint_revision)
+        source.compatibility_key.as_deref() == Some(compatibility)
+            && manifest.checkpoint_compatibility.as_ref() == Some(compatibility)
+            && source.checkpoint_revision.as_ref() == Some(&physical.checkpoint_revision)
             && manifest
                 .header
                 .as_ref()
                 .and_then(|h| h.checkpoint_revision.as_ref())
-                == Some(&selection.checkpoint_revision)
-            && registration.checkpoint_revision == selection.checkpoint_revision,
-        "placement source checkpoint or tokenizer differs"
+                == Some(&physical.checkpoint_revision),
+        "placement confirmation belongs to a different checkpoint"
+    );
+    let compiled = manifest
+        .compilation
+        .as_ref()
+        .context("placement has no signed fitting receipt")?;
+    compiled.validate()?;
+    ensure!(
+        compiled.executable_sha256 == manifest.physical_executable_sha256()?,
+        "placement proof refers to a different compiled payload"
     );
     ensure!(
-        selection.closed_target == Mode::Abstain
-            && selection.open_target == Mode::Write
-            && selection.hook == Hook::PostAttentionLayernorm
-            && selection.scope == Scope::PermanentStatic
-            && &selection.mode_first_token_ids == tokens
-            && selection.mode_first_token_ids.len() == 6
-            && selection
-                .mode_first_token_ids
-                .values()
-                .collect::<BTreeSet<_>>()
-                .len()
-                == 6,
-        "incompatible placement hook, scope or target polarity"
+        compiled.mode() == CompilationMode::ReleaseSealed
+            && compiled.plan_sha256 == physical.plan_sha256
+            && compiled.request_sha256 == physical.request_sha256,
+        "placement release requires this sealed fit request"
     );
-    let chosen = selection
-        .chosen_layer
-        .context("no eligible writer was selected")?;
+    let profile = manifest
+        .placement_profile
+        .as_ref()
+        .context("placement lacks its physical stage profile")?;
+    profile.validate().map_err(anyhow::Error::msg)?;
+    let measured = &profile.measurements.source;
+    let selected = &profile.feasible[profile.selected];
+    let worlds = compiled.worlds();
+    let fit: BTreeSet<_> = measured.fit_worlds.iter().cloned().collect();
+    let guard: BTreeSet<_> = measured.guard_worlds.iter().cloned().collect();
     ensure!(
-        selection.curve.iter().all(|(site, score)| registration
-            .candidate_writer_layers
-            .contains(site)
-            && score.is_finite())
-            && selection
-                .curve
+        physical.allocation_sha256 == selected.allocation_sha256
+            && measured.checkpoint_revision == physical.checkpoint_revision
+            && measured.registration_sha256 == physical.registration_sha256
+            && fit == worlds.fit
+            && guard == worlds.guard,
+        "chosen allocation, registration or physical folds disagree with the fitted executable"
+    );
+    let control_digests = [
+        candidate,
+        &physical.sham_manifest_sha256,
+        &physical.ablated_manifest_sha256,
+    ];
+    ensure!(
+        control_digests
+            .iter()
+            .all(|d| portia_core::provenance::is_valid_sha256_hex(d))
+            && control_digests.into_iter().collect::<BTreeSet<_>>().len() == 3,
+        "physical control manifests overlap"
+    );
+    let registration: Registration = serde_json::from_slice(&checked_bytes(
+        &path.with_file_name("registration.json"),
+        &physical.registration_sha256,
+    )?)?;
+    ensure!(
+        registration.schema == "portia.placement.registration.v2"
+            && registration.checkpoint_compatibility == *compatibility
+            && registration.checkpoint_revision == physical.checkpoint_revision
+            && registration.hook == measured.hook
+            && registration.worlds_sha256 == measured.worlds_sha256,
+        "placement registration differs from its captured hook or source"
+    );
+    let rules: BTreeSet<_> = selected
+        .probes
+        .iter()
+        .flatten()
+        .map(|&i| profile.measurements.observations[i].probe.rule.as_str())
+        .collect();
+    ensure!(
+        !rules.is_empty()
+            && rules
                 .iter()
-                .max_by(|(a, sa), (b, sb)| sa.total_cmp(sb).then_with(|| b.cmp(a)))
-                .map(|(k, _)| k)
-                == Some(&chosen),
-        "published placement is not the registered fit optimum"
-    );
-    ensure!(
-        selection.reader_layer == registration.reader_layer
-            && registration.candidate_writer_layers.contains(&chosen)
-            && chosen > selection.reader_layer
-            && manifest
-                .permanent_static
-                .keys()
                 .copied()
-                .collect::<BTreeSet<_>>()
-                == BTreeSet::from([chosen, selection.reader_layer]),
-        "physical writer sites differ from fitted selection"
+                .eq(registration.stages.keys().map(String::as_str))
+            && registration.stages.keys().eq(physical.stages.keys()),
+        "placement confirmation must cover every selected physical probe"
     );
-    ensure!(
-        selection
-            .artifacts
-            .get("full")
-            .is_some_and(|a| a.sha256 == candidate)
-            && ["full", "sham", "reader", "writer"]
-                .iter()
-                .filter_map(|k| selection.artifacts.get(*k))
-                .map(|a| &a.sha256)
-                .filter(|s| is_digest(s))
-                .collect::<BTreeSet<_>>()
-                .len()
-                == 4,
-        "active or control artifacts differ from locked selection"
-    );
-    let fit: BTreeSet<_> = selection.fit_world_ids.iter().cloned().collect();
-    ensure!(
-        fit.len() == 12
-            && selection.fit_world_ids.len() == 12
-            && fit.iter().all(|id| !id.is_empty())
-            && selection
-                .fit_archive
-                .validate(&selection.compatibility, &selection.original_worlds_sha256)
-            && selection
-                .fit_wire_sha256
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                == fit
-            && selection
-                .fit_wire_sha256
-                .values()
-                .all(|arms| arms.len() == 3
-                    && ["open", "closed", "background"]
-                        .iter()
-                        .all(|arm| arms.get(*arm).is_some_and(|sha| is_digest(sha)))),
-        "invalid placement fit cohort"
-    );
-    let load = |name: &str| -> Result<Confirmation> {
-        let hash = ledger
-            .cohorts
-            .get(name)
-            .with_context(|| format!("absent placement cohort {name}"))?;
-        checked_file(dir, &format!("{name}_confirmation.json"), hash)
-    };
-    let canonical = load("fresh")?;
-    let count = load("fresh_count")?;
-    ensure!(
-        canonical.worlds_sha256 != count.worlds_sha256
-            && canonical.native_archive.captures != count.native_archive.captures,
-        "COUNT control reused canonical wire"
-    );
-    let first = canonical.check(&selection, candidate)?;
-    let second = count.check(&selection, candidate)?;
-    count.check_count_control(&second)?;
-    ensure!(
-        first == second && first.is_disjoint(&fit),
-        "confirmation worlds overlap fit or COUNT worlds are unpaired"
-    );
-    // Previously observed odd worlds are retrospective controls, never eligible as fresh guards.
-    let fit_receipt = load("fit")?;
-    let retro_receipt = load("retro")?;
-    ensure!(
-        fit_receipt.worlds_sha256 == selection.original_worlds_sha256
-            && retro_receipt.worlds_sha256 == selection.original_worlds_sha256
-            && fit_receipt.worlds()? == fit
-            && fit_receipt.native_archive == selection.fit_archive
-            && retro_receipt.native_archive == selection.fit_archive,
-        "training and retrospective receipts differ from the original fit selection"
-    );
-    let retro = retro_receipt.worlds()?;
-    ensure!(
-        retro.is_disjoint(&fit) && first.is_disjoint(&retro),
-        "retrospective placement world reused during fitting or confirmation"
-    );
-    Ok(PlacementCustody::VerifiedStaticWriter {
+    let tokenizer =
+        portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&checkpoint.join("tokenizer.json"))?;
+    for &i in selected.probes.iter().flatten() {
+        let observation = &profile.measurements.observations[i];
+        let probe = &observation.probe;
+        let stage = &registration.stages[&probe.rule];
+        let Some(FitDisposition::Fitted {
+            worlds: stage_worlds,
+        }) = compiled.stages.get(&stage.fit_stage_key)
+        else {
+            bail!("{} has no fitted stage in the sealed receipt", probe.rule);
+        };
+        ensure!(
+            stage.role == probe.role,
+            "registration differs from the selected physical role"
+        );
+        let rows = &physical.stages[&probe.rule];
+        ensure!(
+            !rows.is_empty() && rows.keys().eq(stage_worlds.guard.iter()),
+            "physical confirmation does not cover the fitted stage's guard fold"
+        );
+        stage.verify(rows, &tokenizer)?;
+    }
+    Ok(PlacementCustody::VerifiedPlacement {
         candidate_sha256: candidate.into(),
-        registration_sha256: ledger.registration_sha256,
-        selection_sha256: ledger.selection_sha256,
-        confirmation_receipt_sha256: digest(&result),
-        fresh_worlds: first.len(),
+        confirmation_sha256: expected.into(),
+        registration_sha256: physical.registration_sha256,
+        allocation_sha256: physical.allocation_sha256,
+        mount,
+        fit_worlds: fit.len(),
+        guard_worlds: guard.len(),
     })
 }

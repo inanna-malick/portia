@@ -85,8 +85,12 @@ impl RegisterAllocationPlan {
             let priorities: Vec<_> = g
                 .inhibited_by
                 .iter()
-                .map(|r| leaf_index[r.label.as_str()])
-                .collect();
+                .map(|r| {
+                    leaf_index.get(r.label.as_str()).copied().ok_or_else(|| {
+                        V2CompilerError::WireIntegrity("unallocated group inhibitor".into())
+                    })
+                })
+                .collect::<Result<_, _>>()?;
             serde_json::to_writer(
                 &mut hash,
                 &(
@@ -102,7 +106,10 @@ impl RegisterAllocationPlan {
             )
             .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
             for &i in &g.member_wire_indices {
-                let resource = match self.allocated_wires[i].wire.organ() {
+                let leaf = self.allocated_wires.get(i).ok_or_else(|| {
+                    V2CompilerError::WireIntegrity("unallocated member leaf".into())
+                })?;
+                let resource = match leaf.wire.organ() {
                     crate::ir::Organ::SubmergedPointer {
                         window, actuation, ..
                     } => serde_json::to_value((window, actuation)),

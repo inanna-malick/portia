@@ -255,7 +255,7 @@ class NativePublicationReplay(unittest.TestCase):
         """One recurrent scalar and a mountable SwiGLU; replay through the real bank mounter."""
         def __init__(self):
             super().__init__()
-            from tests.v6_compiler.test_propagator import _ToySwiGLUMLP
+            from tests.circuit_gpu_fitter.test_propagator import _ToySwiGLUMLP
             block = torch.nn.Module()
             block.mlp = _ToySwiGLUMLP(1, 1)
             self.layers = torch.nn.ModuleList([block])

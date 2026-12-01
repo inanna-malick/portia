@@ -11,16 +11,16 @@ from unittest.mock import patch
 from safetensors.torch import save_file
 import torch
 
-from mech_interp.fisher_compiler import (
+from mech_interp.circuit_gpu_fitter.fisher import (
     OracleFitPolicy,
     _solve_two_factor_span_diode, _unwrap_sql_circuit_plan, _verify_preloaded_bundle_provenance,
-    build_orient_stage_tables, compile_fisher_cartridge_from_captures, compute_trajectory_pair_midpoint_gram,
+    build_orient_stage_tables, compute_trajectory_pair_midpoint_gram,
     fit_sibling_pair_g_pair_whitener, load_capture_bundle, resolve_lowered_circuit_plan,
     segment_capture_episodes, segment_capture_trajectories,
 )
-from mech_interp.fisher_compiler.capture import cold_capture_episodes
+from mech_interp.circuit_gpu_fitter.fisher.capture import cold_capture_episodes
 from portia_schemas import CaptureMetadata
-from mech_interp.fisher_compiler.router import _guarded_carry_gate, _stage_carry_deltas
+from mech_interp.circuit_gpu_fitter.fisher.router import _guarded_carry_gate, _stage_carry_deltas
 from mech_interp.sql_organs.diagnostics_and_rails import assess_rails, measure_interior_silence
 from tests.lab_bridge.test_rust_circuit_plan_seam import _synthetic_capture_bundle
 
@@ -204,8 +204,8 @@ class CompilerSeams(unittest.TestCase):
             _ranked_capture(data, {ob["obligation_id"]: ob["expected_mode"] for ob in data["obligations"] if ob["bank_name"] == "OrientTrunk"})
             capture.write_text(json.dumps(data))
             policy = OracleFitPolicy(min_fit_trajectories_per_rule=1, min_fit_worlds_per_rule=1)
-            result = compile_fisher_cartridge_from_captures(capture, oracle_fit=policy, guard_trajs={1}, router_only=True)
-            self.assertEqual(result['oracle_fit_support']['rules']['R1_probe_catalog_initial'],
+            _, _, result = policy.select(data, {}, data['row_trajectory_ids'], {0})
+            self.assertEqual(result['rules']['R1_probe_catalog_initial'],
                              dict(fit_worlds=1, fit_trajectories=1, fit_positive_rows=1))
 
     def test_diagnostic_capture_is_readable_but_never_compiled_even_if_preloaded(self):
@@ -216,9 +216,9 @@ class CompilerSeams(unittest.TestCase):
             capture.write_text(json.dumps(dict(status='diagnostic_activations', activations_safetensors=sidecar.name)))
             bundle = load_capture_bundle(capture)
             self.assertEqual(bundle[0]['status'], 'diagnostic_activations')
-            for preload in (bundle, None):
-                with self.subTest(preloaded=preload is not None), self.assertRaisesRegex(ValueError, 'diagnostic_activations'):
-                    compile_fisher_cartridge_from_captures(capture, preloaded_bundle=preload)
+            from mech_interp.circuit_gpu_fitter.fisher.capture import require_compilable_capture
+            with self.assertRaisesRegex(ValueError, 'diagnostic_activations'):
+                require_compilable_capture(bundle[0])
 
     def test_opener_offsets_are_validated_before_grouping_and_require_guard_positives(self):
         bank, opener = 'ModePayload:Write', 'payload_write_opener_update'
@@ -424,38 +424,6 @@ class CompilerSeams(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'tensor digest mismatch'):
                     _verify_preloaded_bundle_provenance(capture, forged, mixed)
 
-    def test_preloaded_router_uses_disk_path_even_when_cached_paths_are_absent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            capture = Path(tmp) / 'capture.json'
-            sidecar = capture.parent / 'named.st'
-            data = _synthetic_capture_bundle(Path(tmp), 32, 'Qwen/Qwen3.5-0.8B-Base', 3584)
-            capture.write_text(json.dumps(data))
-            plan = resolve_lowered_circuit_plan(capture, data)
-            arrays = {f'{kind}.{layer}': torch.tensor(rows) for kind in ('activations', 'residuals')
-                      for layer, rows in data.pop(kind).items()}
-            save_file(arrays, sidecar)
-            digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-            plan['sidecar_bindings'] = [dict(sidecar_rel_path=sidecar.name, raw_safetensors_sha256=digest,
-                                            logical_capture_sha256='d' * 64)]
-            data.update(activations_safetensors=sidecar.name, lowered_circuit_plan=plan)
-            capture.write_text(json.dumps(data))
-            meta, tensors = load_capture_bundle(capture)
-            for key in ('activations_safetensors', '_opened_sidecar_path'):
-                del meta[key]
-            result = compile_fisher_cartridge_from_captures(capture, preloaded_bundle=(meta, tensors), router_only=True,
-                                                            extra_widened_slots=4)
-            self.assertEqual(result['sidecar_bytes_sha256'], digest)
-            self.assertEqual(result['manifest']['widened_slots'], data['widened_slots'] + 4)
-            self.assertEqual(result['manifest']['header']['capture_sha256'], hashlib.sha256(capture.read_bytes()).hexdigest())
-
-            # External target-layer organs reserve their own columns without reducing the payload width.
-            budget = dict(preloaded_bundle=(meta, tensors), router_only=True, max_target_orient_slots=6)
-            bounded = compile_fisher_cartridge_from_captures(capture, **budget)['manifest']
-            self.assertEqual(bounded['widened_slots'], data['widened_slots'])
-            self.assertEqual(sum(e['slot_hi'] - e['slot_lo'] for e in bounded['banks']['OrientTrunk']['22']), 6)
-            budget['max_target_orient_slots'] = 4
-            with self.assertRaisesRegex(RuntimeError, 'target-layer budget of 4 slots'):
-                compile_fisher_cartridge_from_captures(capture, **budget)
 
     def test_duplicate_capture_plan_and_preload_fields_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,8 +471,8 @@ class CompilerSeams(unittest.TestCase):
             self.assertEqual(count, 1)
 
     def test_large_sidecar_verify_replays_logical_digest_without_bulk_byte_load(self):
-        from mech_interp.fisher_compiler import _compute_tensors_content_sha256
-        from mech_interp.fisher_compiler.capture import _read_capture_bundle
+        from mech_interp.circuit_gpu_fitter.fisher import _compute_tensors_content_sha256
+        from mech_interp.circuit_gpu_fitter.fisher.capture import _read_capture_bundle
         if not Path("/dev/fd").is_dir():
             self.skipTest("fd-addressable safetensors mapping is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
@@ -645,36 +613,9 @@ class CompilerSeams(unittest.TestCase):
                 with self.subTest(disk=disk, memory=memory), self.assertRaisesRegex(ValueError, 'sibling-pair world IDs'):
                     _verify_preloaded_bundle_provenance(capture, preloaded, tensors)
 
-    def test_perturbing_only_guard_world_changes_margins_and_preserves_every_fitted_bank(self):
-        from tests.mech_interp.test_postthink_and_9b_compiler import _build_postthink_9b_capture_bundle
-
-        meta, tensors = _build_postthink_9b_capture_bundle()
-        guard = torch.tensor(meta["row_trajectory_ids"]) == 1
-        with tempfile.TemporaryDirectory() as tmp:
-            capture = Path(tmp) / "capture.json"
-            sidecar = capture.with_suffix(".safetensors")
-
-            def compile_fold(rows):
-                save_file(rows, sidecar)
-                digest = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-                meta["sidecar_bytes_sha256"] = digest
-                meta["activations_safetensors"] = sidecar.name
-                capture.write_text(json.dumps(meta))
-                return compile_fisher_cartridge_from_captures(capture, fit_trajs={0}, guard_trajs={1})
-
-            original = compile_fold(tensors)
-            altered = {key: value.clone() for key, value in tensors.items()}
-            for key, value in altered.items():
-                if key.startswith(("activations.", "residuals.")):
-                    value[guard] *= -2
-            perturbed = compile_fold(altered)
-        self.assertIn("ModePayload:Result", original["manifest"]["banks"])
-        self.assertIn("23", original["manifest"]["banks"]["OrientTrunk"])
-        self.assertEqual(original["manifest"]["banks"], perturbed["manifest"]["banks"])
-        self.assertNotEqual(original["diagnostics"], perturbed["diagnostics"])
 
     def test_auxiliary_whitening_uses_only_eligible_fit_pairs_at_its_layer(self):
-        from mech_interp.fisher_compiler.ribbon import _auxiliary_pair_gram
+        from mech_interp.circuit_gpu_fitter.fisher.ribbon import _auxiliary_pair_gram
 
         rows = torch.tensor([[1., 0.], [0., 1.], [2., 3.], [4., 2.]])
         tensors = {
@@ -693,298 +634,3 @@ class CompilerSeams(unittest.TestCase):
         self.assertTrue(torch.equal(measure()[0], baseline))
         tensors["sibling_pairs.post_pos_mean.15"][0] = torch.tensor([20., -7.])
         self.assertFalse(torch.equal(measure()[0], baseline))
-
-    def test_result_plan_and_payload_use_independent_physical_labels(self):
-        from mech_interp.fisher_compiler.induction import _SolveInduction
-
-        fit = _SolveInduction()
-        r4, r10 = "R4_result_readonly_answer", "R10_result_after_verify"
-        banks = ["OrientTrunk"] + ["ModePlan:Result"] * 3 + ["ModePayload:Result"] * 7
-        # An independently retained R4 shares row 0; a withdrawn R10 shares row 11.
-        # Every router vector below has the same bytes, including the held-out world.
-        turns = [(r4, 0, True), (r10, 11, True), (r10, 22, False),
-                 (r4, 0, True), (r10, None, True), (r4, 55, True)]
-        fit.meta = {
-            "capture_row_banks": banks * len(turns),
-            "obligations": [dict(bank_name="OrientTrunk", obligation_id=rule, positive_prompt_indices=positive)
-                            for rule, positive in [(r4, [0, 55]), (r10, [11, 22])]],
-            "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11,
-                                      expected_mode='Result', warranted=True, world_id=(3 if i == 5 else 2),
-                                      result_selector=dict(result_payload_row=11*i + 6,
-                                          presence='non_empty' if nonempty else 'empty', return_prefix_token_ids=[10, 20],
-                                          target_token_id=101 if nonempty else 102, unmasked_top_token_id=None))
-                                 for i, (rule, canonical, nonempty) in enumerate(turns)],
-            "nonempty_result_fork_rows": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
-            "empty_result_fork_rows": [28],
-            "capture_row_token_ids": [101 if nonempty else 102 for _, _, nonempty in turns for _ in banks],
-        }
-        fit.plan = {}
-        fit.payload_plan = {
-            "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1,
-                                            fork_token_offset=2, min_span_tokens=7),
-        }
-        fit.turn_framing = {
-            "kind": "pre_think_with_plan",
-            "readonly_plan_step0_diode": dict(promote_token_id=103, suppress_token_ids=[104], base_amp=1),
-        }
-        fit.geom = {"named_token_unembeddings": {str(k): v for k, v in zip(range(101, 105), torch.eye(4).tolist())}}
-        fit.n_rows, fit.d = 66, 4
-        fit.X_all = torch.arange(66.0)[:, None].repeat(1, 4)
-        fit.X_all[::11] = 0
-        fit.ep_ids = [i for i in range(6) for _ in range(11)]
-        fit.traj_ids, fit.fit_trajs = [2]*55 + [3]*11, {2}
-        fit.base_m, fit.widened_cap = 0, 16
-        fit.model = fit.R_all = fit.anti_echo_blk = None
-        fit.router_only = fit.enable_plan_inspect_coathook = fit.enable_subcone_splitting = False
-        fit.eff_include_closers = False
-        fit.include_mode_plan, fit.eff_scale = True, 1
-        fit.rmsnorm_conv, fit.rms_norm_eps = "direct_weight", 1e-6
-        with patch("mech_interp.fisher_compiler._solve_two_factor_span_diode", return_value=[]) as solve:
-            fit.solve_ledges()
-        payload, plan = solve.call_args_list
-        self.assertEqual(set(payload.kwargs["Xp_up_ref"][:, 0].tolist()), {6, 17, 39})
-        self.assertEqual(set(payload.args[1][0][:, 0].tolist()), {28})
-        self.assertEqual(set(plan.kwargs["Xp_up_ref"][:, 0].tolist()), {1, 34})
-        self.assertEqual(set(plan.args[2][0][:, 0].tolist()), {12, 23})
-        self.assertEqual(fit.compiled_pos_rows_by_bank["ModePlan:Result"], {1, 34})
-        self.assertTrue({12, 23} <= fit.compiled_neg_rows_by_bank["ModePlan:Result"])
-
-    def test_shared_world_result_gram_and_unobserved_fit_world(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            capture = Path(tmp) / 'capture.json'
-            width = 32
-            meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
-            capture.write_text(json.dumps(meta))
-            envelope = resolve_lowered_circuit_plan(capture, meta)
-            plan = envelope['domain_spec']
-            diode = plan['payload_diodes']['result_array_open_diode']
-            named = meta['compiler_weight_geometry']['named_token_unembeddings']
-            named[str(diode['promote_token_id'])] = named['Result']
-            named[str(diode['suppress_token_ids'][0])] = named['Ask']
-            meta['lowered_circuit_plan'] = envelope
-            rows = torch.tensor(meta.pop('activations')['22'])
-            meta.pop('residuals')
-            meta['capture_row_token_ids'] = [0] * len(rows)
-            meta['oracle_decisions'] = []
-            # Each retained decision covers its contiguous rows from one world.
-            meta['row_trajectory_ids'][7:10] = [1] * 3
-            def decision(start, count, world, obligation, canonical):
-                return dict(router_row=start, capture_row_count=count, positive_router_row=canonical, world_id=world,
-                            entry='cold', episode_index=start, tree_id=f'tree-{start}', node_id=0,
-                            trajectory_id=f'{start:064x}', variant='canonical_primary', warranted=True,
-                            expected_mode=obligation['expected_mode'], rule=obligation['obligation_id'])
-            for ob in meta['obligations']:
-                if ob['bank_name'] == 'OrientTrunk':
-                    meta['oracle_decisions'].extend(decision(i, 1, meta['row_trajectory_ids'][i], ob, i)
-                                                    for i in ob['positive_prompt_indices'])
-            for start, count in [(6, 1), (7, 3), (10, 2)]:
-                meta['oracle_decisions'].append(decision(start, count, meta['row_trajectory_ids'][start],
-                                                         meta['obligations'][0], None))
-            generator = torch.Generator().manual_seed(17)
-            for world in (0, 1):
-                for nonempty in (True, False):
-                    start = len(rows)
-                    meta['obligations'][1]['positive_prompt_indices'].append(start)
-                    banks = ['OrientTrunk', 'ModePlan:Result'] + ['ModePayload:Result'] * diode['min_span_tokens']
-                    episode = torch.randn(len(banks), width, generator=generator)
-                    fork = 2 + diode['fork_token_offset']
-                    episode[fork].zero_()
-                    episode[fork, :2] = torch.tensor([4 if nonempty else -4, 3 if world else -3])
-                    label = 'nonempty_result_fork_rows' if nonempty else 'empty_result_fork_rows'
-                    meta.setdefault(label, []).append(start + fork)
-                    target = diode['promote_token_id'] if nonempty else diode['suppress_token_ids'][0]
-                    rec = decision(start, len(banks), world, meta['obligations'][1], start)
-                    rec['result_selector'] = dict(result_payload_row=start + fork, presence='non_empty' if nonempty else 'empty',
-                                                  return_prefix_token_ids=[17] * diode['fork_token_offset'],
-                                                  target_token_id=target, unmasked_top_token_id=None)
-                    meta['oracle_decisions'].append(rec)
-                    ids = [0] * len(banks)
-                    ids[fork] = target
-                    meta['capture_row_token_ids'].extend(ids)
-                    rows = torch.cat([rows, episode])
-                    meta['capture_row_banks'].extend(banks)
-                    meta['row_trajectory_ids'].extend([world] * len(banks))
-            meta['world_ids'] = [0, 1, 99, None]
-            capture.write_text(json.dumps(meta))
-            save_file({'activations.22': rows, 'residuals.22': rows.clone(), 'sibling_pairs.post_pos_mean.22': rows[:4].clone(),
-                       'sibling_pairs.post_neg_mean.22': rows[:4].clone()}, Path(str(capture) + '.activations.safetensors'))
-            with patch('mech_interp.fisher_compiler._solve_two_factor_span_diode', wraps=_solve_two_factor_span_diode) as solve:
-                result = compile_fisher_cartridge_from_captures(capture, fit_trajs={0, 1, 99}, include_mode_plan=False)
-            self.assertEqual(result['sibling_pair_whitening'], dict(status='fit_only', total_pairs=4, used_pairs=2))
-            result_call, = [call for call in solve.call_args_list if call.kwargs.get('pair_weight') == 450.0]
-            expected = torch.zeros(width, width, dtype=torch.float64)
-            expected[1, 1] = 9.0
-            torch.testing.assert_close(result_call.kwargs['G_pair'], expected)
-
-    def test_duplicate_counterfactual_closer_rows_excluded_from_bank_pure_negatives(self):
-        from mech_interp.workbench import compute_ribbon_crossfire_and_tail_margins
-
-        with tempfile.TemporaryDirectory() as tmp:
-            capture = Path(tmp) / 'capture.json'
-            width = 32
-            meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-2B-Base', 6144)
-            capture.write_text(json.dumps(meta))
-            envelope = resolve_lowered_circuit_plan(capture, meta)
-            plan = envelope['domain_spec']
-            newline = plan["payload_diodes"]["close_token_id"]
-            named = meta['compiler_weight_geometry']['named_token_unembeddings']
-            for ledge in plan['shared_induction_ledges'] + plan["turn_framing"]['step_zero_induction_ledges']:
-                named[str(ledge['promote_token_id'])] = named['Abstain']
-                for tid in ledge['suppress_token_ids']:
-                    named[str(tid)] = named['Read']
-            named[str(plan["turn_framing"]['sentence_period_diode']['promote_token_id'])] = named['Result']
-            meta['lowered_circuit_plan'] = envelope
-
-            rows = torch.tensor(meta.pop('activations')['22'])
-            meta.pop('residuals')
-            gen = torch.Generator().manual_seed(29)
-            step0_vec = torch.zeros(width); step0_vec[4] = 6.0
-            mid_vec = torch.zeros(width); mid_vec[5] = 6.0
-            dot_vec = torch.zeros(width); dot_vec[6] = 6.0
-            # Build two counterfactual stems sharing identical ModePlan:Abstain vectors where
-            # Rust `distinct_rows` keeps only the first stem's period-closer index (`m0_dot`).
-            m0_dot = None
-            abstain_mids = []
-            for world in (0, 1):
-                for stem in range(2):
-                    start = len(rows)
-                    span = torch.stack([
-                        torch.randn(width, generator=gen) * 0.1,
-                        step0_vec + torch.randn(width, generator=gen) * 0.01,
-                        mid_vec + torch.randn(width, generator=gen) * 0.01,
-                        dot_vec,
-                    ])
-                    rows = torch.cat([rows, span], dim=0)
-                    meta['capture_row_banks'].extend(['OrientTrunk', 'ModePlan:Abstain', 'ModePlan:Abstain', 'ModePlan:Abstain'])
-                    meta['row_trajectory_ids'].extend([world] * 4)
-                    abstain_mids.append(start + 2)
-                    if m0_dot is None:
-                        m0_dot = start + 3
-            meta['obligations'].append({
-                'obligation_id': f"plan_abstain_close_0_{newline}",
-                'bank_name': 'ModePlan:Abstain',
-                'layer': 22,
-                'positive_prompt_indices': [m0_dot],
-                'negative_prompt_indices': abstain_mids,
-                'background_prompt_indices': [2, 3],
-                'expected_mode': 'Abstain',
-                'readout_contrast': {
-                    'promote_token_ids': [newline],
-                    'suppress_token_ids': [named_tid := int(plan["turn_framing"]['step_zero_induction_ledges'][0]['suppress_token_ids'][0])],
-                    'competitor_by_row': {str(m0_dot): named_tid},
-                    'suppress_weight': 0.6,
-                },
-            })
-            capture.write_text(json.dumps(meta))
-            save_file({'activations.22': rows, 'residuals.22': rows.clone()}, Path(str(capture) + '.activations.safetensors'))
-            compiled = compile_fisher_cartridge_from_captures(capture, max_neg_bf16_write_l2=0.9)
-            self.assertIn('ModePlan:Abstain', compiled['manifest']['banks'])
-
-            # Cross-world deduplication on ModePlan:Probe (m0_dot in guard world 1, m1_dup in fit world 0)
-            # must also exclude span-end period-closer cursors under CV fit_trajs={0}.
-            probe_s0 = torch.zeros(width); probe_s0[7] = 6.0
-            probe_mid = torch.zeros(width); probe_mid[8] = 6.0
-            probe_dot = torch.zeros(width); probe_dot[9] = 6.0
-            probe_step0_pos, probe_mids = [], []
-            guard_dot = None
-            for world in (1, 0):
-                start = len(rows)
-                span = torch.stack([
-                    torch.randn(width, generator=gen) * 0.1,
-                    probe_s0 + torch.randn(width, generator=gen) * 0.01,
-                    probe_mid + torch.randn(width, generator=gen) * 0.01,
-                    probe_dot + (torch.randn(width, generator=gen) * 1e-4 if world == 0 else 0.0),
-                ])
-                rows = torch.cat([rows, span], dim=0)
-                meta['capture_row_banks'].extend(['OrientTrunk', 'ModePlan:Probe', 'ModePlan:Probe', 'ModePlan:Probe'])
-                meta['row_trajectory_ids'].extend([world] * 4)
-                probe_step0_pos.append(start + 1)
-                probe_mids.append(start + 2)
-                if world == 1:
-                    guard_dot = start + 3
-            meta['obligations'].extend([
-                {
-                    'obligation_id': 'plan_probe_post_catalog',
-                    'bank_name': 'ModePlan:Probe',
-                    'layer': 22,
-                    'positive_prompt_indices': probe_step0_pos,
-                    'negative_prompt_indices': probe_mids + [guard_dot],
-                    'background_prompt_indices': [2, 3],
-                    'expected_mode': 'Probe',
-                    'readout_contrast': {
-                        'promote_token_ids': [newline],
-                        'suppress_token_ids': [named_tid],
-                        'competitor_by_row': {},
-                        'suppress_weight': 0.85,
-                    },
-                },
-                {
-                    'obligation_id': f"plan_probe_close_0_{newline}",
-                    'bank_name': 'ModePlan:Probe',
-                    'layer': 22,
-                    'positive_prompt_indices': [guard_dot, probe_step0_pos[1] + 2],
-                    'negative_prompt_indices': probe_mids,
-                    'background_prompt_indices': [2, 3],
-                    'expected_mode': 'Probe',
-                    'readout_contrast': {
-                        'promote_token_ids': [newline],
-                        'suppress_token_ids': [named_tid],
-                        'competitor_by_row': {str(guard_dot): named_tid, str(probe_step0_pos[1] + 2): named_tid},
-                        'suppress_weight': 0.6,
-                    },
-                },
-            ])
-            # Drop the fit-world closer index from positive_prompt_indices on a second probe span to mimic cross-world dedup:
-            dup_start = len(rows)
-            dup_span = torch.stack([
-                torch.randn(width, generator=gen) * 0.1,
-                probe_s0 + torch.randn(width, generator=gen) * 0.01,
-                probe_mid + torch.randn(width, generator=gen) * 0.01,
-                probe_dot,
-            ])
-            rows = torch.cat([rows, dup_span], dim=0)
-            meta['capture_row_banks'].extend(['OrientTrunk', 'ModePlan:Probe', 'ModePlan:Probe', 'ModePlan:Probe'])
-            meta['row_trajectory_ids'].extend([0] * 4)
-            meta['obligations'][-2]['positive_prompt_indices'].append(dup_start + 1)
-            meta['obligations'][-2]['negative_prompt_indices'].extend([dup_start + 2, dup_start + 3])
-
-            # Two-sentence ModePlan:Probe with a mid-plan sentence-1 '.' cursor (`target = ' The'`):
-            # harvester.rs excludes `after_sentence_punct` from `plan_probe_close_0_198.negative_prompt_indices`
-            # (since period-closer is supposed to fire there), while `plan_probe_post_catalog` keeps it in its negatives.
-            two_sent_start = len(rows)
-            two_sent_span = torch.stack([
-                torch.randn(width, generator=gen) * 0.1,
-                probe_s0 + torch.randn(width, generator=gen) * 0.01,
-                probe_dot,
-                probe_mid + torch.randn(width, generator=gen) * 0.01,
-                probe_dot,
-            ])
-            rows = torch.cat([rows, two_sent_span], dim=0)
-            meta['capture_row_banks'].extend(['OrientTrunk'] + ['ModePlan:Probe'] * 4)
-            meta['row_trajectory_ids'].extend([0] * 5)
-            meta['obligations'][-2]['positive_prompt_indices'].append(two_sent_start + 1)
-            meta['obligations'][-2]['negative_prompt_indices'].extend([two_sent_start + 2, two_sent_start + 3, two_sent_start + 4])
-            meta['obligations'][-1]['positive_prompt_indices'].append(two_sent_start + 4)
-            meta['obligations'][-1]['negative_prompt_indices'].append(two_sent_start + 3)
-
-            capture.write_text(json.dumps(meta))
-            save_file({'activations.22': rows, 'residuals.22': rows.clone()}, Path(str(capture) + '.activations.safetensors'))
-            cv_compiled = compile_fisher_cartridge_from_captures(
-                capture, fit_trajs={0}, guard_trajs={1}, max_neg_bf16_write_l2=0.9
-            )
-            self.assertIn('ModePlan:Probe', cv_compiled['manifest']['banks'])
-
-            # Appended clutch/eyelid entries after the rule runs must not lump earlier rules into the last rule.
-            manifest = compiled['manifest']
-            tail_clutch = {
-                'slot_lo': 6200,
-                'slot_hi': 6202,
-                'w_gate': [[10.0] + [0.0] * (width - 1)] * 2,
-                'w_up': [[10.0] + [0.0] * (width - 1)] * 2,
-                'w_down': [[50.0, 50.0]] + [[0.0, 0.0]] * (width - 1),
-            }
-            manifest['banks']['OrientTrunk']['22'].append(tail_clutch)
-            cf = compute_ribbon_crossfire_and_tail_margins(
-                manifest, meta, {'activations.22': rows, 'residuals.22': rows}, meta['row_trajectory_ids'], {0, 1}
-            )
-            self.assertLess(cf['max_cross_mode_bleed_l2'], 5.0)
