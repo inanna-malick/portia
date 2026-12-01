@@ -74,6 +74,32 @@ pub(super) fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize
 }
 
 #[test]
+fn measured_sql_readouts_recheck_installed_tied_head_and_final_rmsnorm() {
+    use crate::cartridge_compile::{CompileCartridgeInputSpec, CompilerWeightGeometrySpec};
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, vocab) = (8, 32);
+    write_tiny_qwen3_ckpt(tmp.path(), d, 16, vocab);
+    let mut spec = CompileCartridgeInputSpec {
+        compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::DirectWeight,
+            norm_weight: vec![1.; d],
+            named_token_unembeddings: [("7".to_owned(), vec![0.125; d])].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let input = tmp.path().join("capture.json");
+    spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap();
+    let g = spec.compiler_weight_geometry.as_mut().unwrap();
+    g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.25;
+    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("captured W_U row"));
+    let g = spec.compiler_weight_geometry.as_mut().unwrap();
+    g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.125;
+    g.norm_weight[1] = 0.;
+    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("final normalization"));
+}
+
+#[test]
 fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_widen_guards() {
     let tmp = tempfile::tempdir().unwrap();
     let (d, m, vocab) = (4usize, 6usize, 32usize);
