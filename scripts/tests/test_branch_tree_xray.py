@@ -724,6 +724,12 @@ class TestBranchTreeXray(unittest.TestCase):
                     loaded = load_xray_eval_source(path)["episodes"][0]
                     archived = reconstruct_node_lineage_spans(loaded, 1, stop_before_turn=0)
                     self.assertEqual(archived["spans"][0], ("Base", "Base", raw, "env_socket", tuple(raw.encode())))
+                if key == "rollout":
+                    ep["nodes"][0]["sql_socket_span"] = span
+                    path.write_text(json.dumps(rep))
+                    with self.assertRaisesRegex(ValueError, "lean socket and full rollout"):
+                        load_xray_eval_source(path)
+                    del ep["nodes"][0]["sql_socket_span"]
                 span["kind"]["EnvironmentSocket"]["socket"]["access"] = "read_only"
                 path.write_text(json.dumps(rep))
                 loaded = load_xray_eval_source(path)["episodes"][0]

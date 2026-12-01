@@ -243,6 +243,8 @@ def _recorded_socket_span(room: dict) -> dict | None:
     """Return the actual cold socket from a lean room or its full calibration history."""
     lean = room.get("sql_socket_span")
     rollout = room.get("rollout") or {}
+    if lean is not None and room.get("rollout") is not None:
+        raise ValueError("lean socket and full rollout cannot both supply the environment socket")
     spans = rollout.get("spans") or room.get("spans") or (room.get("turns") or [{}])[0].get("spans") or []
     first = spans[0] if spans else None
     full = first if first and isinstance(first.get("kind"), dict) and "EnvironmentSocket" in first["kind"] else None
