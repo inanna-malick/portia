@@ -41,7 +41,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                 &permanent,
                 &banks,
                 &self.native_slot_replacements,
-                &self.pin_intents,
+                self.pin_intents.iter().map(super::super::PinIntentSpec::executable).collect::<Vec<_>>(),
                 &self.vocab_patches,
                 &self.softcapped_swiglu,
                 &self.mode_grammars,

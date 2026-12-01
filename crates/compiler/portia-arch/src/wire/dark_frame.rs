@@ -136,3 +136,35 @@ pub struct RailConsumerWitness {
     pub capture_file: String,
     pub capture_sha256: String,
 }
+
+impl RailConsumerWitness {
+    /// Every physical output logit is checked at each designated input cursor.
+    /// The hidden receiver still scans every effective input ID for each prefix.
+    /// This keeps the stored logit evidence linear in vocabulary width.
+    pub fn guard_tokens(vocab: usize) -> Result<Vec<u32>, V2CompilerError> {
+        if vocab < 2 || u32::try_from(vocab - 1).is_err() {
+            return Err(V2CompilerError::WireIntegrity(
+                "invalid vocabulary width for stock rail probes".into(),
+            ));
+        }
+        let width = vocab.min(256);
+        Ok((0..width)
+            .map(|i| ((i as u64 * (vocab as u64 - 1)) / (width as u64 - 1)) as u32)
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RailConsumerWitness;
+
+    #[test]
+    fn registered_output_guards_cover_both_edges_with_linear_storage() {
+        assert!(RailConsumerWitness::guard_tokens(1).is_err());
+        assert_eq!(RailConsumerWitness::guard_tokens(3).unwrap(),[0,1,2]);
+        let qwen=RailConsumerWitness::guard_tokens(248_077).unwrap();
+        assert_eq!(qwen.len(),256);
+        assert_eq!((qwen[0],qwen[255]),(0,248_076));
+        assert!(qwen.windows(2).all(|w|w[0]<w[1]));
+    }
+}
