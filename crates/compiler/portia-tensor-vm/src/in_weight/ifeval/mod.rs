@@ -6,7 +6,11 @@ use crate::automaton::{
     TOK_BIT_HAS_ASCII_UPPER, TOK_BIT_HAS_COMMA, TURN_EVT_NONE, TURN_FLAG_IN_ASSISTANT,
     TURN_FLAG_IN_PROMPT,
 };
-use crate::{TensorVmBundle, TensorVmError};
+use crate::{
+    lexer::{COL_LEADING_SPACE, COL_PRIMARY_INT_VAL, COL_PRIMARY_NUM_DIGITS},
+    vm::PromptCountCapture,
+    ReferenceTensorVm, TensorVmBundle, TensorVmError,
+};
 use std::collections::BTreeMap;
 
 mod cascade;
@@ -26,8 +30,9 @@ const OUTPUT_BITS: [i32; 4] = [
 /// `next[state][class]` consumes one BPE token. The output bits suppress
 /// comma, uppercase, lowercase and premature stop/emoji vocabulary rows.
 #[derive(Debug)]
-pub struct IFEvalLexicalMachine {
+pub struct NativeIfevalProgram {
     cascade: Option<cascade::Cascade>,
+    horizon: usize,
     token_class: Vec<usize>,
     next: Vec<Vec<usize>>,
     mask: Vec<u8>,
@@ -37,9 +42,52 @@ pub struct IFEvalLexicalMachine {
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct State {
     layout: layout::LayoutState,
+    capture: PromptCountCapture,
+    minima: Minima,
     turn: usize,
     latch: usize,
     flags: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Minima {
+    Counts([i32; 2]),
+    OutsideContext,
+}
+
+impl Default for Minima {
+    fn default() -> Self {
+        Self::Counts([0, 0])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InputClass {
+    turn: usize,
+    latch: usize,
+    layout: usize,
+    aux: usize,
+    token: u32,
+}
+
+fn numerical_units(tables: &CompiledMealyTables) -> bool {
+    let mut seen =
+        vec![false; tables.prompt_latch_next_state.len() / tables.num_prompt_latch_classes];
+    let mut pending = vec![0];
+    let units = PromptRuleId::UnitWord.bit() | PromptRuleId::UnitSentence.bit();
+    while let Some(s) = pending.pop() {
+        if std::mem::replace(&mut seen[s], true) {
+            continue;
+        }
+        for c in 0..tables.num_prompt_latch_classes {
+            let p = s * tables.num_prompt_latch_classes + c;
+            if tables.prompt_rule_hits_u64(p) & units != 0 {
+                return true;
+            }
+            pending.push(tables.prompt_latch_next_state[p] as usize);
+        }
+    }
+    false
 }
 
 fn invalid(reason: impl Into<String>) -> TensorVmError {
@@ -51,9 +99,11 @@ impl State {
         self,
         tables: &CompiledMealyTables,
         cfg: &crate::automaton::ConstraintSpec,
-        (turn_class, latch_class, l_class, a_class): (usize, usize, usize, usize),
+        c: InputClass,
+        tracker: Option<&mut ReferenceTensorVm>,
+        cap: i32,
     ) -> Result<Self, TensorVmError> {
-        let turn_idx = self.turn * tables.num_turn_classes + turn_class;
+        let turn_idx = self.turn * tables.num_turn_classes + c.turn;
         let turn = tables.turn_next_state[turn_idx] as usize;
         let prompt = |s| tables.turn_state_flags[s] & TURN_FLAG_IN_PROMPT != 0;
         if !prompt(self.turn) || !prompt(turn) || tables.turn_events[turn_idx] != TURN_EVT_NONE {
@@ -62,24 +112,32 @@ impl State {
             if tables.turn_state_flags[turn] & TURN_FLAG_IN_ASSISTANT != 0
                 && tables.turn_events[turn_idx] == TURN_EVT_NONE
             {
-                layout.step(tables, cfg, self.flags, l_class, a_class);
+                if let Minima::Counts(minima) = self.minima {
+                    layout.step(tables, cfg, self.flags, minima, c.layout, c.aux);
+                }
             } else {
                 layout = Default::default();
             }
             return Ok(Self {
                 layout,
+                capture: Default::default(),
+                minima: self.minima,
                 turn,
                 latch: 0,
                 flags: self.flags,
             });
         }
-        let cell = self.latch * tables.num_prompt_latch_classes + latch_class;
+        let cell = self.latch * tables.num_prompt_latch_classes + c.latch;
         let hits = tables.prompt_rule_hits_u64(cell);
         let supported = PromptRuleId::NoComma.bit()
             | PromptRuleId::LowercaseEnglish.bit()
             | PromptRuleId::UppercaseEnglish.bit()
             | PromptRuleId::Postscript.bit()
-            | PromptRuleId::PostscriptPps.bit();
+            | PromptRuleId::PostscriptPps.bit()
+            | PromptRuleId::CmpGe.bit()
+            | PromptRuleId::CmpGt.bit()
+            | PromptRuleId::UnitWord.bit()
+            | PromptRuleId::UnitSentence.bit();
         if hits & !supported != 0 {
             return Err(invalid(format!(
                 "lexical IFEval lowering cannot realize reachable prompt rule bits {:#x}",
@@ -102,7 +160,17 @@ impl State {
         if hits & PromptRuleId::PostscriptPps.bit() != 0 {
             flags |= layout::POSTSCRIPT | layout::PPS;
         }
+        let (capture, minima) = match (tracker, self.minima) {
+            (Some(vm), Minima::Counts(minima)) => {
+                let (capture, counts) =
+                    vm.project_count_token(self.capture, minima, self.latch, c.token, cap);
+                (capture, Minima::Counts(counts))
+            }
+            _ => (Default::default(), self.minima),
+        };
         Ok(Self {
+            capture,
+            minima,
             layout: Default::default(),
             turn,
             latch: tables.prompt_latch_next_state[cell] as usize,
@@ -111,7 +179,7 @@ impl State {
     }
 }
 
-impl IFEvalLexicalMachine {
+impl NativeIfevalProgram {
     pub fn token_classes(&self) -> &[usize] {
         &self.token_class
     }
@@ -125,7 +193,12 @@ impl IFEvalLexicalMachine {
         &self.next
     }
 
-    pub fn compile(bundle: &TensorVmBundle) -> Result<Self, TensorVmError> {
+    pub fn compile(bundle: &TensorVmBundle, horizon: usize) -> Result<Self, TensorVmError> {
+        if horizon == 0 {
+            return Err(invalid(
+                "native IFEval requires a positive physical horizon",
+            ));
+        }
         let cfg = &bundle.manifest.config;
         let allowed = crate::automaton::ConstraintSpec {
             ban_commas: cfg.constraints.ban_commas,
@@ -150,6 +223,20 @@ impl IFEvalLexicalMachine {
             ));
         }
         let tables = &bundle.mealy;
+        let mut numeric =
+            numerical_units(tables).then(|| ReferenceTensorVm::new(bundle.clone(), 1));
+        let per_token = tables
+            .layout_deltas
+            .chunks_exact(crate::automaton::BASE_LAYOUT_COUNTERS)
+            .flat_map(|row| {
+                [
+                    row[crate::automaton::CounterIndex::Words.idx()],
+                    row[crate::automaton::CounterIndex::Sentences.idx()],
+                ]
+            })
+            .max()
+            .unwrap_or(0) as usize;
+
         let mut class_ids = BTreeMap::new();
         let mut classes = Vec::new();
         let initial_classes = tables
@@ -157,19 +244,38 @@ impl IFEvalLexicalMachine {
             .chunks_exact(NUM_IFEVAL_TOK_COLS)
             .enumerate()
             .map(|(tid, row)| {
+                let lx = bundle.lexer.row(tid as u32);
+                let integer = numeric.as_ref().map(|_| {
+                    (
+                        row[3] & 0x7fff,
+                        lx[COL_PRIMARY_NUM_DIGITS],
+                        lx[COL_PRIMARY_INT_VAL],
+                        lx[COL_LEADING_SPACE],
+                        tables.tok_constraint_bits[tid]
+                            & crate::automaton::TOK_BIT_PROMPT_CLAUSE_END,
+                    )
+                });
                 let class = (
                     row[2] as usize,
                     ((row[3] >> 15) & 0x7fff) as usize,
                     tables.tok_layout_class[tid] as usize,
                     ((row[0] >> 15) & 0x7fff) as usize,
+                    integer,
                 );
                 *class_ids.entry(class).or_insert_with(|| {
-                    classes.push(class);
+                    classes.push(InputClass {
+                        turn: class.0,
+                        latch: class.1,
+                        layout: class.2,
+                        aux: class.3,
+                        token: tid as u32,
+                    });
                     classes.len() - 1
                 })
             })
             .collect::<Vec<_>>();
         let mut states = vec![State::default()];
+        let mut depths = vec![0usize];
         let mut ids = BTreeMap::from([(State::default(), 0)]);
         let mut mask = Vec::new();
         let mut next = Vec::new();
@@ -180,48 +286,56 @@ impl IFEvalLexicalMachine {
                 ));
             }
             let s = states[next.len()];
+            let depth = depths[next.len()];
+            let max_future = horizon
+                .saturating_sub(depth + 1)
+                .saturating_mul(per_token)
+                .saturating_add(1)
+                .min(100_000) as i32;
             mask.push(
                 if tables.turn_state_flags[s.turn] & TURN_FLAG_IN_ASSISTANT != 0 {
-                    s.layout.mask(tables, &cfg.constraints, s.flags)?
+                    match s.minima {
+                        Minima::Counts(minima) => {
+                            s.layout.mask(tables, &cfg.constraints, s.flags, minima)?
+                        }
+                        Minima::OutsideContext => {
+                            (s.flags & 7) | u8::from(cfg.constraints.ban_commas) | 8
+                        }
+                    }
                 } else {
                     0
                 },
             );
             let mut row = Vec::with_capacity(classes.len());
             for &c in &classes {
-                let dst = s.advance(tables, &cfg.constraints, c)?;
+                if depth == horizon {
+                    row.push(0);
+                    continue;
+                }
+                let mut dst = s.advance(
+                    tables,
+                    &cfg.constraints,
+                    c,
+                    numeric.as_mut(),
+                    max_future + 1,
+                )?;
+                if tables.turn_state_flags[dst.turn] & TURN_FLAG_IN_PROMPT != 0
+                    && matches!(dst.minima, Minima::Counts(v) if v.iter().any(|&n| n > max_future))
+                {
+                    // An already committed monotone obligation now exceeds every answer
+                    // suffix. No later prompt can discharge or reduce it.
+                    dst.minima = Minima::OutsideContext;
+                    dst.capture = Default::default();
+                }
                 row.push(*ids.entry(dst).or_insert_with(|| {
                     states.push(dst);
+                    depths.push(depth + 1);
                     states.len() - 1
                 }));
             }
             next.push(row);
         }
-        // Partition refinement on emitted mask and all physical token transitions.
-        // State zero is always in partition zero, including after minimization.
-        let mut partition = vec![0; states.len()];
-        loop {
-            let mut by_signature = BTreeMap::new();
-            let refined = (0..states.len())
-                .map(|i| {
-                    let key = (
-                        mask[i],
-                        next[i].iter().map(|&d| partition[d]).collect::<Vec<_>>(),
-                    );
-                    let id = by_signature.len();
-                    *by_signature.entry(key).or_insert(id)
-                })
-                .collect::<Vec<_>>();
-            if refined == partition {
-                break;
-            }
-            partition = refined;
-        }
-        let count = partition.iter().max().copied().unwrap_or(0) + 1;
-        let mut representatives = vec![0; count];
-        for (i, &p) in partition.iter().enumerate() {
-            representatives[p] = i;
-        }
+        let (partition, representatives) = minimize_with_horizon(&next, &mask, &depths, horizon);
         let mut compact = representatives
             .iter()
             .map(|&s| next[s].iter().map(|&t| partition[t]).collect::<Vec<_>>())
@@ -229,7 +343,10 @@ impl IFEvalLexicalMachine {
         let masks = representatives.iter().map(|&s| mask[s]).collect::<Vec<_>>();
         let mut cascade = cascade::Cascade::prove(
             tables,
-            &classes.iter().map(|v| (v.0, v.1)).collect::<Vec<_>>(),
+            &classes
+                .iter()
+                .map(|v| (v.turn, v.latch))
+                .collect::<Vec<_>>(),
             &compact,
             &masks,
         );
@@ -266,6 +383,7 @@ impl IFEvalLexicalMachine {
             }
         }
         Ok(Self {
+            horizon,
             cascade,
             token_class: initial_classes.iter().map(|&c| remap[c]).collect(),
             mask: representatives.iter().map(|&s| mask[s]).collect(),
@@ -282,4 +400,53 @@ impl IFEvalLexicalMachine {
                 .collect(),
         })
     }
+}
+
+/// Two states that agree on every suffix still available at their shortest
+/// occurrence can share a physical code. Always use the shallower state's
+/// transitions so that substitution also preserves all longer eligible suffixes.
+fn minimize_with_horizon(
+    next: &[Vec<usize>],
+    mask: &[u8],
+    depths: &[usize],
+    horizon: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let states = next.len();
+    let mut levels = vec![mask.iter().map(|&m| usize::from(m)).collect::<Vec<_>>()];
+    while levels.len() <= horizon {
+        let last = levels.last().expect("output partition");
+        let mut keys = BTreeMap::new();
+        let refined = (0..states)
+            .map(|i| {
+                let k = (
+                    mask[i],
+                    next[i].iter().map(|&d| last[d]).collect::<Vec<_>>(),
+                );
+                let id = keys.len();
+                *keys.entry(k).or_insert(id)
+            })
+            .collect::<Vec<_>>();
+        if refined == *last {
+            break;
+        }
+        levels.push(refined);
+    }
+    let mut indices = vec![BTreeMap::new(); levels.len()];
+    let mut partition = Vec::with_capacity(states);
+    let mut reps = Vec::new();
+    for (i, &d) in depths.iter().enumerate() {
+        let k = (horizon - d).min(levels.len() - 1);
+        let key = levels[k][i];
+        if let Some(&id) = indices[k].get(&key) {
+            partition.push(id);
+        } else {
+            let id = reps.len();
+            reps.push(i);
+            partition.push(id);
+            for (level, index) in levels.iter().zip(&mut indices) {
+                index.entry(level[i]).or_insert(id);
+            }
+        }
+    }
+    (partition, reps)
 }

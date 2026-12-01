@@ -12,7 +12,7 @@ root = Path(sys.argv[2])
 abi = json.loads((root / "abi.json").read_text())
 base = root / "base"
 tok = Tokenizer.from_file(str(base / "tokenizer.json"))
-readout = 1 + abi["num_classes"] + 2 * abi["states"]
+readout = 1 + abi["num_classes"] + 2 * abi["state_wires"]
 
 
 @torch.inference_mode()

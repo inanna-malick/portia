@@ -1,8 +1,8 @@
-//! Each recurrent layer shifts the previous layer's one-hot DFA state by one
+//! Each recurrent layer shifts the previous layer's binary DFA state by one
 //! position using the stock depthwise convolution. Its SwiGLUs index the native
 //! transition with the current lexical class. At depth d every position before
 //! d contains the exact state of the complete prefix (induction on d).
-use super::{invalid, IFEvalLexicalMachine};
+use super::{invalid, NativeIfevalProgram};
 use crate::in_weight::zeros;
 use crate::TensorVmError;
 use safetensors_surgeon::{
@@ -32,12 +32,23 @@ pub struct NativeIfevalLayout {
     pub readout_count: usize,
     pub classes: usize,
     pub states: usize,
+    pub state_wires: usize,
     pub max_sequence_tokens: usize,
 }
 
 type Terms = Vec<(usize, f32)>;
 
-impl IFEvalLexicalMachine {
+impl NativeIfevalProgram {
+    /// Width of one scratch bank. The general machine encodes the quotient
+    /// state in binary; the persistent factorization shares the same two banks.
+    pub fn state_wires(&self) -> usize {
+        let binary =
+            (usize::BITS - self.next.len().saturating_sub(1).leading_zeros()).max(1) as usize;
+        self.cascade.as_ref().map_or(binary, |m| {
+            binary.max((m.cue.events.len() + m.header.events.len() + 11).div_ceil(2))
+        })
+    }
+
     pub fn layout(
         &self,
         g: &Qwen35GeometryWitness,
@@ -58,6 +69,7 @@ impl IFEvalLexicalMachine {
         }
         let classes = self.next[0].len();
         let states = self.next.len();
+        let state_wires = self.state_wires();
         let lexical = ports
             .first
             .checked_add(1)
@@ -66,10 +78,10 @@ impl IFEvalLexicalMachine {
             .checked_add(classes)
             .ok_or_else(|| invalid("invalid state port"))?;
         let delayed = state
-            .checked_add(states)
+            .checked_add(state_wires)
             .ok_or_else(|| invalid("invalid delayed port"))?;
         let readout = delayed
-            .checked_add(states)
+            .checked_add(state_wires)
             .ok_or_else(|| invalid("invalid readout port"))?;
         let max_sequence_tokens = (0..g.num_hidden_layers())
             .filter(|&i| g.layer_type(i) == Some(Qwen35LayerType::LinearAttention))
@@ -84,11 +96,11 @@ impl IFEvalLexicalMachine {
             .is_none_or(|end| end > g.hidden_size())
             || max_sequence_tokens == 0
         {
-            return Err(invalid(format!("native lexical IFEval needs {} lexical ports and two banks of {} states plus {} readouts",classes,states,readout_count)));
+            return Err(invalid(format!("native lexical IFEval needs {} lexical ports and two banks of {} states plus {} readouts",classes,state_wires,readout_count)));
         }
         let persistent = self.cascade.as_ref().is_some_and(|m| {
             max_sequence_tokens >= 3
-                && (m.cue.events.len() + m.header.events.len() + 11) <= 2 * states
+                && (m.cue.events.len() + m.header.events.len() + 11) <= 2 * state_wires
                 && g.linear_value_head_dim() > m.cue.events.len().max(m.header.events.len()).max(2)
         });
         Ok(NativeIfevalLayout {
@@ -102,10 +114,11 @@ impl IFEvalLexicalMachine {
             readout_count,
             classes,
             states,
+            state_wires,
             max_sequence_tokens: if persistent {
-                1024
+                1024.min(self.horizon)
             } else {
-                max_sequence_tokens
+                max_sequence_tokens.min(self.horizon)
             },
         })
     }
@@ -129,7 +142,7 @@ impl IFEvalLexicalMachine {
         let v = g.linear_value_head_dim();
         let group = g.linear_num_value_heads() / g.linear_num_key_heads();
         let taps = g.linear_conv_kernel_dim();
-        let dk = abi.states.div_ceil(v - 1);
+        let dk = abi.state_wires.div_ceil(v - 1);
         let dv = dk * group;
         let epsilon = g.rms_norm_eps();
         let norm = ((ports.ballast * ports.ballast + 3. * ports.unit * ports.unit) / (h as f32)
@@ -154,7 +167,7 @@ impl IFEvalLexicalMachine {
         let mut cv = zeros(dv * v, taps)?;
         for head in 0..dk {
             let start = head * (v - 1);
-            let count = (abi.states - start).min(v - 1);
+            let count = (abi.state_wires - start).min(v - 1);
             let base = head * group * v;
             q[head * k * h + abi.constant] = 12. / nc;
             beta[head * group * h + abi.constant] = 24. / nc;
@@ -186,22 +199,12 @@ impl IFEvalLexicalMachine {
         let layers = (0..g.num_hidden_layers())
             .filter(|&l| g.layer_type(l) == Some(Qwen35LayerType::LinearAttention))
             .collect::<Vec<_>>();
+        let predicates = transition_cubes(&self.next);
         for &layer in &layers {
             let last = Some(&layer) == layers.last();
-            let dst = |s: usize, sign: f32| -> Terms {
-                let mut wires = vec![(abi.state + s, sign * ports.unit)];
-                if last {
-                    for bit in 0..abi.readout_count {
-                        if self.mask[s] & (1 << bit) != 0 {
-                            wires.push((abi.readout + bit, sign * ports.unit));
-                        }
-                    }
-                }
-                wires
-            };
-            // Constant SiLU gates remove the previous layer's state and scratch.
-            // The other gates select a token class; their up projection selects
-            // the previous state. At byte zero the delayed state is all zero.
+            // Every selected cube contributes a digital next-state word. A pair
+            // of separated SiLU knees gives the match gate a flat, unit plateau
+            // on either side of the decision margin.
             let mut slots: Vec<(Terms, Terms, Terms)> = Vec::new();
             for lane in abi.state..abi.readout {
                 slots.push((
@@ -210,28 +213,34 @@ impl IFEvalLexicalMachine {
                     vec![(lane, -ports.unit / silu)],
                 ));
             }
-            for c in 0..abi.classes {
-                let gate = vec![(abi.lexical + c, 1. / nu)];
-                let base = self.next[0][c];
-                slots.push((
-                    gate.clone(),
-                    vec![(abi.constant, 1. / nc / silu)],
-                    dst(base, 1.),
-                ));
-                let mut groups = BTreeMap::<usize, Terms>::new();
-                for s in 1..abi.states {
-                    let target = self.next[s][c];
-                    if target != base {
-                        groups
-                            .entry(target)
-                            .or_default()
-                            .push((abi.delayed + s, 1. / nu / silu));
+            for (&(care, ones, target), classes) in &predicates {
+                let mut selector = Vec::new();
+                let mut required = ones.count_ones() as f32;
+                for bit in 0..abi.state_wires {
+                    if care & (1usize << bit) != 0 {
+                        let sign = if ones & (1usize << bit) != 0 { 1. } else { -1. };
+                        selector.push((abi.delayed + bit, sign * 64. / nu));
                     }
                 }
-                for (target, up) in groups {
-                    let mut down = dst(base, -1.);
-                    down.extend(dst(target, 1.));
-                    slots.push((gate.clone(), up, down));
+                if classes.len() != abi.classes {
+                    required += 1.;
+                    selector.extend(classes.iter().map(|&c| (abi.lexical + c, 64. / nu)));
+                }
+                let mut word = (0..abi.state_wires)
+                    .filter(|&bit| target & (1usize << bit) != 0)
+                    .map(|bit| (abi.state + bit, ports.unit))
+                    .collect::<Terms>();
+                if last {
+                    word.extend(
+                        (0..abi.readout_count)
+                            .filter(|&bit| self.mask[target] & (1 << bit) != 0)
+                            .map(|bit| (abi.readout + bit, ports.unit)),
+                    );
+                }
+                for (offset, sign) in [(0.75, 1.), (0.25, -1.)] {
+                    let mut gate = selector.clone();
+                    gate.push((abi.constant, 64. * (offset - required) / nc));
+                    slots.push((gate, vec![(abi.constant, sign / (32. * nc))], word.clone()));
                 }
             }
             let n = slots.len();
@@ -262,6 +271,53 @@ impl IFEvalLexicalMachine {
     }
 }
 
+/// Prefix cubes partition the reachable binary state codes. Input columns with
+/// the same cube and destination use one categorical selector.
+fn transition_cubes(next: &[Vec<usize>]) -> BTreeMap<(usize, usize, usize), Vec<usize>> {
+    type Cubes = BTreeMap<(usize, usize, usize), Vec<usize>>;
+    fn visit(
+        cubes: &mut Cubes,
+        rows: &[Vec<usize>],
+        class: usize,
+        care: usize,
+        ones: usize,
+        split: usize,
+    ) {
+        let target = rows[0][class];
+        if rows.iter().all(|row| row[class] == target) {
+            if target != 0 {
+                cubes.entry((care, ones, target)).or_default().push(class);
+            }
+            return;
+        }
+        if rows.len() <= split {
+            visit(cubes, rows, class, care, ones, split / 2);
+            return;
+        }
+        visit(cubes, &rows[..split], class, care | split, ones, split / 2);
+        visit(
+            cubes,
+            &rows[split..],
+            class,
+            care | split,
+            ones | split,
+            split / 2,
+        );
+    }
+    let mut cubes = BTreeMap::new();
+    for c in 0..next[0].len() {
+        visit(
+            &mut cubes,
+            next,
+            c,
+            0,
+            0,
+            next.len().next_power_of_two() / 2,
+        );
+    }
+    cubes
+}
+
 impl crate::TensorVmBundle {
     /// Bind the native machine to the effective tokenizer, physical residual
     /// ABI, and declared context length before publishing a stock HF checkpoint.
@@ -275,14 +331,14 @@ impl crate::TensorVmBundle {
             &source.join("tokenizer.json"),
             self.manifest.config.clone(),
         )?;
-        if actual.mealy != self.mealy {
+        if actual.mealy != self.mealy
+            || actual.lexer.lexer_table != self.lexer.lexer_table
+            || actual.alu.pow10_table != self.alu.pow10_table
+        {
             return Err(invalid(
-                "IFEval checkpoint vocabulary disagrees with compiled Mealy tables",
+                "IFEval checkpoint vocabulary disagrees with the compiled lexer or Mealy tables",
             ));
         }
-        let machine = IFEvalLexicalMachine::compile(self)?;
-        let g = Qwen35GeometryWitness::read(source)?;
-        let abi = machine.layout(&g, ports)?;
         let config_path = source.join("config.json");
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&config_path).map_err(|source| {
@@ -300,6 +356,15 @@ impl crate::TensorVmBundle {
             .unwrap_or(&raw)
             .get("max_position_embeddings")
             .and_then(serde_json::Value::as_u64);
+        let bound = limit
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                invalid("native IFEval requires a positive checkpoint context length")
+            })?;
+        let machine = NativeIfevalProgram::compile(self, bound)?;
+        let g = Qwen35GeometryWitness::read(source)?;
+        let abi = machine.layout(&g, ports)?;
         if limit.is_none_or(|n| n == 0 || n > abi.max_sequence_tokens as u64) {
             return Err(invalid(format!(
                 "native Mealy stack supports {} tokens; checkpoint context length is {limit:?}",
@@ -322,7 +387,7 @@ fn verify_ports(
     g: &Qwen35GeometryWitness,
     ports: IfevalPorts,
     abi: &NativeIfevalLayout,
-    machine: &IFEvalLexicalMachine,
+    machine: &NativeIfevalProgram,
 ) -> Result<(), TensorVmError> {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;

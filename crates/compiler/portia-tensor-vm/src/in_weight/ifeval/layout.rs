@@ -28,11 +28,12 @@ impl LayoutState {
         t: &CompiledMealyTables,
         cfg: &ConstraintSpec,
         flags: u8,
+        minima: [i32; 2],
         l_class: usize,
         a_class: usize,
     ) {
-        let words = cfg.min_words_before_stop.unwrap_or(0);
-        let sentences = cfg.min_sentences_before_stop.unwrap_or(0);
+        let words = cfg.min_words_before_stop.unwrap_or(0).max(minima[0]);
+        let sentences = cfg.min_sentences_before_stop.unwrap_or(0).max(minima[1]);
         let need_ps = flags & POSTSCRIPT != 0 && self.postscript_hits(flags) == 0;
         if self.words >= words && self.sentences >= sentences && !need_ps {
             self.layout = 0;
@@ -66,9 +67,11 @@ impl LayoutState {
         t: &CompiledMealyTables,
         cfg: &ConstraintSpec,
         flags: u8,
+        minima: [i32; 2],
     ) -> Result<u8, TensorVmError> {
         let mut out = (flags & 7) | u8::from(cfg.ban_commas);
-        if flags & POSTSCRIPT == 0
+        if minima == [0, 0]
+            && flags & POSTSCRIPT == 0
             && cfg.min_words_before_stop.is_none()
             && cfg.min_sentences_before_stop.is_none()
         {
@@ -98,6 +101,8 @@ impl LayoutState {
         }
         let dyn_c = DynamicLaneConstraints {
             aux_state: self.aux as i32,
+            dyn_min_words: minima[0],
+            dyn_min_sentences: minima[1],
             latch_flags,
             ..Default::default()
         };

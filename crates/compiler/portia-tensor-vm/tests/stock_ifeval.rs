@@ -1,6 +1,6 @@
 use portia_tensor_vm::{
     compile_tensor_vm_from_tokenizer_json,
-    in_weight::ifeval::{IFEvalLexicalMachine, IfevalPorts},
+    in_weight::ifeval::{IfevalPorts, NativeIfevalProgram},
     NormWeightKind, ReferenceTensorVm, TensorVmConfig,
 };
 use safetensors_surgeon::Qwen35GeometryWitness;
@@ -25,20 +25,47 @@ fn stock(action: &str, dir: &Path) {
 
 #[test]
 fn persistent_rules_survive_a_thousand_tokens_and_stock_cached_generation() {
-    exercise(false, false);
+    exercise(Fixture::Persistent);
 }
 
 #[test]
 fn split_subwords_lower_to_the_bounded_native_transition_stack() {
-    exercise(true, false);
+    exercise(Fixture::Split);
 }
 
 #[test]
 fn raw_postscript_and_layout_counters_gate_stock_eos() {
-    exercise(false, true);
+    exercise(Fixture::Layout);
 }
 
-fn exercise(split: bool, layout_rules: bool) {
+#[test]
+fn raw_numerical_prompt_changes_stock_eos_at_the_requested_word_count() {
+    exercise(Fixture::PromptWords);
+}
+
+#[test]
+fn raw_sentence_target_tracks_the_reference_stop_bonus() {
+    exercise(Fixture::PromptSentences);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fixture {
+    Persistent,
+    Split,
+    Layout,
+    PromptWords,
+    PromptSentences,
+}
+
+fn exercise(fixture: Fixture) {
+    let split = fixture == Fixture::Split;
+    let layout_rules = fixture == Fixture::Layout;
+    let numeric = matches!(fixture, Fixture::PromptWords | Fixture::PromptSentences);
+    let unit = if fixture == Fixture::PromptSentences {
+        " sentences"
+    } else {
+        " words"
+    };
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     fs::create_dir(&base).unwrap();
@@ -72,13 +99,22 @@ fn exercise(split: bool, layout_rules: bool) {
         pieces.retain(|s| s != " lowercase");
         pieces.extend([" lower".into(), "case".into()]);
     }
-    if layout_rules {
+    if layout_rules || numeric {
         pieces.retain(|s| {
             !matches!(
                 s.as_str(),
                 " no" | " comma" | " in" | " lowercase" | " uppercase"
             )
         });
+    }
+    if numeric {
+        pieces.extend(
+            [" at least", unit, " neat.", " 2", " 3"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
+    if layout_rules {
         pieces.extend([
             " a".into(),
             " postscript".into(),
@@ -103,9 +139,21 @@ fn exercise(split: bool, layout_rules: bool) {
     }
     let bundle =
         compile_tensor_vm_from_tokenizer_json(&base.join("tokenizer.json"), config).unwrap();
-    let machine = IFEvalLexicalMachine::compile(&bundle).unwrap();
+    let horizon = if numeric {
+        14
+    } else if split || layout_rules {
+        16
+    } else {
+        1024
+    };
+    let linear_layers = if fixture == Fixture::Persistent {
+        3
+    } else {
+        horizon
+    };
+    let machine = NativeIfevalProgram::compile(&bundle, horizon).unwrap();
     let n = machine.transitions()[0].len();
-    let h = (1 + n + 2 * machine.state_masks().len() + if layout_rules { 4 } else { 3 })
+    let h = (1 + n + 2 * machine.state_wires() + if layout_rules || numeric { 4 } else { 3 })
         .next_power_of_two()
         .max(64);
     let ports = IfevalPorts {
@@ -113,15 +161,27 @@ fn exercise(split: bool, layout_rules: bool) {
         unit: 1.,
         ballast: 128.,
     };
-    let horizon = if split || layout_rules { 16 } else { 1024 };
-    let linear_layers = if split || layout_rules { 16 } else { 3 };
-    let ranking = if layout_rules {
+    let ranking = if numeric {
+        vec!["<|im_end|>", " neat.", "0"]
+    } else if layout_rules {
         vec!["<|im_end|>", " neat.", "P.", "0"]
     } else {
         vec!["Xx,", ",", "ABC", "abc", "0"]
     };
     let ranks = ranking.iter().map(|s| vocab[*s]).collect::<Vec<_>>();
-    fs::write(dir.path().join("abi.json"),json!({"ranking":ranks,"readouts":if layout_rules{4}else{3},"horizon":horizon,"linear_layers":linear_layers,"classes":machine.token_classes(),"token_mask":machine.token_masks(),"states":machine.state_masks().len(),"width":h,"num_classes":n,"ports":ports}).to_string()).unwrap();
+    let abi = json!({
+        "ranking": ranks,
+        "readouts": if layout_rules || numeric {4} else {3},
+        "horizon": horizon,
+        "linear_layers": linear_layers,
+        "classes": machine.token_classes(),
+        "token_mask": machine.token_masks(),
+        "state_wires": machine.state_wires(),
+        "width": h,
+        "num_classes": n,
+        "ports": ports,
+    });
+    fs::write(dir.path().join("abi.json"), abi.to_string()).unwrap();
     stock("prepare", dir.path());
     let (_, layout) = machine
         .lower(&Qwen35GeometryWitness::read(&base).unwrap(), ports)
@@ -130,9 +190,18 @@ fn exercise(split: bool, layout_rules: bool) {
     assert!(bundle
         .export_qwen35_ifeval(&base, &dir.path().join("bad"), bad)
         .is_err());
+    if fixture == Fixture::PromptWords {
+        let mut mismatched = bundle.clone();
+        mismatched.lexer.lexer_table[0] ^= 1;
+        assert!(mismatched
+            .export_qwen35_ifeval(&base, &dir.path().join("wrong-lexer"), ports)
+            .unwrap_err()
+            .to_string()
+            .contains("compiled lexer"));
+    }
     let out = dir.path().join("wide");
     let receipt = bundle.export_qwen35_ifeval(&base, &out, ports).unwrap();
-    assert_eq!(receipt.persistent, !split && !layout_rules);
+    assert_eq!(receipt.persistent, fixture == Fixture::Persistent);
     assert_eq!(receipt.max_sequence_tokens, horizon);
     let mut tests = Vec::new();
     let mut scenarios = vec![
@@ -145,11 +214,23 @@ fn exercise(split: bool, layout_rules: bool) {
         vec![" mixed"],
     ];
     let mut long = vec![" no", " comma", " in", " lowercase"];
-    if !split && !layout_rules {
+    if fixture == Fixture::Persistent {
         long.resize(1016, " mixed");
         scenarios.push(long);
     }
-    let prompts = if layout_rules {
+    let prompts = if numeric {
+        vec![
+            (vec![" at least", " 2", unit], vec![" neat."]),
+            (vec![" at least", " 2", unit], vec![" neat.", " neat."]),
+            (vec![" at least", " 3", unit], vec![" neat.", " neat."]),
+            (
+                vec![" at least", " 3", unit],
+                vec![" neat.", " neat.", " neat."],
+            ),
+            (vec![" 3", unit], vec![]),
+            (vec![" at least", " 2", "3", unit], vec![" neat.", " neat."]),
+        ]
+    } else if layout_rules {
         vec![
             (vec![" mixed"], vec![]),
             (vec![" mixed"], vec![" neat.", " neat."]),
@@ -178,6 +259,10 @@ fn exercise(split: bool, layout_rules: bool) {
         prompt.extend(["<|im_end|>", "<|im_start|>", "assistant\n"]);
         prompt.extend(answer);
         let ids = prompt.iter().map(|s| vocab[*s] as u32).collect::<Vec<_>>();
+        assert!(
+            ids.len() + 2 <= horizon,
+            "prompt and completion exceed the declared context"
+        );
         let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
         let mut state = 0;
         for &t in &ids {
@@ -185,6 +270,20 @@ fn exercise(split: bool, layout_rules: bool) {
             state = machine.transitions()[state][machine.token_classes()[t as usize]];
         }
         let mask = vm.current_step_output().constraint_mask.remove(0);
+        if numeric {
+            assert_eq!(
+                mask[vocab["<|im_end|>"]],
+                [
+                    false,
+                    true,
+                    false,
+                    true,
+                    fixture == Fixture::PromptWords,
+                    false
+                ][scenario],
+                "incorrect reference bound: {prompt:?}"
+            );
+        }
         if layout_rules {
             assert_eq!(
                 mask[vocab["<|im_end|>"]],
