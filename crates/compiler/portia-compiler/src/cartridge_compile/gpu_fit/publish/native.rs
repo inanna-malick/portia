@@ -1,5 +1,5 @@
 //! Stage native controls before publishing the verified positive manifest.
-use crate::cartridge_compile::category_v2::NativeRealization;
+use crate::cartridge_compile::category_v2::{NativeControlArtifact, NativeRealization};
 use crate::wire::WireCartridgeManifestJson;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -126,50 +126,84 @@ impl NativeRealization {
             );
         }
         let active = self.annotated_manifest(manifest)?;
-        let mut names = BTreeSet::new();
-        let mut pending = Vec::with_capacity(self.controls.len() + 1);
-        for (path, doc) in self
-            .controls
-            .iter()
-            .map(|c| (c.path.as_path(), &c.document))
-            .chain(std::iter::once((out, &active)))
-        {
+        publish_documents(out, &active, &self.controls)
+    }
+}
+
+fn publish_documents(out: &Path, active: &Value, controls: &[NativeControlArtifact]) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let mut pending = Vec::with_capacity(controls.len() + 1);
+    for (path, doc) in controls
+        .iter()
+        .map(|c| (c.path.as_path(), &c.document))
+        .chain(std::iter::once((out, active)))
+    {
+        let dest = destination(path)?;
+        ensure!(
+            names.insert(dest.clone())
+                && fs::symlink_metadata(&dest)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "native publication destination is occupied or duplicated: {}",
+            dest.display()
+        );
+        let mut temp =
+            NamedTempFile::new_in(dest.parent().context("missing publication directory")?)?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), doc)?;
+        temp.write_all(b"\n")?;
+        temp.as_file().sync_all()?;
+        pending.push((dest, temp));
+    }
+    for control in controls {
+        if let Some(path) = &control.superseded_path {
             let dest = destination(path)?;
             ensure!(
-                names.insert(dest.clone())
-                    && fs::symlink_metadata(&dest)
+                !names.contains(&dest)
+                    && fs::symlink_metadata(dest)
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                "native publication destination is occupied or duplicated: {}",
-                dest.display()
+                "an incompatible label control already occupies a release destination"
             );
-            let mut temp =
-                NamedTempFile::new_in(dest.parent().context("missing publication directory")?)?;
-            serde_json::to_writer_pretty(temp.as_file_mut(), doc)?;
-            temp.write_all(b"\n")?;
-            temp.as_file().sync_all()?;
-            pending.push((dest, temp));
         }
-        for control in &self.controls {
-            if let Some(path) = &control.superseded_path {
-                let dest = destination(path)?;
-                ensure!(
-                    !names.contains(&dest)
-                        && fs::symlink_metadata(dest)
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                    "an incompatible label control already occupies a release destination"
-                );
-            }
-        }
-        let mut committed = Vec::new();
-        for (dest, temp) in pending {
-            if let Err(error) = temp.persist_noclobber(&dest) {
-                for path in committed {
-                    fs::remove_file(path).context("rolling back staged native control")?;
-                }
-                return Err(error.into());
-            }
-            committed.push(dest);
-        }
-        Ok(())
     }
+    let mut committed = Vec::new();
+    for (dest, temp) in pending {
+        if let Err(error) = temp.persist_noclobber(&dest) {
+            for path in committed {
+                fs::remove_file(path).context("rolling back staged native control")?;
+            }
+            return Err(error.into());
+        }
+        committed.push(dest);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_controls_are_staged_before_the_positive_and_preserve_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("positive.json");
+    let path = dir.path().join("sham.json");
+    let mut control = NativeControlArtifact {
+        path: path.clone(),
+        document: serde_json::json!({"sham":true}),
+        superseded_path: Some(out.clone()),
+    };
+    let active = serde_json::json!({"active":true});
+    assert!(publish_documents(&out, &active, std::slice::from_ref(&control)).is_err());
+    assert!(!out.exists() && !path.exists());
+    control.superseded_path = None;
+    fs::write(&path, b"independent").unwrap();
+    assert!(publish_documents(&out, &active, std::slice::from_ref(&control)).is_err());
+    assert!(!out.exists());
+    assert_eq!(fs::read(&path).unwrap(), b"independent");
+    let fresh = dir.path().join("fresh.json");
+    control.path = fresh.clone();
+    publish_documents(&out, &active, &[control]).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(out).unwrap()).unwrap(),
+        active
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(fresh).unwrap()).unwrap()["sham"],
+        true
+    );
 }

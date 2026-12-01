@@ -12,11 +12,15 @@
 //!    (`"deployable_manifest": false`) whenever any obligation produces `InconclusiveInert` or
 //!    violates held-out `guard_activations`.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+use native_fixture::realize_fixture;
+use portia_compiler::cartridge_compile as native_api;
 #[path = "checkpoint/qwen3_tokenizer.rs"]
 mod qwen3_tokenizer;
 
 use half::bf16;
-use portia_compiler::cartridge_compile::compile_category_v2_bundle;
+
 use portia_compiler::concolic::label_permuted::{
     LabelPermutedControlReceipt, LabelPermutedValidity, TwinFamilyFitGroup,
 };
@@ -363,7 +367,7 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
         serde_json::to_vec_pretty(&mk_spec(&pos_union_guard, &[])).unwrap(),
     )
     .unwrap();
-    let oracle_bundle = compile_category_v2_bundle(
+    let oracle_bundle = realize_fixture(
         &oracle_spec_path,
         false,
         &tmp.path().join("oracle_pos_union_guard_out.json"),
@@ -398,7 +402,7 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
         serde_json::to_vec_pretty(&mk_spec(&pos_e1, &aligned_guard)).unwrap(),
     )
     .unwrap();
-    let ctrl_bundle = compile_category_v2_bundle(&ctrl_spec_path, false, &ctrl_out_path)
+    let ctrl_bundle = realize_fixture(&ctrl_spec_path, false, &ctrl_out_path)
         .expect("aligned guard sharing +e_1 must pass held-out validation without refit");
     assert!(ctrl_bundle.bisimulation_holds);
     let ctrl_entry = &ctrl_bundle.manifest.permanent_static[&LayerIndex::new(0)][0];
@@ -426,7 +430,7 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
         serde_json::to_vec_pretty(&mk_spec(&pos_e1, &above_half_guard)).unwrap(),
     )
     .unwrap();
-    let ctrl_half_bundle = compile_category_v2_bundle(
+    let ctrl_half_bundle = realize_fixture(
         &ctrl_half_path,
         false,
         &tmp.path().join("ctrl_above_half_guard_out.json"),
@@ -446,7 +450,7 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&wit_orth_path, false, &wit_orth_out).is_err(),
+        realize_fixture(&wit_orth_path, false, &wit_orth_out).is_err(),
         "orthogonal held-out guard_activations (g == 0.0 < 0.5) MUST fail closed instead of refitting"
     );
     assert!(
@@ -470,7 +474,7 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&wit_sub_path, false, &wit_sub_out).is_err(),
+        realize_fixture(&wit_sub_path, false, &wit_sub_out).is_err(),
         "held-out guard_activations with 0.0 < g < 0.5 must fail closed (req_min_pos = 0.5)"
     );
     assert!(!wit_sub_out.exists());
@@ -516,7 +520,7 @@ fn held_out_guard_activations_never_refit_and_enforce_half_gate_floor() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&native_wit_path, false, &native_wit_out).is_err(),
+        realize_fixture(&native_wit_path, false, &native_wit_out).is_err(),
         "NativeSlotReplace with orthogonal held-out guard_activations must fail closed"
     );
     assert!(!native_wit_out.exists());
@@ -639,7 +643,7 @@ fn dev_guard_sibling_pairs_stay_disjoint_from_diode_fit() {
     )
     .unwrap();
     let ctrl_bundle =
-        compile_category_v2_bundle(&ctrl_path, false, &tmp.path().join("dev_guard_ctrl_out.json"))
+        realize_fixture(&ctrl_path, false, &tmp.path().join("dev_guard_ctrl_out.json"))
             .expect("DevGuard row aligned along +e_1 must succeed without refitting");
     let ctrl_entry = &ctrl_bundle.manifest.permanent_static[&LayerIndex::new(0)][0];
     assert!(
@@ -667,12 +671,12 @@ fn dev_guard_sibling_pairs_stay_disjoint_from_diode_fit() {
         let path = tmp.path().join(format!("guard_{good_side}.json"));
         let out = tmp.path().join(format!("compiled_{good_side}.json"));
         std::fs::write(&path, serde_json::to_vec(&one_side).unwrap()).unwrap();
-        compile_category_v2_bundle(&path, false, &out).expect("aligned one-sided guard");
+        realize_fixture(&path, false, &out).expect("aligned one-sided guard");
         one_side["sibling_pairs"][2][good_side] = json!(rejected_row);
         std::fs::write(&path, serde_json::to_vec(&one_side).unwrap()).unwrap();
         let rejected_out = tmp.path().join(format!("rejected_{good_side}.json"));
         assert!(
-            compile_category_v2_bundle(&path, false, &rejected_out).is_err(),
+            realize_fixture(&path, false, &rejected_out).is_err(),
             "{good_side}"
         );
         assert!(!rejected_out.exists());
@@ -690,7 +694,7 @@ fn dev_guard_sibling_pairs_stay_disjoint_from_diode_fit() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&wit_orth_path, false, &wit_orth_out).is_err(),
+        realize_fixture(&wit_orth_path, false, &wit_orth_out).is_err(),
         "orthogonal DevGuard pre_divergence_pos_row must fail closed without refitting"
     );
     assert!(!wit_orth_out.exists());
@@ -707,7 +711,7 @@ fn dev_guard_sibling_pairs_stay_disjoint_from_diode_fit() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(&wit_sub_path, false, &wit_sub_out).is_err(),
+        realize_fixture(&wit_sub_path, false, &wit_sub_out).is_err(),
         "subthreshold DevGuard pre_divergence_pos_row (0.0 < g < 0.5) must fail closed"
     );
     assert!(!wit_sub_out.exists());
@@ -815,7 +819,7 @@ fn label_permuted_shares_background_pos0_and_guard_constraints() {
     let ctrl_spec_path = tmp.path().join("iso_ctrl_spec.json");
     std::fs::write(&ctrl_spec_path, serde_json::to_vec_pretty(&base_spec).unwrap()).unwrap();
 
-    let ctrl_bundle = compile_category_v2_bundle(&ctrl_spec_path, false, &ctrl_act_out)
+    let ctrl_bundle = realize_fixture(&ctrl_spec_path, false, &ctrl_act_out)
         .expect("compile isometric active + label_permuted bundle");
     assert_eq!(
         ctrl_bundle.label_permuted_out_json.as_deref(),
@@ -898,7 +902,7 @@ fn label_permuted_shares_background_pos0_and_guard_constraints() {
         serde_json::to_vec_pretty(&on_pos0_spec).unwrap(),
     )
     .unwrap();
-    let on_pos0_bundle = compile_category_v2_bundle(
+    let on_pos0_bundle = realize_fixture(
         &on_pos0_spec_path,
         false,
         &tmp.path().join("iso_on_pos0_act.json"),
@@ -952,7 +956,7 @@ fn label_permuted_shares_background_pos0_and_guard_constraints() {
     .unwrap();
 
     let guard_viol_bundle =
-        compile_category_v2_bundle(&guard_viol_spec_path, false, &guard_viol_act_out)
+        realize_fixture(&guard_viol_spec_path, false, &guard_viol_act_out)
             .expect("active arm passes asym_guard while label_permuted fails closed to receipt");
     assert!(guard_viol_act_out.is_file());
     assert!(guard_viol_bundle.bisimulation_holds);
@@ -1052,7 +1056,7 @@ fn label_permuted_inconclusive_inert_writes_infeasible_receipt_and_never_publish
     )
     .unwrap();
 
-    let single_bundle = compile_category_v2_bundle(&single_spec_path, false, &single_act_out)
+    let single_bundle = realize_fixture(&single_spec_path, false, &single_act_out)
         .expect("active compile succeeds while InconclusiveInert label_permuted writes receipt");
     assert!(single_act_out.is_file());
     assert!(
@@ -1074,7 +1078,7 @@ fn label_permuted_inconclusive_inert_writes_infeasible_receipt_and_never_publish
     // Catches implementations that inspect only `lp_rcpts[0]` instead of ALL obligations.
     let mut valid_pos = Vec::new();
     let mut valid_neg = Vec::new();
-    let mut all_groups = Vec::new();
+    let mut valid_groups = Vec::new();
     for (k, fam_id) in ["fam_valid_0", "fam_valid_1"].iter().enumerate() {
         let mut tr = vec![0.0_f64; d];
         tr[1] = -24.0;
@@ -1088,14 +1092,13 @@ fn label_permuted_inconclusive_inert_writes_infeasible_receipt_and_never_publish
         lr[8] = -8.0;
         valid_neg.push(lr.clone());
 
-        all_groups.push(TwinFamilyFitGroup {
+        valid_groups.push(TwinFamilyFitGroup {
             family_id: (*fam_id).to_string(),
             stratum_key: "discourse:valid".to_string(),
             target_arm_states: StateMatrix::from_rows("t_val", &[tr]).expect("t_val"),
             lookalike_arm_states: StateMatrix::from_rows("l_val", &[lr]).expect("l_val"),
         });
     }
-    all_groups.extend(inert_groups);
     let valid_bg = vec![{
         let mut r = vec![0.0_f64; d];
         r[8] = 64.0;
@@ -1167,9 +1170,8 @@ fn label_permuted_inconclusive_inert_writes_infeasible_receipt_and_never_publish
             "model_family": "Qwen/Qwen3-4B-Base",
             "base_intermediate_size": m,
             "widened_slots": ws,
-            "twin_family_groups": all_groups,
+            "twin_family_groups_by_layer": {"0": valid_groups, "1": inert_groups},
             "protected_subspace_rows": [unit_vec(d, 0)],
-            "norm_weight": vec![1.0_f64; d],
             "rmsnorm_convention": RmsNormWeightConvention::DirectWeight,
             "emit_label_permuted_out": lp_out,
             "control_seed": 20261126_u64,
@@ -1200,13 +1202,15 @@ fn label_permuted_inconclusive_inert_writes_infeasible_receipt_and_never_publish
         });
         if let Some(nb) = native_opt {
             two_spec["native_mlp_blocks"] = json!(nb);
+        } else {
+            two_spec["norm_weight_by_layer"] = json!({"0":vec![1.0_f64; d], "1":vec![1.0_f64; d]});
         }
 
         let spec_path = tmp.path().join(format!("{tag}_spec.json"));
         let act_out = tmp.path().join(format!("{tag}_act.json"));
         std::fs::write(&spec_path, serde_json::to_vec_pretty(&two_spec).unwrap()).unwrap();
 
-        let bundle = compile_category_v2_bundle(&spec_path, false, &act_out)
+        let bundle = realize_fixture(&spec_path, false, &act_out)
             .unwrap_or_else(|e| panic!("{tag}: active 2-ob compile failed: {e:#}"));
         assert!(act_out.is_file());
         assert!(
