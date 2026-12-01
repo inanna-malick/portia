@@ -947,7 +947,7 @@ fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_con
 
 #[test]
 fn physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state() {
-    verify_transport_case("prepare_shutter");
+    verify_transport_case("prepare_intrinsic");
 }
 
 fn verify_transport_case(prepare: &str) {
@@ -1023,12 +1023,29 @@ fn verify_transport_case(prepare: &str) {
     },dir).unwrap();
     std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
     stock.action("capture_rail",&[dir]);
+    if prepare=="prepare_intrinsic" {
+        stock.action("capture_intrinsic",&[dir]);
+        stock.action("fit_intrinsic",&[dir]);
+    }
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
     // The downstream MLP applies its own norm after attention. The Delta input
     // reader is not interchangeable with its gain-compensated margin projection.
     let consumer=portia_core::LayerIndex::new(1);
     let checkpoint=dir.join("producer");
+    if prepare == "prepare_rail" {
+        // Named HF templates enter the worker tokenizer hash independently of the
+        // top-level shard inventory. Changing only one must invalidate the rail.
+        let templates = checkpoint.join("chat_templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        let added = templates.join("rail-test.jinja");
+        std::fs::write(&added, "{{ messages }}").unwrap();
+        let changed = portia_arch::wire::deployment::InstalledSubstrate::read(&checkpoint).unwrap();
+        assert_eq!(changed.files, original.producer.files);
+        assert_ne!(changed.worker_tokenizer_sha256, original.producer.worker_tokenizer_sha256);
+        assert!(verify_installed_rail_producer(&checkpoint, &original).is_err());
+        std::fs::remove_file(added).unwrap();
+    }
     let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
         "model.layers.1.post_attention_layernorm.weight").unwrap();
     let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
@@ -1088,8 +1105,8 @@ fn verify_transport_case(prepare: &str) {
         let err = export(&make(bad),"producer",case).unwrap_err();
         assert!(format!("{err:#}").contains("guard"),"{err:#}");
     }
-    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
-    if prepare=="prepare_shutter" {
+    let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone(),prepare=="prepare_intrinsic");
+    if prepare=="prepare_intrinsic" {
         pin_intent::shutter_test::physical(dir,fitted,&original,&options,&mut stock);
         eprintln!("whole shutter fixture cold elapsed before interpreter exit: {:.3}s",started.elapsed().as_secs_f64());
         return;

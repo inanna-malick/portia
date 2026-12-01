@@ -132,6 +132,9 @@ mod tests {
 
     fn host() -> RecurrentHost {
         RecurrentHost {
+            native_source: portia_arch::wire::deployment::recurrent::NativeSourceCommitment::StageProjection {
+                source_substrate_sha256: "a".repeat(64),
+            },
             pin_executable_sha256: "c".repeat(64),
             slots: vec![RecurrentHostSlot {
                 slot: slot(),

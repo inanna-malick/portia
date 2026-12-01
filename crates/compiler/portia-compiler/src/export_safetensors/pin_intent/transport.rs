@@ -9,7 +9,7 @@ use safetensors_surgeon::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Component, Path},
@@ -27,7 +27,7 @@ fn hash_file(path: &Path) -> Result<String> {
 pub fn verify_installed_rail_producer(source: &Path, witness: &RailConsumerWitness) -> Result<()> {
     let identity = portia_arch::wire::deployment::InstalledSubstrate::read(source)?;
     ensure!(
-        identity.files == witness.source_files,
+        identity == witness.producer,
         "rail consumer archive does not match its complete physical source"
     );
     let geometry = Qwen35GeometryWitness::read(source)?;
@@ -406,18 +406,6 @@ fn exact_linear_null(word: impl Iterator<Item = f32>, gamma: &[f64], axis: &[f32
     Ok(carry == 0)
 }
 
-#[cfg(test)]
-mod exact_tests {
-    use super::exact_linear_null;
-    #[test]
-    fn tied_table_checks_unequal_exponents_before_cancellation() {
-        let e = [2f32.powi(120), 1., -2f32.powi(120)];
-        assert!(!exact_linear_null(e.into_iter(), &[0.; 3], &[1.; 3]).unwrap());
-        assert!(exact_linear_null(e.into_iter(), &[0., -1., 0.], &[1.; 3]).unwrap());
-        assert!(exact_linear_null([1., 1.].into_iter(), &[0.25, 0.25], &[0.5, -0.5]).unwrap());
-    }
-}
-
 fn check_readout(
     source: &Path,
     capture: &Path,
@@ -579,35 +567,17 @@ pub(super) fn receiver(
         tagged == w.consumer_prefixes && metadata.get("consumer_layer") == Some(&layer.to_string()),
         "capture prefix/layer custody mismatch"
     );
-    let inventory: BTreeMap<String, String> = serde_json::from_str(
-        metadata
-            .get("source_files")
-            .context("missing source inventory")?,
-    )?;
+    w.baseline.validate()?;
     ensure!(
-        inventory == w.source_files,
-        "capture source provenance mismatch"
+        metadata.get("producer_sha256") == Some(&w.producer.sha256)
+            && metadata.get("baseline_sha256") == Some(&w.baseline.sha256)
+            && w.producer.sha256 != w.baseline.sha256,
+        "rail capture checkpoint identities differ from the registered operands"
     );
     ensure!(
         portia_core::provenance::is_valid_sha256_hex(&w.request_sha256)
             && metadata.get("request_sha256") == Some(&w.request_sha256),
         "rail request SHA mismatch"
-    );
-    let baseline: BTreeMap<String, String> = serde_json::from_str(
-        metadata
-            .get("baseline_files")
-            .context("missing pre-rail baseline inventory")?,
-    )?;
-    ensure!(
-        baseline == w.baseline_files
-            && baseline != w.source_files
-            && baseline.contains_key("config.json")
-            && baseline.contains_key("tokenizer.json")
-            && baseline.keys().any(|x| x.ends_with(".safetensors"))
-            && baseline
-                .values()
-                .all(|d| portia_core::provenance::is_valid_sha256_hex(d)),
-        "rail baseline inventory mismatch"
     );
     check_readout(source, &capture, w, vocab)?;
     let gamma_names = ["model.", "model.language_model.", "model.llm."]
@@ -618,4 +588,16 @@ pub(super) fn receiver(
         .rail_reader(&gamma.into_iter().map(|x| x as f32).collect::<Vec<_>>())?;
     LexicalReceiver::from_consumer_capture(&capture, "consumer", vocab, tagged.len(), rail)
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::exact_linear_null;
+    #[test]
+    fn tied_table_checks_unequal_exponents_before_cancellation() {
+        let e = [2f32.powi(120), 1., -2f32.powi(120)];
+        assert!(!exact_linear_null(e.into_iter(), &[0.; 3], &[1.; 3]).unwrap());
+        assert!(exact_linear_null(e.into_iter(), &[0., -1., 0.], &[1.; 3]).unwrap());
+        assert!(exact_linear_null([1., 1.].into_iter(), &[0.25, 0.25], &[0.5, -0.5]).unwrap());
+    }
 }

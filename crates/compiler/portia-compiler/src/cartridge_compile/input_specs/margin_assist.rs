@@ -189,7 +189,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn profiled_file_compiler_requires_physical_envelopes_and_writes_selected_steps() {
+    fn profiled_native_leaves_require_physical_envelopes_and_report_selected_steps() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("capture.json");
         let t = RecurrentLoopTopology::feed_forward(4);
@@ -283,16 +283,13 @@ mod tests {
         doc["obligations"][0]["organ"]["profile"]["physical"]["2"]["upstream_executable_sha256"] =
             json!(signed);
         std::fs::write(&src, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let (manifest, _) = CompileCartridgeInputSpec::read(&src)
-            .and_then(|capture| {
-                realize_native_leaves(
-                    capture,
-                    &src,
-                    CompileSessionMutability::ReadWrite,
-                    TargetReadoutPolicy::ProductionCheckpointOnly,
-                )
-            })
-            .unwrap();
+        let (manifest, _) = realize_native_leaves(
+            &src,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+            CompileCartridgeInputSpec::reject_embedded_plan,
+        )
+        .unwrap();
         let executable_sha256 = manifest.physical_executable_sha256().unwrap();
         let verified = manifest.bisimulation_receipt.as_ref().unwrap();
         assert_eq!(verified.margin_assists.len(), 2);
@@ -321,16 +318,13 @@ mod tests {
             .remove("2");
 
         std::fs::write(&src, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let err = CompileCartridgeInputSpec::read(&src)
-            .and_then(|capture| {
-                realize_native_leaves(
-                    capture,
-                    &src,
-                    CompileSessionMutability::ReadWrite,
-                    TargetReadoutPolicy::ProductionCheckpointOnly,
-                )
-            })
-            .unwrap_err();
+        let err = realize_native_leaves(
+            &src,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+            CompileCartridgeInputSpec::reject_embedded_plan,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("capture at 2"));
     }
 }

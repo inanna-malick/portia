@@ -62,16 +62,6 @@ impl CompileSessionMutability {
 
     #[inline]
     #[must_use]
-    pub const fn from_read_only(read_only: bool) -> Self {
-        if read_only {
-            Self::ReadOnly
-        } else {
-            Self::ReadWrite
-        }
-    }
-
-    #[inline]
-    #[must_use]
     pub const fn allows_mode(self, mode: Mode) -> bool {
         !self.is_read_only() || !matches!(mode, Mode::Write)
     }
