@@ -1,4 +1,5 @@
 //! Carry the worker-recorded calibration prefix through the three signed attendance rooms.
+use portia_sql_types::EpistemicRuleTag;
 use super::super::{
     bind_capture_protocols,
     harvester::{evidence::OracleDecision, tape::OperationalTape, OnPolicyOracleHarvester},
@@ -9,7 +10,7 @@ use crate::nursery_cmd::tests::checkpoint_worker::{
 };
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::{EpistemicRuleTag, Mode};
+use portia_core::Mode;
 use portia_nursery::procedural_sql::{
     DbProjectionOp, PublicRoomEvidence, ScenarioBranchTree, StepHarvestRole,
 };
@@ -140,7 +141,7 @@ pub(in crate::nursery_cmd) fn run_signed_wire_capture(
     let checkpoint = tokenizer.parent().context("missing tokenizer snapshot")?;
     let width = portia_compiler::Qwen35CheckpointConfig::from_checkpoint_dir(checkpoint)?.d_model;
     let mut harvester =
-        OnPolicyOracleHarvester::new_with_aux_layer(&mut worker, None, 0, width, 64);
+        OnPolicyOracleHarvester::new_with_aux_layer(&lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(tokenizer)?, &mut worker, None, 0, width, 64);
     harvester.reset_world_prefix_cache()?;
     for node in &lineage {
         if let Err(error) = harvest_single_procedural_node(&mut harvester, tree, node.node_id()) {

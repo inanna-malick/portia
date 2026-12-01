@@ -84,11 +84,14 @@ fn write_snapshot(snapshot: &Path, family: &str, width: usize, layers: usize, in
     std::fs::create_dir_all(snapshot).unwrap();
     std::fs::write(
         snapshot.join("config.json"),
-        json!({"_name_or_path": family, "model_type": "qwen3_5", "hidden_size": width,
-            "num_hidden_layers": layers, "intermediate_size": intermediate})
+        json!({"_name_or_path": family, "model_type": "qwen3_5","dtype":"bfloat16", "hidden_size": width,
+            "num_hidden_layers": layers, "layer_types": (0..layers).map(|i|if i%4==3 { "full_attention" } else { "linear_attention" }).collect::<Vec<_>>(), "intermediate_size": intermediate})
         .to_string(),
     )
     .unwrap();
+    // A valid empty safetensors file binds this offline fixture's weight metadata.
+    std::fs::write(snapshot.join("model.safetensors"), [8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', 32, 32, 32, 32, 32, 32]).unwrap();
+    std::fs::write(snapshot.join("tokenizer.json"),include_bytes!("../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json")).unwrap();
 }
 
 fn compile_plan(cwd: &Path, model: &str, out: &str) -> Command {
@@ -142,7 +145,7 @@ fn compile_prefers_relative_snapshot_over_catalog_alias() {
     write_snapshot(&snapshot, "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
     std::fs::write(
         snapshot.join("tokenizer.json"),
-        include_bytes!("fixtures/sql_recipe_tokenizer.json"),
+        include_bytes!("../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
     )
     .unwrap();
     let mut compile = compile_plan(dir.path(), "4b-base", "plan.json");

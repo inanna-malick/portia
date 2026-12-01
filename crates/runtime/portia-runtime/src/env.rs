@@ -34,13 +34,13 @@ pub trait EpistemicDomainEnv<P: WireProtocol = QwenChatMlProtocol> {
     type Observation: EpisodeObservation<P>;
     type Error: Into<BoxedEnvError>;
 
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         None
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         None
     }
-    fn record_disclosed_access(&mut self, _access: portia_core::SessionAccessMode) {}
+    fn record_disclosed_access(&mut self, _access: portia_sql_types::SessionAccessMode) {}
 
     fn begin_new_task(&mut self);
     fn reset_epistemic_session(&mut self);

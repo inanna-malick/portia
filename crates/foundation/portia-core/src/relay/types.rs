@@ -129,7 +129,7 @@ impl PenSpanRecord {
 
     /// Canonical requested consumer bank for this span's phase and `turn_mode` before manifest resolution.
     #[must_use]
-    pub fn requested_consumer_bank(&self, turn_mode: Mode, style: super::QwenTurnWireStyle) -> CartridgeBank {
+    pub fn requested_consumer_bank(&self, turn_mode: Mode, style: super::QwenTurnWireStyle, inside_data_literal: fn(&str) -> bool) -> CartridgeBank {
         match self.phase {
             RelayPhase::TurnOpenPrefill => {
                 if super::QwenTurnWireStyle::from_turn_open_prefill(&self.text)
@@ -153,7 +153,7 @@ impl PenSpanRecord {
             RelayPhase::PayloadBody => {
                 let detached_on_close = matches!(self.consumer_bank, CartridgeBank::Base)
                     && (matches!(self.producer_bank, Some(CartridgeBank::ModePayload(_)))
-                        || super::has_completed_close_tag_outside_literals(&self.text, turn_mode));
+                        || super::has_completed_close_tag_outside_literals(&self.text, turn_mode, inside_data_literal));
                 if detached_on_close {
                     CartridgeBank::Base
                 } else {

@@ -55,6 +55,7 @@ class Slot:
         self.last_sample = None
         self.target_finishes_turn = False
         self.teacher_header = deque()
+        self.teacher_payload = deque()
         self.last_sampler_mask = None
         self.require_boundary = False
 
@@ -286,14 +287,17 @@ class CheckpointWorker:
                 if completed:
                     self.turn_index += 1
             else:
-                # A teacher can consume an oracle header without a model sample at that cursor.
-                if req.get("pen") != "RouterPen" or not slot.teacher_header:
-                    raise ValueError(f"unpaired consume outside teacher router header: {batches}")
-                expected = slot.teacher_header.popleft()
-                if expected != batches[0][0]:
-                    raise ValueError(f"teacher header ID differs from public script: {expected} vs {batches[0][0]}")
-                event.update(teacher_forced=True, consume_kind="teacher_header", phase="ModeLabel",
-                             observed_mask=None)
+                if req.get("pen") == "RouterPen":
+                    queue, label, phase = slot.teacher_header, "teacher_header", "ModeLabel"
+                elif req.get("pen") == "PayloadPen":
+                    queue, label, phase = slot.teacher_payload, "teacher_payload", "PayloadBody"
+                else:
+                    raise ValueError(f"unexpected pen for teacher token: {req['pen']}")
+                if not queue or queue.popleft() != batches[0][0]:
+                    raise ValueError(f"teacher ID differs from public {label} at {batches}")
+                if label == "teacher_payload" and not queue:
+                    self.turn_index += 1
+                event.update(teacher_forced=True, consume_kind=label, phase=phase, observed_mask=None)
             slot.last_sample = None
         else:
             if slot.last_sample:
@@ -313,8 +317,11 @@ class CheckpointWorker:
             if op == "prefill" and req.get("text", "").endswith("[MODE:"):
                 top = turn["header_ids"][:1]
                 slot.teacher_header = deque(turn["header_ids"])
-            elif op == "prefill" and req.get("text", "").endswith("\n"):
-                top = self.encode(turn["payload"], split=True)[:1]
+            elif op == "prefill" and req.get("text", "").endswith(("<sql>\n", "<to_user>\n", "<result>\n")):
+                slot.teacher_payload = deque(self.encode(turn["payload"]) + self.encode("\n" + turn["close"]))
+                top = list(slot.teacher_payload)[:1]
+            elif slot.teacher_payload:
+                top = list(slot.teacher_payload)[:1]
         # Ranks and numerical hook rows only satisfy the real capture protocol. Their values
         # are never represented as neural predictions or measurements.
         alternates = self.encode(" No", split=True) + self.encode(" Yes", split=True)
@@ -349,7 +356,7 @@ class CheckpointWorker:
                             "requested_model": self.cfg["model"], "cartridge_mounted": False,
                             "actual_model_loaded": False, "checkpoint_revision": self.snapshot.name,
                             "effective_tokenizer_sha256": self.effective_tokenizer_sha256,
-                            "resolved_model_path": str(self.snapshot), "device": "cpu"}}
+                            "resolved_model_path": str(self.snapshot), "device": "cpu", "dtype": "float32"}}
             if op in ("begin_task", "reset_task_state", "reset_session"):
                 slot.reset_span()
                 return {"status": "prefilled", "token_ids": []}

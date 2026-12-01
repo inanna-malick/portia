@@ -283,7 +283,7 @@ fn dispatch_requires_one_changed_physical_input() {
 #[test]
 fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure() {
     use super::super::harvester::evidence::{CaptureEntry, ObservationArm};
-    use portia_core::EpistemicRuleTag;
+    use portia_sql_types::EpistemicRuleTag;
     use portia_nursery::procedural_sql::{DbProjectionOp, DispatchFrontier};
     use std::num::NonZeroU16;
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
@@ -325,12 +325,12 @@ fn shrink_replay_requires_original_tape_and_keeps_the_identified_model_failure()
     assert!(shrink_replay::same_model_failure(&source, &reduced));
     use super::super::harvester::evidence::ObservedRouterChoice as Choice;
     let mut other = source.clone();
-    other.observed_choice = Choice::from_ranking(&[42]);
+    other.observed_choice = Choice::from_ranking(&[42], &Default::default());
     other.model_mode = None;
-    reduced.observed_choice = Choice::from_ranking(&[42, 11]);
+    reduced.observed_choice = Choice::from_ranking(&[42, 11], &Default::default());
     assert!(shrink_replay::same_model_failure(&other, &reduced));
     for ranking in [vec![43], vec![]] {
-        reduced.observed_choice = Choice::from_ranking(&ranking);
+        reduced.observed_choice = Choice::from_ranking(&ranking, &Default::default());
         assert!(!shrink_replay::same_model_failure(&other, &reduced));
     }
     reduced.observed_choice = Choice::Mode(Mode::Probe);

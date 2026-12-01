@@ -435,6 +435,7 @@ pub(super) const fn attribute_phrase(attr: AttributeTag) -> &'static str {
 
 const fn unit_phrase(unit: QuantityUnit) -> &'static str {
     match unit {
+        QuantityUnit::Quantitative { .. } => unit.symbol(),
         QuantityUnit::Dimensionless => "",
         QuantityUnit::Items => "units",
         QuantityUnit::Minutes => "min",

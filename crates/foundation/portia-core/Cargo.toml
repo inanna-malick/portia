@@ -16,8 +16,8 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 sha2.workspace = true
 recursion.workspace = true
-sqlparser.workspace = true
 
 [dev-dependencies]
+portia-sql-types = { workspace = true, features = ["sql-parser"] }
 lark-bpe-proptest.workspace = true
 proptest.workspace = true

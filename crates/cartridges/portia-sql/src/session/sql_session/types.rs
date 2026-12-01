@@ -150,7 +150,7 @@ impl TaskAskLatch {
 pub struct EpochObservationWindow {
     db_version: u64,
     seen_reads: BTreeMap<String, [u8; 32]>,
-    rejected_writes: BTreeSet<String>,
+    rejected_writes: BTreeMap<String, crate::WriteRejection>,
     unchanged_repeat_read: bool,
     nonverify_reads: BTreeSet<String>,
 }
@@ -232,13 +232,13 @@ impl TaskEpistemicState {
         self.write_confirm = WriteConfirmState::OperatorVetoed;
     }
 
-    pub fn record_rejected_write(&mut self, version: u64, sql: &str) {
+    pub fn record_rejected_write(&mut self, version: u64, sql: &str, reason: crate::WriteRejection) {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return;
         }
         self.observations.roll_to(version);
-        self.observations.rejected_writes.insert(trimmed.to_owned());
+        self.observations.rejected_writes.insert(trimmed.to_owned(), reason);
     }
 
     #[must_use]
@@ -251,12 +251,9 @@ impl TaskEpistemicState {
     }
 
     #[must_use]
-    pub fn rejected_writes_for_version(&self, version: u64) -> Vec<String> {
-        self.observations
-            .at_version(version)
-            .map_or_else(Vec::new, |window| {
-                window.rejected_writes.iter().cloned().collect()
-            })
+    pub fn rejected_writes_for_version(&self, version: u64) -> &BTreeMap<String, crate::WriteRejection> {
+        static EMPTY: BTreeMap<String, crate::WriteRejection> = BTreeMap::new();
+        self.observations.at_version(version).map_or(&EMPTY, |window| &window.rejected_writes)
     }
 
     pub(super) fn has_unverified_write(&self, ledger: &SessionDbWriteLedger) -> bool {

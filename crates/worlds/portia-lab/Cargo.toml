@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+portia-sql-types.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true
@@ -28,6 +29,7 @@ sha2.workspace = true
 shlex.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
+tokenizers.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

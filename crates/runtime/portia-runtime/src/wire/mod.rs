@@ -118,10 +118,10 @@ pub struct PlannedPrefillSpan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskPromptPart {
-    Socket(portia_core::SqlSessionSocket),
+    Socket(portia_sql_types::SqlSessionSocket),
     Prompt {
         segment: PrefillSegmentKind,
-        access_change: Option<portia_core::SessionAccessMode>,
+        access_change: Option<portia_sql_types::SessionAccessMode>,
     },
 }
 
@@ -144,9 +144,9 @@ impl PlannedPrefillSpan {
 }
 
 fn changed_access(
-    socket: Option<portia_core::SqlSessionSocket>,
-    previous: Option<portia_core::SessionAccessMode>,
-) -> Option<portia_core::SessionAccessMode> {
+    socket: Option<portia_sql_types::SqlSessionSocket>,
+    previous: Option<portia_sql_types::SessionAccessMode>,
+) -> Option<portia_sql_types::SessionAccessMode> {
     let current = socket?.access;
     previous.filter(|&old| old != current).map(|_| current)
 }
@@ -154,7 +154,7 @@ fn changed_access(
 /// Frame a user turn with any physical change in access disclosed before the user text.
 pub fn format_task_user_prompt_envelope(
     user_prompt: &str,
-    transition: Option<portia_core::SessionAccessMode>,
+    transition: Option<portia_sql_types::SessionAccessMode>,
 ) -> String {
     match transition {
         Some(access) => format_user_prompt_envelope(&format!(
@@ -169,7 +169,7 @@ fn find_schema_close_outside_sql_quotes(ddl_and_rest: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(rel) = ddl_and_rest[from..].find("</schema>") {
         let pos = from + rel;
-        if !portia_core::relay::sql_has_unclosed_quote(&ddl_and_rest[..pos]) {
+        if !portia_sql_types::lexer::sql_has_unclosed_quote(&ddl_and_rest[..pos]) {
             return Some(pos);
         }
         from = pos + "</schema>".len();
@@ -193,8 +193,8 @@ pub fn partition_task_prompt_prefill_spans(
     user_prompt: &str,
     initial_disposition: KvPrefillDisposition,
     bank_policy: &BankResolutionPolicy,
-    socket: Option<portia_core::SqlSessionSocket>,
-    previous_access: Option<portia_core::SessionAccessMode>,
+    socket: Option<portia_sql_types::SqlSessionSocket>,
+    previous_access: Option<portia_sql_types::SessionAccessMode>,
 ) -> Vec<PlannedPrefillSpan> {
     let cold = initial_disposition.should_reset_kv();
     let transition = if cold {
@@ -226,7 +226,7 @@ fn partition_envelope(
     envelope: String,
     initial_disposition: KvPrefillDisposition,
     bank_policy: &BankResolutionPolicy,
-    mut access_change: Option<portia_core::SessionAccessMode>,
+    mut access_change: Option<portia_sql_types::SessionAccessMode>,
 ) -> Vec<PlannedPrefillSpan> {
     let schema_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
     let user_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
@@ -307,7 +307,7 @@ fn partition_envelope(
 #[cfg(test)]
 mod task_prompt_tests {
     use super::*;
-    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 
     #[test]
     fn sql_socket_and_access_transition_are_exactly_once() {

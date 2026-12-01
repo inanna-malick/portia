@@ -23,6 +23,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Greedy, unassisted measurement made at exactly the attached seed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantitativeBoundaryEvidence {
+    pub witness: portia_worlds_extra::category::reduction::quantitative::QuantitativeEvidence,
+    pub reading: portia_core::domain::epistemic::EpistemicReading,
+    pub prompt_token_ids: Vec<u32>,
+    pub observation: portia_worlds_extra::category::ModelObservation,
+    pub verdict: portia_worlds_extra::category::CategoryVerdict,
+}
+
+pub type QuantitativeBoundaryReceipt = portia_core::domain::epistemic::MinimalBoundaryTwin<
+    portia_worlds_extra::category::reduction::quantitative::QuantitativeSeed,
+    portia_worlds_extra::category::reduction::quantitative::QuantitativeTwinFamily,
+    QuantitativeBoundaryEvidence,
+>;
+
 /// Per-root metadata retained in `wsm harvest` (`0`-pass roots explicitly preserved).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsmHarvestRootRecord {
@@ -45,6 +61,9 @@ pub struct WsmHarvestMetadata {
     pub zero_pass_root_count: usize,
     pub zero_pass_roots: Vec<WsmHarvestRootRecord>,
     pub roots: Vec<WsmHarvestRootRecord>,
+    /// Receipt i binds row i of each quantitative_boundary_{pass,fail} sidecar matrix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quantitative_boundaries: Vec<QuantitativeBoundaryReceipt>,
     pub divergent_pairs_count: usize,
     #[serde(default)]
     pub measured_capture_dtype: String,
@@ -351,15 +370,7 @@ pub(super) fn build_harvest_topology_witness(
             ckpt_dir.display()
         )
     })?;
-    let rotary_dim = (cfg.head_dim as f64 * cfg.partial_rotary_factor).round() as usize;
-    Ok(PlanTopologyWitness {
-        compatibility: compat,
-        rmsnorm_convention: cfg.rmsnorm_convention,
-        query_layout: cfg.query_layout,
-        layer_attention_kinds: cfg.layer_schedule,
-        tie_word_embeddings: cfg.tie_word_embeddings,
-        passthrough_rotary_dim: cfg.head_dim.saturating_sub(rotary_dim),
-    })
+    Ok(PlanTopologyWitness::from_checkpoint_config(compat, &cfg))
 }
 
 pub(super) fn load_required_harvest_norm_weight(ckpt_dir: &Path) -> Result<Vec<f64>> {

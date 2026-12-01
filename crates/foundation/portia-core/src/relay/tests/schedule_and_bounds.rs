@@ -15,7 +15,7 @@ fn sealed_mode_is_rejected_at_the_mode_boundary_with_zero_panic() {
     }
 
     let grammar = SealedWriteGrammar;
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     assert_eq!(
@@ -58,7 +58,7 @@ fn unbound_relay_machine_keeps_lexical_mode_acceptance() {
             vec![Mode::Read]
         }
     }
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.bound_legal_modes(), None);
     relay.step_trunk_token(37272, " WRITE]").unwrap();
@@ -73,7 +73,7 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
     use std::collections::BTreeSet;
 
     let mut full_relay =
-        RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted);
+        RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted, portia_sql_types::lexer::sql_has_unclosed_quote);
     full_relay.flush_harness_prefill(|_| vec![1]).unwrap();
     let m_step = full_relay
         .plan_sampled_trunk_token(TOKEN_SPACE_READ, " READ]")
@@ -95,7 +95,7 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
         .unwrap();
     assert_eq!(post_mode.consumer_bank, CartridgeBank::ModePlan(Mode::Read));
     assert_eq!(
-        post_mode.requested_consumer_bank(Mode::Read, crate::QwenTurnWireStyle::PreThinkWithPlan),
+        post_mode.requested_consumer_bank(Mode::Read, crate::QwenTurnWireStyle::PreThinkWithPlan, portia_sql_types::lexer::sql_has_unclosed_quote),
         CartridgeBank::ModePlan(Mode::Read)
     );
 
@@ -127,8 +127,8 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
     assert_eq!(pay_step.requested_consume_bank, CartridgeBank::Base);
     assert_eq!(pay_step.consume_bank, CartridgeBank::Base);
     let completed_full = full_relay.into_completed_turn(|_| vec![4, 5]).unwrap();
-    verify_single_pen_schedule(&completed_full.spans).unwrap();
-    verify_single_pen_schedule(&completed_full.spans[..completed_full.spans.len() - 1]).unwrap();
+    verify_single_pen_schedule(&completed_full.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
+    verify_single_pen_schedule(&completed_full.spans[..completed_full.spans.len() - 1], portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
 
     let policy =
         BankResolutionPolicy::from_manifest_wire_keys(["ModePlan:Probe", "Prefill:Schema"]);
@@ -156,7 +156,7 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
     );
 
     let mut unpatched =
-        RelayMachine::with_bank_resolution(BankResolutionPolicy::UnpatchedBaseTrunk);
+        RelayMachine::with_bank_resolution(BankResolutionPolicy::UnpatchedBaseTrunk, portia_sql_types::lexer::sql_has_unclosed_quote);
     unpatched.flush_harness_prefill(|_| vec![1]).unwrap();
     unpatched
         .step_trunk_token(TOKEN_SPACE_READ, " READ]")
@@ -181,11 +181,11 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
             assert_eq!(prod, CartridgeBank::Base);
         }
     }
-    verify_single_pen_schedule(&completed_unpatched.spans).unwrap();
+    verify_single_pen_schedule(&completed_unpatched.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
 
     for prefix_len in 1..=5 {
         let truncated = &completed_full.spans[..prefix_len];
-        assert!(verify_single_pen_schedule(truncated).is_err());
+        assert!(verify_single_pen_schedule(truncated, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
     }
 
     let mut skipped_post_mode = completed_full.spans.clone();
@@ -193,40 +193,40 @@ fn relay_machine_bank_resolution_policy_and_stateful_schedule_verifier_enforce_m
     for (i, s) in skipped_post_mode.iter_mut().enumerate() {
         s.step_index = i;
     }
-    assert!(verify_single_pen_schedule(&skipped_post_mode).is_err());
+    assert!(verify_single_pen_schedule(&skipped_post_mode, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     let mut skipped_post_plan = completed_full.spans.clone();
     skipped_post_plan.remove(4);
     for (i, s) in skipped_post_plan.iter_mut().enumerate() {
         s.step_index = i;
     }
-    assert!(verify_single_pen_schedule(&skipped_post_plan).is_err());
+    assert!(verify_single_pen_schedule(&skipped_post_plan, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     let mut swapped_plan_and_payload = completed_full.spans.clone();
     swapped_plan_and_payload.swap(3, 5);
     for (i, s) in swapped_plan_and_payload.iter_mut().enumerate() {
         s.step_index = i;
     }
-    assert!(verify_single_pen_schedule(&swapped_plan_and_payload).is_err());
+    assert!(verify_single_pen_schedule(&swapped_plan_and_payload, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     let mut mismatched_payload_mode = completed_full.spans.clone();
     mismatched_payload_mode[4].consumer_bank = CartridgeBank::ModePayload(Mode::Write);
     mismatched_payload_mode[5].producer_bank = Some(CartridgeBank::ModePayload(Mode::Write));
-    assert!(verify_single_pen_schedule(&mismatched_payload_mode).is_err());
+    assert!(verify_single_pen_schedule(&mismatched_payload_mode, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     let mut mismatched_plan_mode = completed_full.spans.clone();
     mismatched_plan_mode[2].consumer_bank = CartridgeBank::ModePlan(Mode::Write);
     mismatched_plan_mode[3].producer_bank = Some(CartridgeBank::ModePlan(Mode::Write));
     mismatched_plan_mode[3].consumer_bank = CartridgeBank::ModePlan(Mode::Write);
-    assert!(verify_single_pen_schedule(&mismatched_plan_mode).is_err());
+    assert!(verify_single_pen_schedule(&mismatched_plan_mode, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     let mut mismatched_plan_prod_cons = completed_full.spans.clone();
     mismatched_plan_prod_cons[3].consumer_bank = CartridgeBank::Base;
-    assert!(verify_single_pen_schedule(&mismatched_plan_prod_cons).is_err());
+    assert!(verify_single_pen_schedule(&mismatched_plan_prod_cons, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 
     let mut unclosed_payload = completed_full.spans[..completed_full.spans.len() - 1].to_vec();
     unclosed_payload.last_mut().unwrap().text = "SELECT 1;".to_string();
-    assert!(verify_single_pen_schedule(&unclosed_payload).is_err());
+    assert!(verify_single_pen_schedule(&unclosed_payload, portia_sql_types::lexer::sql_has_unclosed_quote).is_err());
 }
 
 #[test]
@@ -234,14 +234,14 @@ fn close_tag_scanner_follows_prose_vs_json_payload_syntax_for_result_abstain_and
     let result_prose = "Rack width is 24\" in bay 3.\n</to_user>";
     assert!(!has_completed_close_tag_outside_literals(
         result_prose,
-        Mode::Result
+        Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     assert!(has_completed_close_tag_outside_literals(
         result_prose,
-        Mode::Abstain
+        Mode::Abstain, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
 
-    let mut m_result = RelayMachine::new();
+    let mut m_result = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     m_result.flush_harness_prefill(|_| vec![1]).unwrap();
     m_result.step_trunk_token(10, " RESULT]").unwrap();
     m_result.flush_harness_prefill(|_| vec![2]).unwrap();
@@ -259,16 +259,16 @@ fn close_tag_scanner_follows_prose_vs_json_payload_syntax_for_result_abstain_and
         "{\"select\":\"Ignore </to_user> literal?\",\"options\":[\"ALLOW\",\"DENY\"]}";
     assert!(!has_completed_close_tag_outside_literals(
         ask_json_unclosed,
-        Mode::Ask
+        Mode::Ask, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
     let ask_json_closed =
         "{\"select\":\"Ignore </to_user> literal?\",\"options\":[\"ALLOW\",\"DENY\"]}\n</to_user>";
     assert!(has_completed_close_tag_outside_literals(
         ask_json_closed,
-        Mode::Ask
+        Mode::Ask, portia_sql_types::lexer::sql_has_unclosed_quote
     ));
 
-    let mut m_ask = RelayMachine::new();
+    let mut m_ask = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     m_ask.flush_harness_prefill(|_| vec![1]).unwrap();
     m_ask.step_trunk_token(20, " ASK]").unwrap();
     m_ask.flush_harness_prefill(|_| vec![2]).unwrap();

@@ -12,9 +12,9 @@ fn recorded_calibration_style_mismatch_precedes_reset_and_cache_restore() {
         let mut worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
         worker.provenance.resolved_model_family = Some(source.parse().unwrap());
         let capture = |worker: &mut ScriptedWorker, cache: Option<&mut CalibrationPrefixSlotCache>, history: &[CalibrationHistoryEntry]| {
-            drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, Mode::Probe,
+            drive_calibration_turn_with_prefix_cache(worker, cache, history.len() / 2, history, common::calibration_header(Mode::Probe),
                 CalibrationPlanMode::TeacherForced { plan_line: " Inspect.".into(), plan_tokens: vec![(801, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())] },
-                ForcedPayloadSpec::PreTokenized { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
+                ForcedPayloadSpec { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
                 &CaptureRequest::none())
         };
         let mut history = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into())];
@@ -74,8 +74,8 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
         mode: Mode::Probe, plan: "\n".into(), payload: "SHOW TABLES;".into(),
     }, obs.clone()];
     let capture = |worker: &mut ScriptedWorker, cache: &mut CalibrationPrefixSlotCache, history: &[CalibrationHistoryEntry], plan_mode| {
-        drive_calibration_turn_with_prefix_cache(worker, Some(cache), history.len() / 2, history, Mode::Probe, plan_mode,
-            ForcedPayloadSpec::PreTokenized { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
+        drive_calibration_turn_with_prefix_cache(worker, Some(cache), history.len() / 2, history, common::calibration_header(Mode::Probe), plan_mode,
+            ForcedPayloadSpec { body_tokens: vec![(601, "SHOW TABLES;".into())], close_tag_tokens: vec![(602, "\n</sql>".into())] },
             &CaptureRequest::none()).unwrap()
     };
 
@@ -129,7 +129,7 @@ use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,
 };
 use portia_core::relay::{
-    has_completed_close_tag_outside_literals, normalize_wire_chunk, sql_has_unclosed_quote,
+    has_completed_close_tag_outside_literals, normalize_wire_chunk,
     verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,
     UnconstrainedGrammarCartridge,
 };
@@ -156,13 +156,13 @@ impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlPro
     for MockDomainEnv
 {
     type Observation = common::MockObs;
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.last_access
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.last_access = Some(access);
     }
 
@@ -686,12 +686,12 @@ proptest! {
             &mut worker,
             0,
             &history,
-            mode,
+            common::calibration_header(mode),
             CalibrationPlanMode::TeacherForced {
                 plan_line: plan.clone(),
                 plan_tokens: vec![(3001, format!(" {}", plan.trim())), (TOKEN_NEWLINE, "\n".into())],
             },
-            ForcedPayloadSpec::PreTokenized {
+            ForcedPayloadSpec {
                 body_tokens: vec![(7001, body.trim().to_string())],
                 close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (8001, mode.route_tag().close_tag().into())],
             },
@@ -751,7 +751,7 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
     };
     assert_eq!(turn_index, 2);
     assert_eq!(widget, AskWidgetKind::WriteSqlConfirm { sql: "UPDATE accounts SET balance = 800 WHERE id = 7;".into() });
-    verify_single_pen_schedule(&completed_turn.spans).expect("single-pen schedule");
+    verify_single_pen_schedule(&completed_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).expect("single-pen schedule");
     assert!(spans_so_far.iter().any(|s| matches!(
         s.kind,
         EpisodeSpanKind::UserPromptSegment { segment: PrefillSegmentKind::Schema, .. }
@@ -827,8 +827,8 @@ for raw in sys.stdin:
     assert_eq!(rcpt2.status, SessionOutcomeStatus::Completed);
 
     // 4. Deterministic wire/scanner seams (`'abc\'`, `<schema>` newline, `<tool_response>` literal, `Mode::Ask` JSON/brace):
-    assert!(!sql_has_unclosed_quote("SELECT 'abc\\'"));
-    assert!(has_completed_close_tag_outside_literals("SELECT 'abc\\';\n</sql>", Mode::Read));
+    assert!(!portia_sql_types::lexer::sql_has_unclosed_quote("SELECT 'abc\\'"));
+    assert!(has_completed_close_tag_outside_literals("SELECT 'abc\\';\n</sql>", Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote));
     let prompt = "<schema>CREATE TABLE t(id INT);</schema>\n";
     let rebuilt: String = partition_user_prompt_prefill_spans(
         prompt,
@@ -842,11 +842,11 @@ for raw in sys.stdin:
     let sql_chunk = "</think>\n<sql>\nSELECT '<tool_response>\n{\"b\": 1}\n</tool_response>';\n";
     assert_eq!(normalize_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
     let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
-    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask));
-    assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
+    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask, portia_sql_types::lexer::sql_has_unclosed_quote));
+    assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote));
     assert!(TypedTurnAction::parse_for_mode(Mode::Result, "{Summary}: 24\" rack offline").is_err());
 
-    let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted);
+    let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
     for (tid, p) in [(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K"), (TOKEN_CLOSE_BRACKET, "]")] {
         m.step_trunk_token_under_grammar(tid, p, &UnconstrainedGrammarCartridge).unwrap();
@@ -864,7 +864,7 @@ for raw in sys.stdin:
 
 #[test]
 fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
-    // 1. On-policy & WireText calibration capture + history validation:
+    // 1. On-policy and teacher-forced calibration capture + history validation:
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
     worker.samples.push_back((3101, " Query row 7 safely.".into(), vec![3101, 3102]));
     worker.samples.push_back((TOKEN_DOUBLE_NEWLINE, "\n\n".into(), vec![TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE]));
@@ -874,9 +874,9 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         &mut worker,
         0,
         &history,
-        Mode::Result,
+        common::calibration_header(Mode::Result),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(7001, "{\"rows\":[],\"summary\":\"".into()), (7002, "ok".into()), (7003, "\"}".into())],
             close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (8001, "</result>".into())],
         },
@@ -896,14 +896,14 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         &mut worker_wire,
         0,
         &history,
-        Mode::Probe,
+        common::calibration_header(Mode::Probe),
         CalibrationPlanMode::TeacherForced {
             plan_line: "Inspect tables.".into(),
             plan_tokens: vec![(3201, " Inspect tables.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
-        ForcedPayloadSpec::WireText { payload_body: "SHOW TABLES;".into() },
+        ForcedPayloadSpec { body_tokens: vec![(5210, "SHOW TABLES;".into())], close_tag_tokens: vec![(5211, "\n</sql>".into())] },
         &CaptureRequest::pre_mlp([22]),
-    ).expect("WireText capture");
+    ).expect("teacher-forced capture");
     assert_eq!(
         wire_cap.full_turn_wire,
         format!("{}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_user_prompt_envelope(prompt))
@@ -986,12 +986,12 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
         &mut live_client,
         1,
         &multi_turn_hist,
-        Mode::Read,
+        common::calibration_header(Mode::Read),
         CalibrationPlanMode::TeacherForced {
             plan_line: "Read t.".into(),
             plan_tokens: vec![(301, " Read t.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(401, "SELECT 1;".into())],
             close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
         },
@@ -1013,7 +1013,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
 #[test]
 fn sql_task_prefix_matches_live_coalgebra_and_fails_closed_on_mismatched_tape() {
     use portia_core::machine::PrefillDemand;
-    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
     use portia_runtime::{
         drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,
         EpistemicDomainEnv,

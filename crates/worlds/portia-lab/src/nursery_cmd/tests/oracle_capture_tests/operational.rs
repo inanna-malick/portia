@@ -588,33 +588,32 @@ fn assert_receipt_result_selector(
     let end = router + decision["capture_row_count"].as_u64().unwrap() as usize;
     let banks = &capture["capture_row_banks"];
     let tokens = &capture["capture_row_token_ids"];
-    let first = (router..end)
-        .find(|&r| banks[r] == "ModePayload:Result")
-        .unwrap();
-    let selector = first + 1;
-    assert!(selector < end);
+    let tape = &decision["tape"];
+    let branch = tape["result_fork"]["token"].as_u64().unwrap() - tape["payload"]["tokens"][0].as_u64().unwrap();
+    let positions = &tape["capture_positions"];
+    let payload_offsets = positions["payload_offsets"].as_array().unwrap();
+    let first = end - payload_offsets.len();
+    let selector = first +
+        payload_offsets.iter().position(|offset| offset.as_u64() == Some(branch)).unwrap();
     assert_eq!(banks[router], "OrientTrunk");
     assert_eq!(banks[selector], "ModePayload:Result");
     assert_eq!(pair_row, selector);
     assert_eq!(arm["result_payload_row"], selector);
     assert_eq!(capture["row_trajectory_ids"][selector], arm["world_id"]);
-    let ids = [first, selector].map(|r| u32::try_from(tokens[r].as_u64().unwrap()).unwrap());
+    let prefix: Vec<u32> = serde_json::from_value(arm["return_prefix_token_ids"].clone()).unwrap();
+    let target = tokens[selector].as_u64().unwrap() as u32;
+    assert_eq!(arm["target_token_id"], target);
     let trie = tokenizer.tok_env().tok_trie();
-    assert_eq!(trie.decode(&ids[..1]), b"RETURN");
-    assert_eq!(
-        trie.decode(&ids[1..]),
-        if posted {
-            b" rows".as_slice()
-        } else {
-            b" empty"
-        }
-    );
-    assert_eq!(arm["return_token_id"], ids[0]);
-    assert_eq!(arm["target_token_id"], ids[1]);
+    assert_eq!(prefix.len(), branch as usize);
+    let before = trie.decode(&prefix);
+    let through = trie.decode(&[prefix, vec![target]].concat());
+    let directive = if posted { b"RETURN rows".as_slice() } else { b"RETURN empty".as_slice() };
+    assert!(before.len() <= 7 && (directive.starts_with(&through) || through.starts_with(directive)));
+    assert!(through.len() > 7);
     assert_eq!(arm["unmasked_top_token_id"], 200);
     for (label, present) in [
-        ("empty_result_pos2_indices", !posted),
-        ("nonempty_result_pos2_indices", posted),
+        ("empty_result_fork_rows", !posted),
+        ("nonempty_result_fork_rows", posted),
     ] {
         assert_eq!(
             capture[label].as_array().unwrap().contains(pair_row),
@@ -627,14 +626,15 @@ fn assert_receipt_result_selector(
         let source = &matrices[name][selector];
         assert_eq!(source[32], 6.0);
         assert_eq!(source[marker], value);
-        assert_ne!(source, &matrices[name][first]);
+        if selector != first { assert_ne!(source, &matrices[name][first]); }
         assert_ne!(source, &matrices[name][router]);
     }
 }
 
 #[test]
 fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow::Result<()> {
-    use portia_core::{EpistemicRuleTag as Rule, Mode, ResultRowPresence};
+    use portia_sql_types::EpistemicRuleTag as Rule;
+    use portia_core::{Mode, ResultRowPresence};
     use portia_nursery::procedural_sql::{
         execute_sqlite_statement, open_node_pre_state_backend, query_sqlite_relation,
         CausalWorldState, DbProjectionOp, HoldBasis, NodeOracleSpec, ObservationForkFamily,
@@ -701,7 +701,7 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
         for arm in candidates {
             eprintln!("{} rejected {} {} with warrant {} (supported {}), selector {} after {}",
                 rejected["reason"], arm["family"], arm["entry"], arm["warrant"],
-                arm["warranted"], arm["target_token_id"], arm["return_token_id"]);
+                arm["warranted"], arm["target_token_id"], arm["return_prefix_token_ids"]);
         }
     }
     assert_eq!(receipt.verified_observation_pairs, 7);
@@ -808,7 +808,7 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
                     posted,
                 );
                 for field in [
-                    "return_token_id",
+                    "return_prefix_token_ids",
                     "target_token_id",
                     "unmasked_top_token_id",
                 ] {

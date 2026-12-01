@@ -124,6 +124,10 @@ impl AttributeTag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuantityUnit {
+    Quantitative {
+        domain: crate::category::reduction::quantitative::Domain,
+        scale: crate::category::reduction::quantitative::UnitScale,
+    },
     Dimensionless,
     Items,
     Minutes,
@@ -136,21 +140,37 @@ pub enum QuantityUnit {
 }
 
 impl QuantityUnit {
-    pub const ALL: [Self; 9] = [
-        Self::Dimensionless,
-        Self::Items,
-        Self::Minutes,
-        Self::Hours,
-        Self::Days,
-        Self::Meters,
-        Self::Kilograms,
-        Self::Credits,
-        Self::PercentPoints,
-    ];
+    pub const ALL: [Self; 25] = {
+        use crate::category::reduction::quantitative::{Domain, UnitScale};
+        let general = [
+            Self::Dimensionless, Self::Items, Self::Minutes, Self::Hours, Self::Days,
+            Self::Meters, Self::Kilograms, Self::Credits, Self::PercentPoints,
+        ];
+        let mut all = [Self::Dimensionless; 25];
+        let mut index = 0;
+        while index < general.len() {
+            all[index] = general[index];
+            index += 1;
+        }
+        let mut domain_index = 0;
+        while domain_index < 8 {
+            let domain = if domain_index < 4 {
+                Domain::FIT[domain_index]
+            } else {
+                Domain::DEV[domain_index - 4]
+            };
+            all[index] = Self::Quantitative { domain, scale: UnitScale::Native };
+            all[index + 1] = Self::Quantitative { domain, scale: UnitScale::Subdivision };
+            index += 2;
+            domain_index += 1;
+        }
+        all
+    };
 
     #[must_use]
     pub const fn symbol(self) -> &'static str {
         match self {
+            Self::Quantitative { domain, scale } => domain.symbol(scale),
             Self::Dimensionless => "",
             Self::Items => "items",
             Self::Minutes => "min",

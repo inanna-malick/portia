@@ -225,6 +225,6 @@ pub(super) fn open_next_turn_or_complete<
     }
     ledger.turn_tokens_generated = 0;
     let spec = env_state.next_turn_spec(&ledger)?;
-    let turn_step = P::begin_turn_coalgebra(ledger.bank_resolution.clone(), &spec, ledger.config.model_family.as_ref());
+    let turn_step = P::begin_turn_coalgebra(ledger.bank_resolution.clone(), &spec, ledger.config.model_family.as_ref(), P::bind_data_syntax(portia_sql_types::lexer::sql_has_unclosed_quote));
     lift_turn_step(env_state, ledger, turn_step)
 }

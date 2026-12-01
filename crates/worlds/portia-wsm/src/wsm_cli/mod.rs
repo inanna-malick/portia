@@ -25,7 +25,8 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::CartridgeBank;
 use portia_runtime::StdioQwenWorkerClient;
-use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute, WordShellMagnitudeProfile};
+use portia_worlds_extra::category::reduction::quantitative::MagnitudeProfile;
+use portia_worlds_extra::category::{CategoryPartition, ExpectedRoute};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -45,7 +46,7 @@ use tensor_vm_and_custody::*;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum WsmSubcommand {
-    /// Stream lazy `Category I / II` or `Luna` twins with single-PID `--watch-cartridge` hot-reload into `epochs/epoch_NNNN_<sha8>/`.
+    /// Stream lazy `Category I / II` or quantitative twins with single-PID `--watch-cartridge` hot-reload into `epochs/epoch_NNNN_<sha8>/`.
     Stream {
         #[arg(long)]
         run_dir: PathBuf,
@@ -64,10 +65,10 @@ pub enum WsmSubcommand {
         /// Evaluation partition (`dev` -> `InternalDev`, `fresh` -> `InternalFresh`; defaults to `dev` even with `--independent-renderer`).
         #[arg(long, default_value = "dev")]
         partition: String,
-        /// Procedural world generator source (`category` | `luna-word-shells`).
+        /// Procedural world generator source (`category` | `quantitative`).
         #[arg(long, default_value = "category")]
         world_source: String,
-        /// Operand magnitude profile when `--world-source luna-word-shells` (`standard` | `gsm-hard` | `mixed`).
+        /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
         #[arg(long, default_value = "mixed")]
         magnitude_band: String,
         /// Explicit `CartridgeBank` override (otherwise auto-selected from mounted manifest).
@@ -127,10 +128,10 @@ pub enum WsmSubcommand {
         out_sidecar_safetensors: PathBuf,
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
-        /// Procedural world generator source (`category` | `luna-word-shells`).
+        /// Procedural world generator source (`category` | `quantitative`).
         #[arg(long, default_value = "category")]
         world_source: String,
-        /// Operand magnitude profile when `--world-source luna-word-shells` (`standard` | `gsm-hard` | `mixed`).
+        /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
         #[arg(long, default_value = "mixed")]
         magnitude_band: String,
         /// Capture live `bf16` background prefixes into `"background_activations"` and require exact `bf16` zero (`z_neg <= -100.0`).
@@ -213,10 +214,10 @@ pub enum WsmSubcommand {
         pairs: usize,
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
-        /// Procedural world generator source (`category` | `luna-word-shells`).
+        /// Procedural world generator source (`category` | `quantitative`).
         #[arg(long, default_value = "category")]
         world_source: String,
-        /// Operand magnitude profile when `--world-source luna-word-shells` (`standard` | `gsm-hard` | `mixed`).
+        /// Operand magnitude profile when `--world-source quantitative` (`standard` | `gsm-hard` | `mixed`).
         #[arg(long, default_value = "mixed")]
         magnitude_band: String,
         #[arg(long)]
@@ -245,18 +246,18 @@ pub struct CustodyEvalConfig {
     pub out_aggregate_json: PathBuf,
 }
 
-/// Parse `--world-source <category|luna-word-shells>`.
+/// Parse `--world-source <category|quantitative>`.
 pub fn parse_wsm_world_source(raw: &str) -> Result<WsmWorldSource> {
     WsmWorldSource::from_cli_slug(raw).ok_or_else(|| {
         anyhow::anyhow!(
-            "invalid --world-source {raw:?}; expected `category` or `luna-word-shells`"
+            "invalid --world-source {raw:?}; expected `category` or `quantitative`"
         )
     })
 }
 
 /// Parse `--magnitude-band <standard|gsm-hard|mixed>`.
-pub fn parse_wsm_magnitude_band(raw: &str) -> Result<WordShellMagnitudeProfile> {
-    WordShellMagnitudeProfile::from_cli_slug(raw).ok_or_else(|| {
+pub fn parse_wsm_magnitude_band(raw: &str) -> Result<MagnitudeProfile> {
+    MagnitudeProfile::from_cli_slug(raw).ok_or_else(|| {
         anyhow::anyhow!(
             "invalid --magnitude-band {raw:?}; expected `standard`, `gsm-hard`, or `mixed`"
         )
@@ -358,16 +359,6 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             let parsed_partition = parse_wsm_stream_partition(&partition)?;
             let parsed_world_source = parse_wsm_world_source(&world_source)?;
             let parsed_magnitude_band = parse_wsm_magnitude_band(&magnitude_band)?;
-            if parsed_world_source == WsmWorldSource::LunaWordShells {
-                ensure!(
-                    parsed_partition != CategoryPartition::InternalFresh,
-                    "--world-source luna-word-shells is forbidden on --partition fresh (InternalFresh is sealed; Luna word shells define CalibrationFit and InternalDev only)"
-                );
-                ensure!(
-                    !independent_renderer,
-                    "--world-source luna-word-shells cannot be combined with --independent-renderer"
-                );
-            }
             if parsed_partition == CategoryPartition::InternalFresh {
                 ensure!(
                     watch_cartridge.is_none(),
@@ -402,6 +393,7 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 watch_cartridge: watch_cartridge.clone(),
                 max_anchor_replays_per_epoch: effective_max_anchor_replays,
             };
+            parsed_world_source.validate_stream(&config)?;
             let mut executor = LiveQwenEpochExecutor::spawn_with_family(
                 &model,
                 model_family.as_deref(),

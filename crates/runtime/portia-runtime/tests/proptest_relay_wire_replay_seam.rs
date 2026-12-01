@@ -93,7 +93,7 @@ fn drive_relay_with_chunking(
     body_cuts: &[usize],
 ) -> portia_core::relay::CompletedRelayTurn {
     let policy = BankResolutionPolicy::AllRequestedMounted;
-    let mut m = RelayMachine::with_bank_resolution(policy);
+    let mut m = RelayMachine::with_bank_resolution(policy, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
     for (tid, piece) in mode_token_seq(mode) {
         m.step_trunk_token_under_grammar(tid, piece, &UnconstrainedGrammarCartridge).unwrap();
@@ -325,12 +325,12 @@ proptest! {
                 &mut cal_worker,
                 1,
                 &history,
-                Mode::Result,
+                common::calibration_header(Mode::Result),
                 CalibrationPlanMode::TeacherForced {
                     plan_line: "Finish.".to_string(),
                     plan_tokens: vec![(3001, " Finish.".to_string()), (TOKEN_NEWLINE, "\n".to_string())],
                 },
-                ForcedPayloadSpec::PreTokenized {
+                ForcedPayloadSpec {
                     body_tokens: vec![(7001, r#"{"rows":[],"summary":"Done."}"#.to_string())],
                     close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".to_string()), (8001, "</result>".to_string())],
                 },

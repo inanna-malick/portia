@@ -1,7 +1,8 @@
 //! Physical SQL session facts shared by live environments, prompt rendering and recorded histories.
-use super::SessionPolicyError;
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unrecognized channel {0:?}; expected colleague or subagent")]
+pub struct UnknownCaller(pub String);
 use serde::{Deserialize, Serialize};
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use std::{fmt, str::FromStr};
 
 /// Communication channel governing whether prompts, interrupts, and terminal-prose grading model a
@@ -56,13 +57,13 @@ impl fmt::Display for InteractionChannel {
 }
 
 impl FromStr for InteractionChannel {
-    type Err = SessionPolicyError;
+    type Err = UnknownCaller;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "colleague" | "human_colleague" | "human-colleague" => Ok(Self::HumanColleague),
             "subagent" | "subagent_ipc" | "subagent-ipc" | "ipc" => Ok(Self::SubagentIpc),
-            other => Err(SessionPolicyError::UnknownCaller(other.to_owned())),
+            other => Err(UnknownCaller(other.to_owned())),
         }
     }
 }
@@ -213,57 +214,5 @@ impl SessionAccessMode {
             Self::ReadOnly => "read-only",
             Self::ReadWrite => "read-write",
         }
-    }
-}
-impl SqlDialectKind {
-    #[must_use]
-    pub fn sqlparser_dialect(self) -> &'static dyn Dialect {
-        match self {
-            Self::Sqlite => &SQLiteDialect {},
-            Self::Postgres => &PostgreSqlDialect {},
-            Self::MySql => &AnsiQuotesMySqlDialect {},
-        }
-    }
-}
-
-/// MySQL `sqlparser` dialect reflecting
-/// `SET SESSION sql_mode = CONCAT_WS(',', @@sql_mode, 'ANSI_QUOTES', 'PIPES_AS_CONCAT', 'NO_BACKSLASH_ESCAPES')`:
-/// accepts both ANSI `"ident"` and MySQL `` `ident` `` delimited identifiers, treats `||` as string
-/// concatenation, and disables `\` string-literal backslash escapes for 3-dialect commutation.
-#[derive(Debug)]
-struct AnsiQuotesMySqlDialect {}
-
-impl Dialect for AnsiQuotesMySqlDialect {
-    fn is_identifier_start(&self, ch: char) -> bool {
-        MySqlDialect {}.is_identifier_start(ch)
-    }
-    fn is_identifier_part(&self, ch: char) -> bool {
-        MySqlDialect {}.is_identifier_part(ch)
-    }
-    fn is_delimited_identifier_start(&self, ch: char) -> bool {
-        ch == '"' || ch == '`'
-    }
-    fn identifier_quote_style(&self, id: &str) -> Option<char> {
-        MySqlDialect {}.identifier_quote_style(id)
-    }
-    fn supports_string_literal_backslash_escape(&self) -> bool {
-        false
-    }
-    fn supports_numeric_prefix(&self) -> bool {
-        true
-    }
-    fn parse_infix(
-        &self,
-        parser: &mut sqlparser::parser::Parser,
-        expr: &sqlparser::ast::Expr,
-        precedence: u8,
-    ) -> Option<std::result::Result<sqlparser::ast::Expr, sqlparser::parser::ParserError>> {
-        MySqlDialect {}.parse_infix(parser, expr, precedence)
-    }
-    fn require_interval_qualifier(&self) -> bool {
-        true
-    }
-    fn supports_limit_comma(&self) -> bool {
-        true
     }
 }

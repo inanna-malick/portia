@@ -1,6 +1,7 @@
 //! Canonical procedural work-unit partitioning (`ProceduralHarvestWorkUnit`) and multi-worker
 //! `--jobs <N>` parallel execution + deterministic shard rebasing over [`crate::worker_pool`].
 
+use portia_sql_types::EpistemicRuleTag;
 use super::harvester::OnPolicyOracleHarvester;
 use super::procedural::{
     build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
@@ -11,7 +12,7 @@ use crate::worker_pool::{
 };
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode, WireBankKey};
+use portia_core::{CartridgeRequestSpec, Mode, WireBankKey};
 use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
     StdioQwenWorkerClient,
@@ -52,8 +53,8 @@ pub(super) struct HarvesterShard {
     payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     row_banks: Vec<WireBankKey>,
     row_token_ids: Vec<u32>,
-    empty_result_pos2_indices: Vec<usize>,
-    nonempty_result_pos2_indices: Vec<usize>,
+    empty_result_fork_rows: Vec<usize>,
+    nonempty_result_fork_rows: Vec<usize>,
     router_background_rows: Vec<usize>,
 }
 
@@ -120,6 +121,7 @@ fn roundtrip_preserves_compound_groups_and_excludes_matrix_bytes() -> Result<()>
 }
 
 pub(super) fn execute_work_unit_into_shard(
+    tokenizer: &lark_bpe_proptest::TokenizerHarness,
     worker: &mut StdioQwenWorkerClient,
     unit: &ProceduralHarvestWorkUnit,
     aux_layer: Option<usize>,
@@ -128,7 +130,7 @@ pub(super) fn execute_work_unit_into_shard(
     max_plan_tokens: usize,
 ) -> Result<HarvesterShard> {
     let mut harvester = OnPolicyOracleHarvester::new_with_aux_layer(
-        worker,
+        tokenizer, worker,
         aux_layer,
         resolved_layer,
         expected_hidden_dim,
@@ -158,8 +160,8 @@ pub(super) fn execute_work_unit_into_shard(
         payload_scope_rows: harvester.payload_scope_rows,
         row_banks: harvester.row_banks,
         row_token_ids: harvester.row_token_ids,
-        empty_result_pos2_indices: harvester.empty_result_pos2_indices,
-        nonempty_result_pos2_indices: harvester.nonempty_result_pos2_indices,
+        empty_result_fork_rows: harvester.empty_result_fork_rows,
+        nonempty_result_fork_rows: harvester.nonempty_result_fork_rows,
         router_background_rows: harvester.router_background_rows,
     })
 }
@@ -186,11 +188,11 @@ pub(super) fn merge_shards_in_canonical_order(
         target.row_banks.extend(shard.row_banks);
         target.row_token_ids.extend(shard.row_token_ids);
         target
-            .empty_result_pos2_indices
-            .extend(shard.empty_result_pos2_indices.into_iter().map(|i| base + i));
-        target.nonempty_result_pos2_indices.extend(
+            .empty_result_fork_rows
+            .extend(shard.empty_result_fork_rows.into_iter().map(|i| base + i));
+        target.nonempty_result_fork_rows.extend(
             shard
-                .nonempty_result_pos2_indices
+                .nonempty_result_fork_rows
                 .into_iter()
                 .map(|i| base + i),
         );
@@ -304,9 +306,10 @@ where
             cfg_snapshot.max_plan_tokens,
         );
 
+        let tokenizer = setup.tokenizer.harness.clone();
         let (shards, mut returned) =
             run_with_prewarmed_workers(workers, indexed_units, move |worker, _slot, (idx, unit)| {
-                worker_checkpoints.run(idx, || execute_work_unit_into_shard(worker, &unit, aux_l, layer, hidden_dim, max_plan))
+                worker_checkpoints.run(idx, || execute_work_unit_into_shard(&tokenizer, worker, &unit, aux_l, layer, hidden_dim, max_plan))
                     .with_context(|| format!("parallel oracle capture unit {idx} failed"))
             })
             .await?;
@@ -318,6 +321,7 @@ where
     })?;
 
     let mut combined = OnPolicyOracleHarvester::new_merge_sink(
+        &setup.tokenizer.harness,
         setup.aux_layer,
         setup.resolved_layer,
         setup.expected_hidden_dim,

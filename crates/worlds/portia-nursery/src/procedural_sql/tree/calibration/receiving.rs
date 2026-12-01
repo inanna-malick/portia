@@ -175,7 +175,7 @@ mod tests {
         evaluate_node_submission, execute_sqlite_statement, open_node_pre_state_backend,
         replay_lineage_on_live_driver, InteractionChannel, NodeSubmission, TraceSteps,
     };
-    use portia_core::EpistemicRuleTag as Rule;
+    use portia_sql_types::EpistemicRuleTag as Rule;
 
     #[test]
     fn r6_witness_survives_the_first_post_clarification_read() -> Result<()> {

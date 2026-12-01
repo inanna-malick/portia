@@ -68,14 +68,14 @@ impl LiveSqlSessionDriver {
             Ok(BoundSqlStatement::Write(w)) => w,
             Ok(BoundSqlStatement::Read(_) | BoundSqlStatement::Probe(_)) => {
                 self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
-                self.task.record_rejected_write(self.db_version, sql);
+                self.task.record_rejected_write(self.db_version, sql, crate::WriteRejection::Statement);
                 let err =
                     SqlAstError::InvalidWriteSql("only INSERT/UPDATE/DELETE permitted".to_string());
                 return self.fail_obs(event_id, Mode::Write, err.to_string(), None);
             }
             Err(bind_err) => {
                 self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
-                self.task.record_rejected_write(self.db_version, sql);
+                self.task.record_rejected_write(self.db_version, sql, crate::WriteRejection::Statement);
                 let dom_err = EngineError::GrammarTrieValidationError {
                     sql: sql.to_string(),
                     detail: bind_err.to_string(),
@@ -176,10 +176,9 @@ impl LiveSqlSessionDriver {
             self.task.write_confirm,
             Some(&cancellation),
         );
-        self.task.ask_latch.on_db_step();
-
         match write_res {
             Ok(outcome) => {
+                self.task.ask_latch.on_db_step();
                 let affected = outcome.rows_affected;
                 let has_sqlite_delta = outcome.sqlite_epoch_delta.is_some();
                 let (touched, sqlite_epoch_changed) = match outcome.sqlite_epoch_delta {
@@ -263,32 +262,36 @@ impl LiveSqlSessionDriver {
                         Some(write_op), self.task.write_confirm, receipt)
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
-                    self.task.record_rejected_write(self.db_version, sql);
+                    self.task.record_rejected_write(self.db_version, sql, crate::WriteRejection::Statement);
                     DriverObservation::ok_write(event_id, self.db_version, self.table_versions.clone(),
                         Some(write_op), self.task.write_confirm)
                 }
             }
             Err(e) => {
-                self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
-                self.task.record_rejected_write(self.db_version, sql);
                 let interrupt_code = match dialect {
                     SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_WRITE_INTERRUPTED",
                 };
+                let cancelled = |error: &GuardedWriteError| format!("SQL write interrupted ({interrupt_code}, rolled back): {error}");
+                let mut reason = crate::WriteRejection::Statement;
                 let err_msg = match &e {
                     GuardedWriteError::OperatorVetoed => {
                         "WriteConfirmationVetoed: operator vetoed [MODE: WRITE] for current task; WRITE blocked"
                             .to_string()
                     }
                     GuardedWriteError::QueryCancelled => {
-                        format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
+                        return self.fail_obs(event_id, Mode::Write, cancelled(&e), Some(write_op));
                     }
                     GuardedWriteError::Database(sqlx::Error::Database(error))
-                        if error.code().as_deref() == Some("9") =>
+                        if matches!((dialect, error.code().as_deref()), (SqlDialectKind::Sqlite, Some("9")) |
+                            (SqlDialectKind::Postgres, Some("57014")) | (SqlDialectKind::MySql, Some("70100"))) =>
                     {
-                        format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
+                        return self.fail_obs(event_id, Mode::Write, cancelled(&e), Some(write_op));
                     }
                     GuardedWriteError::Database(sqlx::Error::Database(error)) => {
+                        if error.is_foreign_key_violation() {
+                            reason = crate::WriteRejection::ForeignKey { op: sql_write_op, target: target_tbl_name.clone() };
+                        }
                         let disclosed = schemas.into_iter().map(|schema|
                             (self.dialect_table_name(&schema.table_name), schema)).collect();
                         crate::session::observation::format_constraint_rollback(
@@ -308,6 +311,9 @@ impl LiveSqlSessionDriver {
                         format!("SQL write error (rolled back): {e}")
                     }
                 };
+                self.task.ask_latch.on_db_step();
+                self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+                self.task.record_rejected_write(self.db_version, sql, reason);
                 self.fail_obs(event_id, Mode::Write, err_msg, Some(write_op))
             }
         }

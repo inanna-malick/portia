@@ -4025,6 +4025,7 @@ dependencies = [
  "portia-rpc",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-types",
  "portia-tui",
  "proptest",
  "reqwest",
@@ -4053,6 +4054,7 @@ dependencies = [
  "portia-compiler-inkling",
  "portia-core",
  "portia-numerics",
+ "portia-sql-types",
  "portia-tensor-vm",
  "proptest",
  "rayon",
@@ -4100,7 +4102,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sqlparser",
  "thiserror 2.0.21",
 ]
 
@@ -4202,6 +4203,7 @@ dependencies = [
  "portia-nursery",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-types",
  "portia-worlds-extra",
  "portia-wsm",
  "proptest",
@@ -4213,6 +4215,7 @@ dependencies = [
  "shlex 1.3.0",
  "sqlparser",
  "tempfile",
+ "tokenizers",
  "tokio",
 ]
 
@@ -4246,6 +4249,7 @@ dependencies = [
  "portia-core",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-types",
  "portia-worlds-extra",
  "proptest",
  "recursion",
@@ -4268,6 +4272,7 @@ dependencies = [
  "portia-core",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-types",
  "proptest",
  "serde",
  "serde_json",
@@ -4286,6 +4291,7 @@ dependencies = [
  "nix 0.29.0",
  "portia-arch",
  "portia-core",
+ "portia-sql-types",
  "proptest",
  "reqwest",
  "safetensors",
@@ -4341,6 +4347,7 @@ dependencies = [
  "libsqlite3-sys",
  "llguidance",
  "percent-encoding",
+ "portia-arch",
  "portia-compiler",
  "portia-core",
  "portia-runtime",
@@ -4373,6 +4380,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlparser",
  "thiserror 2.0.21",
 ]
 
@@ -4403,6 +4411,7 @@ dependencies = [
  "portia-rpc",
  "portia-runtime",
  "portia-sql",
+ "portia-sql-types",
  "proptest",
  "serde",
  "serde_json",

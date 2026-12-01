@@ -2,14 +2,13 @@
 //! contrast + `ModePlan`) for [`super::run_oracle_capture_harvest`].
 
 use super::harvester::OnPolicyOracleHarvester;
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use anyhow::{bail, Result};
 use portia_compiler::cartridge_compile::{
     MountTarget, PipeSlotObligationSpec, SlotRange, TokenReadoutContrastSpec,
 };
-use portia_sql::recipes::{ModelScaleTier, ScaleTierOverlay};
+use portia_sql::recipes::LoweredSqlCircuitPlan;
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
 use portia_nursery::procedural_sql::InteractionChannel;
 use portia_runtime::CaptureBoundary;
@@ -32,7 +31,7 @@ pub(in crate::nursery_cmd) fn admissible_router_cursors<K: Ord>(
     let mut cursors = BTreeMap::new();
     for (rule, row, key) in captures {
         let (_, modes) = cursors.entry(key).or_insert_with(|| (row, BTreeSet::new()));
-        modes.insert(rule.expected_mode());
+        modes.insert(rule.expected_mode::<Mode>());
     }
     cursors
 }
@@ -51,11 +50,11 @@ pub(super) fn assemble_oracle_obligations(
     resolved_layer: usize,
     base_intermediate_size: usize,
     widened_slots: usize,
-    tier: ModelScaleTier,
+    plan: &LoweredSqlCircuitPlan,
     tokenizer: &TokenizerHarness,
 ) -> Result<AssembledOracleObligations> {
     anyhow::ensure!(harvester.pre_rows.len() == harvester.row_trajectory_ids.len(), "activation rows require aligned physical world IDs");
-    let targets = tier.harvest_targets();
+    let targets = &plan.harvest_targets;
     // Classic manifests place the first payload and plan pairs immediately after R10.
     let router_rules: Vec<_> = EpistemicRuleTag::ALL
         .into_iter()
@@ -99,7 +98,7 @@ pub(super) fn assemble_oracle_obligations(
     for (_, _, rule, key) in &ordered_router_captures {
         canonical_mode_by_key
             .entry(key.clone())
-            .or_insert_with(|| rule.expected_mode());
+            .or_insert_with(|| rule.expected_mode::<Mode>());
     }
     let router_cursors = admissible_router_cursors(
         ordered_router_captures
@@ -108,7 +107,7 @@ pub(super) fn assemble_oracle_obligations(
     );
 
     for (rule_idx, rule) in router_rules.into_iter().enumerate() {
-        let mode = rule.expected_mode();
+        let mode = rule.expected_mode::<Mode>();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
             if targeted || (channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk)
@@ -222,7 +221,7 @@ pub(super) fn assemble_oracle_obligations(
         &mut payload_positive_counts,
         &mut distinct_payload_positives,
         &mut obligations,
-        tier,
+        plan,
         tokenizer,
     )?;
 
@@ -261,20 +260,14 @@ pub(in crate::nursery_cmd) fn resolve_starter_contrast(
     tokenizer: &TokenizerHarness,
     starter: &portia_sql::recipes::StepZeroObligationDiodeSpec,
 ) -> Result<TokenReadoutContrastSpec> {
-    let single_token = |word: &str| -> Result<TokenId> {
-        match tokenizer.tokenize_str(word).as_slice() {
-            [id] if tokenizer.tok_env().tok_trie().decode(&[*id]) == word.as_bytes() => {
-                Ok(TokenId::new(*id))
-            }
-            ids => bail!("plan starter {word:?} must round-trip as one token, got {ids:?}"),
-        }
+    let first_token = |word: &str| -> Result<TokenId> {
+        let ids = tokenizer.tokenize_str(word);
+        anyhow::ensure!(!ids.is_empty() && tokenizer.tok_env().tok_trie().decode(&ids) == word.as_bytes(),
+            "plan starter {word:?} cannot round-trip through the effective tokenizer");
+        Ok(TokenId::new(ids[0]))
     };
-    let promote = single_token(&starter.promote_starter)?;
-    let suppress = starter
-        .suppress_starters
-        .iter()
-        .map(|s| single_token(s))
-        .collect::<Result<Vec<_>>>()?;
+    let promote = first_token(&starter.promote_starter)?;
+    let suppress = starter.suppress_starters.iter().map(|s| first_token(s)).collect::<Result<Vec<_>>>()?;
     anyhow::ensure!(
         !suppress.contains(&promote),
         "plan starter collides with a suppressed token"
@@ -299,14 +292,32 @@ fn append_mode_plan_obligations(
     payload_positive_counts: &mut BTreeMap<String, usize>,
     distinct_payload_positives: &mut usize,
     obligations: &mut Vec<PipeSlotObligationSpec>,
-    tier: ModelScaleTier,
+    plan: &LoweredSqlCircuitPlan,
     tokenizer: &TokenizerHarness,
 ) -> Result<()> {
     let mut next_plan_slot_by_mode: BTreeMap<Mode, usize> = BTreeMap::new();
 
-    let overlay = ScaleTierOverlay::for_tier(tier);
-    let targets = tier.harvest_targets();
-    for starter in &overlay.step_zero_obligation_diodes {
+    let span = plan.turn_framing.plan();
+    let plan_ledges = span.iter().flat_map(|span| &span.step_zero_induction_ledges);
+    for ledge in plan.shared_induction_ledges.iter().chain(plan_ledges) {
+        payload_tokens.insert(ledge.promote_token_id.get());
+        payload_tokens.extend(ledge.suppress_token_ids.iter().map(|t| t.get()));
+    }
+    for diode in plan.payload_diodes.result_array_open_diode.iter()
+        .chain(span.and_then(|s| s.readonly_plan_step0_diode.as_ref()))
+    {
+        payload_tokens.insert(diode.promote_token_id.get());
+        payload_tokens.extend(diode.suppress_token_ids.iter().map(|t| t.get()));
+    }
+    payload_tokens.insert(plan.payload_diodes.close_token_id.get());
+    let Some(span) = span else {
+        anyhow::ensure!(harvester.plan_positive_rows.is_empty() && harvester.plan_scope_rows.values().all(BTreeSet::is_empty),
+            "post-think capture contains measured ModePlan rows");
+        return Ok(());
+    };
+    let targets = &plan.harvest_targets;
+    let newline_id = span.sentence_period_diode.promote_token_id.get();
+    for starter in &span.step_zero_obligation_diodes {
         let pos_distinct = harvester.distinct_rows(harvester.plan_probe_post_catalog_pos.iter().copied());
         let pos_keys: BTreeSet<_> = pos_distinct
             .iter()
@@ -353,34 +364,6 @@ fn append_mode_plan_obligations(
         });
         *slot_off += 2;
     }
-    let has_plan_captures =
-        !harvester.wire_style.is_post_think() && !harvester.plan_positive_rows.is_empty();
-    let period = portia_sql::recipes::shared_sentence_period_diode_plan();
-    payload_tokens.insert(period.promote_token_id.get());
-    let extra_plan_ledges = if has_plan_captures {
-        overlay.step_zero_induction_ledges
-    } else {
-        Vec::new()
-    };
-    for ledge in portia_sql::recipes::shared_abstain_induction_ledges()
-        .into_iter()
-        .chain(extra_plan_ledges)
-    {
-        payload_tokens.insert(ledge.promote_token_id.get());
-        payload_tokens.extend(ledge.suppress_token_ids.into_iter().map(|t| t.get()));
-    }
-    let shared_payload_diodes = portia_sql::recipes::shared_payload_span_diode_plan();
-    if let Some(res_diode) = shared_payload_diodes.result_array_open_diode {
-        payload_tokens.insert(res_diode.promote_token_id.get());
-        payload_tokens.extend(res_diode.suppress_token_ids.into_iter().map(|t| t.get()));
-    }
-    if has_plan_captures {
-        if let Some(plan_r4_diode) = shared_payload_diodes.readonly_plan_step0_diode {
-            payload_tokens.insert(plan_r4_diode.promote_token_id.get());
-            payload_tokens.extend(plan_r4_diode.suppress_token_ids.into_iter().map(|t| t.get()));
-        }
-    }
-
     for mode in Mode::ALL {
         let Some(rows) = harvester.plan_positive_rows.get(&mode) else {
             continue;
@@ -391,7 +374,7 @@ fn append_mode_plan_obligations(
         let Some(scope_rows) = harvester.plan_scope_rows.get(&mode) else {
             continue;
         };
-        let obligation_id = format!("plan_{}_close_0_{}", mode.as_str().to_lowercase(), TOKEN_NEWLINE);
+        let obligation_id = format!("plan_{}_close_0_{}", mode.as_str().to_lowercase(), newline_id);
         let captured: BTreeSet<usize> = rows.iter().map(|(idx, _)| *idx).collect();
         let distinct = harvester.distinct_rows(captured.iter().copied());
         let pos_keys: BTreeSet<_> = distinct
@@ -412,11 +395,11 @@ fn append_mode_plan_obligations(
             .filter(|(row, _)| distinct_set.contains(row))
             .filter_map(|(row, token)| {
                 token
-                    .filter(|&id| id != TOKEN_NEWLINE)
+                    .filter(|&id| id != newline_id)
                     .map(|id| (*row, TokenId::new(id)))
             })
             .collect();
-        payload_tokens.insert(TOKEN_NEWLINE);
+        payload_tokens.insert(newline_id);
         payload_tokens.extend(competitor_by_row.values().map(|id| id.get()));
         let slot_off = next_plan_slot_by_mode
             .entry(mode)
@@ -428,7 +411,7 @@ fn append_mode_plan_obligations(
         obligations.push(PipeSlotObligationSpec {
             organ: None,
             readout_contrast: Some(TokenReadoutContrastSpec {
-                promote_token_ids: vec![TokenId::new(TOKEN_NEWLINE)],
+                promote_token_ids: vec![TokenId::new(newline_id)],
                 suppress_token_ids: Vec::new(),
                 competitor_by_row,
                 suppress_weight: 0.6,

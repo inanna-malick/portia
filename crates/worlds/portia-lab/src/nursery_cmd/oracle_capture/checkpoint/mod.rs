@@ -5,6 +5,7 @@ mod source;
 pub(super) use source::checkpoint_files;
 mod tokenizer;
 pub use tokenizer::open_capture_tokenizer;
+pub(in crate::nursery_cmd) use tokenizer::{encode_span, mode_first_tokens};
 pub(super) use tokenizer::{CaptureTokenizer, TokenizerBinding};
 use super::{
     parallel::HarvesterShard, procedural::ProceduralHarvestWorkUnit, HarvestGeometrySetup,

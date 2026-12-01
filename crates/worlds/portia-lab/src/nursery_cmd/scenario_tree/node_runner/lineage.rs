@@ -380,8 +380,8 @@ pub(super) fn emit_completed_room_replay_spans(
     wave_index: usize,
     user_prompt: &str,
     sql: (
-        portia_core::SqlSessionSocket,
-        Option<portia_core::SessionAccessMode>,
+        portia_sql_types::SqlSessionSocket,
+        Option<portia_sql_types::SessionAccessMode>,
     ),
     disp: KvPrefillDisposition,
     events: &[SessionEvent<DriverObservation>],

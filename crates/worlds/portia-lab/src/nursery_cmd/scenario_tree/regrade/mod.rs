@@ -6,7 +6,7 @@ use human_reviews::{HumanReviewReceipt, HumanReviews, ReviewKind};
 use super::rubric::{
     finalize_prepared_rubric, prepare_room_rubric, GradingMode, PreparedRubricCheck, RubricRecord,
 };
-use super::NurseryScenarioBankJson;
+use super::{LineageContinuity, NurseryScenarioBankJson};
 use crate::synth_user::DEFAULT_CODEX_LUNA_MODEL;
 use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, ensure, Context, Result};
@@ -17,7 +17,7 @@ use portia_nursery::procedural_sql::{
     PublicRoomEvidence, ScenarioBranchTree,
 };
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const REGRADE_RUBRIC_CONCURRENCY: usize = 8;
@@ -323,21 +323,22 @@ pub(crate) fn regrade_report(
 
     for (ep, scored_count) in report.episodes.iter_mut().zip(scored_counts) {
         let tree = tree_by_id[ep.tree_id.as_str()];
-        let usable_by_nid: BTreeMap<usize, bool> = ep
-            .nodes
-            .iter()
-            .map(|r| (r.node_id, r.completed_with_usable_poststate.unwrap_or_else(|| r.verdict.is_pass())))
-            .collect();
-        let rescued: BTreeSet<usize> = ep
-            .nodes
-            .iter()
-            .filter(|r| r.lineage == super::LineageContinuity::CheckpointRescued)
-            .map(|r| r.node_id)
-            .collect();
-
-        let rejected: BTreeSet<_> = ep.nodes.iter()
-            .filter(|r| r.spec_reviews.iter().any(super::spec_defect::SpecDefectReview::rejected_deferred_ask))
-            .map(|r| r.node_id).collect();
+        // Keep physical checkpoint entries from the recording. A later ruling changes
+        // score eligibility without changing the parent database or wire replay.
+        let child_continuity: BTreeMap<_, _> = ep.nodes.iter().map(|rec| {
+            let entry = if rec.spec_reviews.iter().any(super::spec_defect::SpecDefectReview::rejected_deferred_ask) {
+                LineageContinuity::ConditionalAfterRejectedAsk
+            } else if !rec.completed_with_usable_poststate.unwrap_or_else(|| rec.verdict.is_pass()) {
+                LineageContinuity::BrokenAncestor
+            } else if !rec.verdict.is_pass() {
+                LineageContinuity::ConditionalAfterAncestorVerdict
+            } else if rec.lineage == LineageContinuity::CheckpointRescued {
+                LineageContinuity::LiveAfterAncestorRescue
+            } else {
+                LineageContinuity::Unbroken
+            };
+            (rec.node_id, entry)
+        }).collect();
         let mut ep_passed = 0usize;
         let mut ep_happy = 0usize;
         for (index, rec) in ep.nodes.iter_mut().enumerate() {
@@ -348,23 +349,11 @@ pub(crate) fn regrade_report(
                     new_failures.push(pkt);
                 }
             }
-            let lineage = tree.lineage_to(rec.node_id)?;
-            let ancestors_usable = lineage[..lineage.len().saturating_sub(1)]
-                .iter()
-                .all(|anc| usable_by_nid.get(&anc.node_id()) == Some(&true));
-            let unbroken =
-                ancestors_usable && lineage.iter().all(|n| !rescued.contains(&n.node_id()));
-            // A checkpoint genuinely replayed its ancestors. All other children retain
-            // the SQLite snapshot and wire history they actually inherited. A later
-            // judgment changes the score of that path, never its physical replay.
-            let conditional = lineage.iter().rev().skip(1)
-                .find(|ancestor| rejected.contains(&ancestor.node_id()) || rescued.contains(&ancestor.node_id()))
-                .is_some_and(|ancestor| rejected.contains(&ancestor.node_id()));
-            rec.lineage = if conditional && !rescued.contains(&rec.node_id) {
-                super::LineageContinuity::ConditionalAfterRejectedAsk
-            } else {
-                super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken)
-            };
+            if rec.lineage != LineageContinuity::CheckpointRescued {
+                rec.lineage = tree.ancestors_of(rec.node_id)?.iter().rev().map(|ancestor| {
+                    child_continuity.get(&ancestor.node_id()).copied().unwrap_or(LineageContinuity::BrokenAncestor)
+                }).find(|entry| !entry.unbroken()).unwrap_or(LineageContinuity::Unbroken);
+            }
 
             if index < scored_count {
                 ep_passed += usize::from(rec.verdict.is_pass());

@@ -4,9 +4,20 @@
 use super::*;
 use crate::stdio_client::{ConsumeTokenOutcome, PrefillOutcome, SampledTokenOutcome};
 use crate::wire::ObservationWireChunk;
-use portia_core::bpe::TOKEN_NEWLINE;
+use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_NEWLINE};
+
+fn fixture_header(mode: Mode) -> CalibrationTurnTokens {
+    let pieces = match mode {
+        Mode::Probe => vec![(5140, " PRO"), (11261, "BE")],
+        Mode::Read => vec![(18104, " READ")],
+        Mode::Result => vec![(27604, " RESULT")],
+        _ => unreachable!("unused fixture mode"),
+    };
+    CalibrationTurnTokens::new(mode, pieces.into_iter().chain([(TOKEN_CLOSE_BRACKET, "]")])
+        .map(|(id, text)| (id, text.to_owned())).collect(), TOKEN_NEWLINE).unwrap()
+}
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
-use portia_core::{GrammarCartridgeSpec, PrefillSegmentKind};
+use portia_core::{GrammarCartridgeSpec, Mode, PrefillSegmentKind};
 use std::collections::VecDeque;
 
 struct BudgetExhaustedPlanWorker {
@@ -88,9 +99,9 @@ fn on_policy_plan_budget_exhaustion_consumes_token_newline_for_kv_replay_parity(
         &mut worker,
         0,
         &history,
-        Mode::Probe,
+        fixture_header(Mode::Probe),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(700, "SHOW TABLES;".to_string())],
             close_tag_tokens: vec![(198, "\n".to_string()), (701, "</sql>".to_string())],
         },
@@ -145,9 +156,9 @@ fn sentence_end_plan_capture_typed_history_prefill_parity_and_after_select_bound
         &mut worker,
         1,
         &history,
-        Mode::Read,
+        fixture_header(Mode::Read),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 8 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![
                 (700, "SELECT".into()),
                 (701, " country".into()),
@@ -289,7 +300,7 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
     );
     assert_eq!(probe_bounds.get(&1), Some(&CaptureBoundary::Background));
 
-    // 2. `ForcedPayloadSpec::WireText` handles split multibyte UTF-8 tokens emitting `""` intermediate pieces
+    // 2. `ForcedPayloadSpec` handles split multibyte UTF-8 tokens emitting `""` intermediate pieces
     //    AND `step_calibration_plan` handles straddled post-plan framing without duplicating `</think>\n`:
     struct SplitUtf8AndStraddledPlanWorker {
         samples: VecDeque<(RelayPhase, u32, &'static str)>,
@@ -358,13 +369,6 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
         samples: VecDeque::from([
             // Plan token straddles `\n` and `</think>\n` prefix of `</think>\n<sql>\n`:
             (RelayPhase::PlanBody, 601, " Inspect squid.\n</think>\n"),
-            // `WireText` body `"SELECT '🦑';"` with 4-byte emoji split across 3 BPE tokens (1 empty `""` step):
-            (RelayPhase::PayloadBody, 701, "SELECT '"),
-            (RelayPhase::PayloadBody, 702, ""),
-            (RelayPhase::PayloadBody, 703, "🦑';"),
-            // Close literal `"\n</sql>"`:
-            (RelayPhase::PayloadBody, 198, "\n"),
-            (RelayPhase::PayloadBody, 704, "</sql>"),
         ]),
         prefills: Vec::new(),
         consumed: Vec::new(),
@@ -374,10 +378,11 @@ fn select_cursor_disjointness_split_utf8_wire_forcing_and_straddled_post_plan_fr
         &mut w,
         0,
         &history,
-        Mode::Read,
+        fixture_header(Mode::Read),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 4 },
-        ForcedPayloadSpec::WireText {
-            payload_body: "SELECT '🦑';".into(),
+        ForcedPayloadSpec {
+            body_tokens: vec![(701, "SELECT '".into()), (702, "".into()), (703, "🦑';".into())],
+            close_tag_tokens: vec![(198, "\n".into()), (704, "</sql>".into())],
         },
         &CaptureRequest::none(),
     )
@@ -533,11 +538,11 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         plan_line: "Inspect.".into(),
         plan_tokens: vec![(301, " Inspect.".into()), (TOKEN_NEWLINE, "\n".into())],
     };
-    let forced_probe = ForcedPayloadSpec::PreTokenized {
+    let forced_probe = ForcedPayloadSpec {
         body_tokens: vec![(401, "SHOW TABLES;".into())],
         close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
     };
-    let forced_read = ForcedPayloadSpec::PreTokenized {
+    let forced_read = ForcedPayloadSpec {
         body_tokens: vec![(403, "SELECT 1;".into())],
         close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
     };
@@ -558,7 +563,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         &mut uncached_w,
         1,
         &hist_t1,
-        Mode::Read,
+        fixture_header(Mode::Read),
         forced_plan.clone(),
         forced_read.clone(),
         &CaptureRequest::none(),
@@ -574,7 +579,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         Some(&mut cache),
         0,
         &hist_t0,
-        Mode::Probe,
+        fixture_header(Mode::Probe),
         forced_plan.clone(),
         forced_probe.clone(),
         &CaptureRequest::none(),
@@ -597,7 +602,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         Some(&mut cache),
         1,
         &hist_t1,
-        Mode::Read,
+        fixture_header(Mode::Read),
         forced_plan.clone(),
         forced_read.clone(),
         &CaptureRequest::none(),
@@ -621,7 +626,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
         Some(&mut cache),
         1,
         &hist_t1,
-        Mode::Read,
+        fixture_header(Mode::Read),
         forced_plan.clone(),
         forced_read,
         &CaptureRequest::none(),
@@ -639,7 +644,7 @@ fn calibration_prefix_slot_cache_reuses_longest_prefix_evicts_lru_at_6_slots_and
             Some(&mut cache),
             0,
             &h,
-            Mode::Probe,
+            fixture_header(Mode::Probe),
             forced_plan.clone(),
             forced_probe.clone(),
             &CaptureRequest::none(),
@@ -678,12 +683,12 @@ fn result_close_predicted_before_newline_and_detached_on_final_subtoken() {
         &mut worker,
         0,
         &[CalibrationHistoryEntry::UserPrompt("Summarize.".into())],
-        Mode::Result,
+        fixture_header(Mode::Result),
         CalibrationPlanMode::TeacherForced {
             plan_line: "Finish.".into(),
             plan_tokens: vec![(501, " Finish.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(601, r#"{"rows":[],"summary":"Done."}"#.into())],
             close_tag_tokens: vec![
                 (701, "\n</".into()),
@@ -725,4 +730,20 @@ fn sentence_close_supports_ascii_and_fullwidth_terminal_punctuation() {
     assert!(!super::plan::plan_ended_complete_sentence("1. 列出。"));
     assert!(!super::plan::plan_ended_complete_sentence("v1.2."));
     assert!(!super::plan::plan_ended_complete_sentence("核实用户指定的所有数据库记录；"));
+}
+
+
+#[test]
+fn result_selector_tracks_its_physical_byte_across_checkpoint_partitions() {
+    let close = [(99, "\n</result>".to_owned())];
+    for (pieces, expected) in [
+        (vec!["RETURN rows", "\nSummary: ok"], 0),
+        (vec!["RET", "URN", " ", "r", "ows", "\nSummary: ok"], 3),
+        (vec![" ", "RETURN", " e", "mpty\n", "Summary: ok"], 2),
+    ] {
+        let body: Vec<_> = pieces.into_iter().enumerate().map(|(i, p)| (i as u32, p.to_owned())).collect();
+        let positions = classify_payload_capture_boundaries(&body, &close);
+        assert_eq!(positions.get(&expected), Some(&CaptureBoundary::Field));
+        assert_eq!(positions.iter().filter(|(_, boundary)| **boundary == CaptureBoundary::Field).count(), 1);
+    }
 }

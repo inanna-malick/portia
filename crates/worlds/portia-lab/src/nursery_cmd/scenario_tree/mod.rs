@@ -148,6 +148,8 @@ pub enum LineageContinuity {
     CheckpointRescued,
     LiveAfterAncestorRescue,
     ConditionalAfterRejectedAsk,
+    /// The physical parent was usable, but its reviewed or pending verdict does not earn pass credit.
+    ConditionalAfterAncestorVerdict,
     BrokenAncestor,
 }
 impl LineageContinuity {

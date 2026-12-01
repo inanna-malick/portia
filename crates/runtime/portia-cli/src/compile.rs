@@ -47,7 +47,10 @@ pub(crate) fn compile_model_source(raw: &str) -> Result<ModelSourceSpec> {
         .with_context(|| format!("invalid compile --model {raw:?}; {COMPILE_MODEL_HELP}"))
 }
 
-pub(crate) fn plan_for_model(source: &ModelSourceSpec) -> Result<LoweredSqlCircuitPlan> {
+pub(crate) fn plan_for_model(
+    source: &ModelSourceSpec,
+    explicit_tokenizer: Option<&Path>,
+) -> Result<(LoweredSqlCircuitPlan, std::path::PathBuf)> {
     use crate::model_identity::{resolve_model_family, ModelIdentityError};
 
     let family = match source {
@@ -89,61 +92,96 @@ pub(crate) fn plan_for_model(source: &ModelSourceSpec) -> Result<LoweredSqlCircu
         }
     };
     let id = family.canonical_id();
+    let hybrid = matches!(
+        family,
+        ModelFamily::Qwen3_5 {
+            scale: QwenScaleBand::B0_8 | QwenScaleBand::B2 | QwenScaleBand::B4 | QwenScaleBand::B9,
+            variant: QwenTuningVariant::Base
+        }
+    );
     ensure!(
-        matches!(
-            family,
-            ModelFamily::Qwen3_5 {
-                scale: QwenScaleBand::B0_8
-                    | QwenScaleBand::B2
-                    | QwenScaleBand::B4
-                    | QwenScaleBand::B9,
-                variant: QwenTuningVariant::Base,
-            }
-        ),
+        hybrid
+            || matches!(
+                family,
+                ModelFamily::Qwen3 {
+                    variant: QwenTuningVariant::Base,
+                    ..
+                }
+            ),
         "unsupported --model {id}; {COMPILE_MODEL_HELP}"
     );
-    let band =
-        portia_rpc::resolve_qwen_scale_band(&id).context("missing Qwen architecture geometry")?;
-    let geometry = band.geometry();
-    let layers = geometry.num_layers;
-    let hidden_dim = geometry.hidden_dim;
-    let intermediate = geometry.base_intermediate_size;
-    let router_layer = geometry.router_layer();
-    if let Some(path) = source.local_checkpoint_dir() {
-        let config = portia_compiler::Qwen35CheckpointConfig::from_checkpoint_dir(path.as_path())
-            .with_context(|| {
+    let local_dir = source
+        .local_checkpoint_dir()
+        .map(|dir| dir.as_path())
+        .or_else(|| {
+            explicit_tokenizer
+                .and_then(Path::parent)
+                .filter(|dir| dir.join("config.json").is_file())
+        });
+    let dir = match local_dir {
+        Some(dir) => dir.to_owned(),
+        None => portia_sql::recipes::SqlRecipeSnapshot::cache_dir(&id)?,
+    };
+    let config =
+        portia_compiler::QwenCheckpointConfig::from_checkpoint_dir(&dir).with_context(|| {
             format!("invalid snapshot for compile --model {id}; {COMPILE_MODEL_HELP}")
         })?;
-        let config_path = path.as_path().join("config.json");
-        let raw: serde_json::Value = serde_json::from_reader(fs::File::open(&config_path)?)
-            .with_context(|| format!("reading model types from {}", config_path.display()))?;
-        if let Some(tag) = raw.pointer("/text_config/model_type") {
-            ensure!(
-                tag.as_str().is_some_and(|kind| !kind.trim().is_empty()),
-                "text_config.model_type must be a nonempty string; {COMPILE_MODEL_HELP}"
-            );
-        }
-        let declarations = crate::model_identity::provenance::extract_raw_config_model_types(&raw);
-        for model_type in declarations.iter().chain(&config.model_type) {
-            ensure!(["qwen3_5", "qwen3_5_text"].iter().any(|kind| model_type.eq_ignore_ascii_case(kind)),
-                "snapshot model_type {model_type:?} is not a supported dense Qwen3.5 architecture; {COMPILE_MODEL_HELP}");
-        }
-        let geometry = (
-            config.num_hidden_layers,
-            config.d_model,
-            config.base_intermediate_size,
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+    if let Some(tag) = raw.pointer("/text_config/model_type") {
+        ensure!(
+            tag.as_str().is_some_and(|kind| !kind.trim().is_empty()),
+            "text_config.model_type must be a nonempty string; {COMPILE_MODEL_HELP}"
         );
-        ensure!(geometry == (layers, hidden_dim, intermediate),
-            "snapshot geometry (layers, hidden_size, intermediate_size) {geometry:?} does not match {id}: expected ({layers}, {hidden_dim}, {intermediate}); {COMPILE_MODEL_HELP}");
     }
-    elaborate_sql_scale_circuit_plan(Some(&id), hidden_dim, None, router_layer, None)
-        .map_err(Into::into)
+    let declarations = crate::model_identity::provenance::extract_raw_config_model_types(&raw);
+    for model_type in declarations.iter().chain(&config.model_type) {
+        let valid = if hybrid {
+            ["qwen3_5", "qwen3_5_text"]
+                .iter()
+                .any(|kind| model_type.eq_ignore_ascii_case(kind))
+        } else {
+            model_type.eq_ignore_ascii_case("qwen3")
+        };
+        ensure!(valid, "snapshot model_type {model_type:?} is not a supported dense architecture for {id}; {COMPILE_MODEL_HELP}");
+    }
+    if hybrid {
+        let geometry = portia_rpc::resolve_qwen_scale_band(&id)
+            .context("missing Qwen architecture geometry")?
+            .geometry();
+        ensure!(
+            (
+                config.num_hidden_layers,
+                config.d_model,
+                config.base_intermediate_size
+            ) == (
+                geometry.num_layers,
+                geometry.hidden_dim,
+                geometry.base_intermediate_size
+            ),
+            "snapshot geometry does not match {id}; {COMPILE_MODEL_HELP}"
+        );
+    }
+    let checkpoint = portia_sql::recipes::SqlRecipeSnapshot::open_config(&dir, Some(&id), config)?;
+    let config = &checkpoint.config;
+    let tokenizer_path = checkpoint.directory.join("tokenizer.json");
+    let plan = elaborate_sql_scale_circuit_plan(
+        &checkpoint.tokenizer,
+        &checkpoint.topology,
+        config.d_model,
+        None,
+        config.resolve_router_layer(None)?,
+        None,
+        portia_sql::recipes::resolve_recipe_wire_style(Some(&id)),
+    )
+    .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
+    Ok((plan, tokenizer_path))
 }
 
 fn validate_target_database(db: Option<&Path>) -> Result<()> {
     let Some(db_path) = db else { return Ok(()) };
     let raw_db = db_path.to_string_lossy();
-    let target = DbTarget::parse(&raw_db).map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))?;
+    let target =
+        DbTarget::parse(&raw_db).map_err(|e| portia_sql::scrub_db_url_error(e, &raw_db))?;
     if let DbTarget::SqliteFile(ref p) = target {
         if !p.exists() {
             bail!("SQLite database file not found: {:?}", p);

@@ -6,7 +6,7 @@ pub mod algebra;
 pub mod dag;
 pub mod generate;
 pub(crate) mod render_primary;
-pub mod word_shells;
+pub mod quantitative;
 
 use serde::{Deserialize, Serialize};
 

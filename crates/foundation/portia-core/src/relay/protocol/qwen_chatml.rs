@@ -159,9 +159,22 @@ impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
     }
 }
 
+/// A data grammar's recognizer for incomplete literals and comments. The provider is bound
+/// when the turn starts, so live stepping and verification use the same lexical convention.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DataLiteralCheck(pub(crate) fn(&str) -> bool);
+
+impl PartialEq for DataLiteralCheck {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+impl Eq for DataLiteralCheck {}
+
 /// Internal turn state owned by `RelayMachine<QwenChatMlProtocol>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QwenRelayState {
+    pub(crate) inside_data_literal: DataLiteralCheck,
     pub(crate) thinking_tokens: crate::bpe::QwenThinkingTokens,
     pub(crate) wire_style: QwenTurnWireStyle,
     pub(crate) phase: RelayPhase,
@@ -179,8 +192,8 @@ pub struct QwenRelayState {
 
 impl QwenRelayState {
     #[must_use]
-    pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy) -> Self {
-        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PreThinkWithPlan, crate::bpe::QwenThinkingTokens::QWEN35)
+    pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy, inside_data_literal: fn(&str) -> bool) -> Self {
+        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PreThinkWithPlan, crate::bpe::QwenThinkingTokens::QWEN35, inside_data_literal)
     }
 
     #[must_use]
@@ -188,8 +201,10 @@ impl QwenRelayState {
         bank_resolution: BankResolutionPolicy,
         wire_style: QwenTurnWireStyle,
         thinking_tokens: crate::bpe::QwenThinkingTokens,
+        inside_data_literal: fn(&str) -> bool,
     ) -> Self {
         Self {
+            inside_data_literal: DataLiteralCheck(inside_data_literal),
             wire_style,
             phase: RelayPhase::TurnOpenPrefill,
             thinking_tokens,
@@ -305,29 +320,30 @@ impl WireProtocol for QwenChatMlProtocol {
     type Action = TypedTurnAction;
     type TurnSpec = QwenTurnGrammarSpec;
     type State = QwenRelayState;
+    type PayloadSyntax = fn(&str) -> bool;
+    fn bind_data_syntax(inside_data_literal: Self::PayloadSyntax) -> Self::PayloadSyntax {
+        inside_data_literal
+    }
 
     const DISPATCH_STYLE: RelayDispatchStyle = RelayDispatchStyle::TokenSteppedRelay;
-
-    fn initial_state(bank_resolution: BankResolutionPolicy) -> Self::State {
-        QwenRelayState::with_bank_resolution(bank_resolution)
-    }
 
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
         family: Option<&crate::ModelFamily>,
+        inside_data_literal: fn(&str) -> bool,
     ) -> TurnCoalgebraStep<Self> {
         let mut relay = RelayMachine::for_qwen_turn(
             bank_resolution,
             spec.wire_style(family),
-            crate::bpe::QwenThinkingTokens::for_family(family),
+            crate::bpe::QwenThinkingTokens::for_family(family), inside_data_literal,
         );
         relay.state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
         build_harness_prefill_step(relay, spec.clone())
     }
 
-    fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
-        verify_single_pen_schedule(spans)
+    fn verify_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: fn(&str) -> bool) -> Result<(), CoreProtocolError> {
+        verify_single_pen_schedule(spans, inside_data_literal)
     }
 
     fn resume_prefill_coalgebra(

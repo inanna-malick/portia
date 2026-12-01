@@ -2,13 +2,15 @@
 
 mod support;
 
+use portia_sql_types::EpistemicRuleTag;
 pub use support::RuleSupport;
 pub(in crate::nursery_cmd) use support::{entry_coverage_gaps, rule_support};
 
 use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use super::tape::{sql::BoundSource, DecisionTape, HistoryObservations, OperationalTape};
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
+use portia_core::domain::epistemic::{EpistemicEvidence, EpistemicReading};
+use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
 use serde::{Deserialize, Serialize};
@@ -173,10 +175,10 @@ pub(in crate::nursery_cmd) enum ObservedRouterChoice {
 }
 
 impl ObservedRouterChoice {
-    pub(in crate::nursery_cmd) fn from_ranking(ids: &[u32]) -> Self {
+    pub(in crate::nursery_cmd) fn from_ranking(ids: &[u32], mode_first: &BTreeMap<u32, Mode>) -> Self {
         let Some(&top) = ids.first() else { return Self::MissingRanking; };
-        match portia_core::bpe::resolve_qwen35_mode_first_token(top) {
-            Some(token) => Self::Mode(token.mode),
+        match mode_first.get(&top) {
+            Some(&mode) => Self::Mode(mode),
             None => Self::OtherToken(portia_core::TokenId::new(top)),
         }
     }
@@ -207,13 +209,17 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     variant: CalibrationTrajectoryVariant,
     reference_step: usize,
     rule: EpistemicRuleTag,
-    warranted: bool,
+    pub(super) warranted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epistemic: Option<EpistemicReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     r6_resolution: Option<ResolutionLocus>,
     raw_top_token_ids: Vec<u32>,
     observed_choice: ObservedRouterChoice,
     model_mode: Option<Mode>,
-    expected_mode: Mode,
+    pub(super) expected_mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) result_selector: Option<ResultSelector>,
     model_agrees: Option<bool>,
     generated_plan_line: String,
     pub(super) post_think: Option<CalibrationThinkingTrace>,
@@ -226,11 +232,12 @@ pub(in crate::nursery_cmd) struct WarrantedSqlPayload {
     pub(in crate::nursery_cmd) spans: [EpisodeWireSpan; 4],
 }
 
-/// The physical Result-bank activation predicting the branch immediately after RETURN.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+/// The physical Result-bank activation predicting the first distinguishing selector byte.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ResultSelector {
     pub(in crate::nursery_cmd) result_payload_row: usize,
-    pub(in crate::nursery_cmd) return_token_id: u32,
+    pub(in crate::nursery_cmd) presence: ResultRowPresence,
+    pub(in crate::nursery_cmd) return_prefix_token_ids: Vec<u32>,
     pub(in crate::nursery_cmd) target_token_id: u32,
     pub(in crate::nursery_cmd) unmasked_top_token_id: Option<u32>,
 }
@@ -286,19 +293,27 @@ impl DecisionEvidence {
         rows: std::ops::Range<usize>,
         presence: Option<ResultRowPresence>,
         result_selector: Option<ResultSelector>,
+        result_fork_offset: Option<usize>,
+        mode_first: &BTreeMap<u32, Mode>,
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
         let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, bindings } = source;
-        let tape = trajectory.operational.then(|| self.tape.record(capture, observations, bindings, warranted, trajectory, step)).transpose()?;
+        let tape = trajectory.operational.then(|| self.tape.record(capture, result_fork_offset, observations, bindings, warranted, trajectory, step)).transpose()?;
         self.has_classic |= !trajectory.operational;
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
-        let observed_choice = ObservedRouterChoice::from_ranking(&top);
+        let observed_choice = ObservedRouterChoice::from_ranking(&top, mode_first);
         let model_mode = observed_choice.mode();
-        let model_agrees = observed_choice.agrees(rule.expected_mode());
+        let model_agrees = observed_choice.agrees(rule.expected_mode::<Mode>());
         self.decisions.push(OracleDecision {
             router_row,
+            result_selector: result_selector.clone(),
             language: trajectory.language.to_owned(), tape,
+            epistemic: warranted.then(|| {
+                let visibility = observations.values().map(|reply| reply.visibility()).max()
+                    .unwrap_or(portia_core::domain::epistemic::Visibility::Uninspected);
+                portia_sql::SqlDecisionEvidence { rule, visibility }.epistemic_reading()
+            }),
             capture_row_count: rows.len(),
             positive_router_row: None,
             world_id: trajectory.world_id,
@@ -313,7 +328,7 @@ impl DecisionEvidence {
             warranted, r6_resolution,
             model_agrees,
             raw_top_token_ids: top,
-            observed_choice, model_mode, expected_mode: rule.expected_mode(),
+            observed_choice, model_mode, expected_mode: rule.expected_mode::<Mode>(),
             generated_plan_line: std::mem::take(&mut capture.generated_plan_line),
             post_think: capture.post_think.take(),
         });
@@ -340,7 +355,7 @@ impl DecisionEvidence {
                         state: nominated.state, seed: nominated.seed, node_id: trajectory.node_id,
                         target_sql_step: nominated.target_sql_step, sql: nominated.sql.clone(), next_sql_payload, rule, model_mode, observed_choice,
                         trajectory_id: trajectory.trajectory_id.clone(),
-                        warrant: (rule.expected_mode(), presence),
+                        warrant: (rule.expected_mode::<Mode>(), presence),
                         history_spans: std::mem::take(&mut capture.history_spans),
                     });
             }
@@ -361,6 +376,7 @@ impl DecisionEvidence {
         self.has_classic |= other.has_classic;
         for d in &mut other.decisions {
             d.router_row += base;
+            if let Some(selector) = &mut d.result_selector { selector.result_payload_row += base; }
         }
         self.decisions.extend(other.decisions);
         for (key, mut arms) in other.candidates {
@@ -380,10 +396,16 @@ pub(in crate::nursery_cmd) struct VerifiedPair {
     pub(in crate::nursery_cmd) family_id: String,
     pub(in crate::nursery_cmd) trajectories: [String; 2],
     original_arms: [ObservationArm; 2],
+    #[serde(skip_serializing_if = "empty_boundaries")]
+    pub(in crate::nursery_cmd) boundaries: [Option<isobar_bridge::SqlBoundaryTwin>; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::nursery_cmd) shrunk: Option<isobar_bridge::ShrunkPairWitness>,
     #[serde(flatten)]
     fork: isobar_bridge::VerifiedObservationFork,
+}
+
+fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool {
+    arms.iter().all(Option::is_none)
 }
 
 #[derive(Serialize)]
@@ -458,12 +480,23 @@ fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &Ob
         ConditionalMutation => rules.contains(&R8aWriteTargetRow) && rules.contains(&R7dAbstainPolicyHold),
         ResultPresence => [a, b].iter().all(|arm| {
             let (Mode::Result, Some(presence)) = arm.warrant else { return false };
-            let Some(cursor) = arm.result_selector else { return false };
+            let Some(cursor) = &arm.result_selector else { return false };
+            if cursor.presence != presence { return false; }
             let trie = tokenizer.tok_env().tok_trie();
-            let branch: &[u8] = match presence { ResultRowPresence::NonEmpty => b" rows", ResultRowPresence::Empty => b" empty" };
-            arm.rule == R4ResultReadonlyAnswer && [cursor.return_token_id, cursor.target_token_id].iter().all(|t| (*t as usize) < trie.vocab_size())
-                && trie.decode(&[cursor.return_token_id]) == b"RETURN"
-                && trie.decode(&[cursor.target_token_id]) == branch
+            let branch: &[u8] = match presence { ResultRowPresence::NonEmpty => b"RETURN rows", ResultRowPresence::Empty => b"RETURN empty" };
+            if arm.rule != R4ResultReadonlyAnswer || cursor.return_prefix_token_ids.iter()
+                .chain([&cursor.target_token_id]).any(|&id| id as usize >= trie.vocab_size()) { return false }
+            let mut through = trie.decode(&cursor.return_prefix_token_ids);
+            let before_target = through.len();
+            through.extend(trie.decode(&[cursor.target_token_id]));
+            let Some(start) = through.iter().position(|&byte| byte == b'R') else { return false };
+            if !std::str::from_utf8(&through[..start]).is_ok_and(|ws| ws.chars().all(char::is_whitespace)) {
+                return false;
+            }
+            let selector_byte = start + b"RETURN ".len();
+            let observed = &through[start..];
+            before_target <= selector_byte && selector_byte < through.len()
+                && (branch.starts_with(observed) || observed.starts_with(branch))
         }) && a.warrant != b.warrant,
         DispatchObservedMiss | SchemaDisclosure | CandidateCardinality => true,
     }
@@ -534,10 +567,11 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                     trajectories,
                     original_arms: [(*left).clone(), (**right).clone()],
                     shrunk: None,
+                    boundaries: [None, None],
                     fork,
                 });
                 pairs.router_rows.push([left.router_row, right.router_row]);
-                pairs.result_payload_rows.push(left.result_selector.zip(right.result_selector)
+                pairs.result_payload_rows.push(left.result_selector.as_ref().zip(right.result_selector.as_ref())
                     .map(|(a, b)| [a.result_payload_row, b.result_payload_row]));
                 pairs.world_ids.push(left.world_id);
             }
@@ -578,7 +612,7 @@ mod router_ranking_tests {
             trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
             variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
             raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
-            model_mode: None, expected_mode: rule.expected_mode(), model_agrees: None,
+            epistemic: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), post_think: None,
         };
         let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;
@@ -618,16 +652,16 @@ mod router_ranking_tests {
     #[test]
     fn nonmode_winner_is_a_measured_disagreement_and_an_empty_ranking_is_unobserved() {
         use ObservedRouterChoice as Choice;
-        let other = Choice::from_ranking(&[42, portia_core::bpe::TOKEN_SPACE_READ]);
-        assert_eq!(other, Choice::OtherToken(portia_core::TokenId::new(42)));
-        assert_eq!(other.mode(), None);
-        assert_eq!(other.agrees(Mode::Read), Some(false));
-        let unknown = Choice::from_ranking(&[]);
-        assert_eq!(unknown, Choice::MissingRanking);
-        assert_eq!(unknown.agrees(Mode::Read), None);
-        for (id, token) in portia_core::bpe::qwen35_mode_first_tokens() {
-            assert_eq!(Choice::from_ranking(&[id, 42]), Choice::Mode(token.mode));
-            assert_eq!(Choice::from_ranking(&[id]).agrees(token.mode), Some(true));
-        }
+        let harness = TokenizerHarness::synthetic_byte_bpe(&[b" READ".to_vec(), b" RESULT".to_vec(), b"PR".to_vec()], b"<eos>").unwrap();
+        let table = super::super::super::checkpoint::mode_first_tokens(&harness);
+        let read = harness.tokenize_str(" READ")[0];
+        let other = harness.tokenize_str("!")[0];
+        let choice = Choice::from_ranking(&[other, read], &table);
+        assert_eq!(choice, Choice::OtherToken(portia_core::TokenId::new(other)));
+        assert_eq!(choice.agrees(Mode::Read), Some(false));
+        assert_eq!(Choice::from_ranking(&[], &table), Choice::MissingRanking);
+        assert_eq!(Choice::from_ranking(&[read], &table), Choice::Mode(Mode::Read));
+        let shared = harness.tokenize_str("R")[0];
+        assert_eq!(Choice::from_ranking(&[shared], &table), Choice::OtherToken(portia_core::TokenId::new(shared)));
     }
 }

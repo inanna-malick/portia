@@ -11,7 +11,6 @@ impl HarvestCapture<'_> {
             inspect_layer,
             seed,
             lanes,
-            world_source,
             exact_bf16_zero,
             local_bpe,
             sidecar_dir,
@@ -136,19 +135,12 @@ impl HarvestCapture<'_> {
         for (root_idx, pair, pick_right, target_pe_opt) in
             std::mem::take(&mut rows.twin_fallback_candidates)
         {
-            if world_source == WsmWorldSource::Category && !pair.supports_label_permutation() {
+            if !pair.supports_label_permutation() {
                 continue;
             }
-            let rendered_pair = if world_source == WsmWorldSource::LunaWordShells {
-                let lt = pair.left_tape.reset_for_replay();
-                generate_word_shell_twin_from_tapes(lt, Some(&pair.right_tape.forced_overrides))
-                    .with_context(|| format!("replaying Luna twin fallback {}", pair.pair_id))?
-                    .rendered_prompts()
-            } else {
-                let mut lt = pair.left_tape.reset_for_replay();
-                let mut rt = pair.right_tape.reset_for_replay();
-                renderer.render_twin(&pair, &mut lt, &mut rt)
-            };
+            let mut lt = pair.left_tape.reset_for_replay();
+            let mut rt = pair.right_tape.reset_for_replay();
+            let rendered_pair = renderer.render_twin(&pair, &mut lt, &mut rt);
             let target_pe = match target_pe_opt {
                 Some(pe) => Some(pe),
                 None => {

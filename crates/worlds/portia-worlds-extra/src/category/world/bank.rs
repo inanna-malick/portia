@@ -8,7 +8,7 @@ use crate::category::discourse::{
     analyze_contract_satisfiability, ConflictReason, ContentWitness, ContractPredicate,
     ContractSatisfiability, DiscourseWorldSpec, FocalOperation, ScopeDisposition, UserGoal,
 };
-use crate::category::morphism::TwinPair;
+use crate::category::morphism::{ReductionTwinKind, TwinMorphism, TwinPair};
 use crate::category::oracle::ExpectedRoute;
 use crate::category::reduction::ReductionWorldSpec;
 use crate::category::tape::{CategoryPartition, ChoiceTape, LatentRootId};
@@ -103,6 +103,9 @@ impl TwinPair {
     /// `ScaleMorphismTwin`, `SkinOrShotFlip`).
     #[must_use]
     pub const fn target_side(&self) -> Option<TwinTargetSide> {
+        if matches!(self.morphism, TwinMorphism::Reduction(ReductionTwinKind::Quantitative { .. })) {
+            return Some(TwinTargetSide::Right);
+        }
         let (l_route, r_route) = self.expected_routes();
         let l_prio = route_target_priority(l_route);
         let r_prio = route_target_priority(r_route);
@@ -443,6 +446,12 @@ impl CategoryScenarioBankJson {
             }
             self.check_world_partition_consistency(&pair.left, &pair.left_tape)?;
             self.check_world_partition_consistency(&pair.right, &pair.right_tape)?;
+            if matches!(&pair.morphism, TwinMorphism::Reduction(ReductionTwinKind::Quantitative { .. }))
+                || pair.left_tape.forced_overrides.contains_key("quant/domain")
+                || pair.right_tape.forced_overrides.contains_key("quant/domain")
+            {
+                crate::category::replay_quantitative_twin(pair)?;
+            }
         }
         Ok(())
     }

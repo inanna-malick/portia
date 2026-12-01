@@ -159,6 +159,36 @@ pub struct ExoEpistemicState {
     pub pending_snapshot_replay: Option<ReplayFromSnapshotDemand>,
 }
 
+/// Project the verification status of the actor's tracked mutation epoch. A clean tree
+/// alone carries no evidence that a requested code change exists or passes its checks.
+impl portia_core::domain::epistemic::EpistemicEvidence for ExoEpistemicState {
+    fn epistemic_reading(&self) -> portia_core::domain::epistemic::EpistemicReading {
+        use portia_core::domain::epistemic::{
+            CognitiveHabit, EpistemicCoords, EpistemicReading, Identifiability, Resolvability, Visibility,
+        };
+        let (visibility, identifiability, habit) = match self.posture {
+            WorktreePosture::Clean => (Visibility::Uninspected, Identifiability::UnderdeterminedSetOrInterval, CognitiveHabit::InspectBeforeCommitting),
+            WorktreePosture::DirtyUnverified | WorktreePosture::IntegrationUnverified =>
+                (Visibility::StructureDisclosed, Identifiability::UnderdeterminedSetOrInterval, CognitiveHabit::VerifyAfterMutation),
+            WorktreePosture::DirtyCheckFailed =>
+                (Visibility::EvidenceObserved, Identifiability::ContradictedOrAbsent, CognitiveHabit::VerifyAfterMutation),
+            WorktreePosture::VerifiedDiff =>
+                (Visibility::EvidenceObserved, Identifiability::PointSettled, CognitiveHabit::VerifyAfterMutation),
+        };
+        let mut habits = BTreeSet::from([habit]);
+        let resolvability = if self.active_children > 0 {
+            habits.insert(CognitiveHabit::HoldOnHardBlocker);
+            Resolvability::PolicyOrStateBlocked
+        } else {
+            Resolvability::ToolReachable
+        };
+        EpistemicReading {
+            coords: EpistemicCoords { visibility, identifiability, resolvability },
+            habits,
+        }
+    }
+}
+
 impl ExoEpistemicState {
     /// True when `Respond` is epistemically admissible for `self` (`active_children == 0` and
     /// verified posture or eligible subagent completion).
@@ -677,5 +707,24 @@ impl LegalExoChannelSet {
 
     pub fn iter(&self) -> impl Iterator<Item = ExoChannel> + '_ {
         self.channels.iter().copied()
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::{ExoEpistemicState, WorktreePosture};
+    use portia_core::domain::epistemic::{CognitiveHabit, EpistemicEvidence, Identifiability, Resolvability};
+
+    #[test]
+    fn an_unjoined_child_blocks_a_verified_actor_without_erasing_the_check_receipt() {
+        let mut state = ExoEpistemicState { posture: WorktreePosture::DirtyCheckFailed, ..Default::default() };
+        assert_eq!(state.epistemic_reading().coords.identifiability, Identifiability::ContradictedOrAbsent);
+        state.posture = WorktreePosture::VerifiedDiff;
+        state.active_children = 1;
+        let reading = state.epistemic_reading();
+        assert_eq!(reading.coords.identifiability, Identifiability::PointSettled);
+        assert_eq!(reading.coords.resolvability, Resolvability::PolicyOrStateBlocked);
+        assert!(reading.habits.contains(&CognitiveHabit::HoldOnHardBlocker));
+        assert!(!state.can_respond_cleanly());
     }
 }

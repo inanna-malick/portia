@@ -106,7 +106,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let turn0 = worker
         .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
-    verify_single_pen_schedule(&turn0.spans).unwrap();
+    verify_single_pen_schedule(&turn0.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     assert_eq!(
         turn0.spans[4].phase,
         portia_core::relay::RelayPhase::PostModePrefill
@@ -129,7 +129,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let turn1 = worker
         .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
-    verify_single_pen_schedule(&turn1.spans).unwrap();
+    verify_single_pen_schedule(&turn1.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     assert_eq!(
         turn1.spans[3].phase,
         portia_core::relay::RelayPhase::PostModePrefill
@@ -159,7 +159,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let turn2 = worker
         .generate_turn_streaming_with_grammar(32, &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
-    verify_single_pen_schedule(&turn2.spans).unwrap();
+    verify_single_pen_schedule(&turn2.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
     for s in &turn2.spans {
         assert_eq!(s.consumer_bank, CartridgeBank::Base);
         if let Some(prod) = s.producer_bank {

@@ -4,7 +4,7 @@
 
 pub(super) mod signed_wire_capture;
 
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use super::{
     execute_verified_driver_step, is_compiled_structural_payload_boundary,
     validate_alternating_chatml_roles, validate_terminal_prose, OracleCaptureHarvestConfig,
@@ -305,16 +305,14 @@ fn archived_alternate_calibration_paths_replay_on_the_same_world() {
 fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
     use super::obligations::resolve_starter_contrast;
     use lark_bpe_proptest::TokenizerHarness;
-    use portia_sql::recipes::{ModelScaleTier, ScaleTierOverlay};
 
     let tokenizer = TokenizerHarness::synthetic_byte_bpe(
         &[b" Check".to_vec(), b" Ins".to_vec(), b" I".to_vec()],
         b"<eos>",
     )
     .unwrap();
-    let mut starter = ScaleTierOverlay::for_tier(ModelScaleTier::Mid2B)
-        .step_zero_obligation_diodes
-        .remove(0);
+    let mut starter = test_plan("Qwen/Qwen3.5-2B-Base", 22, portia_core::QwenTurnWireStyle::PreThinkWithPlan)
+        .turn_framing.plan().unwrap().step_zero_obligation_diodes[0].clone();
     let contrast = resolve_starter_contrast(&tokenizer, &starter).unwrap();
     assert_eq!(contrast.promote_token_ids[0].get(), 258);
     assert_eq!(
@@ -326,6 +324,9 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
         [257, 259]
     );
     starter.promote_starter = " Inspect".into();
+    assert_eq!(resolve_starter_contrast(&tokenizer, &starter).unwrap().promote_token_ids,
+        contrast.promote_token_ids);
+    starter.promote_starter = " I".into();
     assert!(resolve_starter_contrast(&tokenizer, &starter).is_err());
 }
 
@@ -335,12 +336,11 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     use super::obligations::assemble_oracle_obligations;
     use super::CalibrationTrajectoryVariant::{CanonicalPrimary, WarmMemoryDirectCommit};
     use portia_compiler::cartridge_compile::SlotRange;
-    use portia_sql::recipes::ModelScaleTier;
-    use portia_core::bpe::TOKEN_NEWLINE;
+        use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
 
     let d = 8usize;
-    let mut h = OnPolicyOracleHarvester::new_merge_sink(None, 22, d, 16);
+    let mut h = OnPolicyOracleHarvester::new_merge_sink(&lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(), None, 22, d, 16);
     let mut push = |vec: Vec<f64>, variant, bank| -> usize {
         let idx = h.pre_rows.len();
         h.pre_rows.push(vec.clone());
@@ -422,7 +422,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         22,
         32,
         128,
-        ModelScaleTier::Mid4B,
+        &test_plan("Qwen/Qwen3.5-4B-Base", 22, portia_core::QwenTurnWireStyle::PreThinkWithPlan),
         &tokenizer,
     )
     .expect("assemble obligations");
@@ -483,7 +483,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     h.groups.remove(&hold);
     let classic = assemble_oracle_obligations(
         &h, portia_nursery::InteractionChannel::HumanColleague, 22, 32, 42,
-        ModelScaleTier::Mid4B, &tokenizer,
+        &test_plan("Qwen/Qwen3.5-4B-Base", 22, portia_core::QwenTurnWireStyle::PreThinkWithPlan), &tokenizer,
     ).expect("assemble all classic router, payload and plan obligations");
     assert_eq!(classic.obligations.len(), 22);
     assert_eq!(classic.rule_positive_counts.len(), 20);
@@ -591,13 +591,12 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
 }
 
 #[test]
-fn harvester_records_row_token_ids_and_explicit_result_pos2_empty_vs_nonempty_indices() {
+fn harvester_projects_only_cursor_commits_to_the_physical_fork_row() {
     use super::harvester::OnPolicyOracleHarvester;
-    use portia_core::bpe::TOKEN_SPACE_RESULT;
     use portia_runtime::{CalibrationHistoryEntry, StdioQwenWorkerClient};
 
     let tmp = tempfile::tempdir().unwrap();
-    let py = tmp.path().join("result_pos2_mock.py");
+    let py = tmp.path().join("result_fork_worker.py");
     std::fs::write(
         &py,
         r#"import json, sys
@@ -631,20 +630,6 @@ for line in sys.stdin:
                 resp = {"status": "sampled_token", "token_id": 301, "token_piece": " Summarize rows.", "token_ids": [301], "top_token_ids": [301, 200]}
             else:
                 resp = {"status": "sampled_token", "token_id": 198, "token_piece": "\n", "token_ids": [198], "top_token_ids": [198, 200]}
-        elif phase == "PayloadBody":
-            gspec = req.get("grammar_spec") or {}
-            if gspec.get("kind") == "literal_set":
-                target = gspec["spec"][0]
-                if target.startswith("\n</"):
-                    lit_q = [(198, "\n"), (522, target[1:])]
-                elif "\"rows\":[]" in target.replace(" ", ""):
-                    idx = target.index("[")
-                    lit_q = [(5001, target[:2]), (5002, target[2:idx]), (8631, target[idx:idx+2]), (5004, target[idx+2:idx+10]), (5005, target[idx+10:])]
-                else:
-                    idx = target.index("[")
-                    lit_q = [(5001, target[:2]), (5002, target[2:idx]), (64331, target[idx:idx+3]), (5004, target[idx+3:idx+11]), (5005, target[idx+11:])]
-            tid, piece = lit_q.pop(0)
-            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": [tid], "top_token_ids": [200]}
         else:
             resp = {"status": "error", "message": "bad phase"}
     elif op == "consume_token":
@@ -659,7 +644,8 @@ for line in sys.stdin:
     .unwrap();
     let mut worker =
         StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {:?}", py)).expect("spawn worker");
-    let mut h = OnPolicyOracleHarvester::new_with_aux_layer(&mut worker, None, 22, 8, 8);
+    let tokenizer = lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+    let mut h = OnPolicyOracleHarvester::new_with_aux_layer(&tokenizer, &mut worker, None, 22, 8, 8);
     let prefix = [CalibrationHistoryEntry::UserPrompt("Summarize query result.".into())];
 
     h.capture_rule_turn(
@@ -677,15 +663,19 @@ for line in sys.stdin:
     )
     .expect("capture nonempty-rows R4");
 
+    assert!(h.empty_result_fork_rows.is_empty());
+    assert!(h.nonempty_result_fork_rows.is_empty());
+    for (rule, body) in [
+        (EpistemicRuleTag::R10ResultAfterVerify, "RETURN empty\nSummary: No rows."),
+        (EpistemicRuleTag::R4ResultReadonlyAnswer, "RETURN rows\nSummary: One row."),
+    ] {
+        h.capture_rule_turn(&prefix, rule, body, None).unwrap();
+    }
     assert_eq!(h.row_token_ids.len(), h.pre_rows.len());
-    assert_eq!(h.row_token_ids[0], TOKEN_SPACE_RESULT);
-    assert_eq!(h.empty_result_pos2_indices.len(), 1);
-    assert_eq!(h.nonempty_result_pos2_indices.len(), 1);
-    let empty_idx = h.empty_result_pos2_indices[0];
-    let nonempty_idx = h.nonempty_result_pos2_indices[0];
-    assert_ne!(empty_idx, nonempty_idx);
-    assert_eq!(h.row_token_ids[empty_idx], 8631);
-    assert_eq!(h.row_token_ids[nonempty_idx], 64331);
+    assert_eq!(h.empty_result_fork_rows.len(), 1);
+    assert_eq!(h.nonempty_result_fork_rows.len(), 1);
+    assert_eq!(h.row_token_ids[h.empty_result_fork_rows[0]], tokenizer.tokenize_str("e")[0]);
+    assert_eq!(h.row_token_ids[h.nonempty_result_fork_rows[0]], tokenizer.tokenize_str("r")[0]);
 }
 
 #[test]
@@ -697,7 +687,6 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
     use portia_core::relay::{format_assistant_turn_payload_framing_with_style, TURN_CLOSE_SUFFIX};
     use portia_core::{CartridgeBank, QwenTurnWireStyle, WireBankKey};
     use portia_runtime::{format_user_prompt_envelope, CalibrationHistoryEntry};
-    use portia_sql::recipes::ModelScaleTier;
 
     let mut wire = format_user_prompt_envelope("Check active orders.");
     let multiline_think = "First inspect available tables.\nThen query active orders.\n";
@@ -752,7 +741,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
 
     // Verify `assemble_oracle_obligations` succeeds cleanly when `plan_positive_rows` is empty (`PostThinkDirect`):
     let d = 8usize;
-    let mut h = OnPolicyOracleHarvester::new_merge_sink(None, 30, d, 16)
+    let mut h = OnPolicyOracleHarvester::new_merge_sink(&lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(), None, 30, d, 16)
         .with_wire_style(QwenTurnWireStyle::PostThinkDirect);
     let mut push = |vec: Vec<f64>, bank| -> usize {
         let idx = h.pre_rows.len();
@@ -786,7 +775,7 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
         30,
         32,
         128,
-        ModelScaleTier::Sub1B,
+        &test_plan("Qwen/Qwen3.5-0.8B", 30, QwenTurnWireStyle::PostThinkDirect),
         &tokenizer,
     )
     .expect("assemble PostThinkDirect obligations without ModePlan rows");
@@ -880,4 +869,19 @@ fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question
         prior.push(EvidenceTurn::from_recorded(ObservedTurnStep::accepted(step.mode, &step.payload), &wire));
     }
     panic!("the incomplete, miss-free dispatch arm must seek clarification");
+}
+
+
+fn test_plan(family: &str, target: usize, style: portia_core::QwenTurnWireStyle) -> portia_sql::recipes::LoweredSqlCircuitPlan {
+    use portia_core::{CheckpointCompatibilityKey, ComputeDtype, LayerAttentionKind};
+    let topology = portia_compiler::ir::PlanTopologyWitness {
+        compatibility: CheckpointCompatibilityKey::new(family, &"1".repeat(64), &"2".repeat(64), ComputeDtype::Float32, None).unwrap(),
+        layer_attention_kinds: (0..(target + 1)).map(|i| if i % 4 == 3 { LayerAttentionKind::FullGqa } else { LayerAttentionKind::GatedDeltaNet }).collect(),
+        tie_word_embeddings: false, passthrough_rotary_dim: 4,
+        rmsnorm_convention: Default::default(), query_layout: Default::default(),
+    };
+    let tokenizer = portia_sql::recipes::load_sql_tokenizer(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
+    ).unwrap();
+    portia_sql::recipes::elaborate_sql_scale_circuit_plan(&tokenizer, &topology, 1024, None, target, None, style).unwrap()
 }

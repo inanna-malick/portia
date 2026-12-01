@@ -4,15 +4,28 @@ use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroU16;
 use std::ops::ControlFlow;
 
+use portia_core::domain::epistemic::BoundaryShrinkSource;
 use serde::{Deserialize, Serialize};
 
-use crate::procedural_sql::{CausalWorldState, ModifierCard, OperationalAnswerModifier, OperationalDisturbances};
+use crate::procedural_sql::{CausalWorldState, DbProjectionOp, ModifierCard, OperationalAnswerModifier, OperationalDisturbances};
 use crate::roguelite_lattice::{RogueliteDimension, RogueliteStressVector};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct StressCase {
     pub stress: RogueliteStressVector,
     pub modifiers: BTreeSet<ModifierCard>,
+}
+
+/// The single independent coordinate changed by a cover of the stress product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StressAxis {
+    Dimension(RogueliteDimension),
+    NeedleDepth,
+    CollisionLocus,
+    DeprecatedDecoyColumns,
+    FkChainDepth,
+    Modifier(ModifierCard),
 }
 
 impl StressCase {
@@ -85,63 +98,121 @@ impl StressCase {
 
     /// Maximal sub-boxes below `self` that exclude `minimum` and everything above it.
     /// At `minimum` itself these are its maximal passing lower covers in the clamped poset.
-    fn excluding(&self, minimum: &Self) -> Vec<Self> {
+    fn excluding(&self, minimum: &Self) -> Vec<(StressAxis, Self)> {
         let mut raw_caps = Vec::new();
         for dimension in RogueliteDimension::ALL {
             let value = minimum.stress.get_dimension(dimension);
             if value > dimension.band_spec().absolute_min {
-                raw_caps.push(Self {
+                raw_caps.push((StressAxis::Dimension(dimension), Self {
                     stress: self.stress.with_dimension(dimension, value - 1),
                     modifiers: self.modifiers.clone(),
-                });
+                }));
             }
         }
         let needle_rank = minimum.stress.needle_depth_rank();
         if needle_rank > 0 {
-            raw_caps.push(Self {
+            raw_caps.push((StressAxis::NeedleDepth, Self {
                 stress: self.stress.with_needle_depth_rank(needle_rank - 1),
                 modifiers: self.modifiers.clone(),
-            });
+            }));
         }
         let locus_rank = minimum.stress.collision_locus_rank();
         if locus_rank > 0 {
-            raw_caps.push(Self {
+            raw_caps.push((StressAxis::CollisionLocus, Self {
                 stress: self.stress.with_collision_locus_rank(locus_rank - 1),
                 modifiers: self.modifiers.clone(),
-            });
+            }));
         }
         if minimum.stress.deprecated_decoy_columns > 0 {
-            raw_caps.push(Self {
+            raw_caps.push((StressAxis::DeprecatedDecoyColumns, Self {
                 stress: self
                     .stress
                     .with_deprecated_decoy_columns(minimum.stress.deprecated_decoy_columns - 1),
                 modifiers: self.modifiers.clone(),
-            });
+            }));
         }
         if minimum.stress.fk_chain_depth > 1 {
-            raw_caps.push(Self {
+            raw_caps.push((StressAxis::FkChainDepth, Self {
                 stress: self
                     .stress
                     .with_fk_chain_depth(minimum.stress.fk_chain_depth - 1),
                 modifiers: self.modifiers.clone(),
-            });
+            }));
         }
         for card in &minimum.modifiers {
             let mut cap = self.clone();
             cap.modifiers.remove(card);
-            raw_caps.push(cap);
+            raw_caps.push((StressAxis::Modifier(*card), cap));
         }
         let mut maximal = Vec::with_capacity(raw_caps.len());
-        for (i, cap) in raw_caps.iter().enumerate() {
+        for (i, (axis, cap)) in raw_caps.iter().enumerate() {
             let dominated_by_other = raw_caps
                 .iter()
                 .enumerate()
-                .any(|(j, other)| i != j && other.dominates(cap) && (other != cap || j < i));
+                .any(|(j, (_, other))| i != j && other.dominates(cap) && (other != cap || j < i));
             if !dominated_by_other {
-                maximal.push(cap.clone());
+                maximal.push((*axis, cap.clone()));
             }
         }
         maximal
+    }
+}
+
+impl BoundaryShrinkSource for StressCase {
+    type Seed = Self;
+    type Axis = StressAxis;
+
+    fn lower_covers(&self, seed: &Self) -> Vec<(StressAxis, Self)> {
+        if !self.dominates(seed) {
+            return Vec::new();
+        }
+        seed.excluding(seed)
+    }
+}
+
+/// Independently removable coordinates of a seeded operational SQLite projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalShrinkAxis {
+    RowBudget,
+    NullableFacet,
+    LinkedHistory,
+    AnswerModifier(OperationalAnswerModifier),
+}
+
+impl BoundaryShrinkSource for DbProjectionOp {
+    type Seed = CausalWorldState;
+    type Axis = OperationalShrinkAxis;
+
+    fn lower_covers(&self, seed: &CausalWorldState) -> Vec<(Self::Axis, CausalWorldState)> {
+        if *self != seed.projection {
+            return Vec::new();
+        }
+        let mut covers = Vec::new();
+        if let Some(rows) = NonZeroU16::new(seed.operational_rows.get() - 1) {
+            covers.push((OperationalShrinkAxis::RowBudget, CausalWorldState {
+                operational_rows: rows,
+                ..*seed
+            }));
+        }
+        let mut remove = |axis, disturbances| {
+            covers.push((axis, CausalWorldState { disturbances, ..*seed }));
+        };
+        let current = seed.disturbances;
+        if current.nullable_facet {
+            remove(OperationalShrinkAxis::NullableFacet, OperationalDisturbances { nullable_facet: false, ..current });
+        }
+        if current.linked_history {
+            remove(OperationalShrinkAxis::LinkedHistory, OperationalDisturbances { linked_history: false, ..current });
+        }
+        for axis in OperationalAnswerModifier::ALL {
+            if axis.enabled(current) {
+                let mut next = current;
+                axis.set(&mut next, false);
+                remove(OperationalShrinkAxis::AnswerModifier(axis), next);
+            }
+        }
+        covers
     }
 }
 
@@ -261,10 +332,10 @@ pub fn shrink_failure_antichain(
             }
             FailureOrder::UpwardClosed => {
                 if let Some(known) = minima.iter().find(|m| cap.dominates(m)) {
-                    queue.extend(cap.excluding(known));
+                    queue.extend(cap.excluding(known).into_iter().map(|(_, cap)| cap));
                 } else if fails(cap) {
                     let minimum = minimize_monotone(cap.clone(), &mut fails);
-                    queue.extend(cap.excluding(&minimum));
+                    queue.extend(cap.excluding(&minimum).into_iter().map(|(_, cap)| cap));
                     minima.insert(minimum);
                 }
             }
@@ -275,7 +346,7 @@ pub fn shrink_failure_antichain(
     minima
         .into_iter()
         .map(|failing| MinimalFailure {
-            passing_lower_covers: failing.excluding(&failing),
+            passing_lower_covers: upper.lower_covers(&failing).into_iter().map(|(_, seed)| seed).collect(),
             failing,
         })
         .collect()
