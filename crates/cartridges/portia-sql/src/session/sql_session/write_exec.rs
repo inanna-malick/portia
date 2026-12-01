@@ -292,6 +292,9 @@ impl LiveSqlSessionDriver {
                     GuardedWriteError::Database(sqlx::Error::Database(error)) => {
                         if error.is_foreign_key_violation() {
                             reason = crate::WriteRejection::ForeignKey { op: sql_write_op, target: target_tbl_name.clone() };
+                        } else if dialect == SqlDialectKind::Sqlite && sql_write_op == crate::SqlWriteOp::Delete
+                            && error.code().as_deref().and_then(|code| code.parse::<i32>().ok()) == Some(libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER) {
+                            reason = crate::WriteRejection::SqliteTriggerOrDeleteRestrict { target: target_tbl_name.clone() };
                         }
                         let disclosed = schemas.into_iter().map(|schema|
                             (self.dialect_table_name(&schema.table_name), schema)).collect();
