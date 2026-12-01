@@ -104,7 +104,10 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
 }
 
 #[test]
+#[ignore = "full live SQLite replay and shadow grading of both sealed calibration banks"]
 fn signed_operational_banks_preserve_both_fold_distributions() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use sha2::{Digest, Sha256};
     let dir = std::env::var_os("PORTIA_SEALED_NURSERY_BANK_DIR").map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank"));
     for (standard, calibration) in [
@@ -112,8 +115,24 @@ fn signed_operational_banks_preserve_both_fold_distributions() -> anyhow::Result
         ("eval_standard_subagent_216n.json", "calibration_operational_24w_subagent.json"),
     ] {
         let eval = crate::load_scenario_bank_json(&dir.join(standard))?;
-        let train = crate::load_scenario_bank_json(&dir.join(calibration))?;
+        let path = dir.join(calibration);
+        let train = crate::load_scenario_bank_json(&path)?;
         assert_bank_distribution(&eval, &train);
+        let identity = train.content_identity()?;
+        crate::verify_scenario_bank_sqlite_h0(&train)
+            .with_context(|| format!("verifying all rooms in {calibration} ({})", identity.bank_content_sha256))?;
+        let rooms: usize = train.trees.iter().map(|tree| tree.nodes.len()).sum();
+        let seeds: BTreeSet<_> = train.trees.iter().map(|tree| tree.world.seed()).collect();
+        println!("{}", serde_json::json!({
+            "bank": calibration,
+            "bank_content_sha256": identity.bank_content_sha256,
+            "file_sha256": format!("{:x}", Sha256::digest(std::fs::read(&path)?)),
+            "channel": train.channel,
+            "partition": train.partition,
+            "independent_worlds": seeds.len(),
+            "trees": train.trees.len(),
+            "rooms_replayed_and_graded": rooms,
+        }));
     }
     Ok(())
 }
