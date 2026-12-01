@@ -145,6 +145,8 @@ impl NurseryScenarioBankJson {
                 use portia_nursery::procedural_sql::{BranchTaskKind, WarmFollowupKind};
                 super::validate_session_lineage(tree, node)?;
                 if let Some(source) = &node.public_commission_source {
+                    ensure!(source.treatment == super::surfaces::public_treatment(tree) && source.canonical_body < source.available_bodies,
+                        "invalid public prompt treatment or canonical body index");
                     super::validate_disclosure(&tree.world,node,&source.prompt)?;
                     if self.luna_seal.is_none() {
                         ensure!(node.canonical_spec.as_deref() == Some(node.user_prompt.as_str()),
