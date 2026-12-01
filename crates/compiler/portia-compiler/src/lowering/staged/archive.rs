@@ -247,10 +247,7 @@ impl ArchivedStagePass {
                     headwind.insert((t, l), source.clone());
                 }
                 (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
-                    if online.is_some() =>
-                {
-                    ()
-                }
+                    if online.is_some() => {}
                 (ReceiverInput::HeadwindGuard(_, _, HeadwindGuard::Failed), None)
                 | (_, Some(_)) => {
                     return Err(invalid("missing or misplaced headwind source binding"))

@@ -101,6 +101,7 @@ mod tests {
             tokens: [(format!("p{id}"), id)].into(),
         };
         let slot = |a| PinIntentSlot {
+            phase_roles: Default::default(),
             id: ClipboardSlotId::new_local(),
             latch: PulseDriver::SemanticTwinDiode { locus: sensor.id() },
             discharge: lexical(a),
