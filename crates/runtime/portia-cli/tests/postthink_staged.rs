@@ -86,7 +86,7 @@ fn write_plan(capture: &Path, dir: &Path) -> Result<(PathBuf, CaptureHistory)> {
         let (label, src) = labels
             .iter()
             .zip(origins)
-            .filter_map(|(label, idx)| {
+            .find_map(|(label, idx)| {
                 let src = source_evidence.physical_histories.tapes.get((*idx)?)?;
                 (label.role == role
                     && label.fold == EvidenceFold::Fit
@@ -97,7 +97,6 @@ fn write_plan(capture: &Path, dir: &Path) -> Result<(PathBuf, CaptureHistory)> {
                         .any(|s| s.requested_bank == CartridgeBank::ThinkingStance))
                 .then_some((label, src))
             })
-            .next()
             .context("R1 requires a genuine fit trajectory of each polarity at the mode cursor")?;
         ensure!(
             src.spans.iter().all(|s| s.bank == CartridgeBank::Base),
@@ -453,6 +452,46 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
         ]);
     command(cmd)?;
     ensure!(export.join("portia_export_receipt.json").is_file());
+    let source = json_file(&run.join("stage-0-predecessors/request.json"))?;
+    let positive: CaptureHistory = serde_json::from_value(
+        source["histories"][source["inputs"][0]["history_indices"][0]
+            .as_u64()
+            .context("missing positive stage history")? as usize]
+            .clone(),
+    )?;
+    ensure!(
+        positive.role == EvidenceRole::Positive
+            && positive.fold == EvidenceFold::Fit
+            && positive
+                .spans
+                .last()
+                .is_some_and(|s| s.requested_bank == CartridgeBank::ThinkingStance
+                    && s.bank == CartridgeBank::Base),
+        "export check requires the original positive stock thought cursor"
+    );
+    let positive_path = dir.join("observed-stock-positive-thought.json");
+    fs::write(&positive_path, serde_json::to_vec(&positive)?)?;
+    let mut cmd = python();
+    cmd.arg("--verify-export")
+        .arg(&export)
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .arg("--history")
+        .arg(&positive_path)
+        .arg("--cartridge")
+        .arg(&output);
+    let hf: Value = serde_json::from_slice(&command(cmd)?)?;
+    ensure!(
+        hf["installed"]
+            .as_f64()
+            .context("missing physical installed output")?
+            > hf["stock"].as_f64().context("missing stock output")?,
+        "HF export did not activate the signed thought write"
+    );
+    fs::write(
+        dir.join("verified-hf-export.json"),
+        serde_json::to_vec(&hf)?,
+    )?;
     let hist = dir.join("observed-stock-history.json");
     fs::write(&hist, serde_json::to_vec(&history)?)?;
     let mut cmd = python();
