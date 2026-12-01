@@ -136,7 +136,7 @@ impl PreparedFit {
         }
         for stage in self.stage_replay.iter().flat_map(|archive| &archive.stages) {
             for arm in std::iter::once(&stage.predecessor).chain(stage.deployed.as_ref()) {
-                protected.push(self.source_directory.join(&arm.sidecar.sidecar_rel_path));
+                protected.push(self.stage_directory.join(&arm.sidecar.sidecar_rel_path));
             }
         }
         for path in protected {
@@ -155,6 +155,24 @@ pub struct FittedCandidate {
     pub measurements: BTreeMap<String, BTreeMap<String, f64>>,
     pub numerical: Option<crate::wire::fitting::NumericalFitTransaction>,
     source_files: Vec<std::path::PathBuf>,
+    verified_sha256: String,
+}
+
+impl FittedCandidate {
+    pub(super) fn transaction_digest(request:&super::FitRequest, manifest:&WireCartridgeManifestJson, numerical:Option<&crate::wire::fitting::NumericalFitTransaction>) -> Result<String> {
+        use sha2::{Digest,Sha256};
+        let mut hash=Sha256::new();
+        hash.update(b"portia.recurrent.fitted-projection.v1\0");
+        serde_json::to_writer(&mut hash,&(request,manifest,numerical))?;
+        Ok(format!("{:x}",hash.finalize()))
+    }
+    pub(super) fn verify_source(&self,prepared:&PreparedFit)->Result<()> {
+        ensure!(self.verified_sha256==Self::transaction_digest(&prepared.request,&self.manifest,self.numerical.as_ref())?, "private stage candidate changed after its coefficient verification");
+        Ok(())
+    }
+    pub fn numerical_files(&self)->Option<(&Path,&Path)> {
+        self.source_files.first().zip(self.source_files.get(1)).map(|(r,s)|(r.as_path(),s.as_path()))
+    }
 }
 
 pub fn realize_fitted_coefficients(
@@ -184,7 +202,7 @@ pub fn realize_fitted_coefficients(
     manifest.placement_profile=prepared.placement_profile.clone();
     let Some((request_file,response_file))=files else {
         ensure!(request.stages.is_empty() && native.is_some(),"missing numerical fit artifacts");
-        return Ok(FittedCandidate{manifest,measurements:BTreeMap::new(),numerical:None,source_files:Vec::new()});
+        return Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None,source_files:Vec::new()});
     };
     ensure!(!request.stages.is_empty(),"native-only realization does not consume numerical artifacts");
     let request_bytes = std::fs::read(request_file)?;
@@ -362,7 +380,7 @@ pub fn realize_fitted_coefficients(
         manifest.bisimulation_receipt=Some(join_observations(manifest.bisimulation_receipt.take(),fitted)?);
     }
     manifest.seal_physical_executable()?;
-    Ok(FittedCandidate{manifest,measurements,numerical:Some(numerical),source_files:vec![request_file.to_owned(),response_file.to_owned(),coeff_path]})
+    Ok(FittedCandidate{verified_sha256:FittedCandidate::transaction_digest(request,&manifest,Some(&numerical))?,manifest,measurements,numerical:Some(numerical),source_files:vec![request_file.to_owned(),response_file.to_owned(),coeff_path]})
 }
 
 fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fitted:crate::wire::WireBisimulationReceipt) -> Result<crate::wire::WireBisimulationReceipt>{
@@ -387,7 +405,7 @@ fn join_observations(native:Option<crate::wire::WireBisimulationReceipt>,mut fit
 
 pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:Option<&Path>, native:Option<&crate::cartridge_compile::category_v2::NativeRealization>, output:&Path)->Result<WireCartridgeManifestJson>{
     ensure!(!prepared.partial,"cannot publish a partial executable");
-    let FittedCandidate{mut manifest, measurements,numerical,source_files}=realize_fitted_coefficients(&prepared,files,installed,native)?;
+    let FittedCandidate{mut manifest, measurements,numerical,source_files,..}=realize_fitted_coefficients(&prepared,files,installed,native)?;
     prepared.check_output(output,installed,&source_files.iter().map(|f|f.as_path()).collect::<Vec<_>>())?;
     let request=&prepared.request;
     let identity=&request.checkpoint.compatibility;
@@ -400,7 +418,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
                 &prepared.circuit,
                 &prepared.allocation,
                 &manifest,
-                &prepared.source_directory,
+                &prepared.stage_directory,
                 &request.plan_sha256,
                 identity.checkpoint_config_sha256(),
             )

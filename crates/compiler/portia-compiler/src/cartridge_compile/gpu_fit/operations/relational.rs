@@ -11,7 +11,7 @@ use portia_core::{MountPolicy, WireBankKey};
 use safetensors::SafeTensors;
 use std::{collections::BTreeMap, path::Path};
 
-pub(super) fn install(
+pub(in crate::cartridge_compile::gpu_fit) fn install(
     prepared: &PreparedFit,
     k: &PlannedKernel,
     s: &FitStage,
@@ -131,7 +131,7 @@ fn comounted(
     entries
 }
 
-pub(super) fn verify(
+pub(in crate::cartridge_compile::gpu_fit) fn verify(
     prepared: &PreparedFit,
     k: &PlannedKernel,
     s: &FitStage,

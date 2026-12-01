@@ -208,3 +208,26 @@ fn missing_semantic_duty_rejects_release_even_with_twelve_worlds_per_fold() -> a
     assert!(String::from_utf8_lossy(&result.stderr).contains("required release stage"), "{}", String::from_utf8_lossy(&result.stderr));
     Ok(())
 }
+
+#[test]
+fn ordinary_compile_defaults_to_sealing_and_protects_capture_files() -> anyhow::Result<()> {
+    let root=tempfile::tempdir()?;
+    let path=capture(root.path(),2,false)?;
+    let invoke=|out:&Path,extra:&[&str]| Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+        .args(["compile","--input-json"]).arg(&path).arg("--out-json").arg(out).args(extra).output();
+    let incomplete=invoke(&root.path().join("invalid.json"),&["--emit-fit-request"])?;
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("twelve distinct"));
+    let original=std::fs::read(root.path().join("capture.safetensors"))?;
+    let collision=invoke(&root.path().join("capture.safetensors"), &["--compilation-mode","wind-tunnel-rapid","--emit-fit-request"])?;
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("overwrites measured input"));
+    assert_eq!(std::fs::read(root.path().join("capture.safetensors"))?,original);
+    capture(root.path(),12,false)?;
+    let request=root.path().join("request.json");
+    let run=invoke(&request,&["--emit-fit-request"])?;
+    assert!(run.status.success(),"{}",String::from_utf8_lossy(&run.stderr));
+    let data:serde_json::Value=serde_json::from_slice(&std::fs::read(request)?)?;
+    assert_eq!(data["compilation_mode"],"release_sealed");
+    Ok(())
+}

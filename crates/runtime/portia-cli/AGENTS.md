@@ -51,3 +51,5 @@ For measured candidates, `compile --emit-placement-request --input-json CAPTURE 
 `tests/dynamic_bank_mount.rs` exercises fingerprint verification, Python worker admission and Rust live reload on a one-element BF16 fixture.
 
 A `dynamic_runtime_span` plan can declare `fitting.grammar_only.mode_grammars` (empty for native turn-time specialization), an exhaustive `bank_routing` with all reachable phases listed under Base passthrough, and the installed substrate digest in `fit_evidence.installed_substrate_sha256`. Run `compile --compilation-mode release-sealed --installed-checkpoint SNAPSHOT --input-json INPUT --out-json MANIFEST`. The resulting receipt contains the grammar and executable identities with zero fitted worlds or tensors.
+
+For a private recurrent stage, `compile_cmds/fit/pin_projection.rs` reopens the original capture, numerical response and stage histories recorded beside its temporary checkpoint. The stage-forward fingerprint reconstructs the registered executable and checks the complete installed tensor identity and clipboard addresses before replay.

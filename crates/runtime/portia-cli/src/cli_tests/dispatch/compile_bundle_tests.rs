@@ -790,11 +790,14 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
                 "margin_assist":{"native_margin_readout":axis(1,1.),"unit_bias_readout":axis(0,1.),"commitment_readout":axis(2,1.),"target_margin":1.,"saturation_deficit":1.}}}
         ]
     });
-    let flags = [
-        "--input-json",
-        input.to_str().unwrap(),
-        "--allow-synthetic-fixture-targets",
-    ];
+    // This checks the in-memory native coefficients on a deliberately small topology.
+    // The production default independently checks measured folds and installed checkpoint custody.
+    let realize = || -> anyhow::Result<()> {
+        let candidate=portia_compiler::cartridge_compile::category_v2::realize_native_category(
+            &input,TargetReadoutPolicy::AllowSyntheticFixtures,None)?;
+        std::fs::write(&output,serde_json::to_vec(&candidate.manifest)?)?;
+        Ok(())
+    };
     let set_circuit = |spec: &mut serde_json::Value, declared: Circuit| {
         let mut plan: portia_compiler::ir::LoweredCircuitPlan = serde_json::from_value(spec.clone()).unwrap();
         plan.capture_stages = declared.capture_plan().unwrap().stages;
@@ -830,7 +833,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         let declared = first.then(last);
         set_circuit(&mut spec, declared);
         std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
-        run_compile(&output, &flags).unwrap();
+        realize().unwrap();
         let manifest =
             WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&output).unwrap())
                 .unwrap();
@@ -853,14 +856,14 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     let mut lost_digest = spec.clone();
     lost_digest["sidecar_bindings"] = json!([]);
     std::fs::write(&input, serde_json::to_vec(&lost_digest).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+    assert!(format!("{:#}", realize().unwrap_err())
         .contains("expected activation sidecar digest"));
     let mut wrong_identity = spec.clone();
     wrong_identity["placement"]["static_mode"] =
         json!({"static_mode":"zero_widen_identity","widened_slots":2});
     wrong_identity["slot_obligations"] = json!([]);
     std::fs::write(&input, serde_json::to_vec(&wrong_identity).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+    assert!(format!("{:#}", realize().unwrap_err())
         .contains("cannot discard a declared circuit"));
     let mut wrong_checkpoint = spec.clone();
     wrong_checkpoint["topology"] = json!({
@@ -871,7 +874,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         "layer_attention_kinds":["full_gqa","full_gqa"],"tie_word_embeddings":true,"passthrough_rotary_dim":0
     });
     std::fs::write(&input, serde_json::to_vec(&wrong_checkpoint).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+    assert!(format!("{:#}", realize().unwrap_err())
         .contains("checkpoint topology family"));
     assert_eq!(std::fs::read(&output).unwrap(), before);
     let mut missing_precursor = spec.clone();
@@ -879,14 +882,14 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         json!([]);
     std::fs::write(&input, serde_json::to_vec(&missing_precursor).unwrap()).unwrap();
     assert!(
-        run_compile(&output, &flags).is_err(),
+        realize().is_err(),
         "downstream site accepted an uncaptured predecessor"
     );
     assert_eq!(std::fs::read(&output).unwrap(), before);
     let mut conflicting = spec.clone();
     conflicting["slot_obligations"][1]["target_readout_vector"] = json!(axis(4, 1.));
     std::fs::write(&input, serde_json::to_vec(&conflicting).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+    assert!(format!("{:#}", realize().unwrap_err())
         .contains("single-slot category inputs"));
     assert_eq!(std::fs::read(&output).unwrap(), before);
     for remaining in [1, 0] {
@@ -896,7 +899,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
             .truncate(remaining);
         std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
         assert!(
-            format!("{:#}", run_compile(&output, &flags).unwrap_err()).contains("physical_capture")
+            format!("{:#}", realize().unwrap_err()).contains("physical_capture")
         );
         assert_eq!(std::fs::read(&output).unwrap(), before);
     }
@@ -929,7 +932,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     mixed_pin["slot_obligations"][1] = mixed_pin["slot_obligations"][0].clone();
     mixed_pin["slot_obligations"][1]["obligation_id"] = json!("pin");
     std::fs::write(&input, serde_json::to_vec(&mixed_pin).unwrap()).unwrap();
-    run_compile(&output, &flags).unwrap();
+    realize().unwrap();
     let mixed =
         WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&output).unwrap())
             .unwrap();
@@ -969,7 +972,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         );
         legacy["circuit"] = serde_json::to_value(reader).unwrap();
         std::fs::write(&input, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        run_compile(&output, &flags).unwrap();
+        realize().unwrap();
         let cartridge =
             WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&output).unwrap())
                 .unwrap();
@@ -983,7 +986,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     conflicting["slot_obligations"] = json!([{"obligation_id":"reader","layer_idx":0,
         "target_readout_vector":axis(5,1.)}]);
     std::fs::write(&input, serde_json::to_vec(&conflicting).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+    assert!(format!("{:#}", realize().unwrap_err())
         .contains("direction of declared circuit leaf"));
     let c1: Circuit = serde_json::from_value(legacy["circuit"].clone()).unwrap();
     let c2 = Circuit::wire(
@@ -1002,7 +1005,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     legacy["slot_obligations"] = json!([{"obligation_id":"reader","layer_idx":0,"stratum":"first"},
         {"obligation_id":"sibling","layer_idx":1,"stratum":"second"}]);
     std::fs::write(&input, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    assert!(format!("{:#}", run_compile(&output, &flags).unwrap_err())
+    assert!(format!("{:#}", realize().unwrap_err())
         .contains("would remove a declared circuit leaf"));
     assert!(writes[0] > 0. && writes[1] < 0.);
     assert!((writes[1] / writes[0] + 1.).abs() < 0.03);

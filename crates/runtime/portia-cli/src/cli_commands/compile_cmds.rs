@@ -2,6 +2,7 @@
 
 mod placement;
 mod fit;
+pub(crate) use fit::pin_projection::verify_stage_forward;
 
 use crate::compile::{
     compile_model_source, plan_for_model,
@@ -140,8 +141,6 @@ pub struct CompileArgs {
     pub db: Option<String>,
     #[arg(long)]
     pub read_only: bool,
-    #[arg(long)]
-    pub allow_synthetic_fixture_targets: bool,
     /// Emit the Rust recipe for the captured domain or requested SQL model.
     #[arg(long)]
     pub emit_circuit_plan: bool,
