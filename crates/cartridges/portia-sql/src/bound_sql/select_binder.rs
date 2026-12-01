@@ -145,7 +145,7 @@ impl<'a> QueryBinder<'a> {
                         idents,
                         start,
                         right_start,
-                        self.dialect,
+                        self,
                     )?);
                 }
                 Some(JoinConstraint::Using(idents)) => {

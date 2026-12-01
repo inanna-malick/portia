@@ -51,6 +51,12 @@ fn qualifier_diagnostic_uses_visible_aliases_and_only_disclosed_owners() {
     assert!(message.contains("in JOIN ON"), "{message}");
     assert!(!message.contains("private_inventory"), "{message}");
 
+    let missing_key = driver.execute_read("using".into(),
+        "SELECT * FROM stock prior, orders o JOIN receipts r USING (qty);").error.unwrap();
+    assert!(missing_key.contains("on one side of JOIN USING"), "{missing_key}");
+    assert!(missing_key.contains(r#"FROM/JOIN scope: "orders" AS "o", "receipts" AS "r";"#), "{missing_key}");
+    assert!(missing_key.contains(r#"probed owners of "qty": "orders", "stock""#), "{missing_key}");
+    assert!(!missing_key.contains("private_inventory"), "{missing_key}");
     let pg = SqlDialectKind::Postgres;
     let schemas = sample_schemas();
     let sql = r#"SELECT o."QTY" FROM orders o"#;
