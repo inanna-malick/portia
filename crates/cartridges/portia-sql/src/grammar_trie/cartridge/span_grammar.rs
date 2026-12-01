@@ -44,7 +44,8 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if !self.read_legal() {
             bail!("Mode::Read is sealed: probed relations are already saturated with zero unread probed tables at the current db_version");
         }
-        let required_unread = if !self.has_probed_pending_write_target() && !self.phase.write_confirm.is_vetoed()
+        let required_unread = if !self.has_probed_pending_write_target()
+            && !self.phase.write_confirm.is_vetoed()
             && (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
         {
             let unread = self.unread_probed_tables_after_epoch_reads();
@@ -52,12 +53,26 @@ impl EpistemicSqlGrammarCartridge<'_> {
         } else {
             None
         };
-        Ok(crate::grammar_trie::EpochReadScope::new(self.executed_epoch_reads, self.dialect, required_unread))
+        Ok(crate::grammar_trie::EpochReadScope::new(
+            self.executed_epoch_reads,
+            self.dialect,
+            required_unread,
+        ))
     }
 
-    pub(crate) fn compile_scoped_read(&self, scope: &crate::grammar_trie::EpochReadScope) -> GrammarCartridgeSpec {
-        assemble_specialized_portable_lark(self.probed_schemas(), "start: select_stmt \";\\n</sql>\"", Mode::Read,
-            self.dialect, scope, &[], ReadGrammarTier::AnalyticalWithCteAndAliases)
+    pub(crate) fn compile_scoped_read(
+        &self,
+        scope: &crate::grammar_trie::EpochReadScope,
+    ) -> GrammarCartridgeSpec {
+        assemble_specialized_portable_lark(
+            self.probed_schemas(),
+            "start: select_stmt \";\\n</sql>\"",
+            Mode::Read,
+            self.dialect,
+            scope,
+            &[],
+            ReadGrammarTier::AnalyticalWithCteAndAliases,
+        )
     }
 }
 

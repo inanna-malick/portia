@@ -1,6 +1,9 @@
 //! Factor the first projected symbol across concrete FROM witnesses. In
 //! particular a SELECT followed by SUM should predict the SUM continuation
 //! once before opening its argument, even when dozens of table sets are live.
+#[path = "residual.rs"]
+mod residual;
+
 use crate::grammar_trie::lark::scoped_rules::literal_end;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -148,6 +151,15 @@ impl<'a> Row<'a> {
     /// the intermediate states. A production with disjoint first symbols can
     /// remain the original complete operand, including its existing recursion.
     fn leads_to(&self, phase: Phase, symbol: &str, seen: &mut HashSet<String>) -> bool {
+        // SQLite's unary aggregate and binary scalar MIN/MAX share a spelling.
+        // A binary call's ordinary scalar operand already has one typed native
+        // entry. Derive only the competing paths where an aggregate appears
+        // inside that binary function, preserving both function signatures.
+        if matches!(phase, Phase::Operand)
+            && symbol.strip_prefix(self.prefix) == Some("sc_arg1_value")
+        {
+            return false;
+        }
         if matches!(phase, Phase::Projection | Phase::Operand) || phase.after(symbol).is_some() {
             return true;
         }
@@ -332,10 +344,9 @@ enum Phase {
 impl Phase {
     fn after(self, word: &str) -> Option<Self> {
         match (self, word) {
-            (
-                Self::Projection | Self::Parenthesized | Self::Condition,
-                "agg_open" | "count_open" | "sqlite_binary_open",
-            ) => Some(Self::Operand),
+            (Self::Projection | Self::Parenthesized | Self::Condition, "sqlite_binary_open") => {
+                Some(Self::Operand)
+            }
             (Self::Projection, r#""(""#) => Some(Self::Parenthesized),
             (Self::Projection | Self::Parenthesized, "K_CASE") => Some(Self::Case),
             (Self::Case, "WHEN_HEAD") => Some(Self::Condition),
@@ -351,38 +362,42 @@ struct Prefixes {
 }
 
 impl Prefixes {
-    fn emit(
-        self,
+    fn count_reused<'a>(&'a self, counts: &mut HashMap<&'a str, usize>) {
+        for child in self.branches.values() {
+            child.count_reused(counts);
+        }
+        let unique: HashSet<_> = self.tails.iter().filter(|s| s.contains(' ')).collect();
+        for tail in unique {
+            *counts.entry(tail.as_str()).or_default() += 1;
+        }
+    }
+
+    fn emit<'a>(
+        &'a self,
         out: &mut String,
         head: &str,
         next_id: &mut usize,
-        suffixes: &mut HashMap<String, usize>,
+        counts: &HashMap<&str, usize>,
+        suffixes: &mut HashMap<&'a str, usize>,
     ) -> String {
         let mut options = Vec::new();
-        for (word, branch) in self.branches {
-            let rhs = branch.emit(out, head, next_id, suffixes);
+        for (word, branch) in &self.branches {
+            let rhs = branch.emit(out, head, next_id, counts, suffixes);
             let name = format!("{head}_after_{}", *next_id);
             *next_id += 1;
             let _ = writeln!(out, "{name}: {rhs}");
             options.push(format!("{word} {name}"));
         }
-        let mut tails = self.tails;
-        tails.sort_unstable();
-        tails.dedup();
-        for tail in tails {
-            if tail.is_empty() {
-                options.push(r#""""#.to_owned());
-            } else if tail.len() < 96 {
-                options.push(tail);
-            } else {
-                // Different openings can lead to the same suspended scalar
-                // and projection states. Give their common suffix one rule.
+        for tail in &self.tails {
+            if counts.get(tail.as_str()).copied().unwrap_or_default() > 1 {
                 let next = suffixes.len();
-                let id = *suffixes.entry(tail).or_insert(next);
+                let id = suffixes.entry(tail).or_insert(next);
                 options.push(format!("pn_remainder_{id}"));
+            } else {
+                options.push(tail.clone());
             }
         }
-        options.join(" | ")
+        residual::factor(options)
     }
 }
 
@@ -410,16 +425,21 @@ impl Starts {
     }
 
     pub(in super::super) fn emit(self, out: &mut String) {
+        let heads = [
+            ("pn_core", &self.core),
+            ("pn_ordered", &self.ordered),
+            ("pn_cte", &self.cte),
+        ];
+        let mut counts = HashMap::new();
         let mut suffixes = HashMap::new();
-        for (head, prefixes) in [
-            ("pn_core", self.core),
-            ("pn_ordered", self.ordered),
-            ("pn_cte", self.cte),
-        ] {
+        for (_, head) in heads {
+            head.count_reused(&mut counts);
+        }
+        for (head, prefixes) in heads {
             if prefixes.branches.is_empty() {
                 continue;
             }
-            let rhs = prefixes.emit(out, head, &mut 0, &mut suffixes);
+            let rhs = prefixes.emit(out, head, &mut 0, &counts, &mut suffixes);
             let _ = writeln!(out, "{head}: K_SELECT SELECT_MODIFIER? ( {rhs} )");
         }
         let mut suffixes: Vec<_> = suffixes.into_iter().collect();
