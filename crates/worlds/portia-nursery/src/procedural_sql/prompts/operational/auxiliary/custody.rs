@@ -2,13 +2,14 @@
 //! The physical generator can establish the original request; only that request is
 //! visible to the alternative wording functions.
 use super::*;
-use crate::procedural_sql::{tree::try_operational_tree, BranchNodeCoord, OperationalSqlWorld};
+use crate::procedural_sql::{tree::operational::try_tree_with_training_language, BranchNodeCoord, OperationalSqlWorld};
 use anyhow::{ensure, Context};
 use std::cell::RefCell;
 
 struct CalibrationSources {
     model: OperationalSqlWorld,
     channel: InteractionChannel,
+    language: ScenarioLanguage,
     sources: Vec<Option<(BranchNodeCoord, ScenarioLanguage, String)>>,
 }
 
@@ -26,11 +27,11 @@ pub(super) fn calibration(world: &ProceduralSqlWorld, node: &ScenarioBranchNode)
         let mut cache = cache.borrow_mut();
         if cache
             .as_ref()
-            .is_none_or(|known| known.model != *model || known.channel != channel)
+            .is_none_or(|known| known.model != *model || known.channel != channel || known.language != node.language())
         {
             // The episode index labels the tree. Actual training interventions, roles
             // and public commissioning literals depend on this model and channel.
-            let tree = try_operational_tree(world.clone(), channel, 0)?;
+            let tree = try_tree_with_training_language(world.clone(), channel, 0, Some(node.language()))?;
             let sources = tree
                 .nodes
                 .into_iter()
@@ -42,6 +43,7 @@ pub(super) fn calibration(world: &ProceduralSqlWorld, node: &ScenarioBranchNode)
             *cache = Some(CalibrationSources {
                 model: model.clone(),
                 channel,
+                language: node.language(),
                 sources,
             });
         }

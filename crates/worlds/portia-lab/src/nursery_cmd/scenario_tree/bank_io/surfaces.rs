@@ -238,7 +238,11 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
                     &tree.world,
                     node,
                     address_form,
-                )?;
+                ).with_context(|| format!(
+                    "authoring tree {} seed {} projection {:?} node {} {:?}/{:?} in {:?}",
+                    tree.tree_id, tree.world.seed(), tree.world.causal_state().projection,
+                    node.node_id(), node.scenario.beat, node.scenario.calibration_exercise, lang,
+                ))?;
             ensure!(
                 variants.first() == Some(&original) && variants.len() >= 6,
                 "incomplete canonical variants in tree {} node {}",
@@ -991,4 +995,26 @@ mod tests {
         assert!(bank.content_identity().is_err());
         Ok(())
     }
+}
+
+#[test]
+fn calibration_commissions_publish_and_reload_with_their_reference_language() -> Result<()> {
+    use crate::nursery_cmd::oracle_capture::DEFAULT_ORACLE_CAPTURE_SEED;
+    use portia_nursery::procedural_sql::{calibration_corpus_for_channel, DbProjectionOp, InteractionChannel, ScenarioLanguage, WorldPartition};
+    let channel = InteractionChannel::HumanColleague;
+    // The erased-contract child in the third sampled physical family was the first
+    // default-seed publication failure. Exercise the real generator and native saver.
+    let tree = calibration_corpus_for_channel(channel, None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None)
+        .into_iter().find(|t| matches!(t.world.causal_state().projection, DbProjectionOp::Billing { retained_history: false }))
+        .context("missing the erased-contract calibration arm")?;
+    let language = tree.nodes[0].language();
+    ensure!(language != ScenarioLanguage::English && tree.nodes.iter().all(|n| n.language() == language));
+    let trees = vec![tree];
+    let bank = super::rewrite_trees_into_bank(WorldPartition::CalibrationTrain, channel, DEFAULT_ORACLE_CAPTURE_SEED, trees, None, 1)?;
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("calibration.json");
+    super::save_verified_scenario_bank_json(&bank, &path)?;
+    let loaded = super::load_scenario_bank_json(&path)?;
+    ensure!(loaded.content_identity()? == bank.content_identity()?, "authored commission changed during publication");
+    Ok(())
 }

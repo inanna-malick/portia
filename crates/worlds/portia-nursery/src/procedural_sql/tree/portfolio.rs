@@ -567,6 +567,13 @@ pub fn calibration_corpus_for_channel(
             ArcTemplate::LivingDatabase | ArcTemplate::ContextSwitchHygiene | ArcTemplate::ExternalTransfer =>
                 unreachable!("controls are not sampled for calibration"),
         }
+        // All interventions on a physical seed have the same public language. Every
+        // family cycles through all eight languages within either fold over successive blocks.
+        let languages = crate::procedural_sql::ScenarioLanguage::ALL;
+        let rotation = (mix64(seed, 0x4c41_4e47) % languages.len() as u64) as usize;
+        let family = index % ArcTemplate::REPORTED.len();
+        let language = if channel.is_subagent() { crate::procedural_sql::ScenarioLanguage::English }
+            else { languages[(family + 2 * replicate + replicate / 4 + rotation) % languages.len()] };
         for projection in projections {
             let state = CausalWorldState {
                 disturbances: OperationalDisturbances::from_physical_seed(world_seed).for_projection(projection),
@@ -575,22 +582,8 @@ pub fn calibration_corpus_for_channel(
             let world = ProceduralSqlWorld::sampled(OperationalWorldPurpose::Calibration, world_seed, state,
                 pack, crate::procedural_sql::schema::BillingInquiry::Reconciliation)
                 .expect("calibration projection must materialize");
-            let mut tree = super::operational_tree(world, channel, corpus.len());
-            if !channel.is_subagent() {
-                // A language belongs to the public interaction, independent of the
-                // intervention. Sibling projections and both arms of a fork stay paired.
-                // Localize the full conversation, including human replies and Result text.
-                let languages = crate::procedural_sql::ScenarioLanguage::ALL;
-                let rotation = (mix64(seed, 0x4c41_4e47) % languages.len() as u64) as usize;
-                let language = languages[(index + rotation) % languages.len()];
-                for node in &mut tree.nodes {
-                    if node.scenario.calibration_exercise.is_none() {
-                        crate::procedural_sql::prompts::apply_operational_node_overlay(
-                            &tree.world, node, channel, language, Default::default(),
-                        ).expect("sampled training conversation has an authored localized surface");
-                    }
-                }
-            }
+            let tree = super::operational::try_tree_with_training_language(world, channel, corpus.len(), Some(language))
+                .expect("training projection and authored exercise language must agree");
             corpus.push(tree);
         }
     }
