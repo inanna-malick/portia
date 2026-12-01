@@ -1,15 +1,19 @@
 //! Re-measure each conditional brake on its archived deployed inputs and final co-mounted columns.
 use super::PreparedFit;
 use crate::{
-    cartridge_compile::category_v2::NativeRealization,
+    cartridge_compile::{
+        category_v2::NativeRealization,
+        gpu_fit::{operations::guard, FitKernel},
+        PipeSlotObligationSpec,
+    },
     discovery::DownstreamSwigluBlock,
     ir::Organ,
-    lowering::{StageEvidenceArchive, StageInterferenceReport, StagePass, project_stage_manifest},
+    lowering::{project_stage_manifest, StageEvidenceArchive, StageInterferenceReport, StagePass},
     numerics::checkpoint::{io, qwen_config::QwenCheckpointConfig},
     solvers::mlp::headwind::verify_mounted_conditional,
     wire::{HeadwindAudit, HeadwindReplay, HeadwindTarget, WireCartridgeManifestJson},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use portia_core::{LayerIndex, MountPolicy, PhysicalSlotIndex, WireBankKey};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,6 +26,8 @@ pub(super) fn certify(
     native: Option<&NativeRealization>,
     installed: Option<&Path>,
     manifest: &mut WireCartridgeManifestJson,
+    obligations: &BTreeMap<String, PipeSlotObligationSpec>,
+    measurements: &mut BTreeMap<String, BTreeMap<String, f64>>,
 ) -> Result<Option<StageInterferenceReport>> {
     let Some(native) = native else {
         return Ok(None);
@@ -140,6 +146,48 @@ pub(super) fn certify(
             layer,
             config.rmsnorm_convention,
         )?;
+        // The Fisher receiver shares the actual native projection with these brakes.
+        // Use its own deployed rows, including all earlier interventions on its tape.
+        for stage in
+            prepared.request.stages.iter().filter(|s| {
+                s.layer.get() == layer && matches!(s.kernel, FitKernel::FisherDiode { .. })
+            })
+        {
+            if prepared.request.compilation_mode
+                == crate::wire::fitting::CompilationMode::WindTunnelRapid
+                && stage.selectors.guard_positive.is_empty()
+                && stage.selectors.guard_negative.is_empty()
+                && stage.selectors.guard_background.is_empty()
+            {
+                continue;
+            }
+            let index = prepared
+                .wire_stage_keys
+                .iter()
+                .position(|k| k == &stage.key)
+                .context("unallocated Fisher receiver")?;
+            let leaf = &prepared.allocation.allocated_wires[index];
+            if groups.iter().any(|(brake, _)| {
+                let mount = prepared.allocation.coalesced_groups[*brake].mount_policy;
+                mount == leaf.span.mount
+                    || [mount, leaf.span.mount].contains(&MountPolicy::PermanentStatic)
+            }) {
+                let obligation = obligations
+                    .get(&stage.key)
+                    .context("missing fitted Fisher duty")?;
+                let signed = guard::fisher_deployed(
+                    prepared,
+                    stage,
+                    obligation,
+                    manifest,
+                    &report,
+                    archive,
+                    leaf.coalesce_group_id,
+                    &native_mlp,
+                )?;
+                measurements.insert(stage.key.clone(), signed);
+            }
+        }
         for (id, source) in groups {
             fresh.push(measure_group(
                 prepared,
