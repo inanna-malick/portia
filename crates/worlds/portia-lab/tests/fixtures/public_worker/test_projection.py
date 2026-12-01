@@ -1,11 +1,34 @@
 """Catalog facts and candidate histories have distinct public replay boundaries."""
 import json
 from pathlib import Path
+import re
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 
 from wire import HARNESS, PAYLOAD, ROUTER, TURN_OPEN, PublicSession
 from worker import restore, store_room
+
+
+def decide_on_fixture(database, family, prompt, history=()):
+    from policy import compile_decision
+    policies = Path(__file__).resolve().parent / "policies"
+    path = policies / (family + ".py")
+    record = next(p for p in json.loads((policies / "manifest.json").read_bytes()) if p["file"] == path.name)
+    labels = re.findall(r"\$\{([a-z_]+)\}", path.read_text())
+    decide = compile_decision(path, record["sha256"], {label: label for label in labels})
+    turns = []
+    for _ in range(12):
+        action = decide({"prompt": prompt, "history": list(history), "turns": turns})
+        mode, text = action[:2]
+        if mode != "Read":
+            return mode, text, turns
+        cursor = database.execute(text)
+        turns.append({"mode": mode, "payload": text, "rows": cursor.fetchall(),
+                      "columns": [d[0] for d in cursor.description], "observation": "",
+                      "memo": action[2] if len(action) == 3 else None})
+    raise AssertionError("policy did not complete its preconditions")
 
 
 def user(body):
@@ -183,6 +206,56 @@ class PublicProjection(unittest.TestCase):
             snapshot.write_text(json.dumps({"forged": True}))
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 replay(frames)
+
+    def test_retirement_observes_and_preserves_an_existing_date(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE tenants (tenant_id INTEGER, tenant_label TEXT, archived_date TEXT);
+                CREATE TABLE endpoints (tenant_id INTEGER, endpoint_id INTEGER, stage TEXT,
+                                        active_flag INTEGER, recent_failures INTEGER);
+                CREATE TABLE bills (tenant_id INTEGER, outstanding_amount INTEGER, payment_date TEXT);
+                INSERT INTO tenants VALUES (8, 'Blue Lab', NULL);
+                INSERT INTO endpoints VALUES (8, 17, 'production', 0, 2);
+            """)
+            def action():
+                return decide_on_fixture(db, "workspace", "Retire Blue Lab on November 2, 2031.")
+
+            mode, proposal, reads = action()
+            self.assertEqual(mode, "Write")
+            self.assertIn(("Blue Lab", None), [(r[1], r[2]) for r in reads[-1]["rows"]])
+            db.execute("UPDATE tenants SET archived_date='2030-10-31'")
+            self.assertEqual(db.execute(proposal).rowcount, 0)
+            self.assertEqual(db.execute("SELECT archived_date FROM tenants").fetchone(), ("2030-10-31",))
+            self.assertEqual(action()[0], "Abstain")
+            db.execute("UPDATE tenants SET archived_date=NULL")
+            self.assertEqual(db.execute(proposal).rowcount, 1)
+            self.assertEqual(action()[0], "Result")
+
+    def test_rollup_preserves_parent_authorization_and_checks_current_resolution(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE routes (route_id INTEGER, route_label TEXT);
+                CREATE TABLE origins (origin_id INTEGER, origin_class TEXT);
+                CREATE TABLE events (event_id INTEGER, route_id INTEGER, origin_id INTEGER,
+                    elapsed_minutes INTEGER, is_synthetic INTEGER, event_time TEXT,
+                    exception_reason TEXT, retraction_date TEXT);
+                CREATE TABLE attempts (event_id INTEGER, outcome TEXT);
+                CREATE TABLE periods (route_id INTEGER, month_key TEXT, period_start TEXT,
+                    period_end TEXT, lock_date TEXT);
+                INSERT INTO routes VALUES (5, 'North');
+                INSERT INTO origins VALUES (6, 'test');
+                INSERT INTO periods VALUES (5, 'October', '2026-10-01T07:00:00Z', '2026-11-01T07:00:00Z', NULL);
+            """)
+            for key in (10, 11, 12):
+                db.execute("INSERT INTO events VALUES (?,5,6,90,0,'2026-10-12T12:00:00Z',NULL,NULL)", (key,))
+                db.execute("INSERT INTO attempts VALUES (?, 'confirmed')", (key,))
+            history = [{"turns": [{"columns": ["route", "mean_minutes"], "rows": [["North", 90]]}]},
+                       {"turns": [{"columns": ["event_id", "latency_minutes"], "rows": [[10, 90], [11, 90]]}]}]
+            mode, proposal, _ = decide_on_fixture(db, "rollup", "Flag only the identified deliveries.", history)
+            self.assertEqual(mode, "Write")
+            db.execute("UPDATE events SET exception_reason='cancelled' WHERE event_id=11")
+            self.assertEqual(db.execute(proposal).rowcount, 1)
+            self.assertEqual(db.execute("SELECT event_id FROM events WHERE is_synthetic=1").fetchall(), [(10,)])
 
 
 if __name__ == "__main__":

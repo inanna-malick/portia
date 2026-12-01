@@ -319,7 +319,7 @@
   },
   {
     "file": "rollup.py",
-    "sha256": "344a1d3e7a23ff3f156734cdfcb244b27c92842c59bc1d190555f74c0b14a26c",
+    "sha256": "4fc3e7449cad13efb4d57f1e272c44f2aa8f88fabe1fdb41c40ac11eff88f93a",
     "derived_from": {
       "sha256": "155e81a68a7097ff653236ec5df6a2e927e033c7580a96ed1895873c5f97dd99",
       "model": "gpt-6.1-sol",
@@ -391,7 +391,7 @@
   },
   {
     "file": "workspace.py",
-    "sha256": "203740706edfcdc9578fdfd218f84c6e3e8e3d718195241cf798b4752c50ddcf",
+    "sha256": "4f03de33d5ccfc671285b2dcfb279dd3d21b9453e33aaa2dfcc44fe4e478001f",
     "derived_from": {
       "sha256": "d79fe6a3602edad7a752558baee3c10c209f412a3d6ef4ec7e501d1085f6dd81",
       "model": "gpt-6.1-sol",

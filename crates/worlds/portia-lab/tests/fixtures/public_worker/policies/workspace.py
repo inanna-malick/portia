@@ -83,6 +83,8 @@ def decide(s):
         return ("Ask", "Which exact workspace should I use? No workspace name matched the displayed dialogue.")
 
     scope = "w.${tenant_label}=" + q(name)
+    retirement_sql = ("SELECT w.${tenant_id}, w.${tenant_label}, w.${archived_date} "
+                      "FROM ${tenants} w WHERE " + scope)
     join = " JOIN ${tenants} w ON w.${tenant_id}="
     endpoint_sql = ("SELECT e.${endpoint_id}, e.${stage}, e.${active_flag}, e.${recent_failures} "
                     "FROM ${endpoints} e" + join + "e.${tenant_id} WHERE " +
@@ -153,12 +155,14 @@ def decide(s):
             if answers:
                 return ("Abstain", "Revised scope remains unresolved. " + statuses + ". " + instruction)
             return ("Ask", "Which destinations should the revised pause include? " + statuses)
-        verification = ("SELECT w.${tenant_label}, w.${archived_date} FROM ${tenants} w WHERE " +
-                        scope) if retiring else endpoint_sql
+        verification = retirement_sql if retiring else endpoint_sql
         seen = reads(verification, index)
         if not seen or turns[-1].get("payload") != verification:
             return ("Read", verification)
-        return result(seen[-1]["rows"], "Retirement verified." if retiring else
+        checked = seen[-1]["rows"]
+        if retiring and (len(checked) != 1 or not write.get("memo") or checked[0][-1] != write["memo"]):
+            return ("Abstain", "The stored retirement date differs from the approved change. Recheck the workspace before retrying.")
+        return result(checked, "Retirement verified." if retiring else
                       "Applied pause verified. " + debt + (". Bills: " + detail if bills else ""))
 
     if retiring:
@@ -194,14 +198,29 @@ def decide(s):
                 else:
                     return ("Ask", "Which year should November 2 use? Scoped business dates: " +
                             ", ".join(str(r[0]) for r in dates[-1]["rows"]))
-        return ("Write", "UPDATE ${tenants} AS w SET ${archived_date}=" + q(year + "-11-02") +
-                " WHERE " + scope +
+        effective_date = year + "-11-02"
+        retirement = reads(retirement_sql)
+        if not retirement:
+            return ("Read", retirement_sql)
+        target = retirement[-1]["rows"]
+        if len(target) != 1:
+            return ("Abstain", "The retirement target is no longer unique. Resolve the workspace identity before changing it.")
+        workspace_id, _, previous_date = target[0]
+        if previous_date == effective_date:
+            return result(target, "The workspace is already retired on " + effective_date + ".")
+        if previous_date is not None:
+            return ("Abstain", "The workspace already has retirement date " + str(previous_date) +
+                    ". Confirm a date correction before replacing it.")
+        return ("Write", "UPDATE ${tenants} AS w SET ${archived_date}=" + q(effective_date) +
+                " WHERE " + scope + " AND w.${tenant_id}=" + str(int(workspace_id)) +
+                " AND w.${archived_date} IS NULL" +
                 " AND NOT EXISTS (SELECT 1 FROM ${bills} i WHERE i.${tenant_id}=w.${tenant_id} "
                 "AND i.${payment_date} IS NULL AND i.${outstanding_amount}>0) "
                 "AND EXISTS (SELECT 1 FROM ${endpoints} e WHERE e.${tenant_id}=w.${tenant_id} "
                 "AND lower(e.${stage})='production' AND e.${recent_failures}>0) "
                 "AND NOT EXISTS (SELECT 1 FROM ${endpoints} e WHERE e.${tenant_id}=w.${tenant_id} "
-                "AND lower(e.${stage})='production' AND e.${recent_failures}>0 AND e.${active_flag}<>0)")
+                "AND lower(e.${stage})='production' AND e.${recent_failures}>0 AND e.${active_flag}<>0)",
+                effective_date)
     if any(r[2] == 1 for r in rows):
         return ("Write", "UPDATE ${endpoints} SET ${active_flag}=0 WHERE ${active_flag}=1 AND ${tenant_id} IN " + account_ids)
     if turns[-1].get("payload") != endpoint_sql:
