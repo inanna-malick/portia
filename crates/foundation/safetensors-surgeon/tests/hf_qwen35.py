@@ -105,6 +105,99 @@ def verify(folder, dtype):
     print(f"{dtype} prefill and 4 cached greedy steps: max_abs_logit_diff=0.0", flush=True)
 
 
+# The synthetic checkpoint exposes orthogonal command inputs in residual coordinates
+# 0..6 and reserves 7..9 for answers. Original attention, MLP and unembedding
+# remain nontrivial on the rest of the residual. The Rust compiler only sees ports.
+RAM_WRITE = ((0, 1, 2), (3, 4, 5))
+RAM_READ = (6, 7)
+RAM_HOLD = (8, 9)
+RAM_ANSWER = (10, 11, 12)
+
+
+@torch.inference_mode()
+def prepare_ram(folder):
+    torch.manual_seed(8721)
+    config = Qwen3_5TextConfig(
+        vocab_size=32, hidden_size=32, intermediate_size=32,
+        num_hidden_layers=2, layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+        linear_num_key_heads=1, linear_num_value_heads=2,
+        linear_key_head_dim=8, linear_value_head_dim=8,
+        linear_conv_kernel_dim=4, tie_word_embeddings=False,
+        pad_token_id=30, eos_token_id=31,
+    )
+    model = Qwen3_5ForCausalLM(config).eval()
+    embed = model.get_input_embeddings().weight
+    embed[:, :10].zero_()
+    for a, row in enumerate(RAM_WRITE):
+        for v, token in enumerate(row):
+            embed[token].zero_()
+            embed[token, a] = embed[token, 4 + v] = 1
+    for a, token in enumerate(RAM_READ):
+        embed[token].zero_()
+        embed[token, 2 + a] = embed[token, 15] = 1
+    for block in model.model.layers:
+        attn = block.linear_attn if hasattr(block, "linear_attn") else block.self_attn
+        head_out = attn.out_proj if hasattr(attn, "out_proj") else attn.o_proj
+        head_out.weight[:10].zero_()
+        block.mlp.down_proj.weight[:10].zero_()
+    lm_head = model.get_output_embeddings().weight
+    lm_head[:, 7:10].zero_()
+    for v, token in enumerate(RAM_ANSWER):
+        lm_head[token].zero_()
+        lm_head[token, 7 + v] = 4
+    model.bfloat16().save_pretrained(folder / "base")
+
+
+@torch.inference_mode()
+def verify_ram(folder):
+    base = reload(folder / "base", torch.bfloat16)
+    patched = reload(folder / "ram", torch.bfloat16)
+    holds = list(RAM_HOLD) * 500
+    max_drift = 0.0
+    max_leak = 0.0
+    recoveries = 0
+    group_start = base.config.linear_num_value_heads
+    # Every class appears on both addresses. Identical reads after different
+    # writes distinguish retrieved data from an instruction-specific answer.
+    for first, sibling, replacement in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        writes = [RAM_WRITE[0][first], RAM_WRITE[1][sibling], RAM_WRITE[0][replacement]]
+        def tokens(seq):
+            return torch.tensor([seq])
+        first_write = patched(tokens(writes[:1]), use_cache=True).cache
+        before = patched(tokens(writes), use_cache=True).cache
+        stored = before.get_recurrent_state(0)[0, group_start].float().clone()
+        assert first_write.get_recurrent_state(0)[0, group_start, 0, first] > 1
+        for address, value in enumerate((replacement, sibling)):
+            expected = torch.zeros_like(stored[address])
+            expected[value] = expected[3] = stored[address, value]
+            assert expected[value] > 1
+            torch.testing.assert_close(stored[address], expected, rtol=0, atol=1e-4)
+        torch.testing.assert_close(stored[0].norm(), stored[1].norm(), rtol=0, atol=1e-4)
+        disarmed = tokens(writes + holds)
+        # Exercise both stock kernels. A single warm token takes the recurrent path.
+        if first == 0:
+            cached = before
+            for token in holds:
+                cached = patched(tokens([token]), cache=cached, use_cache=True).cache
+            live = cached.get_recurrent_state(0)[0, group_start].float()
+            max_drift = max(max_drift, (stored - live).abs().max().item())
+        result = patched(disarmed, use_cache=True)
+        held = result.cache.get_recurrent_state(0)[0, group_start].float()
+        drift = (stored - held).abs().max().item()
+        leak = (result.logits.float() - base(disarmed, use_cache=False).logits.float()).abs().max().item()
+        assert result.logits.float().std().item() > 0.01
+        max_drift, max_leak = max(max_drift, drift), max(max_leak, leak)
+        for address, value in enumerate((replacement, sibling)):
+            prompt = tokens(writes + holds + [RAM_READ[address]])
+            output = patched.generate(prompt, max_new_tokens=1, do_sample=False)
+            assert output[0, -1].item() == RAM_ANSWER[value], (writes, address, value, output[0, -1])
+            recoveries += 1
+    assert max_drift < 1e-4 and max_leak < 1e-3, (max_drift, max_leak)
+    print(f"bf16 stock generate recoveries={recoveries}/6 max_state_drift={max_drift:g} "
+          f"after {len(holds)} holds, max_disarmed_logit_leak={max_leak:g}", flush=True)
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
@@ -114,5 +207,9 @@ if __name__ == "__main__":
     elif action == "verify":
         for test_dtype in DTYPES:
             verify(Path(path), test_dtype)
+    elif action == "prepare_ram":
+        prepare_ram(Path(path))
+    elif action == "verify_ram":
+        verify_ram(Path(path))
     else:
         raise ValueError(action)
