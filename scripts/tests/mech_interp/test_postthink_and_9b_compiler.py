@@ -269,6 +269,7 @@ def _build_postthink_9b_capture_bundle(
             "top_vocab_nullspace_k": 8,
         },
         "orient_router": {
+            "exit_speaker_boost_rules": ["R4_result_readonly_answer", "R10_result_after_verify", "R5_abstain_zero_rows"],
             "protected_contrast_pairs": [["R4_result_readonly_answer", "R10_result_after_verify"]],
             "mode_readout_mixes": {},
             "mode_prior_betas": {"Probe": 1.02, "Write": 1.06, "Result": 1.52, "Abstain": 1.54},
@@ -631,7 +632,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(machine1.Machine1ReplayError, r"observation-to-assistant"):
             wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink_boundary")
 
-    def test_exit_speaker_policy_reaches_orient_solver_from_legacy_and_custom_plans(self):
+    def test_exit_speaker_policy_reaches_orient_solver_from_stamped_and_custom_plans(self):
         from mech_interp import fisher_compiler as fisher
 
         for source, boosts in (("embedded_v1", None), ("embedded_v2", [0, 1]),

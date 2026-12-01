@@ -106,6 +106,27 @@ def _synthetic_capture_bundle(
 
 
 class TestRustCircuitPlanSeam(unittest.TestCase):
+    def test_recorded_router_policy_is_upgraded_by_rust_without_mutating_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "capture.json"
+            bundle = _synthetic_capture_bundle(32, "Qwen/Qwen3.5-0.8B-Base", 3584)
+            path.write_text(json.dumps(bundle))
+            original = resolve_lowered_circuit_plan(path, bundle)
+            policy = original["orient_router"].pop("exit_speaker_boost_rules")
+            wrapped = {"schema_version": "portia-circuit-plan-v2",
+                       "placement": {"placement_kind": "dynamic_runtime_span"},
+                       "domain_spec": {"domain": "sql", "legacy_sql_plan": original}}
+            bundle["lowered_circuit_plan"] = wrapped
+            path.write_text(json.dumps(bundle))
+            explicit = root / "explicit.json"
+            explicit.write_text(json.dumps(wrapped))
+            for source in (None, explicit):
+                updated = resolve_lowered_circuit_plan(path, bundle, source)
+                self.assertEqual(updated["domain_spec"]["legacy_sql_plan"]["orient_router"]["exit_speaker_boost_rules"],
+                                 policy)
+                self.assertNotIn("exit_speaker_boost_rules", original["orient_router"])
+
     def test_router_decision_starts_episode_without_splitting_preceding_world(self):
         meta = {"obligations": [{"obligation_id": "R1_probe_catalog_initial",
                                  "positive_prompt_indices": [14, 27]}]}
@@ -260,8 +281,8 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         user = {"requested_bank": "Base", "resolved_bank": "Base", "token_ids": [1, 2], "pen": "HarnessPen"}
         spans = [
             ("TurnOpenPrefill", "HarnessPen", "OrientTrunk", [3, 4], "[MODE:"),
-            ("PostModePrefill", "HarnessPen", {"ModePlan": "Probe"}, [5], "Plan:"),
-            ("PayloadBody", "PayloadPen", {"ModePayload": "Probe"}, [6], "SHOW TABLES;</"),
+            ("PostModePrefill", "HarnessPen", "ModePlan:Probe", [5], "Plan:"),
+            ("PayloadBody", "PayloadPen", "ModePayload:Probe", [6], "SHOW TABLES;</"),
             ("PayloadBody", "PayloadPen", "Base", [7], "sql>"),
             ("TurnComplete", "HarnessPen", "Base", [8], "end"),
         ]

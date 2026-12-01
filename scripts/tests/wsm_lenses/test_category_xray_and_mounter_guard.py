@@ -198,6 +198,7 @@ def _sql_v1_plan(
         "width_scale": 1.0,
         "ribbon_bridge": {"wires": wires, "top_vocab_nullspace_k": 2},
         "orient_router": {
+            "exit_speaker_boost_rules": ["R4_result_readonly_answer"],
             "base_orient_beta": 3.0,
             "anti_echo_nullspace": False,
             "centroid_ray_up": True,
