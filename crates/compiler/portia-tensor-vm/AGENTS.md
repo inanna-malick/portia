@@ -15,6 +15,12 @@ The in-weight backend lowers native head payloads through safetensors-surgeon. T
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
 - `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle in `tests/stock_qwen35.rs` measures recurrent state drift and disarmed logits after 1,000 hold tokens.
+- `src/in_weight/ifeval/` minimizes the reachable turn and prompt-latch transitions for
+  the comma and ASCII-case fragment and lowers them to delayed native DeltaNet states, SwiGLU
+  transitions and vocabulary penalties on a physically verified FP32 lexical bus. The receipt
+  bounds the sequence length by the number of linear-attention layers. Unsupported prompt-rule
+  transitions, incompatible residual ports and larger declared contexts fail during export.
+  `tests/stock_ifeval.rs` compares raw-prompt reference masks with stock Hugging Face generation.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
 - `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
   decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`

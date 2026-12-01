@@ -1,6 +1,7 @@
 //! Physical lowering into the native Qwen3.5 recurrent state. The residual ports carry
 //! one-hot categorical signals. An inactive address or value has all coordinates zero.
 pub mod decimal;
+pub mod ifeval;
 pub mod ports;
 use crate::TensorVmError;
 use safetensors_surgeon::{
