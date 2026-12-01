@@ -1,5 +1,6 @@
 //! Replay the exact lowering and independently execute the emitted coefficients in BF16.
 mod native;
+mod shutters;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
 use crate::wire::fitting::CompilationReceipt;
@@ -127,7 +128,7 @@ impl PreparedFit {
         }
         let mut protected = vec![self.source_path.clone(), self.request.capture.path.clone()];
         protected.extend(other.iter().map(|p| p.to_path_buf()));
-        for file in [&self.request.supplemental, &self.request.operands]
+        for file in [&self.request.supplemental, &self.request.operands, &self.request.recurrent_shutter_request]
             .into_iter()
             .flatten()
         {
@@ -398,24 +399,7 @@ pub fn publish_fit(
         stages: prepared.outcomes,
     });
     match (prepared.routing, installed) {
-        (Some(routing), Some(dir)) => {
-            let key = portia_arch::model_identity::compute_snapshot_compatibility_key(
-                dir,
-                Some(identity.canonical_model_family()),
-                identity.compute_dtype(),
-                identity.git_tree_digest().map(str::to_owned),
-            )?;
-            ensure!(
-                &key == identity,
-                "installed checkpoint differs from physical fit inputs"
-            );
-            let installed = portia_arch::wire::deployment::InstalledSubstrate::read(dir)?;
-            ensure!(
-                prepared.installed_substrate_sha256.as_ref() == Some(&installed.sha256),
-                "missing or mismatched installed substrate digest in capture"
-            );
-            manifest.bind_dynamic_bank_release(&routing, installed)?;
-        }
+        (Some(routing), Some(dir)) => request.bind_dynamic_release(&mut manifest, &routing, dir, output)?,
         (Some(_), None) => bail!("dynamic bank release requires the installed checkpoint"),
         (None, _) => ensure!(
             manifest.banks.is_empty(),

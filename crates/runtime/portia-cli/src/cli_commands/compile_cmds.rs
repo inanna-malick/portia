@@ -99,6 +99,8 @@ pub struct CartridgeFingerprintSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank_release_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
 }
 
@@ -527,6 +529,7 @@ fn fingerprint_with_evidence(
                 manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
                 placement_custody,
                 bank_release_sha256: None,
+                recurrent_shutter_sha256: None,
                 checkpoint_compatibility: provenance.compatibility_key.as_deref().cloned(),
                 provenance,
                 base_intermediate_size: 0,
@@ -550,6 +553,7 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Layer,
                     placement_custody,
+                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
                     bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
@@ -578,6 +582,7 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Site,
                     placement_custody,
+                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
                     bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,

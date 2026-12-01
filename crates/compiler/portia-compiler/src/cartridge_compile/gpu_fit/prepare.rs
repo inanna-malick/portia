@@ -602,6 +602,12 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
         schema_version: "portia-circuit-fit-request-v1".into(),
         compilation_mode: mode,
         plan_sha256,
+        recurrent_shutter_request: source.evidence.recurrent_shutter_request.as_ref().map(|file| -> Result<TensorFile> {
+            ensure!(plan.bank_routing.is_some(), "recurrent shutter requests require a dynamic bank policy");
+            let path=source.input.parent().unwrap_or(Path::new(".")).join(&file.path).canonicalize()?;
+            ensure!(digest(&std::fs::read(&path)?)==file.sha256, "recurrent shutter request SHA mismatch");
+            Ok(TensorFile {path, sha256:file.sha256.clone()})
+        }).transpose()?,
         installed_substrate_sha256: source.evidence.installed_substrate_sha256.clone(),
         source_sha256: digest(&std::fs::read(source.input)?),
         checkpoint: FitCheckpoint {

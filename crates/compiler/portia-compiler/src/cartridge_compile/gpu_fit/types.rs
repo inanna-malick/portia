@@ -182,6 +182,9 @@ pub struct FitEvidence {
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Independent token histories and phase interventions for the installed recurrent register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_request: Option<TensorFile>,
     /// Native token IDs, offsets, frames and other typed numerical operands bound by the capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operands: Option<TensorFile>,
@@ -222,6 +225,9 @@ pub struct FitRequest {
     pub source_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_substrate_sha256: Option<String>,
+    /// Independent token histories and phase interventions for the installed recurrent register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_request: Option<TensorFile>,
     pub checkpoint: FitCheckpoint,
     pub capture: CaptureFile,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .. import engine as _pkg
 
-from worker_common.checkpoint.verified_banks import inspect_bank_release
+from worker_common.checkpoint.verified_banks import inspect_bank_release, require_recurrent_release
 
 from collections import OrderedDict
 from collections.abc import Callable
@@ -202,6 +202,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
 
         gate_cap = float(getattr(self.text_config, "mlp_gate_softcap", 4.0))
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
+        require_recurrent_release(cartridge_bundle, provenance.get("resolved_model_path"), getattr(getattr(self, "model", None), "config", None))
         if cartridge_bundle is not None:
             self.sidecar_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
                 cartridge_bundle,
@@ -532,6 +533,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
 
         key = str(raw_overlay).strip()
         if key.lower() in ("stock", "unpatched_stock", "w0"):
+            require_recurrent_release(None, self.runtime_provenance.get("resolved_model_path"), getattr(getattr(self, "model", None), "config", None))
             key = "stock"
             bank = self._stock_sidecar_bank
         elif key.lower() in ("", "default", "mounted"):
@@ -594,6 +596,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
 
         if cartridge_blob_sha256 is None:
+            require_recurrent_release(None,self.runtime_provenance.get("resolved_model_path"),getattr(getattr(self, "model", None), "config", None))
             new_bank = _pkg.VisitStepSidecarBank(
                 topology=self.topology,
                 gate_cap=gate_cap,

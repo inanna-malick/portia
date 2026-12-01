@@ -80,6 +80,11 @@ impl MountedCartridgeState {
                 return Err(mismatch("worker reported a different dynamic bank release").into());
             }
         }
+        let resident_pin = provenance.measured_hello.as_ref().and_then(|h|h.resident_pin_sha256.as_ref());
+        let expected_pin = provenance.bank_release.as_ref().and_then(|r|r.installed_substrate.recurrent_host.as_ref()).map(|h|&h.pin_executable_sha256);
+        if resident_pin != expected_pin {
+            return Err(mismatch("resident recurrent pins require their verified shutter release").into());
+        }
         if let Some(release) = &provenance.bank_release {
             if release.mode == portia_arch::wire::fitting::CompilationMode::WindTunnelRapid
                 && std::env::var_os("PORTIA_ALLOW_WIND_TUNNEL").as_deref()
