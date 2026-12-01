@@ -244,7 +244,7 @@ impl<'de> Deserialize<'de> for PlanInput {
             #[serde(deserialize_with = "present")]
             domain_spec: Option<CircuitDomainSpec>,
             #[serde(deserialize_with = "present")]
-            circuit: Option<Option<Circuit>>,
+            circuit: Option<Option<crate::ir::handles::circuit_serde::RawCircuit<crate::ir::StagePlacement>>>,
             #[serde(deserialize_with = "present")]
             capture_stages: Option<Vec<CaptureStageSpec>>,
             #[serde(deserialize_with = "present")]
@@ -252,7 +252,7 @@ impl<'de> Deserialize<'de> for PlanInput {
         }
 
         // A circuit and its capture-stage references share the same wire symbols.
-        let fields = crate::ir::WireSymbolTable::new().with_scope(|| Fields::deserialize(deserializer))?;
+        let fields = Fields::deserialize(deserializer)?;
         if let Some(lowered_circuit_plan_v2) = fields.lowered_circuit_plan_v2 {
             for (key, present) in [
                 ("schema_version", fields.schema_version.is_some()),
@@ -271,6 +271,9 @@ impl<'de> Deserialize<'de> for PlanInput {
             }
             Ok(Self::Nested { lowered_circuit_plan_v2 })
         } else {
+            let mut circuit = fields.circuit.flatten().map(Into::into);
+            let mut capture_stages = fields.capture_stages.unwrap_or_default();
+            crate::ir::IrDocument::new().decode_parts(circuit.as_mut(), &mut capture_stages).map_err(D::Error::custom)?;
             Ok(Self::Inline(LoweredCircuitPlan {
                 fitting: fields.fitting.flatten(),
                 bank_routing: fields.bank_routing.flatten(),
@@ -278,8 +281,8 @@ impl<'de> Deserialize<'de> for PlanInput {
                 placement: fields.placement.ok_or_else(|| D::Error::missing_field("placement"))?,
                 topology: fields.topology.flatten(),
                 domain_spec: fields.domain_spec.ok_or_else(|| D::Error::missing_field("domain_spec"))?,
-                circuit: fields.circuit.flatten(),
-                capture_stages: fields.capture_stages.unwrap_or_default(),
+                circuit,
+                capture_stages,
                 sidecar_bindings: fields.sidecar_bindings.unwrap_or_default(),
             }))
         }

@@ -509,6 +509,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                 }
             }
         }
+        super::PinIntentSpec::slots_by_id(&self.pin_intents)?;
         for spec in &self.pin_intents {
             if inferred_d.is_none(){inferred_d=spec.physical_width();}
             spec.validate(inferred_d.unwrap_or_default())?;

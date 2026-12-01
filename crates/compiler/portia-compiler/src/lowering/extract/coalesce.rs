@@ -22,7 +22,7 @@ use crate::solvers::swiglu::ternary::compile_coupled_ternary_pair;
 use crate::wire::WireSlotEntryJson;
 use portia_core::LayerIndex;
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 const LIE_EXACT_CANCELLATION_TOL: f64 = 1e-12;
 
@@ -146,7 +146,7 @@ pub(crate) fn compile_coalesced_group(
     all_wires: &[AllocatedWireLeaf],
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
-    bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+    bus_codebooks: &BTreeMap<EpistemicBusId, PrebuiltBusCodebook>,
     build_concolic_lenses: bool,
 ) -> Result<CompiledGroupArtifact, V2CompilerError> {
     let host_layer = LayerIndex::new(group.host_mlp_layer);

@@ -1,3 +1,4 @@
+use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{
     model_identity::EffectiveTokenizer,
@@ -71,7 +72,7 @@ pub(super) fn lower(
     checkpoint: &Path,
     specs: &[PinIntentSpec],
     plan: CheckpointPatchPlan,
-) -> Result<CheckpointPatchPlan> {
+) -> Result<(CheckpointPatchPlan, Vec<ClipboardSlotPlacement>)> {
     let g = Qwen35GeometryWitness::read(checkpoint)?;
     let tokenizer = EffectiveTokenizer::read(checkpoint)?;
     let mut commands = Vec::new();
@@ -94,18 +95,18 @@ pub(super) fn lower(
                 );
             }
         }
-        for slot in &spec.slots {
-            commands.push(LexicalCommands {
-                latch: lexical(&slot.latch)?.values().copied().collect(),
-                clear: lexical(&spec.span_close)?
-                    .values()
-                    .chain(lexical(&slot.discharge)?.values())
-                    .copied()
-                    .collect(),
-                read: lexical(&slot.read)?.values().copied().collect(),
-            });
-            slots.push(slot);
-        }
+    }
+    for (_, (spec, slot)) in PinIntentSpec::slots_by_id(specs)? {
+        commands.push(LexicalCommands {
+            latch: lexical(&slot.latch)?.values().copied().collect(),
+            clear: lexical(&spec.span_close)?
+                .values()
+                .chain(lexical(&slot.discharge)?.values())
+                .copied()
+                .collect(),
+            read: lexical(&slot.read)?.values().copied().collect(),
+        });
+        slots.push(slot);
     }
     let receiver = LexicalReceiver::open(checkpoint, &g, tokenizer.effective_vocab_size())?;
     let controls = receiver.cards(&commands)?;
@@ -123,16 +124,31 @@ pub(super) fn lower(
     );
     let gains: Vec<_> = gains.into_iter().map(|v| v as f32).collect();
     let mut weights = RamHeadWeights::new(&g, slots.len())?;
+    let mut placements = Vec::new();
+    let values_per_key = g.linear_num_value_heads() / g.linear_num_key_heads();
     for (head, (slot, card)) in slots.iter().zip(&controls).enumerate() {
         let PinReadout::PhysicalVector { direction } = &slot.readout else {
             anyhow::bail!("captured readout locus has no fitted physical direction");
         };
         weights.pin_intent(head, card, direction, &gains)?;
+        let key_head = g
+            .linear_num_key_heads()
+            .checked_add(head)
+            .context("clipboard key head overflow")?;
+        placements.push(ClipboardSlotPlacement {
+            id: slot.id,
+            layer: portia_core::LayerIndex::new(0),
+            key_head,
+            value_head: key_head
+                .checked_mul(values_per_key)
+                .context("clipboard value head overflow")?,
+            address: 0,
+        });
     }
     let mut hybrid =
         Qwen35HybridWidenPlan::zero_widen_identity(slots.len(), 0, 0, plan.output_strategy);
     hybrid
         .attention_payloads
         .insert(0, Qwen35AttentionPayload::Delta(weights.into_payload()?));
-    Ok(hybrid.append_attention_to(checkpoint, plan)?)
+    Ok((hybrid.append_attention_to(checkpoint, plan)?, placements))
 }
