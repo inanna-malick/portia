@@ -15,6 +15,7 @@ license-file = "LICENSE"
 authors = ["Inanna Malick"]
 
 [workspace.dependencies]
+bytemuck = "1.25"
 lark-bpe-proptest = { path = "crates/foundation/lark-bpe-proptest" }
 portia-core = { path = "crates/foundation/portia-core" }
 portia-sql-types = { path = "crates/foundation/portia-sql-types" }
