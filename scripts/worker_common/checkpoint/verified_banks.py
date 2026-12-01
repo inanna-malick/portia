@@ -19,6 +19,7 @@ class VerifiedBankRelease:
     steered: frozenset[str]
     passthrough: frozenset[str]
     replay_sha256: str
+    recurrent_shutter_sha256: str | None
 
     def resolve(self, requested, available):
         if requested in self.passthrough:
@@ -112,11 +113,13 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
             or fingerprint["provenance"].get("cartridge_sha256") != manifest_sha):
         raise ValueError("Rust fingerprint differs from opened bank release")
     steered = frozenset(release["steered_banks"])
+    shutter_sha = fingerprint.get("recurrent_shutter_sha256")
     if host is not None:
-        measured = fingerprint.get("recurrent_shutter_sha256")
         pinned = os.environ.get("PORTIA_RECURRENT_SHUTTER_SHA256")
-        if not isinstance(measured, str) or len(measured) != 64 or (pinned and pinned != measured):
+        if not isinstance(shutter_sha, str) or len(shutter_sha) != 64 or (pinned and pinned != shutter_sha):
             raise ValueError("Released recurrent shutter differs from verified publication")
+    elif shutter_sha is not None:
+        raise ValueError("Fingerprint reported a shutter for an unmarked substrate")
     if proof_sha is not None:
         proof = fingerprint.get("placement_custody") or {}
         mount = proof.get("mount") or {}
@@ -124,4 +127,4 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
                 or proof.get("confirmation_sha256") != proof_sha or mount.get("kind") != "dynamic_banks"
                 or mount.get("replay_sha256") != replay or set(mount.get("banks", [])) != steered):
             raise ValueError("Physical confirmation differs from requested banks, substrate or candidate")
-    return VerifiedBankRelease(raw, steered, frozenset(release["declared_base_passthrough_banks"]), replay)
+    return VerifiedBankRelease(raw, steered, frozenset(release["declared_base_passthrough_banks"]), replay, shutter_sha)

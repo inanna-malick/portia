@@ -1,4 +1,5 @@
 //! Installed checkpoint custody and live worker routing, using a one-element BF16 fixture.
+use portia_compiler::ir::handles::ir_id::ClipboardSlotId;
 use portia_compiler::wire::deployment::{
     recurrent::{
         RecurrentHost, RecurrentHostSlot, ShutterDriver, ShutterMetric, ShutterPhaseProof,
@@ -63,12 +64,13 @@ fn seal(dir: &Path, weight: f32) -> WireCartridgeManifestJson {
         mode: CompilationMode::ReleaseSealed,
         plan_sha256: sha.clone(),
         capture_sha256: sha.clone(),
-        numerical: Some(portia_arch::wire::fitting::NumericalFitTransaction {
+        numerical: Some(portia_compiler::wire::fitting::NumericalFitTransaction {
             request_sha256: sha.clone(),
             response_sha256: sha.clone(),
             coefficients_sha256: sha,
         }),
         interference: None,
+        measurements: BTreeMap::new(),
         executable_sha256: manifest.physical_executable_sha256().unwrap(),
         required_packs: BTreeSet::from(["test".into()]),
         packs: BTreeMap::from([("test".into(), worlds.clone())]),
@@ -149,7 +151,7 @@ fn mock_mount(recurrent: bool) {
         config["portia_recurrent_host"] = serde_json::to_value(RecurrentHost {
             pin_executable_sha256: "d".repeat(64),
             slots: vec![RecurrentHostSlot {
-                slot: portia_arch::ir_id::ClipboardSlotId::new_local(),
+                slot: ClipboardSlotId::new_local(),
                 layer: LayerIndex::new(1),
                 key_head: 1,
                 value_head: 1,
@@ -209,6 +211,7 @@ def load(path):
     host=json.loads((model/'config.json').read_bytes()).get('portia_recurrent_host')
     if host:
         hello['resident_pin_sha256']=host['pin_executable_sha256']
+        hello['recurrent_shutter_sha256']=release.recurrent_shutter_sha256
         assert release.manifest['bank_release']['recurrent_shutters']['pin_executable_sha256'] == host['pin_executable_sha256']
     engine.runtime_provenance = dict(requested_model=raw['model_id'],resolved_model_family=raw['model_id'],
         cartridge_mounted=True,actual_model_loaded=True,cartridge_sha256=digest(data),bank_release=raw['bank_release'],measured_hello=hello)
@@ -220,9 +223,12 @@ for line in sys.stdin:
     req=json.loads(line)
     if req['op']=='reload_cartridge':
         release=load(Path(req['cartridge_path']))
+        assert req.get('expected_recurrent_shutter_sha256') == release.recurrent_shutter_sha256
+        stale = (model/'stale').exists()
         reply=dict(status='reloaded_cartridge',worker_pid=os.getpid(),cartridge_mounted=True,
+            recurrent_shutter_sha256='f'*64 if stale and release.recurrent_shutter_sha256 else release.recurrent_shutter_sha256,
             cartridge_sha256=engine.runtime_provenance['cartridge_sha256'],available_banks=sorted(release.steered),
-            mounted_banks_sha256='c'*64 if (model/'stale').exists() else release.replay_sha256)
+            mounted_banks_sha256='c'*64 if stale and not release.recurrent_shutter_sha256 else release.replay_sha256)
     else: reply=handle_worker_request(engine,req)
     print(json.dumps(reply),flush=True)
 "#;

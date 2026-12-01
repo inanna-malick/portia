@@ -1434,6 +1434,7 @@ class MeasuredWorkerHelloModel(StrictBase):
     vocab_size: StrictInt
     mounted_banks_sha256: StrictStr | None = None
     resident_pin_sha256: StrictStr | None = None
+    recurrent_shutter_sha256: StrictStr | None = None
     eos_token_ids: list[StrictInt] = Field(default_factory=list)
     capabilities: list[StrictStr] = Field(default_factory=list)
 
@@ -1455,6 +1456,8 @@ class MeasuredWorkerHelloModel(StrictBase):
             "head_dim": int(self.head_dim),
             "vocab_size": int(self.vocab_size),
         }
+        if self.recurrent_shutter_sha256 is not None:
+            out["recurrent_shutter_sha256"] = blob_store.validate_sha256_hex(self.recurrent_shutter_sha256)
         if self.resident_pin_sha256 is not None:
             out["resident_pin_sha256"] = blob_store.validate_sha256_hex(self.resident_pin_sha256)
         if self.mounted_banks_sha256 is not None:
@@ -3389,6 +3392,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
             num_key_value_heads: 8,
             head_dim: 128,
             vocab_size: 151_936,
+            recurrent_shutter_sha256: resident_pin_sha256.as_ref().map(|_| "e".repeat(64)),
             resident_pin_sha256,
             mounted_banks_sha256: None,
             eos_token_ids: vec![151_645, 151_643],
