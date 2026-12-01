@@ -384,6 +384,36 @@ class PublicProjection(unittest.TestCase):
                 mode, _, reads = decide_on_fixture(db, "dispatch", prompt)
                 self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
 
+    def test_refund_uses_revised_rate_and_preserves_invoice_charge_totals(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE accounts (account_id INTEGER, account_label TEXT);
+                CREATE TABLE charges (charge_id INTEGER, account_id INTEGER, consumed_date TEXT,
+                                      invoice_date TEXT, consumed_blocks INTEGER, charged_cents INTEGER);
+                CREATE TABLE postings (posting_id INTEGER, charge_id INTEGER, posting_exception TEXT);
+                CREATE TABLE tariffs (tariff_id INTEGER, tariff_name TEXT);
+                CREATE TABLE memberships (account_id INTEGER, tariff_id INTEGER, member_from TEXT, member_until TEXT);
+                CREATE TABLE prices (tariff_id INTEGER, valid_date TEXT, record_date TEXT, unit_cost INTEGER);
+                INSERT INTO accounts VALUES (1, 'Blue Lab');
+                INSERT INTO tariffs VALUES (2, 'Metered');
+                INSERT INTO memberships VALUES (1, 2, '2026-01-01', NULL);
+                INSERT INTO charges VALUES (9,1,'2026-10-31','2026-10-31',2,80);
+                INSERT INTO postings VALUES (19,9,NULL);
+                INSERT INTO prices VALUES (2,'2026-10-01','2026-10-30',40),
+                    (2,'2026-10-01','2026-11-02',30), (2,'2026-10-01','2026-11-03',10);
+            """)
+            for wording in ("Show the amount due back", "Report the refund", "Calculate the account credit"):
+                prompt = wording + " for Blue Lab on Saturday October 31, 2026 with prices recorded by Monday."
+                mode, _, reads = decide_on_fixture(db, "billing", prompt)
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(20,)]))
+            prompt = "Give actual invoiced charges and blocks for Blue Lab on Saturday October 31, 2026."
+            mode, _, reads = decide_on_fixture(db, "billing", prompt)
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(2, 80)]))
+            db.execute("UPDATE charges SET charged_cents=60")
+            mode, _, reads = decide_on_fixture(
+                db, "billing", "Give the refund for Blue Lab on October 31, 2026 with rates known by Monday.")
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(0,)]))
+
     def test_price_correction_dates_are_identified_from_the_observed_rate(self):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("""
