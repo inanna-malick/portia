@@ -15,3 +15,5 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 - `src/report.rs`: atomic JSON report writer shared by WSM and Exo lab.
 
 Keep model identity out of task content. Share `portia-core` coordinate maps and provenance wire types rather than introducing a second JSON contract.
+
+- `src/wire/placement.rs` owns checkpoint-bounded visit bands, separate readability and causal measurements, and independently validated placement receipts.

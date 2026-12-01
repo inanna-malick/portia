@@ -110,6 +110,10 @@ impl EpistemicBus {
         &self.symbolic_copy_heads
     }
 
+    pub(crate) fn with_upstream(&self, host: LayerIndex) -> Result<Self, V2CompilerError> {
+        Ok(Self { window: GqaWindow::new(host, self.window.target_gqa())?, ..self.clone() })
+    }
+
     /// Emit a positive (`+tag`) `W_K` stamp leaf on `axis` driven by `trigger` (`Locus` or `Axis`).
     #[must_use]
     pub fn stamp(

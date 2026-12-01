@@ -191,6 +191,7 @@ where
         model_id: Some(cfg.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots: 2,
         banks,

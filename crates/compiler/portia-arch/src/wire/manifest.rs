@@ -72,6 +72,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_record: Option<ArtifactProvenanceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_profile: Option<super::placement::PlacementProfileReceipt>,
     pub base_intermediate_size: usize,
     pub widened_slots: usize,
     #[serde(default, with = "crate::wire::layer::banks_keyed_by_coord")]
@@ -99,6 +101,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             model_id: None,
             checkpoint_compatibility: None,
             provenance_record: None,
+            placement_profile: None,
             base_intermediate_size: 0,
             widened_slots: 0,
             banks: BTreeMap::new(),
@@ -141,6 +144,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
             provenance_record: layer_manifest.provenance_record.clone(),
+            placement_profile: layer_manifest.placement_profile.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,
             widened_slots: layer_manifest.widened_slots,
             banks,
@@ -223,6 +227,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             model_id: self.model_id.clone(),
             checkpoint_compatibility: self.checkpoint_compatibility.clone(),
             provenance_record: self.provenance_record.clone(),
+            placement_profile: self.placement_profile.clone(),
             base_intermediate_size: self.base_intermediate_size,
             widened_slots: self.widened_slots,
             banks,
@@ -239,6 +244,13 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         require_slots: bool,
         allow_receipt_without_slots: bool,
     ) -> Result<(), V2CompilerError> {
+        if let Some(receipt) = &self.placement_profile {
+            receipt.validate().map_err(V2CompilerError::WireIntegrity)?;
+            for leaf in &receipt.leaves {
+                K::parse_canonical_wire_key(&leaf.chosen.to_wire_key())
+                    .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            }
+        }
         let noun = K::COORD_NOUN;
         let declared_family = self.model_family()?;
         let is_qwen3 = declared_family.is_some_and(is_qwen3_manifest_family)

@@ -136,7 +136,7 @@ fn validate_leaf_topology(
     model_family: &str,
 ) -> Result<(), V2CompilerError> {
     let num_layers = topo.layer_attention_kinds.len();
-    let host_layer = leaf.host_mlp_layer().get();
+    let host_layer = leaf.host_mlp_layer()?.get();
     let name = organ_tag(leaf.organ());
     if num_layers == 0 || host_layer >= num_layers {
         return Err(V2CompilerError::UnsupportedTopologyOrgan {

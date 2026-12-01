@@ -62,6 +62,7 @@ pub struct RegisterAllocationPlan {
 #[derive(Clone)]
 pub(crate) struct PendingWire {
     pub uid: usize,
+    pub host_layer: LayerIndex,
     pub wire: WireLeaf,
     pub span: Option<HostSpan>,
     pub scope_segments_rev: Vec<String>,
@@ -97,7 +98,7 @@ fn summarize_scope_desc(s: &SubtreeSummary) -> String {
             if let Some(ref name) = w.wire.leaf_name {
                 name.clone()
             } else {
-                format!("{}@L{}", w.wire.trigger(), w.wire.host_mlp_layer())
+                format!("{}@L{}", w.wire.trigger(), w.host_layer)
             }
         }
         None => "<empty>".to_string(),
@@ -134,10 +135,12 @@ pub(crate) fn allocate_neural_registers_with_kv_groups(
                     }
                 }
                 let uid = alloc_uid();
-                let layer = w.host_mlp_layer().get();
+                let host_layer = w.host_mlp_layer()?;
+                let layer = host_layer.get();
                 Ok(SubtreeSummary {
                     wires: vec![PendingWire {
                         uid,
+                        host_layer,
                         wire: *w,
                         span: None,
                         scope_segments_rev: Vec::new(),
@@ -165,7 +168,7 @@ pub(crate) fn allocate_neural_registers_with_kv_groups(
                     low_uids_by_layer: lw.uids_by_layer.clone(),
                 };
                 for w in &mut lw.wires {
-                    if let Some(hu) = h.uids_by_layer.get(&w.wire.host_mlp_layer().get()) {
+                    if let Some(hu) = h.uids_by_layer.get(&w.host_layer.get()) {
                         push_uids(&mut w.inhibited_by_uids, hu);
                     }
                 }

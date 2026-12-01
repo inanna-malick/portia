@@ -86,7 +86,7 @@ fn compose_scoped_base(w: &PendingWire) -> (String, bool) {
     match &w.wire.leaf_name {
         Some(name) => (format!("{prefix}{name}"), true),
         None => (
-            format!("{prefix}{}@L{}", w.wire.trigger(), w.wire.host_mlp_layer()),
+            format!("{prefix}{}@L{}", w.wire.trigger(), w.host_layer),
             false,
         ),
     }
@@ -150,7 +150,7 @@ pub(super) fn finalize_register_plan(
     let mut labels_and_spans = Vec::with_capacity(summary.wires.len());
 
     for w in &summary.wires {
-        let layer_idx = w.wire.host_mlp_layer();
+        let layer_idx = w.host_layer;
         let span = w.span.clone().unwrap_or_default();
         let (base, is_explicit) = compose_scoped_base(w);
         let label = if is_explicit {
@@ -203,7 +203,7 @@ pub(super) fn finalize_register_plan(
     let mut allocated_wires = Vec::with_capacity(summary.wires.len());
 
     for (idx, (w, (label, span))) in summary.wires.into_iter().zip(labels_and_spans).enumerate() {
-        let host_mlp_layer = w.wire.host_mlp_layer().get();
+        let host_mlp_layer = w.host_layer.get();
         let wire_bank_key = span.mount.wire_key().to_string();
         let inhibited_by = resolve_inhib(span.mount, &w.inhibited_by_uids);
         let inhib_key: Vec<(TriggerHandle, LayerIndex)> =
