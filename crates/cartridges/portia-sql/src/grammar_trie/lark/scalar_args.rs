@@ -68,14 +68,31 @@ fn emit_args(
                 "type_name"
             };
             let generic = if strict { "num" } else { "value" };
-            let _ = writeln!(out, "{arg}num_call: NUM_FUNC1_OPEN {inner}num \")\" | ROUND_OPEN {inner}num ( \",\" {inner}num )? \")\" | CAST_OPEN {inner}value K_AS {cast} \")\" | coalesce_open {inner}{generic} ( \",\" {inner}{generic} )+ \")\" | NULLIF_OPEN {inner}{generic} \",\" {inner}{generic} \")\"");
+            let physical_projection = projection && max_depth > 1;
+            let sqlite_binary = typing.dialect == SqlDialectKind::Sqlite;
+            let nullif = if physical_projection && sqlite_binary {
+                "( NULLIF_OPEN | sqlite_binary_open )"
+            } else {
+                "NULLIF_OPEN"
+            };
+            let _ = writeln!(out, "{arg}num_call: NUM_FUNC1_OPEN {inner}num \")\" | ROUND_OPEN {inner}num ( \",\" {inner}num )? \")\" | CAST_OPEN {inner}value K_AS {cast} \")\" | coalesce_open {inner}{generic} ( \",\" {inner}{generic} )+ \")\" | {nullif} {inner}{generic} \",\" {inner}{generic} \")\"");
             measures.push(format!("{arg}num_call"));
             let text_input = if depth == 1 { text_leaf.clone() } else { format!("{inner}text") };
-            let _ = writeln!(out, "{arg}text_leaf: {text_input}\n{arg}text_call: STR_FUNC1_OPEN {arg}text_leaf \")\" | SUBSTR_OPEN {arg}text_leaf \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {arg}text_leaf \",\" {arg}text_leaf \",\" {arg}text_leaf \")\"");
-            measures.push(format!("{arg}text_call | LENGTH_OPEN {arg}text_leaf \")\""));
+            let multi = format!("SUBSTR_OPEN {arg}text_leaf \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {arg}text_leaf \",\" {arg}text_leaf \",\" {arg}text_leaf \")\"");
+            let _ = writeln!(out, "{arg}text_leaf: {text_input}");
+            if physical_projection {
+                let _ = writeln!(out, "{arg}text_call: STR_FUNC1_OPEN {arg}text_leaf \")\" | {arg}text_multi\n{arg}text_multi: {multi}");
+                measures.push(format!("( STR_FUNC1_OPEN | LENGTH_OPEN ) {arg}text_leaf \")\" | {arg}text_multi"));
+            } else {
+                let _ = writeln!(out, "{arg}text_call: STR_FUNC1_OPEN {arg}text_leaf \")\" | {multi}");
+                measures.push(format!("{arg}text_call | LENGTH_OPEN {arg}text_leaf \")\""));
+            }
             let _ = writeln!(out, "{arg}text: {arg}text_leaf | {arg}text_call | CAST_OPEN {inner}value K_AS text_cast_type \")\" | coalesce_open {arg}text_leaf ( \",\" {arg}text_leaf )+ \")\"");
-            if typing.dialect == SqlDialectKind::Sqlite {
-                measures.push(format!("sqlite_binary_open {inner}value \",\" {inner}value \")\" | sqlite_iif_open {inner}value \",\" {inner}value \",\" {inner}value \")\""));
+            if sqlite_binary {
+                if !physical_projection {
+                    measures.push(format!("sqlite_binary_open {inner}value \",\" {inner}value \")\""));
+                }
+                measures.push(format!("sqlite_iif_open {inner}value \",\" {inner}value \",\" {inner}value \")\""));
             }
             if allow_dialect_calls {
                 let date_input = if strict { "date" } else { "value" };
@@ -99,9 +116,10 @@ fn emit_args(
         };
         let exists = typing.nested_query(&format!("{query_prefix}exists_subquery_stmt"), "exists");
         let scalar = typing.nested_query(&format!("{query_prefix}subquery_stmt"), "scalar");
-        values.push(format!(
-            "EXISTS_OPEN {exists} \")\" | \"(\" {scalar} \")\""
-        ));
+        let query_atoms = format!("EXISTS_OPEN {exists} \")\" | \"(\" {scalar} \")\"");
+        if max_depth < 2 {
+            values.push(query_atoms.clone());
+        }
         if typing.bool_col_ref_rhs.is_some() {
             values.push(format!("{scope}bool_col_ref"));
             let calls = if depth > 0 {
@@ -116,11 +134,26 @@ fn emit_args(
             let inner = format!("{scope}arg{}_", depth - 1);
             values.push(format!("CAST_OPEN {inner}value K_AS \"BOOLEAN\"i \")\" | coalesce_open {inner}value ( \",\" {inner}value )+ \")\" | NULLIF_OPEN {inner}value \",\" {inner}value \")\""));
         }
+        let leaf = if max_depth == 2 {
+            // A correlated subquery depends on the visible table set. Several source
+            // frames can have that same set with different coalesced USING columns.
+            // Let the grammar interner share these atoms, keeping typed columns local.
+            format!("( literal_value | {query_atoms} )")
+        } else {
+            "literal_value".to_owned()
+        };
+        let atoms = std::iter::once(leaf.as_str())
+            .chain(values[1..].iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if max_depth == 2 {
+            values.push(query_atoms);
+        }
         let nonliteral = values[1..].join(" | ");
         // Inline the first operand spine. Later arithmetic, comparison, AND and
         // OR tails retain their precedence without four simultaneous parser returns.
         let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
+        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: {atoms} | \"(\" {arg}value \")\" | {arg}value_case");
         if projection && (max_depth == 1 || depth == max_depth) {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
             super::select_scoping::emit_window(

@@ -140,11 +140,11 @@ impl<'a> Row<'a> {
         out
     }
 
-    fn head(&self, head: &str, trie: &mut Prefixes) {
+    fn head(&self, head: &str, phase: Phase, trie: &mut Prefixes) {
         let body = self.rules[head]
             .strip_prefix("K_SELECT SELECT_MODIFIER? ")
             .expect("SELECT Mealy head");
-        self.prefixes(Phase::Projection, vec![body.to_owned()], trie);
+        self.prefixes(phase, vec![body.to_owned()], trie);
     }
 
     /// Only the overlapping aggregate openings need a shared derivative in
@@ -160,7 +160,7 @@ impl<'a> Row<'a> {
         {
             return false;
         }
-        if matches!(phase, Phase::Projection | Phase::Operand) || phase.after(symbol).is_some() {
+        if phase.exposes_first_symbols() || phase.after(symbol).is_some() {
             return true;
         }
         if !symbol.starts_with(self.prefix) {
@@ -235,7 +235,7 @@ impl<'a> Row<'a> {
             tails.dedup();
             if let Some(next) = phase.after(&word) {
                 self.prefixes(next, tails, trie.branches.entry(word).or_default());
-            } else if matches!(phase, Phase::Projection | Phase::Operand) {
+            } else if phase.exposes_first_symbols() {
                 trie.branches.entry(word).or_default().tails.extend(tails);
             } else {
                 ordinary.extend(tails.into_iter().map(|tail| join(&word, &tail)));
@@ -334,6 +334,12 @@ fn join(a: &str, b: &str) -> String {
 // parenthesized expressions or CASE statements.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Phase {
+    // A compound arm, derived SELECT, or exposed CASE condition needs its
+    // common first symbol but can keep the remainder on its original return.
+    FirstSymbol,
+    CteProjection,
+    CteOperand,
+    CteCase,
     Projection,
     Parenthesized,
     Case,
@@ -342,8 +348,28 @@ enum Phase {
 }
 
 impl Phase {
+    fn exposes_first_symbols(self) -> bool {
+        matches!(
+            self,
+            Self::Projection
+                | Self::CteProjection
+                | Self::FirstSymbol
+                | Self::Operand
+                | Self::CteOperand
+                | Self::CteCase
+        )
+    }
+
     fn after(self, word: &str) -> Option<Self> {
+        if matches!(self, Self::CteProjection) {
+            return match word {
+                "agg_open" | "sqlite_binary_open" => Some(Self::CteOperand),
+                _ => None,
+            };
+        }
         match (self, word) {
+            (Self::CteOperand, "K_CASE") => Some(Self::CteCase),
+            (Self::CteCase, "WHEN_HEAD") => Some(Self::FirstSymbol),
             (Self::Projection | Self::Parenthesized | Self::Condition, "sqlite_binary_open") => {
                 Some(Self::Operand)
             }
@@ -416,10 +442,14 @@ impl Starts {
         with_cte: bool,
     ) -> String {
         let row = Row::new(prefix, source);
-        row.head(&format!("{prefix}core"), &mut self.core);
-        row.head(&format!("{prefix}ord"), &mut self.ordered);
+        row.head(&format!("{prefix}core"), Phase::FirstSymbol, &mut self.core);
+        row.head(
+            &format!("{prefix}ord"),
+            Phase::Projection,
+            &mut self.ordered,
+        );
         if with_cte {
-            row.head(&format!("{prefix}cte"), &mut self.cte);
+            row.head(&format!("{prefix}cte"), Phase::CteProjection, &mut self.cte);
         }
         row.definitions()
     }

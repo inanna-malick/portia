@@ -20,6 +20,7 @@ pub(super) fn fields(
     sc: &str,
     typing: &super::ScopedColumnTyping,
     wildcard: &str,
+    generic: Option<&str>,
 ) {
     for (name, rhs) in [
         ("num_col_ref", &typing.num_col_ref_rhs),
@@ -31,16 +32,8 @@ pub(super) fn fields(
             let _ = writeln!(out, "{sc}{name}: {body}");
         }
     }
-    let cols: Vec<_> = [
-        ("num_col_ref", &typing.num_col_ref_rhs),
-        ("non_num_col_ref", &typing.non_num_col_ref_rhs),
-    ]
-    .iter()
-    .filter(|(_, v)| v.is_some())
-    .map(|(n, _)| format!("{sc}{n}"))
-    .collect();
-    if !cols.is_empty() {
-        let _ = writeln!(out, "{sc}col_ref: {}", cols.join(" | "));
+    if let Some(body) = generic {
+        let _ = writeln!(out, "{sc}col_ref: {body}");
     }
     crate::grammar_trie::lark::scalar_args::emit_projection_args(out, sc, typing);
     let nested = typing.nested_query("subquery_stmt", "scalar");
@@ -54,6 +47,37 @@ pub(super) struct Operand {
     qualifier: String,
     columns: [Option<String>; 4],
     bare: [Option<String>; 4],
+}
+
+/// A generic scalar accepts either numeric or other columns. Share a table's
+/// qualifier across these types, and put all eligible bare spellings in one
+/// lexical choice. Typed function inputs retain their separate column sets.
+pub(super) fn generic_column(operands: &[Operand], frame: Frame) -> Option<String> {
+    fn choice(arms: &[&str]) -> Option<String> {
+        match arms {
+            [] => None,
+            [one] => Some((*one).to_owned()),
+            many => Some(format!("( {} )", many.join(" | "))),
+        }
+    }
+    let mut qualified = Vec::new();
+    let mut bare = Vec::new();
+    for op in operands.iter().filter(|op| op.visible_in(frame)) {
+        let cols: Vec<_> = op.columns[..2]
+            .iter()
+            .filter_map(Option::as_deref)
+            .collect();
+        if op.qualifier.is_empty() {
+            bare.extend(cols);
+        } else if let Some(cols) = choice(&cols) {
+            qualified.push(format!(r#"{} "." {cols}"#, op.qualifier));
+        }
+        bare.extend(op.bare[..2].iter().filter_map(Option::as_deref));
+    }
+    bare.sort_unstable();
+    bare.dedup();
+    qualified.extend(choice(&bare));
+    (!qualified.is_empty()).then(|| qualified.join(" | "))
 }
 
 impl Operand {

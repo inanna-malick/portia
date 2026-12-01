@@ -291,7 +291,12 @@ impl Sources<'_> {
                     text_col_ref_rhs: field(2),
                     bool_col_ref_rhs: field(3),
                 };
-                (frame, typing)
+                let generic = if shared_post {
+                    projection::generic_column(&operands, frame)
+                } else {
+                    None
+                };
+                (frame, typing, generic)
             })
             .collect();
         self.emit_heads(out, &scopes, relations, dialect, analytical, shared_post);
@@ -300,7 +305,7 @@ impl Sources<'_> {
     fn emit_heads(
         &self,
         out: &mut String,
-        scopes: &[(Frame, ScopedColumnTyping)],
+        scopes: &[(Frame, ScopedColumnTyping, Option<String>)],
         relations: &[CompiledReadRelationSpec],
         dialect: SqlDialectKind,
         analytical: bool,
@@ -310,7 +315,7 @@ impl Sources<'_> {
         let mut ordered = Vec::new();
         let mut core = Vec::new();
         let mut cte = Vec::new();
-        for (frame, typing) in scopes {
+        for (frame, typing, generic) in scopes {
             let begin = out.len();
             let suffix = frame.suffix();
             let prefix = format!("pn_{suffix}_");
@@ -327,7 +332,7 @@ impl Sources<'_> {
             }
             let wildcard = format!(r#"( {} ) "." "*""#, tables.join(" | "));
             if shared_post {
-                projection::fields(out, &prefix, &scalar, typing, &wildcard);
+                projection::fields(out, &prefix, &scalar, typing, &wildcard, generic.as_deref());
             } else {
                 emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
             }
