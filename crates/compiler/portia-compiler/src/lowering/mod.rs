@@ -86,6 +86,7 @@ pub(crate) fn assemble_compiled_circuit(
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
     leak_ceiling: f64,
+    placement_profile: Option<crate::ir::PlacementProfileReceipt>,
 ) -> Result<CompiledCircuit, V2CompilerError> {
     if !leak_ceiling.is_finite() || leak_ceiling <= 0.0 {
         return Err(V2CompilerError::InvalidConfig {
@@ -296,7 +297,7 @@ pub(crate) fn assemble_compiled_circuit(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
-        placement_profile: None,
+        placement_profile,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
         native_slot_replacements,
@@ -366,10 +367,7 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    let mut result = assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)?;
-    result.manifest.placement_profile = receipt;
-    result.manifest.verify_schema_integrity()?;
-    Ok(result)
+    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling, receipt)
 }
 
 /// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].

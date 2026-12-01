@@ -275,15 +275,13 @@ where
     let ordered_arts: Vec<CompiledGroupArtifact> = (0..reg_plan.coalesced_groups.len())
         .map(|gid| cached_arts.remove(&gid).expect("all groups compiled"))
         .collect();
-    let mut compiled = assemble_compiled_circuit(
+    assemble_compiled_circuit(
         reg_plan,
         ordered_arts,
         bus_meta,
         &registry,
         geom,
         crate::wire::DEFAULT_SWIGLU_LEAK_CEILING,
-    )?;
-    compiled.manifest.placement_profile = receipt;
-    compiled.manifest.verify_schema_integrity()?;
-    Ok(compiled)
+        receipt,
+    )
 }
