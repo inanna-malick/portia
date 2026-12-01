@@ -286,7 +286,13 @@ mod tests {
         let variant = load_scenario_bank_json(&french).unwrap();
         let subagent = load_scenario_bank_json(&ipc).unwrap();
         assert_eq!(clean.trees.len(), 4);
-        assert_eq!(clean.surface.unwrap(), ScenarioPromptSurface::default());
+        let standalone = tmp.path().join("standalone.json");
+        run(&[
+            "--act", "development", "--seed", "7", "--bank-only",
+            "--save-bank-json", standalone.to_str().unwrap(),
+        ]).unwrap();
+        assert_eq!(std::fs::read(&primary).unwrap(), std::fs::read(standalone).unwrap());
+        assert_eq!(clean.surface, None);
         assert_eq!(variant.surface.unwrap().tree_language(&variant.trees[0]).unwrap(), ScenarioLanguage::French);
         assert_eq!(subagent.channel, InteractionChannel::SubagentIpc);
         let identity = clean.content_identity().unwrap();
