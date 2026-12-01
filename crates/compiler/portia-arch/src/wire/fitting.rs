@@ -32,6 +32,7 @@ pub enum FitOmission {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FitDisposition {
+    GrammarOnly { grammar_sha256: String },
     Fitted { worlds: WorldFolds },
     Omitted { reason: FitOmission },
 }
@@ -76,11 +77,12 @@ impl CompilationReceipt {
                 return Err(invalid("missing pack or physical world identity"));
             }
         }
-        if all.fit.is_empty() || !all.fit.is_disjoint(&all.guard) || self.stages.is_empty() {
+        let pure_grammar = self.stages.len() == 1 && matches!(self.stages.values().next(), Some(FitDisposition::GrammarOnly { .. }));
+        if (!pure_grammar && all.fit.is_empty()) || !all.fit.is_disjoint(&all.guard) || self.stages.is_empty() {
             return Err(invalid("fit requires independently identified, disjoint physical folds and stages"));
         }
         let sealed = self.mode() == CompilationMode::ReleaseSealed;
-        if sealed && (all.fit.len() < 12 || all.guard.len() < 12 || self.required_packs.is_empty()
+        if sealed && !pure_grammar && (all.fit.len() < 12 || all.guard.len() < 12 || self.required_packs.is_empty()
             || self.required_packs.iter().any(|p| self.packs.get(p).is_none_or(|w| w.fit.is_empty() || w.guard.is_empty()))) {
             return Err(invalid("release requires twelve distinct fit and twelve distinct guard worlds and both folds in each declared pack"));
         }
@@ -88,6 +90,12 @@ impl CompilationReceipt {
         for (key, outcome) in &self.stages {
             if key.is_empty() { return Err(invalid("empty stage key")); }
             match outcome {
+                FitDisposition::GrammarOnly { grammar_sha256 } => {
+                    if !pure_grammar || !is_valid_sha256_hex(grammar_sha256) || !self.packs.is_empty() || !self.required_packs.is_empty() {
+                        return Err(invalid("grammar-only publication requires its authenticated grammar and zero tensor-fit claims"));
+                    }
+                    fitted = true;
+                }
                 FitDisposition::Fitted { worlds } => {
                     if worlds.fit.is_empty() || !worlds.fit.is_subset(&all.fit) || !worlds.guard.is_subset(&all.guard) || (sealed && worlds.guard.is_empty()) {
                         return Err(invalid("stage evidence does not belong to its declared physical folds"));

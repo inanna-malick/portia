@@ -85,6 +85,8 @@ fn qwen3_topo(num_layers: usize) -> PlanTopologyWitness {
 
 fn widened_plan(num_layers: usize, circuit: portia_compiler::ir::Circuit) -> LoweredCircuitPlan {
     LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -718,6 +720,8 @@ fn native_slot_replace_excludes_held_out_guard_from_slot_selection_and_fails_clo
         angle: ChordalAngleRad::new(0.25),
     });
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
@@ -944,6 +948,8 @@ fn native_label_permuted_matches_parameter_delta_frobenius_norm_against_checkpoi
             angle: ChordalAngleRad::new(0.25),
         });
         let plan = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::NativeSlotReplace,
