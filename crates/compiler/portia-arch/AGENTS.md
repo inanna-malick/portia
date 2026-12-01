@@ -32,7 +32,7 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 
 `wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail.
 
-A marked installed checkpoint carries its resident register inventory in `config.json.portia_recurrent_host`. Its bank release covers the coefficients and independent activity, isolation and off-phase measurements for every reachable phase.
+A marked installed checkpoint carries its resident register inventory in `config.json.portia_recurrent_host`. Each phase-restricted slot records its absolute physical layer, grouped heads, address, and allowed latch, clear, or read roles. The same inventory records other private heads as `protected_siblings` for armed-state interference checks. Its bank release covers the coefficients and independent activity, isolation and off-phase measurements for every reachable phase.
 
 - `wire/fitting.rs` records the Rust fitting mode, per-stage evidence and omissions, pack/fold custody, and the digests of the exact request, coefficient response and executable. Release requires at least twelve disjoint fit and guard worlds and coverage of every declared pack.
 

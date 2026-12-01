@@ -17,6 +17,7 @@ pub(in crate::export_safetensors) fn physical(
     mut fitted: WireCartridgeManifestJson,
     witness: &RailConsumerWitness,
     options: &ExportSafetensorsOptions,
+    stock: &mut super::super::tests::StockPin,
 ) {
     let source = dir.join("producer");
     let layer = LayerIndex::new(0);
@@ -84,7 +85,7 @@ pub(in crate::export_safetensors) fn physical(
         serde_json::to_vec(&req).unwrap(),
     )
     .unwrap();
-    super::super::tests::stock_pin("capture_shutter", dir);
+    stock.action("capture_shutter", &[dir]);
     let on: RailConsumerWitness =
         serde_json::from_reader(std::fs::File::open(dir.join("phase-observed.json")).unwrap())
             .unwrap();
@@ -198,13 +199,17 @@ pub(in crate::export_safetensors) fn physical(
     let prime = |t| json!([{"bank":"Base","tokens":[15]},{"bank":"Prefill:User","tokens":[16]},{"bank":"Base","tokens":[17]},{"bank":"ThinkingStance","tokens":[19]},{"bank":active,"tokens":[t]},{"bank":"Base","tokens":[20]},{"bank":"Prefill:ToolObs","tokens":[8]},{"bank":"Prefill:User","tokens":[16]},{"bank":"Base","tokens":[17]},{"bank":"ThinkingStance","tokens":[19]}]);
     let cases=routes.iter().map(|&b|json!({"slot":id,"bank":b,"driver":(b==active).then_some(&driver),"positive_token":10,"negative_token":11,"prime_open":prime(7),"prime_clear":prime(1),"latch":[7],"clear":[1],"read":[4]})).collect::<Vec<_>>();
     let request = json!({"schema_version":"portia-recurrent-shutter-v1","installed_substrate_sha256":InstalledSubstrate::read(&actual).unwrap().sha256,"bank_payloads_sha256":manifest.physical_executable_sha256().unwrap(),"cases":cases});
-    let measure = |name: &str, m: &WireCartridgeManifestJson, registration: &serde_json::Value| {
-        let path = dir.join(format!("{name}.json"));
-        let bytes = serde_json::to_vec(registration).unwrap();
-        let sum = format!("{:x}", sha2::Sha256::digest(&bytes));
-        std::fs::write(&path, &bytes).unwrap();
-        shutter_probe::replay(&actual, m, &routing, &path, &sum)
-    };
+    let mut measure =
+        |name: &str, m: &WireCartridgeManifestJson, registration: &serde_json::Value| {
+            let path = dir.join(format!("{name}.json"));
+            let bytes = serde_json::to_vec(registration).unwrap();
+            let sum = format!("{:x}", sha2::Sha256::digest(&bytes));
+            std::fs::write(&path, &bytes).unwrap();
+            shutter_probe::replay_with_stock(&actual, m, &routing, &path, &sum, |args| {
+                stock.action("replay_shutter", &args);
+                Ok(())
+            })
+        };
     let proof = measure("shutter-request", &manifest, &request).unwrap();
     let active_proof = proof.probes.iter().find(|p| p.bank == active).unwrap();
     eprintln!("stock shutter: {} phases, signed state {:.6}, signed read {:.6}, greatest inactive write/read {:.8}/{:.8}",proof.probes.len(),active_proof.write_gain.get(),active_proof.read_gain.get(),
