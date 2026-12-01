@@ -7,6 +7,7 @@ use crate::ir::{CaptureStageSpec, KeySpanLocus, TriggerHandle};
 use crate::lowering::tables::CaptureRegistry;
 use crate::numerics::StateMatrix;
 pub use portia_arch::wire::stage_replay::{StageInterferenceReceipt, StageInterferenceReport};
+use portia_arch::ir_id::ClipboardSlotId;
 use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,6 +79,20 @@ impl CaptureHistory {
                 .all(|(a, b)| a.requested_bank == b.requested_bank && a.token_ids == b.token_ids)
     }
 
+    pub(crate) fn verify_requested_banks(
+        &self,
+        routing: &portia_arch::wire::deployment::BankRoutingPlan,
+    ) -> Result<(), V2CompilerError> {
+        for span in &self.spans {
+            if !routing.steered_banks.contains(&span.requested_bank)
+                && !routing.declared_base_passthrough_banks.contains(&span.requested_bank)
+            {
+                return Err(err(format!("requested source bank {} is outside the registered protocol", span.requested_bank)));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_effective_banks(
         &self,
         installed: &BTreeSet<CartridgeBank>,
@@ -142,17 +157,23 @@ pub(super) fn installed_banks(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReceiverCursor {
     Mounted(MountPolicy),
-    DisarmedCarrier { active: CartridgeBank },
+    DisarmedCarrier { slot: ClipboardSlotId, group: usize },
     EarlierKey,
 }
 
 impl ReceiverCursor {
-    pub(super) fn verify(self, requested: CartridgeBank) -> Result<(), V2CompilerError> {
+    pub(super) fn verify(
+        self,
+        requested: CartridgeBank,
+        alloc: &RegisterAllocationPlan,
+    ) -> Result<(), V2CompilerError> {
         match self {
             Self::Mounted(mount) if !mount.co_mounted_with(MountPolicy::DynamicBank(requested)) =>
                 Err(err("wrong receiver bank at the physical cursor")),
-            Self::DisarmedCarrier { active } if requested == active =>
-                Err(err("carrier control ends in its active requested bank")),
+            Self::DisarmedCarrier { slot, .. } if alloc.allocated_wires.iter().any(|leaf| {
+                matches!(leaf.wire.organ(), crate::ir::Organ::PhaseCarrier { installed_slot, .. } if *installed_slot == slot)
+                    && leaf.span.mount == MountPolicy::DynamicBank(requested)
+            }) => Err(err("carrier control ends in an armed requested bank of its register")),
             Self::Mounted(_) | Self::DisarmedCarrier { .. } | Self::EarlierKey => Ok(()),
         }
     }
@@ -165,8 +186,8 @@ impl CaptureStageSpec {
             let layer = LayerIndex::new(g.host_mlp_layer);
             let in_mount = ReceiverCursor::Mounted(g.mount_policy);
             let control = match (&alloc.allocated_wires[g.member_wire_indices[0]].wire.organ, g.mount_policy) {
-                (crate::ir::Organ::PhaseCarrier { .. }, MountPolicy::DynamicBank(active)) =>
-                    ReceiverCursor::DisarmedCarrier { active },
+                (crate::ir::Organ::PhaseCarrier { installed_slot, .. }, MountPolicy::DynamicBank(_)) =>
+                    ReceiverCursor::DisarmedCarrier { slot: *installed_slot, group: id },
                 _ => in_mount,
             };
             let mut triggers = vec![(g.trigger, layer, control)];
@@ -238,7 +259,7 @@ impl CaptureStageSpec {
             }
         });
         if let Some(input) = conflict {
-            return Err(err(format!("shared receiver {input:?} requires incompatible in-bank and disarmed controls")));
+            return Err(err(format!("shared receiver {input:?} requires incompatible physical bank or register controls")));
         }
         Ok(policies)
     }
@@ -424,7 +445,7 @@ impl StageReplay {
                 // Natural key states are read at their own earlier cursor, potentially during a
                 // different prefill bank, before the downstream reader's predecessors have fired.
                 let cursor = cursors[input];
-                cursor.verify(last.requested_bank)?;
+                cursor.verify(last.requested_bank, alloc)?;
                 if cursor == ReceiverCursor::EarlierKey {
                     continue;
                 }

@@ -65,6 +65,33 @@ fn bad(s: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(s.into())
 }
 
+impl super::replay::ReceiverCursor {
+    /// The installed host can authorize other drivers outside this projected circuit.
+    fn installed_carrier_slot<'a>(
+        self,
+        alloc: &RegisterAllocationPlan,
+        evidence: &'a FitEvidence,
+    ) -> Result<Option<&'a portia_arch::wire::deployment::recurrent::RecurrentHostSlot>, V2CompilerError> {
+        let Self::DisarmedCarrier { group, slot } = self else {
+            return Ok(None);
+        };
+        let leaf = &alloc.allocated_wires[alloc.coalesced_groups[group].member_wire_indices[0]];
+        let measured = evidence.phase_carriers.get(&leaf.label).or_else(|| {
+            let name = leaf.wire.leaf_name.as_ref()?;
+            if alloc.allocated_wires.iter().any(|w| w.label != leaf.label && w.wire.leaf_name.as_ref() == Some(name)) {
+                return None;
+            }
+            evidence.phase_carriers.get(name)
+        }).ok_or_else(|| bad("carrier control lacks the installed register measurement"))?;
+        if !measured.rail.guard.admits(Some(slot)) {
+            return Err(bad("carrier guard excludes a different native register"));
+        }
+        let host = measured.rail.baseline.recurrent_host.as_ref()
+            .ok_or_else(|| bad("carrier control lacks its installed recurrent host"))?;
+        alloc.phase_carrier_host_slot(group, host).map(Some)
+    }
+}
+
 impl ReceiverInput {
     fn forward_site(self) -> (LayerIndex, StageForwardHook) {
         use StageForwardHook as H;
@@ -116,6 +143,8 @@ impl<'a> StageForwardRequest<'a> {
                 )));
             }
             let mut ids = Vec::new();
+            let cursor = cursors[&key];
+            let carrier_slot = cursor.installed_carrier_slot(alloc, evidence)?;
             for row in rows {
                 let origin = source
                     .tapes
@@ -123,7 +152,10 @@ impl<'a> StageForwardRequest<'a> {
                     .ok_or_else(|| bad("online source references absent tape"))?;
                 origin.verify_effective_banks(&BTreeSet::new())?;
                 let last = origin.spans.last().ok_or_else(|| bad("source history lacks its final cursor"))?;
-                cursors[&key].verify(last.requested_bank)?;
+                cursor.verify(last.requested_bank, alloc)?;
+                if carrier_slot.is_some_and(|slot| slot.phase_roles.contains_key(&last.requested_bank)) {
+                    return Err(bad("carrier control uses an armed phase of its installed register"));
+                }
                 let local = *lookup.entry(row).or_insert_with(|| {
                     let x = histories.len();
                     histories.push(origin.clone());
