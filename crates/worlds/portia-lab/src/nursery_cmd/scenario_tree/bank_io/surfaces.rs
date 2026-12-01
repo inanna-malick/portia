@@ -511,40 +511,20 @@ fn submit_batch(
     )
 }
 
-pub(super) fn seal_luna_bank(
-    partition: WorldPartition,
-    channel: InteractionChannel,
-    seed: u64,
-    mut trees: Vec<ScenarioBranchTree>,
-    rw: &SharedRewriteTransport,
-    concurrency: usize,
-) -> Result<NurseryScenarioBankJson> {
-    author_personas(&mut trees)?;
-    check_public_prefixes(&trees)?;
-    let cache = cache_dir()?;
-    // Different bank processes may share public commissions. Serialize the cache fill
-    // while each process submits independent model batches concurrently.
-    let lock = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(cache.join("seal.lock"))?;
-    lock.lock()?;
-    let mut jobs = BTreeMap::new();
-    let mut coordinates = Coordinates::new();
-    let mut canonical = BTreeMap::new();
-    for (t, tree) in trees.iter().enumerate() {
-        let mut requests = BTreeMap::new();
-        for (n, node) in tree.nodes.iter().enumerate() {
-            let commission = Commission::from_node(tree, node)?;
-            let id = commission.id()?;
-            coordinates.entry(id.clone()).or_default().push((t, n));
-            jobs.insert(id, commission);
-            requests.insert(node.node_id(), node.user_prompt.clone());
-        }
-        canonical.insert(tree.tree_id.clone(), requests);
-    }
+struct CachedAnswers {
+    seal: LunaSeal,
+    outputs: BTreeMap<String, String>,
+    pending: Vec<(String, Commission)>,
+    current: bool,
+}
+
+fn read_cached_answers(
+    jobs: &BTreeMap<String, Commission>,
+    trees: &[ScenarioBranchTree],
+    coordinates: &Coordinates,
+    cache: &Path,
+    fill: bool,
+) -> Result<CachedAnswers> {
     let mut seal = LunaSeal {
         protocol: PROTOCOL.into(),
         batches: BTreeMap::new(),
@@ -605,25 +585,90 @@ pub(super) fn seal_luna_bank(
     }
     let mut pending = Vec::new();
     for (id, job) in jobs {
-        let mut previous = candidates.remove(&id).unwrap_or_default();
-        previous.sort_by_key(|(hash, _)| accepted_indexes.get(&id) != Some(hash));
+        let mut previous = candidates.remove(id).unwrap_or_default();
+        previous.sort_by_key(|(hash, _)| accepted_indexes.get(id) != Some(hash));
         if let Some((hash, natural)) = previous
             .into_iter()
-            .find(|(_, s)| verify_answer(&trees, &coordinates, &id, s).is_ok())
+            .find(|(_, s)| verify_answer(trees, coordinates, id, s).is_ok())
         {
-            crate::write_json_atomic_persist(
-                &cache.join("accepted").join(format!("{id}.json")),
-                &hash,
-            )?;
+            if accepted_indexes.get(id) != Some(&hash) && fill {
+                crate::write_json_atomic_persist(
+                    &cache.join("accepted").join(format!("{id}.json")),
+                    &hash,
+                )?;
+            }
             seal.batches
                 .entry(hash.clone())
                 .or_insert_with(|| raw_batches[&hash].clone());
             seal.accepted.insert(id.clone(), hash);
-            outputs.insert(id, natural);
+            outputs.insert(id.clone(), natural);
         } else {
-            pending.push((id, job));
+            pending.push((id.clone(), job.clone()));
         }
     }
+    let current = pending.is_empty() && seal.accepted == accepted_indexes;
+    Ok(CachedAnswers {
+        seal,
+        outputs,
+        pending,
+        current,
+    })
+}
+
+pub(super) fn seal_luna_bank(
+    partition: WorldPartition,
+    channel: InteractionChannel,
+    seed: u64,
+    mut trees: Vec<ScenarioBranchTree>,
+    rw: &SharedRewriteTransport,
+    concurrency: usize,
+) -> Result<NurseryScenarioBankJson> {
+    author_personas(&mut trees)?;
+    check_public_prefixes(&trees)?;
+    let cache = cache_dir()?;
+    let mut jobs = BTreeMap::new();
+    let mut coordinates = Coordinates::new();
+    let mut canonical = BTreeMap::new();
+    for (t, tree) in trees.iter().enumerate() {
+        let mut requests = BTreeMap::new();
+        for (n, node) in tree.nodes.iter().enumerate() {
+            let commission = Commission::from_node(tree, node)?;
+            let id = commission.id()?;
+            coordinates.entry(id.clone()).or_default().push((t, n));
+            jobs.insert(id, commission);
+            requests.insert(node.node_id(), node.user_prompt.clone());
+        }
+        canonical.insert(tree.tree_id.clone(), requests);
+    }
+    // Complete indexes point to immutable, content-addressed transcripts. A cached
+    // publication can verify them while another bank is authoring new commissions.
+    // A missing or stale decision always re-enters the exclusive fill path and
+    // rechecks after acquiring the lock, including any work just committed.
+    let complete_index = jobs
+        .keys()
+        .all(|id| cache.join("accepted").join(format!("{id}.json")).is_file());
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(cache.join("seal.lock"))?;
+    let mut fill = !complete_index;
+    let CachedAnswers {
+        mut seal,
+        mut outputs,
+        pending,
+        ..
+    } = loop {
+        if fill {
+            lock.lock()?;
+        }
+        let found = read_cached_answers(&jobs, &trees, &coordinates, &cache, fill)?;
+        if fill || found.current {
+            break found;
+        }
+        fill = true;
+    };
     let batches: Vec<BTreeMap<_, _>> = pending
         .chunks(12)
         .map(|s| s.iter().cloned().collect())
@@ -867,7 +912,25 @@ mod tests {
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let rw = SharedRewriteTransport::new(TestTransport(calls.clone()), "test fixture");
-        let result = submit_batch(&rw, jobs, &trees, &coords, cache.path())?;
+        let result = submit_batch(&rw, jobs.clone(), &trees, &coords, cache.path())?;
+        let indexed = read_cached_answers(&jobs, &trees, &coords, cache.path(), false)?;
+        assert!(indexed.current);
+        assert_eq!(indexed.outputs.len(), jobs.len());
+        let (id, accepted) = indexed.seal.accepted.first_key_value().unwrap();
+        let path = cache.path().join("accepted").join(format!("{id}.json"));
+        crate::write_json_atomic_persist(&path, &"stale index")?;
+        let stale = read_cached_answers(&jobs, &trees, &coords, cache.path(), false)?;
+        assert!(!stale.current);
+        assert!(stale.pending.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<String>(&std::fs::read(&path)?)?,
+            "stale index"
+        );
+        read_cached_answers(&jobs, &trees, &coords, cache.path(), true)?;
+        assert_eq!(
+            &serde_json::from_slice::<String>(&std::fs::read(path)?)?,
+            accepted
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read_dir(cache.path().join("batches"))?.count(), 2);
         let mut seal = LunaSeal {
