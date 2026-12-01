@@ -147,6 +147,16 @@ fn true_cpu_fitter_round_trip_seals_signed_native_residuals_and_rejects_crossed_
     assert_eq!(receipt.mode, CompilationMode::ReleaseSealed);
     assert_eq!(receipt.worlds().fit.len(), 12);
     assert_eq!(receipt.worlds().guard.len(), 12);
+    let bounds = &receipt.measurements["observed"];
+    for role in ["on", "off"] {
+        assert_eq!(bounds[&format!("guard_{role}_worlds")], 12.0);
+        assert!(
+            (bounds[&format!("guard_{role}_order_statistic_nominal_coverage")] - 12.0 / 13.0).abs()
+                < 1e-12
+        );
+    }
+    assert!(bounds["guard_lower_signed_write"] > 0.);
+    assert!(bounds["guard_upper_off_l2"] <= 0.02);
     assert!(
         manifest
             .bisimulation_receipt
@@ -203,8 +213,61 @@ fn missing_semantic_duty_rejects_release_even_with_twelve_worlds_per_fold() -> a
     let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&capture)?)?;
     doc["lowered_circuit_plan_v2"]["fitting"]["required_stages"] = json!(["verified_outliers"]);
     std::fs::write(&capture, serde_json::to_vec(&doc)?)?;
-    let result = compile(&capture, &dir.path().join("request.json"), "release-sealed", &["--emit-fit-request"]);
+    let result = compile(
+        &capture,
+        &dir.path().join("request.json"),
+        "release-sealed",
+        &["--emit-fit-request"],
+    );
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("required release stage"), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("required release stage"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_compile_defaults_to_sealing_and_protects_capture_files() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = capture(root.path(), 2, false)?;
+    let invoke = |out: &Path, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_portia-cli"))
+            .args(["compile", "--input-json"])
+            .arg(&path)
+            .arg("--out-json")
+            .arg(out)
+            .args(extra)
+            .output()
+    };
+    let incomplete = invoke(&root.path().join("invalid.json"), &["--emit-fit-request"])?;
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("twelve distinct"));
+    let original = std::fs::read(root.path().join("capture.safetensors"))?;
+    let collision = invoke(
+        &root.path().join("capture.safetensors"),
+        &[
+            "--compilation-mode",
+            "wind-tunnel-rapid",
+            "--emit-fit-request",
+        ],
+    )?;
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("overwrites measured input"));
+    assert_eq!(
+        std::fs::read(root.path().join("capture.safetensors"))?,
+        original
+    );
+    capture(root.path(), 12, false)?;
+    let request = root.path().join("request.json");
+    let run = invoke(&request, &["--emit-fit-request"])?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
+    assert_eq!(data["compilation_mode"], "release_sealed");
     Ok(())
 }

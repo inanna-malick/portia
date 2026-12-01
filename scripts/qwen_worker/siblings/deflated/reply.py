@@ -186,6 +186,7 @@ def _siblings_reply(
     extra_pair_neg_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in extra_sidecar_layers}
     # Residuals must address exactly the same (pair, lane, cursor) as pre_rows.
     residual_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in plan.capture_layers}
+    block_output_rows: dict[int, list[torch.Tensor]] = {lid: [] for lid in plan.capture_layers}
     pairwise_wire: list[dict[str, Any]] = []
     for a_i in range(plan.total_lanes):
         for b_i in range(a_i + 1, plan.total_lanes):
@@ -209,6 +210,7 @@ def _siblings_reply(
                     at_cursor = _lane_layer_map_before_k(lane, lcp)
                     for lid in plan.capture_layers:
                         residual_rows[lid].append(_pkg.torch.tensor(at_cursor[str(lid)]["residual"], dtype=_pkg.torch.float32))
+                        block_output_rows[lid].append(_pkg.torch.tensor(at_cursor[str(lid)]["post_mlp_residual"], dtype=_pkg.torch.float32))
 
             mean_row_a: int | None = None
             mean_row_b: int | None = None
@@ -312,8 +314,13 @@ def _siblings_reply(
                     _pkg.torch.tensor(snapshot[str(lid)]["residual"], dtype=_pkg.torch.float32)
                     for snapshot in lanes.lane_prompt_end_layers
                 ])
+                sc_tensors[f"prompt_end_post_mlp_residual.{lid}"] = _pack_rows_f32([
+                    _pkg.torch.tensor(snapshot[str(lid)]["post_mlp_residual"], dtype=_pkg.torch.float32)
+                    for snapshot in lanes.lane_prompt_end_layers
+                ])
                 if residual_rows[lid]:
                     sc_tensors[f"pre_divergence_residual.{lid}"] = _pack_rows_f32(residual_rows[lid])
+                    sc_tensors[f"pre_divergence_post_mlp_residual.{lid}"] = _pack_rows_f32(block_output_rows[lid])
         if pre_rows:
             sc_tensors[f"pre_divergence.{plan.site_layer}"] = _pack_rows_f32(pre_rows)
         if post_mean_rows:

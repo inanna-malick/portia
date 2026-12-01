@@ -615,6 +615,18 @@ fn test_4_wsm_harvest_same_world_divergent_lanes_to_compile_roundtrip() {
     bind_and_verify_activation_sidecar(&sidecar_st, Some(raw_sha), Some(logical_sha))
         .expect("SidecarBindingReceipt must verify harvested .safetensors sidecar");
 
+    let (_, tensors) = bind_and_verify_activation_sidecar(&sidecar_st, Some(raw_sha), Some(logical_sha)).unwrap();
+    let stage = "stochastic_rescue";
+    let pre_on = &tensors[&format!("{stage}.positive_residuals")];
+    let pre_off = &tensors[&format!("{stage}.negative_residuals")];
+    assert_eq!(pre_on, pre_off, "the intervention is downstream of the incoming residual");
+    let post_on = &tensors[&format!("{stage}.positive_post_mlp_residuals")];
+    let post_off = &tensors[&format!("{stage}.negative_post_mlp_residuals")];
+    assert_eq!(post_on.len(), pre_on.len());
+    assert_ne!(post_on, post_off, "the intervened decoder block must change the outgoing residual");
+    let installed = portia_arch::wire::deployment::InstalledSubstrate::read(&fx.plain_copied_chat_ckpt).unwrap();
+    assert_eq!(spec_val["checkpoint_revision"], format!("sha256:{}", installed.sha256));
+
     // Verify `sibling_pairs` paired PASS vs FAIL lanes on the same `CalibrationFit` world at `k_div`:
     let pairs = spec_val["sibling_pairs"]
         .as_array()

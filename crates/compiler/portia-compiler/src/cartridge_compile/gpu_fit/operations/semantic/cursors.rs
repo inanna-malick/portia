@@ -35,10 +35,7 @@ impl BoundSlot<'_> {
                 PinCapturePort::Latch(s)
                 | PinCapturePort::Discharge(s)
                 | PinCapturePort::Read(s)
-                    if s == self.slot =>
-                {
-                    ()
-                }
+                    if s == self.slot => {}
                 _ => continue,
             }
             for r in rows {
@@ -49,6 +46,7 @@ impl BoundSlot<'_> {
             }
         }
         let mut used = BTreeSet::new();
+        let mut folded_cursors = BTreeMap::new();
         let mut events = BTreeMap::<EvidenceFold, BTreeSet<PinCapturePort>>::new();
         let mut roots = BTreeMap::new();
         let mut fit = vec![];
@@ -71,6 +69,12 @@ impl BoundSlot<'_> {
             ensure!(
                 matched.next().is_none() && used.insert(id),
                 "ambiguous or repeated semantic control cursor"
+            );
+            ensure!(
+                folded_cursors
+                    .insert(&self.archive.histories[id].spans, e.fold)
+                    .is_none_or(|prior| prior == e.fold),
+                "the same physical semantic control prefix appears in fit and holdout"
             );
             let positive = e.role == EvidenceRole::Positive;
             let set = positive && ports.contains(&PinCapturePort::Latch(self.slot));

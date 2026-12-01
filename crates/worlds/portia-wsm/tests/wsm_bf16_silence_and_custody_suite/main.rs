@@ -656,10 +656,12 @@ for line in sys.stdin:
                 sc_sha = hashlib.sha256(b"corrupt_not_safetensors").hexdigest()
             else:
                 f64_mats = {f"prompt_end.{lid}": [pe for _ in range(max(1, k))]}
-                f64_mats[f"prompt_end_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
+                f64_mats[f"prompt_end_residual.{lid}"] = [[1.0] * len(row) for row in f64_mats[f"prompt_end.{lid}"]]
+                f64_mats[f"prompt_end_post_mlp_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
                 if pre_rows:
                     f64_mats[f"pre_divergence.{lid}"] = pre_rows
-                    f64_mats[f"pre_divergence_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
+                    f64_mats[f"pre_divergence_residual.{lid}"] = [[1.0] * len(row) for row in f64_mats[f"pre_divergence.{lid}"]]
+                    f64_mats[f"pre_divergence_post_mlp_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
                 if post_rows:
                     f64_mats[f"post_divergence_mean.{lid}"] = post_rows
                 real_sha = write_safetensors(sc_out, f64_mats=f64_mats)

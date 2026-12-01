@@ -73,6 +73,7 @@ impl HarvestCapture<'_> {
                         &pair.root_id,
                         HarvestPack::of(&pair),
                         HarvestFitWitness::LabelPermutation,
+                        CorrectionObservation::Incoming,
                     );
             }
         }

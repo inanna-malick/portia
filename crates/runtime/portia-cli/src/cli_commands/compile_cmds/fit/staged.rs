@@ -156,8 +156,8 @@ impl Run<'_> {
             .arg(&rsp)
             .arg("--checkpoint")
             .arg(self.installed);
-        if let Some(dev) = &self.args.fit_device {
-            cmd.arg("--device").arg(dev);
+        if let Some(device) = self.args.fit_device {
+            cmd.arg("--device").arg(device.worker_name());
         }
         ensure!(
             cmd.status()?.success(),

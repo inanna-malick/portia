@@ -90,7 +90,7 @@ fn main() -> Result<()> {
         ),
         Commands::VerifySchedule { schedule_json } => verify_schedule_subcommand(&schedule_json),
         Commands::Fingerprint { stage_forward_checkpoint: Some(source), stage_forward_manifest, stage_forward_native_checkpoint, .. } => {
-            let fingerprint=portia_compiler::export_safetensors::verify_stage_forward(&source,stage_forward_manifest.as_deref(),stage_forward_native_checkpoint.as_deref())?;
+            let fingerprint=portia_cli::cli_commands::compile_cmds::verify_stage_forward(&source,stage_forward_manifest.as_deref(),stage_forward_native_checkpoint.as_deref())?;
             println!("{}",serde_json::to_string(&fingerprint)?);
             Ok(())
         }

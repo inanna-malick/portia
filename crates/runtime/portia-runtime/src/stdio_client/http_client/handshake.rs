@@ -173,6 +173,15 @@ impl HttpInklingWorkerClient {
                         return Err(WorkerLaunchError::MeasuredHelloMismatch { detail: "HTTP worker reported executable_ready=false".into() }.into());
                     }
                     self.verify_measured_hello_if_present(requested_model, &provenance)?;
+                    if let Some(previous) = &self.provenance.measured_hello {
+                        let resident = provenance.measured_hello.as_ref()
+                            .and_then(|hello| hello.resident_pin_sha256.as_ref());
+                        if previous.resident_pin_sha256.as_ref() != resident {
+                            return Err(WorkerLaunchError::MeasuredHelloMismatch {
+                                detail: "bank reload changed the resident recurrent register".into(),
+                            }.into());
+                        }
+                    }
                     if provenance.cartridge_sha256 != cartridge_blob_sha256 {
                         return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
                     }
@@ -180,7 +189,7 @@ impl HttpInklingWorkerClient {
                         if provenance.cartridge_mounted || provenance.bank_release.is_some() || !available_banks.is_empty() {
                             return Err(WorkerFatalError::ProtocolMismatch("unmount left an active cartridge".into()).into());
                         }
-                        return Ok(MountedCartridgeState::UnpatchedBaseTrunk);
+                        return MountedCartridgeState::UnpatchedBaseTrunk.observe(&provenance, available_banks);
                     }
                     expected_mount.observe(&provenance, available_banks)
                 })().inspect_err(|err| { self.core.record_poison(&err.to_string()); })?;

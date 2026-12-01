@@ -141,6 +141,12 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
     source: &FitSource<'_, D>, mode: CompilationMode, request_dir: &Path,
     native_leaves: &BTreeSet<String>, active_groups: Option<&BTreeSet<usize>>,
 ) -> Result<PreparedFit> {
+    prepare_fit_at(source,mode,request_dir,native_leaves,active_groups,None)
+}
+
+pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:CompilationMode,request_dir:&Path,
+    native_leaves:&BTreeSet<String>,active_groups:Option<&BTreeSet<usize>>,stage_directory:Option<&Path>
+)->Result<PreparedFit>{
     ensure!(active_groups.is_none() || mode == CompilationMode::WindTunnelRapid, "a partial allocation cannot seal a release");
     let plan = source.plan;
     plan.validate_v2()?;
@@ -196,6 +202,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         .parent()
         .context("missing capture parent")?
         .to_owned();
+    let stage_dir=stage_directory.unwrap_or(&source_dir).canonicalize()?;
     let plan_sha256 = digest(&serde_json::to_vec(plan)?);
     let mut outcomes = BTreeMap::new();
     let mut stages = Vec::new();
@@ -204,6 +211,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
     let mut verification = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
     let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
     let mut obligations = BTreeMap::new();
+    let mut operation_rows=BTreeMap::new();
     let mut consumed = BTreeSet::new();
     let mut used_kernel = BTreeSet::new();
     let mut native_groups = BTreeSet::new();
@@ -219,15 +227,21 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         .kernels
         .iter()
         .filter(|kernel| !kernel.receivers.is_empty())
-        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation))
+        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&program.required_stages))
         .collect::<Result<Vec<_>>>()?;
     for k in &measured_kernels {
         ensure!(
             !k.key.is_empty() && !outcomes.contains_key(&k.key) && k.depends_on.is_empty(),
             "duplicate or unresolved independent analytical kernel"
         );
-        let active = active_groups.is_none_or(|groups| k.receivers.iter().all(|r|allocation.allocated_wires.iter().any(|w|
-            w.wire.leaf_name.as_ref().unwrap_or(&w.label)==r.leaf() && groups.contains(&w.coalesce_group_id))));
+        let active = active_groups.is_none_or(|groups| {
+            let owns = |r: &FitReceiver| allocation.allocated_wires.iter().any(|w|
+                (w.wire.leaf_name.as_ref().unwrap_or(&w.label)==r.leaf() || w.label==r.leaf()) && groups.contains(&w.coalesce_group_id));
+            match k.kernel {
+                FitKernel::LaminarTransport{..} => k.receivers.iter().any(owns),
+                _ => k.receivers.iter().all(owns),
+            }
+        });
         let (outcome, stage) = if active {
             super::operations::stage(k, &allocation, source.evidence, mode)?
         } else {
@@ -255,18 +269,23 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
     }
 
     for wire in &allocation.allocated_wires {
-        let key = wire
+        let short_key = wire
             .wire
             .leaf_name
             .as_deref()
             .unwrap_or(&wire.label)
             .to_string();
+        let key=if program.required_stages.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
         ensure!(
             !outcomes.contains_key(&key),
             "ambiguous numerical leaf name {key}"
         );
-        let by_native = native_leaves.contains(&key);
-        if by_native { native_seen.insert(key.clone()); }
+        ensure!(wire.label==short_key || !source.evidence.stages.contains_key(&short_key) || !source.evidence.stages.contains_key(&wire.label),"{key}: ambiguous compact and scoped observations for the same receiver");
+        let evidence_key=if source.evidence.stages.contains_key(&wire.label){&wire.label}else{&short_key};
+        consumed.insert(evidence_key.clone());
+        let native_key = native_leaves.get(&wire.label).or_else(|| native_leaves.get(&short_key));
+        let by_native = native_key.is_some();
+        if let Some(declared) = native_key { native_seen.insert(declared.clone()); }
         if active_groups.is_some_and(|active|!active.contains(&wire.coalesce_group_id)) {
             consumed.insert(key.clone());
             outcomes.insert(key.clone(),FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable});
@@ -276,7 +295,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         if let Some(result) = super::operations::semantic::clipboard_outcome(
             wire, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
         )? {
-            ensure!(matches!(plan.placement, crate::ir::CircuitPlacementKind::StaticHfSafetensors { .. }), "fitted semantic controls require a permanent static deployment");
+            super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
             if !matches!(result, FitDisposition::Fitted { .. }) {
                 for k in &measured_kernels {
                     if k.receivers.iter().any(|r| matches!(r,FitReceiver::Clipboard {leaf,..} if leaf==&key)) {
@@ -292,8 +311,8 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         if by_native {
             ensure!(!receivers.contains_key(&key) && !program.kernels.iter().any(|k|k.key==key), "{key}: both numerical and native compilation claim this physical leaf");
             let group=&allocation.coalesced_groups[wire.coalesce_group_id];
-            ensure!(group.member_wire_indices.iter().all(|&n|{let w=&allocation.allocated_wires[n];native_leaves.contains(w.wire.leaf_name.as_ref().unwrap_or(&w.label))}), "{key}: a physical group must have one solver");
-            let rows=source.evidence.stages.get(&key).map(Vec::as_slice).unwrap_or_default();
+            ensure!(group.member_wire_indices.iter().all(|&n|{let w=&allocation.allocated_wires[n];native_leaves.contains(&w.label)||native_leaves.contains(w.wire.leaf_name.as_ref().unwrap_or(&w.label))}), "{key}: a physical group must have one solver");
+            let rows=source.evidence.stages.get(evidence_key).map(Vec::as_slice).unwrap_or_default();
             let mut selection=FitSelectors::default();let mut folds=WorldFolds::default();
             for row in rows {
                 selectors(&mut selection,row.fold,row.role).push(row.row);
@@ -302,7 +321,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                 }
             }
             let upstream_missing=group.predecessor_groups.iter().any(|&id| allocation.coalesced_groups[id].member_wire_indices.iter().any(|&n| {
-                let w=&allocation.allocated_wires[n]; !matches!(outcomes.get(w.wire.leaf_name.as_ref().unwrap_or(&w.label)),Some(FitDisposition::Fitted{..}))
+                let w=&allocation.allocated_wires[n]; let done=active_groups.is_some() && source.evidence.stage_replay.as_ref().is_some_and(|a|a.stages.iter().any(|s|s.receiver_groups.contains(&id))); !done && !matches!(outcomes.get(&w.label).or_else(||outcomes.get(w.wire.leaf_name.as_ref().unwrap_or(&w.label))),Some(FitDisposition::Fitted{..}))
             }));
             let missing=if upstream_missing {Some(FitOmission::UpstreamUnavailable)} else {insufficient(&selection,mode)};
             let outcome=if let Some(reason)=missing {
@@ -310,7 +329,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                 FitDisposition::Omitted{reason}
             } else {
                 let archive=source.evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
-                let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
+                let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&stage_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
                 for row in rows {
                     let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
                     let id=table.get(row.row).context("native evidence selector exceeds the receiver matrix")?;
@@ -370,7 +389,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         let rows = source
             .evidence
             .stages
-            .get(&key)
+            .get(evidence_key)
             .map(Vec::as_slice)
             .unwrap_or_default();
         consumed.insert(key.clone());
@@ -390,10 +409,19 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         let mut known = BTreeSet::new();
         let mut pres = Vec::new();
         let mut residuals = Vec::new();
-        let scoped = geometry.contains_key(&format!("{key}.positive_activations"));
-        if scoped {
+        let histories=source.evidence.physical_histories.rows.get(evidence_key);
+        if let Some(reg)=histories {ensure!(reg.len()==rows.len(),"{key}: logical row/tape counts differ");}
+        let group=&allocation.coalesced_groups[wire.coalesce_group_id];
+        if !rows.is_empty() && !group.predecessor_groups.is_empty() && source.evidence.stage_replay.as_ref().is_none_or(|a|!a.stages.iter().any(|stage|stage.receiver_groups.contains(&wire.coalesce_group_id))){
+            ensure!(mode==CompilationMode::WindTunnelRapid,"release stage {key} missing its physical predecessor");
+            outcomes.insert(key.clone(),FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable});
+            continue;
+        }
+        let mut applied_rows=Vec::new();
+        let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
+        if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
-                source.scoped_hosts.get(key.as_str()) == Some(&wire.host_mlp_layer),
+                source.scoped_hosts.get(evidence_key.as_str()) == Some(&wire.host_mlp_layer),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }
@@ -409,7 +437,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                     &physical,
                     &allocation,
                     wire.coalesce_group_id,
-                    &source_dir,
+                    &stage_dir,
                     &plan_sha256,
                     topo.compatibility.checkpoint_config_sha256(),
                 )
@@ -417,12 +445,17 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
             .transpose()?;
         let mut seen_cursors = BTreeSet::new();
         let mut seen_rows = BTreeMap::new();
-        for r in rows {
+        for (ordinal,r) in rows.iter().enumerate() {
+            let registered=histories.map(|tapes|tapes[ordinal]);
+            if registered==Some(None){continue;}
+            applied_rows.push(r.clone());
             ensure!(
                 known.insert((r.role, r.row)),
                 "{key}: duplicate evidence row within role"
             );
-            let bank = if scoped { Some(r.role) } else { None };
+            // Staged and obligation-scoped matrices use row indices local to each signed role.
+            let role_local = scoped || (registered.is_some() && physical_rows.is_some());
+            let bank = if role_local { Some(r.role) } else { None };
             ensure!(
                 seen_rows
                     .insert((bank, r.row), (&r.world_id, r.fold, r.role))
@@ -436,12 +469,22 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                 let (a, b) = if scoped {
                     let role = rows_key(r.role);
                     (
-                        format!("{key}.{role}_activations"),
-                        format!("{key}.{role}_residuals"),
+                        format!("{evidence_key}.{role}_activations"),
+                        format!("{evidence_key}.{role}_residuals"),
                     )
                 } else {
                     (format!("activations.{layer}"), format!("residuals.{layer}"))
                 };
+                let (pre,res)=if let (Some(Some(tape)),Some(physical))=(registered,&physical_rows) {
+                    let measured=source.evidence.stage_replay.as_ref().context("missing stage archive")?;
+                    let original=source.evidence.physical_histories.tapes.get(tape).context("registered tape out of range")?;
+                    ensure!(original.world_id==r.world_id && original.pack==r.pack && original.fold==r.fold && original.role==r.role,"{key}: registered tape differs from supervised world/fold/role");
+                    let table=if r.role==EvidenceRole::Positive{&physical.on}else{&physical.off};
+                    let mut matching=table.iter().filter(|row|measured.histories.get(row.history_index).is_some_and(|measured|measured.same_requested_cursor(original)));
+                    let actual=matching.next().context("registered physical tape absent from installed predecessor capture")?;
+                    ensure!(matching.next().is_none() && seen_cursors.insert((r.role,actual.history_index)), "{key}: repeated precursor tape");
+                    (&actual.pre_mlp,&actual.residual)
+                }else {
                 let pre = geometry
                     .get(&a)
                     .and_then(|v| v.get(r.row))
@@ -473,6 +516,8 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                         .collect::<Vec<_>>();
                     ensure!(matches.len()==1 && seen_cursors.insert((r.role,matches[0].history_index)), "{key}: training row does not uniquely identify its measured predecessor tape and residual");
                 }
+                    (pre,res)
+                };
                 pres.push(pre.clone());
                 residuals.push(res.clone());
                 pres.len() - 1
@@ -488,10 +533,9 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                 .iter()
                 .any(|&idx| {
                     let leaf = &allocation.allocated_wires[idx];
-                    !matches!(
-                        outcomes.get(leaf.wire.leaf_name.as_deref().unwrap_or(&leaf.label)),
-                        Some(FitDisposition::Fitted { .. })
-                    )
+                    let local=leaf.wire.leaf_name.as_deref().unwrap_or(&leaf.label);
+                    let already_captured=active_groups.is_some() && source.evidence.stage_replay.as_ref().is_some_and(|a|a.stages.iter().any(|s|s.receiver_groups.contains(p)));
+                    !already_captured && !matches!(outcomes.get(&leaf.label).or_else(||outcomes.get(local)),Some(FitDisposition::Fitted{..}))
                 })
         });
         let unsupported = if !group.predecessor_groups.is_empty()
@@ -520,6 +564,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
             outcomes.insert(key.clone(), omit(why)?);
             continue;
         }
+        operation_rows.insert(key.clone(),applied_rows.clone());
         let slots = wire.rel_slot_hi - wire.rel_slot_lo;
         let (kernel, inputs) = if let Organ::ResidualRotation {
             target_dir, angle, ..
@@ -555,7 +600,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
                 .map(|r| (r.into(), format!("{prefix}.{r}")))
                 .collect();
             for (role, values) in super::fisher_geometry::operands(
-                &key, rows, source.evidence, &geometry, pres[0].len(),
+                evidence_key, &applied_rows, source.evidence, &geometry, pres[0].len(),
             )? {
                 let address = format!("{prefix}.{role}");
                 supplemental.insert(address.clone(), values);
@@ -672,6 +717,9 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
     }
     ensure!(&native_seen==native_leaves,"native declaration is absent from the physical circuit");
     ensure!(!stages.is_empty() || !native_groups.is_empty(), "no inhabited numerical or native stages");
+    let represented:BTreeSet<_>=outcomes.values().filter_map(|o|if let FitDisposition::Fitted{worlds}=o{Some(worlds)}else{None})
+        .flat_map(|w|w.fit.iter().chain(&w.guard)).cloned().collect();
+    let packs=packs.into_iter().map(|(key,mut folds)|{folds.fit.retain(|id|represented.contains(id));folds.guard.retain(|id|represented.contains(id));(key,folds)}).collect();
     crate::wire::fitting::CompilationReceipt::validate_coverage(
         mode,
         &program.required_packs,
@@ -725,15 +773,16 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
             .transpose()?,
         stages,
     };
+    operation_rows.extend(measured_kernels.iter().filter_map(|op| source.evidence.stages.get(&op.key).map(|rows|(op.key.clone(),rows.clone()))));
     Ok(PreparedFit {
         request,
         required_packs: program.required_packs.clone(),
         packs,
         outcomes,
         obligations,
+        active_groups: active_groups.cloned(),
         pin_rails: source.evidence.pin_rails.clone(),
-        operation_rows: measured_kernels.iter()
-            .filter_map(|op| source.evidence.stages.get(&op.key).map(|rows| (op.key.clone(), rows.clone()))).collect(),
+        operation_rows,
         measured_kernels,
         native_groups,
         partial:active_groups.is_some(),
@@ -741,6 +790,7 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
         allocation,
         stage_replay: source.evidence.stage_replay.clone(),
         source_path: source.input.canonicalize()?,
+        stage_directory:stage_dir,
         source_directory: source
             .input
             .canonicalize()?

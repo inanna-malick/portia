@@ -965,6 +965,16 @@ class TestReloadMuxAndRngParity(unittest.TestCase):
                     self.assertFalse(sp.get("post_eos_final_layers"))
 
             sc_tensors = load_file(str(sidecar_out))
+            measured = [p["pre_divergence_cursor"] for p in resp_inline["pairwise_cursors"]
+                        if p.get("pre_divergence_cursor")]
+            for layer in req_base["qwen_turn"]["capture_layers"]:
+                for field, tensor in [("pre_mlp", "pre_divergence"), ("residual", "pre_divergence_residual"),
+                                      ("post_mlp_residual", "pre_divergence_post_mlp_residual")]:
+                    same_cursors = [p[lane][str(layer)][field] for p in measured
+                                    for lane in ("lane_a_layers", "lane_b_layers")]
+                    self.assertTrue(torch.equal(sc_tensors[f"{tensor}.{layer}"].float(),
+                                                torch.tensor(same_cursors, dtype=torch.float32)),
+                                    f"sidecar and inline mismatch for {field} at layer {layer}")
             self.assertIn("post_divergence_mean.1", sc_tensors)
             self.assertIn("sibling_pairs.post_pos_mean.1", sc_tensors)
             self.assertIn("sibling_pairs.post_neg_mean.1", sc_tensors)
