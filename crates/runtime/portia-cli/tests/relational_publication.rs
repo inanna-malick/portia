@@ -140,10 +140,7 @@ fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -
         }),
         placement: CircuitPlacementKind::DynamicRuntimeSpan,
         topology: Some(topo),
-        domain_spec: CircuitDomainSpec::Custom {
-            domain_name: "relational".into(),
-            metadata: BTreeMap::new(),
-        },
+        domain_spec: CircuitDomainSpec::DomainIndependent,
         circuit: Some(circuit),
         capture_stages: vec![],
         sidecar_bindings: vec![binding],
