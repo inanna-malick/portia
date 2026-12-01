@@ -13,6 +13,10 @@
 //! - [`concolic`], [`model_identity`], & [`export_safetensors`]: White-box `MAP-Elites` cliff explorer, checkpoint provenance attestation, and bounded-memory streaming `.safetensors` exporter.
 //! - [`tensor_vm`]: Declarative Tensor-Register VM compiler (universal BPE chunk lexer, `Base-1000` fixed-point ALU, `BBH` symbolic stacks, and synchronous `IFEval` Mealy automata).
 
+#[cfg(test)]
+#[path = "../tests/support/native_fixture.rs"]
+mod native_fixture;
+
 pub mod cartridge_compile;
 pub mod concolic;
 pub mod discovery;
@@ -91,7 +95,7 @@ mod downstream_api_witness {
     use crate::{
         apply_partial_rope_in_place,
         cartridge_compile::{
-            compile_cartridge, compile_cartridge_command, verify_wire_cartridge_bisimulation,
+            realize_native_leaves, verify_wire_cartridge_bisimulation,
             CompileSessionMutability, MountTarget, ObligationSource, PipeSlotObligationSpec,
             SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
         },

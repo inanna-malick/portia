@@ -152,6 +152,54 @@ class StageForwardTests(unittest.TestCase):
         for rows in states.values():
             self.assertGreater(rows[0, catalog], rows[1, catalog])
             self.assertGreater(rows[1, nonempty], rows[0, nonempty])
+        self.verify_sql_worker_wire(installed)
+
+    def verify_sql_worker_wire(self, checkpoint):
+        from qwen_worker.engine import LiveQwen35Engine
+        from qwen_worker.protocol import handle_worker_request
+
+        with mock.patch.dict(os.environ, {"PORTIA_DEVICE": "cpu", "PORTIA_DTYPE": "bfloat16"}):
+            engine = LiveQwen35Engine(str(checkpoint), "none", model_family="Qwen/Qwen3.5-0.8B")
+        self.addCleanup(engine.close)
+
+        def request(op, **fields):
+            return handle_worker_request(engine, {"op": op, **fields})
+
+        def constrained(bank, pen, phase, grammar, end):
+            pieces = ""
+            for index in range(16):
+                sampled = request("sample_token", bank=bank, pen=pen, phase=phase,
+                                  grammar_spec=grammar if index == 0 else None)
+                request("consume_token", bank=bank, token_id=sampled["token_id"])
+                pieces += sampled["token_piece"]
+                if pieces.endswith(end):
+                    return pieces
+            self.fail(f"{phase} remained open after 16 tokens: {pieces!r}")
+
+        hello = request("hello")
+        self.assertTrue(hello["executable_ready"])
+        self.assertEqual(hello["provenance"]["measured_hello"]["vocab_size"], 248320)
+        self.assertEqual(len(engine.tokenizer), 248077)
+        self.assertEqual(engine._sampling_vocabulary.plain_size, 248044)
+        from tokenizers.pre_tokenizers import ByteLevel
+        self.assertEqual(set(engine.tokenizer.convert_ids_to_tokens(list(range(256)))), set(ByteLevel.alphabet()))
+        surface = "".join(chr(i) for i in range(128)) + "Élodie ⚖️ 表𠮷"
+        tokens = engine.tokenizer.encode(surface, add_special_tokens=False)
+        self.assertEqual(engine.ll_tokenizer.decode_bytes(tokens), surface.encode())
+        request("prefill", bank="Prefill:User", text="<|im_start|>user\nInspect the database.<|im_end|>\n", reset_kv=True)
+        opening = request("prefill", bank="ThinkingStance", text="<|im_start|>assistant\n<think>\n")
+        self.assertEqual(opening["token_ids"], [248045, 74455, 198, 248068, 198])
+        think = request("generate_raw_tokens", bank="ThinkingStance", phase="ThinkingBody", prefix_slot_id="default",
+                        max_new_tokens=4, temperature=0., stop_token_ids=[248069, 248046, 248044], consume_stop_token=True)
+        self.assertEqual(think["text"], ".")
+        self.assertEqual(think["stop_reason"], {"kind": "stop_token", "token_id": 248069})
+        cursor = request("prefill", bank="OrientTrunk", text="\n\n[MODE:")
+        self.assertEqual(cursor["token_ids"], [271, 58, 22098, 25])
+        labels = [" PROBE]", " READ]", " WRITE]", " ASK]", " RESULT]", " ABSTAIN]"]
+        self.assertEqual(constrained("OrientTrunk", "RouterPen", "ModeLabel", {"LiteralSet": labels}, "]"), " PROBE]")
+        request("prefill", bank="ModePayload:Probe", text="\n<sql>\n")
+        self.assertEqual(constrained("ModePayload:Probe", "PayloadPen", "PayloadBody",
+                                     {"LarkGrammar": 'start: "SHOW TABLES;"'}, ";"), "SHOW TABLES;")
 
     @unittest.skipUnless(os.environ.get("PORTIA_STAGE_FORWARD_E2E") == "1", "requires the stage fingerprint CLI")
     def test_public_module_runs_with_rust_physical_readback(self):
@@ -194,45 +242,82 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None):
             if tokenizer.encode(literal, add_special_tokens=False) != [expected]:
                 raise ValueError(f"SQL runtime requires the registered Qwen3.5 token for {literal}")
     else:
-        vocab = {s: i for i, s in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+        # Mirror the registered cursor IDs in portia_core::bpe and its qwen_token_fixtures.
+        # Natural rows occupy 0..248044, followed by the contiguous control-token tail.
         pre = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-        merges = []
-        for literal in modes + observations + [user, "[MODE:"]:
-            spelling, = [text for text, _ in pre.pre_tokenize_str(literal)]
-            symbols = list(spelling)
+        spell = lambda s: pre.pre_tokenize_str(s)[0][0]
+        vocab = {s: i for i, s in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+        pinned = {
+            "MODE": 22098, "assistant": 74455, "\n\n": 271, " \n": 695,
+            " PRO": 5140, "BE": 11261, " READ": 18104, " AS": 5574, " WRITE": 37272,
+            " RESULT": 27604, " AB": 13732, "ST": 759, "AIN": 6622,
+        }
+        vocab.update({spell(piece): row for piece, row in pinned.items()})
+        pinned_rows = set(pinned.values())
+        available = (n for n in range(256, 248044) if n not in pinned_rows)
+        merges, rank = [], {}
+        # Build real BPE merges for SQL recipe contrasts and procedural worker observations.
+        # The closing bracket is its own token in all six labels.
+        lexical = [
+            *pinned, *observations, user, *[" " + m for m in [user, *observations] if not m.startswith(" ")],
+            " Abst", " I", " The", " Proceed", " Set", " Update", " Confirm", " Return", " Verify",
+            " Ins", " Check", "The", "UPDATE", "INSERT", "DELETE", " rows", " empty",
+        ]
+        for text in lexical:
+            symbols = list(spell(text))
             while len(symbols) > 1:
                 pairs = list(zip(symbols, symbols[1:]))
-                ranked = [(merges.index(pair), i) for i, pair in enumerate(pairs) if pair in merges]
-                index = min(ranked)[1] if ranked else 0
+                index = min(range(len(pairs)), key=lambda i: rank.get(pairs[i], len(rank)))
                 pair = pairs[index]
-                if pair not in merges:
+                if pair not in rank:
+                    rank[pair] = len(merges)
                     merges.append(pair)
-                token = "".join(pair)
-                vocab.setdefault(token, len(vocab))
-                symbols[index:index + 2] = [token]
+                piece = "".join(pair)
+                if piece not in vocab:
+                    vocab[piece] = next(available)
+                symbols[index:index + 2] = [piece]
+        # Keep dense, individually decodable rows without adding merges for placeholder words.
+        # llguidance and HF both address IDs by row, including rows between the sparse pinned IDs.
+        occupied = set(vocab.values())
+        vocab.update((f"~{i:x}~", i) for i in range(248044) if i not in occupied)
         backend = Tokenizer(models.BPE(vocab=vocab, merges=merges))
-        backend.pre_tokenizer = pre
-        backend.decoder = decoders.ByteLevel()
+        backend.pre_tokenizer, backend.decoder = pre, decoders.ByteLevel()
+        controls = {
+            248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>",
+            248058: "<tool_call>", 248059: "</tool_call>", 248066: "<tool_response>",
+            248067: "</tool_response>", 248068: "<think>", 248069: "</think>",
+        }
+        for row in range(248044, 248077):
+            text = controls.get(row, f"<|fixture_reserved_{row}|>")
+            if text in ordinary_markers:
+                backend.add_tokens([AddedToken(text, normalized=False, special=False)])
+            else:
+                backend.add_special_tokens([AddedToken(text, normalized=False, special=True)])
+            assert backend.token_to_id(text) == row
         tokenizer = PreTrainedTokenizerFast(
             tokenizer_object=backend, eos_token="<|im_end|>", pad_token="<|endoftext|>",
             additional_special_tokens=["<|im_start|>"],
+            clean_up_tokenization_spaces=False,
         )
-        tokenizer.add_tokens([AddedToken(s, normalized=False, special=False) for s in ordinary_markers])
         tokenizer.chat_template = (
             "{% for m in messages %}{{ '<|im_start|>' ~ m.role ~ '\n' ~ m.content ~ '<|im_end|>\n' }}{% endfor %}"
             "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{% endif %}"
         )
         # All tokenized text, including protocol delimiters, remains independently decodable.
         tokenizer.save_pretrained(path)
+        assert tokenizer.encode("[MODE:", add_special_tokens=False) == [58, 22098, 25]
+        for literal, expected in zip(modes, ([13732, 759, 6622, 60], [5574, 42, 60], [5140, 11261, 60],
+                                              [18104, 60], [27604, 60], [37272, 60]), strict=True):
+            assert tokenizer.encode(literal, add_special_tokens=False) == expected, literal
     ids = {s: tokenizer.encode(s, add_special_tokens=False) for s in
            [*modes, *observations, user, "[MODE:", "<|im_start|>", "<|im_end|>", *ordinary_markers]}
     for text, tokens in ids.items():
-        if not tokens or (tokenizer_snapshot is None and len(tokens) != 1) or tokenizer.decode(tokens, skip_special_tokens=False) != text:
+        if not tokens or tokenizer.decode(tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False) != text:
             raise ValueError(f"fixture BPE failed to round-trip {text!r}: {tokens}")
     assert tokenizer.decode(tokenizer.encode("Élodie ⚖️ 表", add_special_tokens=False)) == "Élodie ⚖️ 表"
     hidden = 32
     cfg = Qwen3_5TextConfig(
-        vocab_size=len(tokenizer), hidden_size=hidden, intermediate_size=64, num_hidden_layers=3,
+        vocab_size=248320, hidden_size=hidden, intermediate_size=64, num_hidden_layers=3,
         num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
         layer_types=["full_attention"] * 3, dtype="bfloat16", tie_word_embeddings=False,
@@ -250,8 +335,10 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None):
         # reads those cached directions even though its last consumed tokens are identical.
         for i, marker in enumerate(markers):
             tokens = {ids[marker][0]}
-            if not marker.startswith("<"):
-                tokens.add(tokenizer.encode(" " + marker, add_special_tokens=False)[0])
+            if not marker.startswith(("<", " ")):
+                first = tokenizer.encode(" " + marker, add_special_tokens=False)[0]
+                if tokenizer.decode([first]).strip():
+                    tokens.add(first)
             for token in tokens:
                 emb[token, 1] = 1.
                 emb[token, i + 2] = 2.
@@ -280,7 +367,7 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None):
         "family": "Qwen/Qwen3.5-0.8B", "revision": "tiny-stage-fixture",
         "hidden_size": hidden, "base_intermediate_size": 64, "candidate_layers": [1, 2],
         "wire_style": "post_think_direct", "compute_dtype": "bfloat16",
-        "token_ids": ids, "registered_qwen_tokenizer": tokenizer_snapshot is not None,
+        "token_ids": ids, "registered_qwen_tokenizer": True, "tokenizer_source": "fixture" if tokenizer_snapshot is None else "snapshot",
         "observation_features": {s: 14 + i for i, s in enumerate(markers)},
         "compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B", "compute_dtype": "bfloat16",
                           "checkpoint_config_sha256": compute_rust_parity_checkpoint_config_sha256(path),

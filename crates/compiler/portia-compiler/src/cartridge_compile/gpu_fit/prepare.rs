@@ -28,7 +28,7 @@ pub struct FitSource<'a, D> {
     pub widened_slots: usize,
     pub placement: Option<&'a crate::wire::placement::PlacementMeasurements>,
     pub obligations: &'a [PipeSlotObligationSpec],
-    pub scoped_hosts: BTreeMap<&'a str, usize>,
+    pub scoped_gates: super::super::category_v2::VerifiedScopedGates,
 }
 
 pub(super) fn selectors(
@@ -421,7 +421,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
         if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
-                source.scoped_hosts.get(evidence_key.as_str()) == Some(&wire.host_mlp_layer),
+                source.scoped_gates.matches(evidence_key.as_str(), wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }
@@ -447,7 +447,18 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
-            if registered==Some(None){continue;}
+            let physical_sibling = scoped && source.scoped_gates.observed_sibling(&key, r)?;
+            ensure!(!physical_sibling || registered.is_some(), "{key}: missing replay classification for a measured sibling");
+            if registered == Some(None) {
+                ensure!(mode == CompilationMode::WindTunnelRapid,
+                    "release stage {key} lacks the physical intervention history for {} row {}", r.world_id, r.row);
+                // A deflated lane still has measured static operands. Replaying its
+                // tokens through stock weights cannot reconstruct its intervention.
+                if active_groups.is_some() || source.evidence.stage_replay.is_some()
+                    || !group.predecessor_groups.is_empty() || !physical_sibling {
+                    continue;
+                }
+            }
             applied_rows.push(r.clone());
             ensure!(
                 known.insert((r.role, r.row)),

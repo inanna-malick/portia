@@ -143,6 +143,9 @@ pub struct DynamicBankRelease {
     pub bank_payloads_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrent_shutters: Option<recurrent::VerifiedShutterReplay>,
+    /// Original native compilation, installed projection and physical guard cohort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_origin_sha256: Option<String>,
     pub replay_sha256: String,
 }
 impl DynamicBankRelease {
@@ -177,9 +180,17 @@ impl DynamicBankRelease {
                 &self.bank_payloads_sha256,
             ),
         )?;
-        match self.recurrent_shutter_sha256()? {
-            Some(sha) => hash_record(b"portia.dynamic_release.recurrent.v1", &(overlay, sha)),
-            None => Ok(overlay),
+        match (self.recurrent_shutter_sha256()?, &self.native_origin_sha256) {
+            (Some(proof), Some(origin)) if portia_core::provenance::is_valid_sha256_hex(origin) => {
+                hash_record(
+                    b"portia.dynamic_release.recurrent.v2",
+                    &(overlay, proof, origin),
+                )
+            }
+            (None, None) => Ok(overlay),
+            _ => Err(invalid(
+                "a recurrent release requires its original native compilation and shutter proof",
+            )),
         }
     }
 
@@ -238,6 +249,23 @@ impl DynamicBankRelease {
             .compilation
             .as_ref()
             .ok_or_else(|| invalid("a dynamic bank release requires its compilation receipt"))?;
+        match (
+            &self.installed_substrate.recurrent_host,
+            &receipt.native_origin,
+        ) {
+            (Some(host), Some(origin)) => {
+                origin.validate_for_overlay(&self.installed_substrate.sha256, host, receipt)?;
+                if self.native_origin_sha256.as_ref() != Some(&origin.physical_sha256()?) {
+                    return Err(invalid("native origin differs from the release commitment"));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(invalid(
+                    "an installed recurrent host requires its original native compilation",
+                ))
+            }
+        }
         let grammar_only = receipt.stages.len() == 1
             && matches!(
                 receipt.stages.values().next(),
@@ -366,6 +394,12 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
     pub fn verify_dynamic_bank_release(&self) -> Result<(), V2CompilerError> {
         if let Some(release) = &self.bank_release {
             release.validate(self)?;
+        } else if self
+            .compilation
+            .as_ref()
+            .is_some_and(|receipt| receipt.native_origin.is_some())
+        {
+            return Err(invalid("native origin requires an exhaustive bank release for its installed recurrent host"));
         }
         Ok(())
     }
@@ -387,17 +421,22 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         installed_substrate: InstalledSubstrate,
         proof: Option<recurrent::VerifiedShutterReplay>,
     ) -> Result<(), V2CompilerError> {
+        let receipt = self
+            .compilation
+            .as_ref()
+            .ok_or_else(|| invalid("bind compilation receipt before bank routing"))?;
         let mut release = DynamicBankRelease {
             routing: routing.clone(),
             compute_dtype: self
                 .checkpoint_compatibility
                 .as_ref()
                 .map_or(portia_core::ComputeDtype::Bfloat16, |k| k.compute_dtype()),
-            mode: self
-                .compilation
+            mode: receipt.mode,
+            native_origin_sha256: receipt
+                .native_origin
                 .as_ref()
-                .ok_or_else(|| invalid("bind compilation receipt before bank routing"))?
-                .mode,
+                .map(|origin| origin.physical_sha256())
+                .transpose()?,
             installed_substrate,
             widened_slots: self.widened_slots,
             bank_payloads_sha256: self.physical_executable_sha256()?,

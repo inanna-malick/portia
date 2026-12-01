@@ -10,7 +10,15 @@ from tokenizers import Tokenizer, models
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 
-def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=False, spectral=False):
+def prepare_pin(
+    root,
+    transported=False,
+    *,
+    linear_null=False,
+    leaky_reader=False,
+    spectral=False,
+    shutter=False,
+):
     torch.manual_seed(8721)
     config = Qwen3_5TextConfig(
         vocab_size=96,
@@ -41,7 +49,7 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
     if transported:
         # Finite but weak rows in two residual directions model an observable,
         # low-energy subspace. The fixture declares their conditioning.
-        embed[:, :2].mul_(1e-5)
+        embed[:, :2].mul_(1e-8 if shutter else 1e-5)
         for block in model.model.layers:
             attn = (
                 block.linear_attn.out_proj
@@ -75,9 +83,9 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
 
         if spectral:
             # Rotate a low-amplitude, anisotropic two-dimensional word band.
-            a,b=embed[:,0].clone(),embed[:,1].clone()*.25
-            embed[:,0].copy_(.6*a-.8*b)
-            embed[:,1].copy_(.8*a+.6*b)
+            a, b = embed[:, 0].clone(), embed[:, 1].clone() * 0.25
+            embed[:, 0].copy_(0.6 * a - 0.8 * b)
+            embed[:, 1].copy_(0.8 * a + 0.6 * b)
         if linear_null:
             # Equal nonzero tied-word columns admit an exact opposite-direction
             # linear null; the nonlinear full-vocabulary guard remains mandatory.
@@ -125,6 +133,8 @@ def prepare_pin(root, transported=False, *, linear_null=False, leaky_reader=Fals
         "read_b",
     ]
     names += [f"ordinary_{i}" for i in range(len(names), config.vocab_size)]
+    if shutter:
+        names[15:21] = ["<|im_start|>", "user", "<think>", "carry", "scratch", "</sql>"]
     Tokenizer(models.BPE({s: i for i, s in enumerate(names)}, [])).save(
         str(base / "tokenizer.json")
     )
@@ -286,29 +296,59 @@ def verify_pin(root):
 def propose(root):
     import os
     import subprocess
-    scripts=Path(__file__).resolve().parents[4]/"scripts"
-    subprocess.run([sys.executable,"-m","mech_interp.circuit_gpu_fitter","--request",str(root/"spectral_request.json"),
-        "--response",str(root/"proposal.json"),"--checkpoint",str(root/"base"),"--device","cpu"],
-        env={**os.environ,"PYTHONPATH":str(scripts),"OMP_NUM_THREADS":"1"},check=True)
+
+    scripts = Path(__file__).resolve().parents[4] / "scripts"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mech_interp.circuit_gpu_fitter",
+            "--request",
+            str(root / "spectral_request.json"),
+            "--response",
+            str(root / "proposal.json"),
+            "--checkpoint",
+            str(root / "base"),
+            "--device",
+            "cpu",
+        ],
+        env={**os.environ, "PYTHONPATH": str(scripts), "OMP_NUM_THREADS": "1"},
+        check=True,
+    )
+
+
+def capture_shutter(root):
+    from mech_interp.circuit_gpu_fitter.rail_capture import capture_rail
+
+    capture_rail(
+        root / "phase-request.json",
+        root / "phase-observed.json",
+        baseline=root / "base",
+        producer=root / "active",
+        device="cpu",
+    )
+
 
 def capture_rail(root):
-    import os
-    import subprocess
     from safetensors import safe_open
-    from safetensors.torch import load_file,save_file
+    from safetensors.torch import load_file, save_file
+    from mech_interp.circuit_gpu_fitter.rail_capture import capture_rail as capture
 
-    scripts=Path(__file__).resolve().parents[4]/"scripts"
-    subprocess.run([sys.executable,"-m","mech_interp.circuit_gpu_fitter","--request",str(root/"request.json"),
-                    "--response",str(root/"consumer.json"),"--rail-baseline",str(root/"base"),"--checkpoint",str(root/"producer"),"--device","cpu"],
-                   env={**os.environ,"PYTHONPATH":str(scripts),"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1"},check=True)
-    witness=json.loads((root/"consumer.json").read_text())
-    file=root/witness["capture_file"]
-    with safe_open(file,framework="pt") as archive:
-        meta=archive.metadata()
-    tensors=load_file(file)
-    consumer=tensors["consumer"]
-    plain=tensors["base_guard_logits"]
-    altered=tensors["producer_guard_logits"]
+    capture(
+        root / "request.json",
+        root / "consumer.json",
+        baseline=root / "base",
+        producer=root / "producer",
+        device="cpu",
+    )
+    witness = json.loads((root / "consumer.json").read_text())
+    file = root / witness["capture_file"]
+    with safe_open(file, framework="pt") as archive:
+        meta = archive.metadata()
+    tensors = load_file(file)
+    consumer = tensors["consumer"]
+    plain = tensors["base_guard_logits"]
+    altered = tensors["producer_guard_logits"]
     for name, indices in [
         ("short", [0, 1]),
         ("duplicate", [0] * len(plain)),
@@ -328,11 +368,20 @@ def capture_rail(root):
         root / "reverse_inputs.safetensors",
         metadata=meta,
     )
-    print(json.dumps({"producer_all_vocab_max_logit":(plain.float()-altered.float()).abs().amax().item()}))
-
+    print(
+        json.dumps(
+            {
+                "producer_all_vocab_max_logit": (plain.float() - altered.float())
+                .abs()
+                .amax()
+                .item()
+            }
+        )
+    )
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     with torch.inference_mode():
@@ -346,7 +395,11 @@ if __name__ == "__main__":
                 root, True, leaky_reader=True
             ),
             "capture_rail": capture_rail,
+            "capture_shutter": capture_shutter,
+            "prepare_shutter": lambda root: prepare_pin(root, True, shutter=True),
             "verify_pin": verify_pin,
             "propose": propose,
-            "prepare_rail_spectral":lambda root:prepare_pin(root,True,spectral=True),
+            "prepare_rail_spectral": lambda root: prepare_pin(
+                root, True, spectral=True
+            ),
         }[sys.argv[1]](Path(sys.argv[2]))

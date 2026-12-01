@@ -1,3 +1,6 @@
+use crate::wire as wire_api;
+#[path = "../../../tests/support/recurrent_origin.rs"]
+mod recurrent_origin;
 use super::*;
 use crate::wire::fitting::{CompilationMode, CompilationReceipt, FitDisposition, WorldFolds};
 use crate::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
@@ -85,6 +88,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         )
     };
     cart.compilation = Some(CompilationReceipt {
+        native_origin: None,
         mode,
         plan_sha256: sha.clone(),
         capture_sha256: sha.clone(),
@@ -237,6 +241,7 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     let old = cart.bank_release.take().unwrap();
     let slot = crate::ir_id::ClipboardSlotId::new_local();
     let host = RecurrentHost {
+        protected_siblings:Vec::new(),
         pin_executable_sha256: "c".repeat(64),
         slots: vec![RecurrentHostSlot {
             slot,
@@ -258,6 +263,12 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     assert!(cart
         .bind_dynamic_bank_release(&old.routing, installed.clone())
         .is_err());
+    let original = recurrent_origin::origin(
+        cart.compilation.as_ref().unwrap(),
+        &installed,
+        &old.installed_substrate.sha256,
+    );
+    cart.compilation.as_mut().unwrap().native_origin = Some(Box::new(original));
     let layer = LayerIndex::new(0);
     let entry = &cart.banks[&ThinkingStance.into()][&layer][0];
     let driver = ShutterDriver {
@@ -340,6 +351,41 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
         WireCartridgeManifestJson::from_json_str(&cart.to_json_compact().unwrap()).unwrap(),
         cart
     );
+    let mut changed_source = cart.clone();
+    changed_source
+        .compilation
+        .as_mut()
+        .unwrap()
+        .native_origin
+        .as_mut()
+        .unwrap()
+        .source_manifest_sha256 = "e".repeat(64);
+    assert!(changed_source.verify_dynamic_bank_release().is_err());
+    let previous = changed_source.bank_release.take().unwrap();
+    changed_source
+        .bind_dynamic_bank_release_with_shutters(
+            &previous.routing,
+            previous.installed_substrate.clone(),
+            previous.recurrent_shutters.clone(),
+        )
+        .unwrap();
+    let replacement = changed_source.bank_release.as_ref().unwrap();
+    assert_eq!(
+        replacement.recurrent_shutter_sha256().unwrap(),
+        ready.recurrent_shutter_sha256().unwrap()
+    );
+    assert_ne!(replacement.replay_sha256, ready.replay_sha256);
+    let mut unratified = cart.clone();
+    unratified.bank_release = None;
+    assert!(unratified.verify_dynamic_bank_release().is_err());
+    let mut dropped_origin = cart.clone();
+    dropped_origin.compilation.as_mut().unwrap().native_origin = None;
+    dropped_origin
+        .bank_release
+        .as_mut()
+        .unwrap()
+        .native_origin_sha256 = None;
+    assert!(dropped_origin.verify_dynamic_bank_release().is_err());
     cart.bank_release.as_mut().unwrap().recurrent_shutters = None;
     assert!(cart.verify_dynamic_bank_release().is_err());
 }
