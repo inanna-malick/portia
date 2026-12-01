@@ -14,11 +14,11 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     let empty_schemas = inspect_all_table_schemas(&empty_conn).unwrap();
     assert!(empty_schemas.is_empty());
     assert_eq!(
-        compile_sqlite_lark_grammar_for_schemas(&empty_schemas, Mode::Read),
+        compile_portable_lark_grammar_for_schemas_for_dialect(&empty_schemas, Mode::Read, crate::SqlDialectKind::Sqlite),
         sealed_mode_empty_payload_spec(Mode::Read)
     );
     assert_eq!(
-        compile_portable_lark_grammar_for_schemas(&empty_schemas, Mode::Write),
+        compile_portable_lark_grammar_for_schemas_for_dialect(&empty_schemas, Mode::Write, crate::SqlDialectKind::Sqlite),
         sealed_mode_empty_payload_spec(Mode::Write)
     );
 
@@ -71,11 +71,11 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
                 Err(crate::SqlBindError::ReadOnlyView(ref name)) if name == "v_order_summary"), "{sql} on {dialect}");
         }
     }
-    let GrammarCartridgeSpec::LarkGrammar(write_lark) = compile_portable_lark_grammar_for_schemas(&schemas, Mode::Write)
+    let GrammarCartridgeSpec::LarkGrammar(write_lark) = compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Write, crate::SqlDialectKind::Sqlite)
         else { panic!("expected DML grammar for catalog with writable base tables"); };
     verify_lark_suite("view_dml", write_lark, vec!["DELETE FROM loose WHERE x IS NULL;".into()],
         view_writes.into_iter().map(String::from).collect());
-    assert_eq!(compile_portable_lark_grammar_for_schemas(std::slice::from_ref(view), Mode::Write),
+    assert_eq!(compile_portable_lark_grammar_for_schemas_for_dialect(std::slice::from_ref(view), Mode::Write, crate::SqlDialectKind::Sqlite),
         sealed_mode_empty_payload_spec(Mode::Write));
 
     let ddl = normalize_connection_schema_ddl(&conn).unwrap();
@@ -131,12 +131,12 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
     );
 
     let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
-        compile_portable_lark_grammar_for_schemas(&schemas, Mode::Probe)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Probe, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected Probe LarkGrammar");
     };
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
-        compile_portable_lark_grammar_for_schemas(&schemas, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected Read LarkGrammar");
     };
@@ -149,12 +149,12 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         ],
     )];
     let GrammarCartridgeSpec::LarkGrammar(t_read_lark) =
-        compile_portable_lark_grammar_for_schemas(&t_schema, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&t_schema, Mode::Read, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected t Read LarkGrammar");
     };
     let GrammarCartridgeSpec::LarkGrammar(t_write_lark) =
-        compile_portable_lark_grammar_for_schemas(&t_schema, Mode::Write)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&t_schema, Mode::Write, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected t Write LarkGrammar");
     };

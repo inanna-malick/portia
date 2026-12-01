@@ -47,13 +47,20 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         ),
     ];
 
+    // The native mask knows the catalog spelling following an arbitrary
+    // qualifier. The AST binder resolves that qualifier against this FROM.
+    let unresolved_alias = "SELECT absent.id FROM t1 a JOIN t2 b ON a.id = b.id;";
+    assert!(crate::bind_sql_for_dialect(unresolved_alias, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+
     let read_suite = GrammarAuditSuite {
         name: "select_scoping_and_word_boundaries_read".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &schemas,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
+            unresolved_alias.into(),
             "SELECT id, t1_only_num, t1_only_txt FROM t1 WHERE (id = 1) OR (t1_only_num = 2);".into(),
             "SELECT t1.id, t1_only_num, t2_only_txt FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.id > 0;".into(),
             "SELECT t1.t1_only_txt, SUM(t2.t2_only_num) FROM t1 JOIN t2 USING (id) GROUP BY t1.t1_only_txt HAVING SUM(t2.t2_only_num) >= 1;".into(),
@@ -62,10 +69,14 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "SELECT COUNT (*) FROM t1;".into(),
             "SELECT CAST (id AS TEXT) FROM t1;".into(),
             "SELECT a.id, t1_only_txt, b.t2_only_num FROM t1 a JOIN t2 b ON a.id = b.id;".into(),
+            "SELECT id FROM t1 a JOIN t2 b USING (id);".into(),
+            "SELECT a.t1_only_num FROM t1 a JOIN t1 b ON a.id = b.id;".into(),
+            "SELECT a.id FROM t1 a JOIN t2 b ON a.id=b.id UNION ALL SELECT id FROM t2;".into(),
             "SELECT e.* FROM t1 AS e;".into(),
             "SELECT id FROM t1 UNION ALL SELECT id FROM t2 UNION ALL SELECT id FROM t1;".into(),
             "SELECT id FROM t1 UNION ALL SELECT id FROM t2;".into(),
-            "SELECT id FROM t1 WHERE id = 999999999999999999;".into(),
+            "SELECT id FROM t1 WHERE id = 9223372036854775807;".into(),
+            "SELECT id FROM t1 WHERE id = -9223372036854775808;".into(),
         ],
         must_reject: vec![
             // Cap compound_operator to at most 1 set operator:
@@ -82,8 +93,8 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "SELECT cOuNt(*) FROM t1;".into(),
             "SELECT cAsT(id AS TEXT) FROM t1;".into(),
             "SELECT id FROM t1 WHERE EXISTS  (SELECT 1 FROM t2 WHERE t2.id = t1.id);".into(),
-            // `NUMERIC_LITERAL` >18 integer digits rejected:
-            "SELECT * FROM t1 WHERE id = 1000000000000000000;".into(),
+            // The integer part is bounded even with a following exponent.
+            "SELECT * FROM t1 WHERE id = 10000000000000000000;".into(),
             // Open-class table aliases, CTEs, derived tables, and Postgres-invalid HAVING column_alias:
             "SELECT net_read.id FROM t1;".into(),
             "SELECT * FROM (t1 JOIN t2 ON t1.id = t2.id);".into(),
@@ -101,6 +112,15 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
             "SELECT * FROM t1 WHERE t2_only_num = 5;".into(),
             // Wrong explicit table qualifier:
             "SELECT t1.t2_only_num FROM t1 JOIN t2 ON t1.id = t2.id;".into(),
+            "SELECT t1_only_num FROM t1 a JOIN t1 b ON a.id = b.id;".into(),
+            "SELECT a.id FROM t1 a JOIN t1 b ON t1_only_num = b.t1_only_num;".into(),
+            "SELECT id FROM t1 a JOIN t2 b ON a.id = b.id;".into(),
+            "SELECT a.id FROM t1 a JOIN t2 b ON id = b.id;".into(),
+            "SELECT 1, id FROM t1 a JOIN t2 b ON a.id = b.id;".into(),
+            "SELECT a.id FROM t1 a JOIN t2 b ON a.id = b.id WHERE id = 1;".into(),
+            "SELECT a.id + SUM(b.t2_only_num) FROM t1 a JOIN t2 b ON a.id = b.id GROUP BY id;".into(),
+            "SELECT SUM(b.t2_only_num) FROM t1 a JOIN t2 b ON a.id = b.id GROUP BY a.id HAVING id > 0;".into(),
+            "SELECT a.t1_only_txt FROM t1 a JOIN t2 b ON a.id = b.id ORDER BY id;".into(),
             // Unqualified shared column `id` in JOIN ([30]):
             "SELECT id, t1_only_num, t2_only_txt FROM t1 JOIN t2 ON t1.id = t2.id;".into(),
             "SELECT t1.id FROM t1 JOIN t2 ON id = t2.id;".into(),
@@ -239,9 +259,10 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     ];
     let write_suite = GrammarAuditSuite {
         name: "dml_scalar_and_required_text_pk_write".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &write_schemas,
             Mode::Write,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "UPDATE t1 SET t1_only_num = t1.t1_only_num + 1 WHERE t1.id = 1;".into(),
@@ -299,9 +320,10 @@ fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold(
 
     let sqlite_read_suite = GrammarAuditSuite {
         name: "room3_three_table_using_agg_and_bounds_sqlite".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &three_tables,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // 2-of-3 table USING on shared column `acct_id` (both with and without projecting `acct_id`):
@@ -470,9 +492,10 @@ fn using_where_having_scalar_funcs_five_plus_tables_three_table_chains_and_subqu
 
     let read_suite = GrammarAuditSuite {
         name: "using_all_four_dead_ends_6tbl_read".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &six_tables,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // (a) & (b): Unqualified `USING (left_id)` in `WHERE`, `HAVING`, `ORDER BY`, and scalar/agg functions with `>= 5` tables probed:
@@ -538,9 +561,10 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         composite_without_rowid,
         pure_junction,
     ];
-    let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas(
+    let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
         &schemas,
         Mode::Write,
+        crate::SqlDialectKind::Sqlite,
     ));
     assert!(
         !write_lark.contains("{0,15}") && !write_lark.contains("{1,16}"),
@@ -676,9 +700,10 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
     ];
     let four_suite = GrammarAuditSuite {
         name: "four_table_using_left_composite_collision".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &four_tables,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             // Non-colliding 3-table 2-USING chain (`t0` lacks `c_key`, `t3` lacks `a_key`):
@@ -714,9 +739,10 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         .collect();
     let eight_suite = GrammarAuditSuite {
         name: "eight_tables_all_shared_using".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &eight_shared,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "SELECT org_id, val_6, val_7 FROM tbl_6 JOIN tbl_7 USING (org_id) WHERE org_id = 42;".into(),

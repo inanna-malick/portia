@@ -508,21 +508,21 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
 
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
-            compile_sqlite_lark_grammar_for_schemas(&schemas, unconstrained_mode),
+            compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, unconstrained_mode, crate::SqlDialectKind::Sqlite),
             GrammarCartridgeSpec::Unconstrained
         );
     }
     assert_eq!(
-        compile_sqlite_lark_grammar_for_schemas(&[], Mode::Read),
+        compile_portable_lark_grammar_for_schemas_for_dialect(&[], Mode::Read, crate::SqlDialectKind::Sqlite),
         sealed_mode_empty_payload_spec(Mode::Read)
     );
     assert_eq!(
-        compile_portable_lark_grammar_for_schemas(&[], Mode::Write),
+        compile_portable_lark_grammar_for_schemas_for_dialect(&[], Mode::Write, crate::SqlDialectKind::Sqlite),
         sealed_mode_empty_payload_spec(Mode::Write)
     );
 
     let GrammarCartridgeSpec::LarkGrammar(probe_lark) =
-        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Probe)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Probe, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected LarkGrammar for Mode::Probe");
     };
@@ -541,7 +541,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     );
 
     let GrammarCartridgeSpec::LarkGrammar(read_lark) =
-        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Read)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected LarkGrammar for Mode::Read");
     };
@@ -561,7 +561,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     );
 
     let GrammarCartridgeSpec::LarkGrammar(write_lark) =
-        compile_sqlite_lark_grammar_for_schemas(&schemas, Mode::Write)
+        compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Write, crate::SqlDialectKind::Sqlite)
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };

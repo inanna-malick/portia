@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use super::select_scoping::ScopedColumnTyping;
+use crate::backend::SqlDialectKind;
 
 pub(super) fn emit_scalar_args(
     out: &mut String,
@@ -11,7 +12,7 @@ pub(super) fn emit_scalar_args(
     allow_aggregate: bool,
     allow_dialect_calls: bool,
 ) {
-    let strict = typing.strict_pg_operands;
+    let strict = typing.dialect == SqlDialectKind::Postgres;
     let text_leaf = if typing.text_col_ref_rhs.is_some() {
         format!("STRING_LITERAL | {scope}text_col_ref")
     } else {
@@ -37,6 +38,9 @@ pub(super) fn emit_scalar_args(
         if typing.non_num_col_ref_rhs.is_some() {
             let _ = write!(dates, " | {scope}non_num_col_ref");
         }
+        if depth == 0 {
+            let _ = writeln!(out, "{arg}text: {text_leaf}");
+        }
         if depth == 1 {
             let inner = format!("{scope}arg0_");
             let cast = if strict {
@@ -50,7 +54,7 @@ pub(super) fn emit_scalar_args(
             let _ = writeln!(out, "{arg}text_leaf: {text_leaf}\n{arg}text_call: STR_FUNC1_OPEN {arg}text_leaf \")\" | SUBSTR_OPEN {arg}text_leaf \",\" {inner}num ( \",\" {inner}num )? \")\" | REPLACE_OPEN {arg}text_leaf \",\" {arg}text_leaf \",\" {arg}text_leaf \")\"");
             measures.push(format!("{arg}text_call | LENGTH_OPEN {arg}text_leaf \")\""));
             let _ = writeln!(out, "{arg}text: {arg}text_leaf | {arg}text_call | CAST_OPEN {inner}value K_AS text_cast_type \")\" | coalesce_open {arg}text_leaf ( \",\" {arg}text_leaf )+ \")\"");
-            if typing.sqlite_functions {
+            if typing.dialect == SqlDialectKind::Sqlite {
                 measures.push(format!("sqlite_binary_open {inner}value \",\" {inner}value \")\" | sqlite_iif_open {inner}value \",\" {inner}value \",\" {inner}value \")\""));
             }
             if allow_dialect_calls {
@@ -84,7 +88,9 @@ pub(super) fn emit_scalar_args(
             values.push(format!("CAST_OPEN {scope}arg0_value K_AS \"BOOLEAN\"i \")\" | coalesce_open {scope}arg0_value ( \",\" {scope}arg0_value )+ \")\" | NULLIF_OPEN {scope}arg0_value \",\" {scope}arg0_value \")\""));
         }
         let nonliteral = values[1..].join(" | ");
-        let _ = writeln!(out, "{arg}value: {arg}and ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
+        // Inline the first operand spine. Later arithmetic, comparison, AND and
+        // OR tails retain their precedence without four simultaneous parser returns.
+        let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
         let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: cmp_op {arg}arith | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( d{depth}_subquery_stmt | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {nonliteral} | \"(\" {arg}value \")\" | {arg}value_case");
         if scope == "sc_" {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) ( arg_arith_op {arg}atom )* {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
@@ -102,12 +108,23 @@ pub(super) fn emit_scalar_args(
     }
 }
 
-pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, strict: bool) {
+/// SQL dialect aggregates usable inside the same scalar/aggregate operand budget.
+pub(super) fn dialect_aggregates(dialect: SqlDialectKind, value: &str, text: &str) -> String {
+    match dialect {
+        SqlDialectKind::Sqlite => format!(r#" | group_concat_open ( K_DISTINCT {value} | {value} ( "," {value} )? ) ")""#),
+        SqlDialectKind::Postgres => format!(r#" | pg_string_agg_open K_DISTINCT? {text} "," {text} ")""#),
+        SqlDialectKind::MySql => format!(r#" | group_concat_open K_DISTINCT? {value} ( "," {value} )* ( K_SEPARATOR STRING_LITERAL )? ")""#),
+    }
+}
+
+pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, dialect: SqlDialectKind) {
+    let strict = dialect == SqlDialectKind::Postgres;
     for depth in 0..=1 {
         let arg = format!("{scope}d{depth}_agg_");
         let operand = format!("{scalar}arg{depth}_");
         let measure = if strict { "num" } else { "value" };
         let mut core = format!("count_open ( \"*\" | K_DISTINCT? {operand}value ) \")\" | agg_open K_DISTINCT? {operand}{measure} \")\"");
+        core.push_str(&dialect_aggregates(dialect, &format!("{operand}value"), &format!("{operand}text")));
         if depth == 1 {
             let inner = format!("{scope}d0_agg_");
             let cast = if strict {

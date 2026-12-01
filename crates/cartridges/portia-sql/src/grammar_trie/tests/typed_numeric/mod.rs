@@ -15,7 +15,6 @@ use proptest::prelude::*;
 
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::{
-    compile_portable_lark_grammar_for_schemas,
     compile_portable_lark_grammar_for_schemas_for_dialect,
 };
 
@@ -233,7 +232,7 @@ fn explicit_cte_output_columns_bind_and_continue_after_a_correlated_aggregate() 
         ),
     ];
     let prefix = "WITH alternatives(tier,credit) AS (SELECT classes.label,SUM(facts.units*(SELECT tariffs.unit_price FROM tariffs WHERE tariffs.class_id=classes.class_id AND tariffs.day<=10 ORDER BY tariffs.day DESC LIMIT 1)) FROM facts JOIN classes ON classes.class_id IN (SELECT class_id FROM tariffs WHERE day<=facts.units) GROUP BY classes.class_id,classes.label ORDER BY classes.label)";
-    let grammar = compile_portable_lark_grammar_for_schemas(&schemas, Mode::Read);
+    let grammar = compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, crate::SqlDialectKind::Sqlite);
     let verifier = build_sql_verifier(grammar);
     for tail in [
         "SELECT tier,credit FROM alternatives ORDER BY credit;",
@@ -451,6 +450,38 @@ fn check_wide_projections(tokenizer: TokenizerHarness, shapes: &[(usize, usize, 
 }
 
 #[test]
+fn nested_aggregates_follow_dialect_and_call_layout() {
+    let schemas = [TableSchema::new("records", vec![col_nn("weight", "INTEGER"), col_nn("label", "TEXT"), col_nn("enabled", "BOOLEAN")])];
+    for dialect in SqlDialectKind::ALL {
+        let (aggregate, foreign) = match dialect {
+            SqlDialectKind::Sqlite => ("TOTAL(weight)", "GROUP_CONCAT(label SEPARATOR ',')"),
+            SqlDialectKind::Postgres => ("STRING_AGG(label, ',')", "TOTAL(weight)"),
+            SqlDialectKind::MySql => ("GROUP_CONCAT(label SEPARATOR ',')", "TOTAL(weight)"),
+        };
+        let grammar = crate::compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, dialect);
+        let mut accepted = vec![
+            format!("SELECT COALESCE({aggregate}, NULL) FROM records;"),
+            "SELECT ROUND (weight), NULLIF (weight, 0), SUBSTR (label, 1) FROM records;".into(),
+        ];
+        if dialect == SqlDialectKind::Sqlite {
+            accepted.push("SELECT COALESCE(GROUP_CONCAT(label, ','), '') FROM records;".into());
+            accepted.push("SELECT (SELECT TOTAL(r.weight) FROM records r);".into());
+        }
+        let mut rejected = vec![format!("SELECT COALESCE({foreign}, NULL) FROM records;")];
+        if dialect == SqlDialectKind::Postgres {
+            rejected.push("SELECT SUM(r.enabled) FROM records r;".into());
+        }
+        verify_suite_on_synthetic_and_qwen35(&GrammarAuditSuite {
+            name: format!("nested_dialect_aggregates_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(extract_lark(grammar)),
+            must_accept: accepted,
+            must_reject: rejected,
+            max_step_micros_budget: 500_000,
+        });
+    }
+}
+
+#[test]
 fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
     let mut schemas = fermentation_schema();
     schemas.push(TableSchema::new("notes", vec![col_pk("note_id", "INTEGER")]));
@@ -483,7 +514,7 @@ fn scalar_depth_is_shared_by_string_calls_cast_and_dml() {
             ("INSERT INTO t VALUES (1, 'x', ABS(CAST(ROUND(1) AS INTEGER)), 0, 'z');", false),
         ]),
     ] {
-        let verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas(&schemas, mode));
+        let verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, mode, crate::SqlDialectKind::Sqlite));
         for (sql, accepted) in expressions {
             let verdict = verifier.verify_string_greedy(sql).unwrap();
             assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
@@ -601,6 +632,7 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
             "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
             "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
+            "INSERT INTO t (c1) SELECT a.c1 FROM t a JOIN t2 b ON a.c1=b.col_only_in_t2;".into(),
             "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
             "INSERT INTO t VALUES (1, 'ok', 3);".into(),
             "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
@@ -623,6 +655,20 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             "UPDATE t SET col_only_in_t2 = 1;".into(),
             "UPDATE t2 SET c1 = 1;".into(),
         ];
+        if dialect == SqlDialectKind::Postgres {
+            must_reject.extend([
+                "INSERT INTO t VALUES (TRUE, 'ok', 3);".into(),
+                "INSERT INTO t VALUES (CURRENT_DATE, 'ok', 3);".into(),
+                "INSERT INTO t VALUES (CAST(1 AS BOOLEAN), 'ok', 3);".into(),
+            ]);
+        }
+        let with_default = "INSERT INTO t VALUES (1, 'ok', DEFAULT), (2, DEFAULT, 3);".to_owned();
+        if dialect == SqlDialectKind::Sqlite {
+            must_reject.push(with_default);
+        } else {
+            must_accept.push(with_default);
+            must_reject.push("INSERT INTO t VALUES (1, 'ok', DEFAULT + 1);".into());
+        }
         if dialect == SqlDialectKind::Sqlite {
             must_accept.push("INSERT INTO t (c2) VALUES ('solo');".into());
         } else {
@@ -662,9 +708,10 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
 
     let read_suite = GrammarAuditSuite {
         name: "homonym_read_sqlite".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &homonym_schemas,
             Mode::Read,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "SELECT * FROM t1 WHERE id = 42 AND v = 7;".into(),
@@ -683,9 +730,10 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
 
     let write_suite = GrammarAuditSuite {
         name: "homonym_write_sqlite".into(),
-        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &homonym_schemas,
             Mode::Write,
+            crate::SqlDialectKind::Sqlite,
         ))),
         must_accept: vec![
             "UPDATE t1 SET v = 99 WHERE id = 1;".into(),
@@ -708,9 +756,10 @@ fn cross_table_homonym_preserves_strict_numeric_select_and_per_table_update_typi
     let wide_cols: Vec<ColumnSchema> = (0..10)
         .map(|k| col_nn(&format!("c{k}"), "INTEGER"))
         .collect();
-    let wide = build_sql_verifier(compile_portable_lark_grammar_for_schemas(
+    let wide = build_sql_verifier(compile_portable_lark_grammar_for_schemas_for_dialect(
         &[TableSchema::new("wide", wide_cols)],
         Mode::Write,
+        crate::SqlDialectKind::Sqlite,
     ));
     assert!(wide
         .verify_string_greedy(
@@ -740,7 +789,7 @@ proptest! {
             TableSchema::new("t1", vec![col_pk("id", "INTEGER"), col_nn("v", "INTEGER")]),
             TableSchema::new("t2", vec![col_pk("id", "INTEGER"), col_nn("v", "TEXT")]),
         ];
-        let lark = extract_lark(compile_portable_lark_grammar_for_schemas(&schemas, Mode::Write));
+        let lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Write, crate::SqlDialectKind::Sqlite));
         let valid_sql = "INSERT INTO t2 (id, v) VALUES (7, 'ok');";
         let harness = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").unwrap();
         let part_strat = arb_token_partition_for_bytes(harness.clone(), valid_sql.as_bytes().to_vec());

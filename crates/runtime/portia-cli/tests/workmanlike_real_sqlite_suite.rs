@@ -1,6 +1,6 @@
 //! Real-World Gnarly SQLite Integration Suite (`workmanlike_real_sqlite_suite`).
 //!
-//! Exercises `portia-sql` (`compile_sqlite_lark_grammar_for_schemas`, `discover_schemas_metadata`,
+//! Exercises `portia-sql` (`compile_portable_lark_grammar_for_schemas_for_dialect`, `discover_schemas_metadata`,
 //! `parse_read_or_probe_tables`, `parse_single_write_target_table`, `validate_completed_sql_against_schemas`)
 //! AND live `portia-cli` (`inspect` + `rpc --stdio` sessions + `session.inspect` `<tool_response>` wire
 //! chunks) against real on-disk `.sqlite` files (`2,500` rows, `32 KB` UTF-8 cells, `8 KB` + `16 B`
@@ -12,7 +12,7 @@ use portia_sql::backend::SqlQueryBudget;
 use portia_sql::schema_normalizer::render_canonical_table_ddl;
 use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
 use portia_sql::{
-    compile_sqlite_lark_grammar_for_schemas, parse_read_or_probe_tables,
+    compile_portable_lark_grammar_for_schemas_for_dialect, parse_read_or_probe_tables,
     parse_single_write_target_table, validate_completed_sql_against_schemas, DbTarget,
     SqlScalar, SqlxMultiDbBackend,
 };
@@ -291,7 +291,7 @@ fn reserved_words_hyphen_space_untyped_views_without_rowid_empty_db_and_wal_busy
         let schemas = db.discover_schemas_metadata().unwrap();
         assert_eq!(schemas.len(), 3);
         for mode in [Mode::Probe, Mode::Read, Mode::Write] {
-            assert!(matches!(compile_sqlite_lark_grammar_for_schemas(&schemas, mode), GrammarCartridgeSpec::LarkGrammar(_)));
+            assert!(matches!(compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, mode, portia_sql::SqlDialectKind::Sqlite), GrammarCartridgeSpec::LarkGrammar(_)));
         }
         let order_schema = schemas.iter().find(|s| s.table_name == "order").unwrap();
         assert!(render_canonical_table_ddl(order_schema, &[]).contains("CREATE TABLE \"order\""));

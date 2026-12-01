@@ -206,8 +206,7 @@ pub(super) fn emit_typed_expr_rules(
             };
             out.push_str("non_num_column_name\t: column_name\n");
             ScopedColumnTyping {
-                strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                dialect,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(non_num_ref.to_string()),
                 text_col_ref_rhs: Some(non_num_ref.to_string()),
@@ -237,8 +236,7 @@ pub(super) fn emit_typed_expr_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
-                strict_pg_operands: dialect == SqlDialectKind::Postgres,
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
+                dialect,
                 num_col_ref_rhs: compose_top_col_ref_rhs(
                     num_term_def.is_some(),
                     qual_rules.has_qual_num,

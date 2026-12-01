@@ -559,20 +559,3 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
         }
     }
 }
-
-/// Compile a mode- and schema-specialized `llguidance` Lark grammar under [`SqlDialectKind::Sqlite`].
-pub fn compile_portable_lark_grammar_for_schemas(
-    schemas: &[TableSchema],
-    mode: portia_core::Mode,
-) -> portia_core::GrammarCartridgeSpec {
-    compile_portable_lark_grammar_for_schemas_for_dialect(schemas, mode, SqlDialectKind::Sqlite)
-}
-
-/// Compatibility alias for [`compile_portable_lark_grammar_for_schemas`].
-#[inline]
-pub fn compile_sqlite_lark_grammar_for_schemas(
-    schemas: &[TableSchema],
-    mode: portia_core::Mode,
-) -> portia_core::GrammarCartridgeSpec {
-    compile_portable_lark_grammar_for_schemas(schemas, mode)
-}

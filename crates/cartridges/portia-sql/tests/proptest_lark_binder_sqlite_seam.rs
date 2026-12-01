@@ -10,7 +10,6 @@ use portia_core::{GrammarCartridgeSpec, Mode};
 use portia_sql::schema::{CanonicalSqlType, ColumnConstraint, ColumnSchema, TableSchema};
 use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
 use portia_sql::grammar_trie::{
-    compile_portable_lark_grammar_for_schemas,
     compile_portable_lark_grammar_for_schemas_for_dialect,
 };
 use portia_sql::{
@@ -55,7 +54,7 @@ fn setup_fixture(profile: SchemaProfile) -> (SqlxMultiDbBackend, Vec<TableSchema
 }
 
 fn lark_for(schemas: &[TableSchema], mode: Mode) -> String {
-    match compile_portable_lark_grammar_for_schemas(schemas, mode) {
+    match compile_portable_lark_grammar_for_schemas_for_dialect(schemas, mode, portia_sql::SqlDialectKind::Sqlite) {
         GrammarCartridgeSpec::LarkGrammar(g) => g,
         GrammarCartridgeSpec::Unconstrained
         | GrammarCartridgeSpec::LiteralSet(_)

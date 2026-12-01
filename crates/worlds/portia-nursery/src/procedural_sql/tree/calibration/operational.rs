@@ -387,14 +387,14 @@ mod tests {
     fn operational_training_error_inputs_are_admissible_under_the_sql_grammar() {
         use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
         use portia_core::GrammarCartridgeSpec;
-        use portia_sql::compile_sqlite_lark_grammar_for_schemas;
+        use portia_sql::compile_portable_lark_grammar_for_schemas_for_dialect;
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 0x311, None).remove(0);
         let schemas = tree.world.operational_schemas();
         let mut checked = BTreeSet::new();
         for node in &tree.nodes {
             for step in &node.reference_steps {
                 if !matches!(step.harvest_role, StepHarvestRole::InjectedSqlError { .. }) { continue; }
-                let grammar = compile_sqlite_lark_grammar_for_schemas(schemas, step.mode);
+                let grammar = compile_portable_lark_grammar_for_schemas_for_dialect(schemas, step.mode, portia_sql::SqlDialectKind::Sqlite);
                 let GrammarCartridgeSpec::LarkGrammar(grammar) = grammar else { panic!("missing SQL grammar") };
                 let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
                 let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();

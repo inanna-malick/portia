@@ -1,7 +1,7 @@
 //! Foreign-key RoPE-passthrough delta synthesis and `RelationalSchemaGraph` pointer lowering
 //! (`v2_pointer_bridge::fk_route`).
 
-use crate::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
+use crate::grammar_trie::compile_portable_lark_grammar_for_schemas_for_dialect;
 use crate::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
 use crate::v2_pointer_bridge::{
     build_sql_epistemic_bridge_intent, SqlBridgeHandles, SqlPointerBridgeConfig,
@@ -173,7 +173,11 @@ pub fn build_relational_schema_pointer_program(
     let lark_grammar = if tables_vec.is_empty() {
         GrammarCartridgeSpec::Unconstrained
     } else {
-        compile_sqlite_lark_grammar_for_schemas(&tables_vec, config.read_mode)
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            &tables_vec,
+            config.read_mode,
+            crate::SqlDialectKind::Sqlite,
+        )
     };
 
     let bus = config.mint_epistemic_bus()?;

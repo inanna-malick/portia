@@ -2,7 +2,7 @@
 //! Two-Cartridge (`ThinkCartridge(Mode)` -> `</think>` swap -> `PayloadCartridge(Mode)`)
 //! First-Class `EpistemicBridge` & Submerged Foreign-Key Pointer Lowering (`v2_pointer_bridge::dual_span`).
 
-use crate::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
+use crate::grammar_trie::compile_portable_lark_grammar_for_schemas_for_dialect;
 use crate::relational_ast::{ForeignKeyEdge, RelationalSchemaGraph};
 use crate::v2_pointer_bridge::{
     build_foreign_key_pointer_route_intent, build_sql_epistemic_bridge_intent,
@@ -95,7 +95,11 @@ pub fn build_dual_span_plan_and_sql_pointer_program(
     let lark_grammar = if tables_vec.is_empty() {
         GrammarCartridgeSpec::Unconstrained
     } else {
-        compile_sqlite_lark_grammar_for_schemas(&tables_vec, config.read_mode)
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            &tables_vec,
+            config.read_mode,
+            crate::SqlDialectKind::Sqlite,
+        )
     };
 
     let bus = config.mint_epistemic_bus()?;
@@ -155,7 +159,11 @@ pub fn build_per_mode_think_and_sql_pointer_programs(
     let lark_grammar = if tables_vec.is_empty() {
         GrammarCartridgeSpec::Unconstrained
     } else {
-        compile_sqlite_lark_grammar_for_schemas(&tables_vec, config.read_mode)
+        compile_portable_lark_grammar_for_schemas_for_dialect(
+            &tables_vec,
+            config.read_mode,
+            crate::SqlDialectKind::Sqlite,
+        )
     };
 
     let think_bus = config.mint_epistemic_bus()?;

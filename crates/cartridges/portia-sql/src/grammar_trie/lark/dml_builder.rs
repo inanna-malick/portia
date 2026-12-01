@@ -34,14 +34,16 @@ enum PositionalSlotKind {
     NumericNonStr,
     PostgresBool,
     GeneralExpr,
+    DefaultOnly,
 }
 
 impl PositionalSlotKind {
     const fn lark_nonterminal(self) -> &'static str {
         match self {
-            Self::NumericNonStr => "insert_num_val",
-            Self::PostgresBool => "insert_pg_bool_val",
-            Self::GeneralExpr => "insert_any_val",
+            Self::NumericNonStr => "insert_num_slot",
+            Self::PostgresBool => "insert_bool_slot",
+            Self::GeneralExpr => "insert_any_slot",
+            Self::DefaultOnly => "K_DEFAULT",
         }
     }
 }
@@ -273,14 +275,16 @@ fn compile_table_dml_specs(
         let insert_spec = if !has_known_columns {
             TableInsertSpec::UntypedAny
         } else {
-            let allow_positional = !valid_cols
+            let allow_positional = dialect != SqlDialectKind::Sqlite || !valid_cols
                 .iter()
                 .any(|c| c.generation.forbids_positional_insert_values());
             let positional_slots = allow_positional.then(|| {
                 valid_cols
                     .iter()
                     .map(|c| {
-                        if c.col_type.is_numeric() {
+                        if c.generation.forbids_positional_insert_values() {
+                            PositionalSlotKind::DefaultOnly
+                        } else if c.col_type.is_numeric() {
                             PositionalSlotKind::NumericNonStr
                         } else if is_postgres_strict_boolean(c.col_type, dialect) {
                             PositionalSlotKind::PostgresBool
@@ -518,6 +522,16 @@ fn emit_per_table_write_dml_rules(
     analytical: bool,
     has_catalog_columns: bool,
 ) {
+    let default = if dialect == SqlDialectKind::Sqlite { "" } else { " | K_DEFAULT" };
+    let numeric = if dialect == SqlDialectKind::Postgres {
+        out.push_str(r#"insert_pg_num_atom: NUMERIC_LITERAL | K_NULL | insert_func_call | "(" insert_pg_num_val ")" | CAST_OPEN insert_arg1 K_AS PG_INSERT_NUM_CAST ")"
+insert_pg_num_val: ADD_OP? insert_pg_num_atom ( ARITH_OP insert_pg_num_atom )*
+"#);
+        "insert_pg_num_val"
+    } else {
+        "insert_num_val"
+    };
+    let _ = writeln!(out, "insert_num_slot: {numeric}{default}\ninsert_bool_slot: insert_pg_bool_val{default}\ninsert_any_slot: insert_any_val{default}");
     let updatable_indices: Vec<usize> = dml_specs
         .iter()
         .enumerate()
@@ -559,7 +573,7 @@ fn emit_per_table_write_dml_rules(
         .iter()
         .any(|s| matches!(s.insert_spec, TableInsertSpec::UntypedAny))
     {
-        out.push_str("untyped_val_tuple: insert_any_val ( \",\" insert_any_val )* \")\"\n");
+        out.push_str("untyped_val_tuple: insert_any_slot ( \",\" insert_any_slot )* \")\"\n");
     }
     let target_alias = match (analytical, dialect) {
         (false, _) => "",
@@ -600,8 +614,7 @@ fn emit_per_table_write_dml_rules(
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
             let any_col = format!("{qualifier} any_name");
             ScopedColumnTyping {
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
-                strict_pg_operands: false,
+                dialect,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(any_col.clone()),
                 text_col_ref_rhs: Some(any_col),
@@ -621,8 +634,7 @@ fn emit_per_table_write_dml_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
-                sqlite_functions: dialect == SqlDialectKind::Sqlite,
-                strict_pg_operands: false,
+                dialect,
                 num_col_ref_rhs: spec
                     .expr_cols
                     .num_term
@@ -733,7 +745,7 @@ fn emit_per_table_write_dml_rules(
             } => {
                 let mut tail_branches = Vec::with_capacity(2);
                 if let Some(slots) = positional_slots {
-                    if analytical {
+                    if analytical && !slots.contains(&PositionalSlotKind::DefaultOnly) {
                         tail_branches.push("insert_select::_".to_string());
                     }
                     let pos_count = slots.len();
@@ -755,7 +767,7 @@ fn emit_per_table_write_dml_rules(
                             .collect();
                         let _ = writeln!(
                             out,
-                            "tuple_full_t{i}\t: {} ( \",\" insert_any_val )+ \")\"",
+                            "tuple_full_t{i}\t: {} ( \",\" insert_any_slot )+ \")\"",
                             prefix_slots.join(" \",\" ")
                         );
                         tail_branches.push(format!(
@@ -824,12 +836,12 @@ fn emit_per_table_write_dml_rules(
     }
 
     if max_exact_arity >= 1 {
-        let _ = writeln!(out, "insert_val_chain_1\t: insert_any_val \")\"");
+        let _ = writeln!(out, "insert_val_chain_1\t: insert_any_slot \")\"");
         for n in 2..=max_exact_arity {
             let prev = n - 1;
             let _ = writeln!(
                 out,
-                "insert_val_chain_{n}\t: insert_any_val \",\" insert_val_chain_{prev}"
+                "insert_val_chain_{n}\t: insert_any_slot \",\" insert_val_chain_{prev}"
             );
         }
         for n in 1..=max_exact_arity {
@@ -847,7 +859,7 @@ fn emit_per_table_write_dml_rules(
         let _ = writeln!(
             out,
             concat!(
-                "insert_val_overflow_plus\t: insert_any_val \",\" ( insert_val_chain_{cap} | insert_val_overflow_plus )\n",
+                "insert_val_overflow_plus\t: insert_any_slot \",\" ( insert_val_chain_{cap} | insert_val_overflow_plus )\n",
                 "insert_tuple_overflow\t: insert_val_overflow_plus\n",
                 "insert_after_cols_overflow::_\t: K_VALUES insert_tuple_overflow ( \",\" \"(\" insert_tuple_overflow )*{select_source}"
             ),
@@ -950,6 +962,15 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     out.push_str("table_name\t: SCHEMA_TABLE_IDENT\n");
     let _ = writeln!(out, "column_name\t: {column_rhs}");
 
+    if has_catalog_columns && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases {
+        // ORDER/GROUP BY may refer to an output alias. Catalog spellings must go
+        // through the join's column scope so aliases cannot hide an ambiguous key.
+        out.push_str("AJ_OUTPUT_NAME: IDENTIFIER & ~SCHEMA_COLUMN_IDENT\n");
+    }
+    // SQLite TOTAL takes the same argument grammar as SUM. A shared name
+    // lexeme preserves the column spelling Total before the next SQL token.
+    let sqlite_total = if dialect == SqlDialectKind::Sqlite { "|(?i:total)" } else { "" };
+    let _ = writeln!(out, "agg_open: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX{sqlite_total}))/ CALL_LPAREN");
     let partition = classify_typed_column_partition(schemas, dialect);
     let emit_full_select = matches!(mode, Mode::Read) || effective_start_rule.contains("select_stmt");
     let qual_rules = emit_select_scoping_rules(
@@ -1004,8 +1025,11 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     // On small read catalogs the lexer already shares every SQL terminal.
     // Compact larger parser graphs to bound native matcher construction and
     // Earley frontier size on wide schemas and long projection lists.
-    let source_bytes = out.len() + PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.len() + catalog.len();
-    let compact_parser = mode != Mode::Read || dedup.len() > 2 || source_bytes > 352 * 1024;
+    // Use catalog dimensions here so adding an expression family does not
+    // force ordinary two-table reads through the wide-catalog compactor.
+    let compact_parser = mode != Mode::Read
+        || dedup.len() > 2
+        || dedup.iter().map(|schema| schema.columns.len()).sum::<usize>() > 12;
     let lark = if compact_parser {
         out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);
         out.push_str(&catalog);

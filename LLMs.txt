@@ -45,12 +45,13 @@ If you are auditing this repository to determine whether the math holds up under
   - Priority inhibition `high | low` (`CircuitFrame::Inhibit`) rejects vacuous cross-layer inhibition and automatically propagates `high`'s active cursor states into `low`'s `-8.0` clamp set, while `circuit.capture_plan()` ([`ir/capture_plan.rs:62`](crates/compiler/portia-compiler/src/ir/capture_plan.rs#L62)) and `compile_circuit_staged` ([`lowering/staged.rs:158`](crates/compiler/portia-compiler/src/lowering/staged.rs#L158)) enforce causal `Seq` (`a >> b`) staging (`upstream < downstream` + `AfterUpstreamStages` provenance) and `bf16` bisimulation receipts ([`WireBisimulationReceipt`](crates/compiler/portia-compiler/src/wire/mod.rs)).
 
 ### Invariant 4: Wadler's $\forall\text{prompt}$ Free Theorem Enforcing Zero Prompt-Regex Cheating
-- **Where to Look:** [`crates/cartridges/portia-sql/src/grammar_trie/`](crates/cartridges/portia-sql/src/grammar_trie/mod.rs) (`compile_portable_lark_grammar_for_schemas`, `EpistemicSqlGrammarCartridge`, and `compile_epistemic_span_grammar`), [`crates/foundation/portia-core/src/domain/`](crates/foundation/portia-core/src/domain/mod.rs) (`TableSchema`, `ColumnSchema`), and [`crates/runtime/portia-runtime/src/env.rs`](crates/runtime/portia-runtime/src/env.rs#L32) (`EpistemicDomainEnv`).
+- **Where to Look:** [`crates/cartridges/portia-sql/src/grammar_trie/`](crates/cartridges/portia-sql/src/grammar_trie/mod.rs) (`compile_portable_lark_grammar_for_schemas_for_dialect`, `EpistemicSqlGrammarCartridge`, and `compile_epistemic_span_grammar`), [`crates/foundation/portia-core/src/domain/`](crates/foundation/portia-core/src/domain/mod.rs) (`TableSchema`, `ColumnSchema`), and [`crates/runtime/portia-runtime/src/env.rs`](crates/runtime/portia-runtime/src/env.rs#L32) (`EpistemicDomainEnv`).
 - **The Guarantee:** Look at the Rust type signatures:
   ```rust
-  pub fn compile_portable_lark_grammar_for_schemas(
+  pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
       schemas: &[TableSchema],
       mode: Mode,
+      dialect: SqlDialectKind,
   ) -> GrammarCartridgeSpec
 
   pub fn compile_epistemic_span_grammar(

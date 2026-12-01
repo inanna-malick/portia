@@ -65,9 +65,9 @@ insert_arg0 : ADD_OP? insert_arg0_atom ( arg_arith_op insert_arg0_atom )*
 insert_arg1_atom : literal_value | "(" insert_arg1 ")" | INSERT_FUNC_OPEN insert_arg0 ( "," insert_arg0 )* ")" | CAST_OPEN insert_arg0 K_AS type_name ")"
 insert_arg1 : ADD_OP? insert_arg1_atom ( arg_arith_op insert_arg1_atom )*
 insert_func_call : INSERT_FUNC_OPEN insert_arg1 ( "," insert_arg1 )* ")"
-insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_arg1 K_AS type_name ")"
+insert_num_atom	: NUMERIC_LITERAL | K_NULL | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_arg1 K_AS type_name ")"
 insert_num_val	: ADD_OP? insert_num_atom ( ARITH_OP insert_num_atom )*
-insert_any_atom	: STRING_LITERAL | insert_num_atom
+insert_any_atom	: literal_value | insert_num_atom
 insert_any_val	: ADD_OP? insert_any_atom ( VALUE_OP insert_any_atom )*
 insert_pg_bool_val : K_TRUE | K_FALSE | K_NULL | "(" insert_pg_bool_val ")" | CAST_OPEN insert_arg1 K_AS "BOOLEAN"i ")"
 
@@ -82,6 +82,7 @@ type_name	: CAST_TYPE
 pg_temporal_literal : STRING_LITERAL | K_NULL | K_CURRENT_DATE | K_CURRENT_TIME | K_CURRENT_TIMESTAMP
 pg_non_bool_literal : pg_temporal_literal | NUMERIC_LITERAL
 PG_TEMPORAL_CAST : /(?i-u:date|time|timestamp)/
+PG_INSERT_NUM_CAST : CAST_TYPE & /(?i-u:integer|int|bigint|smallint|real|numeric|decimal|float|double precision)/
 PG_NON_BOOL_CAST : CAST_TYPE & ~/(?i-u:boolean)/
 
 non_str_literal	: NUMERIC_LITERAL | K_TRUE | K_FALSE | K_NULL | K_CURRENT_DATE | K_CURRENT_TIME | K_CURRENT_TIMESTAMP
@@ -102,17 +103,18 @@ JSON_FIELD_PATH : /'\$(?:\.[a-zA-Z_][a-zA-Z_0-9]*)+'/
 K_OVER : /[ \n]{1,4}(?-u:(?:OVER|over))[ \n]?\(/
 PARTITION_HEAD : /(?-u:(?:PARTITION|partition))[ \n]/
 ORDER_HEAD : /(?-u:(?:ORDER|order))[ \n]/
-agg_open: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX))/ CALL_LPAREN
 sqlite_binary_open: /(?i-u:ifnull|instr|min|max)/ CALL_LPAREN
 sqlite_iif_open: /(?i-u:iif)/ CALL_LPAREN
-sqlite_total_open: /(?i-u:total)/ CALL_LPAREN
-sqlite_group_concat_open: /(?i-u:group_concat)/ CALL_LPAREN
+group_concat_open: /(?i-u:group_concat)/ CALL_LPAREN
+pg_string_agg_open: /(?i-u:string_agg)/ CALL_LPAREN
+K_DEFAULT: /(?i-u:default)/
+K_SEPARATOR: /[ \n]{1,4}(?i-u:separator)[ \n]/
 NUM_FUNC1_OPEN		: /(?-u:(?:abs|ABS|sign|SIGN))\(/
 LENGTH_OPEN		: /(?-u:(?:length|LENGTH))\(/
 STR_FUNC1_OPEN		: /(?-u:(?:lower|LOWER|upper|UPPER|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM))\(/
-ROUND_OPEN		: /(?-u:(?:round|ROUND))\(/
-NULLIF_OPEN		: /(?-u:(?:nullif|NULLIF))\(/
-SUBSTR_OPEN		: /(?-u:(?:substr|SUBSTR|substring|SUBSTRING))\(/
+ROUND_OPEN: /(?i-u:round)/ CALL_LPAREN
+NULLIF_OPEN: /(?i-u:nullif)/ CALL_LPAREN
+SUBSTR_OPEN: /(?i-u:substr|substring)/ CALL_LPAREN
 REPLACE_OPEN		: /(?-u:(?:replace|REPLACE))\(/
 coalesce_open: /(?-u:(?:coalesce|COALESCE))/ CALL_LPAREN
 INSERT_FUNC_OPEN	: /(?-u:(?:round|ROUND|coalesce|COALESCE|nullif|NULLIF|abs|ABS|length|LENGTH|lower|LOWER|upper|UPPER|sign|SIGN|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM|substr|SUBSTR|substring|SUBSTRING|replace|REPLACE))\(/
@@ -167,5 +169,5 @@ K_WHEN			: /[ \n]{1,4}(?-u:(?:when|WHEN))[ \n]/
 K_WHERE			: /[ \n]{1,4}(?-u:(?:where|WHERE))[ \n]/
 
 COMPOUND_OP		: /[ \n]{1,4}(?-u:(?:UNION(?:[ \n]{1,4}ALL)?|union(?:[ \n]{1,4}all)?|INTERSECT|intersect|EXCEPT|except))[ \n]/
-NUMERIC_LITERAL		: /([0-9]{1,18}(\.[0-9]{0,12})?|\.[0-9]{1,12})([eE][-+]?[0-9]{1,4})?/
+NUMERIC_LITERAL		: /([0-9]{1,19}(\.[0-9]{0,12})?|\.[0-9]{1,12})([eE][-+]?[0-9]{1,4})?/
 STRING_LITERAL		: /'(?:[^'\r\n]|'')*'/
