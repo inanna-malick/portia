@@ -67,7 +67,7 @@ pub(super) fn step_write_op(
             && !shadow.operator_vetoed && shadow.pending_task_targets.is_empty()
         {
             shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-            shadow.observe_rejected_write(&sql, op, target);
+            shadow.observe_rejected_write(&sql, None);
         }
         return Ok(());
     }
@@ -132,7 +132,7 @@ pub(super) fn step_write_op(
         shadow.observe_committed_write(target, changed);
     } else {
         shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-        shadow.observe_rejected_write(&sql, op, target);
+        shadow.observe_rejected_write(&sql, matches!(action, WriteForeignKeyViolation { .. }).then_some((op, target)));
     }
     Ok(())
 }

@@ -29,7 +29,7 @@ struct TurnKey {
     mutability: SessionMutability,
     reads: Vec<String>,
     pending: Vec<TableName>,
-    rejected: Vec<String>,
+    rejected: Vec<crate::WriteRejection>,
 }
 
 #[derive(Default)]

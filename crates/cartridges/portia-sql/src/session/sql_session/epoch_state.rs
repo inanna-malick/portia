@@ -288,7 +288,7 @@ impl LiveSqlSessionDriver {
         };
         let epoch = self.active_epoch();
         let executed_epoch_reads = self.task.executed_reads_for_version(epoch.0);
-        let rejected_epoch_writes = self.task.rejected_writes_for_version(epoch.0);
+        let rejected_epoch_writes: Vec<_> = self.task.rejected_writes_for_version(epoch.0).values().cloned().collect();
         let total = all_table_names.len();
         let surfaced: Vec<_> = all_table_names.into_iter().filter(|name|
             self.surfaced_table_names.contains(&self.dialect_table_name(name))).collect();
