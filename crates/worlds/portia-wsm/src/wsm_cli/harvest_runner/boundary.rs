@@ -1,6 +1,10 @@
 //! Greedy checkpoint measurements on one-edit quantitative covers. Every probe starts at clean KV.
 use super::super::harvest_support::{QuantitativeBoundaryEvidence, QuantitativeBoundaryReceipt};
 use super::*;
+use portia_compiler::{
+    cartridge_compile::category_v2::stance_capture::StanceCollector,
+    discovery::sibling_cov::SiblingObservationSplit,
+};
 use portia_core::domain::epistemic::{
     BoundaryEndpoint, BoundaryGrade, BoundaryShrinkSource, EpistemicEvidence, MinimalBoundaryTwin,
 };
@@ -80,9 +84,7 @@ impl HarvestCapture<'_> {
         &self,
         worker: &mut StdioQwenWorkerClient,
         pairs: impl Iterator<Item = &'a TwinPair>,
-        mut stance: Option<
-            &mut portia_compiler::cartridge_compile::category_v2::stance_capture::StanceCollector,
-        >,
+        mut stance: Option<&mut StanceCollector>,
     ) -> Result<BoundaryRows> {
         let mut boundaries = BoundaryRows::default();
         if self.world_source != WsmWorldSource::Quantitative {
@@ -102,15 +104,21 @@ impl HarvestCapture<'_> {
                     .contains(&collector.habit())
                 {
                     let (world, rendered) = seed.instantiate()?;
-                    collector.observe(pair.pair_id.clone(), portia_compiler::discovery::sibling_cov::SiblingObservationSplit::CalibrationFit, &rendered.user_prompt, |arm| {
-                        let (grade,state) = self.quantitative_probe(worker,&seed,&world,arm,true)?;
-                        let grade = match grade {
-                            BoundaryGrade::Pass(e) => BoundaryGrade::Pass(e.witness),
-                            BoundaryGrade::Fail(e) => BoundaryGrade::Fail(e.witness),
-                            BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
-                        };
-                        Ok((grade,state))
-                    })?;
+                    collector.observe(
+                        serde_json::to_string(&seed.root)?,
+                        SiblingObservationSplit::CalibrationFit,
+                        &rendered.user_prompt,
+                        |arm| {
+                            let (grade, state) =
+                                self.quantitative_probe(worker, &seed, &world, arm, true)?;
+                            let grade = match grade {
+                                BoundaryGrade::Pass(e) => BoundaryGrade::Pass(e.witness),
+                                BoundaryGrade::Fail(e) => BoundaryGrade::Fail(e.witness),
+                                BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
+                            };
+                            Ok((grade, state))
+                        },
+                    )?;
                 }
             }
             let twin = seed.mine_boundary(seed.clone(), |candidate| {
@@ -216,7 +224,17 @@ mod tests {
         };
         let answer = synthesize_reference_reduction_observation(world).response_text;
         let formatted = |user: &str| prompt_style.render_prompt(user, "").unwrap();
+        let CategoryWorldSpec::Reduction(assisted_world) = &pair.right else {
+            unreachable!()
+        };
+        let assisted_answer =
+            synthesize_reference_reduction_observation(assisted_world).response_text;
+        let scaffold = "offline calibration instruction";
         let lookup = BTreeMap::from([
+            (
+                formatted(&format!("{}\n{scaffold}", prompts.right.user_prompt)),
+                (303, assisted_answer),
+            ),
             (formatted(&prompts.left.user_prompt), (101, answer)),
             (
                 formatted(&prompts.right.user_prompt),
@@ -226,14 +244,19 @@ mod tests {
         let lookup_path = dir.path().join("lookup.json");
         fs::write(&lookup_path, serde_json::to_vec(&lookup).unwrap()).unwrap();
         let script_path = dir.path().join("worker.py");
-        fs::write(&script_path, r#"import json, sys
+        fs::write(
+            &script_path,
+            r#"import json, sys
 lookup = json.load(open(sys.argv[1], encoding="utf-8"))
 for line in sys.stdin:
     req = json.loads(line)
     if req["op"] == "prefill":
         assert req["reset_kv"] and req["capture_layers"] == [1]
         marker, answer = lookup[req["text"]]
-        response = {"status":"prefilled", "token_ids":[marker], "captured_layers":{"1":{"pre_mlp":[float(marker)]}}}
+        state = {"pre_mlp":[float(marker)]}
+        if req.get("capture_residual"):
+            state["residual"] = [float(marker + 1)]
+        response = {"status":"prefilled", "token_ids":[marker], "captured_layers":{"1":state}}
     elif req["op"] == "generate_raw_tokens":
         raw = req.get("request", req)
         assert raw["temperature"] == 0.0 and raw["prefix_slot_id"] == "default"
@@ -242,7 +265,9 @@ for line in sys.stdin:
     else:
         raise ValueError(req["op"])
     print(json.dumps(response), flush=True)
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let mut worker = StdioQwenWorkerClient::spawn_shell(&format!(
             "exec python3 -u {:?} {:?}",
             script_path, lookup_path,
@@ -262,9 +287,45 @@ for line in sys.stdin:
             local_bpe: None,
             sidecar_dir: dir.path(),
         };
+        use portia_compiler::{
+            cartridge_compile::category_v2::stance_capture::StanceProbeConfig,
+            discovery::epistemic::stance::StanceDomain,
+        };
+        let out_json = dir.path().join("math.json");
+        let mut stance = StanceCollector::new(
+            StanceProbeConfig {
+                habit: portia_core::domain::epistemic::CognitiveHabit::IsolateDistractors,
+                scaffold: scaffold.into(),
+                within_domain_ridge: 0.1,
+                out_json: out_json.clone(),
+            },
+            StanceDomain::Math,
+            "revision".into(),
+            1,
+        )
+        .unwrap();
         let measurements = capture
-            .mine_quantitative_boundaries(&mut worker, std::iter::once(&pair), None)
+            .mine_quantitative_boundaries(&mut worker, std::iter::once(&pair), Some(&mut stance))
             .unwrap();
+        stance.finish().unwrap();
+        let json = fs::read_to_string(out_json).unwrap();
+        assert!(!json.contains(scaffold));
+        let fragment: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            fragment["capture"]["pairs"][0]["scaffolded"]["verdict"],
+            "pass"
+        );
+        let receipt = &fragment["sidecar"];
+        let (_, rows) = bind_and_verify_activation_sidecar(
+            &dir.path()
+                .join(receipt["sidecar_rel_path"].as_str().unwrap()),
+            receipt["raw_safetensors_sha256"].as_str(),
+            receipt["logical_capture_sha256"].as_str(),
+        )
+        .unwrap();
+        assert_eq!(rows["stance.raw_pre_mlp.1"], [[202.]]);
+        assert_eq!(rows["stance.raw_residual.1"], [[203.]]);
+        assert_eq!(rows["stance.scaffolded_residual.1"], [[304.]]);
         assert_eq!(measurements.passes, vec![vec![101.]]);
         assert_eq!(measurements.failures, vec![vec![202.]]);
         let [receipt] = measurements.receipts.as_slice() else {

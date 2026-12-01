@@ -227,7 +227,9 @@ pub(in crate::nursery_cmd) struct OracleDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::nursery_cmd::oracle_capture) struct StanceCursor {
     pub world: u32,
+    pub tree: String,
     pub node: usize,
+    trajectory: String,
     step: usize,
     entry: CaptureEntry,
     rule: EpistemicRuleTag,
@@ -261,7 +263,9 @@ impl OracleDecision {
         Some((
             StanceCursor {
                 world: self.world_id,
+                tree: self.tree_id.clone(),
                 node: self.node_id,
+                trajectory: self.trajectory_id.clone(),
                 step: self.reference_step,
                 entry: self.entry,
                 rule: self.rule,

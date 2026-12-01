@@ -382,6 +382,8 @@ def payload_layer_state(idx):
 fixture_dir = Path(sys.argv[1]).parent
 router_log = fixture_dir / "router-prefixes.log"
 record_routers = router_log.is_file()
+stance_marker_path = fixture_dir / "stance-test-marker"
+stance_marker = stance_marker_path.read_text() if stance_marker_path.exists() else None
 stop_file = fixture_dir / "stop-after-tree"
 stop_parts = Path(stop_file.read_text()) if stop_file.is_file() else None
 
@@ -406,7 +408,7 @@ for raw_line in sys.stdin:
         banks = ["OrientTrunk", "Prefill:User", "Prefill:ToolObs", "Prefill:Schema"] + [
             f"{bank}:{mode.title()}" for bank in ("ModePlan", "ModePayload") for mode in MODES]
         resp = {"status": "runtime_metadata", "executable_ready": True, "available_banks": banks,
-                "provenance": {"effective_tokenizer_sha256": exported_sha}}
+                "provenance": {"effective_tokenizer_sha256": exported_sha, "checkpoint_revision": exported_sha}}
         print(json.dumps(resp), flush=True)
         continue
     if op == "effective_tokenizer_chunk":
@@ -464,10 +466,17 @@ for raw_line in sys.stdin:
                     with router_log.open("a", encoding="ascii") as log:
                         print(digest.hex(), file=log)
                 norm_key = normalize_plan_lines(session_text[:-len(OPEN_CURSOR)])
+                assisted = stance_marker and stance_marker in norm_key
+                if assisted:
+                    norm_key = norm_key.replace("\n" + stance_marker, "")
                 rule_indices, cur_write_dim = ([], 76) if tokenizer else ROUTE_MAP[norm_key]
                 if tokenizer:
                     top_ids = [18104]  # A fixed unmasked READ prediction supplies a reproducible routing mismatch.
+                if stance_marker:
+                    top_ids = [5140 if assisted else 200]
                 pre, res = [0.0] * D, [0.0] * D
+                if assisted:
+                    res[79] = 4.0
                 for idx in rule_indices:
                     pre[RULE_DIMS[idx]] = res[RULE_DIMS[idx]] = 6.0
                 pre[25], pre[28], res[24] = 2.0, digest[0] / 2048.0, 8.0

@@ -178,4 +178,74 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
     assert_eq!(manifest.permanent_static.len(), 1);
     assert!(manifest.banks.is_empty());
     assert!(!text.contains("compile-only scaffold") && !text.contains("prompt_sha256"));
+
+    use crate::cartridge_compile::category_v2::stance_capture::{
+        StanceCollector, StanceProbeConfig,
+    };
+    let [gate, raw, clear] = capture.tensor_keys();
+    for (domain, name) in [
+        (StanceDomain::Sql, "sql.json"),
+        (StanceDomain::Math, "math.json"),
+    ] {
+        let mut producer = StanceCollector::new(
+            StanceProbeConfig {
+                habit: capture.habit,
+                scaffold: "compile-only scaffold".into(),
+                within_domain_ridge: capture.within_domain_ridge,
+                out_json: tmp.path().join(name),
+            },
+            domain,
+            capture.checkpoint_revision.clone(),
+            capture.layer_idx,
+        )
+        .unwrap();
+        for (i, p) in capture
+            .pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.domain == domain)
+        {
+            let task = format!("world {}", p.world_id);
+            assert!(producer
+                .observe(p.world_id.clone(), p.split, &task, |text| {
+                    let (grade, residual) = if text == task {
+                        (BoundaryGrade::Fail(Witness), &matrices[&raw][i])
+                    } else {
+                        (BoundaryGrade::Pass(Witness), &matrices[&clear][i])
+                    };
+                    Ok((
+                        grade,
+                        CapturedLayerState {
+                            pre_mlp: matrices[&gate][i].clone(),
+                            residual: Some(residual.clone()),
+                        },
+                    ))
+                })
+                .unwrap());
+        }
+        producer.finish().unwrap();
+        assert!(!std::fs::read_to_string(tmp.path().join(name))
+            .unwrap()
+            .contains("compile-only scaffold"));
+    }
+    let mut files = spec;
+    files["slot_obligations"][0]["contrastive_stance"] =
+        json!({"math":"math.json","sql":"sql.json"});
+    let geometry: BTreeMap<_, _> = matrices
+        .iter()
+        .filter(|(k, _)| !k.starts_with("stance."))
+        .map(|(k, v)| (k.clone(), v.as_slice()))
+        .collect();
+    write_f64_row_matrices_sidecar(&sidecar, &geometry).unwrap();
+    std::fs::write(&input, serde_json::to_vec(&files).unwrap()).unwrap();
+    compile_category_v2_bundle(&input, true, &out).unwrap();
+    let compiled: crate::wire::WireCartridgeManifestJson =
+        serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(manifest.permanent_static, compiled.permanent_static);
+    let source = tmp.path().join("sql.json");
+    let mut sql: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&source).unwrap()).unwrap();
+    sql["sidecar"]["logical_capture_sha256"] = json!("0".repeat(64));
+    std::fs::write(source, serde_json::to_vec(&sql).unwrap()).unwrap();
+    assert!(compile_category_v2_bundle(&input, true, &out).is_err());
 }

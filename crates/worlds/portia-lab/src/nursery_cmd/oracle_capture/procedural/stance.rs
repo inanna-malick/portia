@@ -27,24 +27,29 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
             .context("missing SQL stance checkpoint revision")?,
         setup.resolved_layer,
     )?;
-    let mut worlds = BTreeSet::new();
     let cursors: Vec<_> = harvest
         .evidence
         .decisions
         .iter()
         .filter_map(|d| d.stance_trial(habit))
-        .filter_map(|(c, g)| {
-            (matches!(g, BoundaryGrade::Fail(_)) && worlds.insert(c.world)).then_some(c)
-        })
+        .filter_map(|(c, g)| matches!(g, BoundaryGrade::Fail(_)).then_some(c))
         .collect();
     let worker = harvest
         .worker
         .as_deref_mut()
         .context("stance replay requires the original worker")?;
+    let mut worlds = BTreeSet::new();
     for cursor in cursors {
+        if worlds.contains(&cursor.world) {
+            continue;
+        }
         let unit = units
             .iter()
-            .find(|u| u.fold.world_id == cursor.world && u.node_ids.contains(&cursor.node))
+            .find(|u| {
+                u.fold.world_id == cursor.world
+                    && u.tree.tree_id == cursor.tree
+                    && u.node_ids.contains(&cursor.node)
+            })
             .context("stance SQL world is absent from replay work units")?;
         let source = &unit.tree;
         let raw = &source
@@ -57,7 +62,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         } else {
             SiblingObservationSplit::DevGuard
         };
-        collector.observe(cursor.world.to_string(), split, raw, |prompt| {
+        let retained = collector.observe(cursor.world.to_string(), split, raw, |prompt| {
             let mut tree = (**source).clone();
             tree.nodes[cursor.node].user_prompt = prompt.to_owned();
             ensure!(
@@ -92,6 +97,10 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 rows.next().is_none(),
                 "ambiguous replayed SQL stance cursor"
             );
+            ensure!(
+                row < replay.pre_rows.len() && row < replay.res_rows.len(),
+                "missing SQL stance capture row {row}"
+            );
             Ok((
                 grade,
                 CapturedLayerState {
@@ -100,6 +109,9 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 },
             ))
         })?;
+        if retained {
+            worlds.insert(cursor.world);
+        }
     }
     collector.finish()
 }

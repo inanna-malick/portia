@@ -7,7 +7,7 @@
 
 ---
 
-Paired stance captures use the category-v2 `slot_obligations[].contrastive_stance` field. `discovery/epistemic/stance.rs` measures raw and scaffolded trials against one native oracle at calibration time. The slot fitter reads the gate evidence in `stance.raw_pre_mlp.<layer>` and the posture contrast in `stance.{raw_residual,scaffolded_residual}.<layer>`, checks world folds and checkpoint revision, and compiles the shared Math/SQL posture shift into a permanent widened slot. The emitted cartridge contains the fitted weights and capture digest.
+Paired stance captures use the category-v2 `slot_obligations[].contrastive_stance` field. `discovery/epistemic/stance.rs` measures raw and scaffolded trials against one native oracle at calibration time. The slot fitter reads the gate evidence in `stance.raw_pre_mlp.<layer>` and the posture contrast in `stance.{raw_residual,scaffolded_residual}.<layer>`, checks world folds and checkpoint revision, and compiles the shared Math/SQL posture shift into a permanent widened slot. The emitted cartridge contains the fitted weights and capture digest. Supply `{"math":"math.json","sql":"sql.json"}` in the same obligation field to consume the independent producer fragments. Run each domain’s calibration harvest with `--stance-probe FILE`. Its JSON supplies `habit`, `scaffold`, `within_domain_ridge` and `out_json`. Each relative output is resolved beside the probe file, and each relative fragment input beside the compiler input. Optional `coding_guard` rows are evaluated after fitting.
 
 ## Module Map (`Define -> Measure -> Solve -> Link -> Verify`)
 
