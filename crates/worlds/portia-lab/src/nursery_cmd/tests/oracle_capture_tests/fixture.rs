@@ -519,8 +519,6 @@ for raw_line in sys.stdin:
                     top_ids = [200, 220, 221, 222]
                 else:
                     captured[lk], top_ids = payload_layer_state(35 + mode_idx), [200]
-        if captured:
-            captured = {str(layer): captured[str(cap_layers[0])] for layer in cap_layers}
         resp = {"status": "prefilled", "token_ids": tids, "captured_layers": captured, "top_token_ids": top_ids}
     elif op == "sample_token":
         phase = req.get("phase")
@@ -581,18 +579,17 @@ for raw_line in sys.stdin:
                 if forced_body.endswith((b"</sql>", b"</to_user>", b"</result>")):
                     forced_body = None
             captured[str(cap_layers[0])], top_ids = payload_layer_state(cur_next_idx), list(cur_next_top)
-        if captured:
-            captured = {str(layer): captured[str(cap_layers[0])] for layer in cap_layers}
         resp = {"status": "consumed_token", "token_ids": [tid], "captured_layers": captured, "top_token_ids": top_ids}
     else:
         resp = {"status": "unknown_op", "op": "" if op is None else str(op)}
-    if tokenizer and small_catalog_ask and resp.get("captured_layers"):
-        primary = next(iter(resp["captured_layers"].values()))
-        for layer in (req.get("capture_layers") or []):
-            resp["captured_layers"].setdefault(str(layer), {
+    if resp.get("captured_layers"):
+        primary_layer, *others = req["capture_layers"]
+        primary = resp["captured_layers"][str(primary_layer)]
+        for layer in others:
+            resp["captured_layers"][str(layer)] = {
                 "pre_mlp": [value + 0.01 for value in primary["pre_mlp"]],
                 "residual": [value + 0.02 for value in primary["residual"]],
-            })
+            } if tokenizer and small_catalog_ask else primary
     sys.stdout.write(json.dumps(resp) + "\n")
     sys.stdout.flush()
 "####;
