@@ -86,23 +86,44 @@ pub struct HarvestSupervision {
     pub rows: Vec<HarvestFitRow>,
 }
 
+/// Features entering the gate and the unnormalized residual at that exact cursor.
+#[derive(Clone, Debug)]
+pub(super) struct GateActivation {
+    pub pre_mlp: Vec<f64>,
+    pub residual: Vec<f64>,
+}
+impl GateActivation {
+    pub fn captured(state: &portia_core::CapturedLayerState) -> Option<Self> {
+        Some(Self { pre_mlp: state.pre_mlp.clone(), residual: state.residual.clone()? })
+    }
+    pub fn read(mats: &portia_compiler::ir::lowered_plan::SidecarRowMatrices, prefix: &str, layer: usize, row: usize) -> Option<Self> {
+        Some(Self {
+            pre_mlp: mats.get(&format!("{prefix}.{layer}"))?.get(row)?.clone(),
+            residual: mats.get(&format!("{prefix}_residual.{layer}"))?.get(row)?.clone(),
+        })
+    }
+}
 #[derive(Default)]
 pub(super) struct GateRows {
     pub on: Vec<Vec<f64>>,
     pub off: Vec<Vec<f64>>,
+    pub on_residuals: Vec<Vec<f64>>,
+    pub off_residuals: Vec<Vec<f64>>,
     pub provenance: Vec<HarvestFitRow>,
 }
 
 impl GateRows {
     pub fn push(
         &mut self,
-        on: Vec<f64>,
-        off: Vec<f64>,
+        on: GateActivation,
+        off: GateActivation,
         root: &LatentRootId,
         witness: HarvestFitWitness,
     ) {
-        self.on.push(on);
-        self.off.push(off);
+        self.on.push(on.pre_mlp);
+        self.off.push(off.pre_mlp);
+        self.on_residuals.push(on.residual);
+        self.off_residuals.push(off.residual);
         self.provenance.push(HarvestFitRow {
             root: root.clone(),
             witness,
@@ -113,7 +134,8 @@ impl GateRows {
         ensure!(
             !self.on.is_empty()
                 && self.on.len() == self.off.len()
-                && self.on.len() == self.provenance.len(),
+                && self.on.len() == self.provenance.len()
+                && self.on_residuals.len() == self.on.len() && self.off_residuals.len() == self.off.len(),
             "empty or unpaired supervision for {}",
             mode.obligation()
         );
@@ -127,7 +149,8 @@ impl GateRows {
         for row in &self.provenance {
             *samples_per_root.entry(&row.root).or_insert(0usize) += 1;
         }
-        for ((on, off), row) in self.on.iter().zip(&self.off).zip(&self.provenance) {
+        ensure!(self.on.iter().chain(&self.off).all(|x| x.len() == d && x.iter().all(|v| v.is_finite())), "invalid gate features for {}", mode.obligation());
+        for ((on, off), row) in self.on_residuals.iter().zip(&self.off_residuals).zip(&self.provenance) {
             let weight = sign / samples_per_root[&row.root] as f64;
             ensure!(
                 on.len() == d && off.len() == d,
@@ -158,6 +181,26 @@ impl GateRows {
             rows: self.provenance,
         }
     }
+}
+
+pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
+    use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, EvidenceFold, EvidenceRole, EvidenceRow};
+    let stages = groups.iter().map(|(&mode, group)| {
+        let pack = mode.habit().map_or(mode.obligation(), |h| match h {
+            CognitiveHabit::TrustVerifiedOutliers => "trust_verified_outliers",
+            CognitiveHabit::IsolateDistractors => "isolate_distractors",
+            _ => unreachable!("quantitative warrants"),
+        });
+        let rows = group.provenance.iter().enumerate().flat_map(|(row, provenance)| {
+            let r = &provenance.root;
+            let world_id = format!("{}/{}/{}/{}", r.partition, r.domain, r.root_seed, r.root_index);
+            [EvidenceRole::Positive, EvidenceRole::Negative].map(|role| EvidenceRow {
+                world_id: world_id.clone(), pack: pack.into(), fold: EvidenceFold::Fit, role, row,
+            })
+        }).collect();
+        (mode.obligation().into(), rows)
+    }).collect();
+    FitEvidence { stages }
 }
 
 pub(super) fn declare_subcones(

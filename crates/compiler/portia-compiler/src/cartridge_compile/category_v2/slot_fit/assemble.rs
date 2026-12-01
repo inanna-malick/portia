@@ -388,8 +388,8 @@ pub(in super::super) fn compile_obligation_records(
             .norm_gram_whiten_lambda
             .or(spec.norm_gram_whiten_lambda);
         let scaled: Vec<f64> = match (geom.norm_scale_by_layer.get(&l).or(geom.norm_scale.as_ref()), whiten_lam) {
-            // Stance vectors are measured residual directions, already in the write basis.
-            _ if ob.contrastive_stance.is_some() => unscaled,
+            // Both sources measure their readout in the residual write basis.
+            _ if ob.contrastive_stance.is_some() || matches!(ob.gate_rows, GateRowSource::ScopedSidecar { .. }) => unscaled,
             (Some(sc), Some(lam)) => whiten_readout_against_norm_weight(&unscaled, sc, lam)?,
             (Some(sc), None) => unscaled.iter().zip(sc).map(|(u, s)| u * s).collect(),
             (None, _) => unscaled,
