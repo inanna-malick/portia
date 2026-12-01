@@ -13,6 +13,7 @@ pub mod stance_capture;
 pub mod topic_fence;
 pub use physical::{bind_stage_calibration, realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
 mod scoped;
+pub use scoped::VerifiedScopedGates;
 mod slot_fit;
 mod spec;
 

@@ -350,7 +350,7 @@ fn measured_stance_binds_the_installed_fit_to_its_guards_and_allocated_pair() ->
                 widened_slots: 4,
                 placement: None,
                 obligations: &[],
-                scoped_hosts: Default::default(),
+                scoped_gates: Default::default(),
             },
             CompilationMode::WindTunnelRapid,
             tmp.path(),
