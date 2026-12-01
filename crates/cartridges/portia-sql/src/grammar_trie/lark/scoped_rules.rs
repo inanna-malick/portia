@@ -1,33 +1,11 @@
-//! Share the Earley grammar for typed expressions across relation scopes. A native
-//! llguidance rule parameter selects the same concrete productions that the SQL
-//! assembler emitted for that scope. Lexer definitions stay byte-exact.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+//! Intern common EBNF and lexical fragments while retaining every concrete
+//! relation scope. Distinct scopes may both be live before SQL emits FROM;
+//! their Earley completions must have distinct nonterminal identities.
+use std::collections::HashMap;
 use std::fmt::Write;
-mod subexpressions;
 
-#[path = "scoped_rules/projection.rs"]
 mod projection;
-
-#[derive(Clone, Copy)]
-struct ScopeRule<'a> {
-    scope: usize,
-    suffix: &'a str,
-}
-
-fn scope_parts(name: &str) -> Option<(&str, bool, &str)> {
-    let (base, suffix) = name.split_once('_')?;
-    let numbered = ["uch", "uk", "s", "w"].iter().any(|prefix| {
-        base.strip_prefix(prefix)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    });
-    // The analytic head is active before FROM. Keep it concrete to bound
-    // the items predicted for an unqualified projection.
-    if !numbered && !matches!(base, "jn" | "physical" | "output") {
-        return None;
-    }
-    let scalar = suffix.strip_prefix("sc_");
-    Some((base, scalar.is_some(), scalar.unwrap_or(suffix)))
-}
+mod subexpressions;
 
 fn declaration(line: &str) -> Option<(&str, &str)> {
     let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
@@ -84,10 +62,6 @@ fn atoms<'a>(mut s: &'a str, mut visit: impl FnMut(&'a str, bool)) {
     }
 }
 
-fn condition(scopes: &[usize]) -> String {
-    condition_on("_", scopes)
-}
-
 fn condition_on(field: &str, scopes: &[usize]) -> String {
     match scopes {
         [one] => format!("eq({field}, {one})"),
@@ -96,105 +70,36 @@ fn condition_on(field: &str, scopes: &[usize]) -> String {
         }
         _ => {
             let (left, right) = scopes.split_at(scopes.len() / 2);
-            format!("or({}, {})", condition_on(field, left), condition_on(field, right))
+            format!(
+                "or({}, {})",
+                condition_on(field, left),
+                condition_on(field, right)
+            )
         }
     }
 }
 
-type Alternatives<'a> = BTreeMap<&'a str, BTreeMap<String, Vec<usize>>>;
-
-fn choice_arms(body: &str) -> impl Iterator<Item = &str> {
-    let mut depth = 0;
-    body.split(move |c| match c {
-        '(' | '[' | '{' => {
-            depth += 1;
-            false
+fn intern_atoms<'a>(body: &'a str, lexemes: &mut HashMap<&'a str, usize>, out: &mut String) {
+    atoms(body.trim(), |word, is_atom| {
+        if is_atom && (word.as_bytes()[0].is_ascii_uppercase() || word.starts_with(['"', '/'])) {
+            // llguidance allocates a terminal for each direct use of a lexeme;
+            // references to one named parser rule all share its terminal.
+            let next = lexemes.len();
+            let id = lexemes.entry(word).or_insert(next);
+            let _ = write!(out, "scope_token_{id}");
+        } else {
+            out.push_str(word);
         }
-        ')' | ']' | '}' => {
-            depth -= 1;
-            false
-        }
-        '|' => depth == 0,
-        _ => false,
-    })
-    .map(str::trim)
+    });
 }
 
-struct ScopeGrammar<'a> {
-    rules: HashMap<&'a str, ScopeRule<'a>>,
-    lexemes: HashMap<&'a str, usize>,
-    entries: BTreeMap<&'a str, ScopeRule<'a>>,
-    switches: BTreeSet<(&'a str, bool)>,
-    alternatives: Alternatives<'a>,
-    output: String,
-}
-
-impl<'a> ScopeGrammar<'a> {
-    fn rewrite(&mut self, body: &'a str, local: Option<ScopeRule<'a>>) -> String {
-        let mut out = String::with_capacity(body.len());
-        atoms(body.trim(), |word, is_atom| {
-            if !is_atom {
-                out.push_str(word);
-            } else if let Some(other) = self.rules.get(word) {
-                match local {
-                    Some(here) if here.scope == other.scope => {
-                        let _ = write!(out, "scope_rule_{}::_", other.suffix);
-                    }
-                    Some(here) if here.scope / 2 == other.scope / 2 => {
-                        let scalar = other.scope % 2 == 1;
-                        self.switches.insert((other.suffix, scalar));
-                        let _ = write!(
-                            out,
-                            "scope_switch_{}_{}::_",
-                            other.suffix,
-                            usize::from(scalar)
-                        );
-                    }
-                    _ => {
-                        self.entries.insert(word, *other);
-                        out.push_str(word);
-                    }
-                }
-            } else if word.as_bytes()[0].is_ascii_uppercase() || word.starts_with(['"', '/']) {
-                // Each direct use would allocate a fresh native terminal symbol.
-                // All references to a named parser rule share its terminal.
-                let next = self.lexemes.len();
-                let id = self.lexemes.entry(word).or_insert(next);
-                let _ = write!(out, "scope_token_{id}");
-            } else {
-                out.push_str(word);
-            }
-        });
-        out
-    }
-}
-
-/// Generated grammar items occupy one line plus zero or more leading-|
-/// continuations, as checked by the grammar asset's build-time verifier.
+/// The Lark asset's build verifier ensures every declaration is one line plus
+/// zero or more leading-| continuations. Keep quoted strings/regexes intact.
 pub(super) fn share_relation_scopes(grammar: &str) -> String {
-    let mut scope_ids = BTreeMap::new();
-    let mut rules = HashMap::new();
-    let mut counts = HashMap::new();
-    for (name, _) in grammar.lines().filter_map(declaration) {
-        if let Some((base, scalar, suffix)) = scope_parts(name) {
-            let next = scope_ids.len();
-            let scope = 2 * *scope_ids.entry(base).or_insert(next) + usize::from(scalar);
-            rules.insert(name, ScopeRule { scope, suffix });
-            *counts.entry(suffix).or_insert(0) += 1;
-        }
-    }
-    rules.retain(|_, rule| counts[rule.suffix] > 1);
-    let mut compiled = ScopeGrammar {
-        rules,
-        lexemes: HashMap::new(),
-        entries: BTreeMap::new(),
-        switches: BTreeSet::new(),
-        alternatives: BTreeMap::new(),
-        output: String::with_capacity(grammar.len() / 2),
-    };
+    let mut lexemes = HashMap::new();
+    let mut out = String::with_capacity(grammar.len());
     let mut lines = grammar.lines().peekable();
     while let Some(line) = lines.next() {
-        // Parameterized DML arity rules also call concrete scope rules.
         let plain = declaration(line);
         let parameterized = line.split_once("::_").and_then(|(name, rest)| {
             (name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
@@ -202,73 +107,29 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
                 .flatten()
         });
         let Some((name, rhs)) = plain.or(parameterized) else {
-            let _ = writeln!(compiled.output, "{line}");
+            let _ = writeln!(out, "{line}");
             continue;
         };
         if name.as_bytes()[0].is_ascii_uppercase() {
-            let _ = writeln!(compiled.output, "{line}");
+            let _ = writeln!(out, "{line}");
             continue;
         }
-        let local = compiled.rules.get(name).copied();
-        let mut body = compiled.rewrite(rhs, local);
+        let param = if parameterized.is_some() { "::_" } else { "" };
+        let _ = write!(out, "{name}{param}: ");
+        intern_atoms(rhs, &mut lexemes, &mut out);
         while let Some(next) = lines.next_if(|line| line.trim_start().starts_with('|')) {
-            body.push(' ');
-            body.push_str(&compiled.rewrite(next, local));
+            out.push(' ');
+            intern_atoms(next, &mut lexemes, &mut out);
         }
-        if let Some(local) = local {
-            let alternatives = compiled.alternatives.entry(local.suffix).or_default();
-            for arm in choice_arms(&body) {
-                alternatives
-                    .entry(arm.into())
-                    .or_default()
-                    .push(local.scope);
-            }
-        } else {
-            let declaration = if parameterized.is_some() { "::_" } else { "" };
-            let _ = writeln!(compiled.output, "{name}{declaration}: {body}");
-        }
+        out.push('\n');
     }
-    for (suffix, bodies) in compiled.alternatives {
-        let mut branches = BTreeMap::<Vec<usize>, Vec<String>>::new();
-        for (body, mut scopes) in bodies {
-            scopes.sort_unstable();
-            scopes.dedup();
-            branches.entry(scopes).or_default().push(body);
-        }
-        let _ = write!(compiled.output, "scope_rule_{suffix}::_: ");
-        let guarded = branches.len() > 1;
-        for (i, (scopes, arms)) in branches.into_iter().enumerate() {
-            if i > 0 {
-                compiled.output.push_str(" | ");
-            }
-            let body = arms.join(" | ");
-            if guarded || !body.contains("::_") {
-                let _ = write!(compiled.output, "( {body} ) %if {}", condition(&scopes));
-            } else {
-                compiled.output.push_str(&body);
-            }
-        }
-        compiled.output.push('\n');
-    }
-    // llguidance 1.9 folds recursive placeholder aliases when optimizing. Pass
-    // a constant or changed parameter only to a uniquely called binder. Its
-    // call to the potentially recursive rule always forwards the parameter.
-    // Reentry through an ordinary entry uses no parameter, or forwards it.
-    for (entry, rule) in compiled.entries {
-        let _ = writeln!(compiled.output, "{entry}: scope_bind_{entry}::{}\nscope_bind_{entry}::_: scope_rule_{}::_ %if eq(_, {})", rule.scope, rule.suffix, rule.scope);
-    }
-    for (suffix, scalar) in compiled.switches {
-        let bit = usize::from(scalar);
-        let op = if scalar { "set_bit" } else { "clear_bit" };
-        let _ = writeln!(compiled.output, "scope_switch_{suffix}_{bit}::_: scope_arg_{suffix}_{bit}::{op}(0) %if ge(_, 0)\nscope_arg_{suffix}_{bit}::_: scope_rule_{suffix}::_ %if ge(_, 0)");
-    }
-    let mut lexemes: Vec<_> = compiled.lexemes.into_iter().collect();
+    let mut lexemes: Vec<_> = lexemes.into_iter().collect();
     lexemes.sort_unstable_by_key(|(_, id)| *id);
     for (word, id) in lexemes {
-        let _ = writeln!(compiled.output, "scope_token_{id}: {word}");
+        let _ = writeln!(out, "scope_token_{id}: {word}");
     }
-    let lexical = subexpressions::share_lexical_choices(&compiled.output);
-    projection::share(subexpressions::share_repeated_groups(lexical), scope_ids.len())
+    let lexical = subexpressions::share_lexical_choices(&out);
+    projection::share(subexpressions::share_repeated_groups(lexical), 0)
 }
 
 #[cfg(test)]
@@ -312,6 +173,32 @@ S1_IDENT: "x\\y"
                     "{text}"
                 );
             }
+        }
+    }
+    #[test]
+    fn projection_scope_survives_until_the_from_relation_disambiguates_it() {
+        let raw = r#"start: s0_expr " FROM a" | s1_expr " FROM b"
+s0_expr: "x" | "(" s0_expr ")"
+s1_expr: "y" | "(" s1_expr ")"
+"#;
+        let verifier = GrammarVerifier::new(
+            TokenizerHarness::synthetic_byte_bpe(&[b" FROM ".to_vec()], b"<eos>").unwrap(),
+            GrammarUnderTest::Lark(share_relation_scopes(raw)),
+        )
+        .unwrap();
+        for (input, allowed) in [
+            ("x FROM a", true),
+            ("y FROM b", true),
+            ("x FROM b", false),
+            ("y FROM a", false),
+            ("(x) FROM b", false),
+            ("(y) FROM b", true),
+        ] {
+            assert_eq!(
+                verifier.verify_string_greedy(input).unwrap().is_accepted(),
+                allowed,
+                "{input}"
+            );
         }
     }
 }
