@@ -317,7 +317,12 @@ pub(super) fn verify_scenario_bank_sqlite_h0_with_worlds(
 
     bank.inventory()?;
     bank.verify_distinct_worlds(checked)?;
-    for tree in &bank.trees {
+    for stored_tree in &bank.trees {
+        // Validate the signed bank above, then use the same offline surface as the runner.
+        let prepared = bank.selected_prompt_surface
+            .map(|_| bank.prepare_tree(stored_tree.clone(), None, false, None, 1, None))
+            .transpose()?;
+        let tree = prepared.as_ref().map_or(stored_tree, |(tree, _)| tree);
         ensure!(
             tree.world.partition() == bank.partition,
             "tree {} partition {:?} does not match bank partition {:?}",

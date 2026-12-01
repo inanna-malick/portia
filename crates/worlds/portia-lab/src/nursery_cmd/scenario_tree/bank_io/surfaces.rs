@@ -970,6 +970,7 @@ mod tests {
                 choice == StoredPromptSurface::Canonical
             );
             assert_eq!(published, bank.content_identity()?);
+            crate::verify_scenario_bank_sqlite_h0(&bank)?;
         }
         bank.trees[0].nodes[0].user_prompt.push_str(" fabricated");
         assert!(bank.content_identity().is_err());
