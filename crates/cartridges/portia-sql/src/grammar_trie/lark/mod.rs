@@ -9,6 +9,7 @@ pub(in crate::grammar_trie) use dml_builder::assemble_specialized_portable_lark;
 mod keywords_and_idents;
 mod numeric_exprs;
 mod scalar_args;
+mod scoped_rules;
 mod select_scoping;
 
 /// Read syntax accepted before schema binding. Session selection is explicit.

@@ -909,5 +909,5 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     for term_def in terminal_defs {
         let _ = writeln!(out, "{term_def}");
     }
-    GrammarCartridgeSpec::LarkGrammar(out)
+    GrammarCartridgeSpec::LarkGrammar(super::scoped_rules::share_relation_scopes(&out))
 }
