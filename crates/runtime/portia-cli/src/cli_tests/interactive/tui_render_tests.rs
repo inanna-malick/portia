@@ -30,9 +30,14 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
             "UPDATE wallets SET credits = 550 WHERE wallet_id = 101;",
         ),
         (
+            Mode::Read,
+            "Verify the committed wallet balance.",
+            "SELECT credits FROM wallets WHERE wallet_id = 101;",
+        ),
+        (
             Mode::Result,
             "Report updated balance.",
-            r#"{"rows": [], "summary": "Applied the 50-credit update."}"#,
+            r#"{"rows": [{"credits": 550}], "summary": "Applied the 50-credit update."}"#,
         ),
     ]);
 
@@ -45,7 +50,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
 
     assert!(tui_state.cartridge_switch_count >= 9);
     assert!(tui_state.total_context_tokens > 0);
@@ -68,7 +73,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
             == Some((CartridgeBank::ModePayload(Mode::Read), CartridgeBank::Base))
     }));
 
-    let frame = render_two_pane_tui_frame(&tui_state, 180, 120, false);
+    let frame = render_two_pane_tui_frame(&tui_state, 180, 160, false);
     assert!(frame.contains("PANE 1: INTERACTION & SQLITE ENGINE"));
     assert!(frame.contains("PANE 2: CONTEXT WINDOW & CARTRIDGE BOUNDARIES"));
     assert!(frame.contains("──[>> LOADED Base W_0"));
@@ -95,8 +100,8 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     let rack = summarize_loaded_cartridge_rack(&tui_state);
     assert_eq!(rack.len(), 3);
     assert!(rack[0].is_currently_mounted);
-    assert_eq!(rack[1].mount_count, 4);
-    assert_eq!(rack[2].mount_count, 8);
+    assert_eq!(rack[1].mount_count, 5);
+    assert_eq!(rack[2].mount_count, 10);
 }
 
 #[test]
