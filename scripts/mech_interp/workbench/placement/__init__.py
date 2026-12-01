@@ -95,7 +95,7 @@ class Pilot:
         margin = float(output.logits[0, -1, self.pos] - output.logits[0, -1, self.neg])
         return (hidden, layer_args, prefix_cache), vectors, margin
 
-    def intervene(self, replay, site, edit):
+    def suffix_logits(self, replay, site, edit=None, token_ids=None):
         hidden, args, original_cache = replay
         cache = copy.deepcopy(original_cache)
         h = hidden[site]
@@ -103,14 +103,20 @@ class Pilot:
             return out + edit.to(out).view(1, 1, -1)
         # Prior blocks and the entire prompt are identical for all arms. Use the
         # model's own decoder layers, position tensors, saved cache and output head.
-        with self.layers[site].post_attention_layernorm.register_forward_hook(inject):
+        with ExitStack() as scope:
+            if edit is not None:
+                scope.enter_context(self.layers[site].post_attention_layernorm.register_forward_hook(inject))
             for layer in range(site, len(self.layers)):
                 h = self.layers[layer](h, cache=cache, **args[layer])
         h = self.backbone.norm(h)[0,-1]
         head = self.model.get_output_embeddings()
-        indices = torch.tensor([self.pos, self.neg])
-        logits = torch.nn.functional.linear(h, head.weight[indices], None if head.bias is None else head.bias[indices])
-        return float(logits[0]-logits[1])
+        if token_ids is None:
+            return head(h)
+        return torch.nn.functional.linear(h, head.weight[token_ids], None if head.bias is None else head.bias[token_ids])
+
+    def intervene(self, replay, site, edit):
+        logits = self.suffix_logits(replay, site, edit, [self.pos, self.neg])
+        return float(logits[0] - logits[1])
 
     def world(self, row):
         vectors, base, replay, lengths = {}, {}, {}, {}

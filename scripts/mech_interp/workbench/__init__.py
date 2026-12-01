@@ -331,6 +331,10 @@ def cmd_wire_friction(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["placement-writer"]:
+        from .placement.writer import main as placement_writer
+        placement_writer(sys.argv[2:])
+        return
     if sys.argv[1:2] == ["placement-pilot"]:
         from .placement import main as placement_pilot
         placement_pilot(sys.argv[2:])
