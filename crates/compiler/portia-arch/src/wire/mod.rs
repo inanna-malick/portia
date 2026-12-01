@@ -80,6 +80,37 @@ impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
     }
 }
 
+/// Physical writer whose signed effect was measured. A conditional brake owns
+/// exactly two consecutive widened rows, beginning at its absolute slot index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HeadwindTarget {
+    NativeProjection,
+    Conditional { mount: portia_core::MountPolicy, slot_lo: portia_core::PhysicalSlotIndex },
+}
+
+fn read_headwind_target<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HeadwindTarget, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire { Target(HeadwindTarget), Legacy(bool) }
+    match Wire::deserialize(d)? {
+        Wire::Target(target) => Ok(target),
+        Wire::Legacy(true) => Ok(HeadwindTarget::NativeProjection),
+        Wire::Legacy(false) => Err(serde::de::Error::custom(
+            "legacy conditional headwind lacks its measured mount and slot interval; recapture the brake",
+        )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadwindReplay {
+    pub group_id: usize,
+    pub native_executable_sha256: String,
+    pub native_evidence_sha256: String,
+    pub deployed_inputs_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeadwindAudit {
     #[serde(default)]
@@ -92,7 +123,10 @@ pub struct HeadwindAudit {
     pub guard_background_count: usize,
     #[serde(default)]
     pub min_guard_differential_push: f64,
-    pub native_projection: bool,
+    #[serde(alias = "native_projection", deserialize_with = "read_headwind_target")]
+    pub target: HeadwindTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<HeadwindReplay>,
     pub layer: usize,
     pub channels: Vec<usize>,
     pub twin_count: usize,

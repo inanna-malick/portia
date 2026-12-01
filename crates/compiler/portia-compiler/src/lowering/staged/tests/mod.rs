@@ -106,7 +106,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             .unwrap()
             .headwind_audits[0]
             .clone();
-        assert!(!audit.native_projection);
+        assert!(matches!(audit.target, crate::wire::HeadwindTarget::Conditional { .. }));
         audits.push(audit);
         let isolated = entries(&isolated);
         assert_eq!(isolated.len(), 1);

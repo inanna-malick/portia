@@ -4,7 +4,7 @@ use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
 use crate::export_safetensors::compute_native_base_triplet_sha256;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, silu_f64, StateMatrix};
-use crate::wire::HeadwindAudit;
+use crate::wire::{HeadwindAudit, HeadwindTarget};
 use crate::wire::WireNativeMlpReplaceSpecJson;
 pub use evidence::{HeadwindCapture, HeadwindEvidence, HeadwindWorldRow};
 use half::bf16;
@@ -97,6 +97,7 @@ pub(crate) fn fit_damping(
     wrong_minus_right: &[f64],
     max_channels: usize,
     epsilon_bg: f64,
+    conditional_slot: (portia_core::MountPolicy, portia_core::PhysicalSlotIndex),
 ) -> Result<DampingFit, V2CompilerError> {
     if !(2..=8).contains(&max_channels) || !epsilon_bg.is_finite() || epsilon_bg < 0.0 {
         return Err(invalid(
@@ -223,7 +224,8 @@ pub(crate) fn fit_damping(
                 differential_push: push,
                 max_background_l2: 0.,
                 epsilon_bg,
-                native_projection: false,
+                target: HeadwindTarget::Conditional { mount: conditional_slot.0, slot_lo: conditional_slot.1 },
+                replay: None,
             },
         });
     }
@@ -262,7 +264,8 @@ pub(crate) fn fit_damping(
         twin_count: failed.nrows(),
         background_count: background.nrows(),
         differential_push: selected.iter().map(|c| c.push).sum(),
-        native_projection: true,
+        target: HeadwindTarget::NativeProjection,
+        replay: None,
         max_background_l2: drift.iter().map(|v| l2_norm(v)).fold(0., f64::max),
         epsilon_bg,
     };
@@ -500,7 +503,7 @@ mod tests {
         assert!(rcpt.bisimulation_holds());
         assert_eq!(rcpt.headwind_audits[0].max_background_l2, 0.);
         assert_eq!(out.allocated[0].rel_slot_lo, out.allocated[0].rel_slot_hi);
-        let busy = fit_damping(&native, &fail, &pass, &fail, &[1., 0., 0., 0.], 2, 0.01).unwrap();
+        let busy = fit_damping(&native, &fail, &pass, &fail, &[1., 0., 0., 0.], 2, 0.01, (portia_core::MountPolicy::PermanentStatic, portia_core::PhysicalSlotIndex::new(3))).unwrap();
         assert!(matches!(busy,DampingFit::Conditional{ counter_push, .. } if counter_push[0]<0.));
     }
     #[test]
@@ -581,7 +584,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .headwind_audits[0];
-        assert!(!audit.native_projection);
+        assert!(matches!(audit.target, HeadwindTarget::Conditional { .. }));
         assert!(audit.max_background_l2 <= audit.epsilon_bg);
         // An apparent slot write can disappear on rounding the widened native down projection.
         let mut large_native = geom.downstream_mlps[&layer.get()].clone();
