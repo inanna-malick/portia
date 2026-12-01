@@ -112,6 +112,8 @@ def decide(s):
     def threshold_in(text):
         patterns = (
             r"(?:at\s+least|>=|no\s+fewer\s+than|not\s+less\s+than|minimum\s+of)\s*(\d[\d,]*)",
+            r"\b(\d[\d,]*)\s+or\s+more\b",
+            r"\b(?:reach(?:ed)?|meet|met|hit)\s+(\d[\d,]*)\s+(?:(?:distinct|unique|different)\s+)?testers?\b",
             r"(?:reporting\s+floor|threshold|target)\s*(?:of|is|to|:|=)?\s*(\d[\d,]*)",
             r"\buse\s+(\d[\d,]*)\s+as\s+(?:our\s+|the\s+|a\s+)?(?:reporting\s+floor|threshold|target)"
         )
