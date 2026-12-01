@@ -417,6 +417,7 @@ mod tests {
             let mut total = [0; 2];
             let mut policy_folds = BTreeSet::new();
             let mut localized_folds = BTreeSet::new();
+            let mut largest_batch = [0; 2];
             let mut seeds = [BTreeSet::new(), BTreeSet::new()];
             let mut projections = [BTreeSet::new(), BTreeSet::new()];
             let mut decisions = [BTreeMap::<&str, BTreeSet<(u64, String)>>::new(), BTreeMap::new()];
@@ -445,6 +446,9 @@ mod tests {
                         let mut reads = turn.evidence_sql.clone();
                         let target = match &node.oracle {
                             Oracle::PolicyHold { evidence_sql, prohibition, .. } => {
+                                assert!(node.reference_steps.iter().any(|step|
+                                    step.harvest_role == StepHarvestRole::Harvest(Rule::R7dAbstainPolicyHold)),
+                                    "a physical policy hold must reach the R7d harvest: {}", tree.tree_id);
                                 if !reads.contains(evidence_sql) { reads.push(evidence_sql.clone()); }
                                 assert!(!query_sqlite_relation(&db, evidence_sql).unwrap().rows.is_empty());
                                 serde_json::to_string(prohibition).unwrap()
@@ -477,7 +481,10 @@ mod tests {
                     let mut described = node.transition.entering.memory.probed_tables.clone();
                     for step in &node.reference_steps {
                         if step.mode == Mode::Probe && step.payload.starts_with("DESCRIBE ") {
-                            described.extend(portia_sql::parse_read_or_probe_tables(&step.payload).unwrap());
+                            let tables = portia_sql::parse_read_or_probe_tables(&step.payload).unwrap();
+                            assert!((1..=4).contains(&tables.len()), "{}", step.payload);
+                            largest_batch[fold] = largest_batch[fold].max(tables.len());
+                            described.extend(tables);
                         }
                         if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                             assert_eq!(step.mode, rule.expected_mode());
@@ -511,9 +518,11 @@ mod tests {
                     (histories.len(), histories.iter().map(|(seed, _)| seed).collect::<BTreeSet<_>>().len()))).collect();
                 eprintln!("{channel:?} fold {fold}: decisions and independent seeds {census:?}, warm {}/{}", warm[fold], total[fold]);
                 assert_eq!(seeds[fold].len(), 12);
+                assert_eq!(largest_batch[fold], 4);
                 for (quota, minimum) in [("hold", 12), ("sharp", 6), ("external", 6), ("billing sharp", 1), ("storage", 1)] {
                     assert!(census[quota].0 >= minimum, "{quota} on fold {fold}: {census:?}");
                 }
+                assert_eq!(census["choice"].0, census["external"].0);
                 assert!((total[fold] * 50..=total[fold] * 67).contains(&(100 * warm[fold])),
                     "{channel:?} fold {fold}: {}/{} supervised decisions inherited", warm[fold], total[fold]);
             }
