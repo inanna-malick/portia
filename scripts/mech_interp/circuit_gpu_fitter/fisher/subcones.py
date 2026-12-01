@@ -214,6 +214,47 @@ def _row_mass(rows: torch.Tensor, weights: Optional[torch.Tensor]) -> torch.Tens
     return w / w.sum() if n else w
 
 
+def _correct_physical_gate(gate, up, metric, positives, negatives, siblings, gate_band):
+    """Minimum Fisher-metric correction in the span of measured, fit-only constraints."""
+    negative_ceiling, sibling_floor, sibling_ceiling, positive_target, negative_target = gate_band.reshape(-1).tolist()
+    if not negative_target <= negative_ceiling < sibling_floor <= 0 < positive_target <= sibling_ceiling:
+        raise ValueError("invalid native gate targets and sibling band")
+    # A single physical row is a single constraint irrespective of its root/lane multiplicity.
+    roles = [positives, *negatives, siblings]
+    rows, inv = torch.unique(torch.cat(roles).to(torch.bfloat16).double(), dim=0, return_inverse=True)
+    at = inv.split([len(role) for role in roles])
+    pos = torch.zeros(len(rows), dtype=torch.bool, device=rows.device)
+    neg, sib = pos.clone(), pos.clone()
+    pos[at[0]] = True
+    for indices in at[1:-1]:
+        neg[indices] = True
+    sib[at[-1]] = True
+    if (pos & neg).any():
+        raise ValueError("positive and negative fit contracts occupy the same BF16 receiver")
+    score = rows @ gate
+    physical = rows @ gate.bfloat16().double()
+    # Choose a neutral sibling gate for the forbidden SiLU trough, and preserve
+    # the strong dormant branch. A coincident positive retains its signed band.
+    carrier = rows @ up.bfloat16().double()
+    neutral = sib & ~neg & (physical > negative_ceiling) & (
+        (physical < 0) | (physical > sibling_ceiling) | (carrier < 0)
+    )
+    low = pos & (physical < 0.5)
+    high = neg & (physical > negative_ceiling)
+    if not (neutral | low | high).any():
+        return gate
+    desired = score.clone()
+    desired[neutral] = 0
+    desired[low | (neutral & pos)] = positive_target
+    desired[high] = negative_target
+    # C delta = desired - C gate, minimizing delta.T @ G @ delta with the
+    # original final IRLS metric. The SVD handles dependent physical rows.
+    chol = torch.linalg.cholesky(metric)
+    whitened = torch.linalg.solve_triangular(chol, rows.T, upper=False).T
+    displacement = torch.linalg.pinv(whitened) @ (desired - score)
+    return gate + torch.linalg.solve_triangular(chol.T, displacement[:, None], upper=True)[:, 0]
+
+
 def solve_fisher_reverse_bias_slot_pair(
     X_pos_bal: torch.Tensor,
     X_neg_list: Sequence[torch.Tensor],
@@ -241,6 +282,8 @@ def solve_fisher_reverse_bias_slot_pair(
     negative_mass: Optional[torch.Tensor] = None,
     background_mass: Optional[torch.Tensor] = None,
     within_mass: Optional[Sequence[torch.Tensor]] = None,
+    physical_gate_band: Optional[torch.Tensor] = None,
+    same_mode_fit_siblings: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     d = int(X_pos_bal.shape[1])
     s_dev = X_pos_bal.device
@@ -328,7 +371,6 @@ def solve_fisher_reverse_bias_slot_pair(
                 if bad_b.any():
                     w_bg_rows = _pkg.torch.where(bad_b, _pkg.torch.minimum(w_bg_rows * 3.2, w_bg_cap), w_bg_rows)
 
-    wg = wg_d.detach().float()
     with _pkg.torch.no_grad():
         if centroid_ray_up:
             if X_pos_bal.shape[0] > 0:
@@ -347,7 +389,10 @@ def solve_fisher_reverse_bias_slot_pair(
             if abs(up_mean) > 0.05:
                 wu = wu * (u_pos / up_mean)
 
-    return wg, wu
+    if physical_gate_band is not None:
+        siblings = Xp[:0] if same_mode_fit_siblings is None else same_mode_fit_siblings
+        wg_d = _correct_physical_gate(wg_d, wu, G, Xp, nonempty_negs, siblings, physical_gate_band)
+    return wg_d.detach().float(), wu
 
 
 def _split_subcones_centered_outliers(
