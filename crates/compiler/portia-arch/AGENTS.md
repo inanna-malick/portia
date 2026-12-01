@@ -25,5 +25,7 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 
 - Placement measurements can carry checkpoint, hook, target polarity, and disjoint fit/guard world provenance. The compiled manifest records studies selected outside the DP in `placement_study`. A donor observation certifies only its own intervention.
 
+`wire/dark_frame.rs` defines orthonormal residual frames, exact-linear and finite low-leakage claims, gain-compensated readers, and the native squared-norm SwiGLU bootstrap.
 - `wire/fitting.rs` records the Rust fitting mode, per-stage evidence and omissions, pack/fold custody, and the digests of the exact request, coefficient response and executable. Release requires at least twelve disjoint fit and guard worlds and coverage of every declared pack.
 - `wire/deployment/` binds an exhaustive protocol bank policy and its executable coefficients to the full installed shard and tokenizer identity. Replay uses that binding across layer/site manifest conversions.
+`wire/stage_replay.rs` carries immutable receiver interference reports bound to the final executable and physical allocation. The compiler checks their raw paired matrices and token/bank histories against the resolved circuit before publication.
