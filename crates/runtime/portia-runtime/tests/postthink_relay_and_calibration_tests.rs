@@ -1036,3 +1036,33 @@ fn qwen3_straddled_mode_token_replays_under_next_bank() {
         }
     }
 }
+
+#[test]
+fn on_policy_capture_uses_the_same_repaired_plan_ids_and_bytes_as_the_relay() {
+    use common::{RecordedOp, ScriptedWorker};
+    for (model, original, repaired, piece, kept) in [
+        ("Qwen/Qwen3.5-4B-Base", 4558, 695, " \n\n", " \n"),
+        ("Qwen/Qwen3.5-4B-Base", 1358, 198, "\n\n\n", "\n"),
+        ("Qwen/Qwen3-4B-Base", 4710, 715, " \n\n", " \n"),
+        ("Qwen/Qwen3-4B-Base", 1406, 198, "\n\n\n", "\n"),
+    ] {
+        let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+        worker.provenance.resolved_model_family = Some(model.parse().unwrap());
+        worker.samples.extend([(71, " Check".to_owned(), vec![]), (original, piece.to_owned(), vec![])]);
+        let capture = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker,
+            0,
+            &[CalibrationHistoryEntry::UserPrompt("Inspect.".into())],
+            Mode::Probe,
+            CalibrationPlanMode::OnPolicy { max_plan_tokens: 2 },
+            probe_payload(),
+            &CaptureRequest::none(),
+        ).unwrap();
+        let close = capture.plan_rows.last().unwrap();
+        assert!(close.is_close_boundary);
+        assert_eq!((close.sampled_token_id, close.target_token_id, close.token_piece.as_str()), (original, repaired, kept));
+        assert_eq!(capture.spans[1].token_ids.last(), Some(&repaired));
+        assert!(capture.spans[1].text.ends_with(kept));
+        assert!(worker.ops.iter().any(|op| matches!(op, RecordedOp::ConsumeToken { bank: CartridgeBank::ModePlan(Mode::Probe), token_id, .. } if *token_id == repaired)));
+    }
+}

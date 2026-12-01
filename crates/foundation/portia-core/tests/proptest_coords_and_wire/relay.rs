@@ -431,6 +431,7 @@ proptest! {
                 TurnCoalgebraStep::Prefill { req, cont } => {
                     let tids: Vec<u32> = req.chunk.as_str().bytes().take(4).map(u32::from).collect();
                     step = cont.resume(PrefillReply {
+                        model_family: None,
                         token_ids: tids,
                         captured_layers: BTreeMap::new(),
                         captured_sites: BTreeMap::new(),

@@ -10,6 +10,19 @@ impl<
     type Error = RuntimeError;
 
     fn resume(mut self, reply: PrefillReply) -> Result<Self::Step, Self::Error> {
+        if let Some(family) = &reply.model_family {
+            if self.turn_cont.is_some() || !self.ledger.spans.is_empty() {
+                return Err(RuntimeError::invalid_transition("checkpoint identity outside first task prefill"));
+            }
+            if let Some(expected) = &self.ledger.config.model_family {
+                if expected != family {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "task prefill checkpoint {family} differs from configured {expected}"
+                    )));
+                }
+            }
+            self.ledger.config.model_family = Some(family.clone());
+        }
         match self.turn_cont {
             Some(turn_cont) => {
                 let phase = P::current_phase(&turn_cont.state);

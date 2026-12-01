@@ -227,6 +227,30 @@ pub struct BoundaryHealSplit {
     pub healed_double_newline: bool,
 }
 
+impl BoundaryHealSplit {
+    /// Resolve the sampled plan-ending token to the exact one-token prefix consumed by KV.
+    pub fn plan_token_to_consume<'a>(
+        &self,
+        tokens: QwenThinkingTokens,
+        sampled_id: u32,
+        piece: &'a str,
+    ) -> Result<(u32, &'a str), CoreProtocolError> {
+        if !self.healed_double_newline {
+            return Ok((sampled_id, piece));
+        }
+        let prefix = piece.split_inclusive('\n').next().unwrap_or_default();
+        let id = match prefix {
+            "\n" => TOKEN_NEWLINE,
+            " \n" if tokens.think_close == QWEN3_THINK_CLOSE => 715,
+            " \n" => 695,
+            _ => return Err(CoreProtocolError::BoundaryViolation(format!(
+                "no single-token plan newline repair for {piece:?} (sampled {sampled_id})"
+            ))),
+        };
+        Ok((id, prefix))
+    }
+}
+
 /// Heal a token emission that closes a delimiter (`delimiter` = `"]"` or `"\n"`) right before
 /// a deterministic `HarnessPen` framing string (`upcoming_framing`, e.g. `"\nPlan:"` or `"</think>\n<sql>\n"`).
 ///
@@ -272,12 +296,13 @@ pub fn heal_delimiter_crossing(
     let trimmed_tail = tail.trim_start_matches(['\n', '\r', ' ', '\t']);
     if delimiter == "\n" && (trimmed_tail.is_empty() || upcoming_framing.starts_with(trimmed_tail))
     {
-        let prefix_len = trimmed_tail.len();
+        // The sampled token is replaced by its prefix through the first newline.
+        // Any framing after that newline must be emitted again under the next bank.
         return Ok(Some(BoundaryHealSplit {
             head_before_delimiter: head.to_string(),
             delimiter: delimiter.to_string(),
-            consumed_framing_prefix_bytes: prefix_len,
-            remaining_framing_to_prefill: upcoming_framing[prefix_len..].to_string(),
+            consumed_framing_prefix_bytes: 0,
+            remaining_framing_to_prefill: upcoming_framing.to_string(),
             healed_double_newline: true,
         }));
     }

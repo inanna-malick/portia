@@ -263,7 +263,10 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
 /// Exact checkpoint-family `(token_id, piece)` pairs for `" <MODE>]"` (including closing `]` `tid = 60`!)
 /// consumed under [`portia_core::CartridgeBank::OrientTrunk`].
 #[must_use]
-pub fn canonical_mode_header_tokens_with_pieces(mode: Mode, family: Option<&portia_core::ModelFamily>) -> Vec<(u32, &'static str)> {
+pub fn canonical_mode_header_tokens_with_pieces(
+    mode: Mode,
+    family: Option<&portia_core::ModelFamily>,
+) -> Vec<(u32, &'static str)> {
     let mut out = if family.is_some_and(portia_core::ModelFamily::is_qwen3) {
         match mode {
             Mode::Probe => vec![(5308, " PRO"), (11594, "BE")],
@@ -273,18 +276,20 @@ pub fn canonical_mode_header_tokens_with_pieces(mode: Mode, family: Option<&port
             Mode::Result => vec![(28536, " RESULT")],
             Mode::Abstain => vec![(14137, " AB"), (784, "ST"), (6836, "AIN")],
         }
-    } else { match mode {
-        Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
-        Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
-        Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
-        Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
-        Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
-        Mode::Abstain => vec![
-            (TOKEN_SPACE_AB, " AB"),
-            (TOKEN_CONT_ST, "ST"),
-            (TOKEN_CONT_AIN, "AIN"),
-        ],
-    }};
+    } else {
+        match mode {
+            Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
+            Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
+            Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
+            Mode::Write => vec![(TOKEN_SPACE_WRITE, " WRITE")],
+            Mode::Result => vec![(TOKEN_SPACE_RESULT, " RESULT")],
+            Mode::Abstain => vec![
+                (TOKEN_SPACE_AB, " AB"),
+                (TOKEN_CONT_ST, "ST"),
+                (TOKEN_CONT_AIN, "AIN"),
+            ],
+        }
+    };
     out.push((TOKEN_CLOSE_BRACKET, "]"));
     out
 }

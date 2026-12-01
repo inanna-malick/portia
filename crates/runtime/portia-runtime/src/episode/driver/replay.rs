@@ -200,6 +200,7 @@ where
                     )));
                 }
                 let reply = PrefillReply {
+                    model_family: None,
                     token_ids: rec.token_ids.clone(),
                     captured_layers: rec.captured_layers.clone(),
                     captured_sites: rec.captured_sites.clone(),

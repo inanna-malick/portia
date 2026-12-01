@@ -181,23 +181,8 @@ impl RelayMachine<QwenChatMlProtocol> {
                 .strip_prefix(' ')
                 .unwrap_or(&split.head_before_delimiter)
                 .to_string();
-            let (wire_piece, recorded_tid) = if split.healed_double_newline {
-                let piece = token_piece
-                    .find('\n')
-                    .map_or(token_piece, |first_nl| &token_piece[..=first_nl]);
-                // KV receives the canonical one-line ending. Resolve its real ID for the
-                // active checkpoint before recording bytes or advancing the worker.
-                let tid = match piece {
-                    "\n" => crate::bpe::TOKEN_NEWLINE,
-                    " \n" => if self.state.thinking_tokens.think_close == crate::bpe::QWEN3_THINK_CLOSE { 715 } else { 695 },
-                    _ => return Err(CoreProtocolError::BoundaryViolation(format!(
-                        "no single-token plan newline repair for {token_piece:?} (sampled {token_id})"
-                    ))),
-                };
-                (piece, tid)
-            } else {
-                (token_piece, token_id)
-            };
+            let (recorded_tid, wire_piece) =
+                split.plan_token_to_consume(self.state.thinking_tokens, token_id, token_piece)?;
             self.state.plan_buf = clean_plan;
 
             let record = PenSpanRecord {
@@ -212,11 +197,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             self.state.full_wire_text.push_str(wire_piece);
             self.state.spans.push(record.clone());
 
-            self.state.pending_harness_prefill = if split.healed_double_newline {
-                upcoming_framing
-            } else {
-                split.remaining_framing_to_prefill
-            };
+            self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
             self.state.phase = if self.state.pending_harness_prefill.is_empty() {
                 RelayPhase::PayloadBody
             } else {

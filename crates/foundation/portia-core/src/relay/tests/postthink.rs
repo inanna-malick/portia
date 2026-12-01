@@ -339,7 +339,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     grammars.insert(Mode::Probe, GrammarCartridgeSpec::Unconstrained);
     let default_spec =
         QwenTurnGrammarSpec::try_new(LegalModeSet::new([Mode::Probe]), grammars.clone()).unwrap();
-    assert_eq!(default_spec.wire_style(), QwenTurnWireStyle::PreThinkWithPlan);
+    assert_eq!(default_spec.wire_style(None), QwenTurnWireStyle::PreThinkWithPlan);
     let default_json = serde_json::to_value(&default_spec).unwrap();
     assert!(default_json.get("wire_style").is_none());
 
@@ -348,7 +348,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
         .with_wire_style(QwenTurnWireStyle::PostThinkDirect);
     let post_json = serde_json::to_string(&post_spec).unwrap();
     let decoded_post: QwenTurnGrammarSpec = serde_json::from_str(&post_json).unwrap();
-    assert_eq!(decoded_post.wire_style(), QwenTurnWireStyle::PostThinkDirect);
+    assert_eq!(decoded_post.wire_style(None), QwenTurnWireStyle::PostThinkDirect);
 
     // Pure coalgebra step-through under PostThinkDirect:
     let step0 = QwenChatMlProtocol::begin_turn_coalgebra(
@@ -364,6 +364,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
 
     let step1 = c0
         .resume(PrefillReply {
+            model_family: None,
             token_ids: vec![1, 2],
             captured_layers: LayerMap::new(),
             captured_sites: SiteMap::new(),
@@ -402,7 +403,8 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
 
     let step4 = c3
         .resume(PrefillReply {
-            token_ids: vec![198, 58, 22098, 25],
+            model_family: None,
+            token_ids: vec![271, 58, 22098, 25],
             captured_layers: LayerMap::new(),
             captured_sites: SiteMap::new(),
         })
