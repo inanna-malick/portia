@@ -91,7 +91,11 @@ impl ReplayArm {
             None if self.original_result_selector.is_none() => self.replayed_choice.agrees(self.warrant.0),
             None => None,
         };
-        let Some(passed) = agreement else { return Ok(BoundaryGrade::Inapplicable) };
+        let passed = match agreement {
+            Some(true) => true,
+            Some(false) if self.original_failure_reproduced => false,
+            _ => return Ok(BoundaryGrade::Inapplicable),
+        };
         let measured = MeasuredDecision {
             rule: self.rule,
             warrant: self.warrant,
@@ -327,7 +331,11 @@ impl ReplayWorker<'_> {
             Ok(())
         };
         record(sink.target_layer, &sink.pre_rows, &sink.res_rows)?;
-        if let Some(aux) = sink.aux_layer.filter(|l| *l != sink.target_layer) {
+        // The capture protocol permits a target-only worker. A partially supplied
+        // auxiliary matrix has packed row numbers and cannot identify this cursor.
+        if let Some(aux) = sink.aux_layer.filter(|l| *l != sink.target_layer && !sink.aux_pre_rows.is_empty()) {
+            ensure!(sink.aux_pre_rows.len() == sink.pre_rows.len() && sink.aux_res_rows.len() == sink.res_rows.len(),
+                "partially supplied auxiliary boundary layer {aux} has no reliable row alignment");
             record(aux, &sink.aux_pre_rows, &sink.aux_res_rows)?;
         }
         Ok(Some(ReplayArm {
@@ -453,7 +461,7 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
                         return Ok(BoundaryGrade::Inapplicable);
                     };
                     replay.decision_grade()
-                })?.filter(|twin| twin.pass.evidence.physical_size != twin.fail.evidence.physical_size);
+                }, |fail, pass| fail.physical_size != pass.physical_size && fail.history_sha256 != pass.history_sha256)?;
             }
             if result.worlds == original {
                 continue;
@@ -478,11 +486,15 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
 
 /// Store only the accepted fail/pass endpoints. Their dedicated matrices stay separate from
 /// raw fit and guard rows, and the parent record supplies the world, task and source trajectory.
-pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) -> BTreeMap<String, Vec<Vec<f64>>> {
+pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) -> Result<BTreeMap<String, Vec<Vec<f64>>>> {
     let mut matrices: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
     let boundaries = pairs.records.iter_mut().flat_map(|r| r.boundaries.iter_mut().flatten());
+    let mut expected_layers = None;
     for (row, twin) in boundaries.enumerate() {
         for (grade, endpoint) in [("pass", &mut twin.pass), ("fail", &mut twin.fail)] {
+            let layers: Vec<_> = endpoint.evidence.layers.keys().copied().collect();
+            ensure!(expected_layers.get_or_insert_with(|| layers.clone()) == &layers,
+                "boundary endpoints have different capture layers at row {row}");
             endpoint.evidence.activation_row = row;
             for (layer, state) in std::mem::take(&mut endpoint.evidence.layers) {
                 matrices.entry(format!("boundary.{grade}.activations.{}", layer.0)).or_default().push(state.pre_mlp);
@@ -492,5 +504,5 @@ pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) 
             }
         }
     }
-    matrices
+    Ok(matrices)
 }

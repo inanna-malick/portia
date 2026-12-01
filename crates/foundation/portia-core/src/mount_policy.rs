@@ -68,23 +68,8 @@ impl ExoRoleStance {
     }
 
     #[must_use]
-    pub fn parse_flexible(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        let body = trimmed
-            .strip_prefix("ExoRole:")
-            .or_else(|| trimmed.strip_prefix("exorole:"))
-            .or_else(|| trimmed.strip_prefix("exo_role:"))
-            .or_else(|| trimmed.strip_prefix("Role:"))
-            .or_else(|| trimmed.strip_prefix("role:"))
-            .unwrap_or(trimmed)
-            .trim();
-        match body.to_ascii_lowercase().as_str() {
-            "coordinator" => Some(Self::Coordinator),
-            "spectester" | "spec_tester" => Some(Self::SpecTester),
-            "implementer" => Some(Self::Implementer),
-            "reviewer" => Some(Self::Reviewer),
-            _ => None,
-        }
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.as_str() == label)
     }
 }
 
@@ -99,7 +84,7 @@ impl fmt::Display for ExoRoleStance {
 /// gate-classifier false positives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PrefillSegmentKind {
-    /// `<schema>CREATE TABLE ...</schema>` authoritative symbol-table prefill (`"Prefill:Schema"`).
+    /// Authoritative symbol-table bank reserved by phase-MMU manifests (`"Prefill:Schema"`).
     Schema,
     /// `<user>...</user>` untrusted prompt / presupposition prefill (`"Prefill:User"`).
     User,
@@ -116,23 +101,13 @@ impl PrefillSegmentKind {
             Self::ToolObs => "Prefill:ToolObs",
         }
     }
-
-    pub fn parse_flexible(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "SCHEMA" => Some(Self::Schema),
-            "USER" => Some(Self::User),
-            "TOOLOBS" => Some(Self::ToolObs),
-            _ => None,
-        }
-    }
 }
 
 /// Active dynamic cartridge bank mounted during a given span.
 ///
 /// Serializes on JSON wires as its canonical colon key (`"Base"`, `"OrientTrunk"`,
 /// `"ModePlan:Read"`, `"ModePayload:Read"`, `"ExoRole:implementer"`, `"ExoPlan:rg"`,
-/// `"ExoPayload:rg"`, `"Prefill:Schema"`), while accepting both canonical colon strings and
-/// legacy externally-tagged enum objects on deserialization.
+/// `"ExoPayload:rg"`, `"Prefill:Schema"`). Parsing accepts precisely the emitted spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CartridgeBank {
     Base,
@@ -152,27 +127,6 @@ pub enum CartridgeBank {
     PrefillSegment(PrefillSegmentKind),
 }
 
-#[derive(Deserialize)]
-enum LegacyTaggedCartridgeBank {
-    Base,
-    OrientTrunk,
-    ModePlan(Mode),
-    ModePayload(Mode),
-    ExoRole(ExoRoleStance),
-    #[serde(alias = "RoleStance")]
-    LegacyRoleStance(ExoRoleStance),
-    ExoPlan(ExoChannel),
-    ExoPayload(ExoChannel),
-    PrefillSegment(PrefillSegmentKind),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WireOrLegacyCartridgeBank {
-    WireKey(String),
-    Legacy(LegacyTaggedCartridgeBank),
-}
-
 impl Serialize for CartridgeBank {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.wire_key())
@@ -181,24 +135,10 @@ impl Serialize for CartridgeBank {
 
 impl<'de> Deserialize<'de> for CartridgeBank {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match WireOrLegacyCartridgeBank::deserialize(deserializer)? {
-            WireOrLegacyCartridgeBank::WireKey(raw) => {
-                Self::from_wire_key(&raw).ok_or_else(|| {
-                    serde::de::Error::custom(format!("unknown CartridgeBank wire key: {raw:?}"))
-                })
-            }
-            WireOrLegacyCartridgeBank::Legacy(leg) => Ok(match leg {
-                LegacyTaggedCartridgeBank::Base => Self::Base,
-                LegacyTaggedCartridgeBank::OrientTrunk => Self::OrientTrunk,
-                LegacyTaggedCartridgeBank::ModePlan(m) => Self::ModePlan(m),
-                LegacyTaggedCartridgeBank::ModePayload(m) => Self::ModePayload(m),
-                LegacyTaggedCartridgeBank::ExoRole(r)
-                | LegacyTaggedCartridgeBank::LegacyRoleStance(r) => Self::ExoRole(r),
-                LegacyTaggedCartridgeBank::ExoPlan(c) => Self::ExoPlan(c),
-                LegacyTaggedCartridgeBank::ExoPayload(c) => Self::ExoPayload(c),
-                LegacyTaggedCartridgeBank::PrefillSegment(s) => Self::PrefillSegment(s),
-            }),
-        }
+        let raw = String::deserialize(deserializer)?;
+        Self::from_wire_key(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!("unknown CartridgeBank wire key: {raw:?}"))
+        })
     }
 }
 
@@ -327,22 +267,36 @@ impl CartridgeBank {
     /// `"ExoRole:implementer"`, `"ExoPayload:rg"`, `"Prefill:Schema"`) into [`CartridgeBank`].
     #[must_use]
     pub fn from_wire_key(raw: &str) -> Option<Self> {
-        match MountPolicy::from_wire_key(raw)? {
-            (MountPolicy::DynamicBank(bank), _) => Some(bank),
-            (MountPolicy::PermanentStatic, _) => None,
+        match raw {
+            "Base" => return Some(Self::Base),
+            "OrientTrunk" => return Some(Self::OrientTrunk),
+            _ => {}
+        }
+        let (namespace, _) = raw.split_once(':')?;
+        let exact = |bank: &Self| bank.wire_key() == raw;
+        match namespace {
+            "ModePlan" => Mode::ALL.into_iter().map(Self::ModePlan).find(exact),
+            "ModePayload" => Mode::ALL.into_iter().map(Self::ModePayload).find(exact),
+            "ExoPlan" => ExoChannel::ALL.into_iter().map(Self::ExoPlan).find(exact),
+            "ExoPayload" => ExoChannel::ALL
+                .into_iter()
+                .map(Self::ExoPayload)
+                .find(exact),
+            "ExoRole" => ExoRoleStance::ALL
+                .into_iter()
+                .map(Self::ExoRole)
+                .find(exact),
+            "Prefill" => [
+                PrefillSegmentKind::User,
+                PrefillSegmentKind::ToolObs,
+                PrefillSegmentKind::Schema,
+            ]
+            .into_iter()
+            .map(Self::PrefillSegment)
+            .find(exact),
+            _ => None,
         }
     }
-}
-
-#[derive(Deserialize)]
-enum RawMountPolicy {
-    PermanentStatic,
-    DynamicBank(CartridgeBank),
-    ModePlan(Mode),
-    ExoRole(ExoRoleStance),
-    #[serde(alias = "RoleStance")]
-    LegacyRoleStance(ExoRoleStance),
-    PrefillSegment(PrefillSegmentKind),
 }
 
 /// First-class slot mounting policy (`PermanentStatic` vs `DynamicBank(CartridgeBank)`),
@@ -358,17 +312,22 @@ pub enum MountPolicy {
 
 impl<'de> Deserialize<'de> for MountPolicy {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match RawMountPolicy::deserialize(deserializer)? {
-            RawMountPolicy::PermanentStatic => Self::PermanentStatic,
-            RawMountPolicy::DynamicBank(bank) => Self::DynamicBank(bank),
-            RawMountPolicy::ModePlan(mode) => Self::DynamicBank(CartridgeBank::ModePlan(mode)),
-            RawMountPolicy::ExoRole(role) | RawMountPolicy::LegacyRoleStance(role) => {
-                Self::DynamicBank(CartridgeBank::ExoRole(role))
-            }
-            RawMountPolicy::PrefillSegment(seg) => {
-                Self::DynamicBank(CartridgeBank::PrefillSegment(seg))
-            }
-        })
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Wire {
+            Name(String),
+            Dynamic {
+                #[serde(rename = "DynamicBank")]
+                bank: CartridgeBank,
+            },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Name(name) if name == "PermanentStatic" => Ok(Self::PermanentStatic),
+            Wire::Dynamic { bank } => Ok(Self::DynamicBank(bank)),
+            Wire::Name(name) => Err(serde::de::Error::custom(format!(
+                "unknown mount policy {name:?}"
+            ))),
+        }
     }
 }
 
@@ -409,68 +368,11 @@ impl MountPolicy {
 
     /// Parse a canonical wire bank/mount key into `(MountPolicy, PenOwner)`.
     pub fn from_wire_key(raw: &str) -> Option<(Self, PenOwner)> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("UnifiedStatic") {
+        if raw == Self::PermanentStatic.wire_key() {
             return Some((Self::PermanentStatic, PenOwner::HarnessPen));
         }
-        if trimmed.eq_ignore_ascii_case("OrientTrunk") {
-            return Some((
-                Self::DynamicBank(CartridgeBank::OrientTrunk),
-                PenOwner::RouterPen,
-            ));
-        }
-        if trimmed.eq_ignore_ascii_case("Base") {
-            return Some((Self::DynamicBank(CartridgeBank::Base), PenOwner::HarnessPen));
-        }
-        if let Some((_, rest)) = trimmed.split_once(':') {
-            let prefix = trimmed[..trimmed.len() - rest.len() - 1].trim();
-            if prefix.eq_ignore_ascii_case("ModePayload") {
-                let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
-                return Some((
-                    Self::DynamicBank(CartridgeBank::ModePayload(mode)),
-                    PenOwner::PayloadPen,
-                ));
-            }
-            if prefix.eq_ignore_ascii_case("ModePlan") {
-                let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
-                return Some((
-                    Self::DynamicBank(CartridgeBank::ModePlan(mode)),
-                    PenOwner::PayloadPen,
-                ));
-            }
-            if prefix.eq_ignore_ascii_case("ExoRole")
-                || prefix.eq_ignore_ascii_case("exo_role")
-                || prefix.eq_ignore_ascii_case("Role")
-            {
-                let role = ExoRoleStance::parse_flexible(rest)?;
-                return Some((
-                    Self::DynamicBank(CartridgeBank::ExoRole(role)),
-                    PenOwner::PayloadPen,
-                ));
-            }
-            if prefix.eq_ignore_ascii_case("ExoPayload") {
-                let ch = ExoChannel::parse_flexible(rest)?;
-                return Some((
-                    Self::DynamicBank(CartridgeBank::ExoPayload(ch)),
-                    PenOwner::PayloadPen,
-                ));
-            }
-            if prefix.eq_ignore_ascii_case("ExoPlan") {
-                let ch = ExoChannel::parse_flexible(rest)?;
-                return Some((
-                    Self::DynamicBank(CartridgeBank::ExoPlan(ch)),
-                    PenOwner::PayloadPen,
-                ));
-            }
-            if prefix.eq_ignore_ascii_case("Prefill") {
-                let seg = PrefillSegmentKind::parse_flexible(rest)?;
-                return Some((
-                    Self::DynamicBank(CartridgeBank::PrefillSegment(seg)),
-                    PenOwner::HarnessPen,
-                ));
-            }
-        }
-        None
+        let bank = CartridgeBank::from_wire_key(raw)?;
+        Some((Self::DynamicBank(bank), bank.default_pen_owner()))
     }
 }
 
@@ -487,7 +389,8 @@ impl fmt::Display for MountPolicy {
 }
 
 /// Wire-string serialized wrapper around [`CartridgeBank`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct WireBankKey(pub CartridgeBank);
 
 impl WireBankKey {
@@ -528,23 +431,11 @@ impl std::str::FromStr for WireBankKey {
     }
 }
 
-impl Serialize for WireBankKey {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0.wire_key())
-    }
-}
-
-impl<'de> Deserialize<'de> for WireBankKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse::<Self>().map_err(serde::de::Error::custom)
-    }
-}
-
 /// Dynamic non-`Base` cartridge bank (`|Type| == |ValidStates| - {Base}`), making it a compile-time
 /// error to target `CartridgeBank::Base` in dynamic slot compilation (`run_inkling_compile_d1_bundle`,
 /// `D1BundleCompileOptions`, etc.).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "CartridgeBank", into = "CartridgeBank")]
 pub enum NonBaseCartridgeBank {
     OrientTrunk,
     ModePlan(Mode),
@@ -622,15 +513,100 @@ impl fmt::Display for NonBaseCartridgeBank {
     }
 }
 
-impl Serialize for NonBaseCartridgeBank {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.wire_key())
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
 
-impl<'de> Deserialize<'de> for NonBaseCartridgeBank {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse::<Self>().map_err(serde::de::Error::custom)
+    #[test]
+    fn bank_and_mount_decoders_accept_only_their_emitted_keys() {
+        let banks = [CartridgeBank::Base, CartridgeBank::OrientTrunk]
+            .into_iter()
+            .chain(
+                Mode::ALL
+                    .into_iter()
+                    .flat_map(|m| [CartridgeBank::ModePlan(m), CartridgeBank::ModePayload(m)]),
+            )
+            .chain(
+                ExoChannel::ALL
+                    .into_iter()
+                    .flat_map(|c| [CartridgeBank::ExoPlan(c), CartridgeBank::ExoPayload(c)]),
+            )
+            .chain(ExoRoleStance::ALL.into_iter().map(CartridgeBank::ExoRole))
+            .chain(
+                [
+                    PrefillSegmentKind::Schema,
+                    PrefillSegmentKind::ToolObs,
+                    PrefillSegmentKind::User,
+                ]
+                .map(CartridgeBank::PrefillSegment),
+            );
+        for bank in banks {
+            let key = json!(bank.wire_key());
+            assert_eq!(to_value(bank).unwrap(), key);
+            assert_eq!(from_value::<CartridgeBank>(key.clone()).unwrap(), bank);
+            assert_eq!(from_value::<WireBankKey>(key.clone()).unwrap().bank(), bank);
+            let dynamic = from_value::<NonBaseCartridgeBank>(key.clone());
+            assert_eq!(dynamic.ok(), NonBaseCartridgeBank::try_from(bank).ok());
+            let policy = MountPolicy::DynamicBank(bank);
+            let encoded = json!({"DynamicBank": key});
+            assert_eq!(to_value(policy).unwrap(), encoded);
+            assert_eq!(from_value::<MountPolicy>(encoded).unwrap(), policy);
+            assert_eq!(
+                MountPolicy::from_wire_key(bank.wire_key()),
+                Some((policy, bank.default_pen_owner()))
+            );
+        }
+        let permanent = MountPolicy::PermanentStatic;
+        assert_eq!(
+            from_value::<MountPolicy>(to_value(permanent).unwrap()).unwrap(),
+            permanent
+        );
+        assert_eq!(
+            MountPolicy::from_wire_key(permanent.wire_key()),
+            Some((permanent, PenOwner::HarnessPen))
+        );
+        for invalid in [
+            json!(" ExoRole:reviewer"),
+            json!("exo_role:reviewer"),
+            json!("Role:reviewer"),
+            json!("ExoRole:specTester"),
+            json!("ModePlan:READ"),
+            json!("exopayload:rg"),
+            json!("prefill:user"),
+            json!("Base "),
+            json!({"ModePayload":"Read"}),
+            json!({"RoleStance":"implementer"}),
+            json!({"PrefillSegment":"Schema"}),
+        ] {
+            assert!(
+                from_value::<CartridgeBank>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                from_value::<WireBankKey>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                from_value::<NonBaseCartridgeBank>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                from_value::<MountPolicy>(json!({"DynamicBank":invalid})).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            json!({"PermanentStatic":null}),
+            json!({"DynamicBank":"Base","extra":false}),
+            json!({"ModePlan":"Read"}),
+            json!("UnifiedStatic"),
+            json!("permanentstatic"),
+        ] {
+            assert!(
+                from_value::<MountPolicy>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

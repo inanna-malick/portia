@@ -277,7 +277,7 @@ pub(super) fn decode_subtask_strict(args: &Map<String, Value>) -> Result<Subtask
     let actor = decode_actor_id_value(name_val, "subtask.name")?;
     let raw_stance = decode_required_string(args, "role_stance", true)?;
     let role_stance =
-        ExoRoleStance::parse_flexible(&raw_stance).ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
+        ExoRoleStance::from_label(&raw_stance).ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
             detail: format!("invalid fork subtask role_stance {raw_stance:?}"),
         })?;
     let boot_mode = match args.get("boot_mode") {
