@@ -320,6 +320,46 @@ pub(crate) fn verify_guard(
     Ok(())
 }
 
+/// Check both this brake's own interval and the complete additive edit at its active bank.
+/// Each comparison uses the same paired held-out rows and independent background controls.
+pub(crate) fn verify_conditional_guard(
+    capture: &HeadwindCapture,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    slots: std::ops::Range<usize>,
+    co_mounted: &[&crate::wire::WireSlotEntryJson],
+) -> Result<(), V2CompilerError> {
+    let mut matches = co_mounted
+        .iter()
+        .filter(|e| e.slot_lo == slots.start && e.slot_hi == slots.end);
+    let selected = matches
+        .next()
+        .ok_or_else(|| invalid("conditional headwind interval is absent"))?;
+    if matches.next().is_some() {
+        return Err(invalid("conditional headwind interval is ambiguous"));
+    }
+    let mut own = audit.clone();
+    verify_guard(capture, axis, &mut own, |x| selected.eval_delta_h(x))?;
+    if co_mounted.len() > 1 {
+        let mut joint = audit.clone();
+        verify_guard(capture, axis, &mut joint, |x| {
+            let mut sum = vec![0.; x.len()];
+            for entry in co_mounted {
+                for (total, value) in sum.iter_mut().zip(entry.eval_delta_h(x)?) {
+                    *total += value;
+                }
+            }
+            Ok(sum)
+        })?;
+        own.min_guard_differential_push = own
+            .min_guard_differential_push
+            .min(joint.min_guard_differential_push);
+        own.max_background_l2 = own.max_background_l2.max(joint.max_background_l2);
+    }
+    *audit = own;
+    Ok(())
+}
+
 pub(crate) fn native_delta(
     native: &DownstreamSwigluBlock,
     edit: &WireNativeMlpReplaceSpecJson,
@@ -520,12 +560,14 @@ mod tests {
             ..Default::default()
         };
         geom.downstream_mlps.insert(2, native);
+        let readout = basis(4, 1.);
+        let heldout = provenance(&fail, &pass, &bg, &readout)
+            .bind_rows(fail.clone(), pass.clone(), bg.clone())
+            .unwrap();
         captures.bind_headwind(
             crate::ir::TriggerHandle::Locus(failed),
             layer,
-            provenance(&fail, &pass, &bg, &basis(4, 1.))
-                .bind_rows(fail.clone(), pass.clone(), bg.clone())
-                .unwrap(),
+            heldout.clone(),
         );
         let out = compile_circuit(&program, &captures, &geom).unwrap();
         assert!(out.manifest.native_slot_replacements.is_empty());
@@ -543,6 +585,33 @@ mod tests {
             .headwind_audits[0];
         assert!(!audit.native_projection);
         assert!(audit.max_background_l2 <= audit.epsilon_bg);
+        let mut neighbor = entry.clone();
+        neighbor.slot_lo += 2;
+        neighbor.slot_hi += 2;
+        let mut dead = entry.clone();
+        dead.w_down.iter_mut().for_each(|row| row.fill(0.));
+        let check = |own: &crate::wire::WireSlotEntryJson, other: &crate::wire::WireSlotEntryJson| {
+            verify_conditional_guard(
+                &heldout, &readout, &mut audit.clone(), own.slot_lo..own.slot_hi, &[own, other],
+            )
+        };
+        // A neighbor supplies a signed correction, but the declared brake is dead.
+        assert!(check(&dead, &neighbor).is_err());
+        // The declared brake works alone, but its co-mounted neighbor cancels it.
+        neighbor.w_down.iter_mut().flatten().for_each(|v| *v = -*v);
+        assert!(check(entry, &neighbor).is_err());
+        neighbor.w_down.iter_mut().for_each(|row| row.fill(0.));
+        check(entry, &neighbor).unwrap();
+        // The neighbor leaves both matched arms intact and leaks only on a protected world.
+        neighbor.w_gate[0].fill(0.);
+        neighbor.w_up[0].fill(0.);
+        neighbor.w_gate[0][2] = 1.;
+        neighbor.w_up[0][2] = 1.;
+        neighbor.w_down[3][0] = 1.;
+        assert!(check(entry, &neighbor)
+            .unwrap_err()
+            .to_string()
+            .contains("background drift"));
         // Drive the real staged frontend. The reader sees the released upstream stage.
         // Both microturns use the same commitment cursor, with observed precursor mounts.
         use crate::ir::{Circuit, TriggerHandle};

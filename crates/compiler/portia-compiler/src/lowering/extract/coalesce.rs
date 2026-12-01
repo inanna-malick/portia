@@ -547,7 +547,9 @@ pub(crate) fn compile_coalesced_group(
         WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
 
     if let (Some(audit),Some((evidence,axis))) = (headwind_audit.as_mut(),headwind_guard) {
-        crate::solvers::mlp::headwind::verify_guard(evidence,axis,audit,|x|entry.eval_delta_h(x))?;
+        crate::solvers::mlp::headwind::verify_conditional_guard(
+            evidence, axis, audit, entry.slot_lo..entry.slot_hi, &[&entry],
+        )?;
         if !max_neg_leak_l2.is_finite() || max_neg_leak_l2 > audit.epsilon_bg {
             return Err(V2CompilerError::WireIntegrity(format!(
                 "conditional DampHeadwind leakage {max_neg_leak_l2} exceeds {}",
