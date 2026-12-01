@@ -273,6 +273,69 @@ def _infer_category_targets(
     return pos_t, neg_t
 
 
+def _hydrate_sql_eval_report_wire_metadata(report: Dict[str, Any], report_path: Path) -> Dict[str, Any]:
+    """Attach `wire_style` and bank-derived `sql_socket` metadata to Wave-4 SQL sweep reports."""
+    from .lineage import infer_qwen_turn_wire_style
+
+    wire_style = infer_qwen_turn_wire_style(report.get("model_id"), report.get("wire_style"))
+    report.setdefault("wire_style", wire_style)
+    channel = str(report.get("channel") or "human_colleague")
+    want_sha = report.get("bank_content_sha256")
+    bank_access_by_node: Dict[Tuple[str, int], str] = {}
+    if want_sha:
+        repo_root = Path(__file__).resolve().parents[3]
+        cand_dirs = [
+            report_path.parent,
+            repo_root / "artifacts" / "nursery_bank",
+        ]
+        for bdir in cand_dirs:
+            if not bdir.is_dir():
+                continue
+            for cand_file in sorted(bdir.glob("*.json")):
+                if cand_file.resolve() == report_path.resolve():
+                    continue
+                try:
+                    bdata = _pkg.json.loads(cand_file.read_text(encoding="utf-8"))
+                except (OSError, _pkg.json.JSONDecodeError):
+                    continue
+                if (
+                    isinstance(bdata, dict)
+                    and isinstance(bdata.get("trees"), list)
+                    and bdata.get("bank_content_sha256") == want_sha
+                ):
+                    channel = str(bdata.get("channel") or channel)
+                    for tree in bdata.get("trees", []):
+                        tid = str(tree.get("tree_id", ""))
+                        for bn in tree.get("nodes", []):
+                            nid = int((bn.get("coord") or {}).get("node_id", bn.get("node_id", 0)))
+                            acc = str(bn.get("access_mode") or "read_write")
+                            bank_access_by_node[(tid, nid)] = acc
+                    break
+            if bank_access_by_node:
+                break
+
+    for ep in report.get("episodes", []):
+        ep.setdefault("model_id", report.get("model_id"))
+        ep.setdefault("wire_style", wire_style)
+        tid = str(ep.get("tree_id", ""))
+        for node in ep.get("nodes", []):
+            if node.get("node_kind") == "category_arm":
+                continue
+            nid = int(node.get("node_id", 0))
+            if "sql_socket" not in node and (
+                (tid, nid) in bank_access_by_node
+                or node.get("access_mode") is not None
+                or bool(want_sha)
+            ):
+                acc = str(node.get("access_mode") or bank_access_by_node.get((tid, nid)) or "read_write")
+                node["sql_socket"] = {
+                    "dialect": str(node.get("dialect") or report.get("dialect") or "sqlite3"),
+                    "access_mode": acc,
+                    "channel": channel,
+                }
+    return report
+
+
 def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool = True) -> Dict[str, Any]:
     p = _pkg.Path(path)
     epoch_dir: Optional[Path] = None
@@ -303,7 +366,7 @@ def _load_xray_eval_source_impl(path: str | Path, *, fail_closed_capture: bool =
                                 ptids_chk = n_chk.get("prompt_token_ids")
                                 if not isinstance(ptids_chk, list) or len(ptids_chk) == 0:
                                     raise _pkg._MissingCapturedPromptTokensError(_pkg.MISSING_FAILURE_PROMPT_TOKENS_MSG)
-                return parsed
+                return _hydrate_sql_eval_report_wire_metadata(parsed, p)
         except _pkg.json.JSONDecodeError:
             pass
 

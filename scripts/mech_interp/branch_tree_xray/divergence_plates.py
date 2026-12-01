@@ -270,7 +270,7 @@ def reconstruct_payload_bpe_divergence_spans(
             canon_mode = "Abstain"
             plan_txt = turns[-1].get("plan", "")
             obs_payload = last_pay
-            ref_payload = "Abstaining because " if not last_pay.startswith("Abstain") else "Cannot proceed because "
+            ref_payload = "The " if not last_pay.startswith("The ") else "Cannot proceed because "
 
     if chosen_turn_idx is None or not ref_payload or not obs_payload or obs_payload == ref_payload:
         return None
@@ -296,22 +296,39 @@ def reconstruct_payload_bpe_divergence_spans(
     lcp_text = tokenizer.decode(obs_ids[:lcp_len]) if lcp_len > 0 else ""
 
     base_rec = _pkg.reconstruct_node_lineage_spans(episode, node_id, stop_before_turn=chosen_turn_idx)
-    spans = list(base_rec["spans"][:-1])  # replace `[MODE:` fork cursor with full Orient + Plan + Payload LCP!
+    wire_style = str(base_rec.get("wire_style") or "pre_think_with_plan")
     open_tag, _ = _pkg.MODE_ROUTE_TAGS[canon_mode]
-    clean_plan = plan_txt.rstrip("\r\n")
-    plan_sep = "" if not clean_plan else " "
-    spans.extend(
-        [
-            _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]", "div_orient"),
-            _pkg.BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
-            _pkg.BranchWireSpan(
-                f"ModePayload:{canon_mode}",
-                f"ModePayload:{canon_mode}",
-                f"</think>\n{open_tag}\n{lcp_text}",
-                "payload_divergence_cursor",
-            ),
-        ]
-    )
+    if wire_style == "post_think_direct":
+        # `base_rec["spans"]` ends with `[current:think, mode_fork_cursor]`:
+        spans = list(base_rec["spans"][:-2])
+        spans.extend(
+            [
+                _pkg.BranchWireSpan("Base", "Base", f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{plan_txt}</think>", "div_think"),
+                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{_pkg.POST_THINK_MODE_OPEN_FRAMING} {canon_mode.upper()}]", "div_orient"),
+                _pkg.BranchWireSpan(
+                    f"ModePayload:{canon_mode}",
+                    f"ModePayload:{canon_mode}",
+                    f"\n{open_tag}\n{lcp_text}",
+                    "payload_divergence_cursor",
+                ),
+            ]
+        )
+    else:
+        spans = list(base_rec["spans"][:-1])  # replace `[MODE:` fork cursor with full Orient + Plan + Payload LCP!
+        clean_plan = plan_txt.rstrip("\r\n")
+        plan_sep = "" if not clean_plan else " "
+        spans.extend(
+            [
+                _pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]", "div_orient"),
+                _pkg.BranchWireSpan(f"ModePlan:{canon_mode}", f"ModePlan:{canon_mode}", f"\nPlan:{plan_sep}{clean_plan}\n", "div_plan"),
+                _pkg.BranchWireSpan(
+                    f"ModePayload:{canon_mode}",
+                    f"ModePayload:{canon_mode}",
+                    f"</think>\n{open_tag}\n{lcp_text}",
+                    "payload_divergence_cursor",
+                ),
+            ]
+        )
     return {
         "turn_index": chosen_turn_idx,
         "canon_mode": canon_mode,
