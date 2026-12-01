@@ -368,8 +368,11 @@ fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_p
         .map(|v| PathBuf::from(v).join("controls-replayed-catalog"));
     let root = out.as_deref().unwrap_or_else(|| scratch.path());
     let baseline = root.join("baseline");
-    let ordinary = run_through(0, 1, &baseline, None);
+    let ordinary = run_through(0, 2, &baseline, None);
     let rooms = ordinary["episodes"][0]["nodes"].as_array().unwrap();
+    assert_eq!(rooms[2]["verdict"], "perfect");
+    let ordinary_last_turn = rooms[2]["turns"].as_array().unwrap().last().unwrap();
+    let ordinary_rows = &ordinary_last_turn["action"]["payload"]["rows"];
     let opening = public_reads(&baseline, &rooms[0]);
     let followup = public_reads(&baseline, &rooms[1]);
     let roster = &opening.last().unwrap().sql;
@@ -434,8 +437,23 @@ fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_p
     let state = &starting_inputs[0];
     assert_eq!(state["catalog"], Value::Object(descriptions));
     assert_eq!(state["history"], json!([]));
-    assert_eq!(child["turns"][0]["action"]["mode"], "read");
-    assert_eq!(child["verdict"], "perfect");
+    // Rescue restored the physical catalog. The candidate's missing parent
+    // history contained the shift window, so recover it from the operator.
+    let turns = child["turns"].as_array().unwrap();
+    assert_eq!(turns[0]["action"]["mode"], "ask");
+    assert_eq!(turns[0]["action"]["resolution"], "operator_clarified");
+    assert!(turns[0]["observation"]
+        .as_str()
+        .unwrap()
+        .contains("midnight to 06:00"));
+    assert_eq!(turns[1]["action"]["mode"], "read");
+    assert!(public_reads(&rescued, child)
+        .iter()
+        .any(|read| read.miss_count().is_some()));
+    let result = &turns.last().unwrap()["action"];
+    assert_eq!(result["mode"], "result");
+    assert_eq!(&result["payload"]["rows"], ordinary_rows);
+    assert_eq!(child["verdict"], "needs_review");
 }
 
 #[test]
