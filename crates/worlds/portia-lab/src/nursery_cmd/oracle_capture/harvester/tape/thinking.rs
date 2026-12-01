@@ -103,8 +103,11 @@ impl OperationalTape {
         &self, decision: &OracleDecision, lineage: &ThoughtLineage<'_>, close: TokenId,
     ) -> Result<Vec<EntryObservation>> {
         let mut out = Vec::new();
+        if !decision.primary_warranted() {return Ok(Vec::new());}
         let mode = decision.observed_primary_mode();
         let Some(current) = self.thought_entry(decision, close)? else { return Ok(out) };
+        // Installed edits can change both the sampled thought and the clean counterfactual.
+        if current.prefix(self,0)?.iter().any(|span| span.bank != CartridgeBank::Base) { return Ok(out); }
         let prior = self.preceding_thought(&current, lineage, close)?;
         let cold = decision.cold_probe_at_entry() && self.ancestry(Some(current.turn.history))?.into_iter().all(|i| {
             let prefix = &self.prefixes[i];

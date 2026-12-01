@@ -236,6 +236,16 @@ pub struct SemanticControlHistories {
     pub sensors: BTreeMap<String, Vec<[usize; 2]>>,
 }
 
+/// Independent source-world counts before the native headwind fitter admits paired worlds.
+#[derive(Debug,Clone,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntryHeadwindSupport {
+    pub failed_worlds:usize,
+    pub passed_worlds:usize,
+    pub matched_worlds:usize,
+    pub disjoint_background_worlds:usize,
+}
+
 /// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +257,8 @@ pub struct PhysicalFitHistories {
     /// Frozen failed/passed early thought predictions on the same native world and ordinal.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub entry_headwinds: BTreeMap<String, Vec<SemanticTwin>>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub entry_headwind_support: BTreeMap<String,BTreeMap<EvidenceFold,EntryHeadwindSupport>>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub precommitment: BTreeMap<String, BTreeMap<crate::discovery::epistemic::stance::StanceDomain,String>>,
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]

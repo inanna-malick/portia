@@ -276,8 +276,9 @@ impl OracleDecision {
     pub(super) fn measurement_turn(&self) -> Option<&DecisionTape> {
         self.warranted.then_some(self.tape.as_ref()).flatten()
     }
+    pub(super) fn primary_warranted(&self)->bool {self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary}
     pub(super) fn observed_primary_mode(&self) -> Option<Mode> {
-        (self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary)
+        self.primary_warranted()
             .then(||self.completed_choice.as_ref().map(|c|c.mode)).flatten()
     }
 

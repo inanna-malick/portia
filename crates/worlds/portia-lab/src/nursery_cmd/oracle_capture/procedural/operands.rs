@@ -233,11 +233,21 @@ pub(super) fn record_native_origins(
         }
     }
     use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole::*,SemanticTwin};
+    for duty in &duties {
+        if matches!(duty.duty,Some(SqlMeasurementDuty::ColdUninspectedHeadwind | SqlMeasurementDuty::WarmPriorThoughtHeadwind)) {
+            entry.entry(duty.scoped.clone()).or_default();
+        }
+    }
     for (duty, worlds) in entry {
         let mut trials = Vec::new();
         let mut rows = Vec::new();
         let mut populated = BTreeSet::new();
-        for conditions in worlds.into_values() {
+        let mut support=BTreeMap::from([(EvidenceFold::Fit,portia_compiler::cartridge_compile::gpu_fit::EntryHeadwindSupport::default()),
+            (EvidenceFold::Guard,Default::default())]);
+        for (world,conditions) in worlds {
+            let counts=support.get_mut(&super::CalibrationWorldFingerprint::evidence_fold(world)).context("unregistered fold")?;
+            counts.failed_worlds+=usize::from(conditions.values().any(|arms|arms.contains_key(&Positive)));
+            counts.passed_worlds+=usize::from(conditions.values().any(|arms|arms.contains_key(&Negative)));
             let paired = conditions.iter().find_map(|(site, arms)| {
                 arms.get(&Positive)?.iter().find_map(|&failed| {
                     let pass = arms.get(&Negative)?.iter().copied().find(|&id| physical.tapes[id].spans != physical.tapes[failed].spans)?;
@@ -245,16 +255,19 @@ pub(super) fn record_native_origins(
                 })
             });
             if let Some((site,failed,passed)) = paired {
+                counts.matched_worlds+=1;
                 // One independent world contributes one matched failure/recovery pair.
                 let source = format!("{:x}",Sha256::digest(serde_json::to_vec(&(&duty,site,&physical.tapes[failed],&physical.tapes[passed]))?));
                 populated.insert((physical.tapes[failed].fold,Positive));
                 rows.extend([failed,passed]);
                 trials.push(SemanticTwin {source,cursors:[failed,passed]});
             } else if let Some(id) = conditions.values().filter_map(|arms|arms.get(&Background)).flatten().next().copied() {
+                counts.disjoint_background_worlds+=1;
                 populated.insert((physical.tapes[id].fold,Background));
                 rows.push(id);
             }
         }
+        physical.entry_headwind_support.insert(duty.clone(),support);
         if [EvidenceFold::Fit,EvidenceFold::Guard].into_iter().all(|fold|[Positive,Background].into_iter().all(|role|populated.contains(&(fold,role)))) {
             physical.native_cursors.insert(duty.clone(), rows);
             physical.entry_headwinds.insert(duty,trials);
