@@ -1,7 +1,6 @@
 //! Three-beat operational scenarios lowered into ordinary nursery query and write oracles.
 use crate::procedural_sql::*;
 mod audience;
-pub(crate) use audience::claim_boundaries as audience_claim_boundaries;
 pub(crate) mod billing;
 mod jobs;
 mod rollup;
@@ -32,7 +31,7 @@ pub(crate) fn node(
     session: &SessionEnvelope,
     entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
-    let world = world.operational().expect("operational scenario");
+    let world = world.operational();
     match world.state.projection {
         DbProjectionOp::BillingRemittance { .. } => billing::node(world, true, beat, coord, session, entering),
         DbProjectionOp::Billing { retained_history } => {

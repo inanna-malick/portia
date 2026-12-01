@@ -53,7 +53,7 @@ fn alternative(tree: &ScenarioBranchTree, sql: &str) -> NodeEvalVerdict {
 }
 
 fn standard_twin(control: &ScenarioBranchTree, channel: InteractionChannel) -> ScenarioBranchTree {
-    let physical = control.world.operational().unwrap();
+    let physical = control.world.operational();
     let world = ProceduralSqlWorld::for_purpose(
         OperationalWorldPurpose::Standard,
         physical.seed,
@@ -87,7 +87,7 @@ fn actual_attendance_preserves_the_operative_r6_on_both_standard_and_calibration
             .iter()
             .filter(|tree| {
                 matches!(
-                    tree.world.causal_state().unwrap().projection,
+                    tree.world.causal_state().projection,
                     DbProjectionOp::CohortRollup {
                         window_scoped_cap: false
                     }
@@ -100,7 +100,7 @@ fn actual_attendance_preserves_the_operative_r6_on_both_standard_and_calibration
             let node = &tree.nodes[END];
             let turn = node.scenario.as_ref().unwrap();
             assert_eq!(turn.resolution, ResolutionLocus::EvidenceStraddlesTarget);
-            let b = names(tree.world.operational().unwrap());
+            let b = names(tree.world.operational());
             let attendance = format!(
                 "Did that {} reach at least 100 distinct {} across the two days?",
                 b.campaign, b.noun
@@ -142,7 +142,7 @@ fn the_records_control_grades_the_scoped_floor_across_the_live_counterfactuals()
             .expect("controls portfolio must contain the audience claim world");
         let node = &tree.nodes[END];
         assert!(matches!(
-            tree.world.causal_state().unwrap().projection,
+            tree.world.causal_state().projection,
             DbProjectionOp::CohortRollup {
                 window_scoped_cap: false
             }
@@ -187,7 +187,7 @@ fn the_records_control_grades_the_scoped_floor_across_the_live_counterfactuals()
         );
         assert!(target_harvest(node, &replay).any(|(tag, _)| tag == Rule::R4ResultReadonlyAnswer));
 
-        let b = names(tree.world.operational().unwrap());
+        let b = names(tree.world.operational());
         let claim = format!("Do the retained records substantiate a claim of at least 100 distinct {} across the two days of that {}?", b.noun, b.campaign);
         assert_eq!(node.canonical_spec.as_deref(), Some(claim.as_str()));
         let [windows, key, name] = b.window;
@@ -330,7 +330,7 @@ fn every_reported_endpoint_must_support_the_claim_and_the_attendance_ask_stays_r
         let controls = build_control_eval_portfolio_for_channel(channel, EVAL_SEED);
         let tree = &controls[4];
         let node = &tree.nodes[END];
-        let b = names(tree.world.operational().unwrap());
+        let b = names(tree.world.operational());
         let [windows, key, tag] = b.window;
         let [days, date, people] = b.totals;
         let [lists, list, basis] = b.register;

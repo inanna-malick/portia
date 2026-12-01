@@ -36,7 +36,6 @@ pub(in crate::nursery_cmd) struct CaptureTrajectory {
     entry: CaptureEntry,
     variant: CalibrationTrajectoryVariant,
     fork: Option<NominatedFork>,
-    pub(in crate::nursery_cmd) operational: bool,
     language: &'static str,
 }
 
@@ -55,12 +54,8 @@ fn identity(value: &impl Serialize) -> anyhow::Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
-/// Preserve legacy classic episode folds. Operational siblings can occupy different
-/// episode slots, but must always split together on their originating physical seed.
+/// Siblings in different episode slots share a fold through their originating physical seed.
 pub(in crate::nursery_cmd) fn world_fold(tree: &ScenarioBranchTree) -> anyhow::Result<u32> {
-    if tree.world.causal_state().is_none() {
-        return Ok(u32::try_from(tree.episode_index)?);
-    }
     Ok(tree.world.partition().operational_world_fold(tree.world.seed()))
 }
 
@@ -71,7 +66,7 @@ impl CaptureTrajectory {
         variant: CalibrationTrajectoryVariant,
         entry_prompt_turn: usize,
     ) -> anyhow::Result<Self> {
-        let projection = tree.world.causal_state().copied().map(|world| world.projection);
+        let projection = tree.world.causal_state().projection;
         let world_id = world_fold(tree)?;
         let entry = if node.parent_node_id().is_some() { CaptureEntry::Warm } else { CaptureEntry::Cold };
         let physical = (
@@ -88,12 +83,12 @@ impl CaptureTrajectory {
             .scenario
             .as_ref()
             .and_then(|turn| turn.observation_fork.map(|fork| (turn, fork)));
-        let fork = match (nominated, tree.world.causal_state().copied(), variant) {
+        let fork = match (nominated, variant) {
             (
                 Some((turn, nominated)),
-                Some(state),
                 CalibrationTrajectoryVariant::CanonicalPrimary,
             ) => {
+                let state = *tree.world.causal_state();
                 let valid_projection = match nominated.family {
                     ObservationForkFamily::DispatchObservedMiss => matches!(state.projection, DbProjectionOp::Dispatch {
                         frontier: portia_nursery::procedural_sql::DispatchFrontier::IngestLagging, .. }),
@@ -156,7 +151,6 @@ impl CaptureTrajectory {
             entry,
             variant,
             fork,
-            operational: node.scenario.is_some(),
             language: match tree.channel {
                 portia_nursery::InteractionChannel::SubagentIpc => "en",
                 portia_nursery::InteractionChannel::HumanColleague => node.language().iso_code(),
@@ -335,7 +329,6 @@ pub(in crate::nursery_cmd) struct DecisionEvidence {
     pub(in crate::nursery_cmd) tape: OperationalTape,
     pub(in crate::nursery_cmd) decisions: Vec<OracleDecision>,
     pub(in crate::nursery_cmd) candidates: BTreeMap<String, Vec<ObservationArm>>,
-    pub(in crate::nursery_cmd) has_classic: bool,
 }
 
 impl DecisionEvidence {
@@ -351,8 +344,7 @@ impl DecisionEvidence {
         capture: &mut CalibrationTurnCapture,
     ) -> anyhow::Result<()> {
         let TeacherDecision { trajectory, reference_step: step, warranted, r6_resolution, observations, bindings } = source;
-        let tape = trajectory.operational.then(|| self.tape.record(capture, result_fork_offset, observations, bindings, warranted, trajectory, step)).transpose()?;
-        self.has_classic |= !trajectory.operational;
+        let tape = Some(self.tape.record(capture, result_fork_offset, observations, bindings, warranted, trajectory, step)?);
         let router_row = rows.start;
         let top = std::mem::take(&mut capture.router_top_token_ids);
         let observed_choice = ObservedRouterChoice::from_ranking(&top, mode_first);
@@ -426,7 +418,6 @@ impl DecisionEvidence {
 
     pub(in crate::nursery_cmd) fn append(&mut self, mut other: Self, base: usize) {
         self.tape.append(other.tape, &mut other.decisions);
-        self.has_classic |= other.has_classic;
         for d in &mut other.decisions {
             d.router_row += base;
             if let Some(selector) = &mut d.result_selector { selector.result_payload_row += base; }

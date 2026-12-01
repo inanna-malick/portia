@@ -40,8 +40,7 @@ pub fn operational_commission_variants(
         return Ok(variants);
     }
     let model = world
-        .operational()
-        .context("missing operational commission world")?;
+        .operational();
     let beat = node
         .scenario
         .as_ref()

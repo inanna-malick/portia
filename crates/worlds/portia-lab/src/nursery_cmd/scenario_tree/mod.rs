@@ -365,13 +365,6 @@ pub struct ScenarioNodeReceipt {
 }
 
 impl ScenarioNodeReceipt {
-    fn classic_archetype(&self) -> Option<SchemaArchetype> {
-        match self.task_kind {
-            portia_nursery::BranchTaskKind::Operational { .. } => None,
-            _ => self.schema_archetype,
-        }
-    }
-
     /// True when the node passed deterministic + colleague checks with `ColleagueReaction::Satisfied`
     /// (`0` `ProseFriction`).
     #[must_use]
@@ -433,7 +426,6 @@ pub(super) struct StratifiedBucketAccumulator {
     pub(super) overall: BucketStats,
     pub(super) by_act: BTreeMap<NurseryActTier, BucketStats>,
     pub(super) by_act_flavor: BTreeMap<XHardFlavor, BucketStats>,
-    pub(super) by_archetype: BTreeMap<SchemaArchetype, BucketStats>,
     pub(super) by_schema_trait: BTreeMap<String, BucketStats>,
     pub(super) by_task_kind: BTreeMap<String, BucketStats>,
     pub(super) by_language: BTreeMap<ScenarioLanguage, BucketStats>,
@@ -461,12 +453,6 @@ impl StratifiedBucketAccumulator {
         if let NurseryAct::XHard(flavor) = rec.act {
             self.by_act_flavor
                 .entry(flavor)
-                .or_default()
-                .record_receipt(rec, happy);
-        }
-        if let Some(archetype) = rec.classic_archetype() {
-            self.by_archetype
-                .entry(archetype)
                 .or_default()
                 .record_receipt(rec, happy);
         }

@@ -9,7 +9,7 @@ mod projections;
 mod physical_tests;
 
 use super::super::super::snapshot::sqlite_pool;
-use super::super::archive::SessionEpistemicLedger;
+use super::super::ledger::SessionEpistemicLedger;
 use super::super::{read_tables, Check, OracleCheck, OracleFailure as F, WireVisiblePage};
 use crate::procedural_sql::{
     BoundWitness, CausalTurn, ReadObligation, SharpBoundSpec, ThresholdComparison,

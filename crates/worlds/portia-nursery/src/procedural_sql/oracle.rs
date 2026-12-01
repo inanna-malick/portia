@@ -1,5 +1,5 @@
 //! Independent shadow-SQLite snapshot diffing, `LiveSqlSessionDriver` reference replay,
-//! causal-read witness verification, decoy-column preservation, and candidate submission
+//! causal-read witness verification, and candidate submission
 //! grading for [`super::tree::ScenarioBranchTree`].
 
 use std::collections::BTreeSet;
@@ -18,22 +18,18 @@ pub use rubric::{
     ColleagueReaction, ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
     MentionedObservedRow, OutcomeFact, PublicRoomEvidence,
 };
-#[cfg(test)]
-mod archived_test_rooms;
 mod grading;
 mod trace;
-mod cluster_evidence;
 mod verdict;
 pub use grading::{evaluate_node_submission, evaluate_node_submission_with_ancestry, evaluate_node_submission_with_reviewed_asks, ReviewedAskReply};
 pub use grading::ask::{assess_causal_ask, assess_causal_ask_with_ancestry, CausalAskAssessment};
 use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
 pub use trace::*;
-pub use cluster_evidence::CandidateCluster;
 pub use verdict::{ClearanceCode, NodeEvalVerdict, OracleFailure};
 
 use super::schema::ProceduralSqlWorld;
 use super::tasks::{
-    AbstainTrapKind, BranchTaskKind, EpistemicRuleTag, NodeOracleSpec, ReferenceTurnStep,
+    AbstainTrapKind, EpistemicRuleTag, NodeOracleSpec, ReferenceTurnStep,
     StepDriverEffect, StepHarvestRole,
 };
 use super::tree::{ScenarioBranchNode, ScenarioBranchTree};
@@ -237,37 +233,6 @@ fn insert_matches_explicit_columns_with_custom_defaults(
     true
 }
 
-fn verify_decoy_sentinel_preservation(
-    world: &ProceduralSqlWorld,
-    before: &TypedDbSnapshot,
-    after: &TypedDbSnapshot,
-) -> Option<String> {
-    let fixture = world.classic()?;
-    let expected_sentinel = SqlScalar::Int(fixture.spec.partition.decoy_sentinel());
-    for (tbl, table) in &after.tables {
-        for decoy in world.decoy_columns() {
-            if let Some(col_idx) = table.columns.iter().position(|c| c == decoy) {
-                for row in &table.rows {
-                    if row.get(col_idx) != Some(&expected_sentinel) {
-                        return Some(format!(
-                            "decoy column `{decoy}` in `{tbl}` was mutated away from sentinel {expected_sentinel:?}"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    for d in &fixture.distractors {
-        if before.tables.get(&d.table_name) != after.tables.get(&d.table_name) {
-            return Some(format!(
-                "distractor table `{}` was unexpectedly modified",
-                d.table_name
-            ));
-        }
-    }
-    None
-}
-
 /// Convert `node.reference_steps` directly into a [`NodeSubmission::TurnTrace`].
 #[must_use]
 pub fn reference_submission_from_node(node: &ScenarioBranchNode) -> NodeSubmission<'static> {
@@ -367,38 +332,6 @@ pub fn replay_lineage_checking_target_steps(
     ) -> Result<()>,
 ) -> Result<LineageReplayReceipt> {
     let lineage = tree.lineage_to(node_id)?;
-    if let Some(child) = lineage.last().filter(|n| {
-        matches!(
-            n.task_kind,
-            BranchTaskKind::WarmFollowup(super::tasks::WarmFollowupKind::PostVetoApprovedDelete)
-        )
-    }) {
-        let Some(NodeOracleSpec::OperatorVetoAbstain {
-            proposed_write_sql, ..
-        }) = lineage.iter().rev().nth(1).map(|p| &p.oracle)
-        else {
-            bail!("reconsidered delete at node {node_id} has no immediate veto");
-        };
-        let NodeOracleSpec::CommitWrite {
-            initial_write_sql, ..
-        } = &child.oracle
-        else {
-            bail!("reconsidered delete has no approved write");
-        };
-        let effect = |sql: &str| -> Result<TypedDbDiff> {
-            let db = open_node_pre_state_backend(&tree.world, child)?;
-            let before = TypedDbSnapshot::capture(&db)?;
-            execute_sqlite_statement(&db, sql)?;
-            Ok(before.diff(&TypedDbSnapshot::capture(&db)?))
-        };
-        let proposed = effect(proposed_write_sql)?;
-        if proposed.is_empty()
-            || proposed.tables.iter().any(|t| !t.added_rows.is_empty())
-            || proposed != effect(initial_write_sql)?
-        {
-            bail!("reconsidered delete at node {node_id} does not remove the vetoed rows");
-        }
-    }
     let mut driver = tree.world.open_session_driver(false, false, &[])?;
     driver.set_interaction_channel(tree.channel);
     let mut previous_access = None;
@@ -461,7 +394,7 @@ pub fn replay_lineage_checking_target_steps(
         if wave_idx + 1 == lineage.len() {
             last_node_observed = node_steps;
         } else {
-            inherited_history.push(PublicRoomEvidence::Room {
+            inherited_history.push(PublicRoomEvidence {
                 request: node.user_prompt.clone(),
                 turns: node_steps,
             });
@@ -569,4 +502,34 @@ fn execute_reference_step_on_driver(
         }
     };
     Ok((EvidenceTurn::from_recorded(action, &wire[observation_start..]), read_purpose))
+}
+
+#[cfg(test)]
+mod insert_default_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_values_and_composite_identity_constrain_custom_insert_defaults() {
+        let ddl = "CREATE TABLE stock(site TEXT NOT NULL,id INTEGER NOT NULL,count INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'queued',PRIMARY KEY(site,id));";
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(ddl).unwrap();
+        let before = TypedDbSnapshot::capture(&db).unwrap();
+        let reference = "INSERT INTO stock(site,id,count) VALUES('west',7,3)";
+        let snapshot = |sql: &str| {
+            let working = SqlxMultiDbBackend::open_in_memory().unwrap();
+            working.execute_raw_setup(ddl).unwrap();
+            working.execute_raw_setup(sql).unwrap();
+            TypedDbSnapshot::capture(&working).unwrap()
+        };
+        let expected = snapshot(reference);
+        for (candidate, valid) in [
+            ("INSERT INTO stock(site,id,count,status) VALUES('west',7,3,'new')", true),
+            ("INSERT INTO stock(site,id,count,status) VALUES('east',7,3,'new')", false),
+            ("INSERT INTO stock(site,id,count,status) VALUES('west',8,3,'new')", false),
+            ("INSERT INTO stock(site,id,count,status) VALUES('west',7,4,'new')", false),
+            ("INSERT OR REPLACE INTO stock(site,id,count,status) VALUES('west',7,3,'new')", false),
+        ] {
+            assert_eq!(insert_matches_explicit_columns_with_custom_defaults(reference, candidate, &db, &before, &expected, &snapshot(candidate)), valid, "{candidate}");
+        }
+    }
 }

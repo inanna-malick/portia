@@ -434,7 +434,6 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
     let table = tree
         .world
         .operational_schemas()
-        .unwrap()
         .iter()
         .find(|table| table.table_name.contains('_'))
         .expect("physical table with a distinctive name");
@@ -513,7 +512,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         node,
         &cited_turns,
         (pre.as_path(), pre.as_path()),
-        &[PublicRoomEvidence::Room {
+        &[PublicRoomEvidence {
             request: "Earlier check.".into(),
             turns: vec![EvidenceTurn {
                 action: ObservedTurnStep::Result {

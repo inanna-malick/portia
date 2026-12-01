@@ -8,7 +8,7 @@ pub(crate) fn node(world: &ProceduralSqlWorld, control: ScenarioControl, beat: S
     if control == ScenarioControl::AudienceClaimSupport {
         return super::domains::node(world, beat, coord, session, entering);
     }
-    let model = world.operational().expect("billing control requires an operational seed");
+    let model = world.operational();
     let billing = names(model);
     if control == ScenarioControl::ContextSwitchHygiene {
         return switch_customer(&billing, beat, coord, session, entering);

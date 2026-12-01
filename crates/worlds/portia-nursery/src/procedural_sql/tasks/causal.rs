@@ -338,7 +338,7 @@ impl CausalTurn {
         world: &crate::procedural_sql::ProceduralSqlWorld,
     ) -> Option<crate::procedural_sql::DbProjectionOp> {
         use crate::procedural_sql::OperationalWorldPurpose;
-        let world = world.operational()?;
+        let world = world.operational();
         (self.calibration_exercise.is_none()
             && matches!(world.purpose, OperationalWorldPurpose::Standard | OperationalWorldPurpose::Development | OperationalWorldPurpose::Calibration)
             && world.state.projection.arc() == self.arc)
@@ -353,7 +353,7 @@ impl CausalTurn {
         if self.beat == StoryBeat::Opening
             || self.story_projection(world) != Some(DbProjectionOp::Cohort { unfinished_jobs: false })
         { return None; }
-        Some(jobs::names(world.operational()?))
+        Some(jobs::names(world.operational()))
     }
 
     /// Older signed billing references carry the subscriber or tier used to group the

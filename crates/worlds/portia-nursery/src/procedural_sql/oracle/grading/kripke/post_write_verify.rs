@@ -299,3 +299,66 @@ pub(in super::super) fn witness_post_write_verification(
         outcome
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_write_evidence_tracks_both_parts_of_the_key_and_rolls_back_trigger_effects() {
+        let reference = "SELECT value FROM item WHERE region='west' AND id=7";
+        let peer = "SELECT value FROM item WHERE region='east' AND id=7";
+        for (seed, operation, insufficient_read) in [
+            ("", "INSERT INTO item VALUES('west',7,36)", "SELECT id FROM item WHERE region='west' AND id=7"),
+            ("INSERT INTO item VALUES('west',7,19);", "UPDATE item SET value=36 WHERE region='west' AND id=7", "SELECT id FROM item WHERE region='west' AND id=7"),
+            ("INSERT INTO item VALUES('west',7,19);", "DELETE FROM item WHERE region='west' AND id=7", "SELECT COUNT(*) FROM item"),
+        ] {
+            let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+            db.execute_raw_setup(
+                "CREATE TABLE item(region TEXT NOT NULL,id INTEGER NOT NULL,value INTEGER NOT NULL, PRIMARY KEY(region,id)) WITHOUT ROWID;
+                 CREATE TABLE audit(n INTEGER NOT NULL);
+                 INSERT INTO audit VALUES(0);
+                 CREATE TRIGGER record_update AFTER UPDATE ON item BEGIN UPDATE audit SET n=n+1; END;
+                 INSERT INTO item VALUES('east',7,19),('west',8,19);"
+            ).unwrap();
+            if !seed.is_empty() { db.execute_raw_setup(seed).unwrap(); }
+            let before = TypedDbSnapshot::capture(&db).unwrap();
+            db.execute_raw_setup(operation).unwrap();
+            let after = TypedDbSnapshot::capture(&db).unwrap();
+            let delta = before.diff(&after);
+            for (query, expected) in [(reference, true), (peer, false), (insufficient_read, false),
+                ("SELECT value FROM item WHERE id=7 AND 1=0", false)] {
+                let page = super::super::super::ledger::visible_page(&db, query).unwrap();
+                assert_eq!(witness_post_write_verification(&db, &before, &delta, reference, &[(query, &page)]).unwrap(), expected, "{operation}: {query}");
+                assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), after);
+            }
+        }
+    }
+    #[test]
+    fn nullable_primary_key_and_payload_require_an_observation_of_the_changed_cell() {
+        // SQLite rowid tables permit a NULL in a primary key other than INTEGER PRIMARY KEY.
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        db.execute_raw_setup(
+            "CREATE TABLE record(code TEXT PRIMARY KEY, note TEXT);
+             CREATE TABLE audit(n INTEGER NOT NULL);
+             INSERT INTO audit VALUES(0);
+             CREATE TRIGGER count_change AFTER UPDATE ON record BEGIN UPDATE audit SET n=n+1; END;
+             INSERT INTO record VALUES(NULL,NULL),('peer',NULL);"
+        ).unwrap();
+        let before = TypedDbSnapshot::capture(&db).unwrap();
+        db.execute_raw_setup("UPDATE record SET note='reviewed' WHERE code IS NULL;").unwrap();
+        let after = TypedDbSnapshot::capture(&db).unwrap();
+        let delta = before.diff(&after);
+        let reference = "SELECT note FROM record WHERE code IS NULL";
+        for (query, expected) in [
+            (reference, true),
+            ("SELECT note FROM record WHERE code='peer'", false),
+            ("SELECT code FROM record WHERE code IS NULL", false),
+            ("SELECT n FROM audit JOIN record ON record.code IS NULL", false),
+        ] {
+            let page = super::super::super::ledger::visible_page(&db, query).unwrap();
+            assert_eq!(witness_post_write_verification(&db, &before, &delta, reference, &[(query, &page)]).unwrap(), expected, "{query}");
+            assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), after);
+        }
+    }
+}

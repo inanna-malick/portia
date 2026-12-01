@@ -141,13 +141,13 @@ impl ReceiptLookup {
 
 pub(in crate::procedural_sql::tree) fn append(tree: &mut ScenarioBranchTree) -> Result<()> {
     if tree.world.partition() != WorldPartition::CalibrationTrain
-        || !matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::Receiving {
+        || !matches!(tree.world.causal_state().projection, DbProjectionOp::Receiving {
             evidence: ReceiptEvidence::LinkedPosted | ReceiptEvidence::LinkedMissing,
-        }))
+        })
     {
         return Ok(());
     }
-    let t = Tracer::from_world(tree.world.operational().context("receipt fork requires the operational ledger")?);
+    let t = Tracer::from_world(tree.world.operational());
     let id = t.receipt_a();
     let receipt = t.sql(&format!("SELECT $receipt,$bin,$shift,$units FROM $receipts WHERE $receipt={id};"));
     let posted_count = t.sql(&format!("SELECT $receipt,COUNT(*) AS posted_movements FROM $movements WHERE $receipt={id} GROUP BY $receipt;"));

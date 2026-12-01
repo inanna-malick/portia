@@ -1,10 +1,8 @@
 //! Deterministic `sqlparser`-backed `Plan:` sentence synthesis for replayed and fast-forwarded
 //! ancestor turns (`synthesize_step_grounded_plan_line`).
 //!
-//! Keeps `HoldOutEval` checkpoint rescue (`synthesize_checkpoint_lineage`), CPU reference replay
-//! (`replay_lineage_on_live_driver`), and `CalibrationTrain` ancestor fast-forwarding
-//! (`fast_forward_node_on_driver`) strictly isomorphic (`SingleTree`), grounding `ModePlan`
-//! in-context examples in each step's actual tables, joins, and columns while satisfying
+//! Checkpoint rescue and CPU reference replay use the same plan for the same physical step.
+//! Each plan names the step's actual tables, joins and columns while satisfying
 //! [`portia_runtime::plan_ended_complete_sentence`] with zero mid-sentence periods or framing leaks.
 
 mod dml;

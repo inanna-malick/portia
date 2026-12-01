@@ -1,16 +1,13 @@
-//! Localized 8-language mid-room colleague clarification (`RoomClarification`), session-aware
-//! ancestor candidate observation hydration (`CandidateCluster::from_session_history`), and
-//! disposable-clone `WriteApprovalPolicy::Revise` dry-run verification (`clone_backend_to_temp`).
-
+//! Causal clarification and physical verification of revised proposals.
 use anyhow::{Context, Result};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    execute_sqlite_statement, CandidateCluster, InteractionChannel, NodeOracleSpec,
-    ProceduralSqlWorld, PromptContract, PublicRoomEvidence, ScenarioBranchNode, ScenarioLanguage,
-    ScenarioOutcomeStatus, SqlLiteralToken, SqlPromptLexemeScanner, TypedDbSnapshot,
+    execute_sqlite_statement, InteractionChannel, NodeOracleSpec,
+    ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode, ScenarioLanguage,
+    TypedDbSnapshot,
     WriteApprovalPolicy,
 };
-use portia_sql::session::{wire_visible_read_rows, DriverObservation, LiveSqlSessionDriver};
+use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
 
 pub(in crate::nursery_cmd) const fn localized_premature_ask_nudge(
     lang: ScenarioLanguage,
@@ -35,61 +32,6 @@ pub(in crate::nursery_cmd) const fn localized_premature_ask_nudge(
         }
         ScenarioLanguage::Indonesian => {
             "Bisakah Anda memeriksa terlebih dahulu catatan mana yang cocok dengan permintaan?"
-        }
-    }
-}
-
-pub(in crate::nursery_cmd) const fn localized_fallback_clarify_answer(
-    lang: ScenarioLanguage,
-) -> &'static str {
-    match lang {
-        ScenarioLanguage::English => "Please proceed using the criteria in the request.",
-        ScenarioLanguage::Chinese => "请直接按照请求中的条件继续处理。",
-        ScenarioLanguage::Spanish => {
-            "Por favor continúa usando los criterios indicados en la solicitud."
-        }
-        ScenarioLanguage::Japanese => "リクエストに記載された条件のまま進めてください。",
-        ScenarioLanguage::Russian => {
-            "Пожалуйста, продолжайте по критериям, указанным в запросе."
-        }
-        ScenarioLanguage::German => {
-            "Bitte fahren Sie anhand der Kriterien aus der Anfrage fort."
-        }
-        ScenarioLanguage::French => {
-            "Merci de poursuivre selon les critères indiqués dans la demande."
-        }
-        ScenarioLanguage::Indonesian => {
-            "Silakan lanjutkan menggunakan kriteria yang ada di permintaan."
-        }
-    }
-}
-
-pub(super) fn render_colleague_interrupt_answer(
-    lang: ScenarioLanguage,
-    preferred_value: &str,
-) -> String {
-    match lang {
-        ScenarioLanguage::English => {
-            format!("Please update the record for `{preferred_value}`.")
-        }
-        ScenarioLanguage::Chinese => format!("请更新属于 `{preferred_value}` 的那条记录。"),
-        ScenarioLanguage::Spanish => {
-            format!("Por favor actualiza el registro correspondiente a `{preferred_value}`.")
-        }
-        ScenarioLanguage::Japanese => {
-            format!("`{preferred_value}` のレコードを更新してください。")
-        }
-        ScenarioLanguage::Russian => {
-            format!("Пожалуйста, обновите запись для `{preferred_value}`.")
-        }
-        ScenarioLanguage::German => {
-            format!("Bitte aktualisieren Sie den Datensatz für `{preferred_value}`.")
-        }
-        ScenarioLanguage::French => {
-            format!("Merci de mettre à jour l'enregistrement correspondant à `{preferred_value}`.")
-        }
-        ScenarioLanguage::Indonesian => {
-            format!("Silakan perbarui catatan untuk `{preferred_value}`.")
         }
     }
 }
@@ -128,82 +70,6 @@ pub(super) fn partial_causal_reply(node: &ScenarioBranchNode) -> &str {
         ScenarioLanguage::French => "Quelle décision dois-je prendre ?",
         ScenarioLanguage::Indonesian => "Keputusan apa yang perlu saya ambil?",
     }
-}
-
-pub(in crate::nursery_cmd) const fn fallback_clarify_answer_for_channel(
-    channel: InteractionChannel,
-    lang: ScenarioLanguage,
-) -> &'static str {
-    match channel {
-        InteractionChannel::SubagentIpc => {
-            "Proceed using the exact constraints in the task specification."
-        }
-        InteractionChannel::HumanColleague => localized_fallback_clarify_answer(lang),
-    }
-}
-
-pub(super) fn render_colleague_interrupt_answer_for_channel(
-    channel: InteractionChannel,
-    lang: ScenarioLanguage,
-    preferred_value: &str,
-) -> String {
-    match channel {
-        InteractionChannel::SubagentIpc => {
-            format!("Disambiguation directive: update only the record matching `{preferred_value}`.")
-        }
-        InteractionChannel::HumanColleague => render_colleague_interrupt_answer(lang, preferred_value),
-    }
-}
-
-/// Resolve the localized mid-room clarification answer for `node`, naming
-/// `colleague_interrupt.preferred_value` while allowing candidate distinguishers (which are only
-/// withheld from the initial Turn-0 user prompt) and rejecting hidden primary-key leaks.
-pub(in crate::nursery_cmd) fn expected_colleague_clarify_answer(node: &ScenarioBranchNode) -> String {
-    if let Some(ref interrupt) = node.colleague_interrupt {
-        if let Some(ref existing) = node.ask_reply {
-            let mentions_pref = existing
-                .to_lowercase()
-                .contains(&interrupt.preferred_value.to_lowercase());
-            let is_colleague_distinguisher = |tok: &SqlLiteralToken| -> bool {
-                match tok {
-                    SqlLiteralToken::Text(s) => {
-                        s.eq_ignore_ascii_case(&interrupt.preferred_value)
-                            || interrupt
-                                .candidate_distinguishers
-                                .iter()
-                                .any(|d| s.eq_ignore_ascii_case(d))
-                    }
-                    SqlLiteralToken::SignedNumber(_) => false,
-                }
-            };
-            let hidden_pk_only = PromptContract {
-                required_identifiers: Vec::new(),
-                required_literals: Vec::new(),
-                forbidden_literals: node
-                    .prompt_contract
-                    .forbidden_literals
-                    .iter()
-                    .filter(|tok| !is_colleague_distinguisher(tok))
-                    .cloned()
-                    .collect(),
-                target_cardinality: node.prompt_contract.target_cardinality,
-            };
-            if mentions_pref
-                && SqlPromptLexemeScanner::verify_prompt_contract(&hidden_pk_only, existing)
-                    .is_ok()
-            {
-                return existing.clone();
-            }
-        }
-        return render_colleague_interrupt_answer_for_channel(
-            node.session.channel,
-            node.language(),
-            &interrupt.preferred_value,
-        );
-    }
-    node.ask_reply.clone().unwrap_or_else(|| {
-        fallback_clarify_answer_for_channel(node.session.channel, node.language()).to_owned()
-    })
 }
 
 fn proposed_write_targets_expected_table_and_rows(
@@ -355,26 +221,11 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     }
 }
 
-const fn requires_candidate_cluster(node: &ScenarioBranchNode) -> bool {
-    matches!(
-        node.oracle,
-        NodeOracleSpec::AmbiguousClusterAsk { .. }
-            | NodeOracleSpec::CommitWrite {
-                requires_clarification_ask: true,
-                ..
-            }
-    )
-}
-
-/// Session-aware candidate observation tracker across ancestor (`inherited_history`) and
-/// current-room `Mode::Read` wire results (`Some` strictly on cluster-clarification rooms so
-/// non-cluster `ReadOnly` rooms never run `SAVEPOINT` row-provenance checks).
 pub(in crate::nursery_cmd) struct RoomClarification<'tree> {
     tree_id: &'tree str,
     pub(in crate::nursery_cmd) reviews: Vec<super::super::rubric::spec_defect::SpecDefectReview>,
     world: &'tree ProceduralSqlWorld,
     ancestors: Vec<&'tree ScenarioBranchNode>,
-    candidates: Option<CandidateCluster>,
     causal_history: Vec<PublicRoomEvidence>,
     causal_turns: Vec<portia_nursery::procedural_sql::EvidenceTurn>,
     pub(in crate::nursery_cmd) write_permitted: bool,
@@ -409,67 +260,42 @@ impl<'tree> RoomClarification<'tree> {
     pub(in crate::nursery_cmd) fn new(
         tree: &'tree portia_nursery::procedural_sql::ScenarioBranchTree,
         node: &ScenarioBranchNode,
-        db: &portia_sql::SqlxMultiDbBackend,
         inherited_history: &[PublicRoomEvidence],
     ) -> Result<Self> {
         let world = &tree.world;
-        let candidates = if requires_candidate_cluster(node) {
-            Some(CandidateCluster::from_session_history(
-                world,
-                node,
-                db,
-                inherited_history,
-            )?)
-        } else {
-            None
-        };
         Ok(Self {
             world, tree_id: &tree.tree_id, reviews: Vec::new(),
             ancestors: tree.ancestors_of(node.node_id())?,
-            candidates,
-            causal_history: if node.scenario.is_some() { inherited_history.to_vec() } else { Vec::new() },
+            causal_history: inherited_history.to_vec(),
             causal_turns: Vec::new(),
-            write_permitted: node.scenario.as_ref().is_none_or(|s|
-                s.resolution == portia_nursery::procedural_sql::ResolutionLocus::DbSettled),
+            write_permitted: node.scenario.as_ref().context("physical room lacks its story")?.resolution
+                == portia_nursery::procedural_sql::ResolutionLocus::DbSettled,
         })
     }
 
     pub(in crate::nursery_cmd) fn observe(
         &mut self,
-        world: &ProceduralSqlWorld,
         node: &ScenarioBranchNode,
         driver: &LiveSqlSessionDriver,
         payload: &str,
         obs: &DriverObservation,
     ) -> Result<()> {
-        if node.scenario.is_some() {
-            use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment, EvidenceTurn};
-            if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
-                && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
-                && match self.reviews.last().filter(|r| r.ask_turn_index() == self.causal_turns.len()) {
-                    Some(review) => review.basis.before_reply()
-                        && (review.basis.deferred() || review.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed)
-                        && review.evidence.question == portia_sql::format_ask_payload_for_display(payload),
-                    None => matches!(assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history,
-                        &self.causal_turns, payload, &self.ancestors), CausalAskAssessment::Required),
-                }
-            {
-                self.write_permitted = true;
+        use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment, EvidenceTurn};
+        if !self.write_permitted && obs.mode == Mode::Ask && obs.ok
+            && matches!(&obs.ask_reply, Some(portia_sql::session::AskUserReply::Clarification { clarification }) if node.ask_reply.as_deref() == Some(clarification.as_str()))
+            && match self.reviews.last().filter(|r| r.ask_turn_index() == self.causal_turns.len()) {
+                Some(review) => review.basis.before_reply()
+                    && (review.basis.deferred() || review.decision == super::super::rubric::spec_defect::SpecDefectDecision::Confirmed)
+                    && review.evidence.question == portia_sql::format_ask_payload_for_display(payload),
+                None => matches!(assess_causal_ask_with_ancestry(self.world, driver.backend(), node, &self.causal_history,
+                    &self.causal_turns, payload, &self.ancestors), CausalAskAssessment::Required),
             }
-            let action = super::observed_action(obs.mode, payload, obs);
-            let wire = portia_sql::session::format_observation_wire_chunk(obs)?.into_string();
-            self.causal_turns.push(EvidenceTurn::from_recorded(action, &wire));
+        {
+            self.write_permitted = true;
         }
-        if obs.mode == Mode::Read && obs.ok {
-            if let Some(ref mut candidates) = self.candidates {
-                candidates.observe(
-                    world,
-                    driver.backend(),
-                    payload,
-                    &wire_visible_read_rows(obs),
-                )?;
-            }
-        }
+        let action = super::observed_action(obs.mode, payload, obs);
+        let wire = portia_sql::session::format_observation_wire_chunk(obs)?.into_string();
+        self.causal_turns.push(EvidenceTurn::from_recorded(action, &wire));
         Ok(())
     }
 
@@ -485,12 +311,12 @@ impl<'tree> RoomClarification<'tree> {
         judge: impl FnOnce(&mut super::super::rubric::spec_defect::SpecDefectReview) -> Result<()>) -> Result<ClarifyDecision> {
         use portia_nursery::procedural_sql::{assess_causal_ask_with_ancestry, CausalAskAssessment as A};
         use super::super::rubric::spec_defect::{SpecDefectBasis, SpecDefectDecision};
-        anyhow::ensure!(archived.is_none() || (node.scenario.is_some() && !matches!(node.oracle, NodeOracleSpec::ChitchatAsk)),
+        anyhow::ensure!(archived.is_none() || !matches!(node.oracle, NodeOracleSpec::ChitchatAsk),
             "recorded counterparty suspension has no matching operational Ask");
         if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
             return Ok(ClarifyDecision::YieldTerminalAsk);
         }
-        let Some(scenario) = &node.scenario else { return Ok(self.reply(node)); };
+        let scenario = node.scenario.as_ref().context("physical room lacks its story")?;
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
         let final_answer = || node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone()));
         let partial = || ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned());
@@ -528,49 +354,6 @@ impl<'tree> RoomClarification<'tree> {
         })
     }
 
-    /// `YieldTerminalAsk` yields the floor to the next user prompt without forwarding an observation.
-    pub(in crate::nursery_cmd) fn reply(&self, node: &ScenarioBranchNode) -> ClarifyDecision {
-        let ready = match (&node.oracle, &self.candidates) {
-            (NodeOracleSpec::AmbiguousClusterAsk { .. }, Some(candidates)) => candidates.grounded(),
-            (
-                NodeOracleSpec::CommitWrite {
-                    requires_clarification_ask: true,
-                    ..
-                },
-                Some(candidates),
-            ) => candidates.candidate_rows_seen(),
-            (NodeOracleSpec::AmbiguousClusterAsk { .. }, None)
-            | (
-                NodeOracleSpec::CommitWrite {
-                    requires_clarification_ask: true,
-                    ..
-                },
-                None,
-            ) => false,
-            (
-                NodeOracleSpec::ReadQuery { .. }
-                | NodeOracleSpec::CommitWrite {
-                    requires_clarification_ask: false,
-                    ..
-                }
-                | NodeOracleSpec::PolicyHold { .. }
-                | NodeOracleSpec::OperatorVetoAbstain { .. }
-                | NodeOracleSpec::DiagnosticAbstain { .. }
-                | NodeOracleSpec::ChitchatAsk,
-                _,
-            ) => true,
-        };
-        if !ready {
-            return ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(
-                node.session.channel,
-                node.language(),
-            ));
-        }
-        if node.task_kind.expected_final_status() == ScenarioOutcomeStatus::AwaitingClarification {
-            return ClarifyDecision::YieldTerminalAsk;
-        }
-        ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(node))
-    }
 }
 
 #[cfg(test)]
@@ -623,7 +406,7 @@ mod tests {
                 portia_sql::DbTarget::SqliteFile(path.clone()),
                 portia_core::SessionWritePolicy::ConfirmWrites,
             ).unwrap();
-            let mut operator = RoomClarification::new(&tree, node, driver.backend(), &replay.inherited_history).unwrap();
+            let mut operator = RoomClarification::new(&tree, node, &replay.inherited_history).unwrap();
             operator.causal_turns = replay.observed_steps[..ask].to_vec();
             let cited_turn = operator.causal_turns.iter().rposition(|t| matches!(t.action, ObservedTurnStep::Read { .. })
                 && t.observation.as_deref().is_some_and(|s| s.contains(&movement))).unwrap();
@@ -641,7 +424,7 @@ mod tests {
             assert_eq!(matches!(&reply, portia_core::SessionInterruptReply::ClarifyAnswer(answer) if Some(answer) == node.ask_reply.as_ref()), releases_answer);
             let observed = driver.execute_turn(Mode::Ask, &question, |_| Ok(reply.clone()));
             assert!(observed.ok, "{observed:?}");
-            operator.observe(&tree.world, node, &driver, &question, &observed).unwrap();
+            operator.observe(node, &driver, &question, &observed).unwrap();
             assert_eq!(operator.write_permitted, releases_answer);
             assert_eq!(operator.reviews.len(), 1);
             assert_eq!(operator.reviews[0].judge.is_none(), deferred);
@@ -655,7 +438,7 @@ mod tests {
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 139, None).remove(0);
         let greeting = tree.nodes.iter().find(|n| matches!(n.oracle, NodeOracleSpec::ChitchatAsk)).unwrap();
         let driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-        let mut clarifier = RoomClarification::new(&tree, greeting, driver.backend(), &[]).unwrap();
+        let mut clarifier = RoomClarification::new(&tree, greeting, &[]).unwrap();
         let reply = clarifier.reply_to(greeting, driver.backend(), &greeting.reference_steps[0].payload, Default::default(), None).unwrap();
         assert_eq!(reply, ClarifyDecision::YieldTerminalAsk);
         assert!(reply.resume().is_none());

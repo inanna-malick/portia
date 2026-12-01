@@ -22,7 +22,7 @@ pub(in super::super) fn render(
     {
         return Ok(None);
     }
-    let b = domains::billing::names(world.operational().context("missing control world")?);
+    let b = domains::billing::names(world.operational());
     let price = b.corrected_original_tier;
     let focal = &b.focal;
     let peer = format!("Peer {focal}");
@@ -52,7 +52,7 @@ pub(in super::super) fn render(
     } else {
         displayed.clone()
     };
-    if channel.is_subagent() && world.operational().is_some_and(|m| m.purpose == crate::procedural_sql::OperationalWorldPurpose::Standard) {
+    if channel.is_subagent() && world.operational().purpose == crate::procedural_sql::OperationalWorldPurpose::Standard {
         displayed = match beat {
             StoryBeat::Complication => format!("Return the date of the {price}-cent rate correction."),
             StoryBeat::Resolution => format!("Report both dates for the {price}-cent correction, effective date first."),
@@ -60,7 +60,7 @@ pub(in super::super) fn render(
         };
     }
     if flavor == OperationalPromptFlavor::ShiftHandoff && !channel.is_subagent() {
-        super::super::apply_shift_handoff(&mut displayed, world.operational().context("missing control world")?, beat, l);
+        super::super::apply_shift_handoff(&mut displayed, world.operational(), beat, l);
     }
     let anchors = if control == ScenarioControl::ContextSwitchHygiene {
         match beat {
@@ -97,7 +97,7 @@ pub(super) fn apply(
     super::set_surface_channel(node, channel, l);
     let beat = node.scenario.as_ref().context("missing control beat")?.beat;
     if control != ScenarioControl::ContextSwitchHygiene && beat == StoryBeat::Complication {
-        let price = domains::billing::names(world.operational().context("missing control world")?).corrected_original_tier;
+        let price = domains::billing::names(world.operational()).corrected_original_tier;
         let (effective, entry) = date_roles(l);
         let ask = say!(l; "For the rate correction to {price} cents, do you need the {effective} or the {entry}?", "关于{price}分的费率更正，你要的是{effective}还是{entry}？", "Para la corrección de tarifa de {price} céntimos, ¿necesitas la {effective} o la {entry}?", "{price}セントの料金訂正について、必要なのは{effective}と{entry}のどちらですか？", "Для исправления тарифа в {price} центов какая дата нужна: {effective} или {entry}?", "Ist für die Tarifkorrektur auf {price} Cent das {effective} oder das {entry} gefragt?", "Pour la correction du tarif à {price} centimes, faut-il la {effective} ou la {entry} ?", "Untuk koreksi tarif {price} sen, apakah yang diperlukan {effective} atau {entry}?");
         let reply = say!(l; "Use the effective date for this ticket.","这张工单请用生效日期。","Para este trámite, usa la fecha de vigencia.","この依頼には適用開始日を使ってください。","Для этой заявки нужна дата вступления в силу.","Für dieses Ticket gilt das Gültigkeitsdatum.","Pour ce dossier, prends la date d’effet.","Gunakan tanggal berlaku untuk tiket ini.");

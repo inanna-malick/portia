@@ -115,7 +115,7 @@ fn every_receiving_beat_checks_stock_conservation_and_rejects_a_constant_cursor(
                 operational_rows: 155.try_into().unwrap(),
             };
             let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, seed, state);
-            let t = Tracer::from_world(world.operational().unwrap());
+            let t = Tracer::from_world(world.operational());
             for beat in StoryBeat::ALL {
                 check_read_and_mutants(&t, receiving::turn(&t, beat, evidence, world.partition()));
             }
@@ -234,7 +234,7 @@ fn swapping_the_private_history_leaves_the_database_and_public_question_fixed() 
             use portia_core::Mode;
             use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
             use portia_sql::SqlScalar::{Int, Null};
-            let t = Tracer::from_world(lo.world.operational().unwrap());
+            let t = Tracer::from_world(lo.world.operational());
             let a = Int(t.receipt_a().into());
             let b = Int(t.receipt_b().into());
             let movement = Int(t.movement().into());
@@ -406,7 +406,7 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
         assess_causal_ask(&db, node, &replay.inherited_history, prefix, question),
         CausalAskAssessment::Required
     );
-    let t = Tracer::from_world(tree.world.operational().unwrap());
+    let t = Tracer::from_world(tree.world.operational());
     let (a, b, m) = (t.receipt_a(), t.receipt_b(), t.movement());
     for (question, expected) in [
         (format!("Can you check the scanner log and tell me whether receipt {a} or {b} accounts for movement {m}?"), CausalAskAssessment::Required),
@@ -464,7 +464,7 @@ fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku
     };
     for (projection, index) in [(absent, 1), (receiving, 0)] {
         let mut tree = tree_at(projection, 42);
-        let t = Tracer::from_world(tree.world.operational().unwrap());
+        let t = Tracer::from_world(tree.world.operational());
         let candidate = if projection == absent {
             let crate::procedural_sql::ReadObligation::Threshold { witnesses, .. } =
                 &tree.nodes[index].scenario.as_ref().unwrap().read_obligation
@@ -520,7 +520,7 @@ fn split_frontier_and_missed_dispatch_reads_ground_the_hold() {
     let mut tree = tree_at(DbProjectionOp::Dispatch {
         frontier: DispatchFrontier::IngestLagging, observed_miss: false,
     }, 180_062);
-    let tracer = Tracer::from_world(tree.world.operational().unwrap());
+    let tracer = Tracer::from_world(tree.world.operational());
     let node = &mut tree.nodes[1];
     assert!(matches!(node.oracle, NodeOracleSpec::PolicyHold { .. }));
     let pos = node.reference_steps.iter().position(|s| s.mode == Mode::Read).unwrap();

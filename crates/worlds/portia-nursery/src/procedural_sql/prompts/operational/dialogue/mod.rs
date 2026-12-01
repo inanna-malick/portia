@@ -59,7 +59,7 @@ pub fn apply_operational_node_overlay(
     } else {
         lang
     };
-    if let Some(crate::procedural_sql::DbProjectionOp::Transfer { fixture, case }) = world.causal_state().map(|state| state.projection) {
+    if let crate::procedural_sql::DbProjectionOp::Transfer { fixture, case } = world.causal_state().projection {
         ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
             "the sealed external suite has a fixed English commissioning surface");
         node.user_prompt = if channel.is_subagent() {
@@ -71,7 +71,7 @@ pub fn apply_operational_node_overlay(
         set_surface_channel(node, channel, lang);
         return Ok(());
     }
-    if let Some(control) = world.operational().and_then(|w| w.control_script())
+    if let Some(control) = world.operational().control_script()
     {
         if controls::apply(world, node, control, channel, lang, flavor)? {
             return Ok(());
@@ -79,7 +79,7 @@ pub fn apply_operational_node_overlay(
     }
     let prompt = render_operational_request(world, node, channel, lang, flavor)
         .context("operational prompt overlay requires a matching story and physical world")?;
-    let model = world.operational().context("operational world missing")?;
+    let model = world.operational();
     let turn = node
         .scenario
         .as_ref()

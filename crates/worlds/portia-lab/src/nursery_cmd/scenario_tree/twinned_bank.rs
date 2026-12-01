@@ -3,34 +3,8 @@
 use super::bank_io::{rewrite_trees_into_bank, verify_scenario_bank_sqlite_h0_with_worlds};
 use super::{NurseryScenarioBankJson, ScenarioPromptSurface, SharedRewriteTransport};
 use anyhow::{ensure, Result};
-use portia_nursery::{BranchTaskKind, InteractionChannel, ScenarioBranchTree, WriteApprovalPolicy};
+use portia_nursery::{InteractionChannel, ScenarioBranchTree};
 use std::path::Path;
-
-pub(in crate::nursery_cmd) fn same_twin_task(human: &BranchTaskKind, ipc: &BranchTaskKind) -> bool {
-    if let (
-        BranchTaskKind::CommitDml {
-            op: human_op,
-            approval:
-                WriteApprovalPolicy::Revise {
-                    delta: human_delta,
-                    operator_note: _,
-                },
-        },
-        BranchTaskKind::CommitDml {
-            op: ipc_op,
-            approval:
-                WriteApprovalPolicy::Revise {
-                    delta: ipc_delta,
-                    operator_note: _,
-                },
-        },
-    ) = (human, ipc)
-    {
-        human_op == ipc_op && human_delta == ipc_delta
-    } else {
-        human == ipc
-    }
-}
 
 /// Compare every authored causal property except the public clarification spellings
 /// replaced by the language/channel overlay. Witness rows, SQL and required replies
@@ -98,16 +72,15 @@ fn verify_twins(
             ensure!(
                 node.coord == peer.coord
                     && same_twin_scenario(&node.scenario, &peer.scenario)
-                    && same_twin_task(&node.task_kind, &peer.task_kind)
+                    && node.task_kind == peer.task_kind
                     && source.authored_task_spec() == node.authored_task_spec()
                     && translated.authored_task_spec() == peer.authored_task_spec()
-                    && (tree.world.operational().is_none()
-                        || (node.oracle == peer.oracle
+                    && node.oracle == peer.oracle
                             && node.transition == peer.transition
                             && translated.reference_steps == peer.reference_steps
                             && translated.operator_policy == peer.operator_policy
                             && translated.ask_reply == peer.ask_reply
-                            && translated.prompt_contract == peer.prompt_contract))
+                            && translated.prompt_contract == peer.prompt_contract
                     && node.difficulty_tier(&tree.world) == peer.difficulty_tier(&twin.world),
                 "mismatched twin in tree {} at node {}",
                 tree.tree_id,
@@ -124,7 +97,7 @@ fn render_bank(
     rewriter: Option<&SharedRewriteTransport>,
     concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
-    let transfer = bank.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some());
+    let transfer = bank.trees.iter().any(|t| t.world.operational().transfer_dataset().is_some());
     if transfer {
         ensure!(surface.is_none_or(|s| s == ScenarioPromptSurface::default()),
             "external transfer uses its frozen English commissioning surface");
@@ -245,7 +218,6 @@ pub(crate) fn save_twinned_eval_banks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portia_nursery::procedural_sql::{DmlOperationKind, ReadSelectShape};
 
     #[test]
     fn development_cli_publishes_paired_surfaces_and_replays_one_complete_world() {
@@ -366,10 +338,7 @@ mod tests {
         assert_eq!(restored.structural_scores, fresh.structural_scores);
         let mut forged = fresh;
         let history = &mut forged.episodes[0].nodes[1].inherited_history;
-        let portia_nursery::procedural_sql::PublicRoomEvidence::Room { request, .. } = &mut history[0] else {
-            panic!("expected the structured parent room");
-        };
-        request.push_str(" fabricated");
+        history[0].request.push_str(" fabricated");
         let err = super::super::regrade_report_with_bank(forged, &variant).unwrap_err();
         assert!(format!("{err:#}").contains("inherited evidence differs from its recorded parent chain"));
 
@@ -435,7 +404,7 @@ mod tests {
             DispatchFrontier::{IngestLagging, ShiftComplete},
         };
         let projections: Vec<_> = arms.iter()
-            .map(|arm| arm.world.causal_state().unwrap().projection)
+            .map(|arm| arm.world.causal_state().projection)
             .collect();
         assert_eq!(projections.len(), 3);
         for expected in [
@@ -448,7 +417,7 @@ mod tests {
         let mut clustered = super::super::StructuralScores::default();
         for arm in &arms {
             assert_eq!(
-                arm.world.operational().unwrap().purpose,
+                arm.world.operational().purpose,
                 OperationalWorldPurpose::Calibration
             );
             // These synthetic outcomes isolate denominator accounting from the physical CLI sweep above.
@@ -527,7 +496,7 @@ mod tests {
         let mut refusals = Vec::new();
         for (index, (en, peer)) in source.iter().zip(&mut translated).enumerate() {
             let language = surface.tree_language(peer)?;
-            let family = peer.world.operational().unwrap().story_arc();
+            let family = peer.world.operational().story_arc();
             *families.entry(family).or_default().entry(language).or_default() += 1;
             *totals.entry(language).or_insert(0) += 1;
             portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
@@ -567,38 +536,5 @@ mod tests {
         translated[tree].nodes[turn].reference_steps[step].payload.push_str(" altered");
         assert!(verify_twins(&source, &translated, InteractionChannel::HumanColleague).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn twin_task_identity_excludes_only_revision_prose() {
-        let revise = |op, delta, note: &str| BranchTaskKind::CommitDml {
-            op,
-            approval: WriteApprovalPolicy::Revise {
-                delta,
-                operator_note: note.to_owned(),
-            },
-        };
-        let op = DmlOperationKind::SingleKeyUpdate;
-        let human = revise(op, 13, "Set this to 29 instead.");
-        assert!(same_twin_task(
-            &human,
-            &revise(op, 13, "Revision: value = 29.")
-        ));
-        for other in [
-            revise(op, 14, "Set this to 29 instead."),
-            revise(DmlOperationKind::Insert, 13, "Set this to 29 instead."),
-            BranchTaskKind::CommitDml {
-                op,
-                approval: WriteApprovalPolicy::Approve,
-            },
-            BranchTaskKind::CommitDml {
-                op,
-                approval: WriteApprovalPolicy::Veto,
-            },
-            BranchTaskKind::ReadSelect(ReadSelectShape::Point),
-        ] {
-            assert!(!same_twin_task(&human, &other));
-            assert!(same_twin_task(&other, &other));
-        }
     }
 }

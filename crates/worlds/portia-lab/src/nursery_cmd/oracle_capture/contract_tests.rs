@@ -150,7 +150,7 @@ fn operational_calibration_covers_all_rules_with_candidate_reads_before_result_a
     let mut read_worlds = BTreeSet::new();
     let mut write_worlds = BTreeSet::new();
     for tree in calibration_corpus(None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None) {
-        assert!(tree.world.operational().is_some());
+
         for node in &tree.nodes {
             let receipt = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
             let entry = portia_runtime::format_user_prompt_envelope(&node.user_prompt);
@@ -252,56 +252,6 @@ fn operator_veto_revise_and_chatml_role_alternation_contracts_hold() {
 }
 
 #[test]
-fn archived_alternate_calibration_paths_replay_on_the_same_world() {
-    use super::procedural::{calibration_trajectories, CalibrationTrajectoryVariant::*};
-    use crate::nursery_cmd::tests::archived_tree_with_current_write_results;
-    let mut seen = std::collections::BTreeSet::new();
-    for mut tree in [
-        archived_tree_with_current_write_results("v52_kiln_paths"),
-        archived_tree_with_current_write_results("broad_update"),
-    ] {
-        for id in 0..tree.nodes.len() {
-            let original = tree.nodes[id].reference_steps.clone();
-            let alternatives: Vec<_> = calibration_trajectories(&tree.world, &tree.nodes[id])
-                .into_iter()
-                .skip(1)
-                .map(|(variant, steps)| (variant, steps.into_owned()))
-                .collect();
-            for (variant, steps) in alternatives {
-                assert_eq!(steps.last(), original.last());
-                match variant {
-                    TwoHopScratchpadRead | TruncatedBroadReadThenFilteredRead => {
-                        assert_eq!(steps.len(), original.len() + 1);
-                    }
-                    WarmMemoryDirectCommit => {
-                        assert_eq!(steps.len() + 1, original.len());
-                    }
-                    CanonicalPrimary => unreachable!(),
-                }
-                seen.insert(variant);
-                tree.nodes[id].reference_steps = steps;
-                replay_lineage_on_live_driver(&tree, id).unwrap_or_else(|error| {
-                    panic!(
-                        "{} room {id} trajectory {variant:?}: {error:#}",
-                        tree.tree_id
-                    )
-                });
-            }
-            tree.nodes[id].reference_steps = original;
-        }
-    }
-    assert_eq!(
-        seen,
-        [
-            TwoHopScratchpadRead,
-            WarmMemoryDirectCommit,
-            TruncatedBroadReadThenFilteredRead
-        ]
-        .into()
-    );
-}
-
-#[test]
 fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
     use super::obligations::resolve_starter_contrast;
     use lark_bpe_proptest::TokenizerHarness;
@@ -334,29 +284,26 @@ fn starter_readout_uses_checkpoint_tokens_and_rejects_multi_token_starters() {
 fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_competitor_by_row() {
     use super::harvester::OnPolicyOracleHarvester;
     use super::obligations::assemble_oracle_obligations;
-    use super::CalibrationTrajectoryVariant::{CanonicalPrimary, WarmMemoryDirectCommit};
     use portia_compiler::cartridge_compile::SlotRange;
-        use portia_core::bpe::TOKEN_NEWLINE;
+    use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::{CartridgeBank, TokenId, WireBankKey};
 
     let d = 8usize;
     let mut h = OnPolicyOracleHarvester::new_merge_sink(&lark_bpe_proptest::TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(), None, 22, d, 16);
-    let mut push = |vec: Vec<f64>, variant, bank| -> usize {
+    let mut push = |vec: Vec<f64>, bank| -> usize {
         let idx = h.pre_rows.len();
         h.pre_rows.push(vec.clone());
         h.res_rows.push(vec);
         h.row_trajectory_ids.push(0);
-        h.row_trajectory_variants.push(variant);
         h.row_banks.push(WireBankKey(bank));
         h.row_token_ids.push(0);
         idx
     };
 
-    // Shared warm stem: record WarmMemoryDirectCommit (R8a, Write) at row 0 BEFORE
-    // CanonicalPrimary (R3b, Read) at row 1 to verify variant-explicit disambiguation.
+    // Identical captured states can admit both Read and Write. The earliest row owns the positive.
     let shared_vec = vec![9.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let r_warm_shared = push(shared_vec.clone(), WarmMemoryDirectCommit, CartridgeBank::OrientTrunk);
-    let r_canon_shared = push(shared_vec, CanonicalPrimary, CartridgeBank::OrientTrunk);
+    let r_canon_shared = push(shared_vec.clone(), CartridgeBank::OrientTrunk);
+    let r_warm_shared = push(shared_vec, CartridgeBank::OrientTrunk);
     h.groups
         .get_mut(&EpistemicRuleTag::R8aWriteTargetRow)
         .unwrap()
@@ -370,18 +317,17 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         let mut v = vec![0.0; d];
         v[i % d] = (i + 1) as f64;
         v[7] = (100 + i) as f64;
-        let idx = push(v, CanonicalPrimary, CartridgeBank::OrientTrunk);
+        let idx = push(v, CartridgeBank::OrientTrunk);
         h.groups.get_mut(&rule).unwrap().push(idx);
     }
 
     // ModePayload(Read) CloseTag[0] with duplicate activation_key rows (`p0` == `p1_dup`):
     let pay_pos = vec![0.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let p0 = push(pay_pos.clone(), CanonicalPrimary, CartridgeBank::ModePayload(Mode::Read));
-    let p_guard = push(pay_pos.clone(), CanonicalPrimary, CartridgeBank::ModePayload(Mode::Read));
-    let p1_dup = push(pay_pos, WarmMemoryDirectCommit, CartridgeBank::ModePayload(Mode::Read));
+    let p0 = push(pay_pos.clone(), CartridgeBank::ModePayload(Mode::Read));
+    let p_guard = push(pay_pos.clone(), CartridgeBank::ModePayload(Mode::Read));
+    let p1_dup = push(pay_pos, CartridgeBank::ModePayload(Mode::Read));
     let p_neg = push(
         vec![0.0, -2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        CanonicalPrimary,
         CartridgeBank::ModePayload(Mode::Read),
     );
     h.payload_scope_rows
@@ -397,12 +343,11 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
 
     // ModePlan(Read) close with duplicate activation_key rows (`m0` == `m1_dup`):
     let plan_pos = vec![0.0, 0.0, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0];
-    let m0 = push(plan_pos.clone(), CanonicalPrimary, CartridgeBank::ModePlan(Mode::Read));
-    let m_guard = push(plan_pos.clone(), CanonicalPrimary, CartridgeBank::ModePlan(Mode::Read));
-    let m1_dup = push(plan_pos, WarmMemoryDirectCommit, CartridgeBank::ModePlan(Mode::Read));
+    let m0 = push(plan_pos.clone(), CartridgeBank::ModePlan(Mode::Read));
+    let m_guard = push(plan_pos.clone(), CartridgeBank::ModePlan(Mode::Read));
+    let m1_dup = push(plan_pos, CartridgeBank::ModePlan(Mode::Read));
     let m_neg = push(
         vec![0.0, 0.0, -4.0, 5.0, 0.0, 0.0, 0.0, 0.0],
-        CanonicalPrimary,
         CartridgeBank::ModePlan(Mode::Read),
     );
     h.plan_scope_rows
@@ -478,27 +423,6 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
     assert_eq!(pay_ob.slots, SlotRange::pair(32 + 42));
     assert_eq!(plan_ob.slots, SlotRange::pair(32 + 42));
 
-    // A classic capture has no policy hold and must fit its payload and plan in the old 42 slots.
-    h.evidence.has_classic = true;
-    h.groups.remove(&hold);
-    let classic = assemble_oracle_obligations(
-        &h, portia_nursery::InteractionChannel::HumanColleague, 22, 32, 42,
-        &test_plan("Qwen/Qwen3.5-4B-Base", 22, portia_core::QwenTurnWireStyle::PreThinkWithPlan), &tokenizer,
-    ).expect("assemble all classic router, payload and plan obligations");
-    assert_eq!(classic.obligations.len(), 22);
-    assert_eq!(classic.rule_positive_counts.len(), 20);
-    assert!(!classic.rule_positive_counts.contains_key(&hold));
-    for obligation in &classic.obligations {
-        if obligation.obligation_id == pay_ob.obligation_id
-            || obligation.obligation_id == plan_ob.obligation_id
-        {
-            assert_eq!(obligation.slots, SlotRange::pair(32 + 40));
-        } else {
-            let physical = assembled.obligations.iter()
-                .find(|o| o.obligation_id == obligation.obligation_id).unwrap();
-            assert_eq!(obligation.slots, physical.slots);
-        }
-    }
 }
 
 #[test]
@@ -539,24 +463,6 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
 
     let lineage = tree.lineage_to(deep_node.node_id()).unwrap();
     let ancestors = &lineage[..lineage.len() - 1];
-    let mut ff_driver = tree.world.open_session_driver(false, false, &[]).unwrap();
-    let mut ff_history = Vec::new();
-    for (wave_idx, anc) in ancestors.iter().enumerate() {
-        super::procedural::fast_forward_node_on_driver(
-            &mut ff_driver,
-            &mut ff_history,
-            anc,
-            wave_idx,
-            portia_core::QwenTurnWireStyle::PreThinkWithPlan,
-        )
-        .expect("fast_forward_node_on_driver");
-    }
-    ff_driver.set_read_only(deep_node.is_read_only()).unwrap();
-    ff_history.push(portia_runtime::CalibrationHistoryEntry::SqlUserPrompt {
-        prompt: deep_node.user_prompt.clone(),
-        socket: ff_driver.session_socket(),
-    });
-
     let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
     let expected_target_entry = format!(
         "{checkpoint_wire}{}",
@@ -568,7 +474,11 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
                 .map(|_| deep_node.session.access_mode)
         )
     );
-    assert_eq!(ff_history, super::harvester::parse_chatml_history_entries(&expected_target_entry).unwrap());
+    assert_eq!(replay.inherited_history.len(), ancestors.len());
+    for (observed, ancestor) in replay.inherited_history.iter().zip(ancestors) {
+        assert_eq!(observed.request, ancestor.user_prompt);
+        assert_eq!(observed.turns.len(), ancestor.reference_steps.len());
+    }
     assert!(
         replay
             .harvested_prefixes
@@ -682,7 +592,6 @@ for line in sys.stdin:
 fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations() {
     use super::harvester::{parse_chatml_history_entries, OnPolicyOracleHarvester};
     use super::obligations::assemble_oracle_obligations;
-    use super::CalibrationTrajectoryVariant::CanonicalPrimary;
     use portia_core::bpe::TOKEN_NEWLINE;
     use portia_core::relay::{format_assistant_turn_payload_framing_with_style, TURN_CLOSE_SUFFIX};
     use portia_core::{CartridgeBank, QwenTurnWireStyle, WireBankKey};
@@ -748,7 +657,6 @@ fn post_think_direct_chatml_history_roundtrips_and_skips_empty_plan_obligations(
         h.pre_rows.push(vec.clone());
         h.res_rows.push(vec);
         h.row_trajectory_ids.push(0);
-        h.row_trajectory_variants.push(CanonicalPrimary);
         h.row_banks.push(WireBankKey(bank));
         h.row_token_ids.push(0);
         idx
@@ -805,7 +713,7 @@ fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
     let (units, worlds, _) = build(&pair).unwrap();
     assert_eq!((units.len(), worlds), (2, 1));
     let [no_miss, observed_miss] = pair;
-    let state = *no_miss.world.causal_state().unwrap();
+    let state = *no_miss.world.causal_state();
     // Two site cycles repeat the physical hub, hidden endpoint and operator policy.
     // Hold the independent schema disturbances fixed when changing the fold seed.
     let rebuild = |state| {
@@ -815,13 +723,13 @@ fn operational_fold_rejects_cloned_physical_worlds_across_different_seeds() {
         try_operational_tree(world, channel, 2).unwrap()
     };
     let baseline = |tree: &ScenarioBranchTree| {
-        tree.world.operational().unwrap().calibration_baseline_sql()
+        tree.world.operational().calibration_baseline_sql()
     };
     let original_baseline = baseline(&no_miss);
 
     for (same_arm, cloned_state) in [
         (true, state),
-        (false, *observed_miss.world.causal_state().unwrap()),
+        (false, *observed_miss.world.causal_state()),
     ] {
         let clone = rebuild(cloned_state);
         assert_eq!(no_miss.world.ddl_sql(), clone.world.ddl_sql());

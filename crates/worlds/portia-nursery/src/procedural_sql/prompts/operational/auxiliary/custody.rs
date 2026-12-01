@@ -20,8 +20,7 @@ thread_local! {
 
 pub(super) fn calibration(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<()> {
     let model = world
-        .operational()
-        .context("missing physical calibration world")?;
+        .operational();
     let channel = node.session.channel;
     TRAINING_SOURCES.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -61,8 +60,7 @@ pub(super) fn calibration(world: &ProceduralSqlWorld, node: &ScenarioBranchNode)
 
 pub(super) fn transfer(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<()> {
     use crate::procedural_sql::tasks::causal::transfer;
-    let Some(DbProjectionOp::Transfer { fixture, case }) =
-        world.causal_state().map(|s| s.projection)
+    let DbProjectionOp::Transfer { fixture, case } = world.causal_state().projection
     else {
         anyhow::bail!("missing external case");
     };

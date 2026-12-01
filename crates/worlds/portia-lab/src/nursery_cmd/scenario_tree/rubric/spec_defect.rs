@@ -70,10 +70,9 @@ impl SpecDefectEvidence {
     /// Only successful pre-Ask SQL observations may contribute to citation IDs.
     fn public_observations(&self) -> Vec<(SpecWitnessTurn, &str, String)> {
         let mut observations = Vec::new();
-        let rooms = self.prior_rooms.iter().enumerate().filter_map(|(index, room)| match room {
-            PublicRoomEvidence::Room { turns, .. } => Some((Some(index), turns.as_slice())),
-            PublicRoomEvidence::LegacyObservation(_) => None,
-        }).chain(std::iter::once((None, self.prefix.as_slice())));
+        let rooms = self.prior_rooms.iter().enumerate()
+            .map(|(index, room)| (Some(index), room.turns.as_slice()))
+            .chain(std::iter::once((None, self.prefix.as_slice())));
         for (prior_room, turns) in rooms {
             for (turn, evidence) in turns.iter().enumerate() {
                 let (ObservedTurnStep::Probe { sql } | ObservedTurnStep::Read { sql }) = &evidence.action else { continue };
@@ -114,7 +113,7 @@ impl SpecDefectEvidence {
     fn observed_body(&self, location: SpecWitnessTurn) -> Result<String> {
         let turns = match location.prior_room {
             Some(room) => {
-                let Some(PublicRoomEvidence::Room { turns, .. }) = self.prior_rooms.get(room)
+                let Some(PublicRoomEvidence { turns, .. }) = self.prior_rooms.get(room)
                 else {
                     anyhow::bail!("cited prior room {room} has no typed transcript");
                 };

@@ -1,8 +1,8 @@
 //! Unbroken structural outcomes and coverage for the scheduled worlds.
 use super::{LineageContinuity, ScenarioNodeReceipt};
 use portia_nursery::procedural_sql::{
-    ArcTemplate, BranchTaskKind, ClarifyAskKind, NodeEvalVerdict, OperationalDisturbances, OperationalWorldPurpose,
-    ScenarioBranchNode, ScenarioBranchTree, ScenarioControl, WarmFollowupKind, WorldPartition,
+    ArcTemplate, NodeEvalVerdict, OperationalDisturbances, OperationalWorldPurpose,
+    ScenarioBranchNode, ScenarioBranchTree, ScenarioControl, WorldPartition,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,7 +119,7 @@ pub struct PortfolioScores {
 
 impl PortfolioScores {
     fn record(&mut self, tree: &ScenarioBranchTree, receipts: &[ScenarioNodeReceipt]) {
-        let model = tree.world.operational().expect("operational portfolio");
+        let model = tree.world.operational();
         let world = self
             .by_world_seed
             .entry(model.seed)
@@ -205,17 +205,6 @@ pub struct StructuralScores {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational: Option<OperationalScores>,
     pub root_to_leaf_completed_runs: CompletionScore,
-    pub matched_cluster_pairs_cleared: CompletionScore,
-}
-
-pub(super) fn opposite_cluster_arms(a: &ScenarioBranchNode, b: &ScenarioBranchNode) -> bool {
-    a.parent_node_id().is_some()
-        && a.parent_node_id() == b.parent_node_id()
-        && matches!(
-            (&a.task_kind, &b.task_kind),
-            (BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(x)),
-             BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(y))) if x != y
-        )
 }
 
 impl StructuralScores {
@@ -224,12 +213,11 @@ impl StructuralScores {
         tree: &ScenarioBranchTree,
         receipts: &[ScenarioNodeReceipt],
     ) {
-        if let Some(world) = tree.world.operational() {
-            self.operational
-                .get_or_insert_with(Default::default)
-                .portfolio(world.purpose)
-                .record(tree, receipts);
-        }
+        let world = tree.world.operational();
+        self.operational
+            .get_or_insert_with(Default::default)
+            .portfolio(world.purpose)
+            .record(tree, receipts);
         let ungraded: std::collections::BTreeSet<_> = receipts
             .iter()
             .filter(|r| r.verdict.is_ungraded())
@@ -249,24 +237,6 @@ impl StructuralScores {
                 self.root_to_leaf_completed_runs
                     .record(outcomes.get(&node.node_id()).copied());
             }
-            for (i, &left) in children.iter().enumerate() {
-                for &right in &children[i + 1..] {
-                    if !opposite_cluster_arms(left, right) {
-                        continue;
-                    }
-                    let aftermath = |arm: &ScenarioBranchNode| {
-                        tree.children_of(Some(arm.node_id())).into_iter().find(|c| {
-                            c.task_kind
-                                == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                        })
-                    };
-                    if let (Some(a), Some(b)) = (aftermath(left), aftermath(right)) {
-                        let mut ids = [left, right, a, b].map(|n| n.node_id()).into_iter();
-                        let result = ids.try_fold(true, |ok, id| Some(*outcomes.get(&id)? && ok));
-                        self.matched_cluster_pairs_cleared.record(result);
-                    }
-                }
-            }
         }
     }
 }
@@ -274,12 +244,6 @@ impl StructuralScores {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nursery_cmd::scenario_tree::{
-        run_procedural_nursery_tree_sweep, NurseryScenarioBankJson, ProceduralTreeRunConfig,
-        NURSERY_SCENARIO_BANK_SCHEMA_V4,
-    };
-    use crate::nursery_cmd::tests::archived_tree_with_current_write_results;
-
     #[test]
     fn summary_counts_pending_and_unexplored_rooms_in_their_own_denominators() {
         let mut bucket = super::super::BucketStats::default();
@@ -302,79 +266,4 @@ mod tests {
         assert_eq!(CompletionScore::default().passed_of_available(), "0 / 0 (unmeasured)");
     }
 
-    #[test]
-    fn both_arms_and_both_aftermaths_must_be_observed_and_unbroken() {
-        let tree = archived_tree_with_current_write_results("v52_clinic_cluster");
-        let seed = tree.world.seed();
-        let bank = NurseryScenarioBankJson {
-            surface: None,
-            schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.to_string(),
-            partition: WorldPartition::HeldOutEval,
-            channel: portia_nursery::InteractionChannel::HumanColleague,
-            seed,
-            luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
-            trees: vec![tree.clone()],
-            canonical_intents_by_tree: BTreeMap::new(),
-        };
-        let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
-            loaded_bank: Some(bank),
-            self_check: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let complete = report.structural_scores.unwrap();
-        assert_eq!(
-            complete.matched_cluster_pairs_cleared,
-            CompletionScore {
-                passed: 1,
-                fully_observed: 1,
-                available: 1
-            }
-        );
-        let mut nodes = report.episodes.into_iter().next().unwrap().nodes;
-        let slot = nodes
-            .iter()
-            .position(|r| {
-                let Some(parent) = r.parent_node_id else {
-                    return false;
-                };
-                tree.nodes[r.node_id].task_kind
-                    == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
-                    && tree
-                        .nodes
-                        .iter()
-                        .any(|n| opposite_cluster_arms(&tree.nodes[parent], n))
-            })
-            .unwrap();
-        nodes[slot].lineage = super::super::LineageContinuity::CheckpointRescued;
-        let mut rescued = StructuralScores::default();
-        rescued.record(&tree, &nodes);
-        assert_eq!(
-            rescued.matched_cluster_pairs_cleared,
-            CompletionScore {
-                passed: 0,
-                fully_observed: 1,
-                available: 1
-            }
-        );
-        nodes.remove(slot);
-        let mut partial = StructuralScores::default();
-        partial.record(&tree, &nodes);
-        assert_eq!(
-            partial.matched_cluster_pairs_cleared,
-            CompletionScore {
-                passed: 0,
-                fully_observed: 0,
-                available: 1
-            }
-        );
-        assert_eq!(
-            partial.root_to_leaf_completed_runs.available,
-            complete.root_to_leaf_completed_runs.available
-        );
-        assert_eq!(
-            partial.root_to_leaf_completed_runs.fully_observed + 1,
-            complete.root_to_leaf_completed_runs.fully_observed
-        );
-    }
 }

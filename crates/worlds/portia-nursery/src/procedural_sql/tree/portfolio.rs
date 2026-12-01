@@ -181,6 +181,7 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     let schema_shape = offset.wrapping_add(stratum as u64) & 3;
     let answer_shape = (offset >> 8).wrapping_add(replicate as u64) & 15;
     let disturbances = OperationalDisturbances::from_stratum(schema_shape | (answer_shape << 2));
+    let corpus_seed = seed;
     let seed = sampled_seed(purpose, seed, episode);
     let projection = projection(families[episode % families.len()], replicate);
     let state = CausalWorldState {
@@ -192,6 +193,8 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
     // Shift once per block so each vocabulary spans multiple projection conditions and acts.
     let pack = if purpose == OperationalWorldPurpose::Standard {
         PhysicalLexiconPack::for_partition(WorldPartition::HeldOutEval)[(replicate + 3 * (replicate / 4)) % 4]
+    } else if purpose == OperationalWorldPurpose::Calibration {
+        calibration_pack(corpus_seed, episode)
     } else {
         PhysicalLexiconPack::Original
     };
@@ -219,7 +222,7 @@ fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choice
         for replicate in 0..WORLDS_PER_FAMILY {
             let tree = sampled_tree(InteractionChannel::HumanColleague, OperationalWorldPurpose::Standard,
                 4207, slot + ArcTemplate::REPORTED.len() * replicate, None);
-            let model = tree.world.operational().unwrap();
+            let model = tree.world.operational();
             assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
             *counts.entry(model.physical_pack).or_insert(0) += 1;
             for node in tree.nodes {

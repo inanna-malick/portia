@@ -251,33 +251,24 @@ fn sub_baseline_early_game_vector_never_mutates_upward_and_bands_participate_in_
 }
 
 #[test]
-fn shrink_and_find_cliff_on_sql_schema_fixtures() {
-    use crate::{PkStorageKind, ProceduralWorldSpec, QuotingStyle, WorldPartition};
-    let schema = |stress, domain, seed| ProceduralWorldSpec::from_stress_vector(
-        WorldPartition::HeldOutEval, domain, stress, PkStorageKind::SingleIntegerPk,
-        QuotingStyle::CleanSnakeCase, true, seed,
-    );
-
-    let mut failing_sv = RogueliteStressVector::sweet_spot_baseline();
-    failing_sv.row_haystack_size = 45;
-    failing_sv.column_width_arity = 24;
-    failing_sv.schema_graph_topology = 9;
-    failing_sv.fk_chain_depth = 2;
-    let shrink_receipt = shrink_failure_antichain(StressCase { stress: failing_sv, modifiers: Default::default() }, FailureOrder::UpwardClosed, |case| {
-        let spec = schema(case.stress, 0, 0x51AA_2026);
-        spec.columns_per_table >= 14 && spec.table_count >= 5
-    });
-    assert_eq!(shrink_receipt[0].failing.stress.column_width_arity, 14);
-    assert_eq!(shrink_receipt[0].failing.stress.schema_graph_topology, 5);
-    assert_eq!(shrink_receipt[0].passing_lower_covers.len(), 2);
-
-    let cliff_receipt = find_exact_wipeout_cliff(
+fn row_cliff_uses_the_materialized_dispatch_population() {
+    use crate::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, ProceduralSqlWorld, WorldPartition};
+    let population = |rows: usize| {
+        let state = CausalWorldState {
+            projection: DbProjectionOp::Dispatch { frontier: DispatchFrontier::ShiftComplete, observed_miss: false },
+            operational_rows: u16::try_from(rows).unwrap().try_into().unwrap(),
+            disturbances: Default::default(),
+        };
+        ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 811, state).operational_physical_rows()
+    };
+    let limit = population(30);
+    let receipt = find_exact_wipeout_cliff(
         &RogueliteStressVector::sweet_spot_baseline(),
         RogueliteDimension::RowHaystackSize,
         CombatStrategyClass::FinesseSurgical,
-        |sv| schema(*sv, 1, 0xC1FF_2026).haystack_row_count <= 30,
+        |stress| population(stress.row_haystack_size) <= limit,
     );
-    assert!(cliff_receipt.is_exact_unit_cliff());
-    assert_eq!(cliff_receipt.max_passing_value, Some(30));
-    assert_eq!(cliff_receipt.min_failing_value, Some(31));
+    assert!(receipt.is_exact_unit_cliff());
+    assert!(population(receipt.max_passing_value.unwrap()) <= limit);
+    assert!(population(receipt.min_failing_value.unwrap()) > limit);
 }

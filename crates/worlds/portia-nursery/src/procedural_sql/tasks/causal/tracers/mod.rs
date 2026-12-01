@@ -53,7 +53,7 @@ pub(crate) fn node(
     session: &SessionEnvelope,
     entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
-    let t = Tracer::from_world(world.operational().expect("operational tracer node"));
+    let t = Tracer::from_world(world.operational());
     let turn = match t.projection {
         DbProjectionOp::Dispatch {
             frontier,

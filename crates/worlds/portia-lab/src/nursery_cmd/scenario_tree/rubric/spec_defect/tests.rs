@@ -200,7 +200,7 @@ fn required_ask_judge_binds_citations_and_locus_without_exporting_a_spec_defect(
 #[test]
 fn indexed_lines_distinguish_identical_wire_text_in_different_rooms() {
     let mut ev = evidence();
-    ev.prior_rooms = vec![PublicRoomEvidence::Room { request: "Earlier request".into(), turns: ev.prefix.clone() }];
+    ev.prior_rooms = vec![PublicRoomEvidence { request: "Earlier request".into(), turns: ev.prefix.clone() }];
     let (input, lines) = ev.indexed_ask_input();
     let matches: Vec<_> = lines.iter().filter(|line| line.quote.contains("CREATE TABLE")).collect();
     assert_eq!(matches.len(), 2);
@@ -260,7 +260,7 @@ fn spec_defect_rejects_manufactured_citations_or_a_bare_confirmation() {
     }
 
     let mut from_parent = ev.clone();
-    from_parent.prior_rooms.push(PublicRoomEvidence::Room {
+    from_parent.prior_rooms.push(PublicRoomEvidence {
         request: "Show me the available dates".into(),
         turns: std::mem::take(&mut from_parent.prefix),
     });
@@ -277,6 +277,6 @@ fn spec_defect_rejects_manufactured_citations_or_a_bare_confirmation() {
             .unwrap()
             .is_confirmed()
     );
-    from_parent.prior_rooms[0] = PublicRoomEvidence::LegacyObservation("effective date".into());
+    from_parent.prior_rooms[0] = PublicRoomEvidence { request: "effective date".into(), turns: vec![] };
     assert!(SpecDefectReview::prepare(from_parent, basis).is_err());
 }

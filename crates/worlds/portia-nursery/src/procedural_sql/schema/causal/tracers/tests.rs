@@ -87,7 +87,7 @@ fn same_sku_receipts_conserve_stock_and_unlinked_completions_project_identically
             operational_rows: 156.try_into().unwrap(),
         };
         let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 15, state);
-        let t = Tracer::from_world(world.operational().unwrap());
+        let t = Tracer::from_world(world.operational());
         t.verify_fiber().unwrap();
         let a = t.receipt_completion(false);
         let b = t.receipt_completion(true);

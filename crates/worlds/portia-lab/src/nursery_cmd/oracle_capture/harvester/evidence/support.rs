@@ -80,16 +80,14 @@ pub(in crate::nursery_cmd) fn rule_support(
     for unit in units.iter().filter(|unit| !unit.node_ids.is_empty()) {
         let world = world_fold(&unit.tree)?;
         worlds.insert(world);
-        if unit.tree.world.operational().is_some() {
-            // Keep the denominator visible even when no eligible decision survived
-            // supervision, or when the selected rooms have no discretionary holds.
-            by_rule.entry(EpistemicRuleTag::R7dAbstainPolicyHold).or_default();
-            if unit.node_ids.iter().any(|&id| matches!(
-                &unit.tree.nodes[id].oracle,
-                NodeOracleSpec::PolicyHold { .. }
-            )) {
-                policy_worlds.insert(world);
-            }
+        // Keep the denominator visible even when no eligible decision survived
+        // supervision, or when the selected rooms have no discretionary holds.
+        by_rule.entry(EpistemicRuleTag::R7dAbstainPolicyHold).or_default();
+        if unit.node_ids.iter().any(|&id| matches!(
+            &unit.tree.nodes[id].oracle,
+            NodeOracleSpec::PolicyHold { .. }
+        )) {
+            policy_worlds.insert(world);
         }
     }
     let eligible_for = |rule| if rule == EpistemicRuleTag::R7dAbstainPolicyHold { &policy_worlds } else { &worlds };
