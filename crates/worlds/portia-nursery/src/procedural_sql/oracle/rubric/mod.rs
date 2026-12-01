@@ -618,6 +618,14 @@ mod tests {
         try_operational_tree(world, crate::InteractionChannel::HumanColleague, 0).unwrap()
     }
 
+    fn read_column_wire(column: &str, cells: impl IntoIterator<Item = serde_json::Value>) -> String {
+        let rows: Vec<_> = cells.into_iter().map(|cell| vec![cell]).collect();
+        let body = portia_sql::session::format_psql_read_body(
+            &[column.to_owned()], &rows, rows.len(), false, false, None, None,
+        );
+        portia_runtime::ObservationWireChunk::from_tool_response_text(Mode::Read, &body).into_string()
+    }
+
     #[test]
     fn cited_observation_keeps_zero_signed_one_boolean_and_null_distinct() {
         let tree = physical_tree(DbProjectionOp::Cohort { unfinished_jobs: true });
@@ -626,10 +634,10 @@ mod tests {
         let db = world.open_in_memory().unwrap();
         let [table, _, _, seconds] =
             crate::procedural_sql::schema::causal::domains::jobs::names(world.operational()).release;
-        let rows = serde_json::json!({"status":"OK", "rows":[{"n":0},{"n":1},{"n":-1},{"n":true},{"n":false},{"n":null}]});
+        let cells = [0.into(), 1.into(), (-1).into(), true.into(), false.into(), serde_json::Value::Null];
         let turns = [EvidenceTurn {
             action: ObservedTurnStep::Read { sql: format!("SELECT {} FROM {}", qi(seconds), qi(table)) },
-            observation: Some(portia_runtime::ObservationWireChunk::from_tool_response_json(Mode::Read, &rows.to_string()).into_string()),
+            observation: Some(read_column_wire(seconds, cells)),
         }];
         for (citation, value) in [
             ("observed 0", SqlScalar::Int(0)), ("observed 1", SqlScalar::Int(1)),
@@ -652,15 +660,8 @@ mod tests {
         let db = world.open_in_memory().unwrap();
         let [table, _, column, _] =
             crate::procedural_sql::schema::causal::domains::jobs::names(world.operational()).release;
-        let read_sql = format!("SELECT {} FROM {} LIMIT 1;", qi(column), qi(table));
-        let wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
-            Mode::Read,
-            &format!(
-                "{{\"status\":\"OK\",\"rows\":[{{\"{}\":\"or\"}},{{\"{}\":\"open\"}}]}}",
-                column, column
-            ),
-        )
-        .into_string();
+        let read_sql = format!("SELECT {} FROM {};", qi(column), qi(table));
+        let wire = read_column_wire(column, ["or".into(), "open".into()]);
         let turns = vec![EvidenceTurn {
             action: ObservedTurnStep::Read { sql: read_sql },
             observation: Some(wire),
