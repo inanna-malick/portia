@@ -18,27 +18,22 @@ from ..wire import identifier, members, sha256
 from ..worker import _atomic_write, _load_local_model, _load_model, _verify_checkpoint_identity
 from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
+from .mount import InstalledNative, Overlay, Substrate, checked_exported_stage_mount, checked_stage_mount, read_mount
 
 
 def _read_request(path):
     raw = path.read_bytes()
     req = Field(parse_json(raw, path))
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
-                  "installed_substrate_sha256", "stage_index", "pass", "mounted_groups", "executable_sha256",
-                  "manifest", "histories", "inputs", "checkpoint"}, {"installed_native_checkpoint", "bank_routing_plan", "deflation_bases", "logit_contrasts"})
-    req.get("schema_version").one_of({"portia-stage-forward-v1"})
+                  "installed_substrate_sha256", "stage_index", "pass", "mount", "placement",
+                  "histories", "inputs", "checkpoint"}, {"deflation_bases", "logit_contrasts"})
+    req.get("schema_version").one_of({"portia-stage-forward-v2"})
     for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
         sha256(req.get(name))
     req.get("stage_index").uint()
     req.get("pass").one_of({"predecessors", "deployed"})
-    groups = [i.uint() for i in req.get("mounted_groups").items()]
-    manifest = req.get("manifest").value
-    digest = req.get("executable_sha256")
-    if bool(groups) != (manifest is not None) or bool(groups) != (digest.value is not None) or sorted(set(groups)) != groups:
-        raise ValueError("stage groups and executable projection disagree")
-    if groups:
-        req.get("manifest").obj()
-        sha256(digest)
+    mount = read_mount(req.get("mount"))
+    resolve_bank = _projected_resolver(mount.manifest if isinstance(mount, Overlay) else None, req.get("placement"))
     checkpoint = req.get("checkpoint")
     members(checkpoint, {"compatibility", "revision"})
     identifier(checkpoint.get("revision"))
@@ -47,12 +42,6 @@ def _read_request(path):
     if sha256(compat.get("checkpoint_config_sha256")) != req.get("checkpoint_config_sha256").value:
         raise ValueError("stage and fit checkpoint identities differ")
     compat.get("compute_dtype").one_of({"bfloat16", "float32", "float16"})
-    native = req.get("installed_native_checkpoint", None)
-    if native.value is not None:
-        members(native, {"path", "installed_substrate_sha256", "executable_sha256"})
-        sha256(native.get("installed_substrate_sha256"))
-        if sha256(native.get("executable_sha256")) != digest.value or not Path(identifier(native.get("path"))).is_absolute():
-            raise ValueError("invalid physical native stage installation")
     for h in req.get("histories").items():
         members(h, {"world_id", "pack", "fold", "role", "spans"}, {"intervention"})
         identifier(h.get("world_id"))
@@ -101,19 +90,22 @@ def _read_request(path):
             tokens.update(ids)
     if not names:
         req.fail("no stage outputs")
-    return hashlib.sha256(raw).hexdigest(), req.obj()
+    return hashlib.sha256(raw).hexdigest(), req.obj(), mount, resolve_bank
 
 
-def _projected_resolver(manifest, plan):
+def _projected_resolver(manifest, placement: Field):
     # An empty layer map is valid padding in a projection and mounts no hardware.
     bank_layers = (manifest or {}).get("banks", {})
     available = {bank for bank, layers in bank_layers.items() if any(layers.values())}
-    if plan is None:
+    kind = placement.get("kind").one_of({"permanent_static", "routed"})
+    if kind == "permanent_static":
+        members(placement, {"kind"})
         if available:
-            raise ValueError("a phase-switched stage needs its declared bank routing plan")
+            placement.fail("permanent static placement cannot contain switched bank rows")
         return lambda requested: resolve_fallback_bank_key(requested, {})
 
-    route = Field(plan)
+    members(placement, {"kind", "bank_routing_plan"})
+    route = placement.get("bank_routing_plan")
     members(route, {"protocol", "steered_banks", "declared_base_passthrough_banks"})
     route.get("protocol").one_of({"qwen_pre_think_with_plan", "qwen_post_think_direct"})
     def banks(key):
@@ -146,56 +138,74 @@ def _fingerprint(checkpoint, manifest, native_path):
         return json.loads(call.stdout)
 
 
-def _check_installation(receipt, request, checkpoint):
-    native = request.get("installed_native_checkpoint")
-    expected_source = request["installed_substrate_sha256"]
-    if (receipt.get("installed_substrate_sha256") != (native["installed_substrate_sha256"] if native else expected_source)
-        or receipt.get("source_substrate_sha256", receipt.get("installed_substrate_sha256")) != expected_source
-        or receipt.get("source_config_sha256", receipt.get("checkpoint_config_sha256")) != hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest()
-        or receipt.get("executable_sha256") != request["executable_sha256"]):
-        raise ValueError("actual checkpoint or mounted stage executable differs from the Rust allocation")
+def _observed_mount(receipt, mount: Substrate | Overlay, source_sha: str, source: Path):
+    """Match the independent fingerprint against this arm before returning its observed identity."""
+    fingerprint = Field(receipt)
+    members(fingerprint, {"source_substrate_sha256", "source_config_sha256", "installed_substrate_sha256",
+                          "checkpoint_config_sha256", "executable_sha256"})
+    observed = sha256(fingerprint.get("installed_substrate_sha256"))
+    source_config_sha = hashlib.sha256((source / "config.json").read_bytes()).hexdigest()
+    if (sha256(fingerprint.get("source_substrate_sha256")) != source_sha
+            or sha256(fingerprint.get("source_config_sha256")) != source_config_sha):
+        raise ValueError("actual source checkpoint differs from the Rust allocation")
+    realization = mount.realization if isinstance(mount, Overlay) else None
+    if isinstance(realization, InstalledNative):
+        expected_sha = realization.installed_substrate_sha256
+        installed_config_sha = hashlib.sha256((realization.path / "config.json").read_bytes()).hexdigest()
+    else:
+        expected_sha = source_sha
+        installed_config_sha = source_config_sha
+    if observed != expected_sha or sha256(fingerprint.get("checkpoint_config_sha256")) != installed_config_sha:
+        raise ValueError("actual installed checkpoint differs from the Rust allocation")
+    executable = fingerprint.get("executable_sha256")
+    if isinstance(mount, Substrate):
+        if executable.value is not None:
+            raise ValueError("substrate observation unexpectedly reports a mounted executable")
+        return {"kind": "substrate", "installed_substrate_sha256": observed}
+    measured_sha = sha256(executable)
+    if measured_sha != mount.executable_sha256:
+        raise ValueError("mounted stage executable differs from the Rust allocation")
+    return {"kind": "overlay", "groups": list(mount.groups), "executable_sha256": measured_sha,
+            "installed_substrate_sha256": observed}
 
 
 def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
-    from .mount import checked_exported_stage_mount, checked_stage_mount
-
     request_path, response_path = Path(request_path).resolve(), Path(response_path).resolve()
     if checkpoint_path is None:
         raise ValueError("stage measurement requires a local checkpoint")
     checkpoint_path = Path(checkpoint_path).resolve(strict=True)
-    digest, request = _read_request(request_path)
-    native = request.get("installed_native_checkpoint")
-    native_path = Path(native["path"]).resolve(strict=True) if native else None
+    digest, request, mount, resolve = _read_request(request_path)
+    manifest = mount.manifest if isinstance(mount, Overlay) else None
+    realization = mount.realization if isinstance(mount, Overlay) else None
+    native_path = realization.path.resolve(strict=True) if isinstance(realization, InstalledNative) else None
     basis_paths = {Path(path).resolve(strict=True) for path in request.get("deflation_bases", {}).values()}
     if response_path in {request_path, *basis_paths} or any(response_path.is_relative_to(p) for p in (checkpoint_path, native_path) if p):
         raise ValueError("measurement output would overwrite a request operand or checkpoint")
-    manifest = request["manifest"]
-    _check_installation(_fingerprint(checkpoint_path, manifest, native_path), request, checkpoint_path)
+    expected_source = request["installed_substrate_sha256"]
+    _observed_mount(_fingerprint(checkpoint_path, manifest, native_path), mount, expected_source, checkpoint_path)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     if native_path:
         _verify_checkpoint_identity(checkpoint_path, request["checkpoint"])
         model = _load_local_model(native_path, request["checkpoint"]["compatibility"]["compute_dtype"], device)
-        mount = checked_exported_stage_mount
+        apply_mount = checked_exported_stage_mount
     else:
         model = _load_model(checkpoint_path, request["checkpoint"], device)
-        mount = checked_stage_mount
-    with torch.inference_mode(), mount(model, manifest) as (activate, readback):
-        resolve = _projected_resolver(manifest, request.get("bank_routing_plan"))
+        apply_mount = checked_stage_mount
+    with torch.inference_mode(), apply_mount(model, manifest) as (activate, readback):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
         histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"],
                                            request["histories"], bases=bases,
                                            family=request["checkpoint"]["compatibility"]["canonical_model_family"],
                                            logit_contrasts=request.get("logit_contrasts", []))
         installed = _fingerprint(checkpoint_path, readback, native_path)
-        _check_installation(installed, request, checkpoint_path)
+        observed_mount = _observed_mount(installed, mount, expected_source, checkpoint_path)
     encoded = save(rows)
     sidecar_sha = hashlib.sha256(encoded).hexdigest()
     sidecar = response_path.with_name(f"{sidecar_sha}.stage.safetensors")
     if sidecar in {request_path, response_path, *basis_paths}:
         raise ValueError("receiver sidecar aliases the request or response")
-    result = dict(schema_version="portia-stage-forward-result-v1", request_sha256=digest,
-                  installed_substrate_sha256=installed["installed_substrate_sha256"],
-                  executable_sha256=installed["executable_sha256"], histories=histories,
+    result = dict(schema_version="portia-stage-forward-result-v2", request_sha256=digest,
+                  mount=observed_mount, histories=histories,
                   sidecar={"path": sidecar.name, "sha256": sidecar_sha})
     _atomic_write(sidecar, encoded)
     _atomic_write(response_path, json.dumps(result, allow_nan=False).encode())
