@@ -327,9 +327,16 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                 tok_rg,    # Post-Beat-3 re-sample sib 1 -> pivots edit -> rg!
             ])
 
+            # These lanes exercise a completed orientation and a post-plan opcode
+            # pivot. Choose distinct printable pieces under the real thinking mask
+            # so the five-token budget cannot end halfway through a UTF-8 character.
+            letters = [engine.plain_codec.encode_plain(c)[0] for c in "abcdefgh"]
+
             def _sib_branch_sample(logits_1d: torch.Tensor, **kwargs: object) -> int:
                 if torch.isfinite(logits_1d[tok_edit]) and torch.isfinite(logits_1d[tok_rg]) and not torch.isfinite(logits_1d[40]):
                     return next(branch_decisions)
+                if torch.isfinite(logits_1d[letters]).all():
+                    return letters[orig_sample(logits_1d[letters], **kwargs)]
                 return orig_sample(logits_1d, **kwargs)
 
             with mock.patch.object(engine, "_sample_from_logits", side_effect=_sib_branch_sample):
