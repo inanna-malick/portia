@@ -3,6 +3,7 @@
 //! assembler emitted for that scope. Lexer definitions stay byte-exact.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+mod subexpressions;
 
 #[derive(Clone, Copy)]
 struct ScopeRule<'a> {
@@ -16,9 +17,9 @@ fn scope_parts(name: &str) -> Option<(&str, bool, &str)> {
         base.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     });
-    // The analytic and derived heads are simultaneously active before FROM.
-    // Retaining their concrete rules limits the items predicted on each token.
-    if !numbered && base != "jn" {
+    // The analytic head is active before FROM. Keep it concrete to bound
+    // the items predicted for an unqualified projection.
+    if !numbered && !matches!(base, "jn" | "physical" | "output") {
         return None;
     }
     let scalar = suffix.strip_prefix("sc_");
@@ -93,7 +94,24 @@ fn condition(scopes: &[usize]) -> String {
     }
 }
 
-type Alternatives<'a> = BTreeMap<&'a str, BTreeMap<(String, bool), Vec<usize>>>;
+type Alternatives<'a> = BTreeMap<&'a str, BTreeMap<String, Vec<usize>>>;
+
+fn choice_arms(body: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0;
+    body.split(move |c| match c {
+        '(' | '[' | '{' => {
+            depth += 1;
+            false
+        }
+        ')' | ']' | '}' => {
+            depth -= 1;
+            false
+        }
+        '|' => depth == 0,
+        _ => false,
+    })
+    .map(str::trim)
+}
 
 struct ScopeGrammar<'a> {
     rules: HashMap<&'a str, ScopeRule<'a>>,
@@ -105,20 +123,17 @@ struct ScopeGrammar<'a> {
 }
 
 impl<'a> ScopeGrammar<'a> {
-    fn rewrite(&mut self, body: &'a str, local: Option<ScopeRule<'a>>) -> (String, bool) {
+    fn rewrite(&mut self, body: &'a str, local: Option<ScopeRule<'a>>) -> String {
         let mut out = String::with_capacity(body.len());
-        let mut inherits = false;
         atoms(body.trim(), |word, is_atom| {
             if !is_atom {
                 out.push_str(word);
             } else if let Some(other) = self.rules.get(word) {
                 match local {
                     Some(here) if here.scope == other.scope => {
-                        inherits = true;
                         let _ = write!(out, "scope_rule_{}::_", other.suffix);
                     }
                     Some(here) if here.scope / 2 == other.scope / 2 => {
-                        inherits = true;
                         let scalar = other.scope % 2 == 1;
                         self.switches.insert((other.suffix, scalar));
                         let _ = write!(
@@ -143,79 +158,8 @@ impl<'a> ScopeGrammar<'a> {
                 out.push_str(word);
             }
         });
-        (out, inherits)
+        out
     }
-}
-
-/// Each arm consumes exactly one lexeme and has the same continuation.
-fn lexical_choice<'a>(
-    rhs: &str,
-    terms: &HashMap<&'a str, &'a str>,
-    choices: &mut BTreeMap<Vec<&'a str>, usize>,
-) -> Option<usize> {
-    if !rhs.contains('|') {
-        return None;
-    }
-    let values: Vec<_> = rhs
-        .split('|')
-        .map(|arm| terms.get(arm.trim()).copied())
-        .collect::<Option<_>>()?;
-    let next = choices.len();
-    Some(*choices.entry(values).or_insert(next))
-}
-
-fn share_lexical_choices(grammar: &str) -> String {
-    let mut terms: HashMap<_, _> = grammar
-        .lines()
-        .filter_map(declaration)
-        .filter(|(name, _)| name.starts_with("scope_token_"))
-        .map(|(name, rhs)| (name, rhs.trim()))
-        .collect();
-    // The SQL assembler also gives individual lexemes meaningful rule names.
-    for (name, rhs) in grammar.lines().filter_map(declaration) {
-        if let Some(&value) = terms.get(rhs.trim()) {
-            terms.insert(name, value);
-        }
-    }
-    let mut choices = BTreeMap::new();
-    let mut out = String::with_capacity(grammar.len());
-    for line in grammar.lines() {
-        // At this stage parser bodies contain rule names and operators. All
-        // string and regex literals are in the immutable lexical declarations.
-        if !line.as_bytes().first().is_some_and(u8::is_ascii_lowercase) || !line.contains('|') {
-            let _ = writeln!(out, "{line}");
-            continue;
-        }
-        if let Some((name, rhs)) = declaration(line) {
-            if let Some(id) = lexical_choice(rhs, &terms, &mut choices) {
-                let _ = writeln!(out, "{name}: scope_choice_{id}");
-                continue;
-            }
-        }
-        let mut open = None;
-        let mut cursor = 0;
-        for (i, byte) in line.bytes().enumerate() {
-            if byte == b'(' {
-                open = Some(i);
-            } else if byte == b')' {
-                if let Some(start) = open.take() {
-                    if let Some(id) = lexical_choice(&line[start + 1..i], &terms, &mut choices) {
-                        let _ = write!(out, "{}scope_choice_{id}", &line[cursor..start]);
-                        cursor = i + 1;
-                    }
-                }
-            }
-        }
-        let _ = writeln!(out, "{}", &line[cursor..]);
-    }
-    for (values, id) in choices {
-        let _ = writeln!(
-            out,
-            "scope_choice_{id}: SCOPE_CHOICE_{id}\nSCOPE_CHOICE_{id}: {}",
-            values.join(" | ")
-        );
-    }
-    out
 }
 
 /// Generated grammar items occupy one line plus zero or more leading-|
@@ -259,37 +203,39 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
             continue;
         }
         let local = compiled.rules.get(name).copied();
-        let (mut body, mut inherits) = compiled.rewrite(rhs, local);
+        let mut body = compiled.rewrite(rhs, local);
         while let Some(next) = lines.next_if(|line| line.trim_start().starts_with('|')) {
-            let (rewritten, inherited) = compiled.rewrite(next, local);
             body.push(' ');
-            body.push_str(&rewritten);
-            inherits |= inherited;
+            body.push_str(&compiled.rewrite(next, local));
         }
         if let Some(local) = local {
-            compiled
-                .alternatives
-                .entry(local.suffix)
-                .or_default()
-                .entry((body, inherits))
-                .or_default()
-                .push(local.scope);
+            let alternatives = compiled.alternatives.entry(local.suffix).or_default();
+            for arm in choice_arms(&body) {
+                alternatives
+                    .entry(arm.into())
+                    .or_default()
+                    .push(local.scope);
+            }
         } else {
             let declaration = if parameterized.is_some() { "::_" } else { "" };
             let _ = writeln!(compiled.output, "{name}{declaration}: {body}");
         }
     }
     for (suffix, bodies) in compiled.alternatives {
+        let mut branches = BTreeMap::<Vec<usize>, Vec<String>>::new();
+        for (body, mut scopes) in bodies {
+            scopes.sort_unstable();
+            scopes.dedup();
+            branches.entry(scopes).or_default().push(body);
+        }
         let _ = write!(compiled.output, "scope_rule_{suffix}::_: ");
-        let guarded = bodies.len() > 1;
-        for (idx, ((body, inherits), mut scopes)) in bodies.into_iter().enumerate() {
-            if idx > 0 {
+        let guarded = branches.len() > 1;
+        for (i, (scopes, arms)) in branches.into_iter().enumerate() {
+            if i > 0 {
                 compiled.output.push_str(" | ");
             }
-            // A constant body also needs a guard so llguidance retains the
-            // parameter on rules that do not forward it to a nested call.
-            if guarded || !inherits {
-                scopes.sort_unstable();
+            let body = arms.join(" | ");
+            if guarded || !body.contains("::_") {
                 let _ = write!(compiled.output, "( {body} ) %if {}", condition(&scopes));
             } else {
                 compiled.output.push_str(&body);
@@ -314,7 +260,8 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
     for (word, id) in lexemes {
         let _ = writeln!(compiled.output, "scope_token_{id}: {word}");
     }
-    share_lexical_choices(&compiled.output)
+    let lexical = subexpressions::share_lexical_choices(&compiled.output);
+    subexpressions::share_repeated_groups(lexical)
 }
 
 #[cfg(test)]

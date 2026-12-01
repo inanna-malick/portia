@@ -10,7 +10,7 @@ from statistics import median
 from time import perf_counter_ns, thread_time_ns
 
 from checkpoint import Checkpoint
-from worker_common.grammar import GrammarCache
+from worker_common.grammar import GrammarCache, MATCHER_PARSER_LIMITS
 
 
 def measure(operation, *args):
@@ -88,7 +88,8 @@ def main():
     receipt = dict(passed=passed, corpus=str(args.grammars.resolve()), llguidance_version=version("llguidance"),
                    cpus=sorted(os.sched_getaffinity(0)), repeats=args.repeats,
                    cold_acquire_ceiling_ms=args.cold_ms, warm_acquire_exclusive_ceiling_ms=args.warm_ms,
-                   construction="GrammarCache._compile_matcher, then clone by LLMatcher.deep_copy",
+                   construction={"class": "LLMatcher", "log_level": 0, "limits": MATCHER_PARSER_LIMITS,
+                                 "clone": "LLMatcher.deep_copy", "cache_entries": 1},
                    checkpoints=rows)
     args.out.write_text(json.dumps(receipt, indent=2) + "\n")
     return 0 if passed else 1
