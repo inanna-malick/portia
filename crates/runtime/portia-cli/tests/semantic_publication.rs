@@ -64,7 +64,10 @@ fn digest(bytes: &[u8]) -> String {
 fn python_and_rust_bind_the_same_installed_recurrent_host() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let cfg = json!({"intermediate_size":32, "portia_recurrent_host":{"pin_executable_sha256":"a".repeat(64),"slots":[{
+    let cfg = json!({"intermediate_size":32, "portia_recurrent_host":{"pin_executable_sha256":"a".repeat(64),
+        "native_source": {"kind":"published", "source_substrate_sha256":"1".repeat(64),
+            "source_manifest_sha256":"2".repeat(64), "compilation_sha256":"3".repeat(64),
+            "slot_stages_sha256":"4".repeat(64)}, "slots":[{
         "slot": ClipboardSlotId::new_local(),"layer":1,"key_head":1,"value_head":1,"address":0,
         "phase_roles":{CartridgeBank::ThinkingStance.wire_key():"write_read"}
     }]}});
