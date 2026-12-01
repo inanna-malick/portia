@@ -172,18 +172,6 @@ pub fn sql_circuit_plan_from_capture_json(
     let aux_layer = recorded_plan.as_ref().and_then(|plan| plan.aux_layer);
     let d_model = checkpoint.config.d_model;
     let geometry_width = spec.compiler_weight_geometry.as_ref().map(|g| g.norm_weight.len()).filter(|&w| w != 0);
-    for layer in std::iter::once(target_layer).chain(aux_layer) {
-        let observed = sidecar.as_ref().and_then(|file| file.shapes.get(&format!("activations.{layer}")).copied())
-            .or_else(|| spec.activations.get(&portia_core::LayerIndex::new(layer))
-                .and_then(|rows| rows.first().map(|first| [rows.len(), first.len()])));
-        if selection == CaptureRecipeSelection::Refresh {
-            ensure!(matches!(observed, Some([n, w]) if n > 0 && w == d_model),
-                "fresh SQL recipe requires measured activation rows at layer {layer} with width {d_model}");
-        } else {
-            let width = observed.map(|[_, w]| w).or(geometry_width).context("capture lacks its measured residual width")?;
-            ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
-        }
-    }
     if let Some(width) = geometry_width {
         ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
     }
@@ -213,6 +201,18 @@ pub fn sql_circuit_plan_from_capture_json(
         style,
     )
     .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
+    for layer in std::iter::once(plan.target_layer).chain(plan.aux_layer) {
+        let observed = sidecar.as_ref().and_then(|file| file.shapes.get(&format!("activations.{layer}")).copied())
+            .or_else(|| spec.activations.get(&portia_core::LayerIndex::new(layer))
+                .and_then(|rows| rows.first().map(|first| [rows.len(), first.len()])));
+        if selection == CaptureRecipeSelection::Refresh {
+            ensure!(matches!(observed, Some([n, w]) if n > 0 && w == d_model),
+                "fresh SQL recipe requires measured activation rows at layer {layer} with width {d_model}");
+        } else if layer == plan.target_layer {
+            let width = observed.map(|[_, w]| w).or(geometry_width).context("capture lacks its measured residual width")?;
+            ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
+        }
+    }
     if let Some(file) = sidecar { plan.bind_capture_sidecar(file.receipt)?; }
     Ok((plan, tokenizer_path))
 }

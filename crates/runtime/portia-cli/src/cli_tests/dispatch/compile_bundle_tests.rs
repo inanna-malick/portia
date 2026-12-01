@@ -357,6 +357,11 @@ fn capture_export_preserves_the_recorded_router_selection() {
     let layer = recorded["domain_spec"]["target_layer"].as_u64().unwrap();
     let mut measured = serde_json::json!({"lowered_circuit_plan":recorded, "model_family":"Qwen/Qwen3.5-2B-Base"});
     measured["activations"][layer.to_string()] = serde_json::json!([vec![0.0; 2048]]);
+    if let Some(aux) = recorded["domain_spec"]["aux_layer"].as_u64() {
+        fs::write(&capture, measured.to_string()).unwrap();
+        assert!(run_compile(&out, &flags).is_err(), "every requested auxiliary site needs measured rows");
+        measured["activations"][aux.to_string()] = serde_json::json!([vec![0.0; 2048]]);
+    }
     fs::write(&capture, measured.to_string()).unwrap();
     run_compile(&out, &flags).unwrap();
     let fresh: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
