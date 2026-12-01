@@ -24,12 +24,18 @@ impl WorldPartition {
         }
     }
 
+    /// The originating procedural draw is shared by its physical observation and schema variants.
+    #[must_use]
+    pub fn operational_world_digest(self, seed: u64) -> sha2::digest::Output<sha2::Sha256> {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&(self, seed)).expect("partition and u64 always serialize");
+        Sha256::digest(key)
+    }
+
     /// Stable capture ABI. Matched arms retain the split of their seed across regeneration and bank reload.
     #[must_use]
     pub fn operational_world_fold(self, seed: u64) -> u32 {
-        use sha2::{Digest, Sha256};
-        let key = serde_json::to_vec(&(self, seed)).expect("partition and u64 always serialize");
-        let bytes = Sha256::digest(key);
+        let bytes = self.operational_world_digest(seed);
         u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | (1 << 31)
     }
 

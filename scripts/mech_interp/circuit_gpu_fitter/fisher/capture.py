@@ -458,6 +458,7 @@ def _read_capture_bundle(capture_json_path, *, keep_tensors):
     cpath = _pkg.Path(capture_json_path)
     raw_capture = cpath.read_bytes()
     meta = Field(parse_json(raw_capture, cpath), f"{cpath}: $").obj()
+    verify_calibration_worlds(meta)
     meta["_opened_capture_bytes_sha256"] = _pkg.hashlib.sha256(raw_capture).hexdigest()
     del raw_capture
     st_rel = meta.get("activations_safetensors")

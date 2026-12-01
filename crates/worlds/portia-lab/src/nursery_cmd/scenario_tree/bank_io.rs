@@ -101,22 +101,32 @@ fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode
     use portia_nursery::procedural_sql::{
         AbstainTrapKind, CalibrationExercise, NodeOracleSpec, OperationalWorldPurpose,
     };
-    let read_only_exercise = node.scenario.calibration_exercise
-        == Some(CalibrationExercise::ReadOnly);
-    if read_only_exercise {
-        ensure!(
-            tree.world.partition() == WorldPartition::CalibrationTrain
-                && tree.world.operational().purpose == OperationalWorldPurpose::Calibration
-                && node.is_read_only()
-                && matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }),
-            "invalid read-only calibration exercise in tree {} node {}", tree.tree_id, node.node_id()
-        );
+    use portia_sql_types::SessionAccessMode;
+    let access = match node.scenario.calibration_exercise {
+        Some(CalibrationExercise::ReadOnly) => Some(SessionAccessMode::ReadOnly),
+        Some(CalibrationExercise::AccessRename { access }) => {
+            ensure!(node.parent_node_id().is_some() && node.scenario.observation_fork.is_some_and(|fork|
+                fork.family == portia_nursery::procedural_sql::ObservationForkFamily::SessionAccess),
+                "permission fork requires a nominated warm task");
+            Some(access)
+        }
+        _ => None,
+    };
+    if let Some(access) = access {
+        let role_matches = match access {
+            SessionAccessMode::ReadOnly => matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, .. }),
+            SessionAccessMode::ReadWrite => matches!(node.oracle, NodeOracleSpec::CommitWrite { .. }),
+        };
+        ensure!(tree.world.partition() == WorldPartition::CalibrationTrain
+            && tree.world.operational().purpose == OperationalWorldPurpose::Calibration
+            && node.session.access_mode == access && role_matches,
+            "invalid access calibration exercise in tree {} node {}", tree.tree_id, node.node_id());
     }
     if let Some(parent_id) = node.parent_node_id() {
         let parent = tree.nodes.get(parent_id).context("missing session parent")?;
         let mut expected = parent.session.clone();
-        if read_only_exercise {
-            expected.access_mode = portia_nursery::procedural_sql::SessionAccessMode::ReadOnly;
+        if let Some(access) = access {
+            expected.access_mode = access;
         }
         ensure!(node.session == expected, "inconsistent saved session in tree {} node {}", tree.tree_id, node.node_id());
     }

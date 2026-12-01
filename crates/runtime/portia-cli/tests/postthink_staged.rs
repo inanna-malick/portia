@@ -26,15 +26,19 @@ fn json_file(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn command(mut cmd: Command) -> Result<Vec<u8>> {
-    let result = cmd
+fn run_cpu(cmd: &mut Command) -> Result<std::process::Output> {
+    Ok(cmd
         .env("CUDA_VISIBLE_DEVICES", "")
         .env("HF_HUB_OFFLINE", "1")
         .env("PORTIA_DEVICE", "cpu")
         .env("PORTIA_DTYPE", "bf16")
         .env("OMP_NUM_THREADS", "1")
         .env("MKL_NUM_THREADS", "1")
-        .output()?;
+        .output()?)
+}
+
+fn command(mut cmd: Command) -> Result<Vec<u8>> {
+    let result = run_cpu(&mut cmd)?;
     ensure!(
         result.status.success(),
         "{cmd:?}\n{}",
@@ -280,6 +284,178 @@ fn verify_router_transport(
     Ok(())
 }
 
+fn rapid(cli: &Path, input: &Path, checkpoint: &Path, output: &Path) -> Command {
+    let mut cmd = Command::new(cli);
+    cmd.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+        .args([
+            "compile",
+            "--compilation-mode",
+            "wind-tunnel-rapid",
+            "--fit-device",
+            "cpu",
+            "--input-json",
+        ])
+        .arg(input)
+        .arg("--installed-checkpoint")
+        .arg(checkpoint)
+        .arg("--out-json")
+        .arg(output);
+    cmd
+}
+
+/// Submit precisely the observed thought prefix without a registered router cursor.
+fn verify_missing_router_bank(
+    cli: &Path,
+    input: &Path,
+    checkpoint: &Path,
+    dir: &Path,
+) -> Result<()> {
+    let mut doc = json_file(input)?;
+    let mut evidence: FitEvidence = serde_json::from_value(doc["fit_evidence"].take())?;
+    let thought = "R1_thinking_history";
+    evidence.stages.retain(|k, _| k == thought);
+    let histories = &evidence.physical_histories;
+    let only_thought = histories.rows[thought]
+        .iter()
+        .map(|row| row.map(|i| histories.tapes[i].clone()))
+        .collect();
+    evidence.physical_histories =
+        PhysicalFitHistories::from_stages([(thought.into(), only_thought)].into());
+    doc["fit_evidence"] = serde_json::to_value(evidence)?;
+    let sparse = dir.join("r1-thought-only.json");
+    fs::write(&sparse, serde_json::to_vec(&doc)?)?;
+    let output = dir.join("r1-thought-only-candidate.json");
+    command(rapid(cli, &sparse, checkpoint, &output))?;
+    let cartridge = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(&output)?)?;
+    let proof = cartridge
+        .compilation
+        .as_ref()
+        .and_then(|r| r.interference.as_ref())
+        .context("missing sparse receiver proof")?;
+    let bank = cartridge
+        .bank_release
+        .as_ref()
+        .context("missing sparse bank release")?;
+    let projection = bank
+        .rapid_projection
+        .as_ref()
+        .context("missing original signed routing")?;
+    ensure!(
+        proof.allocated_groups == 2 && proof.omitted_groups.len() == 1 && proof.stages.len() == 1
+    );
+    ensure!(
+        projection.declared.steered_banks
+            == [CartridgeBank::ThinkingStance, CartridgeBank::OrientTrunk].into()
+    );
+    ensure!(
+        bank.resolve(CartridgeBank::OrientTrunk)? == CartridgeBank::Base
+            && bank.resolve(CartridgeBank::ThinkingStance)? == CartridgeBank::ThinkingStance
+    );
+    let omitted = &projection.omitted_banks[&CartridgeBank::OrientTrunk];
+    ensure!(
+        omitted.keys().copied().collect::<BTreeSet<_>>() == proof.omitted_groups
+            && omitted
+                .values()
+                .all(|duties| duties.contains_key("R1_probe_catalog_initial"))
+    );
+    Ok(())
+}
+
+/// The regular Sub1B recipe sees both measured warrants. Its hidden-width-32
+/// fixture aliases one of the held-out PROBE cursors to the learned READ operand.
+fn verify_unmodified_recipe(
+    cli: &Path,
+    source: &Path,
+    checkpoint: &Path,
+    dir: &Path,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let output = dir.join("ordinary-sql.json");
+    let result = run_cpu(&mut rapid(cli, source, checkpoint, &output))?;
+    let error = String::from_utf8_lossy(&result.stderr);
+    ensure!(
+        !result.status.success()
+            && !output.exists()
+            && error.contains("identical BF16 pre-MLP inputs"),
+        "ordinary recipe did not surface its contradictory physical cursors: {error}"
+    );
+    let run = fs::read_dir(dir.join("ordinary-sql.json.fit"))?
+        .next()
+        .context("missing ordinary fit")??
+        .path();
+    let fit = run.join("fit-0");
+    let request = json_file(&fit.join("fit-request.json"))?;
+    ensure!(
+        fit.join("fit-response.json").is_file()
+            && request["source_sha256"] == format!("{:x}", Sha256::digest(fs::read(source)?)),
+        "ordinary fit changed its source"
+    );
+    let all = request["stages"]
+        .as_array()
+        .context("missing regular stages")?;
+    let rule = "R3a_read_after_pragma";
+    let read = all
+        .iter()
+        .find(|s| {
+            s["key"]
+                .as_str()
+                .is_some_and(|k| k.rsplit('/').next() == Some(rule))
+        })
+        .context("missing regular READ fit")?;
+    let bindings = &request["supplemental"];
+    let (_, rows) = portia_compiler::ir::bind_and_verify_activation_sidecar(
+        &fit.join(
+            bindings["path"]
+                .as_str()
+                .context("missing supplemental tensors")?,
+        ),
+        Some(
+            bindings["sha256"]
+                .as_str()
+                .context("unsigned supplemental tensors")?,
+        ),
+        None,
+    )?;
+    let table = rows
+        .get(
+            read["inputs"]["activations"]
+                .as_str()
+                .context("missing READ operand")?,
+        )
+        .context("missing measured READ rows")?;
+    let source = portia_sql::recipes::read_sql_capture(source)?;
+    let labels = &source.fit_evidence.stages[rule];
+    let index = |k: &str, i: usize| -> Result<usize> {
+        Ok(read["selectors"]
+            .get(k)
+            .and_then(|rows| rows.get(i))
+            .and_then(Value::as_u64)
+            .context("missing signed READ cursor")? as usize)
+    };
+    let pos = index("fit_positive", 0usize)?;
+    let guard = read["selectors"]["guard_negative"]
+        .as_array()
+        .context("missing independent negative world")?
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|i| i as usize)
+        .find(|&i| table[i] == table[pos])
+        .context("expected identical physical operands in independent READ and PROBE worlds")?;
+    ensure!(
+        labels[pos].world_id != labels[guard].world_id
+            && error.contains(&format!(
+                "fit positive world {} row {}",
+                labels[pos].world_id, labels[pos].row
+            ))
+            && error.contains(&format!(
+                "guard negative world {} row {}",
+                labels[guard].world_id, labels[guard].row
+            )),
+        "ordinary refusal did not name both original source cursors: {error}"
+    );
+    Ok(())
+}
+
 #[test]
 fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -383,28 +559,15 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
             .arg(&capture);
         command(cmd)?;
     }
+    verify_unmodified_recipe(cli, &capture, &checkpoint, &dir)?;
     let (input, history) = write_plan(&capture, &dir)?;
+    verify_missing_router_bank(cli, &input, &checkpoint, &dir)?;
     let output = dir.join("two-stage.json");
     ensure!(
         !output.exists() && !dir.join("two-stage.json.fit").exists(),
         "use a fresh PostThink smoke output directory"
     );
-    let mut cmd = Command::new(cli);
-    cmd.current_dir(&repo)
-        .args([
-            "compile",
-            "--compilation-mode",
-            "wind-tunnel-rapid",
-            "--fit-device",
-            "cpu",
-            "--input-json",
-        ])
-        .arg(&input)
-        .arg("--out-json")
-        .arg(&output)
-        .arg("--installed-checkpoint")
-        .arg(&checkpoint);
-    command(cmd)?;
+    command(rapid(cli, &input, &checkpoint, &output))?;
     let manifest = WireCartridgeManifestJson::from_json_str(&fs::read_to_string(&output)?)?;
     let receipt = manifest
         .compilation

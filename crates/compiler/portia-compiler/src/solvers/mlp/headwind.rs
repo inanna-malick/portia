@@ -602,7 +602,8 @@ mod tests {
                 site,
                 MarginAssistCapture {
                     native_margin_readout: basis(1, 1.),
-                    homogeneous_rail: None,
+                    fit_scale: None,
+            homogeneous_rail: None,
                     unit_bias_readout: basis(0, 1.),
                     commitment_readout: basis(2, 1.),
                     target_margin: 1.,

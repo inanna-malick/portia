@@ -136,7 +136,7 @@ fn seal(dir: &Path, weight: f32, source_sha: &str) -> WireCartridgeManifestJson 
         }
     });
     manifest
-        .bind_dynamic_bank_release_with_shutters(&routes, installed, proof)
+        .bind_dynamic_bank_release(&routes, installed, proof, None)
         .unwrap();
     manifest
 }

@@ -352,6 +352,14 @@ fn parse_psql_footer(line: &str) -> Option<(usize, bool)> {
     (trimmed == psql_footer(shown, total, truncated)).then_some((shown, truncated))
 }
 
+/// Return the data bytes preceding an explicitly disclosed read-only session.
+/// Check this on the extracted tool-response body. A literal inside a row or an
+/// escaped probe line does not constitute the environment's access trailer.
+pub fn strip_read_only_trailer(body: &str) -> Option<&str> {
+    let (data, line) = body.rsplit_once('\n')?;
+    (line == super::wire::READ_ONLY_TRAILER).then_some(data)
+}
+
 /// Parse a recorded psql tool-response envelope.
 pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse, String> {
     let raw_body = ObservationWireChunk::extract_tool_response_body(wire)
@@ -417,8 +425,7 @@ pub fn parse_sql_tool_response_wire(wire: &str) -> Result<ParsedSqlToolResponse,
         return Ok(ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { message: msg });
     }
 
-    let probe_body = body.rsplit_once('\n').filter(|(_, line)| *line == super::wire::READ_ONLY_TRAILER)
-        .map_or(body.as_ref(), |(prefix, _)| prefix);
+    let probe_body = strip_read_only_trailer(&body).unwrap_or(&body);
     let data_body = probe_body.rsplit_once('\n').filter(|(_, line)| line.starts_with("-- session_tx: committed "))
         .map_or(probe_body, |(prefix, _)| prefix);
     let lines: Vec<&str> = data_body.lines().collect();

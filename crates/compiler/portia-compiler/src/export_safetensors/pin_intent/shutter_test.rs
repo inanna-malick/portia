@@ -49,20 +49,29 @@ pub(in crate::export_safetensors) fn physical(
     let expected = materialize().unwrap();
     assert!(materialize().is_err());
     assert_eq!(InstalledSubstrate::read(&preview).unwrap(), expected);
-    let req = prepare_rail_capture(
-        &RailCapturePlan {
-            baseline_checkpoint: "producer".into(),
-            producer_checkpoint: "active".into(),
-            layer: 1,
-            consumer_prefixes: witness.consumer_prefixes.clone(),
-            frame: phase.clone(),
-            producer_slot_lo: 96,
-            probe_count: 32,
-            amplitude: 1e-5,
-        },
-        dir,
-    )
-    .unwrap();
+    let plan = RailCapturePlan {
+        guard: Default::default(),
+        baseline_checkpoint: "producer".into(),
+        producer_checkpoint: "active".into(),
+        layer: 1,
+        consumer_prefixes: witness.consumer_prefixes.clone(),
+        frame: phase.clone(),
+        producer_slot_lo: 96,
+        probe_count: 32,
+        amplitude: 1e-5,
+    };
+    let scoped_guard = portia_arch::wire::RailGuard::DisarmInstalledReadout {
+        slot: fitted.pin_intents[0].slots[0].id,
+    };
+    let unauthorized = RailCapturePlan {
+        guard: scoped_guard,
+        ..plan.clone()
+    };
+    assert!(prepare_rail_capture(&unauthorized, dir)
+        .unwrap_err()
+        .to_string()
+        .contains("registered native slot"));
+    let req = prepare_rail_capture(&plan, dir).unwrap();
     std::fs::write(
         dir.join("phase-request.json"),
         serde_json::to_vec(&req).unwrap(),
@@ -78,7 +87,7 @@ pub(in crate::export_safetensors) fn physical(
         dir,
         &on,
         LayerIndex::new(1),
-        96..160,
+        96..160, None,
     )
     .unwrap();
     assert!(verify_phase_carrier(
@@ -87,9 +96,13 @@ pub(in crate::export_safetensors) fn physical(
         dir,
         &on,
         LayerIndex::new(1),
-        97..161
+        97..161, None,
     )
     .is_err());
+    let altered = RailConsumerWitness { guard: scoped_guard, ..on.clone() };
+    assert!(super::transport::receiver_rail_capture_layer(dir, &altered).unwrap_err().to_string().contains("scope differs"));
+    let err = verify_phase_carrier(&source, &preview, dir, &altered, LayerIndex::new(1), 96..160, None).unwrap_err();
+    assert!(err.to_string().contains("different native register"));
     let load = |w: &RailConsumerWitness| {
         let bytes = std::fs::read(dir.join(&w.capture_file)).unwrap();
         let archive = safetensors::SafeTensors::deserialize(&bytes).unwrap();

@@ -438,27 +438,8 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         Ok(())
     }
 
-    /// The recipe must enumerate both sides of the phase policy. Never infer
-    /// passthrough by subtracting missing payloads during loading or sealing.
+    /// Seal the exhaustive phase routing and its measured evidence against the installed substrate.
     pub fn bind_dynamic_bank_release(
-        &mut self,
-        routing: &BankRoutingPlan,
-        installed_substrate: InstalledSubstrate,
-    ) -> Result<(), V2CompilerError> {
-        self.bind_dynamic_bank_release_with_shutters(routing, installed_substrate, None)
-    }
-
-    /// Authenticate all reachable phases and the actual coefficients controlling a resident register.
-    pub fn bind_dynamic_bank_release_with_shutters(
-        &mut self,
-        routing: &BankRoutingPlan,
-        installed_substrate: InstalledSubstrate,
-        proof: Option<recurrent::VerifiedShutterReplay>,
-    ) -> Result<(), V2CompilerError> {
-        self.bind_projected_bank_release(routing, installed_substrate, proof, None)
-    }
-
-    pub fn bind_projected_bank_release(
         &mut self,
         routing: &BankRoutingPlan,
         installed_substrate: InstalledSubstrate,

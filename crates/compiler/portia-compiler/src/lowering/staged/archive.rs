@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
@@ -188,6 +186,7 @@ impl ArchivedStagePass {
         allocation: &RegisterAllocationPlan,
         tapes: &[CaptureHistory],
         dir: &Path,
+        pass:super::StagePass,
     ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let path = Path::new(&self.sidecar.sidecar_rel_path);
         if !path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -208,7 +207,7 @@ impl ArchivedStagePass {
             Some(&self.sidecar.raw_safetensors_sha256),
             Some(&self.sidecar.logical_capture_sha256),
         )?;
-        self.registry_from_tensors(stage, allocation, tapes, tensors, None)
+        self.registry_from_tensors(stage, allocation, tapes, tensors, None,pass)
     }
 
     pub(super) fn registry_from_tensors(
@@ -217,7 +216,8 @@ impl ArchivedStagePass {
         allocation: &RegisterAllocationPlan,
         tapes: &[CaptureHistory],
         mut tensors: BTreeMap<String, Vec<Vec<f64>>>,
-        online: Option<&mut CalibrationBinder<'_>>,
+        online: Option<&mut super::online::StageCalibrationBinder<'_>>,
+        pass:super::StagePass,
     ) -> Result<(CaptureRegistry, StageReplay), V2CompilerError> {
         let order = stage.receiver_inputs(allocation);
         if order.len() != self.inputs.len() {
@@ -345,12 +345,12 @@ impl ArchivedStagePass {
                 )?,
             );
         }
-        super::online::margin::restore(&mut data,stage,allocation,&histories,&self.observed_margins,&mut tensors,online.is_some())?;
+        super::online::margin::restore(&mut data,stage,allocation,&histories,&self.observed_margins,&mut tensors,pass)?;
         if let Some(bind) = online {
             if !tensors.is_empty() {
                 return Err(invalid("unrequested tensors from physical stage worker"));
             }
-            bind(&mut data)?;
+            bind(&mut data, &histories)?;
             use crate::solvers::mlp::headwind::HeadwindWorldRow as W;
             for &id in &stage.receiver_groups {
                 let group = &allocation.coalesced_groups[id];
@@ -554,7 +554,7 @@ impl StageEvidenceArchive {
                 "fit source lacks its physical precursor executable",
             ));
         }
-        let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir)?;
+        let (registry, mut replay) = arm.hydrate(stage, allocation, &self.histories, &dir,super::StagePass::Predecessors)?;
         replay.verify(
             arm.executable_sha256.as_deref(),
             &stage
@@ -723,11 +723,9 @@ impl StageEvidenceArchive {
                 if archive.receiver_groups != stage.receiver_groups {
                     return Err(invalid("archive stage refers to alternate receivers"));
                 }
-                let load = |arm: &ArchivedStagePass| {
-                    arm.hydrate(stage, allocation, &self.histories, &base)
-                };
-                let (r, t) = load(&archive.predecessor)?;
-                let other = archive.deployed.as_ref().map(load).transpose()?;
+                let load = |arm: &ArchivedStagePass,pass| arm.hydrate(stage, allocation, &self.histories, &base,pass);
+                let (r,t)=load(&archive.predecessor,super::StagePass::Predecessors)?;
+                let other=archive.deployed.as_ref().map(|arm|load(arm,super::StagePass::Deployed)).transpose()?;
                 measure_stage(
                     stage,
                     all,

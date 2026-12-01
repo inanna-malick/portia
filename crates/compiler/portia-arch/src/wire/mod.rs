@@ -12,7 +12,7 @@ pub mod fitting;
 pub use portia_core::wire_layer as layer;
 mod dark_frame;
 pub mod manifest;
-pub use dark_frame::{CoactiveFrameOperand,RailFramePlan,RailFrameRequest,DarkReadoutClaim, DarkWireId, OmegaDarkFrame, RailCapturePlan, RailCaptureRequest, RailConsumerWitness};
+pub use dark_frame::{CoactiveFrameOperand,RailFramePlan,RailFrameRequest,DarkReadoutClaim, DarkWireId, OmegaDarkFrame, RailGuard, RailCapturePlan, RailCaptureRequest, RailConsumerWitness};
 mod pin_intent;
 pub use pin_intent::{FittedPinReceiver, FittedPinSlot, PinIntentSlot, PinIntentSpec, PinReadout, PulseDriver, RailInitPolicy};
 pub mod receipt;
@@ -102,6 +102,14 @@ pub struct HeadwindAudit {
     pub epsilon_bg: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaturatedMarginTurns {
+    pub pivots: std::num::NonZeroUsize,
+    pub min_degrees: f64,
+    pub max_degrees: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginAssistAudit {
     #[serde(default)]
@@ -110,7 +118,10 @@ pub struct MarginAssistAudit {
     pub bank: Option<portia_core::WireBankKey>,
     pub layer: usize,
     pub slot_lo: usize,
-    pub microturn_degrees: f64,
+    pub requested_microturn_degrees: f64,
+    pub saturated_turns: Option<SaturatedMarginTurns>,
+    pub max_unsaturated_turn_degrees: f64,
+    pub max_unsaturated_overshoot_degrees: f64,
     pub clear_pivots: usize,
     pub deficient_pivots: usize,
     pub released_rows: usize,

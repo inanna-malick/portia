@@ -388,6 +388,7 @@ fn add_joined_cursors(
                 });
             }
             let h = CaptureHistory {
+                intervention: None,
                 world_id: world.clone(),
                 pack: "edges".into(),
                 fold,

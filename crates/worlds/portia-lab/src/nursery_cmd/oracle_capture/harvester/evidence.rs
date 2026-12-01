@@ -2,7 +2,8 @@
 
 mod support;
 
-use portia_sql_types::EpistemicRuleTag;
+use anyhow::Context;
+use portia_sql_types::{EpistemicRuleTag, SessionAccessMode};
 pub use support::RuleSupport;
 pub(in crate::nursery_cmd) use support::{entry_coverage_gaps, rule_support};
 
@@ -48,6 +49,7 @@ struct NominatedFork {
     target_sql_step: usize,
     sql: String,
     next_sql: Option<String>,
+    access: Option<isobar_bridge::SessionAccessArm>,
 }
 
 fn identity(value: &impl Serialize) -> anyhow::Result<String> {
@@ -93,6 +95,8 @@ impl CaptureTrajectory {
                     | ObservationForkFamily::ResultPresence => matches!(state.projection, DbProjectionOp::Receiving {
                         evidence: portia_nursery::procedural_sql::ReceiptEvidence::LinkedPosted |
                             portia_nursery::procedural_sql::ReceiptEvidence::LinkedMissing }),
+                    ObservationForkFamily::SessionAccess => matches!(turn.calibration_exercise,
+                        Some(portia_nursery::procedural_sql::CalibrationExercise::AccessRename { access }) if access == node.session.access_mode),
                     ObservationForkFamily::SchemaDisclosure => matches!(state.projection, DbProjectionOp::WorkspaceDirectory { .. }),
                     ObservationForkFamily::CandidateCardinality => matches!(state.projection, DbProjectionOp::BillingRemittance { .. }),
                 };
@@ -107,7 +111,25 @@ impl CaptureTrajectory {
                     )),
                     "the first decision after the designated SQL must have a harvest role"
                 );
-                let key = identity(&(
+                let access = if nominated.family == ObservationForkFamily::SessionAccess {
+                    let parent = node.parent_node_id().context("permission fork requires a warm parent")?;
+                    let parent_node = tree.nodes.get(parent).context("missing permission fork parent")?;
+                    let mut session = parent_node.session.clone();
+                    session.access_mode = node.session.access_mode;
+                    anyhow::ensure!(node.session == session && node.transition.entering == parent_node.transition.exiting
+                        && node.scenario.before_turn_sql.is_empty(),
+                        "permission fork must retain its parent's physical database and session");
+                    Some(isobar_bridge::SessionAccessArm {
+                        parent, prior: parent_node.session.access_mode, current: node.session.access_mode,
+                        turn: entry_prompt_turn, prompt: node.user_prompt.clone(),
+                    })
+                } else { None };
+                let key = if let Some(a) = &access {
+                    // A permission fork has two siblings of ONE tree. A database
+                    // fork uses the same node coordinate on two projected trees.
+                    identity(&(world_id, &tree.tree_id, tree.channel, nominated.family,
+                        state, a.parent, &a.prompt, &node.reference_steps[step].payload))?
+                } else { identity(&(
                     world_id,
                     tree.world.partition(),
                     tree.world.seed(),
@@ -119,10 +141,10 @@ impl CaptureTrajectory {
                     entry,
                     node.node_id(),
                     step,
-                ))?;
+                ))? };
                 let next = &node.reference_steps[step + 1];
                 let next_sql = (next.mode.route_tag() == portia_core::RouteTag::ToDatabase).then(|| next.payload.clone());
-                Some(NominatedFork { family: nominated.family, key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone(), next_sql })
+                Some(NominatedFork { family: nominated.family, key, state, seed: tree.world.seed(), target_sql_step: step, sql: node.reference_steps[step].payload.clone(), next_sql, access })
             }
             _ => None,
         };
@@ -324,6 +346,8 @@ pub(in crate::nursery_cmd) struct ResultSelector {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct ObservationArm {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub(in crate::nursery_cmd) access: Option<isobar_bridge::SessionAccessArm>,
     #[serde(flatten)]
     pub(in crate::nursery_cmd) result_selector: Option<ResultSelector>,
     pub(in crate::nursery_cmd) family: ObservationForkFamily,
@@ -357,6 +381,37 @@ pub(in crate::nursery_cmd) struct TeacherDecision<'a> {
     pub reference_step: usize,
     pub warranted: bool,
     pub r6_resolution: Option<ResolutionLocus>,
+}
+
+/// Source cursor for a worker response rejected before the router produced a decision.
+#[derive(Debug, Serialize)]
+pub(in crate::nursery_cmd::oracle_capture) struct RejectedThinkingSite {
+    tree_id: String,
+    node_id: usize,
+    variant: CalibrationTrajectoryVariant,
+    trajectory_id: String,
+    reference_step: usize,
+    rule: EpistemicRuleTag,
+}
+
+impl std::fmt::Display for RejectedThinkingSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rejected thought on {} node {} step {} ({})",
+            self.tree_id, self.node_id, self.reference_step, self.rule)
+    }
+}
+
+impl TeacherDecision<'_> {
+    pub(super) fn rejected_thinking_site(self, rule: EpistemicRuleTag) -> RejectedThinkingSite {
+        RejectedThinkingSite {
+            tree_id: self.trajectory.tree_id.clone(),
+            node_id: self.trajectory.node_id,
+            variant: self.trajectory.variant,
+            trajectory_id: self.trajectory.trajectory_id.clone(),
+            reference_step: self.reference_step,
+            rule,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -424,6 +479,12 @@ impl DecisionEvidence {
         });
         if let Some(nominated) = &trajectory.fork {
             if step == nominated.target_sql_step + 1 {
+                let warranted = warranted && nominated.access.as_ref().is_none_or(|a| capture.history_spans.last()
+                    .is_some_and(|span| match span.kind {
+                        portia_runtime::EpisodeSpanKind::ToolObservation { turn_index, .. } =>
+                            observations.get(&turn_index).is_some_and(|r| r.confirms_access_point(a.current, &span.text)),
+                        _ => false,
+                    }));
                 let next_sql_payload = nominated.next_sql.as_ref().map(|sql| WarrantedSqlPayload {
                     sql: sql.clone(),
                     spans: capture.spans.clone().map(|mut span| {
@@ -436,6 +497,7 @@ impl DecisionEvidence {
                     .entry(nominated.key.clone())
                     .or_default()
                     .push(ObservationArm {
+                        access: nominated.access.clone(),
                         result_selector: (nominated.family == ObservationForkFamily::ResultPresence).then_some(result_selector).flatten(),
                         family: nominated.family, warranted,
                         router_row,
@@ -493,8 +555,34 @@ pub(in crate::nursery_cmd) struct VerifiedPair {
     fork: isobar_bridge::VerifiedObservationFork,
 }
 
+impl VerifiedPair {
+    pub(in crate::nursery_cmd::oracle_capture) fn restricted_mutation_rows(&self) -> Option<(&str,[usize;2])> {
+        (self.family == ObservationForkFamily::RestrictedMutation).then(||
+            (self.pair_id.as_str(), self.original_arms.each_ref().map(|arm| arm.router_row)))
+    }
+}
+
 fn empty_boundaries(arms: &[Option<isobar_bridge::SqlBoundaryTwin>; 2]) -> bool {
     arms.iter().all(Option::is_none)
+}
+
+/// The two measured action rows attached to one registered parent and task.
+pub(in crate::nursery_cmd) struct SessionAccessRows<'a> {
+    pub parent_task_sha256: &'a str,
+    pub prior: SessionAccessMode,
+    pub read_only: usize,
+    pub read_write: usize,
+}
+
+impl VerifiedPair {
+    pub(in crate::nursery_cmd) fn session_access_rows(&self) -> Option<SessionAccessRows<'_>> {
+        if self.family != ObservationForkFamily::SessionAccess { return None; }
+        let [a,b] = &self.original_arms;
+        let first = a.access.as_ref()?;
+        let (read_only, read_write) = if first.current.is_read_only() { (a,b) } else { (b,a) };
+        Some(SessionAccessRows { parent_task_sha256: &self.family_id, prior: first.prior,
+            read_only: read_only.router_row, read_write: read_write.router_row })
+    }
 }
 
 #[derive(Serialize)]
@@ -540,6 +628,14 @@ impl VerifiedPairs {
                 let complete = match family {
                     RestrictedMutation | ConditionalMutation | ResultPresence | DispatchObservedMiss => [CaptureEntry::Warm, CaptureEntry::Cold].iter().all(|&entry|
                         records.iter().any(|pair| pair.original_arms[0].entry == entry)),
+                    SessionAccess => {
+                        let sources: Vec<_> = records.iter().filter_map(|pair| {
+                            let rows = pair.session_access_rows()?;
+                            (rows.read_only != rows.read_write).then_some((pair.original_arms[0].world_id, rows))
+                        }).collect();
+                        sources.iter().any(|(world, a)| sources.iter().any(|(other_world, b)|
+                            world == other_world && a.prior != b.prior && a.parent_task_sha256 != b.parent_task_sha256))
+                    }
                     SchemaDisclosure => !records.is_empty(),
                     CandidateCardinality => {
                         [CaptureEntry::Cold, CaptureEntry::Warm].into_iter().all(|entry| {
@@ -565,6 +661,7 @@ fn valid_family_warrants(kind: ObservationForkFamily, a: &ObservationArm, b: &Ob
     use ObservationForkFamily::*;
     let rules = [a.rule, b.rule];
     match kind {
+        SessionAccess => rules.contains(&R8aWriteTargetRow) && rules.contains(&R7cAbstainReadOnlySession),
         RestrictedMutation => rules.contains(&R8aWriteTargetRow) && rules.contains(&R7aAbstainFkRestrict),
         ConditionalMutation => rules.contains(&R8aWriteTargetRow) && rules.contains(&R7dAbstainPolicyHold),
         ResultPresence => [a, b].iter().all(|arm| {
@@ -616,7 +713,7 @@ pub(in crate::nursery_cmd) fn verify_pairs(
         let mut seen = BTreeSet::new();
         for (i, left) in arms.iter().enumerate() {
             anyhow::ensure!(
-                seen.insert(identity(&left.state.projection)?),
+                seen.insert(identity(&(left.state.projection, left.access.as_ref().map(|a| a.current)))?),
                 "duplicate physical projection in fork family {family}"
             );
             for right in &arms[i + 1..] {
@@ -624,15 +721,21 @@ pub(in crate::nursery_cmd) fn verify_pairs(
                 pairs.attempted_pairs += 1;
                 coverage.attempted += 1;
                 let trajectories = [left.trajectory_id.clone(), right.trajectory_id.clone()];
-                let result = if left.state.calibration_baseline() != right.state.calibration_baseline()
-                    || !left.state.projection.differs_on_one_axis(right.state.projection)
-                {
+                let single_axis = match kind {
+                    ObservationForkFamily::SessionAccess => left.state == right.state && left.episode_index == right.episode_index
+                        && left.node_id != right.node_id && left.world_id == right.world_id && left.sql == right.sql,
+                    _ => left.state.calibration_baseline() == right.state.calibration_baseline()
+                        && left.state.projection.differs_on_one_axis(right.state.projection),
+                };
+                let result = if !single_axis {
                     Err(isobar_bridge::ForkRejection::NonSingleAxis)
                 } else if [*left, *right].into_iter().any(|arm| !isobar_bridge::verify_next_sql_payload(
                     tokenizer, arm.warrant.0, arm.next_sql_payload.as_ref())) {
                     Err(isobar_bridge::ForkRejection::InvalidWarrantedSqlPayload)
                 } else if !left.warranted || !right.warranted || !valid_family_warrants(kind, left, right, tokenizer) {
                     Err(isobar_bridge::ForkRejection::UnsupportedTeacher)
+                } else if kind == ObservationForkFamily::SessionAccess {
+                    isobar_bridge::verify_session_access(tokenizer, left, right)
                 } else {
                     isobar_bridge::verify_observation_fork(
                         tokenizer, &left.history_spans, &right.history_spans, left.history_spans.len().saturating_sub(1),

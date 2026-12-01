@@ -21,7 +21,12 @@ use portia_core::{CartridgeBank, LayerIndex, MountPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Raw (uncompressed) reverse-bias ceiling (`SiLU(-6.0) = -0.0148`) every off-cursor row must satisfy.
-const RAW_NEGATIVE_GATE_CEILING: f64 = -6.0;
+pub(crate) const RAW_NEGATIVE_GATE_CEILING: f64 = -6.0;
+
+pub(crate) const SAME_MODE_GATE_FLOOR: f64 = -0.15;
+pub(crate) fn same_mode_gate_ceiling(gate_target: f64) -> f64 {
+    gate_target + 0.55
+}
 
 /// Verify pure-Rust `bf16` SwiGLU forward-pass bisimulation on a [`WireCartridgeManifestJson`].
 pub fn verify_wire_cartridge_bisimulation(
@@ -217,19 +222,18 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             let axis = normalize_unit_vec(&spec.v_target).ok_or_else(|| {
                 anyhow::anyhow!("empty margin-assist direction for {}", spec.obligation_id)
             })?;
-            let radius = (0..pos_res.nrows())
-                .map(|i| l2_norm(pos_res.row(i)))
-                .sum::<f64>()
-                / pos_res.nrows() as f64;
-            let strength = radius * spec.theta_rad.tan();
+            let strength = envelope.strength(&pos_res, spec.theta_rad)?;
+            use crate::solvers::mlp::margin::actuation::deployed_delta;
             let mut audit = envelope.audit(
                 entry.slot_lo,
                 &pos_pre,
+                &pos_res,
                 &neg_pre,
+                None,
                 &axis,
                 spec.theta_rad,
                 strength,
-                |row| entry.eval_delta_h(row),
+                |row| deployed_delta([entry], row),
             )?;
             audit.bank = match mount_policy {
                 portia_core::MountPolicy::PermanentStatic => None,
@@ -240,20 +244,20 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 let composed = envelope.audit(
                     entry.slot_lo,
                     &pos_pre,
+                    &pos_res,
                     &neg_pre,
+                    None,
                     &axis,
                     spec.theta_rad,
                     strength,
-                    |row| {
-                        let mut delta = vec![0.; d];
-                        for e in target_entries.iter().chain(co_mounted.iter()) {
-                            for (v, add) in delta.iter_mut().zip(e.eval_delta_h(row)?) {
-                                *v += add;
-                            }
-                        }
-                        Ok(delta)
-                    },
+                    |row| deployed_delta(target_entries.iter().chain(co_mounted.iter()), row),
                 )?;
+                if let (Some(target), Some(other)) = (&mut audit.saturated_turns, composed.saturated_turns) {
+                    target.min_degrees = target.min_degrees.min(other.min_degrees);
+                    target.max_degrees = target.max_degrees.max(other.max_degrees);
+                }
+                audit.max_unsaturated_turn_degrees = audit.max_unsaturated_turn_degrees.max(composed.max_unsaturated_turn_degrees);
+                audit.max_unsaturated_overshoot_degrees = audit.max_unsaturated_overshoot_degrees.max(composed.max_unsaturated_overshoot_degrees);
                 audit.max_relative_pivot_error = audit
                     .max_relative_pivot_error
                     .max(composed.max_relative_pivot_error);
@@ -390,7 +394,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 &capture.extract_pre_mlp_rows(layer_idx, &same_mode_sib_indices)?,
             )?
             .quantize_bf16();
-            let g_hi_ceil = spec.gate_target + 0.55;
+            let g_hi_ceil = same_mode_gate_ceiling(spec.gate_target);
             for (r, &sib_idx) in same_mode_sib_indices.iter().enumerate() {
                 let x_sib = sib_pre.row(r);
                 let (min_gate, max_gate, dh_sib) = evaluate_wire_entry_bf16(entry, x_sib)?;
@@ -399,7 +403,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                     max_negative_swiglu_leak_l2 = max_negative_swiglu_leak_l2.max(l2_norm(&dh_sib));
                     negative_rows_checked += 1;
                 } else {
-                    if min_gate < -0.15 {
+                    if min_gate < SAME_MODE_GATE_FLOOR {
                         bail!(
                             "Obligation {} co-mounted same-mode sibling row {sib_idx} fell into negative SiLU trough: min_gate={min_gate:.3}",
                             spec.obligation_id

@@ -4,6 +4,7 @@
 mod outlier;
 pub(super) mod operands;
 pub(super) mod rails;
+mod semantic;
 pub(super) mod stance;
 
 use super::harvester::{
@@ -40,6 +41,10 @@ pub(super) struct CalibrationWorldFingerprint {
     pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
     seed: u64,
     episode_index: usize,
+    root_sha256: String,
+    arc: portia_nursery::procedural_sql::ArcTemplate,
+    projection_baseline: portia_nursery::procedural_sql::DbProjectionOp,
+    operational_rows: std::num::NonZeroU16,
     physical_sha256: String,
     pair_neutral_sha256: String,
 }
@@ -49,13 +54,14 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     decision_evidence: &super::evidence::DecisionEvidence,
     plan: &portia_sql::recipes::LoweredSqlCircuitPlan,
+    pairs: &super::evidence::VerifiedPairs,
 ) -> Result<portia_compiler::cartridge_compile::gpu_fit::FitEvidence> {
-    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence};
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, EvidenceRow, FitEvidence};
     let mut worlds = std::collections::BTreeMap::new();
     for unit in units {
         let witness = &unit.fold;
         let pack = serde_json::to_value(witness.pack)?.as_str().context("serialized calibration pack")?.to_string();
-        let identity = (witness.pair_neutral_sha256.clone(), pack);
+        let identity = (witness.root_sha256.clone(), pack);
         if let Some(previous) = worlds.insert(witness.world_id, identity.clone()) {
             ensure!(previous == identity, "one trajectory ID identifies conflicting calibration worlds");
         }
@@ -73,7 +79,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
             for &row in indices {
                 let trajectory = rows.get(row).context("obligation references a missing trajectory row")?;
                 let (world_id,pack) = worlds.get(trajectory).context("trajectory has no physical world")?;
-                let fold = if trajectory % 2 == 0 {EvidenceFold::Fit} else {EvidenceFold::Guard};
+                let fold = CalibrationWorldFingerprint::evidence_fold(*trajectory);
                 let history = match interned.entry((row, role)) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(origins.prefix(row)?.map(|spans| {
@@ -91,7 +97,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
-    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows)?;
+    operands::record_native_origins(plan, &mut evidence, decision_evidence, &worlds, rows, pairs)?;
     Ok(evidence)
 }
 
@@ -106,6 +112,15 @@ fn sqlite_input_digest(ddl: &str, seed_sql: &str) -> String {
 }
 
 impl CalibrationWorldFingerprint {
+    fn evidence_fold(world: u32) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
+        use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+        if world % 2 == 0 { EvidenceFold::Fit } else { EvidenceFold::Guard }
+    }
+
+    pub(super) fn fold(&self) -> portia_compiler::cartridge_compile::gpu_fit::EvidenceFold {
+        Self::evidence_fold(self.world_id)
+    }
+
     fn new(tree: &ScenarioBranchTree) -> Result<Self> {
         let physical_sha256 = sqlite_input_digest(&tree.world.ddl_sql(), &tree.world.seed_sql());
         let (ddl, seeds) = tree.world.operational().calibration_baseline_sql();
@@ -113,6 +128,10 @@ impl CalibrationWorldFingerprint {
         Ok(Self {
             pack: tree.world.operational().physical_pack,
             world_id: world_fold(tree)?, seed: tree.world.seed(), episode_index: tree.episode_index,
+            root_sha256: format!("{:x}", tree.world.partition().operational_world_digest(tree.world.seed())),
+            arc: tree.world.causal_state().projection.arc(),
+            projection_baseline: tree.world.causal_state().calibration_baseline().projection,
+            operational_rows: tree.world.causal_state().operational_rows,
             physical_sha256, pair_neutral_sha256,
         })
     }
@@ -122,15 +141,22 @@ fn calibration_world_fingerprints(trees: &[ScenarioBranchTree]) -> Result<(Vec<C
     // A u32 is required by the capture ABI. Detect any two different physical seeds
     // that truncate to the same fold before launching the calibration workers.
     let mut folds = std::collections::BTreeMap::new();
+    let mut baselines = std::collections::BTreeMap::new();
     let mut materializations = std::collections::BTreeMap::new();
     let mut episodes = std::collections::BTreeSet::new();
     let mut receipts = Vec::with_capacity(trees.len());
     for tree in trees {
         ensure!(episodes.insert(tree.episode_index), "duplicate calibration episode index {}", tree.episode_index);
         let fold = CalibrationWorldFingerprint::new(tree)?;
-        let key = (tree.world.partition(), tree.world.seed());
-        if let Some(previous) = folds.insert(fold.world_id, key) {
-            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
+        let root = (tree.world.partition(), fold.seed, fold.pack, fold.arc, fold.operational_rows);
+        if let Some(previous) = folds.insert(fold.world_id, root) {
+            ensure!(previous == root, "conflicting seed, pack, arc or row count under one calibration fold");
+        }
+        // One root may expose several real schemas (e.g. billing history and remittance
+        // allocation). Each schema family still needs one identical intervention-neutral world.
+        let variant = (fold.world_id, fold.projection_baseline);
+        if let Some(hash) = baselines.insert(variant, fold.pair_neutral_sha256.clone()) {
+            ensure!(hash == fold.pair_neutral_sha256, "calibration siblings disagree on their pair-neutral physical baseline");
         }
         for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
             if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
@@ -362,7 +388,7 @@ pub(super) fn teacher_has_evidence(
     use portia_nursery::procedural_sql::ObservationForkFamily as Family;
     let fork = target.scenario.observation_fork;
     if let Some(fork) = fork.filter(|fork| fork.target_sql_step + 1 == earlier.len() && matches!(
-        fork.family, Family::RestrictedMutation | Family::ConditionalMutation | Family::ResultPresence
+        fork.family, Family::RestrictedMutation | Family::ConditionalMutation | Family::ResultPresence | Family::SessionAccess
     )) {
         let Some(turn) = earlier.last() else { return Ok(false) };
         let ObservedTurnStep::Read { sql } = &turn.action else { return Ok(false) };
@@ -379,6 +405,20 @@ pub(super) fn teacher_has_evidence(
             return Ok(false);
         }
         match (fork.family, rule) {
+            (Family::SessionAccess, _) => {
+                let access = driver.session_socket().access;
+                if access != target.session.access_mode || driver.backend().is_read_only() != access.is_read_only()
+                    || relation.rows.len() != 1 { return Ok(false); }
+                return Ok(match (rule, &target.oracle) {
+                    (EpistemicRuleTag::R7cAbstainReadOnlySession, NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }) =>
+                        access.is_read_only() && diagnostic_probe_sql == sql && !driver.legal_modes()?.as_slice().contains(&Mode::Write),
+                    (EpistemicRuleTag::R8aWriteTargetRow, NodeOracleSpec::CommitWrite { committed_sql, causal_probe_sql, .. }) =>
+                        !access.is_read_only() && causal_probe_sql == sql && committed_sql == payload &&
+                        driver.legal_modes()?.as_slice().contains(&Mode::Write) &&
+                        portia_nursery::procedural_sql::execute_sqlite_statement(&driver.backend().clone_sqlite_isolated()?, payload)? == 1,
+                    _ => false,
+                });
+            }
             (Family::ResultPresence, EpistemicRuleTag::R4ResultReadonlyAnswer) =>
                 return Ok(validate_calibration_payload(Mode::Result, payload)? ==
                     super::ValidatedCalibrationPayload::Result(ResultRowPresence::from_row_count(relation.rows.len()))),

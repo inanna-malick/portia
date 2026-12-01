@@ -132,7 +132,9 @@ pub fn verify_phase_carrier(
     witness: &RailConsumerWitness,
     target_layer: LayerIndex,
     placement: Range<usize>,
+    installed_slot: Option<portia_arch::ir_id::ClipboardSlotId>,
 ) -> Result<()> {
+    ensure!(witness.guard.admits(installed_slot), "carrier guard excludes a different native register");
     let baseline = InstalledSubstrate::read(installed)?;
     let probe = InstalledSubstrate::read(candidate)?;
     ensure!(
@@ -161,7 +163,7 @@ pub fn verify_phase_carrier(
         expected == probe,
         "stock phase candidate differs from independent allocated-row export"
     );
-    let receiver = transport::receiver(
+    let receiver = transport::receiver_rows(
         candidate,
         evidence_dir,
         witness,

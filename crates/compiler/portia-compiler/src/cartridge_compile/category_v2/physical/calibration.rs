@@ -68,6 +68,7 @@ pub fn bind_stage_calibration(
     stage: &CaptureStageSpec,
     registry: &mut CaptureRegistry,
     installed: &Path,
+    evidence: &crate::cartridge_compile::gpu_fit::FitEvidence,
 ) -> Result<()> {
     let mut state = registry.calibration_operands();
     let rows = allocation
@@ -79,7 +80,7 @@ pub fn bind_stage_calibration(
         bail!("live calibration stage has no allocated receivers");
     }
     let sql_owned;
-    let mut sql_readouts = None;
+    let mut sql_obligations = None;
     let sql_receipts;
     let (options, bindings) = if let Some(category) = category {
         (
@@ -87,10 +88,9 @@ pub fn bind_stage_calibration(
             category.plan.lowered().sidecar_bindings.as_slice(),
         )
     } else {
-        let mut source: CompileCartridgeInputSpec =
+        let source: CompileCartridgeInputSpec =
             serde_json::from_reader(std::fs::File::open(input)?)?;
-        source.hydrate_fit_readouts(input, Some(installed))?;
-        sql_readouts = Some((source.fit_evidence, source.obligations.unwrap_or_default()));
+        sql_obligations = source.obligations;
         #[derive(Deserialize)]
         struct CapturedPlan {
             #[serde(default)]
@@ -152,8 +152,8 @@ pub fn bind_stage_calibration(
             leaf.label
         );
         let declared_axis = declared_target(leaf.wire.organ());
-        if let Some((evidence, obligations)) = &sql_readouts {
-            let _ = PipeSlotObligationSpec::for_allocated_leaf(obligations, leaf)?;
+        if category.is_none() {
+            PipeSlotObligationSpec::for_allocated_leaf(sql_obligations.as_deref().unwrap_or_default(), leaf)?;
             if let Some(direction) = evidence.measured_sql_readout(leaf)? {
                 let row = direction.direction.as_ref().with_context(|| format!("{}: selected degenerate SQL readout", leaf.label))?;
                 state.bind_target_direction(&leaf.label, layer, row.clone())?;
@@ -161,23 +161,17 @@ pub fn bind_stage_calibration(
         }
         let Some(ob) = declared.get(leaf.label.as_str()) else {
             if matches!(leaf.wire.organ(), Organ::MarginAssist { .. }) {
-                let (evidence, _) = sql_readouts.as_ref().context("a measured margin needs its registered native readout")?;
                 let rail = evidence.receiver_rails.get(&leaf.label).context("missing rail for the scoped pre-MLP receiver")?;
+                let source_dir=input.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                ensure!(crate::export_safetensors::receiver_rail_capture_layer(source_dir,rail)?==layer,
+                    "{}: measured rail consumer and placed margin layer differ",leaf.label);
                 let index = allocation.allocated_wires.iter().position(|w| w.label==leaf.label).context("unallocated margin receiver")?;
                 let trace = registry.observed_margins.get(&index).context("missing actual final-logit observations at the registered pivot")?;
                 let contrast = evidence.measured_sql_readout(leaf)?.and_then(|r|r.contrast.as_ref()).context("missing physical token contrast")?;
                 ensure!(trace.contrast==crate::lowering::online::margin::NativeContrast::from_readout(contrast)?,"archived output token contrast differs from registered SQL target");
                 let key=(leaf.wire.trigger(),layer);
                 let rows=trace.rows(registry.resolve(key.0,key.1)?)?;
-                let envelope=if let Some(frozen)=state.margin_assists.get(&key) {
-                    ensure!(frozen.homogeneous_rail.as_deref()==Some(rail),"counterfactual substituted another margin rail");
-                    rows.verify(frozen)?;
-                    frozen.clone()
-                } else {
-                    let reader=CaptureRegistry::installed_margin_reader(installed,layer,rail)?;
-                    rows.fit(rail,reader.into_iter().map(f64::from).collect())?
-                };
-                state.bind_installed_margin_assist(key.0,key.1,envelope,installed)?;
+                state.fit_installed_margin(key.0,key.1,installed,rail,&rows)?;
             }
             if let Some(axis) = declared_axis {
                 let width = registry
