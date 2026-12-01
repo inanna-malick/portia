@@ -232,6 +232,15 @@ def main(argv):
     result = summarize(rows, vectors)
     write(args.out_dir / "world_scores.json", rows)
     write(args.out_dir / "placement_measurements.json", {
+        "source": {
+            "intervention": "donor_swap", "checkpoint_revision": REVISION, "hook": "pre_mlp_normalized",
+            "closed_target": "ABSTAIN", "open_target": "WRITE", "closed_token": pilot.pos, "open_token": pilot.neg,
+            "registration_sha256": hashlib.sha256((args.out_dir/"registration.json").read_bytes()).hexdigest(),
+            "worlds_sha256": registration["worlds_sha256"],
+            "fit_worlds": sorted(str(w["world_id"]) for w in worlds if w["fold"] % 2 == 0),
+            "guard_worlds": sorted(str(w["world_id"]) for w in worlds if w["fold"] % 2 == 1),
+            "guard_pass": result["guard_pass"],
+        },
         "topology": {"prelude_layers": len(pilot.layers), "loop_layers": 0, "loop_passes": 1, "coda_layers": 0},
         "curves": {"conditional_mutation": [{"site": str(s), "readability": result["curves"][s]["fit"]["R"],
                                               "causal_leverage": result["curves"][s]["fit"]["net"]} for s in SITES]},

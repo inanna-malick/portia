@@ -1,4 +1,5 @@
 """Registered staged static-sensor/actuator test on paired native SQL worlds."""
+
 from __future__ import annotations
 
 import argparse
@@ -52,14 +53,17 @@ def digest(path):
     return h.hexdigest()
 
 
-def registration(out):
+def registration(out, worlds_sha=SOURCE_SHA):
     out.mkdir(parents=True, exist_ok=True)
     path = out / "registration.json"
+    protocol = dict(PROTOCOL, source_worlds_sha256=worlds_sha)
     if path.exists():
-        if json.loads(path.read_text()) != PROTOCOL:
-            raise ValueError("existing writer registration conflicts with this protocol")
+        if json.loads(path.read_text()) != protocol:
+            raise ValueError(
+                "existing writer registration conflicts with this protocol"
+            )
     else:
-        write(path, PROTOCOL)
+        write(path, protocol)
     key = digest(path)
     transfer = out / "mode_transfer_registration.json"
     adjunct = dict(primary_registration_sha256=key, **MODE_TRANSFER)
@@ -78,24 +82,44 @@ def main(argv):
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--confirmation", type=Path)
     p.add_argument("--confirmation-count", type=Path)
-    p.add_argument("--original-legal", type=Path)
-    p.add_argument("--confirmation-legal", type=Path)
-    p.add_argument("--count-legal", type=Path)
+    p.add_argument(
+        "--custody",
+        type=Path,
+        help="Operator receipt binding paired wires to native oracle archives and generator Git revisions",
+    )
+    p.add_argument(
+        "--custody-sha256", help="Independent expected SHA-256 of that custody receipt"
+    )
+    p.add_argument(
+        "--worlds-sha256",
+        default=SOURCE_SHA,
+        help="Independent SHA-256 of the registered fit/retro cohort",
+    )
     p.add_argument("--portia-cli", type=Path)
     p.add_argument("--threads", type=int, default=2)
     args = p.parse_args(argv)
-    if args.checkpoint.name != REVISION or digest(args.worlds) != SOURCE_SHA:
+    if args.checkpoint.name != REVISION or digest(args.worlds) != args.worlds_sha256:
         raise ValueError("unexpected stock checkpoint or original public world file")
-    key = registration(args.out_dir)
+    key = registration(args.out_dir, args.worlds_sha256)
     if args.phase == "register":
         print(f"registered {key}", flush=True)
         return
     import torch
+
     torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
+    if args.phase in ("fit", "collect"):
+        if args.portia_cli is None or not args.portia_cli.is_file():
+            raise ValueError("supply --portia-cli for the native snapshot fingerprint")
+        from .writer_archive import load_archive
+        from .writer_capture import fit_worlds
+
+        args.fit_archive = load_archive(args, "original", args.worlds, fit_worlds(args))
     from .writer_capture import stock_fit
+
     if args.phase == "collect":
         stock_fit(args, key)
         return
     from .writer_fit import run
+
     run(args, key)

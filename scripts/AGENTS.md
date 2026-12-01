@@ -98,3 +98,26 @@ nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python -m unittest discover -s scri
 Dynamic worker mounts reject `pin_intents` and `native_slot_replacements`. Export these tensors into the checkpoint before starting the worker.
 
 - `mech_interp/workbench/placement/` runs the registered CPU layer 15–18 intervention pilot on 24 paired public-wire worlds and emits fit-only placement curves plus held-out controls. Its `placement-writer` experiment fits and reloads physical static reader/actuator checkpoints and records separate fit, retrospective and independent confirmation results.
+
+### Static reader and writer placement
+
+`placement-pilot` records the response to a donor activation swap. `placement-writer` fits permanent SwiGLU slots through the Rust compiler, exports each physical checkpoint through `portia-cli export-safetensors --placement-diagnostic`, reloads it and scores both directions. Its fit-only choice uses the edit-specific change versus each arm's strongest mode competitor, with sham and background corrections. The operational decision is the completed production LLMatcher label. Raw first-piece maxima, unmasked vocabulary winners and all-BPE-segmentation grammar outcomes have separate fields. Both guard cohorts and all four physical controls are required for a confirmed result.
+
+For an operator-run study, build `portia-cli` in the active checkout and set `PORTIA_CLI` to its absolute path. Use a fresh output directory for each registered study. The cohort JSON records `world_id`, `fold`, source tree/node/step, segmented public prefixes and effective token IDs for each arm. The separate operator custody receipt uses schema `portia.sql.writer.archive.v1`, the pinned `checkpoint_revision` and a `cohorts` object keyed by `original`, `fresh` and `fresh_count`. Each cohort supplies its `worlds_sha256`, full 40-hex `generator_revision` and `captures` array. Each capture entry supplies its operator-verified `path` relative to the receipt, `sha256` and `generator_revision`. Each native capture must include the per-decision `tape.mode_label_grammar`, original topology compatibility key and its effective tokenizer sibling. Supply independently recorded digests for the receipt and the input cohort. To register and run the fit phases inside the project's Nix shell:
+
+```bash
+placement=(python scripts/portia_mech_interp_workbench.py placement-writer)
+common=(--checkpoint "$CHECKPOINT" --portia-cli "$PORTIA_CLI" --worlds "$PAIRED_WORLDS"
+        --worlds-sha256 "$PAIRED_WORLDS_SHA256" --custody "$OPERATOR_CUSTODY"
+        --custody-sha256 "$CUSTODY_SHA256" --out-dir "$STUDY_DIR" --threads 2)
+"${placement[@]}" register "${common[@]}"
+"${placement[@]}" collect "${common[@]}"
+"${placement[@]}" fit "${common[@]}"
+"${placement[@]}" confirm "${common[@]}" --confirmation "$FRESH_WORLDS" --confirmation-count "$FRESH_COUNT_WORLDS"
+```
+
+The bounded maintainer fixture builds its own two-layer, 32-wide model and tiny tokenizer, loads a Rust-emitted static checkpoint and tests the signed margin and full constrained label on both arms. It finishes locally without downloading weights or opening archived worlds.
+
+```bash
+nix-shell --run 'CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 PORTIA_CLI="$PORTIA_CLI" python -m unittest scripts.tests.test_compiled_writer_workbench'
+```
