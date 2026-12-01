@@ -4,7 +4,7 @@ use crate::compile::{
     compile_cartridge_for_target, compile_model_source, plan_for_model, TargetReadoutPolicy,
 };
 use crate::model_identity::{
-    compute_snapshot_compatibility_key, inspect_cartridge, is_unpatched_base_cartridge_sentinel,
+    compute_snapshot_compatibility_key, inspect_cartridge,
     InspectedCartridge, RuntimeProvenance, WorkerLaunchOptions,
 };
 use crate::{compile_garak, export_safetensors};
@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
 use portia_core::{
-    CheckpointCompatibilityKey, ComputeDtype, LayerIndex, LoopSiteCoord, WireBankKey,
+    CartridgeRequestSpec, CheckpointCompatibilityKey, ComputeDtype, LayerIndex, LoopSiteCoord, WireBankKey,
 };
 use portia_rpc::{run_rpc_stdio_server, serve_unix_socket};
 use portia_sql::SessionMutability;
@@ -324,8 +324,11 @@ pub fn export_safetensors_subcommand(
         println!("{}", serde_json::to_string_pretty(&receipt)?);
         return Ok(());
     }
-    let cart_path = cartridge_json
-        .ok_or_else(|| anyhow::anyhow!("--cartridge-json is required unless --zero-widen-slots is passed"))?;
+    let cart_path = match CartridgeRequestSpec::from_optional_cli_path(cartridge_json) {
+        CartridgeRequestSpec::ExplicitFile(path) => path,
+        CartridgeRequestSpec::UnpatchedBase => bail!("export requires a cartridge manifest"),
+        CartridgeRequestSpec::AutoDefaultForModel => bail!("--cartridge-json is required unless --zero-widen-slots is passed"),
+    };
     let include_banks = bank_selection.include_bank_wire_keys();
     let options = export_safetensors::ExportSafetensorsOptions {
         static_only: bank_selection.is_static_only(),
@@ -346,7 +349,7 @@ pub fn export_safetensors_subcommand(
     };
     let receipt = export_safetensors::export_cartridge_to_safetensors_dir_with_options(
         checkpoint_dir,
-        cart_path,
+        &cart_path,
         out_dir,
         &include_banks,
         copy_unmodified_shards,
@@ -365,16 +368,16 @@ pub fn verify_schedule_subcommand(schedule_json: &Path) -> Result<()> {
 }
 
 fn inspect_manifest_directly(
-    cart_path: &Path,
+    cart_path: Option<&Path>,
     allow_cartridge_model_mismatch: bool,
 ) -> Result<InspectedCartridge> {
     let mut provenance = RuntimeProvenance {
         model_mismatch_override: allow_cartridge_model_mismatch,
         ..Default::default()
     };
-    if is_unpatched_base_cartridge_sentinel(cart_path) {
+    let Some(cart_path) = cart_path else {
         return Ok(InspectedCartridge::UnpatchedBase { provenance });
-    }
+    };
     let bytes = std::fs::read(cart_path)
         .with_context(|| format!("reading cartridge {}", cart_path.display()))?;
     let raw_str = std::str::from_utf8(&bytes)
@@ -429,12 +432,16 @@ pub fn run_fingerprint(
             || p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || is_unpatched_base_cartridge_sentinel(p)
+            || p.to_str().is_some_and(CartridgeRequestSpec::is_unpatched_sentinel)
     });
 
     if let Some(cart_path) = cartridge.or_else(|| model.filter(|_| model_looks_like_cartridge)) {
         let explicit_model = if cartridge.is_some() { model } else { None };
-        let manifest = (!is_unpatched_base_cartridge_sentinel(cart_path)).then_some(cart_path);
+        let selection = CartridgeRequestSpec::from_optional_cli_path(Some(cart_path));
+        let manifest = match &selection {
+            CartridgeRequestSpec::ExplicitFile(path) => Some(path.as_path()),
+            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => None,
+        };
         let inspected = match (explicit_model, model_family) {
             (Some(m), fam) => {
                 let launch_opts = WorkerLaunchOptions {
@@ -452,7 +459,7 @@ pub fn run_fingerprint(
                 };
                 inspect_cartridge(fam, manifest, &launch_opts)?
             }
-            (None, None) => inspect_manifest_directly(cart_path, allow_cartridge_model_mismatch)?,
+            (None, None) => inspect_manifest_directly(manifest, allow_cartridge_model_mismatch)?,
         };
         let summary = match inspected {
             InspectedCartridge::UnpatchedBase { provenance } => CartridgeFingerprintSummary {
