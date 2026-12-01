@@ -391,7 +391,7 @@ impl StageForwardRequest<'_> {
         -> Result<(crate::ir::SidecarBindingReceipt,crate::ir::lowered_plan::SidecarRowMatrices),V2CompilerError> {
         if response.schema_version != "portia-stage-forward-result-v2"
             || response.request_sha256 != request_sha256
-            || !self.mount.observed(self.installed_substrate_sha256, &response.mount)
+            || !self.mount.observed(self.installed_substrate_sha256.sha256(), &response.mount)
             || response.histories.len() != self.histories.len()
             || !self
                 .histories
