@@ -69,7 +69,11 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let fragment: serde_json::Value = serde_json::from_str(&text).unwrap();
     let pairs = fragment["capture"]["pairs"].as_array().unwrap();
     assert_eq!(pairs.len(), 2);
-    assert!(pairs.iter().all(|pair| pair["domain"] == "sql" && pair["raw"]["verdict"] == "fail" && pair["scaffolded"]["verdict"] == "pass"));
+    assert!(pairs.iter().all(|pair| pair["domain"] == "sql" && pair["raw"]["verdict"] == "fail"));
+    assert!(pairs.iter().filter(|pair|pair["split"]=="calibration_fit").all(|pair|pair["scaffolded"]["verdict"]=="pass"));
+    let counts=&fragment["guard_outcomes"]["sql"];
+    let guard_count=pairs.iter().filter(|p|p["split"]=="dev_guard").count() as u64;
+    if guard_count>0 {assert_eq!(counts["rescued"].as_u64().unwrap()+counts["unchanged_fail"].as_u64().unwrap(), guard_count);}
     let binding = &fragment["sidecar"];
     let path = temp_dir.path().join(binding["sidecar_rel_path"].as_str().unwrap());
     let (_, tensors) = portia_compiler::ir::lowered_plan::bind_and_verify_activation_sidecar(

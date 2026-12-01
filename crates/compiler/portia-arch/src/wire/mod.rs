@@ -77,6 +77,14 @@ impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeadwindAudit {
+    #[serde(default)]
+    pub evidence_sha256: String,
+    #[serde(default)]
+    pub guard_twin_count: usize,
+    #[serde(default)]
+    pub guard_background_count: usize,
+    #[serde(default)]
+    pub min_guard_differential_push: f64,
     pub native_projection: bool,
     pub layer: usize,
     pub channels: Vec<usize>,

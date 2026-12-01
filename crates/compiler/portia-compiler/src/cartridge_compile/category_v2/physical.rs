@@ -1,0 +1,344 @@
+//! Bind named, checksummed activation tensors to the actual circuit before physical lowering.
+use super::native_replace::hydrate_native_blocks_and_base_inter;
+use super::spec::{
+    write_json_atomic, BoundCapture, CategoryCompileBundleOutput, CategoryCompileOptions,
+};
+use crate::ir::lowered_plan::{
+    organ_tag, CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
+    CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+};
+use crate::ir::{Circuit, Organ, TriggerHandle};
+use crate::lowering::{
+    compile_circuit, AxisCapture, CaptureRegistry, LocusCapture, ModelGeometryTables,
+};
+use crate::numerics::StateMatrix;
+use crate::solvers::{
+    mlp::{headwind::HeadwindEvidence, margin::MarginAssistCapture},
+    swiglu::ternary::CursorPolarity,
+};
+use anyhow::{bail, ensure, Context, Result};
+use portia_core::{LayerIndex, MountPolicy};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+/// Matrix names in the bound activation sidecar, plus the actual precursor layers
+/// mounted during capture. Every physical leaf names its own evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryCircuitEvidence {
+    pub on_cursor_pre_mlp: String,
+    pub pivot_residuals: String,
+    pub off_cursor_pre_mlp: String,
+    pub captured_after_layers: BTreeSet<LayerIndex>,
+    #[serde(default)]
+    pub polarities: Vec<CursorPolarity>,
+    #[serde(default)]
+    pub passed_twin_pre_mlp: Option<String>,
+    #[serde(default)]
+    pub passed_twin_residuals: Option<String>,
+    #[serde(default)]
+    pub headwind: Option<HeadwindEvidence>,
+    #[serde(default)]
+    pub margin_assist: Option<MarginAssistCapture>,
+}
+
+pub(super) fn needs_physical(c: &Circuit) -> bool {
+    match c {
+        Circuit::Wire(w) => !matches!(
+            (w.organ(), w.trigger()),
+            (Organ::ResidualRotation { .. }, TriggerHandle::Locus(_))
+        ),
+        Circuit::Seq(..) | Circuit::Inhibit { .. } => true,
+        Circuit::Parallel(l, r) => needs_physical(l) || needs_physical(r),
+        Circuit::Scoped { inner, .. } | Circuit::Mounted { inner, .. } => needs_physical(inner),
+    }
+}
+
+pub(super) fn emit(
+    circuit: &Circuit,
+    plan: &LoweredCircuitPlan,
+    options: &CategoryCompileOptions,
+    capture: Option<&BoundCapture>,
+    profile: Option<crate::ir::PlacementProfileReceipt>,
+    model_family: Option<String>,
+    out: &Path,
+) -> Result<CategoryCompileBundleOutput> {
+    ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
+        "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
+    ensure!(
+        options.sibling_pairs.is_empty()
+            && options.twin_family_groups.is_empty()
+            && !options.use_strict_pre_divergence_cursors
+            && options.target_layer.is_none()
+            && options.target_readout_vector.is_empty()
+            && options.promote_unembed.is_none()
+            && options.suppress_unembed.is_none()
+            && options.protected_subspace_rows.is_empty()
+            && options.stock_pass_off_activations.is_empty()
+            && !options.pos0_is_off_state
+            && options.unnormalized_residual_norm.is_none()
+            && options.min_positive_gate_margin.is_none()
+            && options.pair_midpoint_gate_deflation.is_none()
+            && options.pair_midpoint_nullspace_rank.is_none()
+            && !options.protect_stock_pass_stems
+            && options.universal_positive_w_up_carrier.is_none()
+            && options.norm_gram_whiten_lambda.is_none()
+            && options.norm_weight.is_empty(),
+        "physical circuit cannot apply single-slot category geometry or controls"
+    );
+    let stages = circuit.capture_plan()?;
+    ensure!(
+        plan.capture_stages.is_empty() || plan.capture_stages == stages.stages,
+        "declared capture stages disagree with physical circuit"
+    );
+    let allocations = crate::ir::regalloc::allocate_neural_registers(circuit, usize::MAX)?;
+    let supplied: BTreeMap<_, _> = options
+        .slot_obligations
+        .iter()
+        .map(|ob| (ob.obligation_id.as_str(), ob))
+        .collect();
+    ensure!(
+        stages.candidates.len() == allocations.allocated_wires.len(),
+        "capture and allocation disagree on circuit leaf count"
+    );
+    // Validate each leaf before reading any tensor or publishing an artifact.
+    for (candidate, alloc) in stages.candidates.iter().zip(&allocations.allocated_wires) {
+        ensure!(
+            candidate.trigger == alloc.wire.trigger()
+                && candidate.sites.len() == 1
+                && candidate.sites[0].layer.get() == alloc.host_mlp_layer
+                && supplied
+                    .get(candidate.rule.as_str())
+                    .and_then(|ob| ob.physical_capture.as_ref())
+                    .is_some(),
+            "circuit leaf {} ({}) requires its own physical_capture",
+            candidate.rule,
+            organ_tag(alloc.wire.organ())
+        );
+    }
+    ensure!(
+        supplied.len() == options.slot_obligations.len()
+            && supplied.len() == allocations.allocated_wires.len(),
+        "every declared circuit leaf must have one uniquely named physical obligation"
+    );
+    let bound = capture.context("physical circuit requires a checksummed activation sidecar")?;
+    let (capacity, placement_kind) = match &plan.placement {
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
+        } => (*widened_slots, "widened_mlp"),
+        CircuitPlacementKind::StaticHfSafetensors {
+            static_mode: StaticPlacementMode::NativeSlotReplace,
+        } => (0, "native_slot_replace"),
+        CircuitPlacementKind::DynamicRuntimeSpan => (
+            options
+                .widened_slots
+                .context("dynamic physical circuit requires declared widened_slots")?,
+            "dynamic_runtime_span",
+        ),
+        other => bail!("physical circuit cannot be emitted by placement {other:?}"),
+    };
+    let matrix = |name: &str| -> Result<StateMatrix> {
+        let rows = bound
+            .matrices
+            .get(name)
+            .with_context(|| format!("missing physical capture tensor {name:?}"))?;
+        Ok(StateMatrix::from_rows(
+            "category physical circuit capture",
+            rows,
+        )?)
+    };
+    let mut registry = CaptureRegistry::new();
+    let mut bound_sites = BTreeMap::new();
+    let mut margin_by_site = BTreeMap::new();
+    let mut width = None;
+    for (leaf, alloc) in stages.candidates.iter().zip(&allocations.allocated_wires) {
+        let ob = supplied[leaf.rule.as_str()];
+        let layer = LayerIndex::new(alloc.host_mlp_layer);
+        let mount = ob
+            .mount
+            .as_ref()
+            .map_or(MountPolicy::PermanentStatic, super::MountTarget::policy);
+        ensure!(
+            mount == alloc.span.mount && ob.layer_idx == layer.get(),
+            "physical obligation {} differs from the declared layer or mount",
+            leaf.rule
+        );
+        let physical_only = super::spec::CategorySlotObligationSpec {
+            obligation_id: ob.obligation_id.clone(),
+            layer_idx: ob.layer_idx,
+            mount: ob.mount.clone(),
+            physical_capture: ob.physical_capture.clone(),
+            ..Default::default()
+        };
+        ensure!(
+            ob == &physical_only,
+            "physical obligation {} also specifies single-slot category inputs",
+            leaf.rule
+        );
+        let ev = ob
+            .physical_capture
+            .as_ref()
+            .context("missing physical capture")?;
+        ensure!(
+            ev.headwind.is_some() == matches!(alloc.wire.organ(), Organ::DampHeadwind { .. })
+                && ev.passed_twin_pre_mlp.is_some() == ev.headwind.is_some()
+                && ev.passed_twin_residuals.is_some() == ev.headwind.is_some()
+                && ev.margin_assist.is_some()
+                    == matches!(alloc.wire.organ(), Organ::MarginAssist { .. }),
+            "physical evidence differs from declared organ {}",
+            leaf.rule
+        );
+        let on = matrix(&ev.on_cursor_pre_mlp)?;
+        let residual = matrix(&ev.pivot_residuals)?;
+        let off = matrix(&ev.off_cursor_pre_mlp)?;
+        let d = *width.get_or_insert(on.hidden_dim());
+        ensure!(
+            on.hidden_dim() == d
+                && residual.hidden_dim() == d
+                && off.hidden_dim() == d
+                && on.nrows() == residual.nrows(),
+            "physical tensor rows/widths differ for {}",
+            leaf.rule
+        );
+        let stage = ev.captured_after_layers.iter().copied();
+        let identity = (
+            &ev.on_cursor_pre_mlp,
+            &ev.pivot_residuals,
+            &ev.off_cursor_pre_mlp,
+            &ev.captured_after_layers,
+            &ev.polarities,
+        );
+        if let Some(previous) = bound_sites.insert((alloc.wire.trigger(), layer), identity) {
+            ensure!(
+                previous == identity,
+                "conflicting measured tensors for one circuit trigger and site"
+            );
+        }
+        match alloc.wire.trigger() {
+            TriggerHandle::Locus(l) => {
+                ensure!(
+                    ev.polarities.is_empty(),
+                    "unipolar locus cannot consume axis polarities"
+                );
+                registry.bind_locus(
+                    l,
+                    LocusCapture::new(layer, on, residual.clone(), off.clone(), Default::default())
+                        .after_upstream_layers(stage),
+                );
+            }
+            TriggerHandle::Axis(a) => {
+                registry.bind_axis(
+                    a,
+                    AxisCapture::try_new(
+                        layer,
+                        on,
+                        ev.polarities.clone(),
+                        residual.clone(),
+                        off.clone(),
+                        Default::default(),
+                    )?
+                    .after_upstream_layers(stage),
+                );
+            }
+        }
+        match alloc.wire.organ() {
+            Organ::DampHeadwind { passed_twin, .. } => {
+                let passed = matrix(ev.passed_twin_pre_mlp.as_deref().context("missing passing twin capture")?)?;
+                let passed_residuals = matrix(ev.passed_twin_residuals.as_deref().context("missing passing twin residuals")?)?;
+                ensure!(passed.hidden_dim() == d && passed_residuals.hidden_dim() == d
+                    && passed.nrows() == passed_residuals.nrows() && passed.nrows() == residual.nrows(),
+                    "passing twin physical capture dimensions disagree with failed worlds");
+                ensure!(!stages.all_triggers.contains(&(TriggerHandle::Locus(*passed_twin), layer)),
+                    "passing twin cannot override a circuit trigger");
+                registry.bind_locus(*passed_twin,
+                    LocusCapture::new(layer, passed, passed_residuals, off, Default::default())
+                        .after_upstream_layers(ev.captured_after_layers.iter().copied()));
+                let headwind = ev.headwind.clone().context("missing paired-world headwind evidence")?;
+                registry.bind_headwind(alloc.wire.trigger(), layer, headwind.bind(&bound.matrices, layer)?);
+            }
+            Organ::MarginAssist { .. } => {
+                let envelope = ev.margin_assist.as_ref().context("missing margin readouts")?;
+                if let Some(previous) = margin_by_site.insert((alloc.wire.trigger(), layer), envelope) {
+                    ensure!(previous == envelope, "conflicting margin readouts at one circuit trigger and site");
+                }
+                registry.bind_margin_assist(alloc.wire.trigger(), layer, envelope.clone());
+            }
+            Organ::PinIntent { .. } | Organ::ResidualRotation { .. } => {}
+            other => bail!(
+                "physical category leaf {} needs {} checkpoint geometry that is absent from the category capture",
+                leaf.rule, organ_tag(other)
+            ),
+        }
+    }
+    let convention =
+        super::spec::resolve_rmsnorm_convention(options, plan, model_family.as_deref())?;
+    let (blocks, base) = hydrate_native_blocks_and_base_inter(
+        options,
+        Some(&bound.matrices),
+        width.context("empty physical circuit")?,
+        convention,
+    )?;
+    let geometry = ModelGeometryTables {
+        model_id: model_family
+            .clone()
+            .context("physical circuit requires model family")?,
+        base_intermediate_size: base,
+        widened_slot_capacity: capacity,
+        downstream_mlps: blocks.into_iter().map(|(l, b)| (l, b.block)).collect(),
+        ..Default::default()
+    };
+    let mut manifest = compile_circuit(circuit, &registry, &geometry)?.manifest;
+    manifest.placement_profile = profile;
+    manifest.checkpoint_compatibility = plan.topology.as_ref().map(|t| t.compatibility.clone());
+    if let Some(header) = &mut manifest.header {
+        let mut digest = Sha256::new();
+        digest.update(b"portia_category_physical_capture_v1");
+        digest.update(bound.receipt.logical_capture_sha256.as_bytes());
+        digest.update(serde_json::to_vec(circuit)?);
+        digest.update(serde_json::to_vec(&options.slot_obligations)?);
+        digest.update(serde_json::to_vec(&options.native_mlp_blocks)?);
+        header.capture_sha256 = Some(format!("{:x}", digest.finalize()));
+        header
+            .checkpoint_revision
+            .clone_from(&options.checkpoint_revision);
+    }
+    ensure!(
+        options.vocab_patches.is_empty(),
+        "physical circuit captures do not certify auxiliary vocabulary edits"
+    );
+    manifest.verify_schema_integrity_allowing_identity()?;
+    let native_replaced_slots = manifest
+        .native_slot_replacements
+        .iter()
+        .map(|n| n.slot_indices.len())
+        .sum();
+    let bisimulation_holds = manifest.pin_intents.is_empty()
+        && manifest
+            .bisimulation_receipt
+            .as_ref()
+            .is_some_and(|r| r.bisimulation_holds());
+    let mut artifact = serde_json::to_value(&manifest)?;
+    artifact["placement_kind"] = placement_kind.into();
+    write_json_atomic(out, &artifact)?;
+    Ok(CategoryCompileBundleOutput {
+        scaffold_guard_outcomes: BTreeMap::new(),
+        schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
+        model_family,
+        placement_kind: placement_kind.into(),
+        widened_slots: capacity,
+        native_replaced_slots,
+        out_json: out.into(),
+        sham_c1_out_json: None,
+        label_permuted_out_json: None,
+        slot_ablation_out_jsons: vec![],
+        bisimulation_holds,
+        exact_bf16_zero_verified: false,
+        dev_neg_max_gate_bf16: None,
+        dev_neg_exact_zero_fraction: None,
+        manifest,
+    })
+}

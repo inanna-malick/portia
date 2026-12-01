@@ -25,6 +25,7 @@ fn fixture(d: usize) -> (ContrastiveStanceCapture, SidecarRowMatrices) {
         layer_idx: 2,
         hook_point: LayerHookPoint::PreMlpNormalized,
         within_domain_ridge: 0.1,
+        guard_population: BTreeMap::new(),
         pairs: Vec::new(),
     };
     let mut raw = Vec::new();
@@ -73,11 +74,52 @@ fn fixture(d: usize) -> (ContrastiveStanceCapture, SidecarRowMatrices) {
             )
             .unwrap()
             .unwrap();
+            if split == SiblingObservationSplit::DevGuard {
+                capture
+                    .guard_population
+                    .entry(domain)
+                    .or_default()
+                    .insert(pair.world_id.clone());
+            }
             capture.pairs.push(pair);
             gates.push(a.pre_mlp);
             raw.push(a.residual.unwrap());
             clear.push(b.residual.unwrap());
         }
+    }
+    for domain in [StanceDomain::Sql, StanceDomain::Math] {
+        let world = format!("{domain:?}-protected");
+        let task = format!("world {world}");
+        let mut row = vec![0.; d];
+        row[3] = 20.;
+        let (pair, _, _) = StancePair::measure(
+            domain,
+            world,
+            SiblingObservationSplit::DevGuard,
+            habit,
+            &task,
+            "compile-only scaffold",
+            |_| {
+                Ok((
+                    BoundaryGrade::Pass(Witness),
+                    CapturedLayerState {
+                        pre_mlp: row.clone(),
+                        residual: Some(row.clone()),
+                    },
+                ))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        capture
+            .guard_population
+            .entry(domain)
+            .or_default()
+            .insert(pair.world_id.clone());
+        capture.pairs.push(pair);
+        gates.push(row.clone());
+        raw.push(row.clone());
+        clear.push(row);
     }
     let [g, a, b] = capture.tensor_keys();
     (capture, [(g, gates), (a, raw), (b, clear)].into())
@@ -103,14 +145,54 @@ fn domain_whitener_solves_signed_generalized_eigensystem_and_rejects_leakage() {
         let mut duplicate = capture.clone();
         duplicate.pairs[2].world_id = duplicate.pairs[0].world_id.clone();
         assert!(duplicate.fit(&matrices, "sha-r", 2).is_err());
+        assert_eq!(fit.guard_outcomes[&StanceDomain::Math].unchanged_pass, 1);
+        assert_eq!(fit.guard_outcomes[&StanceDomain::Sql].rescued, 1);
+        assert_eq!(fit.protected_gate_rows.len(), 2);
+        let mut missing = capture.clone();
+        missing
+            .guard_population
+            .entry(StanceDomain::Math)
+            .or_default()
+            .insert("omitted".into());
+        assert!(missing.fit(&matrices, "sha-r", 2).is_err());
+        let mut regressed = capture.clone();
+        regressed.pairs[6].scaffolded.verdict = StanceVerdict::Fail;
+        assert!(regressed.fit(&matrices, "sha-r", 2).is_err());
+        let mut no_rescues = capture.clone();
+        for p in &mut no_rescues.pairs {
+            if p.split == SiblingObservationSplit::DevGuard && p.raw.verdict == StanceVerdict::Fail {
+                p.scaffolded.verdict = StanceVerdict::Fail;
+            }
+        }
+        assert_eq!(no_rescues.guard_outcomes()[&StanceDomain::Math].unchanged_fail, 1);
+        assert!(no_rescues.fit(&matrices, "sha-r", 2).is_err());
+        let mut no_guards = capture.clone();
+        no_guards
+            .pairs
+            .iter_mut()
+            .for_each(|p| p.split = SiblingObservationSplit::CalibrationFit);
+        assert!(no_guards.fit(&matrices, "sha-r", 2).is_err());
         let mut coding = capture.clone();
-        coding.pairs[2].domain = StanceDomain::Coding;
+        let mut coding_matrices = matrices.clone();
+        for i in [2, 6] {
+            let mut p = coding.pairs[i].clone();
+            p.domain = StanceDomain::Coding;
+            coding
+                .guard_population
+                .entry(StanceDomain::Coding)
+                .or_default()
+                .insert(p.world_id.clone());
+            coding.pairs.push(p);
+            for rows in coding_matrices.values_mut() {
+                rows.push(rows[i].clone());
+            }
+        }
         assert_eq!(
-            coding.fit(&matrices, "sha-r", 2).unwrap().direction,
+            coding.fit(&coding_matrices, "sha-r", 2).unwrap().direction,
             fit.direction
         );
-        coding.pairs[2].split = SiblingObservationSplit::CalibrationFit;
-        assert!(coding.fit(&matrices, "sha-r", 2).is_err());
+        coding.pairs.last_mut().unwrap().split = SiblingObservationSplit::CalibrationFit;
+        assert!(coding.fit(&coding_matrices, "sha-r", 2).is_err());
         let mut no_sql = capture.clone();
         for p in &mut no_sql.pairs {
             p.domain = StanceDomain::Math;
@@ -209,7 +291,14 @@ fn offline_pair_compiles_to_a_static_slot_without_scaffold_text() {
             assert!(producer
                 .observe(p.world_id.clone(), p.split, &task, |text| {
                     let (grade, residual) = if text == task {
-                        (BoundaryGrade::Fail(Witness), &matrices[&raw][i])
+                        (
+                            if p.raw.verdict == StanceVerdict::Pass {
+                                BoundaryGrade::Pass(Witness)
+                            } else {
+                                BoundaryGrade::Fail(Witness)
+                            },
+                            &matrices[&raw][i],
+                        )
                     } else {
                         (BoundaryGrade::Pass(Witness), &matrices[&clear][i])
                     };

@@ -23,6 +23,7 @@ use std::num::NonZeroU64;
 /// Linker table binding `(handle_id, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub(crate) headwind: BTreeMap<(NonZeroU64, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
         BTreeMap<(NonZeroU64, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,
     pub placement: Option<crate::wire::placement::PlacementMeasurements>,
@@ -35,6 +36,11 @@ impl CaptureRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn bind_headwind(&mut self, trigger: TriggerHandle, layer: LayerIndex, capture: crate::solvers::mlp::headwind::HeadwindCapture) -> &mut Self {
+        self.headwind.insert((trigger.raw_id(),layer),capture);
+        self
     }
 
     pub fn bind_margin_assist(

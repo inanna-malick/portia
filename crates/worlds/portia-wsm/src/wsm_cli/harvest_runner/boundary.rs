@@ -80,6 +80,61 @@ impl HarvestCapture<'_> {
         Ok((grade_boundary(seed, world, token_ids, observation)?, state))
     }
 
+    fn observe_stance(
+        &self,
+        worker: &mut StdioQwenWorkerClient,
+        seed: &QuantitativeSeed,
+        split: SiblingObservationSplit,
+        collector: &mut StanceCollector,
+    ) -> Result<()> {
+        if !seed
+            .evidence()?
+            .epistemic_reading()
+            .habits
+            .contains(&collector.habit())
+        {
+            return Ok(());
+        }
+        let (world, rendered) = seed.instantiate()?;
+        collector.observe(
+            serde_json::to_string(&seed.root)?,
+            split,
+            &rendered.user_prompt,
+            |prompt| {
+                let (grade, state) = self.quantitative_probe(worker, seed, &world, prompt, true)?;
+                let grade = match grade {
+                    BoundaryGrade::Pass(e) => BoundaryGrade::Pass(e.witness),
+                    BoundaryGrade::Fail(e) => BoundaryGrade::Fail(e.witness),
+                    BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
+                };
+                Ok((grade, state))
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Select InternalDev worlds by the same generator coordinates and native habit predicate,
+    /// independently of the checkpoint's raw or scaffolded answers.
+    pub(super) fn collect_stance_guards(
+        &self,
+        worker: &mut StdioQwenWorkerClient,
+        roots: usize,
+        collector: &mut StanceCollector,
+    ) -> Result<()> {
+        for index in 0..roots {
+            let root = LatentRootId::new(
+                CategoryPartition::InternalDev,
+                CategoryDomainKind::Reduction,
+                self.seed,
+                index as u64,
+            );
+            let (pair, _) = generate_quantitative_twin(root, index, self.magnitude_band)?;
+            let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
+            self.observe_stance(worker, &seed, SiblingObservationSplit::DevGuard, collector)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn mine_quantitative_boundaries<'a>(
         &self,
         worker: &mut StdioQwenWorkerClient,
@@ -97,29 +152,12 @@ impl HarvestCapture<'_> {
             );
             let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
             if let Some(collector) = stance.as_deref_mut() {
-                let expected = seed.evidence()?;
-                if expected
-                    .epistemic_reading()
-                    .habits
-                    .contains(&collector.habit())
-                {
-                    let (world, rendered) = seed.instantiate()?;
-                    collector.observe(
-                        serde_json::to_string(&seed.root)?,
-                        SiblingObservationSplit::CalibrationFit,
-                        &rendered.user_prompt,
-                        |arm| {
-                            let (grade, state) =
-                                self.quantitative_probe(worker, &seed, &world, arm, true)?;
-                            let grade = match grade {
-                                BoundaryGrade::Pass(e) => BoundaryGrade::Pass(e.witness),
-                                BoundaryGrade::Fail(e) => BoundaryGrade::Fail(e.witness),
-                                BoundaryGrade::Inapplicable => BoundaryGrade::Inapplicable,
-                            };
-                            Ok((grade, state))
-                        },
-                    )?;
-                }
+                self.observe_stance(
+                    worker,
+                    &seed,
+                    SiblingObservationSplit::CalibrationFit,
+                    collector,
+                )?;
             }
             let twin = seed.mine_boundary(seed.clone(), |candidate| {
                 let (world, prompt) = candidate.instantiate()?;
@@ -230,7 +268,7 @@ mod tests {
         let assisted_answer =
             synthesize_reference_reduction_observation(assisted_world).response_text;
         let scaffold = "offline calibration instruction";
-        let lookup = BTreeMap::from([
+        let mut lookup = BTreeMap::from([
             (
                 formatted(&format!("{}\n{scaffold}", prompts.right.user_prompt)),
                 (303, assisted_answer),
@@ -241,6 +279,36 @@ mod tests {
                 (202, "#### 99999999999".to_owned()),
             ),
         ]);
+        for i in 0..2 {
+            let root = LatentRootId::new(
+                CategoryPartition::InternalDev,
+                CategoryDomainKind::Reduction,
+                94,
+                i,
+            );
+            let (dev, rendered) =
+                generate_quantitative_twin(root, i as usize, MagnitudeProfile::Mixed).unwrap();
+            let CategoryWorldSpec::Reduction(world) = &dev.right else {
+                unreachable!()
+            };
+            let answer = synthesize_reference_reduction_observation(world).response_text;
+            let marker = 400 + i * 100;
+            lookup.insert(
+                formatted(&rendered.right.user_prompt),
+                (
+                    marker,
+                    if i == 0 {
+                        answer.clone()
+                    } else {
+                        "#### 99999999999".into()
+                    },
+                ),
+            );
+            lookup.insert(
+                formatted(&format!("{}\n{scaffold}", rendered.right.user_prompt)),
+                (marker + 1, answer),
+            );
+        }
         let lookup_path = dir.path().join("lookup.json");
         fs::write(&lookup_path, serde_json::to_vec(&lookup).unwrap()).unwrap();
         let script_path = dir.path().join("worker.py");
@@ -294,7 +362,7 @@ for line in sys.stdin:
         let out_json = dir.path().join("math.json");
         let mut stance = StanceCollector::new(
             StanceProbeConfig {
-                habit: portia_core::domain::epistemic::CognitiveHabit::IsolateDistractors,
+                habit: portia_core::domain::epistemic::CognitiveHabit::InspectBeforeCommitting,
                 scaffold: scaffold.into(),
                 within_domain_ridge: 0.1,
                 out_json: out_json.clone(),
@@ -307,6 +375,9 @@ for line in sys.stdin:
         let measurements = capture
             .mine_quantitative_boundaries(&mut worker, std::iter::once(&pair), Some(&mut stance))
             .unwrap();
+        capture
+            .collect_stance_guards(&mut worker, 2, &mut stance)
+            .unwrap();
         stance.finish().unwrap();
         let json = fs::read_to_string(out_json).unwrap();
         assert!(!json.contains(scaffold));
@@ -314,6 +385,10 @@ for line in sys.stdin:
         assert_eq!(
             fragment["capture"]["pairs"][0]["scaffolded"]["verdict"],
             "pass"
+        );
+        assert_eq!(
+            fragment["guard_outcomes"]["math"],
+            serde_json::json!({"rescued":1,"regressed":0,"unchanged_pass":1,"unchanged_fail":0})
         );
         let receipt = &fragment["sidecar"];
         let (_, rows) = bind_and_verify_activation_sidecar(
@@ -323,9 +398,12 @@ for line in sys.stdin:
             receipt["logical_capture_sha256"].as_str(),
         )
         .unwrap();
-        assert_eq!(rows["stance.raw_pre_mlp.1"], [[202.]]);
-        assert_eq!(rows["stance.raw_residual.1"], [[203.]]);
-        assert_eq!(rows["stance.scaffolded_residual.1"], [[304.]]);
+        assert_eq!(rows["stance.raw_pre_mlp.1"], [[202.], [400.], [500.]]);
+        assert_eq!(rows["stance.raw_residual.1"], [[203.], [401.], [501.]]);
+        assert_eq!(
+            rows["stance.scaffolded_residual.1"],
+            [[304.], [402.], [502.]]
+        );
         assert_eq!(measurements.passes, vec![vec![101.]]);
         assert_eq!(measurements.failures, vec![vec![202.]]);
         let [receipt] = measurements.receipts.as_slice() else {

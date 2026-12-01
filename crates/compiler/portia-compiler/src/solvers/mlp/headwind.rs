@@ -1,10 +1,12 @@
 //! Differential native-channel attribution on paired, post-normalization MLP inputs.
+mod evidence;
 use crate::discovery::DownstreamSwigluBlock;
 use crate::error::V2CompilerError;
 use crate::export_safetensors::compute_native_base_triplet_sha256;
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, silu_f64, StateMatrix};
 use crate::wire::HeadwindAudit;
 use crate::wire::WireNativeMlpReplaceSpecJson;
+pub use evidence::{HeadwindCapture, HeadwindEvidence, HeadwindWorldRow};
 use half::bf16;
 
 #[derive(Debug)]
@@ -211,6 +213,10 @@ pub(crate) fn fit_damping(
             audit: HeadwindAudit {
                 layer: native.layer_idx,
                 channels: candidates.iter().take(max_channels).map(|c| c.id).collect(),
+                evidence_sha256: String::new(),
+                guard_twin_count: 0,
+                guard_background_count: 0,
+                min_guard_differential_push: 0.,
                 twin_count: failed.nrows(),
                 background_count: background.nrows(),
                 differential_push: push,
@@ -247,6 +253,10 @@ pub(crate) fn fit_damping(
     let audit = HeadwindAudit {
         layer: native.layer_idx,
         channels: ids,
+        evidence_sha256: String::new(),
+        guard_twin_count: 0,
+        guard_background_count: 0,
+        min_guard_differential_push: 0.,
         twin_count: failed.nrows(),
         background_count: background.nrows(),
         differential_push: selected.iter().map(|c| c.push).sum(),
@@ -257,12 +267,104 @@ pub(crate) fn fit_damping(
     Ok(DampingFit::Native { replacement, audit })
 }
 
+/// Measure the signed decrease in the wrong-minus-right direction on *each* held-out
+/// world and the largest deployed drift on independent background worlds.
+pub(crate) fn verify_guard(
+    capture: &HeadwindCapture,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    effect: impl Fn(&[f64]) -> Result<Vec<f64>, V2CompilerError>,
+) -> Result<(), V2CompilerError> {
+    let axis = normalize_unit_vec(axis).ok_or_else(|| invalid("invalid headwind readout axis"))?;
+    let deployed = |rows: &StateMatrix, i| -> Result<Vec<f64>, V2CompilerError> {
+        let x: Vec<_> = rows
+            .row(i)
+            .iter()
+            .map(|v| bf16::from_f64(*v).to_f64())
+            .collect();
+        let delta = effect(&x)?;
+        if delta.len() != axis.len() || !delta.iter().all(|v| v.is_finite()) {
+            return Err(invalid("invalid held-out damping effect"));
+        }
+        Ok(delta)
+    };
+    let mut worst = f64::INFINITY;
+    for i in 0..capture.failed.nrows() {
+        let advantage = dot_f64(&axis, &deployed(&capture.passed, i)?)
+            - dot_f64(&axis, &deployed(&capture.failed, i)?);
+        if !advantage.is_finite() || advantage <= 0. {
+            return Err(invalid(
+                "no differential damping on a withheld headwind pair",
+            ));
+        }
+        worst = worst.min(advantage);
+    }
+    let mut max_bg: f64 = 0.;
+    for i in 0..capture.background.nrows() {
+        let drift = l2_norm(&deployed(&capture.background, i)?);
+        if !drift.is_finite() || drift > audit.epsilon_bg {
+            return Err(invalid(format!(
+                "held-out headwind background drift {drift} exceeds {}",
+                audit.epsilon_bg
+            )));
+        }
+        max_bg = max_bg.max(drift);
+    }
+    audit.evidence_sha256 = capture.digest()?;
+    audit.guard_twin_count = capture.failed.nrows();
+    audit.guard_background_count = capture.background.nrows();
+    audit.min_guard_differential_push = worst;
+    audit.max_background_l2 = max_bg;
+    Ok(())
+}
+
+pub(crate) fn native_delta(
+    native: &DownstreamSwigluBlock,
+    edit: &WireNativeMlpReplaceSpecJson,
+    x: &[f64],
+) -> Vec<f64> {
+    let n = edit.slot_indices.len();
+    let bf = |v: f64| bf16::from_f64(v).to_f64();
+    let mut effect = vec![0.; native.hidden_dim];
+    for (col, &id) in edit.slot_indices.iter().enumerate() {
+        let dot = |weights: &[f64]| weights.iter().zip(x).map(|(w, x)| bf(*w) * x).sum::<f64>();
+        let a = silu_f64(dot(native.w_gate.row(id))) * dot(native.w_up.row(id));
+        for (r, v) in effect.iter_mut().enumerate() {
+            *v += a
+                * (bf(f64::from(edit.down_cols[r * n + col])) - bf(native.w_down_cols.row(id)[r]));
+        }
+    }
+    effect
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::{Locus, Organ};
     use crate::lowering::{compile_circuit, CaptureRegistry, LocusCapture, ModelGeometryTables};
     use portia_core::LayerIndex;
+
+    fn provenance(
+        fail: &StateMatrix,
+        pass: &StateMatrix,
+        bg: &StateMatrix,
+        axis: &[f64],
+    ) -> HeadwindEvidence {
+        let label = |prefix: &str, m: &StateMatrix| {
+            (0..m.nrows())
+                .map(|i| HeadwindWorldRow::measure(format!("{prefix}-{i}"), m.row(i)))
+                .collect()
+        };
+        HeadwindEvidence {
+            wrong_minus_right_sha256: HeadwindWorldRow::digest(axis),
+            fit_failed: label("fit", fail),
+            fit_passed: label("fit", pass),
+            fit_background: label("bg-fit", bg),
+            guard_failed: label("guard", fail),
+            guard_passed: label("guard", pass),
+            guard_background: label("bg-guard", bg),
+        }
+    }
 
     fn matrix(rows: &[[f64; 4]]) -> StateMatrix {
         StateMatrix::from_rows(
@@ -314,6 +416,41 @@ mod tests {
             ..Default::default()
         };
         geometry.downstream_mlps.insert(2, native.clone());
+        let axis = [1., 0., 0., 0.];
+        let proof = provenance(&fail, &pass, &bg, &axis);
+        let bind = |rows: HeadwindEvidence| rows.bind_rows(fail.clone(), pass.clone(), bg.clone());
+        assert!(compile_circuit(&circuit, &captures, &geometry).is_err());
+        let mut crossed = proof.clone();
+        crossed.fit_passed.swap(0, 1);
+        assert!(bind(crossed).is_err());
+        let mut leaked = proof.clone();
+        leaked.guard_background[0].world_id = leaked.fit_failed[0].world_id.clone();
+        assert!(bind(leaked).is_err());
+        let mut swapped = proof.clone();
+        swapped.fit_failed[1].row_sha256 = swapped.fit_failed[0].row_sha256.clone();
+        captures.bind_headwind(
+            crate::ir::TriggerHandle::Locus(failed),
+            layer,
+            bind(swapped).unwrap(),
+        );
+        assert!(compile_circuit(&circuit, &captures, &geometry).is_err());
+        let mut busy_guard = proof.clone();
+        busy_guard.guard_background = (0..fail.nrows())
+            .map(|i| HeadwindWorldRow::measure(format!("busy-{i}"), fail.row(i)))
+            .collect();
+        captures.bind_headwind(
+            crate::ir::TriggerHandle::Locus(failed),
+            layer,
+            busy_guard
+                .bind_rows(fail.clone(), pass.clone(), fail.clone())
+                .unwrap(),
+        );
+        assert!(compile_circuit(&circuit, &captures, &geometry).is_err());
+        captures.bind_headwind(
+            crate::ir::TriggerHandle::Locus(failed),
+            layer,
+            bind(proof).unwrap(),
+        );
         let out = compile_circuit(&circuit, &captures, &geometry).unwrap();
         let edit = &out.manifest.native_slot_replacements[0];
         assert_eq!(edit.slot_indices, [0, 1]);
@@ -381,6 +518,13 @@ mod tests {
             ..Default::default()
         };
         geom.downstream_mlps.insert(2, native);
+        captures.bind_headwind(
+            crate::ir::TriggerHandle::Locus(failed),
+            layer,
+            provenance(&fail, &pass, &bg, &basis(4, 1.))
+                .bind_rows(fail.clone(), pass.clone(), bg.clone())
+                .unwrap(),
+        );
         let out = compile_circuit(&program, &captures, &geom).unwrap();
         assert!(out.manifest.native_slot_replacements.is_empty());
         let entry = &out.manifest.permanent_static[&layer][0];
