@@ -148,6 +148,7 @@ pub(crate) fn capture(
 // interval endpoints alone do not identify interchangeable states. Carry the chosen sites
 // until Rust can project each actual allocation to its unique physical probe contexts.
 const MAX_PLACEMENT_ASSIGNMENTS: usize = 65_536;
+const MAX_PLACEMENT_TRANSFERS: usize = 16_777_216;
 
 struct State {
     steps: Vec<usize>,
@@ -211,6 +212,9 @@ fn assignments(
         Circuit::Seq(a, b) | Circuit::Parallel(a, b) | Circuit::Inhibit { high: a, low: b } => {
             let left = assignments(a, mount, sites, cursor, t)?;
             let right = assignments(b, mount, sites, cursor, t)?;
+            if left.len().saturating_mul(right.len()) > MAX_PLACEMENT_TRANSFERS {
+                return Err(error(format!("placement join exceeds {MAX_PLACEMENT_TRANSFERS} transfers; narrow the measured candidate bands")));
+            }
             let mut states = Vec::new();
             for l in &left {
                 for r in &right {
