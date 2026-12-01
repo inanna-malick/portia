@@ -309,8 +309,9 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         if let Some(result) = super::operations::semantic::clipboard_outcome(
             wire, &key, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
         )? {
-            super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
-            if !matches!(result, FitDisposition::Fitted { .. }) {
+            if matches!(result, FitDisposition::Fitted { .. }) {
+                super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
+            } else {
                 for k in &measured_kernels {
                     if k.receivers.iter().any(|r| matches!(r,FitReceiver::Clipboard {leaf,..} if leaf==&key)) {
                         stages.retain(|s| s.key!=k.key);
