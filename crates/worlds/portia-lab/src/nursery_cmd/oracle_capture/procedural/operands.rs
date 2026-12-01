@@ -190,7 +190,7 @@ pub(super) fn record_native_origins(
     Ok(())
 }
 
-pub(super) fn bind(
+pub(in crate::nursery_cmd::oracle_capture) fn bind(
     plan: &LoweredSqlCircuitPlan,
     evidence: &mut FitEvidence,
     geometry: &BTreeMap<String, Vec<Vec<f64>>>,
