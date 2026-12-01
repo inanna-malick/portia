@@ -332,6 +332,11 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     let Some(syntax) = parse(&reference) else {
         return Ok(false);
     };
+    if let Some(broader) = projection::before_displayed_filter(&syntax) {
+        if observed_query(db, turn, reads, &broader.to_string(), None)? {
+            return Ok(true);
+        }
+    }
     let Some([total, count, population]) = mean_components(&syntax) else {
         return Ok(empty_from_count(db, turn, reads, &syntax)?
             || join::observed(db, turn, reads, &syntax)?);

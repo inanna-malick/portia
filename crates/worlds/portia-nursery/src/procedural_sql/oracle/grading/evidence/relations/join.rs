@@ -117,21 +117,28 @@ impl<'a> Side<'a> {
             let Some(q) = parse(sql) else { continue };
             let Some(s) = select(&q) else { continue };
             let [from] = s.from.as_slice() else { continue };
-            let Some((name, alias)) = base_table(&from.relation) else {
+            if q.with.is_some() || !row_projection(s) {
                 continue;
-            };
-            if !name.eq_ignore_ascii_case(self.name)
-                || q.with.is_some()
-                || !from.joins.is_empty()
-                || !row_projection(s)
-            {
+            }
+            // A key may reach this table through a public label lookup. Keep that
+            // query intact so a change of label or membership replays on each mutant.
+            let mut sources = std::iter::once(&from.relation)
+                .chain(from.joins.iter().map(|join| &join.relation))
+                .filter_map(base_table)
+                .filter(|(name, _)| name.eq_ignore_ascii_case(self.name));
+            let Some((_, alias)) = sources.next() else { continue };
+            if sources.next().is_some() {
                 continue;
             }
             let origins = portia_sql::projected_origins(db, sql, self.name)?;
             let labels = &page.relation.columns;
             let mut available = BTreeMap::new();
-            if let Some(predicate) = &s.selection {
-                equalities(predicate, &alias.name.value, &mut available);
+            // An unqualified predicate on a joined row may constrain another
+            // table. Only direct physical projections supply keys in that case.
+            if from.joins.is_empty() {
+                if let Some(predicate) = &s.selection {
+                    equalities(predicate, &alias.name.value, &mut available);
+                }
             }
             // SQLite's own origin metadata excludes invented columns and computed constants.
             for (origin, label) in origins.iter().zip(labels) {

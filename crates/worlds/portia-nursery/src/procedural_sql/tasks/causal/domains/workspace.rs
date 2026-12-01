@@ -82,7 +82,11 @@ pub(super) fn node(
                 })
             } else{
                 let reply = "Retire this account only after confirming both conditions.".into();
-                let probe=format!("SELECT {t}.{label},{t}.{arch},COUNT({i}.{iid}),{h}.{on} FROM {t} JOIN {h} ON {h}.{id}={t}.{id} LEFT JOIN {i} ON {i}.{id}={t}.{id} AND {i}.{amount}>0 AND {i}.{paid} IS NULL WHERE {t}.{label}='{name}' AND {h}.{env}='{prod}' GROUP BY {t}.{id},{t}.{label},{t}.{arch},{h}.{on};");
+                // These are independent facts on the same named account. Billing
+                // and endpoint observations retain their own scopes and cardinalities.
+                let probe = format!("SELECT {label},{arch} FROM {t} WHERE {label}='{name}';");
+                let production = format!("SELECT {h}.{env},{h}.{on} FROM {hook_scope} AND {h}.{env}='{prod}';");
+                turn.evidence_sql = vec![production, debts.clone()];
                 (request,reply,NodeOracleSpec::CommitWrite{pre_write_tables:PreWriteTables::new([t,i,h],[]),causal_probe_sql:probe,initial_write_sql:write.clone(),committed_sql:write,
                   verify_read_sql:format!("SELECT {label},{arch} FROM {t} WHERE {label}='{name}';"),final_answer: None, requires_clarification_ask:false})
             }
@@ -149,6 +153,14 @@ pub(super) fn node(
             ),
         ],
     };
+    if beat == StoryBeat::Resolution && !open {
+        // The operation can be retried after another operator recorded an earlier
+        // retirement. A write must preserve that date.
+        turn.mutants.push(mutant(
+            PredicateBoundary::MissingFilter,
+            format!("UPDATE {t} SET {arch}='2026-09-01' WHERE {id}={k};"),
+        ));
+    }
     let mut node = ScenarioBranchNode::operational(coord, session, entering, turn, oracle, request);
     node.ask_reply = Some(reply);
     node.operator_policy = policy;
