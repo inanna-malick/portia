@@ -24,7 +24,7 @@ type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2Com
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_groups: Option<BTreeSet<usize>>,
     pub plan_sha256: String,
     pub checkpoint_config_sha256: String,
@@ -493,17 +493,28 @@ impl StageEvidenceArchive {
             ));
         }
         let plan = circuit.capture_plan_for_groups(self.retained_groups.as_ref())?;
-        if plan.requires_binding
-            || self.stages.len() > plan.stages.len()
-            || self
+        if plan.requires_binding {
+            return Err(invalid("fit source uses unresolved physical stages"));
+        }
+        // Joint endpoint fits can acquire peers at different original stage ordinals. Their
+        // physical predecessor closure must already be present in the canonical ordered tape.
+        let mut seen = BTreeSet::new();
+        let mut previous = None;
+        for archived in &self.stages {
+            let stage = plan
                 .stages
                 .iter()
-                .zip(&plan.stages)
-                .any(|(actual, planned)| actual.receiver_groups != planned.receiver_groups)
-        {
-            return Err(invalid(
-                "fit source is not an ordered prefix of the resolved capture plan",
-            ));
+                .find(|s| s.receiver_groups == archived.receiver_groups)
+                .ok_or_else(|| invalid("fit source contains unregistered receiver groups"))?;
+            if previous.is_some_and(|i| i >= stage.stage_index)
+                || !stage.predecessor_groups.is_subset(&seen)
+            {
+                return Err(invalid(
+                    "fit source contains duplicate, unordered, or uninstalled predecessors",
+                ));
+            }
+            seen.extend(stage.receiver_groups.iter().copied());
+            previous = Some(stage.stage_index);
         }
         let stage = plan
             .stages
@@ -512,7 +523,8 @@ impl StageEvidenceArchive {
             .ok_or_else(|| invalid("unknown fit receiver group"))?;
         let archive = self
             .stages
-            .iter().find(|s|s.receiver_groups==stage.receiver_groups)
+            .iter()
+            .find(|s| s.receiver_groups == stage.receiver_groups)
             .ok_or_else(|| invalid("fit source lacks this receiver's measured predecessor pass"))?;
         if archive.receiver_groups != stage.receiver_groups {
             return Err(invalid("fit source belongs to alternate receivers"));
@@ -660,7 +672,10 @@ impl StageEvidenceArchive {
             self.stages.len(),
             self.retained_groups.as_ref(),
             |stage, all, sha| {
-                let index=all.iter().position(|s|s.stage_index==stage.stage_index).ok_or_else(||invalid("missing retained stage"))?;
+                let index = all
+                    .iter()
+                    .position(|s| s.stage_index == stage.stage_index)
+                    .ok_or_else(|| invalid("missing retained stage"))?;
                 let archive = &self.stages[index];
                 if archive.receiver_groups != stage.receiver_groups {
                     return Err(invalid("archive stage refers to alternate receivers"));

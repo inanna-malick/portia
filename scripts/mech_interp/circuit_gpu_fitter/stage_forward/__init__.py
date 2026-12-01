@@ -11,8 +11,7 @@ import torch
 from safetensors.torch import save
 
 from portia_schemas._json import Field, parse_json
-from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
-from worker_common.checkpoint.verified_banks import VerifiedBankRelease
+from worker_common.banks import canonical_manifest_bank, resolve_declared_bank, resolve_fallback_bank_key
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from ..wire import identifier, members, sha256
@@ -94,7 +93,9 @@ def _read_request(path):
 
 
 def _projected_resolver(manifest, plan):
-    available = (manifest or {}).get("banks", {})
+    # An empty layer map is valid padding in a projection and mounts no hardware.
+    bank_layers = (manifest or {}).get("banks", {})
+    available = {bank for bank, layers in bank_layers.items() if any(layers.values())}
     if plan is None:
         if available:
             raise ValueError("a phase-switched stage needs its declared bank routing plan")
@@ -109,14 +110,12 @@ def _projected_resolver(manifest, plan):
             route.get(key).fail("duplicate bank declaration")
         return frozenset(entries)
     steered, passthrough = banks("steered_banks"), banks("declared_base_passthrough_banks")
-    if steered & passthrough or "Base" not in passthrough or not available.keys() <= steered:
+    if steered & passthrough or "Base" not in passthrough or not available <= steered:
         raise ValueError("stage rows and declared bank routing partition disagree")
     # The Rust planner authorizes a subset of the final groups for each intervention.
     # A bank whose groups are all absent in this arm physically resolves to stock.
-    active = frozenset(available)
-    projection = VerifiedBankRelease(manifest or {}, active, passthrough | (steered - active),
-                                     replay_sha256="", recurrent_shutter_sha256=None)
-    return lambda requested: resolve_fallback_bank_key(requested, available, projection)
+    projected_passthrough = passthrough | (steered - available)
+    return lambda requested: resolve_declared_bank(requested, available, steered, projected_passthrough)
 
 
 def _fingerprint(checkpoint, manifest, native_path):
