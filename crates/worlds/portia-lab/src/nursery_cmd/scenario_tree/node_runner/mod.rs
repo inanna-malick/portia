@@ -253,9 +253,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         .as_deref()
         .map(WorkerTransport::bank_resolution_policy)
         .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
-    let wire_style = worker
-        .as_deref()
-        .map(|w| w.provenance().qwen_turn_wire_style())
+    let live_wire_style = worker.as_deref().map(|w| w.provenance().qwen_turn_wire_style());
+    let wire_style = live_wire_style
         .or_else(|| {
             portia_core::ModelFamily::parse_flexible(&cfg.model)
                 .ok()
@@ -538,6 +537,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         lineage: receipt_lineage,
         turns_executed: events.len(),
         worker_slot,
+        wire_style: live_wire_style,
         kv_entry,
         elapsed_ms,
         turns: compact_turns,

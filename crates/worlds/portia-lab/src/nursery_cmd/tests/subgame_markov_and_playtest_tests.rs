@@ -320,14 +320,21 @@ fn regrade_preserves_custom_parent_state_across_siblings_and_observed_rescues() 
 fn regrade_checks_prompt_echo_against_the_archived_request() {
     use portia_nursery::procedural_sql::{NodeEvalVerdict, ObservedTurnStep, OracleFailure};
     let (bank, ..) = build_markov_custom_default_two_room_bank();
-    let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         loaded_bank: Some(bank.clone()), self_check: true, ..Default::default()
     }).unwrap();
+    let wire = serde_json::to_value(&report).unwrap();
+    assert!(wire["episodes"][0]["nodes"][0].get("wire_style").is_none());
+    let mut report: crate::nursery_cmd::scenario_tree::ProceduralTreeSweepReport =
+        serde_json::from_value(wire).unwrap();
     let root = &mut report.episodes[0].nodes[0];
+    assert!(root.wire_style.is_none());
+    root.wire_style = Some(portia_core::QwenTurnWireStyle::PostThinkDirect);
     assert!(root.verdict.is_pass());
     let ObservedTurnStep::Result { payload, .. } = &root.turns.last().unwrap().action else { unreachable!() };
     root.user_prompt.clone_from(&payload.summary);
     let regraded = crate::nursery_cmd::scenario_tree::regrade_report_with_bank(report, &bank).unwrap();
+    assert_eq!(regraded.episodes[0].nodes[0].wire_style, Some(portia_core::QwenTurnWireStyle::PostThinkDirect));
     assert_eq!(regraded.episodes[0].nodes[0].verdict,
         NodeEvalVerdict::Failed { failure: OracleFailure::InvalidCompletion });
 }
