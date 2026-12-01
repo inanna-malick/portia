@@ -80,8 +80,8 @@ pub fn verify_phase_carrier(
     let baseline = InstalledSubstrate::read(installed)?;
     let probe = InstalledSubstrate::read(candidate)?;
     ensure!(
-        baseline.files == witness.baseline_files
-            && probe.files == witness.source_files
+        baseline == witness.baseline
+            && probe == witness.producer
             && witness.producer_slot_lo == placement.start
             && placement.end.checked_sub(placement.start) == witness.probe_count.checked_mul(2),
         "phase measurements do not bind the installed substrate and allocated bank rows"

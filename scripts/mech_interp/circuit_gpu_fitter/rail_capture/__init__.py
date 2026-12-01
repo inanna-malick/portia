@@ -155,10 +155,10 @@ def capture_rail(request_path: Path, response_path: Path, *, baseline: Path, pro
         "consumer": [len(prefixes), request["effective_vocab"], request["hidden_size"]],
         "base_guard_logits": guard_shape, "producer_guard_logits": guard_shape,
     }
-    source_files, baseline_files = request["producer"]["files"], request["baseline"]["files"]
     request_sha = hashlib.sha256(raw).hexdigest()
     metadata = {
-        "source_files": _json(source_files), "baseline_files": _json(baseline_files),
+        "producer_sha256": request["producer"]["sha256"],
+        "baseline_sha256": request["baseline"]["sha256"],
         "prefixes": _json(prefixes), "consumer_layer": str(request["layer"]),
         "guard_input_ids": _json(guards), "request_sha256": request_sha,
         "ordered_guard_sha256": "0" * 64,
@@ -194,7 +194,7 @@ def capture_rail(request_path: Path, response_path: Path, *, baseline: Path, pro
             capture_sha = hashlib.file_digest(stream, "sha256").hexdigest()
         sidecar = response_path.with_name(f"{response_path.stem}.{capture_sha}.safetensors")
         witness = {key: request[key] for key in ("frame", "producer_slot_lo", "probe_count", "amplitude", "consumer_prefixes")}
-        witness.update(source_files=source_files, baseline_files=baseline_files, request_sha256=request_sha,
+        witness.update(producer=request["producer"], baseline=request["baseline"], request_sha256=request_sha,
                        capture_file=sidecar.name, capture_sha256=capture_sha)
         receipt = Path(temp) / "receipt"
         with receipt.open("wb") as stream:

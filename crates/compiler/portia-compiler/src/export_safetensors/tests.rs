@@ -1033,6 +1033,19 @@ fn verify_transport_case(prepare: &str) {
     // reader is not interchangeable with its gain-compensated margin projection.
     let consumer=portia_core::LayerIndex::new(1);
     let checkpoint=dir.join("producer");
+    if prepare == "prepare_rail" {
+        // Named HF templates enter the worker tokenizer hash independently of the
+        // top-level shard inventory. Changing only one must invalidate the rail.
+        let templates = checkpoint.join("chat_templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        let added = templates.join("rail-test.jinja");
+        std::fs::write(&added, "{{ messages }}").unwrap();
+        let changed = portia_arch::wire::deployment::InstalledSubstrate::read(&checkpoint).unwrap();
+        assert_eq!(changed.files, original.producer.files);
+        assert_ne!(changed.worker_tokenizer_sha256, original.producer.worker_tokenizer_sha256);
+        assert!(verify_installed_rail_producer(&checkpoint, &original).is_err());
+        std::fs::remove_file(added).unwrap();
+    }
     let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
         "model.layers.1.post_attention_layernorm.weight").unwrap();
     let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
