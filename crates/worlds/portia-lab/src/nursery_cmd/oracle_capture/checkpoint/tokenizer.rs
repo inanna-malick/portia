@@ -1,15 +1,10 @@
 //! The worker supplies the serialized backend it actually used. Its SHA-256 identifies both
 //! the recovery source and the immutable vocabulary used to replay a published capture.
-use super::output_parent;
 use anyhow::{ensure, Context, Result};
 use lark_bpe_proptest::TokenizerHarness;
-use serde::{Deserialize, Serialize};
+use portia_arch::bpe_encoder::TokenizerBinding;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::File,
-    io::{BufReader, ErrorKind, Write},
-    path::Path,
-};
+use std::path::Path;
 
 pub(in crate::nursery_cmd::oracle_capture) struct CaptureTokenizer {
     pub(in crate::nursery_cmd::oracle_capture) bytes: Vec<u8>,
@@ -69,12 +64,6 @@ pub(in crate::nursery_cmd) fn encode_span(
     Ok(tokens)
 }
 
-#[derive(Deserialize, Serialize)]
-pub(in crate::nursery_cmd::oracle_capture) struct TokenizerBinding {
-    effective_tokenizer: String,
-    effective_tokenizer_sha256: String,
-}
-
 impl CaptureTokenizer {
     pub(in crate::nursery_cmd::oracle_capture) fn from_export(
         bytes: Vec<u8>,
@@ -117,59 +106,15 @@ impl CaptureTokenizer {
         &self,
         capture: &Path,
     ) -> Result<TokenizerBinding> {
-        let dir = output_parent(capture);
-        let canonical = "effective_tokenizer.json";
-        let versioned = format!("{}.effective_tokenizer.json", self.sha256);
-        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-        staged.write_all(&self.bytes)?;
-        staged.as_file().sync_all()?;
-        for name in [canonical, versioned.as_str()] {
-            let path = dir.join(name);
-            ensure!(
-                capture.file_name() != path.file_name(),
-                "capture output is reserved for its tokenizer artifact"
-            );
-            match staged.persist_noclobber(&path) {
-                Ok(_) => {}
-                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
-                    staged = e.file;
-                    if portia_runtime::hash_local_file_sha256(&path)?.0 != self.sha256 {
-                        ensure!(
-                            name == canonical,
-                            "published tokenizer checksum mismatch at {}",
-                            path.display()
-                        );
-                        continue;
-                    }
-                }
-                Err(e) => return Err(e.error.into()),
-            }
-            // Checkpoints::publish syncs this directory before replacing the public JSON.
-            return Ok(TokenizerBinding {
-                effective_tokenizer: name.to_owned(),
-                effective_tokenizer_sha256: self.sha256.clone(),
-            });
-        }
-        anyhow::bail!("could not publish effective tokenizer")
+        TokenizerBinding::publish(capture, &self.bytes)
     }
 }
 
 /// Reopen the tokenizer bound by a published oracle capture. Decode the same bytes that
 /// were hashed, independently of today's checkpoint cache or installed Transformers version.
 pub fn open_capture_tokenizer(capture: &Path) -> Result<TokenizerHarness> {
-    let binding: TokenizerBinding =
-        serde_json::from_reader(BufReader::new(File::open(capture)?))
-            .with_context(|| format!("reading tokenizer binding from {}", capture.display()))?;
-    let name = Path::new(&binding.effective_tokenizer);
-    ensure!(
-        name.file_name() == Some(name.as_os_str()),
-        "capture tokenizer must be a sibling filename"
-    );
-    let bytes = std::fs::read(output_parent(capture).join(name))?;
-    ensure!(
-        binding.effective_tokenizer_sha256 == format!("{:x}", Sha256::digest(&bytes)),
-        "published effective tokenizer checksum mismatch"
-    );
+    let (_, bytes) = TokenizerBinding::open_optional(capture)?
+        .context("capture does not bind an effective tokenizer")?;
     Ok(TokenizerHarness::from_hf_tokenizer_json_bytes(&bytes)?)
 }
 
@@ -244,7 +189,7 @@ mod tests {
         )?;
         let old_binding = old.publish(&first)?;
         std::fs::write(&first, serde_json::to_vec(&old_binding)?)?;
-        assert_eq!(old_binding.effective_tokenizer, "effective_tokenizer.json");
+        assert_eq!(old_binding.filename(), "effective_tokenizer.json");
 
         let bytes = backend("y")?;
         let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -253,12 +198,12 @@ mod tests {
         let new = CaptureTokenizer::from_export(bytes, digest, &checkpoint)?;
         let new_binding = new.publish(&second)?;
         assert_ne!(
-            new_binding.effective_tokenizer,
-            old_binding.effective_tokenizer
+            new_binding.filename(),
+            old_binding.filename()
         );
         assert_eq!(
-            new.publish(&second)?.effective_tokenizer,
-            new_binding.effective_tokenizer
+            new.publish(&second)?.filename(),
+            new_binding.filename()
         );
         std::fs::write(&second, serde_json::to_vec(&new_binding)?)?;
         assert_eq!(
@@ -275,7 +220,7 @@ mod tests {
                 .decode(&[0]),
             b"x"
         );
-        std::fs::write(dir.path().join(&new_binding.effective_tokenizer), b"{}")?;
+        std::fs::write(dir.path().join(new_binding.filename()), b"{}")?;
         assert!(new.publish(&second).is_err());
         assert!(open_capture_tokenizer(&second).is_err());
         Ok(())
