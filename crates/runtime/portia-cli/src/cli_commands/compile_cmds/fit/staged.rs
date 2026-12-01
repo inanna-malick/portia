@@ -14,7 +14,7 @@ use portia_compiler::lowering::{
 use portia_compiler::wire::{fitting::CompilationMode, WireCartridgeManifestJson};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -339,38 +339,58 @@ pub(super) fn run(
         ..Default::default()
     };
     let mut completed = Vec::new();
-    let mut references = Vec::new();
-    for stage in &run.stages {
-        let projected =
-            project_stage_manifest(&candidate, &layout.allocation, &stage.predecessor_groups)?;
-        let captured = run.forward(
-            stage,
-            StagePass::Predecessors,
-            &stage.predecessor_groups,
-            projected.as_ref(),
-            &completed,
-        )?;
-        let predecessor = ArchivedStagePass::record(
-            stage,
-            &layout.allocation,
-            &captured.registry,
-            &captured.replay,
-            &mut archive.histories,
-            &work,
-        )?;
-        archive.stages.push(ArchivedStage {
-            receiver_groups: stage.receiver_groups.clone(),
-            predecessor,
-            deployed: None,
-        });
-        references.push(captured.replay);
-        let dir = work.join(format!("fit-{}", stage.stage_index));
+    let mut references = BTreeMap::new();
+    let by_index: BTreeMap<_, _> = run.stages.iter().map(|s| (s.stage_index, s)).collect();
+    let by_groups: BTreeMap<_, _> = run
+        .stages
+        .iter()
+        .map(|s| (&s.receiver_groups, s.stage_index))
+        .collect();
+    let batches: Vec<Vec<usize>> = run.stages.iter().map(|s| vec![s.stage_index]).collect();
+    for batch in batches {
+        let first = *batch.first().context("empty physical fit batch")?;
+        let predecessors = &by_index[&first].predecessor_groups;
+        let projected = project_stage_manifest(&candidate, &layout.allocation, predecessors)?;
+        let mut groups = BTreeSet::new();
+        for &index in &batch {
+            let stage = by_index[&index];
+            ensure!(
+                stage.predecessor_groups == *predecessors,
+                "joined fit has different physical ancestors"
+            );
+            let captured = run.forward(
+                stage,
+                StagePass::Predecessors,
+                predecessors,
+                projected.as_ref(),
+                &completed,
+            )?;
+            let predecessor = ArchivedStagePass::record(
+                stage,
+                &layout.allocation,
+                &captured.registry,
+                &captured.replay,
+                &mut archive.histories,
+                &work,
+            )?;
+            archive.stages.push(ArchivedStage {
+                receiver_groups: stage.receiver_groups.clone(),
+                predecessor,
+                deployed: None,
+            });
+            groups.extend(stage.receiver_groups.iter().copied());
+            references.insert(index, captured.replay);
+        }
+        archive
+            .stages
+            .sort_by_key(|s| by_groups[&s.receiver_groups]);
+        let dir = work.join(format!("fit-{first}"));
         std::fs::create_dir(&dir)?;
         let prepared = run.prepare(
             CompilationMode::WindTunnelRapid,
             &dir,
             &archive,
-            Some(&stage.receiver_groups),
+            Some(&groups),
         )?;
         let numerics = run.fit_files(&prepared, &dir)?;
         let native = super::realize_native(input, &prepared, Some(&installed))?;
@@ -380,17 +400,13 @@ pub(super) fn run(
             Some(&installed),
             native.as_ref(),
         )?;
-        let subset = project_stage_manifest(
-            &realized.manifest,
-            &layout.allocation,
-            &stage.receiver_groups,
-        )?
-        .context("fitted stage produced empty projection")?;
+        let subset = project_stage_manifest(&realized.manifest, &layout.allocation, &groups)?
+            .context("fitted stage produced empty projection")?;
         append_candidate(&mut candidate, subset)?;
         completed.push((prepared, realized));
     }
-    for (ordinal, (stage, reference)) in run.stages.iter().zip(&references).enumerate() {
-        let groups = reference
+    for (ordinal, stage) in run.stages.iter().enumerate() {
+        let groups = references[&stage.stage_index]
             .visible_groups(stage, &layout.allocation)
             .intersection(&retained)
             .copied()
