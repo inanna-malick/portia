@@ -21,6 +21,7 @@ pub use session_policy::{
     FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence,
     SessionPolicyError, SessionResumeAction, SessionWritePolicy,
 };
+pub use sql_session::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 pub use write_confirm::{
     SessionInterruptReply, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
