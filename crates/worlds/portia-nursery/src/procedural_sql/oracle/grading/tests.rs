@@ -270,14 +270,21 @@ fn target_room_grades_recorded_reads_instead_of_reexecuting_unseen_rows() {
 fn replay_keeps_the_prior_cursor_after_an_indivisible_first_row_or_header_overflows() {
     let world = make_world(RelationalTopology::ParentChildOneToMany, QuotingStyle::CleanSnakeCase, PkStorageKind::SingleIntegerPk, 42);
     let node = make_room(&world, SessionEnvelope::default(), BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit));
-    let db = world.open_in_memory().unwrap();
-    let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, &[], &db).unwrap();
+    let mut driver = world.open_session_driver(false, false, &[]).unwrap();
+    driver.mark_all_tables_probed().unwrap();
     let sql = "SELECT 7 AS seen";
-    let initial = archive::completed_page(&db, sql).unwrap().unwrap();
-    ledger.record_current_read(0, sql, initial.clone());
+    let initial_turn = recorded_db_turn(&mut driver, Mode::Read, sql);
     let columns = vec!["printf('%0480d', 7)"; 45].join(", ");
-    for oversized in [format!("SELECT {columns}"), format!("SELECT 1 AS \"{}\" WHERE 0", "h".repeat(9_000))] {
-        assert!(archive::completed_page(&db, &oversized).unwrap().is_none());
+    let header = "h".repeat(portia_sql::session::MAX_WIRE_OBSERVATION_BYTES);
+    let oversized = [format!("SELECT {columns}"), format!("SELECT 1 AS \"{header}\" WHERE 0")];
+    let aborted = oversized.each_ref().map(|query| recorded_db_turn(&mut driver, Mode::Read, query));
+    let db = driver.backend();
+    let initial = archive::completed_page(db, sql).unwrap().unwrap();
+    let mut ledger = archive::SessionEpistemicLedger::new(&world, &node, &[], db).unwrap();
+    ledger.replay_current_read(db, &initial_turn, node.node_id(), 0).unwrap();
+    for (index, (query, turn)) in oversized.iter().zip(&aborted).enumerate() {
+        assert!(archive::completed_page(db, query).unwrap().is_none());
+        ledger.replay_current_read(db, turn, node.node_id(), index + 1).unwrap();
         assert_eq!(ledger.last_current_task_read_relation(), Some(&initial.relation));
     }
 }
@@ -1147,8 +1154,10 @@ fn registered_room_events_bind_each_read_to_the_epoch_where_it_was_seen() {
     let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     apply_turn_world_events(&mut driver, &root).unwrap();
     let mut first = Vec::new();
-    for step in calibration.reference_steps.iter().take_while(|step| step.mode == Mode::Probe) {
-        first.push(recorded_db_turn(&mut driver, Mode::Probe, &step.payload));
+    for room in tree.lineage_to(calibration.node_id()).unwrap() {
+        for step in room.reference_steps.iter().take_while(|step| step.mode == Mode::Probe) {
+            first.push(recorded_db_turn(&mut driver, Mode::Probe, &step.payload));
+        }
     }
     first.push(recorded_db_turn(&mut driver, Mode::Read, causal_probe_sql));
     driver.begin_new_task();
