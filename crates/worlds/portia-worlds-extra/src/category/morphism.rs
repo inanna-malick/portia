@@ -12,7 +12,7 @@ use super::discourse::generate::{
 use super::discourse::{DiscourseScope, ScopeDisposition, SurfaceGenre};
 use super::oracle::ExpectedRoute;
 use super::reduction::generate::generate_reduction_twin_from_tapes;
-use super::reduction::word_shells::generate_word_shell_twin_from_tapes;
+use super::reduction::quantitative::{self, QuantitativeSeed, QuantitativeTwinFamily};
 use super::reduction::{OpenReasoningKind, ReductionAlgebra, ShotRegime, SurfaceSkin};
 use super::tape::{CategoryDomainKind, ChoiceTape, LatentRootId};
 use super::world::{
@@ -61,6 +61,10 @@ pub enum DiscourseTwinKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case")]
 pub enum ReductionTwinKind {
+    Quantitative {
+        family: QuantitativeTwinFamily,
+        source: QuantitativeSeed,
+    },
     ReducibilityFlip {
         closed_algebra: ReductionAlgebra,
         open_kind: OpenReasoningKind,
@@ -125,10 +129,10 @@ impl TwinPair {
                 generate_discourse_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
             }
             CategoryDomainKind::Reduction => {
-                if self.left_tape.forced_overrides.contains_key("word_twin/recipe") {
-                    generate_word_shell_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
-                        .expect("valid Luna WordShellTwinPair tape replay")
-                        .to_category_twin_pair()
+                if matches!(self.morphism, TwinMorphism::Reduction(ReductionTwinKind::Quantitative { .. })) {
+                    quantitative::rebuild_pair(self)
+                        .expect("valid quantitative twin tape")
+                        .0
                 } else {
                     generate_reduction_twin_from_tapes(lt, Some(&self.right_tape.forced_overrides))
                 }
@@ -255,6 +259,12 @@ pub fn compute_held_constant_digest(
                     hash_json(&mut hasher, &r.scope);
                 }
             }
+        }
+        (_, _, TwinMorphism::Reduction(ReductionTwinKind::Quantitative { family, source })) => {
+            // The source carries the canonical baseline for the selected intervention. All other
+            // coordinates and the root's shared primitive operands are identical on both arms.
+            hash_json(&mut hasher, family);
+            hash_json(&mut hasher, source);
         }
         (
             CategoryWorldSpec::Reduction(l),

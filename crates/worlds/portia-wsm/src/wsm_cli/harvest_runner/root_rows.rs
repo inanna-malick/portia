@@ -36,44 +36,18 @@ impl HarvestCapture<'_> {
 
         for root_idx in 0..roots {
             let (domain, pair, pick_right, world, world_id, user_prompt_text) = match world_source {
-                WsmWorldSource::LunaWordShells => {
+                WsmWorldSource::Quantitative => {
                     let root_id = LatentRootId::new(
                         CategoryPartition::CalibrationFit,
                         CategoryDomainKind::Reduction,
                         seed,
                         root_idx as u64,
                     );
-                    let word_pair =
-                        generate_word_shell_twin_in_profile(root_id, root_idx, magnitude_band)
-                            .context("generating CalibrationFit Luna word-shell twin for harvest")?;
-                    let pick_right = match word_pair.recipe {
-                        WordShellTwinRecipe::MagnitudePanic
-                        | WordShellTwinRecipe::RedHerringDistractor => true,
-                        WordShellTwinRecipe::FramingFlip
-                        | WordShellTwinRecipe::MultilingualFlip => root_idx % 2 == 1,
-                    };
-                    let pair = word_pair.to_category_twin_pair();
-                    let (world, world_id, prompt_text) = if pick_right {
-                        (
-                            pair.right.clone(),
-                            format!("{}:right", pair.pair_id),
-                            word_pair.right.rendered_prompt.user_prompt,
-                        )
-                    } else {
-                        (
-                            pair.left.clone(),
-                            format!("{}:left", pair.pair_id),
-                            word_pair.left.rendered_prompt.user_prompt,
-                        )
-                    };
-                    (
-                        CategoryDomainKind::Reduction,
-                        pair,
-                        pick_right,
-                        world,
-                        world_id,
-                        prompt_text,
-                    )
+                    let (pair, rendered) = generate_quantitative_twin(root_id, root_idx, magnitude_band)
+                        .context("generating CalibrationFit quantitative twin for harvest")?;
+                    let world = pair.right.clone();
+                    let world_id = format!("{}:right", pair.pair_id);
+                    (CategoryDomainKind::Reduction, pair, true, world, world_id, rendered.right.user_prompt)
                 }
                 WsmWorldSource::Category => {
                     let domain = if root_idx.is_multiple_of(2) {

@@ -1,6 +1,7 @@
 //! Same-world multi-lane `CalibrationFit` sibling continuation harvester (`wsm harvest`) with
 //! optional `--exact-bf16-zero` background-prefix sidecar capture.
 
+mod boundary;
 mod root_rows;
 mod twin_fallback;
 
@@ -38,12 +39,13 @@ use portia_core::{
     CartridgeBank, ComputeDtype, LayerIndex, MountPolicy, NormalizedWireChunk, PenOwner,
 };
 use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
+use portia_worlds_extra::category::reduction::quantitative::{generate_quantitative_twin, MagnitudeProfile};
 use portia_worlds_extra::category::{
-    generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
-    generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryGrader, CategoryPartition,
+    generate_discourse_twin_pair, generate_reduction_twin_pair,
+    CategoryDomainKind, CategoryGrader, CategoryPartition,
     DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, ChatMlStopTokens,
     PrimaryCategoryRenderer, ReductionTwinRecipe, Scoreability, StandardCategoryGrader,
-    ToolCreditPolicy, TwinPair, TwinTargetSide, WordShellMagnitudeProfile, WordShellTwinRecipe,
+    ToolCreditPolicy, TwinPair, TwinTargetSide,
     WorldRenderer,
 };
 use std::collections::BTreeMap;
@@ -58,7 +60,7 @@ struct HarvestCapture<'a> {
     seed: u64,
     lanes: usize,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     exact_bf16_zero: bool,
     protect_stock_pass_stems: bool,
     equation_trigger_cursor: bool,
@@ -127,7 +129,7 @@ pub fn run_wsm_harvest_with_worker_and_options(
         inspect_layer,
         seed,
         WsmWorldSource::Category,
-        WordShellMagnitudeProfile::Mixed,
+        MagnitudeProfile::Mixed,
         exact_bf16_zero,
         num_background_prefixes,
         out_spec_json,
@@ -145,7 +147,7 @@ pub fn run_wsm_harvest_with_worker_and_source(
     inspect_layer: usize,
     seed: u64,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     exact_bf16_zero: bool,
     num_background_prefixes: usize,
     out_spec_json: &Path,
@@ -180,7 +182,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
     inspect_layer: usize,
     seed: u64,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     exact_bf16_zero: bool,
     num_background_prefixes: usize,
     protect_stock_pass_stems: bool,
@@ -256,11 +258,27 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         sidecar_dir: tmp_sc_dir.path(),
     };
     let mut rows = capture.collect_root_rows(worker, roots)?;
-    let supervision_source = if rows.pos_rows.is_empty() {
+    let boundaries = capture.mine_quantitative_boundaries(worker,
+        rows.twin_fallback_candidates.iter().map(|(_, pair, _, _)| pair))?;
+    let supervision_source = if !rows.pos_rows.is_empty() {
+        "same_world_pre_divergence"
+    } else if world_source == WsmWorldSource::Quantitative {
+        // The gate detects the measured failure. Its write direction is computed toward PASS below.
+        for (fail, pass) in boundaries.failures.iter().zip(&boundaries.passes) {
+            let distinct = if exact_bf16_zero {
+                rows_bf16_separable(fail, pass)
+            } else {
+                rows_l2_distinct(fail, pass)
+            };
+            if distinct {
+                rows.pos_rows.push(fail.clone());
+                rows.neg_rows.push(pass.clone());
+            }
+        }
+        "measured_quantitative_boundary"
+    } else {
         capture.collect_twin_fallback(worker, &mut rows)?;
         "twin_prompt_end"
-    } else {
-        "same_world_pre_divergence"
     };
     let HarvestRows {
         pos_rows,
@@ -298,6 +316,8 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         ("prompt_end_activations", &prompt_end_rows),
         ("stock_pass_off_activations", &stock_pass_off_rows),
         ("background_activations", &bg_rows),
+        ("quantitative_boundary_pass", &boundaries.passes),
+        ("quantitative_boundary_fail", &boundaries.failures),
     ] {
         for (idx, row) in rows.iter().enumerate() {
             ensure!(
@@ -314,6 +334,9 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         for (dst, (&p_i, &n_i)) in readout.iter_mut().zip(pr.iter().zip(nr.iter())) {
             *dst += (p_i - n_i) * inv_n;
         }
+    }
+    if supervision_source == "measured_quantitative_boundary" {
+        for value in &mut readout { *value = -*value; }
     }
     let norm_r = readout.iter().map(|v| v * v).sum::<f64>().sqrt();
     ensure!(
@@ -346,6 +369,10 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         sidecar_map.insert("background_activations".to_string(), bg_rows.as_slice());
     }
 
+    if !boundaries.receipts.is_empty() {
+        sidecar_map.insert("quantitative_boundary_fail".into(), &boundaries.failures);
+        sidecar_map.insert("quantitative_boundary_pass".into(), &boundaries.passes);
+    }
     write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
     let (mut binding_rcpt, _) =
         bind_and_verify_activation_sidecar(out_sidecar_safetensors, None, None)
@@ -391,7 +418,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
     );
     domain_meta.insert(
         "magnitude_band".to_string(),
-        magnitude_band.as_str().to_string(),
+        magnitude_band.to_string(),
     );
     domain_meta.insert(
         "supervision_source".to_string(),
@@ -522,6 +549,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         zero_pass_roots,
         roots: root_records,
         divergent_pairs_count: sibling_pairs.len(),
+        quantitative_boundaries: boundaries.receipts,
         measured_capture_dtype: effective_dtype.as_str().to_string(),
         supervision_source: supervision_source.to_string(),
         exact_bf16_zero,
@@ -565,7 +593,7 @@ pub(super) fn run_wsm_harvest_cmd(
     inspect_layer: usize,
     seed: u64,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     exact_bf16_zero: bool,
     num_background_prefixes: usize,
     protect_stock_pass_stems: bool,

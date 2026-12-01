@@ -10,7 +10,7 @@ pub fn active_renderer_id(use_independent_renderer: bool) -> &'static str {
     }
 }
 
-/// Canonical renderer ID honoring `world_source` (`portia-luna-word-shell-v1` on Luna shells).
+/// Canonical renderer ID honoring `world_source` and its generator version.
 #[must_use]
 pub fn active_renderer_id_for_source(
     config: &EpochStreamConfig,
@@ -18,7 +18,7 @@ pub fn active_renderer_id_for_source(
 ) -> &'static str {
     match world_source {
         WsmWorldSource::Category => active_renderer_id(config.effective_use_independent_renderer()),
-        WsmWorldSource::LunaWordShells => LUNA_WORD_SHELL_RENDERER_ID,
+        WsmWorldSource::Quantitative => QUANTITATIVE_RENDERER_ID,
     }
 }
 
@@ -27,7 +27,7 @@ pub(super) fn domain_and_recipe_step(
     source: WsmWorldSource,
     pair_idx: usize,
 ) -> (CategoryDomainKind, usize) {
-    if source == WsmWorldSource::LunaWordShells {
+    if source == WsmWorldSource::Quantitative {
         return (CategoryDomainKind::Reduction, pair_idx);
     }
     match config.domain {
@@ -50,41 +50,32 @@ pub fn generate_stream_twin_pair(config: &EpochStreamConfig, pair_idx: usize) ->
     generate_stream_twin_pair_with_source(
         config,
         WsmWorldSource::Category,
-        WordShellMagnitudeProfile::Mixed,
+        MagnitudeProfile::Mixed,
         pair_idx,
     )
+    .expect("Category generation covers all partitions")
     .pair
 }
 
-/// Synthesize a single `TwinPair` for `pair_idx` honoring `world_source` and `magnitude_band`.
-#[must_use]
+/// Synthesize a single twin and render both sides from the selected generator.
 pub fn generate_stream_twin_pair_with_source(
     config: &EpochStreamConfig,
     world_source: WsmWorldSource,
-    magnitude_band: WordShellMagnitudeProfile,
+    magnitude_band: MagnitudeProfile,
     pair_idx: usize,
-) -> StreamTwin {
+) -> Result<StreamTwin> {
+    world_source.validate_stream(config)?;
     let (domain, recipe_step) = domain_and_recipe_step(config, world_source, pair_idx);
-    if world_source == WsmWorldSource::LunaWordShells {
-        let root_id = LatentRootId {
-            partition: config.partition,
-            domain,
-            root_seed: config.seed,
-            root_index: pair_idx as u64,
-        };
-        let word_pair = generate_word_shell_twin_in_profile(root_id, pair_idx, magnitude_band)
-            .expect("valid CalibrationFit/InternalDev Luna WordShellTwinPair");
-        return StreamTwin {
-            pair: word_pair.to_category_twin_pair(),
-            rendered: word_pair.rendered_prompts(),
-        };
-    }
     let root_id = LatentRootId {
         partition: config.partition,
         domain,
         root_seed: config.seed,
         root_index: pair_idx as u64,
     };
+    if world_source == WsmWorldSource::Quantitative {
+        let (pair, rendered) = generate_quantitative_twin(root_id, pair_idx, magnitude_band)?;
+        return Ok(StreamTwin { pair, rendered });
+    }
     let pair = match domain {
         CategoryDomainKind::Discourse => {
             let recipe = DiscourseTwinRecipe::ALL[recipe_step % DiscourseTwinRecipe::ALL.len()];
@@ -102,5 +93,5 @@ pub fn generate_stream_twin_pair_with_source(
     } else {
         PrimaryCategoryRenderer.render_twin(&pair, &mut left, &mut right)
     };
-    StreamTwin { pair, rendered }
+    Ok(StreamTwin { pair, rendered })
 }
