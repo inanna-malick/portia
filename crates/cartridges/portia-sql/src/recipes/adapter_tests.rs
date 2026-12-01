@@ -59,7 +59,7 @@ fn capture_export_checks_raw_and_logical_sidecar_receipts() {
     });
     let read = |capture: &serde_json::Value| {
         std::fs::write(&path, serde_json::to_vec(capture).unwrap()).unwrap();
-        sql_circuit_plan_from_capture_json(&path, Some(&tokenizer))
+        sql_circuit_plan_from_capture_json(&path, Some(&tokenizer), CaptureRecipeSelection::Recorded)
     };
     let (bound, _) = read(&capture).unwrap();
     assert_eq!(bound.sidecar_bindings()[0].logical_capture_sha256, actual.logical_sha256);

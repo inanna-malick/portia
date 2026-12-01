@@ -29,7 +29,7 @@ pub use starter_tokens::{load_sql_tokenizer, verify_sql_plan_tokenizer, SqlRecip
 pub use adapter::{LoweredSqlCircuitPlan, SqlPlanDomain};
 pub use export::{
     check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture,
-    sql_circuit_plan_from_capture_json, validate_sql_plan, SqlPlanSource, SqlRecipeSnapshot,
+    sql_circuit_plan_from_capture_json, validate_sql_plan, CaptureRecipeSelection, SqlPlanSource, SqlRecipeSnapshot,
 };
 
 use portia_compiler::error::V2CompilerError;

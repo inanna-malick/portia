@@ -135,6 +135,9 @@ pub struct CompileArgs {
     /// Write the lowered SQL circuit plan instead of compiling a cartridge.
     #[arg(long)]
     pub emit_circuit_plan: bool,
+    /// Re-elaborate the current SQL recipe for the captured sites against the original checkpoint.
+    #[arg(long, requires_all = ["emit_circuit_plan", "input_json"])]
+    pub refresh_sql_recipe: bool,
     /// Output path (UTF-8, also included in the JSON receipt).
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub out_json: String,
@@ -174,7 +177,9 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
         };
         portia_sql::recipes::check_plan_destination(out_json, plan_source, tokenizer.as_deref())?;
         let (plan, checkpoint_tokenizer) = match plan_source {
-            portia_sql::recipes::SqlPlanSource::Capture(path) => portia_sql::recipes::sql_circuit_plan_from_capture_json(path, tokenizer.as_deref())?,
+            portia_sql::recipes::SqlPlanSource::Capture(path) => portia_sql::recipes::sql_circuit_plan_from_capture_json(path, tokenizer.as_deref(),
+                if args.refresh_sql_recipe { portia_sql::recipes::CaptureRecipeSelection::Refresh }
+                else { portia_sql::recipes::CaptureRecipeSelection::Recorded })?,
             portia_sql::recipes::SqlPlanSource::Model(model) => plan_for_model(model, tokenizer.as_deref())?,
         };
         if let Some(explicit) = tokenizer.as_deref().filter(|path| *path != checkpoint_tokenizer) {

@@ -327,7 +327,7 @@ fn capture_publication_protects_each_input_alias_and_existing_readers() {
     let mut previous = String::new();
     existing.read_to_string(&mut previous).unwrap();
     assert_eq!(previous, "previous");
-    let (plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture, None).unwrap();
+    let (plan, _) = portia_sql::recipes::sql_circuit_plan_from_capture_json(&capture, None, portia_sql::recipes::CaptureRecipeSelection::Recorded).unwrap();
     assert_eq!(
         fs::read(out).unwrap(),
         serde_json::to_vec_pretty(&plan).unwrap()
@@ -344,6 +344,7 @@ fn capture_export_preserves_the_recorded_router_selection() {
     let mut recorded: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
     fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
     let selection = "exit_speaker_boost_rules";
+    let defaults = recorded["domain_spec"]["orient_router"][selection].clone();
     for selection in [serde_json::json!([]), serde_json::json!(["R0_chitchat_ask"])] {
         recorded["domain_spec"]["orient_router"]["exit_speaker_boost_rules"] = selection;
         fs::write(&capture, serde_json::json!({"lowered_circuit_plan": recorded}).to_string()).unwrap();
@@ -351,6 +352,16 @@ fn capture_export_preserves_the_recorded_router_selection() {
         let emitted: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
         assert_eq!(emitted, recorded);
     }
+    let flags = ["--input-json", capture.to_str().unwrap(), "--emit-circuit-plan", "--refresh-sql-recipe"];
+    assert!(run_compile(&out, &flags).is_err(), "recipe refresh requires a measured site");
+    let layer = recorded["domain_spec"]["target_layer"].as_u64().unwrap();
+    let mut measured = serde_json::json!({"lowered_circuit_plan":recorded, "model_family":"Qwen/Qwen3.5-2B-Base"});
+    measured["activations"][layer.to_string()] = serde_json::json!([vec![0.0; 2048]]);
+    fs::write(&capture, measured.to_string()).unwrap();
+    run_compile(&out, &flags).unwrap();
+    let fresh: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(fresh["domain_spec"]["orient_router"][selection], defaults);
+    assert_eq!(fresh["topology"], recorded["topology"]);
     recorded["domain_spec"]["orient_router"].as_object_mut().unwrap().remove(selection);
     fs::write(&capture, serde_json::json!({"lowered_circuit_plan": recorded}).to_string()).unwrap();
     assert!(run_compile(&out, &["--input-json", capture.to_str().unwrap(), "--emit-circuit-plan"]).is_err());

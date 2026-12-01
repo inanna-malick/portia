@@ -87,29 +87,44 @@ impl SqlRecipeSnapshot {
     }
 }
 
-fn bind_export_sidecar(plan: &mut LoweredSqlCircuitPlan, capture: &CompileCartridgeInputSpec, path: &Path) -> Result<()> {
-    let Some(sidecar) = &capture.activations_safetensors else {
-        ensure!(plan.sidecar_bindings().is_empty() && capture.activations_safetensors_sha256.is_none(),
-            "SQL capture declares a sidecar binding without an activation sidecar");
-        return Ok(());
-    };
-    let actual = portia_compiler::numerics::activation_sidecar::activation_sidecar_digests(
-        &path.parent().unwrap_or(Path::new(".")).join(sidecar))?;
-    if let Some(expected) = &capture.activations_safetensors_sha256 {
-        ensure!(actual.bytes_sha256 == *expected, "SQL capture raw activation sidecar SHA-256 differs");
+struct MeasuredCaptureSidecar {
+    receipt: portia_compiler::ir::SidecarBindingReceipt,
+    shapes: std::collections::BTreeMap<String, [usize; 2]>,
+}
+
+impl MeasuredCaptureSidecar {
+    fn open(capture: &CompileCartridgeInputSpec, path: &Path) -> Result<Option<Self>> {
+        let Some(sidecar) = &capture.activations_safetensors else {
+            ensure!(capture.activations_safetensors_sha256.is_none(), "SQL capture declares a digest without an activation sidecar");
+            return Ok(None);
+        };
+        let actual = portia_compiler::numerics::activation_sidecar::activation_sidecar_digests(
+            &path.parent().unwrap_or(Path::new(".")).join(sidecar))?;
+        if let Some(expected) = &capture.activations_safetensors_sha256 {
+            ensure!(actual.bytes_sha256 == *expected, "SQL capture raw activation sidecar SHA-256 differs");
+        }
+        Ok(Some(Self {
+            receipt: portia_compiler::ir::SidecarBindingReceipt {
+                sidecar_rel_path: sidecar.to_str().context("sidecar path must be UTF-8")?.into(),
+                raw_safetensors_sha256: actual.bytes_sha256,
+                logical_capture_sha256: actual.logical_sha256,
+            },
+            shapes: actual.shapes,
+        }))
     }
-    let receipt = portia_compiler::ir::SidecarBindingReceipt {
-        sidecar_rel_path: sidecar.to_str().context("sidecar path must be UTF-8")?.into(),
-        raw_safetensors_sha256: actual.bytes_sha256,
-        logical_capture_sha256: actual.logical_sha256,
-    };
-    plan.bind_capture_sidecar(receipt).map_err(Into::into)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRecipeSelection {
+    Recorded,
+    Refresh,
 }
 
 /// Honor an embedded wire plan. Legacy captures without one need actual checkpoint metadata.
 pub fn sql_circuit_plan_from_capture_json(
     input_json: &Path,
     tokenizer: Option<&Path>,
+    selection: CaptureRecipeSelection,
 ) -> Result<(LoweredSqlCircuitPlan, std::path::PathBuf)> {
     let mut recorded_plan = None;
     let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw, _| {
@@ -130,8 +145,15 @@ pub fn sql_circuit_plan_from_capture_json(
             None => SqlRecipeSnapshot::cache_dir(spec.model_family.as_deref().context("capture has no adjacent snapshot or checkpoint identity; supply its checkpoint tokenizer")?),
         }
     };
-    if let Some(mut plan) = recorded_plan {
-        bind_export_sidecar(&mut plan, &spec, input_json)?;
+    let sidecar = MeasuredCaptureSidecar::open(&spec, input_json)?;
+    if let Some(plan) = &mut recorded_plan {
+        if let Some(file) = &sidecar {
+            plan.bind_capture_sidecar(file.receipt.clone())?;
+        } else {
+            ensure!(plan.sidecar_bindings().is_empty(), "SQL plan binds a missing capture sidecar");
+        }
+    }
+    if let Some(plan) = recorded_plan.take_if(|_| selection == CaptureRecipeSelection::Recorded) {
         let path = match tokenizer {
             Some(path) => path.to_owned(),
             None => checkpoint_dir()?.join("tokenizer.json"),
@@ -140,28 +162,31 @@ pub fn sql_circuit_plan_from_capture_json(
     }
     let checkpoint = SqlRecipeSnapshot::open(&checkpoint_dir()?, spec.model_family.as_deref())?;
     let tokenizer_path = checkpoint.directory.join("tokenizer.json");
-    let d_model = spec
-        .compiler_weight_geometry
-        .as_ref()
-        .map(|g| g.norm_weight.len())
-        .filter(|&width| width > 0)
-        .or_else(|| {
-            spec.activations
-                .values()
-                .find_map(|rows| rows.first().map(Vec::len))
-        })
-        .context("capture lacks its residual width")?;
-    ensure!(
-        d_model == checkpoint.config.d_model,
-        "capture width {d_model} disagrees with checkpoint width {}",
-        checkpoint.config.d_model
-    );
-    let layer = spec
-        .obligations
-        .as_ref()
-        .and_then(|rows| rows.first().map(|row| row.layer.get()))
+    if let Some(old) = &recorded_plan {
+        ensure!(old.topology() == &checkpoint.topology, "fresh SQL recipe checkpoint differs from recorded topology");
+    }
+    let layer = recorded_plan.as_ref().map(|p| p.target_layer).or_else(|| spec.obligations.as_ref()
+        .and_then(|rows| rows.first().map(|row| row.layer.get())))
         .or_else(|| spec.activations.keys().next_back().map(|layer| layer.get()));
     let target_layer = checkpoint.config.resolve_router_layer(layer)?;
+    let aux_layer = recorded_plan.as_ref().and_then(|plan| plan.aux_layer);
+    let d_model = checkpoint.config.d_model;
+    let geometry_width = spec.compiler_weight_geometry.as_ref().map(|g| g.norm_weight.len()).filter(|&w| w != 0);
+    for layer in std::iter::once(target_layer).chain(aux_layer) {
+        let observed = sidecar.as_ref().and_then(|file| file.shapes.get(&format!("activations.{layer}")).copied())
+            .or_else(|| spec.activations.get(&portia_core::LayerIndex::new(layer))
+                .and_then(|rows| rows.first().map(|first| [rows.len(), first.len()])));
+        if selection == CaptureRecipeSelection::Refresh {
+            ensure!(matches!(observed, Some([n, w]) if n > 0 && w == d_model),
+                "fresh SQL recipe requires measured activation rows at layer {layer} with width {d_model}");
+        } else {
+            let width = observed.map(|[_, w]| w).or(geometry_width).context("capture lacks its measured residual width")?;
+            ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
+        }
+    }
+    if let Some(width) = geometry_width {
+        ensure!(width == d_model, "capture width {width} disagrees with checkpoint width {d_model}");
+    }
     let family = checkpoint.topology.compatibility.canonical_model_family();
     let mut style = super::resolve_recipe_wire_style(Some(family));
     if !spec.capture_row_banks.is_empty()
@@ -172,17 +197,23 @@ pub fn sql_circuit_plan_from_capture_json(
     {
         style = portia_core::QwenTurnWireStyle::PostThinkDirect;
     }
+    if let Some(old) = &recorded_plan {
+        style = match old.turn_framing {
+            super::TurnFramingRecipe::PreThinkWithPlan(_) => portia_core::QwenTurnWireStyle::PreThinkWithPlan,
+            super::TurnFramingRecipe::PostThinkDirect {} => portia_core::QwenTurnWireStyle::PostThinkDirect,
+        };
+    }
     let mut plan = super::elaborate_sql_scale_circuit_plan(
         &checkpoint.tokenizer,
         &checkpoint.topology,
         d_model,
-        None,
+        aux_layer,
         target_layer,
         None,
         style,
     )
     .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
-    bind_export_sidecar(&mut plan, &spec, input_json)?;
+    if let Some(file) = sidecar { plan.bind_capture_sidecar(file.receipt)?; }
     Ok((plan, tokenizer_path))
 }
 
@@ -223,7 +254,7 @@ pub fn emit_sql_circuit_plan_from_capture_json(
 ) -> Result<LoweredSqlCircuitPlan> {
     let source = SqlPlanSource::Capture(input_json);
     check_plan_destination(out_json, source, None)?;
-    let (plan, tokenizer) = sql_circuit_plan_from_capture_json(input_json, None)?;
+    let (plan, tokenizer) = sql_circuit_plan_from_capture_json(input_json, None, CaptureRecipeSelection::Recorded)?;
     publish_sql_circuit_plan(&plan, out_json, source, &tokenizer)?;
     Ok(plan)
 }

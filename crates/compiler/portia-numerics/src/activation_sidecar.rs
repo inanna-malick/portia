@@ -113,6 +113,7 @@ pub fn activation_sidecar_digests(path: &Path) -> Result<ActivationSidecarDigest
 pub struct ActivationSidecarDigests {
     pub bytes_sha256: String,
     pub logical_sha256: String,
+    pub shapes: BTreeMap<String, [usize; 2]>,
 }
 
 pub fn read_bound_activation_sidecar(path: &Path)
@@ -145,6 +146,7 @@ fn decode_activation_sidecar(path: &Path, retain_rows: bool)
     let mut tensors = archive.tensors();
     tensors.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
     let mut logical = LogicalDigest::new(tensors.len());
+    let mut shapes = BTreeMap::new();
     for (name, view) in tensors {
         let &[nrows, ncols] = view.shape() else {
             return Err(wire_err(format!(
@@ -178,6 +180,7 @@ fn decode_activation_sidecar(path: &Path, retain_rows: bool)
         if raw.len() != nrows.saturating_mul(row_stride) {
             return Err(wire_err(format!("byte length mismatch on `{name}` in {}", path.display())));
         }
+        shapes.insert(name.clone(), [nrows, ncols]);
         logical.matrix(&name, nrows);
         let mut rows = Vec::new();
         for (r_idx, row_bytes) in raw.chunks_exact(row_stride).enumerate() {
@@ -187,7 +190,7 @@ fn decode_activation_sidecar(path: &Path, retain_rows: bool)
         }
         if retain_rows { out.insert(name, rows); }
     }
-    Ok((ActivationSidecarDigests { bytes_sha256: sha256_hex, logical_sha256: logical.finish() }, out))
+    Ok((ActivationSidecarDigests { bytes_sha256: sha256_hex, logical_sha256: logical.finish(), shapes }, out))
 }
 
 /// Memory-map a `.safetensors` activation sidecar and decode every 2D tensor (`F64`, `F32`,
