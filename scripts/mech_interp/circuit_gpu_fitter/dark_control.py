@@ -22,7 +22,8 @@ def _selected_twins(selectors, prefix, twin_ids):
 
 
 def fit_dark_control(stage, data):
-    if data.keys() != {"activations", "frame", "targets", "twin_ids"}:
+    # The residual readout is consumed and verified by the native publisher.
+    if data.keys() - {"readout"} != {"activations", "frame", "targets", "twin_ids"}:
         raise ValueError("semantic dark-control input roles mismatch")
     members(stage.kernel, {"kind", "ridge", "margin"})
     ridge = stage.kernel.get("ridge").number()

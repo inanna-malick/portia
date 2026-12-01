@@ -104,6 +104,7 @@ impl CompilationReceipt {
             None if pure_grammar
                 && self.mode == CompilationMode::ReleaseSealed
                 && self.interference.is_none() => {}
+            None if !pure_grammar && self.interference.as_ref().is_some_and(|p|p.executable_sha256==self.executable_sha256 && !p.stages.is_empty()) => {},
             Some(artifacts)
                 if !pure_grammar
                     && [

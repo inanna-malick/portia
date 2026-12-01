@@ -53,10 +53,25 @@ fn projected_executable(
         match first.organ() {
             Organ::PinIntent { clipboard } => {
                 let canonical = symbols.published_clipboard(clipboard.clone())?;
-                if !manifest.pin_intents.contains(&canonical) {
-                    return Err(invalid("allocated clipboard is absent from the executable"));
+                let mut candidates = manifest.pin_intents.iter().filter(|spec| {
+                    if **spec == canonical {
+                        return true;
+                    }
+                    let crate::wire::RailInitPolicy::FittedSemantic(fit) = &spec.rail_init else {
+                        return false;
+                    };
+                    let rail_matches = matches!((&canonical.rail_init, canonical.layer.get(), fit.rail.is_some()),
+                        (crate::wire::RailInitPolicy::DirectNative, 0, false) |
+                        (crate::wire::RailInitPolicy::Token0SwiGlu, 1.., true));
+                    g.mount_policy == MountPolicy::PermanentStatic && rail_matches
+                        && spec.layer == canonical.layer && spec.span_close == canonical.span_close
+                        && spec.slots == canonical.slots
+                });
+                let receiver = candidates.next().ok_or_else(|| invalid("allocated clipboard is absent from the executable"))?;
+                if candidates.next().is_some() {
+                    return Err(invalid("multiple fitted clipboard receivers claim the same allocation"));
                 }
-                projection.pin_intents.push(canonical);
+                projection.pin_intents.push(receiver.clone());
             }
             Organ::DampHeadwind { .. } => {
                 let native = manifest
