@@ -32,3 +32,4 @@ Keep model identity out of task content. Share `portia-core` coordinate maps and
 `wire/stage_replay.rs` carries immutable receiver interference reports bound to the final executable and physical allocation. The compiler checks their raw paired matrices and token/bank histories against the resolved circuit before publication.
 
 `wire/pin_intent.rs` represents resolved semantic clipboard slots by scoped ID with measured BF16 controls and the common fitter transaction, plus the installed producer witness when a later layer reads the rail.
+- `wire/fitting.rs` records the Rust fitting mode, per-stage evidence and omissions, pack/fold custody, and the digests of the exact request, coefficient response and executable. Release requires at least twelve disjoint fit and guard worlds and coverage of every declared pack.

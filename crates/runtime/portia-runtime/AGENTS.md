@@ -40,3 +40,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-runtime && CARGO_BUILD_
 ```
 
 Use `NormalizedWireChunk` from `portia-core` at transport boundaries; normalization does not change the transparent string wire encoding.
+
+`MountedCartridgeState::Released` checks the installed checkpoint, compute dtype, complete bank inventory and protocol against the measured worker. Stdio reload and HTTP sync repeat that check. Each HTTP execution carries the replay digest observed during the handshake.

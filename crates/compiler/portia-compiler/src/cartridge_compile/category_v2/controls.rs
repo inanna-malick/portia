@@ -7,7 +7,7 @@ use super::slot_fit::{
     merge_protection_subspaces, stack_state_matrices, CategorySlotSolverOptions,
     CompiledObligationRecord, NativeSlotDeltaNorm,
 };
-use super::spec::{write_json_atomic, CategoryCompileOptions};
+use super::spec::{CategoryCompileOptions, NativeControlArtifact};
 use crate::cartridge_compile::MountTarget;
 use crate::concolic::label_permuted::{
     build_stratified_label_permuted_fit_split, certify_label_permuted_control_receipt,
@@ -266,7 +266,7 @@ pub(super) fn emit_widened_sham_c1_manifest(
     q_protected: Option<&OrthonormalSubspace>,
     compiled: &[CompiledObligationRecord],
     sham_out: &Path,
-) -> Result<PathBuf> {
+) -> Result<NativeControlArtifact> {
     let ob_gate_bases: Vec<Option<&OrthonormalSubspace>> = compiled
         .iter()
         .map(|rec| rec.solver_opts.q_protected_gate.as_ref())
@@ -337,8 +337,7 @@ pub(super) fn emit_widened_sham_c1_manifest(
     sd["sham_c1_receipt"] = serde_json::to_value(&combined_rcpt)?;
     sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
     sd["protected_subspace_rank"] = serde_json::json!(eff_q_prot.map_or(0, OrthonormalSubspace::rank));
-    write_json_atomic(sham_out, &sd)?;
-    Ok(sham_out.to_path_buf())
+    Ok(NativeControlArtifact::new(sham_out, sd))
 }
 
 pub(super) fn emit_widened_slot_ablations(
@@ -346,7 +345,7 @@ pub(super) fn emit_widened_slot_ablations(
     compiled: &[CompiledObligationRecord],
     obligation_physical_slots: &[usize],
     ablations_dir: &Path,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<NativeControlArtifact>> {
     let mut ab_outs = Vec::with_capacity(compiled.len());
     for (ord, rec) in compiled.iter().enumerate() {
         let layer_idx = rec.obligation.layer_idx;
@@ -404,8 +403,7 @@ pub(super) fn emit_widened_slot_ablations(
             "physical_slot": physical_slot,
         });
         let p = ablations_dir.join(format!("slot_ablation_{ord}.json"));
-        write_json_atomic(&p, &ad)?;
-        ab_outs.push(p);
+        ab_outs.push(NativeControlArtifact::new(p, ad));
     }
     Ok(ab_outs)
 }
@@ -429,22 +427,12 @@ pub(super) struct LabelPermutedBundleParams<'a> {
 
 pub(super) fn emit_label_permuted_control_bundle(
     params: &LabelPermutedBundleParams<'_>,
-) -> Result<Option<PathBuf>> {
+) -> Result<NativeControlArtifact> {
     let _ = params.is_qwen3_vocab;
     let lpo = params.lpo;
     let spec = params.spec;
     let compiled = params.compiled;
     let d = params.hidden_dim;
-
-    match std::fs::remove_file(lpo) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!("failed clearing prior label_permuted output {}", lpo.display())
-            });
-        }
-    }
 
     let mut perm_slots: Vec<Option<CompiledSlotBf16>> = Vec::with_capacity(compiled.len());
     let mut lp_rcpts: Vec<LabelPermutedControlReceipt> = Vec::with_capacity(compiled.len());
@@ -553,12 +541,10 @@ pub(super) fn emit_label_permuted_control_bundle(
             "label_permuted_receipts": lp_rcpts,
             "label_permuted_intervention_metadata": intervention_meta,
         });
-        write_json_atomic(&rcpt_path, &infeasible_doc)?;
-        return Ok(None);
+        return Ok(NativeControlArtifact { path: rcpt_path, document: infeasible_doc, superseded_path: Some(lpo.to_owned()) });
     }
 
     let stale_rcpt = infeasible_control_receipt_path(lpo);
-    let _ = std::fs::remove_file(&stale_rcpt);
     let resolved_perm: Vec<CompiledSlotBf16> = perm_slots
         .into_iter()
         .map(|s| s.expect("verified Some"))
@@ -666,6 +652,5 @@ pub(super) fn emit_label_permuted_control_bundle(
     lpd["label_permuted_receipt"] = serde_json::to_value(&lp_rcpts[0])?;
     lpd["label_permuted_receipts"] = serde_json::to_value(&lp_rcpts)?;
     lpd["label_permuted_intervention_metadata"] = intervention_meta;
-    write_json_atomic(lpo, &lpd)?;
-    Ok(Some(lpo.to_path_buf()))
+    Ok(NativeControlArtifact { path: lpo.to_owned(), document: lpd, superseded_path: Some(stale_rcpt) })
 }
