@@ -492,9 +492,34 @@ fn typed_static_writers_flip_both_completed_modes_on_reloaded_hf() -> anyhow::Re
     );
     for (i, before, after, sign) in [(0, "WRITE", "ABSTAIN", 1.), (1, "ABSTAIN", "WRITE", -1.)] {
         let (stock, installed) = (&stock.results[i], &installed.results[i]);
+        eprintln!("cursor {i}: stock {before} ({:+.6}), installed {after} ({:+.6})",
+            stock.abstain_minus_write, installed.abstain_minus_write);
         assert_eq!(stock.labels, [before; 2]);
         assert_eq!(installed.labels, [after; 2]);
         assert!(sign * stock.abstain_minus_write < 0. && sign * installed.abstain_minus_write > 0.);
     }
+    // The second cohort made independent forwards with identical vectors. Its negative
+    // cursors have no sibling positive at the same source addresses, so composition on
+    // those cursors must remain quiet. It genuinely fails when the other writer fires.
+    let mut disjoint: serde_json::Value = serde_json::from_slice(&std::fs::read(&input)?)?;
+    let write = disjoint["fit_evidence"]["stages"]["toward_write"]
+        .as_array_mut()
+        .unwrap();
+    for row in write {
+        row["row"] = json!(row["row"].as_u64().unwrap() + 2);
+        row["world_id"] = json!("independent-opposed-cursors");
+    }
+    std::fs::write(&input, serde_json::to_vec(&disjoint)?)?;
+    let rejected_path = dir.join("disjoint.json");
+    let rejected = compile(&input, &rejected_path, "wind-tunnel-rapid", &[]);
+    let err = String::from_utf8_lossy(&rejected.stderr);
+    ensure!(
+        !rejected.status.success() && err.contains("forward bf16 SwiGLU bisimulation failed"),
+        "{err}"
+    );
+    ensure!(
+        !rejected_path.exists(),
+        "published a writer without its co-mounted positive support"
+    );
     Ok(())
 }

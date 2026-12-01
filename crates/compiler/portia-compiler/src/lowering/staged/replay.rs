@@ -65,13 +65,21 @@ pub struct CaptureHistory {
 }
 
 impl CaptureHistory {
-    /// Match the source trajectory across physically different stage projections.
-    pub fn same_requested_cursor(&self, other: &Self) -> bool {
+    fn same_origin(&self, other: &Self) -> bool {
         self.world_id == other.world_id
             && self.pack == other.pack
             && self.fold == other.fold
-            && self.role == other.role
             && self.intervention == other.intervention
+    }
+
+    /// Leaves can classify an identical physical cursor differently for their own supervision.
+    pub(crate) fn same_physical_cursor(&self, other: &Self) -> bool {
+        self.same_origin(other) && self.spans == other.spans
+    }
+
+    /// Match the source trajectory across physically different stage projections.
+    pub fn same_requested_cursor(&self, other: &Self) -> bool {
+        self.same_origin(other) && self.role == other.role
             && self.spans.len() == other.spans.len()
             && self
                 .spans
