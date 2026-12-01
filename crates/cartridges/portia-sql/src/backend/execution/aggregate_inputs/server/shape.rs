@@ -1,10 +1,11 @@
 //! Eligible native scalar aggregates and their exact original operand span.
 use super::ServerAggregate;
 use crate::SqlDialectKind;
-use sqlparser::ast::{BinaryOperator, ObjectName, TableFactor, UnaryOperator, Visit, Visitor};
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, Statement,
+    visit_expressions, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr,
+    Statement,
 };
+use sqlparser::ast::{BinaryOperator, ObjectName, TableFactor, UnaryOperator, Visit, Visitor};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -12,6 +13,12 @@ use sqlparser::tokenizer::{Location, Token, Tokenizer, Whitespace};
 use std::{cell::Cell, collections::BTreeSet, ops::ControlFlow};
 
 impl ServerAggregate {
+    pub(super) fn is_persistent_mysql_table(ddl: &str) -> bool {
+        Parser::new(&MySqlDialect {})
+            .try_with_sql(ddl)
+            .is_ok_and(|mut p| p.parse_keywords(&[Keyword::CREATE, Keyword::TABLE]))
+    }
+
     pub(super) fn plan(sql: &str, kind: SqlDialectKind) -> Option<Self> {
         let dialect: &dyn Dialect = match kind {
             SqlDialectKind::Postgres => &PostgreSqlDialect {},
@@ -40,6 +47,71 @@ impl ServerAggregate {
             return None;
         };
         let name = name.value.to_ascii_lowercase();
+        // Moving a volatile predicate can change its call count: PostgreSQL may resolve
+        // MIN/MAX through an indexed first row. A volatile operand mixed with a column
+        // can also bind its call sequence to a different access order after materializing.
+        let is_volatile = |e: &Expr| {
+            matches!(e, Expr::Function(g) if g.name.0.last().is_some_and(|n|
+            matches!(n.value.to_ascii_lowercase().as_str(), "nextval" | "last_insert_id" | "rand" | "random")))
+        };
+        let stop_on_volatile = |e: &Expr| {
+            if is_volatile(e) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        if visit_expressions(&select.from, stop_on_volatile).is_break()
+            || visit_expressions(&select.selection, stop_on_volatile).is_break()
+        {
+            return None;
+        }
+        if visit_expressions(&f.args, stop_on_volatile).is_break() {
+            let refers_to_row = visit_expressions(&f.args, |e| {
+                if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_break();
+            if kind == SqlDialectKind::MySql && name == "count" {
+                // MySQL can answer COUNT of a statically nonnullable expression without
+                // evaluating the expression at all. Keep the volatile case where the native
+                // aggregate must inspect a genuinely nullable CASE result for each row.
+                let FunctionArguments::List(args) = &f.args else {
+                    return None;
+                };
+                let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Case {
+                    operand: None,
+                    conditions,
+                    results,
+                    else_result: Some(otherwise),
+                }))] = args.args.as_slice()
+                else {
+                    return None;
+                };
+                let nullable = |e: &Expr| matches!(e, Expr::Value(sqlparser::ast::Value::Null));
+                let nonnull = |e: &Expr| {
+                    matches!(
+                        e,
+                        Expr::Value(
+                            sqlparser::ast::Value::Number(_, _) | sqlparser::ast::Value::Boolean(_)
+                        )
+                    )
+                };
+                if conditions.len() != 1
+                    || results.len() != 1
+                    || !(nullable(&results[0]) && nonnull(otherwise)
+                        || nonnull(&results[0]) && nullable(otherwise))
+                {
+                    return None;
+                }
+            }
+            if refers_to_row || matches!(name.as_str(), "min" | "max") {
+                return None;
+            }
+        }
         let mut sources = InputSources::new(kind, &name);
         if q.visit(&mut sources).is_break() {
             return None;
@@ -217,7 +289,12 @@ impl<'a> InputSources<'a> {
             root: true,
             relations: BTreeSet::new(),
             functions: BTreeSet::from([String::from("count"), aggregate.to_owned()]),
-            operators: BTreeSet::from([String::from(">")]),
+            // CASE, NULLIF, IN, BETWEEN, JOIN USING and DISTINCT can invoke comparisons
+            // without an explicit BinaryOp node in the submitted query.
+            operators: ["=", "<>", "<", "<=", ">", ">="]
+                .into_iter()
+                .map(String::from)
+                .collect(),
         }
     }
 }
@@ -256,7 +333,12 @@ impl Visitor for InputSources<'_> {
             };
         }
         match expr {
-            Expr::Value(_)
+            Expr::Value(
+                sqlparser::ast::Value::Number(_, _)
+                | sqlparser::ast::Value::Null
+                | sqlparser::ast::Value::Boolean(_)
+                | sqlparser::ast::Value::SingleQuotedString(_),
+            )
             | Expr::Nested(_)
             | Expr::Case { .. }
             | Expr::Between { .. }
@@ -271,8 +353,7 @@ impl Visitor for InputSources<'_> {
             Expr::CompoundIdentifier(ids)
                 if ids
                     .iter()
-                    .all(|id| id.quote_style.is_some() || !id.value.starts_with('@')) =>
-            {}
+                    .all(|id| id.quote_style.is_some() || !id.value.starts_with('@')) => {}
             Expr::BinaryOp { op, .. }
                 if matches!(
                     op,
@@ -377,11 +458,25 @@ mod tests {
             "SELECT SUM(x) FROM t UNION SELECT 0",
             "SELECT SUM(ROW_COUNT())",
             "SELECT SUM(current_query())",
+            "SELECT MIN(id) FROM t WHERE nextval('seq') > 0",
+            "SELECT SUM(id + random()) FROM t",
+            "SELECT AVG(id) FROM t JOIN u ON rand() > 0",
+            "SELECT MAX(random()) FROM t",
+            "SELECT SUM(X'31')",
         ] {
             for kind in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
                 assert!(ServerAggregate::plan(sql, kind).is_none(), "{kind:?} {sql}");
             }
         }
+        assert!(ServerAggregate::plan(
+            "SELECT COUNT(COALESCE(LAST_INSERT_ID(9), 0)) FROM t",
+            SqlDialectKind::MySql
+        )
+        .is_none());
+        assert!(ServerAggregate::plan(
+            "SELECT COUNT(CASE WHEN LAST_INSERT_ID(LAST_INSERT_ID()+1)=2 THEN NULL ELSE 1 END) FROM t",
+            SqlDialectKind::MySql
+        ).is_some());
         assert!(ServerAggregate::plan("SELECT SUM (x) FROM t", SqlDialectKind::MySql).is_none());
         assert!(
             ServerAggregate::plan("SELECT SUM(RAND ()) FROM t", SqlDialectKind::MySql).is_none()

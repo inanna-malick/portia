@@ -43,8 +43,8 @@ impl ServerAggregate {
                 // A view, row policy, foreign scan or generated expression can observe its
                 // enclosing statement. Retain the original execution on such inputs.
                 // Existing SELECT privileges suffice. Opening the relation in this transaction
-                // holds the access-share lock through the observed execution, even with zero rows.
-                sqlx::raw_sql(&format!("SELECT 1 FROM {relation} LIMIT 0")).execute(&mut *probe).await?;
+                // holds the access-share lock without executing user code in a view.
+                sqlx::raw_sql(&format!("LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE")).execute(&mut *probe).await?;
                 let plain: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
                         SELECT FROM pg_catalog.pg_class c
@@ -78,6 +78,17 @@ impl ServerAggregate {
     pub async fn mysql_inputs(conn: &mut MySqlConnection, original: &str) -> Option<Self> {
         let plan = Self::plan(original, SqlDialectKind::MySql)?;
         for relation in &plan.relations {
+            // information_schema does not uniquely identify a temporary table shadowing a
+            // permanent namesake. SHOW CREATE resolves the same connection-local relation
+            // as the user's statement and describes a view without invoking its expressions.
+            let definition = sqlx::raw_sql(&format!("SHOW CREATE TABLE {relation}"))
+                .fetch_one(&mut *conn)
+                .await
+                .ok()?;
+            let ddl: String = definition.try_get("Create Table").ok()?;
+            if !Self::is_persistent_mysql_table(&ddl) {
+                return None;
+            }
             sqlx::raw_sql(&format!("SELECT 1 FROM {relation} LIMIT 0"))
                 .execute(&mut *conn)
                 .await
@@ -90,12 +101,14 @@ impl ServerAggregate {
             let plain: i64 = sqlx::query_scalar(
                 "SELECT CAST(EXISTS (
                     SELECT 1 FROM information_schema.tables t
-                    WHERE t.table_schema=COALESCE(?, DATABASE()) AND t.table_name=?
+                    WHERE BINARY t.table_schema=BINARY COALESCE(?, DATABASE()) AND BINARY t.table_name=BINARY ?
                     AND t.table_type='BASE TABLE'
                     AND t.engine IN ('InnoDB','MyISAM','Aria','MEMORY')
                     AND NOT EXISTS (SELECT 1 FROM information_schema.columns c
                         WHERE c.table_schema=t.table_schema AND c.table_name=t.table_name
-                        AND c.extra LIKE '%VIRTUAL%')
+                        AND (c.extra LIKE '%VIRTUAL%' OR c.data_type NOT IN (
+                            'tinyint','smallint','mediumint','int','bigint','decimal','float','double',
+                            'char','varchar','tinytext','text','mediumtext','longtext')) )
                 ) AS SIGNED)",
             )
             .bind(schema)

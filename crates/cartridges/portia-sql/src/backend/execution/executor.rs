@@ -289,7 +289,7 @@ impl SqlxMultiDbBackend {
                         .await?;
                     let started = Instant::now();
                     let step = match tx.prepare(sql).await {
-                        Ok(stmt) => {
+                        Ok(stmt) => 'execute: {
                             let cols: Vec<String> =
                                 stmt.columns().iter().map(|c| c.name().to_string()).collect();
                             let ty = match stmt.columns() {
@@ -298,7 +298,18 @@ impl SqlxMultiDbBackend {
                             };
                             drop(stmt);
                             let gauge = match ty {
-                                Some(ty) => ServerAggregate::postgres(&mut tx, sql, &ty).await,
+                                Some(ty) => match tokio::time::timeout(
+                                    budget.max_elapsed.saturating_sub(started.elapsed()),
+                                    ServerAggregate::postgres(&mut tx, sql, &ty),
+                                ).await {
+                                    Ok(gauge) => gauge,
+                                    Err(_) => break 'execute Ok((cols, Vec::new(), Some(
+                                        SqlStreamLimitHit::MaxElapsed {
+                                            limit_ms: timeout_ms,
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                        },
+                                    ))),
+                                },
                                 None => None,
                             };
                             let result = collect_bounded_stream(
