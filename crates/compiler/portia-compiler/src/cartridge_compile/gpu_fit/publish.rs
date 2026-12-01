@@ -1,6 +1,7 @@
 //! Replay the exact lowering and independently execute the emitted coefficients in BF16.
 mod native;
 mod shutters;
+mod routing;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
 use crate::wire::fitting::CompilationReceipt;
@@ -483,6 +484,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         }
     }
     ensure!(prepared.native_origin.is_some()==prepared.native_source.is_some(),"missing verified original native compilation for this marked overlay");
+    let rapid_projection = prepared.rapid_bank_projection(&manifest, interference.as_ref())?;
     manifest.compilation = Some(CompilationReceipt {
         native_origin: prepared.native_origin,
         mode: request.compilation_mode,
@@ -497,7 +499,7 @@ pub fn publish_fit(prepared:PreparedFit, files:Option<(&Path,&Path)>, installed:
         stages: prepared.outcomes,
     });
     match (prepared.routing, installed) {
-        (Some(routing), Some(dir)) => request.bind_dynamic_release(&mut manifest, &routing, dir, output)?,
+        (Some(routing), Some(dir)) => request.bind_dynamic_release(&mut manifest, &routing, rapid_projection, dir, output)?,
         (Some(_), None) => bail!("dynamic bank release requires the installed checkpoint"),
         (None, _) => ensure!(
             manifest.banks.is_empty(),
