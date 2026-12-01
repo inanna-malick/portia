@@ -64,7 +64,9 @@ class StageForwardTests(unittest.TestCase):
                 "bank_routing_plan": {"protocol": "qwen_post_think_direct", "steered_banks": ["ThinkingStance"],
                                       "declared_base_passthrough_banks": ["Base", "OrientTrunk", "Prefill:User", "Prefill:Schema", "Prefill:ToolObs",
                                                                       *[f"ModePayload:{s}" for s in ("Probe","Read","Write","Ask","Result","Abstain")]]},
-                "histories": self.histories, "inputs": self.inputs}
+                "histories": self.histories, "inputs": self.inputs,
+                "logit_contrasts": [{"tensor": "readout", "promote": [3, 5, 7], "suppress": [4, 6],
+                                     "history_indices": [2, 0, 1, 0]}]}
 
     def assert_observations(self, response):
         projected = json.loads(json.dumps(self.histories))
@@ -73,10 +75,19 @@ class StageForwardTests(unittest.TestCase):
         sidecar = self.root / response["sidecar"]["path"]
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), response["sidecar"]["sha256"])
         rows = load_file(sidecar)
+        readout = rows.pop("readout")
+        self.assertEqual(readout.shape, (4, 1))
+        self.assertEqual(readout.dtype, torch.float64)
         self.assertEqual(set(rows), {f["tensor"] for f in self.inputs})
         for states in rows.values():
             self.assertEqual(states.shape, (3, 16))
             self.assertEqual(states.dtype, torch.float64)
+        # Reconstruct unmasked logits from the observed final block of the patched model.
+        with torch.inference_mode():
+            logits = torch.stack([self.model.lm_head(self.model.model.norm(r.to(torch.bfloat16))).double()
+                                  for r in rows["receiver.3"]])
+        expected = logits[:, [3, 5, 7]].mean(1) - logits[:, [4, 6]].mean(1)
+        torch.testing.assert_close(readout[:, 0], expected[[2, 0, 1, 0]], rtol=0, atol=0)
         # All three end on the same token and bank. Prior mixed-bank KV changes its receiver.
         self.assertFalse(torch.equal(rows["receiver.1"][0], rows["receiver.1"][1]))
         self.assertFalse(torch.equal(rows["receiver.1"][1], rows["receiver.1"][2]))
@@ -114,6 +125,20 @@ class StageForwardTests(unittest.TestCase):
         src.write_text(json.dumps(req))
         with self.assertRaisesRegex(ValueError, "integer"):
             _read_request(src)
+
+    def test_logit_contrast_rejects_invalid_tokens_and_output_keys(self):
+        req = self.request("0" * 64, "1" * 64)
+        op = req["logit_contrasts"][0]
+        src = self.root / "contrast.json"
+        for changes in ({"promote": []}, {"suppress": []}, {"promote": [3, 3]},
+                        {"suppress": [3, 9]}, {"suppress": [-1]}, {"tensor": self.inputs[0]["tensor"]}):
+            with self.subTest(changes=changes):
+                src.write_text(json.dumps({**req, "logit_contrasts": [{**op, **changes}]}))
+                with self.assertRaises(ValueError):
+                    _read_request(src)
+        out_of_range = [{**op, "promote": [int(self.model.config.vocab_size)]}]
+        with self.assertRaisesRegex(ValueError, "outside checkpoint logits"):
+            capture_receivers(self.model, lambda bank: "Base", [], self.histories, logit_contrasts=out_of_range)
 
     def test_recurrent_receiver_is_actual_input_of_hybrid_gated_delta(self):
         cfg = Qwen3_5TextConfig(vocab_size=24, hidden_size=16, intermediate_size=32, num_hidden_layers=2,

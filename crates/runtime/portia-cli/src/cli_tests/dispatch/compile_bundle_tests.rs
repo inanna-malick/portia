@@ -478,9 +478,10 @@ fn native_realization_preserves_original_plan_capture_sha256() {
     write_test_capture_json(&input);
     let mut capture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
-    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 16, 8, 32);
+    // The three-layer checkpoint authors an ordinary router without measured motor duties.
+    fixture_checkpoint(dir.path(), "Qwen/Qwen3.5-0.8B-Base", 16, 3, 32);
     let checkpoint = SqlRecipeSnapshot::open(dir.path(), Some("Qwen/Qwen3.5-0.8B-Base")).unwrap();
-    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, (&checkpoint.config).into(), None, 6, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
+    let plan = elaborate_sql_scale_circuit_plan(&checkpoint.tokenizer, &checkpoint.topology, (&checkpoint.config).into(), None, 2, None, portia_sql::recipes::resolve_recipe_wire_style(Some("Qwen/Qwen3.5-0.8B-Base"))).unwrap();
     let mut wire = serde_json::to_value(plan).unwrap();
     wire["domain_spec"]["aux_layer"] = serde_json::Value::Null;
     wire["domain_spec"]["width_scale"] = serde_json::json!(1);

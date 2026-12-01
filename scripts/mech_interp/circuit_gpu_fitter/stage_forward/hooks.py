@@ -38,14 +38,18 @@ def _hook(layers, layer, kind, callback):
 
 
 @torch.inference_mode()
-def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None):
+def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None, logit_contrasts=()):
     """Replay each unique registered history once and collect its requested raw hook rows."""
     wanted = defaultdict(set)
     for field in inputs:
         for index in field["history_indices"]:
             wanted[index].add((field["layer"], field["hook"]))
-    if set(wanted) != set(range(len(histories))):
-        raise ValueError("every registered history must be referenced by a receiver")
+    contrasts = defaultdict(list)
+    for field in logit_contrasts:
+        for index in set(field["history_indices"]):
+            contrasts[index].append(field)
+    if set(wanted) | set(contrasts) != set(range(len(histories))):
+        raise ValueError("every registered history must be referenced by a stage output")
     layers = _get_layers(model)
     rows = {}
     observed_histories = []
@@ -63,7 +67,7 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
                 raise ValueError(f"receiver {key} fired more than once per forward")
             latest[key] = value[0, -1].detach().clone()
 
-        def observed(label, bank, tokens, _output):
+        def observed(label, bank, tokens, output):
             if set(latest) != hooks:
                 raise ValueError("forward did not consume the registered bank and receiver hooks")
             nonlocal consumed
@@ -74,6 +78,15 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
             else:
                 recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": ids})
             if consumed == total_tokens:
+                for spec in contrasts[index]:
+                    logits = output.logits[0, -1]
+                    plus, minus = spec["promote"], spec["suppress"]
+                    if max(max(plus), max(minus)) >= logits.numel():
+                        raise ValueError("contrast token outside checkpoint logits")
+                    gain = logits[plus].double().mean() - logits[minus].double().mean()
+                    if not gain.isfinite().item():
+                        raise ValueError("nonfinite stage logit contrast")
+                    rows[index, spec["tensor"]] = gain.reshape(1).cpu()
                 for key, row in latest.items():
                     if not row.numel() or not torch.isfinite(row).all().item():
                         raise ValueError(f"nonfinite or empty receiver {key}")
@@ -91,4 +104,7 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
         field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])
         for field in inputs
     }
+    for field in logit_contrasts:
+        name = field["tensor"]
+        matrices[name] = torch.stack([rows[i, name] for i in field["history_indices"]])
     return observed_histories, matrices
