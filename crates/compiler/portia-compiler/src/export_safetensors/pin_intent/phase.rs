@@ -134,7 +134,10 @@ pub fn verify_phase_carrier(
     placement: Range<usize>,
     installed_slot: Option<portia_arch::ir_id::ClipboardSlotId>,
 ) -> Result<()> {
-    ensure!(witness.guard.admits(installed_slot), "carrier guard excludes a different native register");
+    ensure!(
+        witness.guard.admits(installed_slot),
+        "carrier guard excludes a different native register"
+    );
     let baseline = InstalledSubstrate::read(installed)?;
     let probe = InstalledSubstrate::read(candidate)?;
     ensure!(
@@ -173,4 +176,137 @@ pub fn verify_phase_carrier(
     )?;
     receiver.verify_transported_presence()?;
     Ok(())
+}
+
+/// Stored in config.json so the installed-substrate fingerprint includes the
+/// physical read window. The final stock consumer and guard observation remains
+/// separate from this preview, just as for an ordinary layer-0 producer.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceRailExit {
+    last_consumer: usize,
+    teardown_layer: usize,
+    precursor_sha256: String,
+    calibration_sha256: String,
+}
+
+pub fn check_consumer_window(checkpoint: &Path, layer: usize) -> Result<()> {
+    let config: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(checkpoint.join("config.json"))?)?;
+    if let Some(value) = config.get("portia_reference_rail_exit") {
+        let exit: ReferenceRailExit = serde_json::from_value(value.clone())?;
+        ensure!(
+            layer <= exit.last_consumer && exit.last_consumer < exit.teardown_layer,
+            "reference consumer is outside its installed interior read window"
+        );
+    }
+    Ok(())
+}
+
+/// Build the optional final Delta head after the last declared interior consumer.
+/// The registered source must be exactly reproducible from the baseline and
+/// declared layer-0 projection. Measurements of the uncompensated source only
+/// calibrate the reader; publication still relies on the final stock output grid.
+pub fn materialize_reference_rail_teardown(
+    plan: &portia_arch::wire::RailCapturePlan,
+    relative: &Path,
+    calibration_file: &Path,
+    widened_slots: usize,
+) -> Result<InstalledSubstrate> {
+    use portia_tensor_vm::in_weight::RamHeadWeights;
+    use safetensors_surgeon::{
+        stage_checkpoint_patch_no_clobber, OutputStrategy, Qwen35AttentionPayload,
+        Qwen35HybridWidenPlan, Qwen35LayerType,
+    };
+    let base = relative.join(&plan.baseline_checkpoint);
+    let output = relative.join(&plan.producer_checkpoint);
+    let witness: RailConsumerWitness =
+        serde_json::from_reader(std::fs::File::open(calibration_file)?)?;
+    ensure!(
+        plan.guard.admits(None)
+            && witness.guard.admits(None)
+            && plan.frame == witness.frame
+            && plan.probe_count == witness.probe_count
+            && plan.amplitude == witness.amplitude
+            && plan.producer_slot_lo == witness.producer_slot_lo
+            && plan.consumer_prefixes == witness.consumer_prefixes
+            && InstalledSubstrate::read(&base)? == witness.baseline,
+        "teardown calibration disagrees with the reference rail or stock baseline"
+    );
+    let private = tempfile::tempdir()?;
+    let uncorrected = private.path().join("uncorrected");
+    let width = plan
+        .probe_count
+        .checked_mul(2)
+        .context("invalid rail width")?;
+    let hi = plan
+        .producer_slot_lo
+        .checked_add(width)
+        .context("invalid rail offset")?;
+    let identity = materialize_phase_carrier_preview(
+        &base,
+        &uncorrected,
+        plan.producer_slot_lo..hi,
+        &plan.frame,
+        plan.probe_count,
+        plan.amplitude,
+        widened_slots,
+    )?;
+    ensure!(
+        identity == witness.producer,
+        "registered uncompensated checkpoint differs from the emitted layer-0 precursor"
+    );
+    let g = Qwen35GeometryWitness::read(&uncorrected)?;
+    let layer = g
+        .layer_types()
+        .enumerate()
+        .filter(|(_, t)| *t == Qwen35LayerType::LinearAttention)
+        .map(|(i, _)| i)
+        .last()
+        .context("reference teardown requires a native Delta layer")?;
+    ensure!(
+        plan.layer > 0
+            && plan.layer < layer
+            && g.layer_type(plan.layer) == Some(Qwen35LayerType::LinearAttention),
+        "reference teardown must follow the last interior consumer"
+    );
+    let dir = calibration_file.parent().unwrap_or(Path::new("."));
+    let vocab = EffectiveTokenizer::read(&uncorrected)?.effective_vocab_size();
+    let reader = transport::exit_reader(&uncorrected, dir, &witness, layer, &g, vocab)?;
+    let names = ["model.", "model.language_model.", "model.llm."]
+        .map(|p| format!("{p}layers.{layer}.linear_attn.norm.weight"));
+    let (shape, gains) = read_checkpoint_tensor_f64(&uncorrected, &names)?;
+    ensure!(
+        shape == [g.linear_value_head_dim()],
+        "invalid native teardown gain"
+    );
+    let mut head = RamHeadWeights::new(&g, 1)?;
+    head.teardown_rail(&reader, &plan.frame.rail, plan.amplitude, gains[0] as f32)?;
+    let mut hybrid =
+        Qwen35HybridWidenPlan::zero_widen_identity(1, 0, 0, OutputStrategy::CopyUnmodifiedShards);
+    hybrid
+        .attention_payloads
+        .insert(layer, Qwen35AttentionPayload::Delta(head.into_payload()?));
+    let patch = hybrid.into_patch_plan(&uncorrected)?;
+    // The precursor is temporary. A published checkpoint must own all of its
+    // unmodified backing files (including cross-device targets).
+    let staged = stage_checkpoint_patch_no_clobber(&uncorrected, &output, &patch)?;
+    let config_path = staged.stage_dir().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(&config_path)?)?;
+    ensure!(
+        config.get("portia_reference_rail_exit").is_none(),
+        "reference teardown is already installed"
+    );
+    config["portia_reference_rail_exit"] = serde_json::to_value(ReferenceRailExit {
+        last_consumer: plan.layer,
+        teardown_layer: layer,
+        precursor_sha256: identity.sha256,
+        calibration_sha256: witness.capture_sha256,
+    })?;
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+    staged.verify_open_fds_and_reload_headers()?;
+    let result = InstalledSubstrate::read(staged.stage_dir())?;
+    staged.publish_no_clobber()?;
+    Ok(result)
 }

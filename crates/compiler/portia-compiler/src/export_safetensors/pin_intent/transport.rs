@@ -113,6 +113,7 @@ pub fn prepare_rail_capture(
     };
     let source = relative_to.join(&plan.producer_checkpoint);
     let base = relative_to.join(&plan.baseline_checkpoint);
+    super::phase::check_consumer_window(&source, plan.layer)?;
     let original = Qwen35GeometryWitness::read(&base)?;
     let installed = Qwen35GeometryWitness::read(&source)?;
     let tokenizer = EffectiveTokenizer::read(&source)?;
@@ -475,6 +476,7 @@ fn check_readout(
     capture: &Path,
     w: &RailConsumerWitness,
     vocab: usize,
+    use_case: RailCaptureUse,
 ) -> Result<()> {
     let config: serde_json::Value =
         serde_json::from_reader(File::open(source.join("config.json"))?)?;
@@ -565,7 +567,7 @@ fn check_readout(
         guards.update(&b);
         for (x, y) in numbers(&a).zip(numbers(&b)) {
             ensure!(
-                x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-3,
+                x.is_finite() && y.is_finite() && (matches!(use_case, RailCaptureUse::CalibrateTeardown) || (x - y).abs() <= 1e-3),
                 "stock disarmed guard logit drift exceeds 1e-3"
             );
             range = (range.0.min(x), range.1.max(x));
@@ -579,7 +581,7 @@ fn check_readout(
     Ok(())
 }
 
-pub(super) fn receiver(
+pub(in crate::export_safetensors) fn receiver(
     source: &Path,
     evidence_dir: &Path,
     w: &RailConsumerWitness,
@@ -599,7 +601,31 @@ pub(super) fn receiver_rows(
     g: &Qwen35GeometryWitness,
     vocab: usize,
 ) -> Result<LexicalReceiver> {
+    load_receiver(source, evidence_dir, w, layer, g, vocab, RailCaptureUse::VerifyConsumer)
+}
+
+#[derive(Copy, Clone)]
+enum RailCaptureUse {
+    VerifyConsumer,
+    // The uncompensated precursor can exceed the release limit. It supplies
+    // receiver rows only; the finished checkpoint gets its own full output gate.
+    CalibrateTeardown,
+}
+
+pub(super) fn exit_reader(
+    source: &Path, evidence_dir: &Path, w: &RailConsumerWitness, layer: usize,
+    g: &Qwen35GeometryWitness, vocab: usize,
+) -> Result<Vec<f32>> {
+    Ok(load_receiver(source, evidence_dir, w, layer, g, vocab, RailCaptureUse::CalibrateTeardown)?
+        .normalized_transported_reader()?)
+}
+
+fn load_receiver(
+    source: &Path, evidence_dir: &Path, w: &RailConsumerWitness, layer: usize,
+    g: &Qwen35GeometryWitness, vocab: usize, use_case: RailCaptureUse,
+) -> Result<LexicalReceiver> {
     w.frame.validate(g.hidden_size())?;
+    super::phase::check_consumer_window(source, layer)?;
     ensure!(
         layer > 0,
         "token-zero SwiGLU producer must precede DeltaNet consumer"
@@ -618,7 +644,7 @@ pub(super) fn receiver_rows(
                 .all(|&t| (t as usize) < vocab),
         "capture needs a cold and distinct warm effective-token prefix"
     );
-    check_readout(source, &capture.path, w, vocab)?;
+    check_readout(source, &capture.path, w, vocab, use_case)?;
     let gamma_names = ["model.", "model.language_model.", "model.llm."]
         .map(|p| format!("{p}layers.{layer}.input_layernorm.weight"));
     let (_, gamma) = read_checkpoint_tensor_f64(source, &gamma_names)?;

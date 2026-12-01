@@ -18,15 +18,16 @@ def prepare_pin(
     leaky_reader=False,
     spectral=False,
     shutter=False,
+    teardown=False,
 ):
     torch.manual_seed(8721)
     config = Qwen3_5TextConfig(
         vocab_size=96,
         hidden_size=32,
         intermediate_size=32,
-        num_hidden_layers=2,
-        layer_types=["full_attention", "linear_attention"]
-        if transported
+        num_hidden_layers=3 if teardown else 2,
+        layer_types=["full_attention", "linear_attention", "linear_attention"] if teardown
+        else ["full_attention", "linear_attention"] if transported
         else ["linear_attention", "full_attention"],
         num_attention_heads=2,
         num_key_value_heads=1,
@@ -304,6 +305,50 @@ def propose(root):
     )
 
 
+def teardown_capture(root, producer, output):
+    from mech_interp.circuit_gpu_fitter.rail_capture import capture_rail
+    capture_rail(root / "request.json", root / output, baseline=root / "base",
+                 producer=root / producer, device="cpu")
+
+
+def measure_teardown(root):
+    axis = torch.tensor(json.loads((root / "frame.json").read_text())["rail"])
+    # Full-vocabulary final logits are checked by the normal Rust verifier.
+    # Independently measure the actual residual before/after the terminal native
+    # operation; the checkpoint sees both cold and warm prefixes.
+    rows = []
+    for history in ([], [18, 21]):
+        ids = torch.tensor([history + [i] for i in range(96)])
+        records = []
+        for name in ("base", "producer", "corrected"):
+            model = load(root / name, torch.bfloat16)
+            points = {}
+            def observe(name):
+                def record(module, inputs):
+                    points[name] = inputs[0][:, -1].float().clone()
+                return record
+            layers = model.model.layers
+            hooks = [layers[1].input_layernorm.register_forward_pre_hook(observe("consumer")),
+                     layers[2].input_layernorm.register_forward_pre_hook(observe("exit")),
+                     layers[2].post_attention_layernorm.register_forward_pre_hook(observe("after_exit"))]
+            model(ids, use_cache=False)
+            for hook in hooks:
+                hook.remove()
+            records.append(points)
+        baseline, on, off = records
+        for field in ("consumer", "exit"):
+            torch.testing.assert_close(on[field], off[field], rtol=0, atol=0)
+        at_consumer = (on["consumer"] - baseline["consumer"]) @ axis
+        emitted = (off["after_exit"] - on["after_exit"]) @ axis
+        before = (on["after_exit"] - baseline["after_exit"]) @ axis
+        after = (off["after_exit"] - baseline["after_exit"]) @ axis
+        assert at_consumer.min() > 0 and emitted.max() < 0
+        assert after.abs().mean() < .5 * before.abs().mean(), (before, after)
+        rows.append(dict(consumer_min=at_consumer.min().item(), emitted_max=emitted.max().item(),
+                         before_mean_abs=before.abs().mean().item(), after_mean_abs=after.abs().mean().item()))
+    print(json.dumps({"reference_teardown": rows}))
+
+
 def capture_shutter(root):
     from mech_interp.circuit_gpu_fitter.rail_capture import capture_rail
 
@@ -396,6 +441,10 @@ if __name__ == "__main__":
                 root, True, leaky_reader=True
             ),
             "capture_rail": capture_rail,
+            "prepare_teardown": lambda root: prepare_pin(root, True, teardown=True),
+            "capture_exit": lambda root: teardown_capture(root, "producer", "exit.json"),
+            "capture_corrected": lambda root: teardown_capture(root, "corrected", "interior.json"),
+            "measure_teardown": measure_teardown,
             "capture_shutter": capture_shutter,
             "capture_overlay": sh.capture_overlay,
             "verify_pin": verify_pin,
