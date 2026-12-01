@@ -386,3 +386,60 @@ impl super::StageReplay {
         self.deployed_groups(stage, allocation)
     }
 }
+
+/// Resolved layout before the first live tensor pass. No unmeasured coefficients enter this step.
+pub struct OnlineLayout {
+    pub circuit: crate::ir::Circuit,
+    pub allocation: RegisterAllocationPlan,
+    pub evidence: FitEvidence,
+    pub checkpoint: FitCheckpoint,
+    pub plan_sha256: String,
+    pub widened_slots: usize,
+    pub base_intermediate_size: usize,
+}
+impl OnlineLayout {
+    pub fn for_plan<D: crate::ir::lowered_plan::PlanDomain + Serialize>(
+        plan: &crate::ir::LoweredCircuitPlan<D>,
+        evidence: &FitEvidence,
+        revision: &str,
+        base: usize,
+        capacity: usize,
+        placement: Option<&crate::wire::placement::PlacementMeasurements>,
+    ) -> Result<Option<Self>, V2CompilerError> {
+        use sha2::{Digest, Sha256};
+        if evidence.physical_histories.is_empty() || evidence.stage_replay.is_some() {
+            return Ok(None);
+        }
+        plan.validate_v2().map_err(|e| bad(e.to_string()))?;
+        let topo = plan
+            .topology
+            .as_ref()
+            .ok_or_else(|| bad("physical forward requires checkpoint topology"))?;
+        let authored = plan
+            .circuit
+            .as_ref()
+            .or_else(|| plan.domain_spec.embedded_circuit())
+            .ok_or_else(|| bad("physical forward requires the declared circuit"))?;
+        let (circuit, profile) = authored.physical_for_compile(placement, capacity, None)?;
+        let allocation = crate::ir::regalloc::allocate_neural_registers(&circuit, capacity)?;
+        if let Some(p) = profile {
+            crate::ir::placement::verify_selected_allocation(&p, &allocation)?;
+        }
+        let checkpoint = FitCheckpoint {
+            compatibility: topo.compatibility.clone(),
+            revision: revision.into(),
+        };
+        Ok(Some(Self {
+            circuit: circuit.into_owned(),
+            allocation,
+            evidence: evidence.clone(),
+            checkpoint,
+            plan_sha256: format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(plan).map_err(|e| bad(e.to_string()))?)
+            ),
+            base_intermediate_size: base,
+            widened_slots: capacity,
+        }))
+    }
+}
