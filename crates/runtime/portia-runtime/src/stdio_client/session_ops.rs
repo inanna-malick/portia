@@ -139,6 +139,41 @@ impl StdioQwenWorkerClient {
         Ok(())
     }
 
+    /// Fetch the loaded worker tokenizer without exceeding the stdio frame limit.
+    pub fn effective_tokenizer_json(&mut self) -> Result<Vec<u8>> {
+        use crate::error::WorkerFatalError::ProtocolMismatch;
+        use sha2::{Digest, Sha256};
+        const CHUNK: usize = 512 * 1024;
+        const MAX_BYTES: usize = 128 * 1024 * 1024;
+        let expected = self.provenance.effective_tokenizer_sha256.clone().ok_or_else(|| {
+            ProtocolMismatch("capture worker did not identify its effective tokenizer".into())
+        })?;
+        let mut bytes = Vec::new();
+        let mut length = None;
+        loop {
+            let offset = bytes.len();
+            let reply = self.query_stdio_worker(&WorkerRequest::EffectiveTokenizerChunk { offset })?;
+            let WorkerResponse::EffectiveTokenizerChunk { total_bytes, hex } = reply else {
+                return Err(ProtocolMismatch("expected an effective_tokenizer_chunk response".into()).into());
+            };
+            if !(1..=MAX_BYTES).contains(&total_bytes) || offset >= total_bytes
+                || length.replace(total_bytes).is_some_and(|last| last != total_bytes)
+                || hex.len() != 2 * CHUNK.min(total_bytes - offset)
+            {
+                return Err(ProtocolMismatch(format!("invalid effective tokenizer chunk at byte {offset}")).into());
+            }
+            bytes.extend(hex::decode(hex).map_err(|e| ProtocolMismatch(format!("invalid tokenizer chunk hex: {e}")))?);
+            if bytes.len() == total_bytes {
+                break;
+            }
+        }
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        if actual != expected {
+            return Err(ProtocolMismatch(format!("effective tokenizer SHA-256 mismatch: worker announced {expected}, received {actual}")).into());
+        }
+        Ok(bytes)
+    }
+
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
         match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
             WorkerResponse::RuntimeMetadata {
