@@ -171,6 +171,13 @@ class WorkerTest(unittest.TestCase):
         shard = root / "model.safetensors"
         save_file({"large": torch.zeros(65536, dtype=torch.float32)}, shard)
         full = compute_installed_substrate_sha256(root)
+        templates = root / "chat_templates"
+        templates.mkdir()
+        named = templates / "alternate.jinja"
+        named.write_text("active template")
+        self.assertNotEqual(compute_installed_substrate_sha256(root), full)
+        named.unlink()
+        self.assertEqual(compute_installed_substrate_sha256(root), full)
         sampled = compute_rust_parity_checkpoint_config_sha256(root)
         stage = self.fisher.copy()
         stage["kernel"] = {"kind": "laminar_transport"}
@@ -204,6 +211,29 @@ class WorkerTest(unittest.TestCase):
                     fit_request(self.infile, self.outfile, checkpoint_path=root, device="cpu")
         self.assertFalse(self.outfile.exists())
         self.assertFalse(list(self.root.glob("coefficients-*.safetensors")))
+
+    def test_installed_recurrent_host_binds_private_executable_in_its_own_domain(self):
+        from worker_common.checkpoint import compute_installed_substrate_sha256, compute_framed_tokenizer_sha256
+
+        root = self.root / "checkpoint"
+        root.mkdir()
+        (root / "tokenizer.json").write_text("{}")
+        save_file({"w": torch.ones(1)}, root / "model.safetensors")
+        config = {"intermediate_size": 8}
+        marker = {"pin_executable_sha256": "8" * 64}
+        config["portia_recurrent_host"] = marker
+        cfg = root / "config.json"
+        cfg.write_text(json.dumps(config))
+        files = {p.name: digest(p) for p in sorted(root.iterdir())}
+        fields = [8, files, compute_framed_tokenizer_sha256(root), marker["pin_executable_sha256"]]
+        expected = hashlib.sha256(
+            b"portia.installed_substrate.recurrent.v1\0" + json.dumps(fields, separators=(",", ":")).encode()
+        ).hexdigest()
+        self.assertEqual(compute_installed_substrate_sha256(root), expected)
+        del marker["pin_executable_sha256"]
+        cfg.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "pin_executable_sha256"):
+            compute_installed_substrate_sha256(root)
 
     def test_dark_control_measures_all_four_bf16_ports_and_rejects_pair_leakage(self):
         outcomes = torch.tensor([[1, 1, -1, 1], [-1, 0, 1, 1], [1, -1, 1, 1], [-1, 0, -1, 1.0]]).repeat(2, 1)
