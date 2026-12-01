@@ -8,6 +8,7 @@ pub mod audit;
 pub mod deployment;
 pub mod placement;
 pub mod fitting;
+pub mod stage_replay;
 pub use portia_core::wire_layer as layer;
 pub mod manifest;
 mod pin_intent;

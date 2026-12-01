@@ -3,14 +3,14 @@
 
 mod slots;
 
-use crate::error::V2CompilerError;
 use self::slots::finalize_register_plan;
+use crate::error::V2CompilerError;
 use crate::ir::{Circuit, CircuitFrame, HostSpan, TriggerHandle, WireLeaf};
 use portia_core::hylo::CollapsibleExt;
 use portia_core::{LayerIndex, MountPolicy};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Priority inhibitor reference resolved to human-readable label and `(TriggerHandle, LayerIndex)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,7 @@ pub type AllocatedIntentRule = AllocatedWireLeaf;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllocatedCoalescedGroup {
     pub group_id: usize,
+    pub predecessor_groups: BTreeSet<usize>,
     pub group_label: String,
     pub trigger: TriggerHandle,
     pub mount_policy: MountPolicy,
@@ -59,6 +60,71 @@ pub struct RegisterAllocationPlan {
     pub max_widened_slots_used: usize,
 }
 
+impl RegisterAllocationPlan {
+    /// Canonical physical allocation, including the actual receivers, slots, priorities and head usage.
+    pub fn physical_sha256(&self) -> Result<String, V2CompilerError> {
+        self.physical_groups_sha256(&(0..self.coalesced_groups.len()).collect())
+    }
+    pub fn physical_groups_sha256(
+        &self,
+        group_ids: &BTreeSet<usize>,
+    ) -> Result<String, V2CompilerError> {
+        use sha2::{Digest, Sha256};
+        let leaf_index: BTreeMap<&str, usize> = self
+            .allocated_wires
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.label.as_str(), i))
+            .collect();
+        let mut hash = Sha256::new();
+        hash.update(b"portia.physical.allocation.v1");
+        for &id in group_ids {
+            let g = self.coalesced_groups.get(id).ok_or_else(|| {
+                V2CompilerError::WireIntegrity(format!("unknown physical group {id}"))
+            })?;
+            let priorities: Vec<_> = g
+                .inhibited_by
+                .iter()
+                .map(|r| leaf_index[r.label.as_str()])
+                .collect();
+            serde_json::to_writer(
+                &mut hash,
+                &(
+                    g.group_id,
+                    &g.member_wire_indices,
+                    &g.predecessor_groups,
+                    g.mount_policy,
+                    g.host_mlp_layer,
+                    g.rel_slot_lo,
+                    g.rel_slot_hi,
+                    priorities,
+                ),
+            )
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            for &i in &g.member_wire_indices {
+                let resource = match self.allocated_wires[i].wire.organ() {
+                    crate::ir::Organ::SubmergedPointer {
+                        window, actuation, ..
+                    } => serde_json::to_value((window, actuation)),
+                    crate::ir::Organ::EpistemicStamp { bus, .. }
+                    | crate::ir::Organ::EpistemicRead { bus, .. } => {
+                        serde_json::to_value((bus.window(), bus.symbolic_copy_heads()))
+                    }
+                    crate::ir::Organ::PinIntent { clipboard } => serde_json::to_value(clipboard),
+                    crate::ir::Organ::DeltaNetControl {
+                        window, actuation, ..
+                    } => serde_json::to_value((window, actuation)),
+                    _ => Ok(serde_json::Value::Null),
+                }
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+                serde_json::to_writer(&mut hash, &resource)
+                    .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+            }
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PendingWire {
     pub uid: usize,
@@ -67,6 +133,7 @@ pub(crate) struct PendingWire {
     pub span: Option<HostSpan>,
     pub scope_segments_rev: Vec<String>,
     pub inhibited_by_uids: Vec<usize>,
+    pub upstream_uids: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -90,6 +157,15 @@ fn push_uids(dst: &mut Vec<usize>, src: &[usize]) {
             dst.push(u);
         }
     }
+}
+
+fn join(mut l: SubtreeSummary, r: SubtreeSummary) -> SubtreeSummary {
+    l.wires.extend(r.wires);
+    l.inhibit_checks.extend(r.inhibit_checks);
+    for (ly, us) in r.uids_by_layer {
+        l.uids_by_layer.entry(ly).or_default().extend(us);
+    }
+    l
 }
 
 fn summarize_scope_desc(s: &SubtreeSummary) -> String {
@@ -145,19 +221,21 @@ pub(crate) fn allocate_neural_registers_with_kv_groups(
                         span: None,
                         scope_segments_rev: Vec::new(),
                         inhibited_by_uids: Vec::new(),
+                        upstream_uids: Vec::new(),
                     }],
                     uids_by_layer: BTreeMap::from([(layer, vec![uid])]),
                     inhibit_checks: Vec::new(),
                 })
             }
-            CircuitFrame::Parallel(lhs, rhs) | CircuitFrame::Seq(lhs, rhs) => {
-                let (mut l, r) = (lhs?, rhs?);
-                l.wires.extend(r.wires);
-                l.inhibit_checks.extend(r.inhibit_checks);
-                for (ly, us) in r.uids_by_layer {
-                    l.uids_by_layer.entry(ly).or_default().extend(us);
+            CircuitFrame::Parallel(lhs, rhs) => Ok(join(lhs?, rhs?)),
+            CircuitFrame::Seq(lhs, rhs) => {
+                let l = lhs?;
+                let mut r = rhs?;
+                for w in &mut r.wires {
+                    w.upstream_uids.extend(l.wires.iter().map(|up| up.uid));
+                    w.upstream_uids.sort_unstable();
                 }
-                Ok(l)
+                Ok(join(l, r))
             }
             CircuitFrame::Inhibit { high, low } => {
                 let (mut h, mut lw) = (high?, low?);
