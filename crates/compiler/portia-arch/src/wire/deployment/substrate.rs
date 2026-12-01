@@ -56,6 +56,10 @@ impl InstalledSubstrate {
         for name in [
             "generation_config.json",
             "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+            "tokenizer.model",
+            "portia_model_provenance.json",
             "special_tokens_map.json",
             "added_tokens.json",
             "chat_template.jinja",

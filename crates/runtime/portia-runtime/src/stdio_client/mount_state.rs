@@ -3,11 +3,11 @@
 //! (`RuntimeProvenance`).
 
 use super::pipes::load_inspected_manifest;
-use portia_arch::model_identity::InspectedCartridge;
-use portia_arch::wire::deployment::{BankProtocol, DynamicBankRelease};
-use crate::error::WorkerLaunchError;
 use crate::error::Result;
-pub use portia_arch::model_identity::{RuntimeProvenance};
+use crate::error::WorkerLaunchError;
+use portia_arch::model_identity::InspectedCartridge;
+pub use portia_arch::model_identity::RuntimeProvenance;
+use portia_arch::wire::deployment::{BankProtocol, DynamicBankRelease};
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{CartridgeBank, CartridgeRequestSpec};
 use std::collections::BTreeSet;
@@ -52,53 +52,96 @@ pub enum MountedCartridgeState {
 
 impl MountedCartridgeState {
     pub(super) fn from_inspected(inspected: &InspectedCartridge) -> Self {
-        if let Some(r) = inspected.bank_release() { return Self::Released(Box::new(r.clone())); }
+        if let Some(r) = inspected.bank_release() {
+            return Self::Released(Box::new(r.clone()));
+        }
         let available_banks = match inspected {
             InspectedCartridge::UnpatchedBase { .. } => return Self::UnpatchedBaseTrunk,
-            InspectedCartridge::Layer { manifest, .. } => manifest.banks.keys().map(|k| k.bank()).collect(),
-            InspectedCartridge::Site { manifest, .. } => manifest.banks.keys().map(|k| k.bank()).collect(),
+            InspectedCartridge::Layer { manifest, .. } => {
+                manifest.banks.keys().map(|k| k.bank()).collect()
+            }
+            InspectedCartridge::Site { manifest, .. } => {
+                manifest.banks.keys().map(|k| k.bank()).collect()
+            }
         };
         Self::LoadedManifest { available_banks }
     }
 
-    pub(super) fn observe(&self, provenance: &RuntimeProvenance, banks: BTreeSet<CartridgeBank>) -> Result<Self> {
-        let mismatch = |detail: &str| WorkerLaunchError::MeasuredHelloMismatch { detail: detail.to_string() };
+    pub(super) fn observe(
+        &self,
+        provenance: &RuntimeProvenance,
+        banks: BTreeSet<CartridgeBank>,
+    ) -> Result<Self> {
+        let mismatch = |detail: &str| WorkerLaunchError::MeasuredHelloMismatch {
+            detail: detail.to_string(),
+        };
         if let Self::Released(expected) = self {
             if Some(expected) != provenance.bank_release.as_ref() {
                 return Err(mismatch("worker reported a different dynamic bank release").into());
             }
         }
         if let Some(release) = &provenance.bank_release {
-            if release.mode == portia_arch::wire::fitting::CompilationMode::WindTunnelRapid &&
-                std::env::var_os("PORTIA_ALLOW_WIND_TUNNEL").as_deref() != Some(std::ffi::OsStr::new("1")) {
-                return Err(mismatch("WindTunnelRapid requires an explicit diagnostic worker").into());
+            if release.mode == portia_arch::wire::fitting::CompilationMode::WindTunnelRapid
+                && std::env::var_os("PORTIA_ALLOW_WIND_TUNNEL").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+            {
+                return Err(
+                    mismatch("WindTunnelRapid requires an explicit diagnostic worker").into(),
+                );
             }
-            release.verify_commitment().map_err(|e| mismatch(&e.to_string()))?;
-            let hello = provenance.measured_hello.as_ref().ok_or_else(|| mismatch("bank release lacks measured worker hello"))?;
-            let family = provenance.protocol_family().ok_or_else(|| mismatch("unknown worker bank protocol"))?;
-            let protocol = if family.is_inkling() { BankProtocol::InklingExo } else {
-                match provenance.qwen_turn_wire_style() {
-                    portia_core::QwenTurnWireStyle::PreThinkWithPlan => BankProtocol::QwenPreThinkWithPlan,
-                    portia_core::QwenTurnWireStyle::PostThinkDirect => BankProtocol::QwenPostThinkDirect,
-                }
-            };
-            if !provenance.cartridge_mounted || provenance.model_mismatch_override || !provenance.actual_model_loaded ||
-                provenance.cartridge_sha256.as_deref().is_none_or(|s| !portia_core::provenance::is_valid_sha256_hex(s)) ||
-                release.installed_substrate.files.get("config.json") != Some(&hello.config_sha256) ||
-                release.installed_substrate.files.get("tokenizer.json") != Some(&hello.tokenizer_sha256) ||
-                release.installed_substrate.base_intermediate_size != hello.intermediate_size ||
-                release.compute_dtype != hello.compute_dtype ||
-                hello.mounted_banks_sha256.as_ref() != Some(&release.replay_sha256) ||
-                banks != release.routing.steered_banks || protocol != release.routing.protocol {
-                return Err(mismatch("worker measured a different substrate, phase protocol or bank inventory").into());
+            release
+                .verify_commitment()
+                .map_err(|e| mismatch(&e.to_string()))?;
+            let hello = provenance
+                .measured_hello
+                .as_ref()
+                .ok_or_else(|| mismatch("bank release lacks measured worker hello"))?;
+            let family = provenance
+                .protocol_family()
+                .ok_or_else(|| mismatch("unknown worker bank protocol"))?;
+            let protocol = BankProtocol::for_family(&family);
+            if !provenance.cartridge_mounted
+                || provenance.model_mismatch_override
+                || !provenance.actual_model_loaded
+                || provenance
+                    .cartridge_sha256
+                    .as_deref()
+                    .is_none_or(|s| !portia_core::provenance::is_valid_sha256_hex(s))
+                || release.installed_substrate.files.get("config.json")
+                    != Some(&hello.config_sha256)
+                || release.installed_substrate.files.get("tokenizer.json")
+                    != Some(&hello.tokenizer_sha256)
+                || release.installed_substrate.base_intermediate_size != hello.intermediate_size
+                || release.compute_dtype != hello.compute_dtype
+                || hello.mounted_banks_sha256.as_ref() != Some(&release.replay_sha256)
+                || banks != release.routing.steered_banks
+                || protocol != Some(release.routing.protocol)
+            {
+                return Err(mismatch(
+                    "worker measured a different substrate, phase protocol or bank inventory",
+                )
+                .into());
             }
             return Ok(Self::Released(release.clone()));
         }
         Ok(match self {
-            Self::ShellWorkerAllBanks if banks.is_empty() && !provenance.cartridge_mounted && provenance.cartridge_sha256.is_none()
-                && provenance.cartridge_path.as_deref().is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel) => Self::UnpatchedBaseTrunk,
-            Self::ShellWorkerAllBanks => Self::LoadedManifest { available_banks: banks },
-            Self::LoadedManifest { .. } if !banks.is_empty() => Self::LoadedManifest { available_banks: banks },
+            Self::ShellWorkerAllBanks
+                if banks.is_empty()
+                    && !provenance.cartridge_mounted
+                    && provenance.cartridge_sha256.is_none()
+                    && provenance
+                        .cartridge_path
+                        .as_deref()
+                        .is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel) =>
+            {
+                Self::UnpatchedBaseTrunk
+            }
+            Self::ShellWorkerAllBanks => Self::LoadedManifest {
+                available_banks: banks,
+            },
+            Self::LoadedManifest { .. } if !banks.is_empty() => Self::LoadedManifest {
+                available_banks: banks,
+            },
             _ => self.clone(),
         })
     }

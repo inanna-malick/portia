@@ -75,3 +75,5 @@ Category gate inputs can select obligation-scoped positive/negative sidecar matr
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
 Physical stage capture in `lowering/staged/` mounts allocated predecessor groups, including their slots and inhibitors. The deployed arm reuses the same token/bank histories. Rust compares the signed BF16 receiver differences to the declared leaf bounds. For stored fitter results, `StageEvidenceArchive::measure` reopens the checksummed sidecars, reconstructs the actual mounted subsets of the published executable and verifies every receiver group.
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+
+Loadable checkpoint exports record `installed_substrate` in the export receipt. Staging uses the surgeon’s existing streamed shard hashes and hashes the active tokenizer, config and index.

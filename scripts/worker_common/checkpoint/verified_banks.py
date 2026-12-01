@@ -8,6 +8,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from worker_common.banks import requires_placement_evidence
+
 from .cli_binary import resolve_portia_cli_binary
 
 
@@ -31,7 +33,6 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
         return None
     release = raw.get("bank_release")
     compiled = raw.get("compilation")
-    from worker_common.banks import requires_placement_evidence
     measured = requires_placement_evidence(raw)
     if release is None:
         if compiled is not None:
@@ -59,7 +60,10 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
     opened = Path(path).read_bytes()
     if hashlib.sha256(opened).hexdigest() != manifest_sha or json.loads(opened) != raw:
         raise ValueError("In-memory bank coefficients differ from opened manifest")
-    args = [str(resolve_portia_cli_binary()), "fingerprint", "--model", str(checkpoint), "--cartridge", str(path)]
+    args = [
+        str(resolve_portia_cli_binary()), "fingerprint", "--model", str(checkpoint),
+        "--cartridge", str(path), "--dtype", release["compute_dtype"],
+    ]
     proof_sha = None
     if measured and not rapid:
         evidence = os.environ.get("PORTIA_PLACEMENT_EVIDENCE_PATH")

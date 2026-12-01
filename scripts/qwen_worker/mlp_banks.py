@@ -319,6 +319,9 @@ class _MlpBankAndDeviceMixin:
     @contextlib.contextmanager
     def mux_scope(self, banks: Sequence[str], flags: Any) -> Iterator[None]:
         """Mount `Base` (retaining `permanent_static` only) and gate candidate bank MLP deltas with exact binary masking."""
+        release = getattr(self, "_verified_release", None)
+        if release is not None and release.manifest["compilation"]["mode"] == "release_sealed":
+            raise ValueError("A sealed cartridge must execute its declared single phase bank")
         if bool(getattr(self, "_in_mux_scope", False)):
             raise RuntimeError("Nested mux_scope is forbidden; detach outer mux_scope first")
         bank_list = list(banks)

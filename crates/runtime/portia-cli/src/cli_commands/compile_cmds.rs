@@ -495,7 +495,7 @@ fn fingerprint_with_evidence(
                     allow_cartridge_model_mismatch,
                     trace_jsonl: None,
                 };
-                inspect_cartridge(&m.to_string_lossy(), manifest, &launch_opts)?
+                portia_compiler::model_identity::inspect_cartridge_for_dtype(&m.to_string_lossy(), manifest, &launch_opts, compute_dtype)?
             }
             (None, Some(fam)) => {
                 let launch_opts = WorkerLaunchOptions {
