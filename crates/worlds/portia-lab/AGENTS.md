@@ -38,6 +38,8 @@
 
 `tests/fixtures/public_worker/grammar_timing.py` measures cold matcher construction and warm sibling acquisition. The release gate covers the grammars mounted on signed operational and transfer schemas, using the effective Base and Post tokenizers. Every cold wall-time sample must be at or below 350 ms and every warm clone below 5 ms. A matcher error fails the run. Publish the synthetic 50-table stress timings and Earley item counts in their own receipt alongside the signed results.
 
+Live SQL nursery sweeps accept `--decode-preset wind-tunnel-rapid` for 1,024 thought tokens and 512 payload tokens per turn. Release defaults remain 8,192 and 2,048. The JSON report records the effective policy and the failure replay command preserves the preset.
+
 ## Trunk-Grafting Guidance & Invariants
 
 - `scenario_tree/bank_io/grammar.rs` checks every operational reference payload at its real discovery/consent cursor through the same production SQL grammar used at all four Qwen scales before bank publication. Set `PORTIA_SQL_PLAN_TEST_TOKENIZER` to a cached checkpoint tokenizer to repeat `mounted_sql_references` with its actual BPE vocabulary.

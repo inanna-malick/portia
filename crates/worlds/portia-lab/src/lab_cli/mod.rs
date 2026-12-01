@@ -153,6 +153,9 @@ pub enum LabCommands {
         worker_cmd: Option<String>,
         #[arg(long)]
         openai_model: Option<String>,
+        /// Set thinking and payload limits for live SQL rooms. Release uses 8192/2048, wind-tunnel-rapid uses 1024/512.
+        #[arg(long, value_enum, default_value = "release")]
+        decode_preset: crate::nursery_cmd::NurseryDecodePreset,
         #[arg(long, default_value_t = DEFAULT_NURSERY_NODE_MAX_TURNS)]
         max_turns: usize,
         #[arg(long, default_value_t = 0)]
