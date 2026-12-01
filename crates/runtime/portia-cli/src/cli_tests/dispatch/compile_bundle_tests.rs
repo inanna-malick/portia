@@ -781,7 +781,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     let output = temp.path().join("out.json");
     let mut spec = json!({
         "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION, "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":2}},
-        "domain_spec":{"domain":"custom","domain_name":"mixed","metadata":{}},
+        "domain_spec":{"domain":"domain_independent"},
         "model_family":"Qwen/Qwen3-0.6B-Base","base_intermediate_size":8,
         "activations_safetensors":"capture.safetensors","sidecar_bindings":[binding],
         "slot_obligations":[
@@ -952,7 +952,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     let mut legacy = json!({
         "schema_version":CIRCUIT_PLAN_V2_SCHEMA_VERSION,
         "placement":{"placement_kind":"static_hf_safetensors","static_mode":{"static_mode":"widened_mlp","widened_slots":1}},
-        "domain_spec":{"domain":"custom","domain_name":"single","metadata":{}},
+        "domain_spec":{"domain":"domain_independent"},
         "base_intermediate_size":8,"model_family":"Qwen/Qwen3-0.6B-Base",
         "rmsnorm_convention":"direct_weight","norm_weight":vec![1.;8],
         "positive_activations":on,"negative_activations":off,"background_activations":off

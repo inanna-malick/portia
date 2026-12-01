@@ -55,6 +55,39 @@ fn legacy() -> &'static Verifiers {
     LEGACY.get_or_init(|| verifiers::<LegacyJsonToolset>(ExoWireProfile::LegacyJson))
 }
 
+#[test]
+fn retained_markdown_grammar_matches_foldable_sections_and_fenced_code() {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+        &[b"\n## ".to_vec(), b"```rs\n".to_vec(), b"\n```".to_vec()],
+        b"<eos>",
+    )
+    .unwrap();
+    let verifier = GrammarVerifier::new(
+        tokenizer,
+        GrammarUnderTest::Lark(MarkdownDoc::GENERATION_LARK.into()),
+    )
+    .unwrap();
+    let source = "Preamble.\n## [plan] Inspect\n```rs\n## literal\n```\n### Follow up\nNext: read";
+    let doc = MarkdownDoc::parse(source);
+    assert_eq!(doc.sections.len(), 1);
+    assert_eq!(doc.sections[0].subsections.len(), 1);
+    assert_eq!(doc.next_action_footer, Some(ExoChannel::Read));
+    assert!(verifier.verify_string_greedy(source).unwrap().is_accepted());
+    for partial in [
+        "## ",
+        "####### invalid heading",
+        "```rs\n## not an actual heading",
+    ] {
+        assert!(
+            !verifier
+                .verify_string_greedy(partial)
+                .unwrap()
+                .is_accepted(),
+            "{partial:?}"
+        );
+    }
+}
+
 fn rejects(channel: ExoChannel, wire: &str) {
     assert!(
         !accepts(channel, wire),

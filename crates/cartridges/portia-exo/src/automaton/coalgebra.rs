@@ -137,6 +137,7 @@ pub fn advance(
 
     match event {
         ExoTransitionEvent::ReadCompleted | ExoTransitionEvent::RgCompleted => {
+            state.inspected_epoch = Some(state.mutation_epoch);
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
             state.collapsible_turns = state.collapsible_turns.saturating_add(1);
             state.consecutive_folds = 0;

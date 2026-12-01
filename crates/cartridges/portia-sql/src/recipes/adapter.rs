@@ -77,7 +77,12 @@ impl TryFrom<SqlPlanEnvelope> for LoweredSqlCircuitPlan {
 fn sql_bank_routing(recipe:&SqlRecipe) -> BankRoutingPlan {
     fn collect(c:&Circuit,mount:MountPolicy,banks:&mut BTreeSet<CartridgeBank>){
         match c {
-            Circuit::Wire(_) => if let MountPolicy::DynamicBank(b)=mount{banks.insert(b);},
+            Circuit::Wire(w) => {
+                if let MountPolicy::DynamicBank(bank) = mount { banks.insert(bank); }
+                if let portia_compiler::ir::Organ::PinIntent { clipboard } = w.organ() {
+                    for slot in &clipboard.slots { banks.extend(slot.phase_roles.keys().copied()); }
+                }
+            }
             Circuit::Mounted{span, inner}=>collect(inner,span.mount,banks),
             Circuit::Scoped{inner,..}=>collect(inner,mount,banks),
             Circuit::Seq(l,r)|Circuit::Parallel(l,r)|Circuit::Inhibit{high:l,low:r}=>{collect(l,mount,banks);collect(r,mount,banks);}

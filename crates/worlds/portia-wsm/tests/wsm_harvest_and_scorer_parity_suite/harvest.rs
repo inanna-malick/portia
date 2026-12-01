@@ -20,14 +20,14 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
     let expected_bf16_compat = compute_snapshot_compatibility_key(
         &ckpt_dir,
-        Some("Qwen/Qwen3-0.6B-Base"),
+        Some("fixture/tiny-qwen3-base"),
         ComputeDtype::Bfloat16,
         None,
     )
     .expect("bf16 snapshot compatibility key");
     let expected_fp16_compat = compute_snapshot_compatibility_key(
         &ckpt_dir,
-        Some("Qwen/Qwen3-0.6B-Base"),
+        Some("fixture/tiny-qwen3-base"),
         ComputeDtype::Float16,
         None,
     )
@@ -46,7 +46,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
             "harvest",
             "--model",
-            "Qwen/Qwen3-0.6B-Base",
+            "fixture/tiny-qwen3-base",
             "--roots",
             "2",
             "--lanes",
@@ -97,7 +97,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
                 "harvest",
                 "--model",
-                "Qwen/Qwen3-0.6B-Base",
+                "fixture/tiny-qwen3-base",
                 "--roots",
                 "2",
                 "--lanes",
@@ -135,9 +135,8 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
         );
         assert_eq!(fp16_compat.compute_dtype(), ComputeDtype::Float16);
 
-        let compiled_fp16 = fp16_dir.join("compiled_fp16.json");
-        let bundle_fp16 = compile_category_v2_bundle(&fp16_spec_path, false, &compiled_fp16)
-            .expect("compile_category_v2_bundle on fp16 harvest");
+        let bundle_fp16 = realize_native_category(&fp16_spec_path, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir))
+            .expect("realize FP16 harvest against installed fixture");
         assert_eq!(
             bundle_fp16
                 .manifest
@@ -172,7 +171,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
                 "harvest",
                 "--model",
-                "Qwen/Qwen3-0.6B-Base",
+                "fixture/tiny-qwen3-base",
                 "--roots",
                 "2",
                 "--lanes",
@@ -217,7 +216,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
             "harvest",
             "--model",
-            "Qwen/Qwen3-0.6B-Base",
+            "fixture/tiny-qwen3-base",
             "--roots",
             "2",
             "--lanes",
@@ -252,7 +251,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
                 "harvest",
                 "--model",
-                "Qwen/Qwen3-0.6B-Base",
+                "fixture/tiny-qwen3-base",
                 "--roots",
                 "2",
                 "--lanes",
@@ -297,7 +296,7 @@ fn test_a_wsm_harvest_fp16_compat_missing_ckpt_norm_kdiv1_guard_and_sentinel_pre
 
                 "harvest",
                 "--model",
-                "Qwen/Qwen3-0.6B-Base",
+                "fixture/tiny-qwen3-base",
                 "--roots",
                 "2",
                 "--lanes",

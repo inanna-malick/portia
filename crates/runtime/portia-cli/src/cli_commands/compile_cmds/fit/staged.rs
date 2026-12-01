@@ -130,7 +130,7 @@ impl Run<'_> {
                 self.installed,
                 _native_tmp.path(),
             )?;
-            let identity = portia_arch::wire::deployment::InstalledSubstrate::read(&path)?;
+            let identity = portia_compiler::wire::deployment::InstalledSubstrate::read(&path)?;
             request.installed_native_checkpoint = Some(InstalledNativeStage {
                 path,
                 installed_substrate_sha256: identity.sha256,
@@ -265,7 +265,7 @@ pub(super) fn run(
         .as_deref()
         .context("online physical capture requires --installed-checkpoint")?;
     let installed = installed.canonicalize()?;
-    let substrate = portia_arch::wire::deployment::InstalledSubstrate::read(&installed)?.sha256;
+    let substrate = portia_compiler::wire::deployment::InstalledSubstrate::read(&installed)?.sha256;
     ensure!(
         layout
             .evidence

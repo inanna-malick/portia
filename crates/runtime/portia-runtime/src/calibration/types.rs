@@ -336,6 +336,10 @@ pub struct CalibrationThinkingTrace {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationThoughtEmission {
+    /// Worker stop that ended the thought, before any deterministic close.
+    /// Older captures without this observation cannot grade a premature or capped exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<portia_core::relay::GenerationStopReason>,
     /// Half-open positions in the actual first worker span. Archived traces may lack this proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_tokens: Option<[usize; 2]>,

@@ -11,7 +11,7 @@ mod native_replace;
 mod physical;
 pub mod stance_capture;
 pub mod topic_fence;
-pub use physical::{realize_native_groups,realize_bound_native_groups, CategoryCircuitEvidence};
+pub use physical::{bind_stage_calibration, realize_bound_native_groups, realize_native_groups, CategoryCircuitEvidence};
 mod scoped;
 mod slot_fit;
 mod spec;
@@ -30,7 +30,7 @@ pub use spec::{
 use crate::cartridge_compile::MountTarget;
 use crate::error::V2CompilerError;
 use crate::ir::lowered_plan::{
-    CircuitDomainSpec, CircuitPlacementKind, LoweredCircuitPlan, SidecarBindingReceipt,
+    CircuitPlacementKind, LoweredCircuitPlan, SidecarBindingReceipt,
     StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
 use crate::numerics::StateMatrix;
@@ -121,7 +121,7 @@ fn emit_zero_widen_identity_bundle(
 #[test]
 fn wire_plan_requires_exactly_one_plan_form() {
     use serde_json::{json, Value};
-    let plan = json!({"schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION, "placement": {"placement_kind":"dynamic_runtime_span"}, "domain_spec": {"domain":"custom", "domain_name":"fixture", "metadata":{}}});
+    let plan = json!({"schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION, "placement": {"placement_kind":"dynamic_runtime_span"}, "domain_spec": {"domain":"domain_independent"}});
     let nested = json!({"lowered_circuit_plan_v2":plan, "harvest_metadata": {"roots": 1}});
     let inline: CategoryV2CompileInputSpec = serde_json::from_value(plan.clone()).unwrap();
     let wrapped: CategoryV2CompileInputSpec = serde_json::from_value(nested.clone()).unwrap();
@@ -170,7 +170,7 @@ fn bindings_require_one_matching_capture_and_agree_with_outer_digests() {
     )
     .unwrap();
     let (binding, _) = bind_and_verify_activation_sidecar(&sidecar, None, None).unwrap();
-    let mut plan: LoweredCircuitPlan = serde_json::from_value(serde_json::json!({"schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION,"placement":{"placement_kind":"dynamic_runtime_span"},"domain_spec":{"domain":"custom","domain_name":"test","metadata":{}}})).unwrap();
+    let mut plan: LoweredCircuitPlan = serde_json::from_value(serde_json::json!({"schema_version": CIRCUIT_PLAN_V2_SCHEMA_VERSION,"placement":{"placement_kind":"dynamic_runtime_span"},"domain_spec":{"domain":"domain_independent"}})).unwrap();
     let mut options = CategoryCompileOptions::default();
     assert!(bind_sidecar_if_present(&input, &options, &plan)
         .unwrap()
@@ -516,17 +516,9 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         );
     }
 
-    let (stratum_filter, dom_exact_zero) = match &plan.domain_spec {
-        CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter,
-            require_exact_bf16_zero,
-        }
-        | CircuitDomainSpec::CategoryReduction {
-            stratum_filter,
-            require_exact_bf16_zero,
-        } => (stratum_filter.as_deref(), *require_exact_bf16_zero),
-        CircuitDomainSpec::Custom { .. } => (None, false),
-    };
+    use crate::ir::lowered_plan::PlanDomain;
+    let stratum_filter = plan.domain_spec.required_stratum();
+    let dom_exact_zero = plan.domain_spec.requires_exact_bf16_zero();
 
     if let Some(circuit) = &plan.circuit {
         if physical::needs_physical(circuit)

@@ -144,6 +144,9 @@ pub struct ExoEpistemicState {
     pub turns_elapsed: u32,
     #[serde(default)]
     pub mutation_epoch: u64,
+    /// Epoch of the most recent successful workspace inspection (Read or Rg).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspected_epoch: Option<u64>,
     pub collapsible_turns: u32,
     pub consecutive_folds: u32,
     pub sealed_checkpoints_available: u32,
@@ -167,13 +170,19 @@ impl portia_core::domain::epistemic::EpistemicEvidence for ExoEpistemicState {
             CognitiveHabit, EpistemicCoords, EpistemicReading, Identifiability, Resolvability, Visibility,
         };
         let (visibility, identifiability, habit) = match self.posture {
-            WorktreePosture::Clean => (Visibility::Uninspected, Identifiability::UnderdeterminedSetOrInterval, CognitiveHabit::InspectBeforeCommitting),
+            WorktreePosture::Clean =>
+                (Visibility::Uninspected, Identifiability::UnderdeterminedSetOrInterval, CognitiveHabit::InspectBeforeCommitting),
             WorktreePosture::DirtyUnverified | WorktreePosture::IntegrationUnverified =>
                 (Visibility::StructureDisclosed, Identifiability::UnderdeterminedSetOrInterval, CognitiveHabit::VerifyAfterMutation),
             WorktreePosture::DirtyCheckFailed =>
                 (Visibility::EvidenceObserved, Identifiability::ContradictedOrAbsent, CognitiveHabit::VerifyAfterMutation),
             WorktreePosture::VerifiedDiff =>
                 (Visibility::EvidenceObserved, Identifiability::PointSettled, CognitiveHabit::VerifyAfterMutation),
+        };
+        let visibility = if self.inspected_epoch == Some(self.mutation_epoch) {
+            Visibility::EvidenceObserved
+        } else {
+            visibility
         };
         let mut habits = BTreeSet::from([habit]);
         let resolvability = if self.active_children > 0 {
@@ -232,6 +241,7 @@ impl Default for ExoEpistemicState {
             posture: WorktreePosture::Clean,
             turns_elapsed: 0,
             mutation_epoch: 0,
+            inspected_epoch: None,
             collapsible_turns: 0,
             consecutive_folds: 0,
             sealed_checkpoints_available: 0,
@@ -714,6 +724,74 @@ impl LegalExoChannelSet {
 mod evidence_tests {
     use super::{ExoEpistemicState, WorktreePosture};
     use portia_core::domain::epistemic::{CognitiveHabit, EpistemicEvidence, Identifiability, Resolvability};
+
+    #[test]
+    fn successful_inspection_supplies_evidence_without_certifying_a_clean_tree() {
+        use super::{advance, ExoTransitionEvent, SessionAccessMode};
+        use portia_core::{domain::epistemic::Visibility, exo::ExoChannel, ExoRoleStance};
+        for access_mode in [SessionAccessMode::ReadWrite, SessionAccessMode::ReadOnly] {
+            let cold = ExoEpistemicState {
+                access_mode,
+                role_stance: ExoRoleStance::Reviewer,
+                ..Default::default()
+            };
+            let failed = advance(
+                cold,
+                &ExoTransitionEvent::ModelVisibleError {
+                    channel: ExoChannel::Read,
+                },
+            )
+            .unwrap();
+            assert_eq!(failed.turns_elapsed, 1);
+            assert_eq!(
+                failed.epistemic_reading().coords.visibility,
+                Visibility::Uninspected
+            );
+            for event in [
+                ExoTransitionEvent::ReadCompleted,
+                ExoTransitionEvent::RgCompleted,
+            ] {
+                let observed = advance(failed.clone(), &event).unwrap();
+                let coords = observed.epistemic_reading().coords;
+                assert_eq!(coords.visibility, Visibility::EvidenceObserved);
+                assert_eq!(
+                    coords.identifiability,
+                    Identifiability::UnderdeterminedSetOrInterval
+                );
+                if access_mode == SessionAccessMode::ReadWrite {
+                    let dirty = advance(
+                        observed.clone(),
+                        &ExoTransitionEvent::EditApplied {
+                            tracked_diff_nonempty_vs_base: true,
+                        },
+                    )
+                    .unwrap();
+                    let inspected = advance(dirty, &ExoTransitionEvent::ReadCompleted)
+                        .unwrap()
+                        .epistemic_reading();
+                    assert_eq!(inspected.coords.visibility, Visibility::EvidenceObserved);
+                    assert_eq!(
+                        inspected.coords.identifiability,
+                        Identifiability::UnderdeterminedSetOrInterval
+                    );
+                    assert!(inspected
+                        .habits
+                        .contains(&CognitiveHabit::VerifyAfterMutation));
+                    let changed = advance(
+                        observed,
+                        &ExoTransitionEvent::EditApplied {
+                            tracked_diff_nonempty_vs_base: false,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        changed.epistemic_reading().coords.visibility,
+                        Visibility::Uninspected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn an_unjoined_child_blocks_a_verified_actor_without_erasing_the_check_receipt() {

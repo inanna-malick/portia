@@ -9,7 +9,7 @@ pub(in crate::nursery_cmd) use support::{entry_coverage_gaps, rule_support};
 use super::super::{isobar_bridge, CalibrationTrajectoryVariant};
 use super::tape::{sql::BoundSource, DecisionTape, HistoryObservations, OperationalTape};
 use lark_bpe_proptest::TokenizerHarness;
-use portia_core::domain::epistemic::{EpistemicEvidence, EpistemicReading};
+use portia_core::domain::epistemic::{BoundaryGrade, CognitiveHabit, EpistemicEvidence, EpistemicReading};
 use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, ObservationForkFamily, ResolutionLocus, ScenarioBranchNode, ScenarioBranchTree};
 use portia_runtime::{CalibrationThinkingTrace, CalibrationTurnCapture, EpisodeWireSpan};
@@ -183,6 +183,16 @@ impl ObservedRouterChoice {
     }
 }
 
+// A resumed shard can nominate its reported cursor for replay. Only the
+// witness from the new physical read can enter the learner's trial.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum DecisionOutlier {
+    #[serde(skip_deserializing)]
+    Witnessed(portia_sql::VerifiedSqlOutlier),
+    Archived(portia_sql::SqlOutlierReceipt),
+}
+
 #[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct OracleDecision {
     pub(in crate::nursery_cmd) router_row: usize,
@@ -204,7 +214,7 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epistemic: Option<EpistemicReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    outlier: Option<portia_sql::VerifiedSqlOutlier>,
+    outlier: Option<DecisionOutlier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     r6_resolution: Option<ResolutionLocus>,
     raw_top_token_ids: Vec<u32>,
@@ -232,13 +242,7 @@ pub(in crate::nursery_cmd::oracle_capture) struct StanceCursor {
 }
 
 impl OracleDecision {
-    pub(in crate::nursery_cmd::oracle_capture) fn stance_trial(
-        &self,
-        habit: portia_core::domain::epistemic::CognitiveHabit,
-    ) -> Option<(
-        StanceCursor,
-        portia_core::domain::epistemic::BoundaryGrade<portia_sql::SqlDecisionEvidence>,
-    )> {
+    fn stance_cursor(&self, habit: CognitiveHabit) -> Option<StanceCursor> {
         let reading = self.epistemic.as_ref()?;
         if !self.warranted
             || self.variant != CalibrationTrajectoryVariant::CanonicalPrimary
@@ -246,30 +250,44 @@ impl OracleDecision {
         {
             return None;
         }
+        Some(StanceCursor {
+            world: self.world_id,
+            tree: self.tree_id.clone(),
+            node: self.node_id,
+            trajectory: self.trajectory_id.clone(),
+            step: self.reference_step,
+            entry: self.entry,
+            rule: self.rule,
+            expected: self.expected_mode,
+        })
+    }
+
+    pub(in crate::nursery_cmd::oracle_capture) fn stance_candidate(&self, habit: CognitiveHabit) -> Option<StanceCursor> {
+        let cursor = self.stance_cursor(habit)?;
+        (cursor.world % 2 == 1 || self.model_agrees == Some(false)).then_some(cursor)
+    }
+
+    pub(in crate::nursery_cmd::oracle_capture) fn stance_trial(
+        &self, habit: CognitiveHabit,
+    ) -> Option<(StanceCursor, BoundaryGrade<portia_sql::SqlDecisionEvidence>)> {
+        let cursor = self.stance_cursor(habit)?;
         let evidence = portia_sql::SqlDecisionEvidence {
             rule: self.rule,
-            visibility: reading.coords.visibility,
-            outlier: self.outlier.clone(),
-        };
-        if !evidence.epistemic_reading().habits.contains(&habit) { return None; }
-        let grade = match self.model_agrees {
-            Some(true) => portia_core::domain::epistemic::BoundaryGrade::Pass(evidence),
-            Some(false) => portia_core::domain::epistemic::BoundaryGrade::Fail(evidence),
-            None => portia_core::domain::epistemic::BoundaryGrade::Inapplicable,
-        };
-        Some((
-            StanceCursor {
-                world: self.world_id,
-                tree: self.tree_id.clone(),
-                node: self.node_id,
-                trajectory: self.trajectory_id.clone(),
-                step: self.reference_step,
-                entry: self.entry,
-                rule: self.rule,
-                expected: self.expected_mode,
+            visibility: self.epistemic.as_ref()?.coords.visibility,
+            outlier: match &self.outlier {
+                Some(DecisionOutlier::Witnessed(witness)) => Some(witness.clone()),
+                Some(DecisionOutlier::Archived(_)) | None => None,
             },
-            grade,
-        ))
+        };
+        if !evidence.epistemic_reading().habits.contains(&habit) {
+            return None;
+        }
+        let grade = match self.model_agrees {
+            Some(true) => BoundaryGrade::Pass(evidence),
+            Some(false) => BoundaryGrade::Fail(evidence),
+            None => BoundaryGrade::Inapplicable,
+        };
+        Some((cursor, grade))
     }
 }
 
@@ -363,7 +381,7 @@ impl DecisionEvidence {
             router_row,
             result_selector: result_selector.clone(),
             language: trajectory.language.to_owned(), tape,
-            outlier: source.outlier.cloned(),
+            outlier: source.outlier.cloned().map(DecisionOutlier::Witnessed),
             epistemic: warranted.then(|| {
                 let visibility = observations.values().map(|reply| reply.visibility()).max()
                     .unwrap_or(portia_core::domain::epistemic::Visibility::Uninspected);
@@ -638,6 +656,44 @@ pub(in crate::nursery_cmd) fn verify_pairs(
 mod router_ranking_tests {
     use super::*;
 
+    fn supervised_decision(rule: EpistemicRuleTag, seed: u64) -> OracleDecision {
+        OracleDecision {
+            router_row: 0, language: "en".to_owned(), tape: None, capture_row_count: 1, positive_router_row: Some(0),
+            world_id: portia_nursery::procedural_sql::WorldPartition::CalibrationTrain.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
+            trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
+            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
+            raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
+            epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
+            generated_plan_line: String::new(), post_think: None,
+        }
+    }
+
+    #[test]
+    fn archived_outlier_nominates_replay_but_only_physical_observation_donates() {
+        use portia_core::domain::epistemic::Visibility;
+        use portia_sql::{SqlDecisionEvidence, SqlScalar, VerifiedSqlOutlier};
+
+        let rule = EpistemicRuleTag::R4ResultReadonlyAnswer;
+        let habit = CognitiveHabit::TrustVerifiedOutliers;
+        let mut decision = supervised_decision(rule, 713);
+        decision.model_agrees = Some(false);
+        let values = [10, 11, 12, 12, 13, 13, 14, 200].map(SqlScalar::Int);
+        let witness = VerifiedSqlOutlier::in_population("receipts", "units", [&values[7]], &values).unwrap();
+        decision.epistemic = Some(SqlDecisionEvidence {
+            rule, visibility: Visibility::EvidenceObserved, outlier: Some(witness.clone()),
+        }.epistemic_reading());
+        decision.outlier = Some(DecisionOutlier::Witnessed(witness));
+        let (cursor, BoundaryGrade::Fail(_)) = decision.stance_trial(habit).unwrap() else { panic!("expected failed physical trial") };
+        let mut archive = serde_json::to_value(&decision).unwrap();
+        for recorded in [200.0, 1000.0] {
+            archive["outlier"]["value"] = serde_json::json!(recorded);
+            let resumed: OracleDecision = serde_json::from_value(archive.clone()).unwrap();
+            assert_eq!(resumed.stance_candidate(habit), Some(cursor.clone()));
+            assert!(resumed.stance_trial(habit).is_none());
+            assert_eq!(serde_json::to_value(resumed).unwrap()["outlier"], archive["outlier"]);
+        }
+    }
+
     #[test]
     fn discretionary_denominator_counts_selected_physical_oracles_without_the_teacher_labels() -> anyhow::Result<()> {
         use super::super::super::procedural::build_procedural_work_units;
@@ -660,18 +716,9 @@ mod router_ranking_tests {
         let (mut units, _, _) = build_procedural_work_units(channel, None, 4, a, Some(&trees), None, 1, true)?;
         let policy = EpistemicRuleTag::R7dAbstainPolicyHold;
         let broad = EpistemicRuleTag::R8aWriteTargetRow;
-        let supervised = |rule: EpistemicRuleTag, seed| OracleDecision {
-            router_row: 0, language: "en".to_owned(), tape: None, capture_row_count: 1, positive_router_row: Some(0),
-            world_id: partition.operational_world_fold(seed), episode_index: 0, tree_id: String::new(),
-            trajectory_id: format!("{seed}-{rule}"), node_id: 0, entry: CaptureEntry::Cold,
-            variant: CalibrationTrajectoryVariant::CanonicalPrimary, reference_step: 0, rule, warranted: true, r6_resolution: None,
-            raw_top_token_ids: Vec::new(), observed_choice: ObservedRouterChoice::MissingRanking,
-            epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
-            generated_plan_line: String::new(), post_think: None,
-        };
         let ask = EpistemicRuleTag::R6AskAmbiguousCandidates;
         let r6 = |seed, locus| {
-            let mut decision = supervised(ask, seed);
+            let mut decision = supervised_decision(ask, seed);
             decision.r6_resolution = Some(locus);
             decision
         };
@@ -683,7 +730,7 @@ mod router_ranking_tests {
         assert_eq!(ask_support[&ask].guard.r6_resolution_counts,
             BTreeMap::from([(ResolutionLocus::EvidenceStraddlesTarget, 1)]));
         // A spurious label on c cannot replace missing supervision on b.
-        let decisions = [supervised(policy, a), supervised(policy, c), supervised(broad, c)];
+        let decisions = [supervised_decision(policy, a), supervised_decision(policy, c), supervised_decision(broad, c)];
         let support = rule_support(&decisions, &units)?;
         assert_eq!((support[&policy].fit.worlds, support[&policy].fit.eligible_worlds), (1, 2));
         assert_eq!((support[&policy].guard.worlds, support[&policy].guard.eligible_worlds), (0, 1));

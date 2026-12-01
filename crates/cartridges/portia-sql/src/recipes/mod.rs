@@ -602,7 +602,7 @@ use readouts::{shared_gqa_habit_unblend_plan, shared_orient_router_plan, shared_
 mod elaborate;
 use elaborate::build_sql_scale_circuit;
 pub use elaborate::{
-    elaborate_sql_scale_circuit_plan, SqlRecipeHardware, SqlStanceRecipe,
+    elaborate_sql_scale_circuit_plan, SqlRecipeHardware, SqlStanceRecipe, ClipboardPulse, SqlMeasurementDuty, SqlObligation,
     shared_payload_span_diode_plan,
 };
 #[cfg(test)]

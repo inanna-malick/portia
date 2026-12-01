@@ -69,8 +69,9 @@ pub struct WsmHarvestMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantitative_boundaries: Vec<QuantitativeBoundaryReceipt>,
     pub divergent_pairs_count: usize,
-    #[serde(default)]
-    pub measured_capture_dtype: String,
+    pub measured_capture_dtype: ComputeDtype,
+    pub world_source: crate::category::WsmWorldSource,
+    pub magnitude_band: portia_worlds_extra::category::reduction::quantitative::MagnitudeProfile,
     pub supervision: Vec<super::harvest_runner::supervision::HarvestSupervision>,
     #[serde(default)]
     pub exact_bf16_zero: bool,
@@ -84,6 +85,7 @@ pub struct WsmHarvestMetadata {
 pub(super) struct CapturedBf16Background {
     pub residuals: Vec<Vec<f64>>,
     pub prefix_ids: Vec<String>,
+    pub cursor_tokens: Vec<Vec<u32>>,
     pub prefixes_captured: usize,
     pub rows: Vec<Vec<f64>>,
 }
@@ -272,6 +274,7 @@ pub(super) fn capture_harvest_bf16_background_rows(
         for token in batch { hasher.update(token.to_le_bytes()); }
         let id = format!("neutral-bpe/{:x}", hasher.finalize());
         captured.prefix_ids.extend(std::iter::repeat_n(id, batch_rows.len()));
+        captured.cursor_tokens.extend((1..=batch.len()).map(|end| batch[..end].to_vec()));
         captured.rows.extend(batch_rows);
         captured.residuals.extend(residuals);
     }

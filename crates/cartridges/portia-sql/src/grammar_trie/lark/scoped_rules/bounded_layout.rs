@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 /// Words inside literals and regexes can coincidentally match generated rule
 /// names. Visit whole Lark atoms, preserving all escapes, flags and comments.
-pub(super) fn atoms<'a>(mut s: &'a str, mut visit: impl FnMut(&'a str, bool)) {
+pub(crate) fn atoms<'a>(mut s: &'a str, mut visit: impl FnMut(&'a str, bool)) {
     while let Some(&first) = s.as_bytes().first() {
         if first == b'#' || s.starts_with("//") {
             break;

@@ -100,6 +100,22 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         raw_cap["activations_safetensors"].as_str(),
         Some("on_policy_captures.json.activations.safetensors")
     );
+    let fit: portia_compiler::cartridge_compile::gpu_fit::FitEvidence =
+        serde_json::from_value(raw_cap["fit_evidence"].clone()).unwrap();
+    let histories = &fit.physical_histories;
+    assert!(!histories.tapes.is_empty());
+    for (leaf, rows) in &fit.stages {
+        let origins = &histories.rows[leaf];
+        assert_eq!(rows.len(), origins.len());
+        for (row, origin) in rows.iter().zip(origins) {
+            let measured = &histories.tapes[origin.expect("operational SQL capture has a recorded prefix")];
+            assert_eq!((&measured.world_id, &measured.pack, measured.fold, measured.role),
+                       (&row.world_id, &row.pack, row.fold, row.role));
+            assert!(!measured.spans.is_empty());
+            assert!(measured.spans.iter().all(|s| !s.token_ids.is_empty()));
+            assert!(measured.spans.windows(2).all(|spans| spans[0].bank != spans[1].bank));
+        }
+    }
     assert!(raw_cap.get("activations").is_none());
     assert!(raw_cap.get("residuals").is_none());
     assert_eq!(
