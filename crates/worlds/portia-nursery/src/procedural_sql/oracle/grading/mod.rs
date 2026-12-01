@@ -590,6 +590,7 @@ fn grade(
                 let columns = ledger.current_cursor().map(|read| read.page.relation.columns.len());
                 let reference = turn.read_reference_for_cursor(world, columns, reference_sql);
                 let mut turn = turn.with_transfer_read_boundaries(world);
+                let reference = evidence::completed_cohort_read(world, &candidate, &mut turn, &ledger, reference)?;
                 let verify = |turn: &crate::procedural_sql::CausalTurn, reference: &str| {
                     kripke::fiber::check(&candidate, turn, &ledger, (payload, *row_source),
                         recorded.is_some(), reference, (ordered, &[]))

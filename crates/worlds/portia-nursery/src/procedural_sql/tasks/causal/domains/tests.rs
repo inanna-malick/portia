@@ -413,6 +413,15 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
         for (index, mutation) in std::iter::once(None).chain(turn.mutants.iter().map(Some)).enumerate() {
             db.execute_raw_setup("SAVEPOINT compare_means").unwrap();
             if let Some(mutation) = mutation { db.execute_raw_setup(&mutation.sql).unwrap(); }
+            if !unfinished_jobs && mutation.is_some_and(|m| b.pending_ownership().contains(m)) {
+                assert_eq!(read_rows(&db, &avg)[0][0].as_f64(), Some(120.0));
+                assert!(answers(&db, mean)[0][0].is_null());
+                let floor = read_rows(&db, &format!("SELECT AVG(COALESCE(j.{end},d.{clock})-j.{start}) {source}"));
+                let warranted = if floor[0][0].as_f64().unwrap() > 120.0 { Value::from(0) } else { Value::Null };
+                assert_eq!(answers(&db, threshold)[0][0], warranted);
+                db.execute_raw_setup("ROLLBACK TO compare_means; RELEASE compare_means").unwrap();
+                continue;
+            }
             let sufficient = read_rows(&db, &format!("SELECT SUM({elapsed}), COUNT(*) {source}"));
             let sum = sufficient[0][0].as_i64().unwrap();
             let count = sufficient[0][1].as_i64().unwrap();
@@ -444,6 +453,43 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
                 post_sqlite_path: None,
             })
         };
+        if !unfinished_jobs {
+            let [pending, total, finished] = b.completion_counts();
+            let mut old = tree.clone();
+            old.nodes[1].reference_steps.retain(|s| s.payload != pending);
+            let completed_only = format!("SELECT COUNT(j.{end}),AVG(j.{end}-j.{start}) {source} AND j.{end} IS NOT NULL");
+            let old_mean = old.nodes[1].reference_steps.iter_mut().rev().find(|s| s.mode == portia_core::Mode::Read).unwrap();
+            old_mean.payload.clone_from(&completed_only);
+            // Recreate a sealed old specification without the ownership cut or guarded mean.
+            for node in old.nodes.iter_mut().skip(1) {
+                node.scenario.as_mut().unwrap().mutants.retain(|m| !b.pending_ownership().contains(m));
+            }
+            if let NodeOracleSpec::ReadQuery { reference_sql, .. } = &mut old.nodes[1].oracle { reference_sql.clone_from(&avg); }
+            for n in [1, 2] {
+                assert!(!grade(&old, &old, n, &completed_only).is_pass(), "only completions disclosed, e{episode_index}/n{n}");
+                // Separate authenticated counts disclose the affected population, even
+                // when the final report uses the legacy completed-only mean itself.
+                let mut seen = old.clone();
+                let index = seen.nodes[n].reference_steps.iter().position(|s| s.mode == portia_core::Mode::Read).unwrap();
+                let step = seen.nodes[n].reference_steps[index].clone();
+                for sql in [&total, &finished] {
+                    let mut census = step.clone();
+                    census.payload.clone_from(sql);
+                    seen.nodes[n].reference_steps.insert(index, census);
+                }
+                assert!(grade(&old, &seen, n, &completed_only).is_pass(), "scoped census, e{episode_index}/n{n}");
+            }
+            let decoy = format!("SELECT 0 AS pending_count,COUNT(j.{end}),AVG(j.{end}-j.{start}) {source} AND j.{end} IS NOT NULL");
+            assert!(!grade(&old, &old, 1, &decoy).is_pass());
+            assert!(!grade(&old, &old, 2, &decoy).is_pass());
+            let mut pending_now = tree.clone();
+            pending_now.nodes[1].scenario.as_mut().unwrap().before_turn_sql.push(b.pending_ownership()[0].sql.clone());
+            assert!(!grade(&pending_now, &pending_now, 1, &completed_only).is_pass(), "a scoped but nonzero pending count cannot establish completion");
+            assert!(grade(&old, &old, 1, &b.complete_mean()).is_pass());
+            assert!(grade(&old, &old, 2, &b.threshold()).is_pass());
+            let lower_only = format!("SELECT AVG(COALESCE(j.{end},d.{clock})-j.{start})<=120 {source}");
+            assert!(!grade(&old, &old, 2, &lower_only).is_pass(), "an inclusive floor at the target cannot certify success");
+        }
         for sql in [&avg, &divided] {
             assert!(grade(&tree, &tree, 1, sql).is_pass(), "episode {episode_index}: {sql}");
             assert!(grade(&tree, &tree, 2, sql).is_pass(), "episode {episode_index}: {sql}");

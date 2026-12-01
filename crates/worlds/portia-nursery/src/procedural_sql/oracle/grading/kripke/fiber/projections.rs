@@ -38,6 +38,14 @@ impl Projections {
         let decision = match super::integer(value) {
             Some(0) => false,
             Some(1) => true,
+            _ if value == &SqlScalar::Null => {
+                let mut paths = scalar(actual, value);
+                if let (Some(prior), [row]) = (&self.paths, actual.rows.as_slice()) {
+                    paths.extend(prior.iter().filter(|path| matches!(path, Projection::DecisionLabel { column, .. }
+                        if row.get(*column) == Some(&SqlScalar::Null))).cloned());
+                }
+                return paths;
+            }
             _ => return BTreeSet::new(),
         };
         self.decision_polarities[usize::from(decision)] = true;

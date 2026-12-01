@@ -11,6 +11,45 @@ use crate::procedural_sql::schema::{qi, sql_str};
 use portia_sql::{candidate_removal_matches, CandidateRemovalEffect};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn completed_cohort_read<'a>(
+    world: &ProceduralSqlWorld,
+    candidate: &SqlxMultiDbBackend,
+    turn: &mut std::borrow::Cow<'_, crate::procedural_sql::CausalTurn>,
+    ledger: &SessionEpistemicLedger<'_>,
+    mut reference: std::borrow::Cow<'a, str>,
+) -> Result<std::borrow::Cow<'a, str>, OracleFailure> {
+    // A completed-only mean is a point only after the visible deployment
+    // census establishes that every launch finished. Recheck signed banks
+    // against the same membership change as newly generated rooms.
+
+    if let Some(jobs) = turn.complete_job_cohort(world) {
+        use crate::procedural_sql::{BoundWitness, ReadObligation, StoryBeat};
+        let turn = turn.to_mut();
+        let ownership = jobs.pending_ownership();
+        for boundary in &ownership {
+            if !turn.mutants.contains(boundary) { turn.mutants.push(boundary.clone()); }
+        }
+        let [pending, total, finished] = jobs.completion_counts();
+        let reads = ledger.unmutated_reads_before(None);
+        let saw = |sql: &str| observed_relation(candidate, turn, &reads, sql);
+        let count = super::super::snapshot::query_sqlite_relation(candidate, &pending)?;
+        let complete = matches!(count.rows.as_slice(), [row] if matches!(row.as_slice(), [portia_sql::SqlScalar::Int(0)]))
+            && (saw(&pending)? || (saw(&total)? && saw(&finished)?));
+        if complete {
+            // These worlds contradict that same scoped, still-current receipt.
+            turn.mutants.retain(|m| !ownership.contains(m));
+        } else if turn.beat == StoryBeat::Complication {
+            reference = jobs.complete_mean().into();
+        } else if let ReadObligation::Threshold { witnesses, .. } = &mut turn.read_obligation {
+            reference = jobs.threshold().into();
+            for witness in witnesses {
+                if let BoundWitness::PointSql(sql) = witness { *sql = jobs.complete_mean(); }
+            }
+        }
+    }
+    Ok(reference)
+}
+
 pub(super) fn operational_read(
     node: &ScenarioBranchNode, db: &SqlxMultiDbBackend, ledger: &SessionEpistemicLedger<'_>,
     before_step: Option<usize>, reference: &str,
