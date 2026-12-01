@@ -164,6 +164,13 @@ class OperationalReplayTests(unittest.TestCase):
         english = measure()
         self.assertEqual((english['positive_rows_checked'], english['localized_negative_openers_checked']), (1, 0))
         self.assertEqual(english['interior_act_max'], 0.)
+        slots['starter_token_id'] = 760
+        meta['capture_row_token_ids'] = [1, 1, 760, 2]
+        self.assertEqual(measure()['positive_rows_checked'], 1)
+        meta['capture_row_token_ids'][2] = 100
+        competing = measure()
+        self.assertEqual((competing['positive_rows_checked'], competing['other_english_openers_checked']), (0, 1))
+        self.assertGreater(competing['interior_act_max'], .02)
 
     def test_reject_changed_bytes_bank_prefix_and_body_cursor(self):
         for post in (False, True):
