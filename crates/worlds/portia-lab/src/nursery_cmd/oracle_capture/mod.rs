@@ -377,7 +377,7 @@ fn finalize_oracle_capture_harvest(
     if let Some(close)=setup.plan.stance.as_ref().and_then(|stance|stance.thinking_close) {
         readout_ids.push(close.get());
         for decision in &harvester.evidence.decisions {
-            if harvester.row_trajectory_ids[decision.router_row]%2!=0 {continue;}
+            if !harvester.row_trajectory_ids[decision.router_row].is_multiple_of(2) {continue;}
             if let Some(emission)=decision.post_think.as_ref().and_then(|t|t.model_emission.as_ref()) {
                 if emission.stop_reason.is_some_and(|why|why.is_censored()){
                     readout_ids.extend(emission.token_ids.last().copied());
