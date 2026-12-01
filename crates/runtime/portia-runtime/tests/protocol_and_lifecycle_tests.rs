@@ -763,7 +763,7 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
 
 #[test]
 fn inkling_launcher_defaults_and_site_aware_cartridge_probe_validate_cleanly() {
-    let (_py, argv) = portia_runtime::resolve_default_worker_argv("inkling-2-mini", None)
+    let (_py, argv) = portia_runtime::resolve_default_worker_argv("inkling-2-mini", &CartridgeRequestSpec::AutoDefaultForModel)
         .expect("Inkling must default to unpatched Base W_0 without --cartridge");
     assert!(
         argv[0].ends_with("scripts/portia_inkling_stdio_worker.py"),
@@ -805,7 +805,7 @@ fn inkling_launcher_defaults_and_site_aware_cartridge_probe_validate_cleanly() {
         .to_string(),
     )
     .unwrap();
-    portia_runtime::validate_explicit_cartridge_path(&valid_site_cart)
+    portia_runtime::validate_cartridge_request(&CartridgeRequestSpec::ExplicitFile(valid_site_cart.clone()))
         .expect("17@2 and ExoPayload:rg site manifest must validate cleanly");
 
     let invalid_zero_visit = dir.path().join("bad_zero_visit.json");
@@ -831,7 +831,7 @@ fn inkling_launcher_defaults_and_site_aware_cartridge_probe_validate_cleanly() {
     )
     .unwrap();
     assert!(
-        portia_runtime::validate_explicit_cartridge_path(&invalid_zero_visit).is_err(),
+        portia_runtime::validate_cartridge_request(&CartridgeRequestSpec::ExplicitFile(invalid_zero_visit.clone())).is_err(),
         "non-canonical 17@0 site key must fail closed"
     );
 }
@@ -987,7 +987,7 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
     };
     let base_client: HttpInklingWorkerClient = connect_configured_http_worker(
         "thinkingmachines/Inkling-2-Mini",
-        None,
+        &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         &format!("http://{addr}/v1/rpc"),
         "none",
         false,
@@ -1020,7 +1020,7 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
     fail_metadata.store(true, std::sync::atomic::Ordering::Relaxed);
     let handshake_err = connect_configured_http_worker(
         "thinkingmachines/Inkling-2-Mini",
-        None,
+        &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
         &format!("http://{addr}/rpc"),
         "none",
         false,
@@ -2635,7 +2635,7 @@ mod http_cas_and_resilience_suite {
         // 1. Mismatched remote `cartridge_sha256` uploads `cart_path` and hot-swaps via `reload_cartridge_bundle`:
         let synced = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            Some(&cart_path),
+            &portia_core::CartridgeRequestSpec::ExplicitFile(cart_path.clone()),
             &url,
             "hot_swap_cartridge.json",
             false,
@@ -2652,7 +2652,7 @@ mod http_cas_and_resilience_suite {
         // 2. Reconnecting with the SAME cartridge hits matching SHA -> 0 extra reload calls!
         let _already_synced = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            Some(&cart_path),
+            &portia_core::CartridgeRequestSpec::ExplicitFile(cart_path.clone()),
             &url,
             "hot_swap_cartridge.json",
             false,
@@ -2664,7 +2664,7 @@ mod http_cas_and_resilience_suite {
         // 3. Connecting with `--cartridge none` unmounts the remote cartridge (`cartridge_blob_sha256: None`):
         let unmounted = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            Some(Path::new("none")),
+            &portia_core::CartridgeRequestSpec::UnpatchedBase,
             &url,
             "none",
             false,
@@ -2683,7 +2683,7 @@ mod http_cas_and_resilience_suite {
         //    it ALWAYS sends `reload_cartridge_bundle(None)` to unmount the resident `:18880` cartridge!
         let remounted = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            Some(&cart_path),
+            &portia_core::CartridgeRequestSpec::ExplicitFile(cart_path.clone()),
             &url,
             "hot_swap_cartridge.json",
             false,
@@ -2924,7 +2924,7 @@ mod http_cas_and_resilience_suite {
         )
         .expect("dummy http client");
         dummy_http
-            .load_manifest_from_cartridge_path(&site_manifest_path)
+            .load_manifest_from_cartridge_path(Some(&site_manifest_path))
             .expect("load 17@2 site manifest");
         assert_eq!(
             dummy_http.mounted_cartridge(),
@@ -2950,7 +2950,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         Bf16LayerForwardInspection, GenerateRawTokensRequest, InspectBf16ForwardRequest,
         LayerHookPoint, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
         QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput,
-        QwenSiblingTurnSpec, QwenStopReason, SiblingPairVerdictKind, TopTokenLogit,
+        QwenSiblingTurnSpec, GenerationStopReason, SiblingPairVerdictKind, TopTokenLogit,
         WhitenerArtifactRef,
     };
 
@@ -2965,8 +2965,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         is_unperturbed_reference: false,
         emitted_token_ids: vec![10, 20, 30],
         text: "alpha".to_string(),
-        stop_reason: QwenStopReason::ImEnd151645,
-        raw_stop_token_id: Some(151_645),
+        stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
         stem_token_count: 2,
     };
     let lane_b = QwenSiblingLaneOutput {
@@ -2974,8 +2973,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
         is_unperturbed_reference: false,
         emitted_token_ids: vec![10, 99, 40],
         text: "beta".to_string(),
-        stop_reason: QwenStopReason::ImEnd151645,
-        raw_stop_token_id: Some(151_645),
+        stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
         stem_token_count: 2,
     };
     let pair_div = QwenPairwiseCursorRecord {
@@ -3064,7 +3062,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
                 "        assert msg['whitener_ref']['sha256'] == EXP_SHA, msg\n",
                 "        print(json.dumps(QWEN_REPLY), flush=True)\n",
                 "    elif op == 'generate_raw_tokens':\n",
-                "        print(json.dumps({{'status':'raw_tokens_generated','emitted_token_ids':[42,99],'text':'ok','stop_reason':'im_end_151645','raw_stop_token_id':151645,'seq_len_after':6}}), flush=True)\n",
+                "        print(json.dumps({{'status':'raw_tokens_generated','emitted_token_ids':[42,99],'text':'ok','stop_reason':{{'kind':'stop_token','token_id':151645}},'seq_len_after':6}}), flush=True)\n",
                 "    elif op == 'inspect_bf16_forward':\n",
                 "        print(json.dumps({{'status':'bf16_forward_inspected','layers':{{'18':{{'gate_max':1.5,'gate_min':-8.0,'up_l2':2.0,'down_write_l2':0.25,'exact_zero_fraction':0.5}}}},'next_token_top_logits':[{{'token_id':42,'logit':9.5}}],'full_logits_sha256':'33'*32,'full_logits_linf':9.5,'argmax_token_id':42}}), flush=True)\n",
                 "    elif op == 'clone_kv_slot':\n",

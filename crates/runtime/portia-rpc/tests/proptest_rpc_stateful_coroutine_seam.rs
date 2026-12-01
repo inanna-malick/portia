@@ -92,7 +92,7 @@ fn build_stateful_fixture() -> SharedStatefulFixture {
     std::fs::write(&worker_py, STATEFUL_MOCK_WORKER_PY).unwrap();
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".into(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,

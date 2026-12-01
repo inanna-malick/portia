@@ -242,7 +242,8 @@ class TestMuxSplitContinuityAndSwap(unittest.TestCase):
                 "register_mux": mux_spec, "max_new_tokens": 2, "temperature": 0.0,
                 "stop_token_ids": [151645], "consume_stop_token": False,
             })
-            self.assertEqual((stopped_hold["raw_stop_token_id"], stopped_hold["seq_len_after"]), (151645, 9))
+            self.assertEqual(stopped_hold["stop_reason"], {"kind": "stop_token", "token_id": 151645})
+            self.assertEqual(stopped_hold["seq_len_after"], 9)
             self.assertEqual(getattr(eng._kv_slots["stop_hold"], "mux_state", None), 1)
 
             with torch.no_grad():

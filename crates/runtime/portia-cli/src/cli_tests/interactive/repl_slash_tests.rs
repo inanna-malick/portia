@@ -2,7 +2,6 @@ use super::spawn_test_stdio_worker_for_turns;
 use crate::*;
 use portia_core::Mode;
 use std::io;
-use std::path::Path;
 
 #[test]
 fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
@@ -90,27 +89,27 @@ fn unified_repl_and_tui_command_controller_shares_single_input_owner() {
 #[test]
 fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_trace_toggle() {
     assert_eq!(
-        resolve_default_cartridge_label_for_model("0.8b", None),
+        resolve_default_cartridge_label_for_model("0.8b", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
         "portia_v3_unified_cartridge_08b.json (default)"
     );
     assert_eq!(
-        resolve_default_cartridge_label_for_model("0.8b-base", None),
+        resolve_default_cartridge_label_for_model("0.8b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
         "portia_v3_unified_cartridge_08b_base.json (default)"
     );
     assert_eq!(
-        resolve_default_cartridge_label_for_model("2b-base", None),
+        resolve_default_cartridge_label_for_model("2b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
         "portia_v3_unified_cartridge_2b_base.json (default)"
     );
     assert_eq!(
-        resolve_default_cartridge_label_for_model("Qwen/Qwen3.5-4B-Base", None),
+        resolve_default_cartridge_label_for_model("Qwen/Qwen3.5-4B-Base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
         "portia_v3_unified_cartridge_4b_base.json (default)"
     );
     assert_eq!(
-        resolve_default_cartridge_label_for_model("9b-base", None),
+        resolve_default_cartridge_label_for_model("9b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
         "portia_v3_unified_cartridge_9b_base.json (default)"
     );
     assert_eq!(
-        resolve_default_cartridge_label_for_model("4b-base", Some(Path::new("none"))),
+        resolve_default_cartridge_label_for_model("4b-base", &portia_core::CartridgeRequestSpec::UnpatchedBase),
         "none (Base W_0)"
     );
 
@@ -141,7 +140,7 @@ fn slash_commands_and_init_time_multiscale_session_preserve_hidden_default_and_t
     let mut tui_state = TwoPaneTuiState::new(
         ":memory:",
         "Qwen/Qwen3.5-4B-Base",
-        resolve_default_cartridge_label_for_model("4b-base", None),
+        resolve_default_cartridge_label_for_model("4b-base", &portia_core::CartridgeRequestSpec::AutoDefaultForModel),
         driver.inspect_schema().unwrap(),
     );
     assert_eq!(

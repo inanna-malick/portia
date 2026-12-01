@@ -22,7 +22,7 @@ use portia_sql::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
-use std::path::PathBuf;
+
 
 /// Typed session identifier key (`"s-1"`, `"s-2"`, ...) indexing [`super::server::SessionFleetServer`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ impl AsRef<str> for SessionId {
 #[derive(Debug, Clone)]
 pub struct RpcServerCliArgs {
     pub default_model: String,
-    pub default_cartridge: Option<PathBuf>,
+    pub default_cartridge: portia_core::CartridgeRequestSpec,
     pub worker_cmd: Option<String>,
     pub model_family: Option<String>,
     pub allow_cartridge_model_mismatch: bool,

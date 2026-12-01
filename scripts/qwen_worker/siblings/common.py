@@ -13,12 +13,11 @@ from worker_common.banks import (
     LayerHookPoint,
     _clone_past_key_values,
 )
+from worker_common.checkpoint import _extract_eos_ids
 from worker_common.sampling import QwenSamplingVocabulary, sample_next_token
 
 MAX_QWEN_DEFLATED_SIBLINGS: int = 8
 MAX_QWEN_STEM_TOKENS: int = 256
-DEFAULT_QWEN3_STOP_IDS: tuple[int, ...] = (151645, 151643, 151644)
-DEFAULT_QWEN35_STOP_IDS: tuple[int, ...] = (248046, 248044, 248045)
 
 
 def derive_lane_seed(master_seed: int | None, lane_idx: int) -> int:
@@ -39,48 +38,23 @@ def _count_recursive_hooks(model: Any) -> int:
     return total
 
 
-def _is_qwen35_full_vocab_model(engine: Any) -> bool:
-    cfg = getattr(getattr(engine, "model", None), "config", None)
-    text_cfg = getattr(cfg, "text_config", None) or cfg
-    mt_low = str(
-        getattr(text_cfg, "model_type", None) or getattr(cfg, "model_type", None) or ""
-    ).strip().lower()
-    vocab_sz = int(getattr(text_cfg, "vocab_size", 0) or 0)
-    return mt_low in ("qwen3_5", "qwen3_5_text") and vocab_sz >= 248047
-
-
-def _resolve_stop_ids(
-    engine: Any,
-    raw_stop_ids: Any,
-    *,
-    translate_default_qwen3_on_qwen35: bool = False,
-) -> tuple[int, ...]:
-    if raw_stop_ids is not None:
-        deduped = tuple(dict.fromkeys(int(x) for x in raw_stop_ids))
-        if not deduped:
-            return ()
-        if (
-            translate_default_qwen3_on_qwen35
-            and deduped == (151645, 151643)
-            and _is_qwen35_full_vocab_model(engine)
-        ):
-            return (248046, 248044)
-        return deduped
-    cfg = getattr(getattr(engine, "model", None), "config", None)
-    text_cfg = getattr(cfg, "text_config", None) or cfg
-    vocab_sz = int(getattr(text_cfg, "vocab_size", 0) or 0)
-    if 151646 <= vocab_sz < 200000:
-        return DEFAULT_QWEN3_STOP_IDS
-    if _is_qwen35_full_vocab_model(engine):
-        return DEFAULT_QWEN35_STOP_IDS
-    eos = getattr(text_cfg, "eos_token_id", None)
-    if eos is None:
-        eos = getattr(getattr(engine, "tokenizer", None), "eos_token_id", None)
-    if isinstance(eos, int) and not isinstance(eos, bool):
-        return (eos,)
-    if isinstance(eos, (list, tuple)):
-        return tuple(int(x) for x in eos if isinstance(x, int) and not isinstance(x, bool))
-    return DEFAULT_QWEN3_STOP_IDS
+def _resolve_stop_ids(engine: Any, raw_stop_ids: Any) -> tuple[int, ...]:
+    """Respect explicit requests, including an empty set. Otherwise use loaded checkpoint EOS."""
+    if raw_stop_ids is None:
+        hello = (getattr(engine, "runtime_provenance", None) or {}).get("measured_hello") or {}
+        raw_stop_ids = hello.get("eos_token_ids")
+        if raw_stop_ids is None or raw_stop_ids == []:
+            model = getattr(engine, "model", None)
+            cfg = getattr(model, "config", None)
+            raw_stop_ids = _extract_eos_ids(
+                cfg, getattr(cfg, "text_config", None), getattr(engine, "tokenizer", None),
+                generation=getattr(model, "generation_config", None),
+            )
+    if not isinstance(raw_stop_ids, (list, tuple)) or any(
+        type(tid) is not int or not 0 <= tid <= 0xFFFFFFFF for tid in raw_stop_ids
+    ):
+        raise ValueError("stop_token_ids must be an array of unsigned 32-bit token IDs")
+    return tuple(dict.fromkeys(raw_stop_ids))
 
 
 def _sample_with_generator(

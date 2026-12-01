@@ -2,11 +2,13 @@
 
 This crate is shared by compiler and runtime consumers. Never depend on `portia-compiler`, `faer`, or `clarabel` here.
 
-- `src/bpe_encoder.rs`: shared plain-token encoders and tokenizer artifact selection. `src/hf_cache.rs` searches cache roots in order and checks every shard of an indexed snapshot before selecting it. RPC and the Python worker must select the same revision; a partial `refs/main` cannot mask a complete fallback. Keep model-visible error policy in the Exo adapter.
+- `src/bpe_encoder.rs`: checkpoint-bound natural-vocabulary encoders, framed-wire encoding and tokenizer artifact selection. Natural tokens exclude registered special IDs, including IDs below the natural vocabulary ceiling. `src/hf_cache.rs` searches cache roots in order and checks every shard of an indexed snapshot before selecting it. RPC and the Python worker must select the same revision; a partial `refs/main` cannot mask a complete fallback. Keep model-visible error policy in the Exo adapter.
 - `src/model_identity/mod.rs`: family resolution, cartridge sentinels, worker launch options and Python executable selection.
 - `src/model_identity/provenance.rs`: model-type checks, runtime provenance and compatibility errors. Resolved checkpoint and cartridge families use `ModelFamily` and serialize as strings. The launch request and checkpoint path retain their original text.
 - `src/model_identity/shard_hash.rs`: raw config/tokenizer digests and sampled checkpoint identity using `safetensors-surgeon`.
 
+- `src/model_identity/tokenizer.rs`: `EffectiveTokenizer` validates locally merged or authenticated worker vocabulary. `ResolvedStopProfile` maps EOS, message ends, atomic and split roles, tool markers, and usable logit widths.
+- `src/model_identity/chat_template.rs`: select and compile the default checkpoint Jinja template from standalone files or tokenizer metadata. The shared renderer probes actual role delimiter surfaces and formats checkpoint-native chat messages. Standalone Jinja templates participate in the framed tokenizer digest.
 - `src/model_identity/inspect.rs`: fail-closed manifest inspection and worker hello verification.
 - `src/qwen_config.rs`, `src/inkling/mod.rs`: typed architecture config parsing; Inkling also hydrates Visit-41 basis files.
 - `src/wire/`: runtime manifest and receipt serde, including validated `audit/` types. Coordinate-keyed serde and cartridge headers belong to `portia-core`.

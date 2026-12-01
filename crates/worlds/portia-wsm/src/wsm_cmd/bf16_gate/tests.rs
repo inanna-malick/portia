@@ -24,6 +24,34 @@ fn bf16_bytes(vals: &[f64]) -> Vec<u8> {
     out
 }
 
+fn tokenizer_fixture(width: u32, role_start: Option<u32>) -> Vec<u8> {
+    let mut vocab = serde_json::Map::new();
+    let mut added = Vec::new();
+    for id in 0..width {
+        let content = if Some(id) == role_start {
+            "<|im_start|>".to_owned()
+        } else if id == 0 {
+            "<|endoftext|>".to_owned()
+        } else {
+            format!("t{id}")
+        };
+        if id == 0 || Some(id) == role_start {
+            added.push(serde_json::json!({"id":id, "content":content, "special":true,
+                "normalized":false, "lstrip":false, "rstrip":false, "single_word":false}));
+        }
+        vocab.insert(content, id.into());
+    }
+    serde_json::to_vec(&serde_json::json!({"version":"1.0", "added_tokens":added,
+        "model":{"type":"BPE","vocab":vocab,"merges":[]}})).unwrap()
+}
+
+fn profile_fixture(width: u32, role_start: Option<u32>) -> ResolvedStopProfile {
+    ResolvedStopProfile::from_checkpoint(
+        None, Some(&tokenizer_fixture(width, role_start)), None,
+        portia_arch::model_identity::RoleBoundaryRequirement::StopTokensOnly,
+    ).unwrap()
+}
+
 fn write_tiny_qwen3_checkpoint(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let d = 8usize;
@@ -47,6 +75,7 @@ fn write_tiny_qwen3_checkpoint(dir: &Path) {
         "tie_word_embeddings": true
     });
     fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    fs::write(dir.join("tokenizer.json"), tokenizer_fixture(vocab as u32, None)).unwrap();
 
     let mut raw_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
     let embed: Vec<f64> = (0..vocab * d)
@@ -137,7 +166,7 @@ fn write_tiny_qwen3_checkpoint(dir: &Path) {
 }
 
 /// Write Astra `B5`'s exact 2D uniform-embedding tied Qwen3 host where stock logits tie at token `0`.
-fn write_uniform_2d_tied_qwen3_checkpoint(dir: &Path, norm_val: f64) {
+fn write_uniform_2d_tied_qwen3_checkpoint(dir: &Path, norm_val: f64, last_row: f64) {
     fs::create_dir_all(dir).unwrap();
     let d = 2usize;
     let m = 2usize;
@@ -160,12 +189,15 @@ fn write_uniform_2d_tied_qwen3_checkpoint(dir: &Path, norm_val: f64) {
         "tie_word_embeddings": true
     });
     fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    fs::write(dir.join("tokenizer.json"), tokenizer_fixture(vocab as u32, None)).unwrap();
 
+    let mut embed = vec![1.0; vocab * d];
+    embed[(vocab - 1) * d..].fill(last_row);
     let raw_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
         (
             "model.embed_tokens.weight".into(),
             vec![vocab, d],
-            bf16_bytes(&vec![1.0; vocab * d]),
+            bf16_bytes(&embed),
         ),
         (
             "model.norm.weight".into(),
@@ -248,8 +280,13 @@ fn background_role_probes_follow_the_checkpoint_across_vocabularies() {
         (200_064, Some(200_019)),
         (131_072, None),
     ] {
-        let dynamic = default_live_bf16_background_prefixes(16, width, start);
-        let physical = static_silent_background_prefixes(width, start);
+        let profile = profile_fixture(width, start);
+        let dynamic = default_live_bf16_background_prefixes(16, &profile).unwrap();
+        let physical = static_silent_background_prefixes(&profile).unwrap();
+        assert!(dynamic.iter().flatten().all(|&id| Some(id) == start || (id > 0 && id < width)));
+        if width > 200_000 {
+            assert!(dynamic.iter().flatten().any(|&id| Some(id) != start && id > 190_000));
+        }
         if let Some(id) = start {
             assert_eq!((dynamic[0][0], dynamic[1][4], physical[0][0]), (id, id, id));
         }
@@ -355,10 +392,31 @@ fn bf16_physical_gate_passes_silent_antipodal_diode_and_flags_leaky_edit() {
 }
 
 #[test]
+fn bf16_physical_gate_ignores_only_rows_outside_effective_tokenizer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stock = tmp.path().join("stock");
+    let arm = tmp.path().join("arm");
+    write_uniform_2d_tied_qwen3_checkpoint(&stock, 1.0, 1.0);
+    write_uniform_2d_tied_qwen3_checkpoint(&arm, 1.0, 100.0);
+
+    let visible_leak = run_bf16_physical_gate(&stock, &stock, &arm, None).unwrap();
+    assert!(!visible_leak.gate_holds);
+    for dir in [&stock, &arm] {
+        fs::write(dir.join("tokenizer.json"), tokenizer_fixture(3, None)).unwrap();
+    }
+    let padded = run_bf16_physical_gate(&stock, &stock, &arm, None).unwrap();
+    assert!(padded.gate_holds);
+    assert!(padded.active_vs_zero_widen.bit_identical_all_positions);
+
+    fs::write(arm.join("tokenizer.json"), tokenizer_fixture(3, Some(2))).unwrap();
+    assert!(run_bf16_physical_gate(&stock, &stock, &arm, None).is_err());
+}
+
+#[test]
 fn bf16_physical_gate_fails_closed_on_bf16_max_overflow_times_zero_nan_witness() {
     let tmp = tempfile::tempdir().unwrap();
     let stock = tmp.path().join("stock_2d");
-    write_uniform_2d_tied_qwen3_checkpoint(&stock, 1.0);
+    write_uniform_2d_tied_qwen3_checkpoint(&stock, 1.0, 1.0);
 
     let zw = tmp.path().join("zw_2d");
     export_zero_widen_checkpoint(&stock, &zw, NonZeroUsize::new(1).unwrap(), true).unwrap();
@@ -451,7 +509,7 @@ fn bf16_physical_gate_fails_closed_on_bf16_max_overflow_times_zero_nan_witness()
 
     // `[witness B5-norm]` Non-finite final norm weight also fails closed before logit comparison.
     let bad_norm_arm = tmp.path().join("bad_norm_2d");
-    write_uniform_2d_tied_qwen3_checkpoint(&bad_norm_arm, f64::NAN);
+    write_uniform_2d_tied_qwen3_checkpoint(&bad_norm_arm, f64::NAN, 1.0);
     assert!(
         run_bf16_physical_gate(&stock, &zw, &bad_norm_arm, None).is_err(),
         "NaN final_norm weight must fail closed"
@@ -568,7 +626,7 @@ for line in sys.stdin:
             .is_err()
     );
 
-    let prefixes = default_live_bf16_background_prefixes(16, 151_936, Some(151_644));
+    let prefixes = default_live_bf16_background_prefixes(16, &profile_fixture(64, Some(40))).unwrap();
     assert_eq!(prefixes.len(), 16);
 
     let ok_rep =
@@ -697,7 +755,7 @@ for line in sys.stdin:
     let cart_path = tmp.path().join("cart.json");
     fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
 
-    let prefixes = default_live_bf16_background_prefixes(16, 64, None);
+    let prefixes = default_live_bf16_background_prefixes(16, &profile_fixture(64, None)).unwrap();
     let thresholds = Bf16SilenceGateThresholds::default();
     let spawn = |mode: &str| {
         StdioQwenWorkerClient::spawn_shell(&format!(
@@ -769,7 +827,7 @@ for line in sys.stdin:
     assert!(!rep_miss.gate_holds && !rep_miss.production_bf16_qualified);
 
     // `[B7]` Reject unmounted active reload, wrong reload SHA, bad row count, `[seq_len, 1]` + argmax 42,
-    // wrong argmax vs peak, and `measured_hello.vocab_size` mismatch!
+    // wrong argmax vs peak, and a mismatched effective vocabulary.
     for bad_mode in [
         "unmounted_active",
         "wrong_reload_sha",
@@ -792,39 +850,47 @@ for line in sys.stdin:
         );
     }
 
-    let mut w_vocab_mismatch = spawn("native_bf16");
-    w_vocab_mismatch.provenance.measured_hello = Some(MeasuredWorkerHello {
-        canonical_model_family: "Qwen/Qwen3-0.6B-Base".into(),
-        config_sha256: "a".repeat(64),
-        tokenizer_sha256: "b".repeat(64),
-        compute_dtype: ComputeDtype::Bfloat16,
-        rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
-        rms_norm_eps: 1e-6,
-        query_layout: QueryLayout::Plain,
-        tie_word_embeddings: true,
-        hidden_size: 8,
-        intermediate_size: 16,
-        num_hidden_layers: 2,
-        num_attention_heads: 2,
-        num_key_value_heads: 1,
-        head_dim: 4,
-        vocab_size: 151_936, // Sidecar has 64 columns != 151_936 -> must fail closed!
-        mounted_banks_sha256: None,
-        eos_token_ids: Vec::new(),
-        capabilities: BTreeSet::new(),
-    });
-    assert!(
-        run_live_worker_bf16_silence_gate_with_options(
-            &mut w_vocab_mismatch,
-            &cart_path,
-            &[0],
-            &prefixes,
-            &thresholds,
-            false,
-        )
-        .is_err(),
-        "sidecar vocab width (64) != measured_hello.vocab_size (151936) must fail closed"
-    );
+    let tokenizer_dir = tmp.path().join("tokenizer_fixture");
+    fs::create_dir(&tokenizer_dir).unwrap();
+    fs::write(tokenizer_dir.join("config.json"), br#"{"vocab_size":128}"#).unwrap();
+    // Both checkpoints have 128 physical rows. Only the first tokenizer can authorize
+    // the actual 64-column sidecar.
+    let inside_both = default_live_bf16_background_prefixes(16, &profile_fixture(63, None)).unwrap();
+    for width in [64, 63] {
+        fs::write(tokenizer_dir.join("tokenizer.json"), tokenizer_fixture(width, None)).unwrap();
+        let (config_sha256, tokenizer_sha256) =
+            portia_arch::model_identity::compute_raw_config_and_tokenizer_digests(&tokenizer_dir).unwrap();
+        let mut worker = spawn("native_bf16");
+        worker.provenance.resolved_model_path = Some(tokenizer_dir.display().to_string());
+        worker.provenance.measured_hello = Some(MeasuredWorkerHello {
+            canonical_model_family: "Qwen/Qwen3-0.6B-Base".into(),
+            config_sha256,
+            tokenizer_sha256,
+            compute_dtype: ComputeDtype::Bfloat16,
+            rmsnorm_convention: RmsNormWeightConvention::DirectWeight,
+            rms_norm_eps: 1e-6,
+            query_layout: QueryLayout::Plain,
+            tie_word_embeddings: true,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 4,
+            vocab_size: 128,
+            mounted_banks_sha256: None,
+            eos_token_ids: vec![0],
+            capabilities: BTreeSet::new(),
+        });
+        let result = run_live_worker_bf16_silence_gate_with_options(
+            &mut worker, &cart_path, &[0], &inside_both, &thresholds, false,
+        );
+        if width == 64 {
+            assert!(result.unwrap().gate_holds);
+        } else {
+            assert!(format!("{:#}", result.unwrap_err()).contains("effective tokenizer size (63)"));
+        }
+    }
 }
 
 #[test]
@@ -957,7 +1023,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let prefixes = default_live_bf16_background_prefixes(16, 64, None);
+    let prefixes = default_live_bf16_background_prefixes(16, &profile_fixture(64, None)).unwrap();
     let thresholds = Bf16SilenceGateThresholds::default();
 
     let mut w_exact = StdioQwenWorkerClient::spawn_shell(&format!(

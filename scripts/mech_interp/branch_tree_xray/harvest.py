@@ -27,18 +27,12 @@ def _normalize_category_model_family(raw_fam: Optional[str]) -> Optional[str]:
 
 
 def _extract_stop_token_from_reason(stop_reason: Any) -> Optional[int]:
-    if isinstance(stop_reason, dict):
+    if isinstance(stop_reason, dict) and stop_reason.get("kind") in (
+        "stop_token", "message_end_token", "end_of_text_token", "next_role_turn_leak", "other_stop_token",
+    ):
         tid = stop_reason.get("token_id")
-        if tid is not None and not isinstance(tid, bool):
-            return int(tid)
-    elif isinstance(stop_reason, str):
-        s_low = stop_reason.strip().lower()
-        if s_low == "im_end_151645":
-            return 151645
-        if s_low == "im_start_151644":
-            return 151644
-        if s_low == "endoftext_151643":
-            return 151643
+        if type(tid) is int and 0 <= tid <= 0xFFFFFFFF:
+            return tid
     return None
 
 

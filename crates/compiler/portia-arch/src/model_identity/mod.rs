@@ -4,10 +4,14 @@ use anyhow::{Context, Result};
 use portia_core::{ModelFamily, SqlCartridgeLookup};
 use std::path::{Path, PathBuf};
 
+mod chat_template;
+pub use chat_template::{checkpoint_chat_template, ChatMessage, CheckpointChatTemplate};
 mod inspect;
 pub mod provenance;
 pub use inspect::{inspect_cartridge, inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, verify_measured_worker_hello, InspectedCartridge};
 mod shard_hash;
+mod tokenizer;
+pub use tokenizer::{EffectiveTokenizer, ResolvedStopProfile, RoleBoundaryRequirement};
 
 pub use provenance::{
     canonical_family_for_model_type, compute_raw_config_and_tokenizer_digests,
@@ -19,12 +23,12 @@ pub use provenance::{
 /// Canonical HuggingFace model family identifier for `Inkling-2-Mini` (`Inkling2Loop`).
 pub const INKLING_2_MINI_MODEL_ID: &str = "thinkingmachines/Inkling-2-Mini";
 
-/// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"`).
+/// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"` or `"stock"`).
 #[must_use]
 pub fn is_unpatched_base_cartridge_sentinel(cartridge: &Path) -> bool {
     cartridge
         .to_str()
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+        .is_some_and(portia_core::CartridgeRequestSpec::is_unpatched_sentinel)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

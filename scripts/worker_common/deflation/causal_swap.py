@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from ..banks import _clone_past_key_values, classify_qwen_stop_token
+from ..banks import GenerationStopReason, _clone_past_key_values, token_or_length_stop
 from ..checkpoint import unwrap_text_backbone
 from ..sampling import QwenSamplingVocabulary, sample_next_token
 
@@ -23,8 +23,7 @@ class CausalSwapArmResult:
     next_action_argmax_id: int
     perturbation_l2_norm: float
     emitted_token_ids: tuple[int, ...]
-    stop_reason: str
-    raw_stop_token_id: int | None
+    stop_reason: GenerationStopReason
     forced_first_action_tail_ids: tuple[int, ...]
     forced_tail_matches_stock: bool
 
@@ -37,7 +36,6 @@ class CausalSwapArmResult:
             "perturbation_l2_norm": self.perturbation_l2_norm,
             "emitted_token_ids": list(self.emitted_token_ids),
             "stop_reason": self.stop_reason,
-            "raw_stop_token_id": self.raw_stop_token_id,
             "forced_first_action_tail_ids": list(self.forced_first_action_tail_ids),
             "forced_tail_matches_stock": self.forced_tail_matches_stock,
         }
@@ -121,7 +119,7 @@ def _decode_hook_free_from_state(
     temperature: float,
     seed: int,
     device: torch.device,
-) -> tuple[tuple[int, ...], str, int | None]:
+) -> tuple[tuple[int, ...], GenerationStopReason]:
     """Continue generation with zero forward hooks mounted, retaining treatment-produced KV/DeltaNet state."""
     pkv = _clone_past_key_values(initial_pkv)
     cur_logits = initial_logits.detach().float().clone()
@@ -148,7 +146,7 @@ def _decode_hook_free_from_state(
             pkv = out.past_key_values
             cur_logits = out.logits[0, -1].detach().float().clone()
 
-    return tuple(emitted), classify_qwen_stop_token(raw_stop), raw_stop
+    return tuple(emitted), token_or_length_stop(raw_stop)
 
 
 def _forced_first_action_tail(
@@ -169,7 +167,7 @@ def _forced_first_action_tail(
             past_key_values=pkv,
             use_cache=True,
         )
-    tail_ids, _, _ = _decode_hook_free_from_state(
+    tail_ids, _ = _decode_hook_free_from_state(
         model,
         out.logits[0, -1],
         out.past_key_values,
@@ -197,7 +195,7 @@ def run_single_direction_donor_swap(
     action_window_len: int = 1,
     filler_window_positions: Sequence[int] | None = None,
     max_continuation_tokens: int = 16,
-    stop_token_ids: Sequence[int] = (151645, 151643, 151644),
+    stop_token_ids: Sequence[int],
     temperature: float = 0.0,
     seed: int = 20261126,
     alpha: float = 1.0,
@@ -247,7 +245,7 @@ def run_single_direction_donor_swap(
 
     # Stock baseline (zero intervention):
     stock_margin = _action_margin(stock_logits_1, opposite_action_ids, recipient_action_ids)
-    stock_cont, stock_stop, stock_raw_stop = _decode_hook_free_from_state(
+    stock_cont, stock_stop = _decode_hook_free_from_state(
         model,
         stock_logits_1,
         stock_pkv_1,
@@ -277,7 +275,6 @@ def run_single_direction_donor_swap(
             perturbation_l2_norm=0.0,
             emitted_token_ids=stock_cont,
             stop_reason=stock_stop,
-            raw_stop_token_id=stock_raw_stop,
             forced_first_action_tail_ids=stock_forced_tail,
             forced_tail_matches_stock=True,
         )
@@ -341,7 +338,7 @@ def run_single_direction_donor_swap(
 
         # Hook is now removed: decode continuation and forced-first-action tail on treated KV!
         arm_margin = _action_margin(treated_logits, opposite_action_ids, recipient_action_ids)
-        cont_ids, stop_r, raw_stop_id = _decode_hook_free_from_state(
+        cont_ids, stop_r = _decode_hook_free_from_state(
             model,
             treated_logits,
             treated_pkv,
@@ -369,7 +366,6 @@ def run_single_direction_donor_swap(
             perturbation_l2_norm=pert_l2,
             emitted_token_ids=cont_ids,
             stop_reason=stop_r,
-            raw_stop_token_id=raw_stop_id,
             forced_first_action_tail_ids=forced_tail,
             forced_tail_matches_stock=(forced_tail == stock_forced_tail),
         )
@@ -414,7 +410,7 @@ def run_bidirectional_donor_swap_verification(
     filler_window_positions_a: Sequence[int] | None = None,
     filler_window_positions_b: Sequence[int] | None = None,
     max_continuation_tokens: int = 16,
-    stop_token_ids: Sequence[int] = (151645, 151643, 151644),
+    stop_token_ids: Sequence[int],
     temperature: float = 0.0,
     seed: int = 20261126,
     alpha: float = 1.0,

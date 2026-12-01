@@ -429,12 +429,12 @@ pub fn run_fingerprint(
             || p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || p.to_str()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+            || is_unpatched_base_cartridge_sentinel(p)
     });
 
     if let Some(cart_path) = cartridge.or_else(|| model.filter(|_| model_looks_like_cartridge)) {
         let explicit_model = if cartridge.is_some() { model } else { None };
+        let manifest = (!is_unpatched_base_cartridge_sentinel(cart_path)).then_some(cart_path);
         let inspected = match (explicit_model, model_family) {
             (Some(m), fam) => {
                 let launch_opts = WorkerLaunchOptions {
@@ -442,7 +442,7 @@ pub fn run_fingerprint(
                     allow_cartridge_model_mismatch,
                     trace_jsonl: None,
                 };
-                inspect_cartridge(&m.to_string_lossy(), cart_path, &launch_opts)?
+                inspect_cartridge(&m.to_string_lossy(), manifest, &launch_opts)?
             }
             (None, Some(fam)) => {
                 let launch_opts = WorkerLaunchOptions {
@@ -450,7 +450,7 @@ pub fn run_fingerprint(
                     allow_cartridge_model_mismatch,
                     trace_jsonl: None,
                 };
-                inspect_cartridge(fam, cart_path, &launch_opts)?
+                inspect_cartridge(fam, manifest, &launch_opts)?
             }
             (None, None) => inspect_manifest_directly(cart_path, allow_cartridge_model_mismatch)?,
         };

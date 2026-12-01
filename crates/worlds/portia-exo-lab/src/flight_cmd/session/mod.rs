@@ -256,8 +256,8 @@ pub struct FlightSessionState {
     pub model: String,
     #[serde(default)]
     pub arm: D1ExperimentArm,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cartridge: Option<PathBuf>,
+    #[serde(default, deserialize_with = "CartridgeRequestSpec::deserialize_persisted")]
+    pub cartridge: CartridgeRequestSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skeleton_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +292,17 @@ pub struct FlightSessionState {
 }
 
 impl FlightSessionState {
+    pub(crate) fn start_cartridge(arm: Option<D1ExperimentArm>, request: CartridgeRequestSpec) -> Result<CartridgeRequestSpec, GymError> {
+        match (arm, request) {
+            (Some(D1ExperimentArm::Stock), CartridgeRequestSpec::ExplicitFile(_)) => Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "conflicting flight arm: `--arm stock` cannot mount an explicit file cartridge (B9)",
+            ))),
+            (Some(D1ExperimentArm::Stock), _) => Ok(CartridgeRequestSpec::UnpatchedBase),
+            (_, request) => Ok(request),
+        }
+    }
+
     #[must_use]
     pub fn state_json_path(run_dir: &Path) -> PathBuf {
         run_dir.join("flight_state.json")
@@ -325,11 +336,6 @@ impl FlightSessionState {
     #[must_use]
     pub fn model_patch_path(&self) -> PathBuf {
         self.run_dir.join("model.patch")
-    }
-
-    #[must_use]
-    pub fn cartridge_request_spec(&self) -> CartridgeRequestSpec {
-        CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref())
     }
 
     pub fn worker_endpoint_spec(&self) -> Result<WorkerEndpointSpec, CoreProtocolError> {

@@ -1,7 +1,7 @@
 //! Local HF snapshot provenance & 3-way compatibility checks (`capture <-> cartridge <-> runtime`).
 
 use super::{
-    is_unpatched_base_cartridge_sentinel, resolve_model_family,
+    resolve_model_family,
     ModelIdentityError,
 };
 use crate::qwen_config::{Qwen35CheckpointConfig, QwenCheckpointGeometry, QWEN3_VOCAB_SIZE};
@@ -65,7 +65,7 @@ impl InspectedCartridge {
 
 pub fn inspect_runtime_provenance(
     model: &str,
-    cartridge: &Path,
+    cartridge: Option<&Path>,
     options: &super::WorkerLaunchOptions,
 ) -> Result<RuntimeProvenance> {
     inspect_cartridge(model, cartridge, options).map(InspectedCartridge::into_provenance)
@@ -75,7 +75,7 @@ pub fn inspect_runtime_provenance(
 /// (`UnpatchedBase | Layer | Site`), preserving `"17@2"` site manifests instead of dropping them to `None`.
 pub fn inspect_cartridge(
     model: &str,
-    cartridge: &Path,
+    cartridge: Option<&Path>,
     options: &super::WorkerLaunchOptions,
 ) -> Result<InspectedCartridge> {
     let family = resolve_model_family(model, options.model_family.as_deref())?;
@@ -97,10 +97,10 @@ pub fn inspect_cartridge(
         resolved_model_path: model_path.is_dir().then(|| model.to_string()),
         ..Default::default()
     };
-    if is_unpatched_base_cartridge_sentinel(cartridge) {
+    let Some(cartridge) = cartridge else {
         result.compatibility_key = compat_res.and_then(Result::ok).map(Box::new);
         return Ok(InspectedCartridge::UnpatchedBase { provenance: result });
-    }
+    };
     let bytes = std::fs::read(cartridge)
         .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
     let raw_str = std::str::from_utf8(&bytes)
@@ -243,7 +243,7 @@ pub fn inspect_cartridge(
 /// in Wave L-1 (`Sister L1..L4` replace callers with `inspect_cartridge`).
 pub fn inspect_runtime_provenance_and_manifest(
     model: &str,
-    cartridge: &Path,
+    cartridge: Option<&Path>,
     options: &super::WorkerLaunchOptions,
 ) -> Result<(RuntimeProvenance, Option<WireCartridgeManifestJson>)> {
     match inspect_cartridge(model, cartridge, options)? {

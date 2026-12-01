@@ -65,6 +65,20 @@ fn write_sample_inkling_cartridge(path: &Path) -> String {
 }
 
 #[test]
+fn parsed_stock_and_explicit_file_named_stock_remain_distinct() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("stock");
+    std::fs::write(&path, "{}").unwrap();
+    let lookup = |spec| {
+        resolve_worker_cartridge_path_from_spec(
+            &[root.path().to_owned()], "2b-base", &spec, &WorkerLaunchOptions::default(),
+        ).unwrap()
+    };
+    assert_eq!(lookup(CartridgeRequestSpec::from_optional_cli_path(Some(Path::new("stock")))), None);
+    assert_eq!(lookup(CartridgeRequestSpec::ExplicitFile(PathBuf::from("stock"))), Some(path));
+}
+
+#[test]
 fn auto_lookup_uses_installed_cartridge_names_for_unbundled_models() {
     let root = tempfile::tempdir().unwrap();
     let artifacts = root.path().join("artifacts");
@@ -86,7 +100,7 @@ fn auto_lookup_uses_installed_cartridge_names_for_unbundled_models() {
         assert!(missing.contains(filename), "{missing}");
         let installed = artifacts.join(filename);
         std::fs::write(&installed, "{}").unwrap();
-        assert_eq!(lookup().unwrap(), installed);
+        assert_eq!(lookup().unwrap(), Some(installed));
     }
 }
 
@@ -259,7 +273,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
     {
         let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", Some("none"));
         let (_py, argv) =
-            resolve_worker_argv_with_options("Qwen/Qwen3.5-2B-Base", None, &alias_opts).unwrap();
+            resolve_worker_argv_with_options("Qwen/Qwen3.5-2B-Base", &CartridgeRequestSpec::AutoDefaultForModel, &alias_opts).unwrap();
         let fam_idx = argv.iter().position(|a| a == "--model-family").unwrap();
         assert_eq!(argv[fam_idx + 1], "Qwen/Qwen3.5-2B-Base");
         let cart_idx = argv.iter().position(|a| a == "--cartridge-json").unwrap();
@@ -294,7 +308,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
         let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", None);
         let http_none = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            Some(Path::new("none")),
+            &portia_core::CartridgeRequestSpec::UnpatchedBase,
             &url,
             "none",
             false,
@@ -309,7 +323,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
         let qwen_unknown_op_cmd = "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"status\":\"unknown_op\",\"op\":str(req.get(\"op\"))}), flush=True)\n'";
         let qwen_err = spawn_configured_worker(
             "Qwen/Qwen3.5-0.8B-Base",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             Some(qwen_unknown_op_cmd),
             "default",
             false,
@@ -328,7 +342,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
         let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", cart_path.to_str());
         let (_py, stdio_argv) = resolve_worker_argv_with_options(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &CartridgeRequestSpec::AutoDefaultForModel,
             &inkling_opts,
         )
         .unwrap();
@@ -340,7 +354,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
 
         let mismatch_err = spawn_configured_worker(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             Some(shell_cmd_unmounted),
             "env-cart",
             false,
@@ -353,7 +367,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
 
         let shell_worker = spawn_configured_worker(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             Some(&shell_cmd_mounted),
             "env-cart",
             false,
@@ -362,7 +376,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
         .unwrap();
         let http_worker = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             &url,
             "env-cart",
             false,
@@ -386,7 +400,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
         let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", Some(sentinel));
         let (_py, stdio_argv) = resolve_worker_argv_with_options(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &CartridgeRequestSpec::AutoDefaultForModel,
             &inkling_opts,
         )
         .unwrap();
@@ -398,7 +412,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
 
         let unexpected_mount_err = spawn_configured_worker(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             Some(&shell_cmd_mounted),
             sentinel,
             false,
@@ -411,7 +425,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
 
         let shell_worker = spawn_configured_worker(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             Some(shell_cmd_unmounted),
             sentinel,
             false,
@@ -420,7 +434,7 @@ fn unpatched_base_always_sends_reload_cartridge_bundle_none_and_env_parity_acros
         .unwrap();
         let http_worker = connect_configured_http_worker(
             "thinkingmachines/Inkling-2-Mini",
-            None,
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
             &url,
             sentinel,
             false,

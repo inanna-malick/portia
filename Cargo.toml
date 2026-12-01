@@ -15,6 +15,8 @@ license-file = "LICENSE"
 authors = ["Inanna Malick"]
 
 [workspace.dependencies]
+minijinja = { version = "2.24.0", features = ["loader", "loop_controls", "json"] }
+minijinja-contrib = { version = "2.24.0", features = ["pycompat"] }
 lark-bpe-proptest = { path = "crates/foundation/lark-bpe-proptest" }
 portia-core = { path = "crates/foundation/portia-core" }
 portia-sql-types = { path = "crates/foundation/portia-sql-types" }

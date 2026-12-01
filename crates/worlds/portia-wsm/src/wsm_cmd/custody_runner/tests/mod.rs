@@ -535,8 +535,7 @@ for line in sys.stdin:
             "status": "generated_raw_tokens",
             "emitted_token_ids": [7, 8, 9],
             "text": "42",
-            "stop_reason": "im_end_151645",
-            "raw_stop_token_id": 151645,
+            "stop_reason": {"kind": "stop_token", "token_id": 151645},
             "seq_len_after": 5,
             "tensor_vm_any_active": (calls == 1),
         }

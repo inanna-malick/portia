@@ -7,8 +7,7 @@ impl HarvestCapture<'_> {
         rows: &mut HarvestRows,
     ) -> Result<()> {
         let Self {
-            model,
-            family,
+            ref prompt_style,
             inspect_layer,
             seed,
             lanes,
@@ -28,10 +27,9 @@ impl HarvestCapture<'_> {
                                    call_seed: u64|
          -> Result<Option<Vec<f64>>> {
             let side_formatted =
-                format_qwen3_wsm_prompt_with_family(model, family, side_prompt_text, "");
+                prompt_style.render_prompt(side_prompt_text, "")?;
             let cpu_ids = local_bpe
-                .and_then(|enc| enc.encode_plain(&side_formatted).ok())
-                .map(portia_core::exo::PlainBpeTokens::into_vec)
+                .and_then(|enc| enc.encode_checkpoint_wire(&side_formatted).ok())
                 .filter(|v| !v.is_empty());
 
             let (side_prompt_ids, prefill_pe) = if let Some(ids) = cpu_ids {

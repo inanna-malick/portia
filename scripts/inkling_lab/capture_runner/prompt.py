@@ -129,7 +129,7 @@ def encode_prompt_for_inkling(
     if prompt_token_ids:
         return [int(t) for t in prompt_token_ids]
     text = prompt_wire or ""
-    codec = _pkg.PlainVocabCodec(tokenizer)
+    codec = _pkg.PlainVocabCodec(tokenizer, natural_vocab_limit=_pkg.INKLING_NATURAL_VOCAB_LIMIT)
     vocab_sz = int(getattr(tokenizer, "vocab_size", len(tokenizer)))
     has_full_tml_vocab = vocab_sz >= 200_058 or len(tokenizer) >= 200_058
 

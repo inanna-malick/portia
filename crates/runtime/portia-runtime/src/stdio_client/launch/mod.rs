@@ -3,7 +3,7 @@
 
 use super::http_client::{ConfiguredWorkerClient, HttpInklingWorkerClient};
 use super::mount_state::{
-    is_unpatched_base_or_stock_sentinel, resolve_effective_cartridge_request_spec,
+    is_unpatched_base_cartridge_sentinel, resolve_effective_cartridge_request_spec,
     MountedCartridgeState,
 };
 use super::pipes::apply_runtime_ld_library_path;
@@ -43,5 +43,5 @@ pub use cartridge::{resolve_and_inspect_worker_cartridge, ResolvedWorkerCartridg
 mod connect;
 pub use connect::{
     connect_configured_http_worker, connect_worker_from_specs, is_inkling_worker_model,
-    spawn_configured_worker, spawn_configured_worker_any, spawn_configured_worker_with_resolved,
+    spawn_configured_worker, spawn_configured_worker_with_resolved,
 };

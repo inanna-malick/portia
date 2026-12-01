@@ -59,7 +59,7 @@ pub(super) fn evaluate_termination(obs: &ModelObservation, required_blocks: u8) 
 
 const fn classify_stop_reason_termination(stop_reason: ObservedStopReason) -> TerminationVerdict {
     match stop_reason {
-        ObservedStopReason::TextOnlyUnspecified => TerminationVerdict::TextOnlyUnchecked,
+        ObservedStopReason::StopDelimiter | ObservedStopReason::TextOnlyUnspecified => TerminationVerdict::TextOnlyUnchecked,
         ObservedStopReason::NextRoleTurnLeak { .. } | ObservedStopReason::NextRoleTurnText => {
             TerminationVerdict::NextTurnRoleHallucination
         }

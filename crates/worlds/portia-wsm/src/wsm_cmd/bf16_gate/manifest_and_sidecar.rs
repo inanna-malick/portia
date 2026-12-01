@@ -24,7 +24,7 @@ use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::relay::protocol::{InspectBf16ForwardReply, InspectBf16ForwardRequest};
 use portia_core::CartridgeBank;
-use portia_runtime::{spawn_configured_worker, StdioQwenWorkerClient, WorkerTransport};
+use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
 use safetensors::tensor::{Dtype, SafeTensors};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

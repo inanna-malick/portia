@@ -704,7 +704,6 @@ class ColabCavalryShardingTests(unittest.TestCase):
             # Parse every generated remote Row A2 Python script via `ast.parse` across all 8 suites!
             import ast
             import shlex
-            import types
 
             for s_name in WSM_SUITES:
                 sample_job = next(
@@ -755,11 +754,18 @@ class ColabCavalryShardingTests(unittest.TestCase):
             syn_py_src = shlex.split(build_remote_row_a2_batch_script(syn_job).split("\n", 1)[1])[2]
 
             class _FakeTok:
+                unk_token_id = None
+                eos_token_id = 151645
+                added_tokens_decoder = {}
+
+                def __len__(self):
+                    return 151646
+
                 def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
                     return [len(s) % 100 + 1, 2]
 
             class _FakeLiveQwen:
-                def __init__(self, model_id: str, cartridge_path: str = "none") -> None:
+                def __init__(self, model_path: str, cartridge_json: str | None = None) -> None:
                     self.tokenizer = _FakeTok()
 
                 def generate_raw_tokens_batch(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -769,16 +775,14 @@ class ColabCavalryShardingTests(unittest.TestCase):
                             {
                                 "text": "Step 1\n#### 42\n\nExtra",
                                 "emitted_token_ids": [1, 2, 3, 4],
-                                "stop_reason": "im_end_151645",
+                                "stop_reason": {"kind": "stop_token", "token_id": 151645},
                                 "tensor_vm_any_active": True,
                             }
-                            for _ in req["prompt_token_ids_batch"]
+                            for _ in req["prompts_token_ids"]
                         ],
                     }
 
-            fake_engine_mod = types.ModuleType("qwen_worker.engine")
-            fake_engine_mod.LiveQwen35Engine = _FakeLiveQwen  # type: ignore[attr-defined]
-            with mock.patch.dict(sys.modules, {"qwen_worker.engine": fake_engine_mod}):
+            with mock.patch("qwen_worker.engine.LiveQwen35Engine", _FakeLiveQwen):
                 exec(compile(syn_py_src, "<remote_row_a2_batch>", "exec"), {"__name__": "__main__"})
 
             gen_file = Path(syn_job.remote_custody_root) / str(syn_job.row_a2_generations_rel_path)
@@ -800,7 +804,7 @@ class ColabCavalryShardingTests(unittest.TestCase):
 
             class _MockBatchEngine:
                 def generate_raw_tokens_batch(self, req: dict[str, Any]) -> dict[str, Any]:
-                    chunk = req["prompt_token_ids_batch"]
+                    chunk = req["prompts_token_ids"]
                     seen_batch_sizes.append(len(chunk))
                     self.last_vm_dir = req["tensor_vm_bundle_dir"]
                     return {
@@ -809,7 +813,8 @@ class ColabCavalryShardingTests(unittest.TestCase):
                             {
                                 "text": f"#### {pids[0]}",
                                 "emitted_token_ids": [10, 11, 12],
-                                "stop_reason": "length_cap_censored" if (pids[0] % 7 == 0) else "im_end_151645",
+                                "stop_reason": ({"kind": "length_cap_censored"} if pids[0] % 7 == 0
+                                                else {"kind": "stop_token", "token_id": 151645}),
                                 "tensor_vm_any_active": (pids[0] % 2 == 1),
                             }
                             for pids in chunk
@@ -890,10 +895,18 @@ class ColabCavalryShardingTests(unittest.TestCase):
             captured: dict[str, Any] = {}
 
             class _PhiTok:
-                unk_token_id, eos_token_id, vocab_size = 199999, 199999, 200064
+                unk_token_id, eos_token_id = 199999, 199999
+                added_tokens_decoder = {
+                    200021 + i: types.SimpleNamespace(special=True, content=f"<|{role}|>")
+                    for i, role in enumerate(("user", "assistant", "system", "tool"))
+                }
+
+                def __len__(self):
+                    return 200064
 
                 def apply_chat_template(
-                    self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = True
+                    self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = True,
+                    enable_thinking: bool = False,
                 ) -> str:
                     return "".join(f"<|{m['role']}|>{m['content']}<|end|>" for m in messages) + "<|assistant|>"
 
@@ -902,21 +915,26 @@ class ColabCavalryShardingTests(unittest.TestCase):
                     return [11, 22, 33]
 
             class _PhiEngine:
-                def __init__(self, model_id: str, cartridge_path: str = "none") -> None:
+                def __init__(self, model_path: str, cartridge_json: str | None = None) -> None:
                     self.tokenizer = _PhiTok()
+                    self.model = types.SimpleNamespace(generation_config=types.SimpleNamespace(eos_token_id=[200020, 199999]))
 
                 def generate_raw_tokens_batch(self, req: dict[str, Any]) -> dict[str, Any]:
                     captured["stop_token_ids"] = req["stop_token_ids"]
-                    reply = {"text": "Hello!", "emitted_token_ids": [44], "stop_reason": "stop_200020", "tensor_vm_any_active": False}
+                    reply = {"text": "Hello!", "emitted_token_ids": [44], "stop_reason": {"kind": "stop_token", "token_id": 200020}, "tensor_vm_any_active": False}
                     return {"status": "generated_raw_tokens_batch", "replies": [reply]}
 
-            fake_mod = types.ModuleType("qwen_worker.engine")
-            fake_mod.LiveQwen35Engine = _PhiEngine  # type: ignore[attr-defined]
-            with mock.patch.dict(sys.modules, {"qwen_worker.engine": fake_mod}):
+            with mock.patch("qwen_worker.engine.LiveQwen35Engine", _PhiEngine):
                 exec(compile(py_src, "<remote_phi_chat>", "exec"), {"__name__": "__main__"})
 
             self.assertEqual(captured["rendered"], "<|user|>Say hello.<|end|><|assistant|>")
-            self.assertEqual(captured["stop_token_ids"], [200020, 200021])
+            self.assertEqual(captured["stop_token_ids"], [200020, 200021, 200022, 200023, 200024])
+
+            # A Falcon-style template can render role delimiters composed of multiple token IDs.
+            with mock.patch.object(_PhiTok, "added_tokens_decoder", {}), mock.patch(
+                "qwen_worker.engine.LiveQwen35Engine", _PhiEngine
+            ), self.assertRaisesRegex(ValueError, "split role delimiter"):
+                exec(compile(py_src, "<remote_split_chat>", "exec"), {"__name__": "__main__"})
 
 
 if __name__ == "__main__":

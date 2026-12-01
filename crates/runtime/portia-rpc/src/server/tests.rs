@@ -37,7 +37,7 @@ for line in sys.stdin:
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", mock_worker.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -153,7 +153,7 @@ for line in sys.stdin:
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "acme/custom-4b".to_owned(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!(
             "python3 -u {} {}",
             mock_worker.display(),
@@ -279,7 +279,7 @@ fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", mock_worker.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -407,7 +407,7 @@ for line in sys.stdin:
 
     let server = Arc::new(SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -492,7 +492,7 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "2b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some("true".to_string()),
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -610,7 +610,7 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
     // 3. `WorkerPoolKey` canonicalizes `"2b-base"` and `"Qwen/Qwen3.5-2B-Base"` to the identical pool key:
     let defaults = RpcServerCliArgs {
         default_model: "2b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: None,
         model_family: Some("2b-base".to_string()),
         allow_cartridge_model_mismatch: false,
@@ -709,7 +709,7 @@ for line in sys.stdin:
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "2b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", mock_py.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -757,7 +757,7 @@ for line in sys.stdin:
 
     let defaults = RpcServerCliArgs {
         default_model: "2b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: None,
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -859,7 +859,7 @@ fn qwen3_dense_scale_profiles_and_worker_pool_digest_invalidation() {
     std::fs::write(&cart_path, r#"{"model_id":"Qwen/Qwen3-0.6B-Base","base_intermediate_size":3072,"widened_slots":1,"banks":{}}"#).unwrap();
     let defaults = RpcServerCliArgs {
         default_model: "Qwen/Qwen3-0.6B-Base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: None,
         model_family: None,
         allow_cartridge_model_mismatch: false,

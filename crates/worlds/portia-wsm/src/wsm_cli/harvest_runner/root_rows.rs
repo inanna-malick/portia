@@ -7,8 +7,7 @@ impl HarvestCapture<'_> {
         roots: usize,
     ) -> Result<HarvestRows> {
         let Self {
-            model,
-            family,
+            ref prompt_style,
             inspect_layer,
             seed,
             lanes,
@@ -128,11 +127,10 @@ impl HarvestCapture<'_> {
                 }
             };
             let formatted =
-                format_qwen3_wsm_prompt_with_family(model, family, &user_prompt_text, "");
+                prompt_style.render_prompt(&user_prompt_text, "")?;
 
             let prompt_token_ids = if let Some(ids) = local_bpe
-                .and_then(|enc| enc.encode_plain(&formatted).ok())
-                .map(portia_core::exo::PlainBpeTokens::into_vec)
+                .and_then(|enc| enc.encode_checkpoint_wire(&formatted).ok())
                 .filter(|v| !v.is_empty())
             {
                 ids
@@ -249,11 +247,11 @@ impl HarvestCapture<'_> {
             for lane in &reply.qwen_siblings {
                 let cot_body = lane.text.split("####").next().unwrap_or(&lane.text);
                 lane_has_eq.push(cot_body.contains('='));
-                let obs = stop_tokens.observe(
+                let obs = ModelObservation::from_generation(
+                    stop_tokens,
                     lane.text.clone(),
                     lane.emitted_token_ids.clone(),
                     lane.stop_reason,
-                    lane.raw_stop_token_id,
                     GenerationTokenBudget(max_new_tokens),
                 );
                 let v =

@@ -5,23 +5,21 @@ use super::bbh::{
     load_bbh_cot_prefix, load_wsm_bbh27_task_gold_and_inputs, load_wsm_compose_task_gold_and_inputs,
 };
 use super::gsm::load_wsm_gsm_task_gold_and_inputs;
-use super::ifeval::{
-    format_qwen3_chatml_ifeval_doc_for_checkpoint, format_single_turn_chat_for_checkpoint,
-    resolve_checkpoint_chat_template_style, visit_ifeval_dataset,
-};
+use super::ifeval::{format_ifeval_doc, visit_ifeval_dataset};
+use crate::wsm_cli::prompt::CheckpointChatTemplateStyle;
 use super::topic_fence::{
     extract_first_abcd_letter_40, load_optional_jsonl_meta, stage_topic_fence_runner_links,
 };
 use super::write_sealed_file_mode_0600;
 use crate::wsm_cmd::custody_preflight::{CustodyPreflightReceipt, WsmSuiteKind};
 use anyhow::{bail, ensure, Context, Result};
-use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder};
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::relay::protocol::sibling_deflation::{
     BranchlessBankMuxWireSpec, GenerateRawTokensBatchRequest, GenerateRawTokensReply,
     GenerateRawTokensRequest,
 };
-use portia_core::relay::QwenStopReason;
+use portia_core::relay::GenerationStopReason;
 use portia_core::{
     CartridgeBank, NormalizedWireChunk, PenOwner,
 };
@@ -71,7 +69,7 @@ struct RowA2PreparedPrompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RowA2RawGeneration {
     text: String,
-    stop_reason: QwenStopReason,
+    stop_reason: GenerationStopReason,
     emitted_tokens: usize,
     fired: bool,
 }

@@ -75,7 +75,7 @@ for line in sys.stdin:
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,
@@ -277,7 +277,7 @@ for line in sys.stdin:
 
     let server = SessionFleetServer::new(RpcServerCliArgs {
         default_model: "0.8b-base".to_string(),
-        default_cartridge: None,
+        default_cartridge: Default::default(),
         worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
         model_family: None,
         allow_cartridge_model_mismatch: false,

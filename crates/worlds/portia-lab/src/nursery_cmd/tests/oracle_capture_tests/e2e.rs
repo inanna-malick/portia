@@ -7,15 +7,14 @@ use crate::nursery_cmd::tests::*;
 use portia_compiler::cartridge_compile::{
     compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
 };
-use portia_runtime::{resolve_default_worker_argv, validate_explicit_cartridge_path};
-use std::path::Path;
+use portia_runtime::{resolve_default_worker_argv, validate_cartridge_request};
 
 #[test]
 fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersized_compile() {
-    validate_explicit_cartridge_path(Path::new("none"))
-        .expect("`none` sentinel must pass validate_explicit_cartridge_path");
+    validate_cartridge_request(&portia_core::CartridgeRequestSpec::UnpatchedBase)
+        .expect("unpatched requests need no cartridge file");
     let (_py, argv_none) =
-        resolve_default_worker_argv("Qwen/Qwen3.5-0.8B-Base", Some(Path::new("none"))).unwrap();
+        resolve_default_worker_argv("Qwen/Qwen3.5-0.8B-Base", &portia_core::CartridgeRequestSpec::UnpatchedBase).unwrap();
     let cj_pos = argv_none
         .iter()
         .position(|a| a == "--cartridge-json")

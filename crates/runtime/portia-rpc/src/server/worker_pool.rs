@@ -102,14 +102,10 @@ impl WorkerPoolKey {
             .model_family
             .as_deref()
             .map(canonicalize_optional_family);
-        let cartridge_key = match &resolved.inspected {
-            portia_arch::model_identity::InspectedCartridge::UnpatchedBase { .. } => {
-                "none".to_owned()
-            }
-            portia_arch::model_identity::InspectedCartridge::Layer { .. }
-            | portia_arch::model_identity::InspectedCartridge::Site { .. } => {
-                let path = std::fs::canonicalize(&resolved.resolved_path)
-                    .unwrap_or_else(|_| resolved.resolved_path.clone());
+        let cartridge_key = match &resolved.resolved_path {
+            None => "none".to_owned(),
+            Some(path) => {
+                let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 format!("manifest:{}", path.display())
             }
         };
@@ -421,7 +417,7 @@ mod tests {
         let pool = SharedWorkerPool::new();
         let defaults = RpcServerCliArgs {
             default_model: "Qwen/Qwen3-0.6B-Base".into(),
-            default_cartridge: None,
+            default_cartridge: Default::default(),
             worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
             model_family: None,
             allow_cartridge_model_mismatch: false,

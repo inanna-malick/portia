@@ -11,7 +11,7 @@ from worker_common.banks import (
     LayerHookPoint,
     _clone_past_key_values,
     _normalize_kv_slot_id,
-    classify_qwen_stop_token,
+    token_or_length_stop,
     normalize_bank_key,
     resolve_fallback_bank_key,
 )
@@ -34,15 +34,12 @@ from worker_common.sampling import sample_next_token
 from worker_common.tensor_vm import TorchTensorVm
 
 from .common import (
-    DEFAULT_QWEN3_STOP_IDS,
-    DEFAULT_QWEN35_STOP_IDS,
     MAX_QWEN_DEFLATED_SIBLINGS,
     MAX_QWEN_STEM_TOKENS,
     _can_stack_pure_gqa_dynamic_caches,
     _canonicalize_hook_point,
     _count_recursive_hooks,
     _extract_batch_row_layer_map,
-    _is_qwen35_full_vocab_model,
     _parse_intervention_site,
     _register_multi_layer_capture_hooks,
     _register_site_hook,
@@ -75,8 +72,6 @@ from .mux_and_vm import (
 from .raw_tokens import generate_raw_tokens_qwen
 
 __all__ = [
-    "DEFAULT_QWEN3_STOP_IDS",
-    "DEFAULT_QWEN35_STOP_IDS",
     "DiscoveryArm",
     "F",
     "LaneTrajectoryCapture",
@@ -95,7 +90,6 @@ __all__ = [
     "_eval_tensor_vm_state_mask",
     "_extract_batch_row_layer_map",
     "_flatten_2d_or_1d_ints",
-    "_is_qwen35_full_vocab_model",
     "_mux_effective_bank_label",
     "_normalize_kv_slot_id",
     "_parse_intervention_site",
@@ -113,7 +107,7 @@ __all__ = [
     "_strict_nonbool_int",
     "build_retained_keep_mask",
     "cgs2_append_column",
-    "classify_qwen_stop_token",
+    "token_or_length_stop",
     "compute_pairwise_divergence_record",
     "derive_lane_seed",
     "generate_deflated_siblings_qwen",
