@@ -156,7 +156,7 @@ fn write_harvest_qwen3_metadata(dir: &Path, include_config: bool) {
 
     if include_config {
         let cfg = serde_json::json!({
-            "_name_or_path": "Qwen/Qwen3-0.6B-Base",
+            "_name_or_path": "fixture/tiny-qwen3-base",
             "architectures": ["Qwen3ForCausalLM"],
             "attention_bias": false,
             "attention_dropout": 0.0,
@@ -351,7 +351,6 @@ fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool
 
 fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) -> serde_json::Value {
     let ckpt_enc = HfPlainBpeEncoder::from_model_or_cache(&ckpt_dir.to_string_lossy()).ok();
-    let hub_enc = HfPlainBpeEncoder::from_model_or_cache("Qwen/Qwen3-0.6B-Base").ok();
     let mut target_texts = Vec::new();
     let mut lookalike_texts = Vec::new();
     let mut target_tok_sigs = Vec::new();
@@ -405,7 +404,7 @@ fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) ->
         let tgt_fmt = tgt_r.user_prompt.clone();
         let look_fmt = look_r.user_prompt.clone();
 
-        for enc in [&ckpt_enc, &hub_enc].into_iter().flatten() {
+        if let Some(enc) = &ckpt_enc {
             if let Ok(v) = enc.encode_checkpoint_wire(&tgt_fmt) {
                 target_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
             }
@@ -511,8 +510,8 @@ for line in sys.stdin:
     op = req.get("op")
     if op == "runtime_metadata":
         prov = {
-            "requested_model": "Qwen/Qwen3-0.6B-Base",
-            "resolved_model_family": "Qwen/Qwen3-0.6B-Base",
+            "requested_model": "fixture/tiny-qwen3-base",
+            "resolved_model_family": "fixture/tiny-qwen3-base",
             "cartridge_mounted": False,
             "actual_model_loaded": True,
             "checkpoint_revision": "rev-2f4-snap",
@@ -529,8 +528,9 @@ for line in sys.stdin:
                 if tok_p.is_file():
                     tok_digest.update(name.encode() + bytes([0]) + tok_p.read_bytes() + bytes([0]))
             tok_sha = tok_digest.hexdigest()
+            geometry = json.loads(cfg_p.read_text()) if cfg_p.is_file() else {}
             prov["measured_hello"] = {
-                "canonical_model_family": "Qwen/Qwen3-0.6B-Base",
+                "canonical_model_family": "fixture/tiny-qwen3-base",
                 "config_sha256": cfg_sha,
                 "tokenizer_sha256": tok_sha,
                 "compute_dtype": HELLO_DTYPE,
@@ -538,13 +538,13 @@ for line in sys.stdin:
                 "rms_norm_eps": 1e-6,
                 "query_layout": "plain",
                 "tie_word_embeddings": True,
-                "hidden_size": 1024,
-                "intermediate_size": 3072,
-                "num_hidden_layers": 28,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 8,
-                "head_dim": 128,
-                "vocab_size": 151936,
+                "hidden_size": geometry.get("hidden_size", 1024),
+                "intermediate_size": geometry.get("intermediate_size", 3072),
+                "num_hidden_layers": geometry.get("num_hidden_layers", 28),
+                "num_attention_heads": geometry.get("num_attention_heads", 16),
+                "num_key_value_heads": geometry.get("num_key_value_heads", 8),
+                "head_dim": geometry.get("head_dim", 128),
+                "vocab_size": geometry.get("vocab_size", 151936),
             }
         resp = {
             "status": "runtime_metadata",

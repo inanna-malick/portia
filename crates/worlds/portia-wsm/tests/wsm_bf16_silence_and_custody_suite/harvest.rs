@@ -141,6 +141,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|r| r.world_id.starts_with(slug)));
     }
+    assert!(parsed_spec.options.fit_evidence.physical_histories.rows["stochastic_rescue"].iter().all(Option::is_none));
     let pair_index = &parsed_spec.options.fit_evidence.paired_midpoints["stochastic_rescue"];
     let pos_means = &sc_mats["stochastic_rescue.post_positive_means"];
     let neg_means = &sc_mats["stochastic_rescue.post_negative_means"];
@@ -241,6 +242,13 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let bg_rows = exact_input.options.fit_evidence.stages["stochastic_rescue"].iter()
         .filter(|r| r.role == portia_compiler::cartridge_compile::gpu_fit::EvidenceRole::Background).count();
     assert_eq!(bg_rows, gates.len());
+    let histories = &exact_input.options.fit_evidence.physical_histories;
+    let neutral: Vec<_> = histories.rows["stochastic_rescue"].iter().flatten().map(|i| &histories.tapes[*i]).collect();
+    assert_eq!(neutral.len(), gates.len());
+    assert!(neutral.iter().all(|t| t.spans.len() == 1 && t.spans[0].bank == portia_core::CartridgeBank::Base && !t.spans[0].token_ids.is_empty()));
+    for group in neutral.chunk_by(|a,b| a.world_id == b.world_id) {
+        assert!(group.windows(2).all(|w| w[1].spans[0].token_ids.starts_with(&w[0].spans[0].token_ids) && w[1].spans[0].token_ids.len()==w[0].spans[0].token_ids.len()+1));
+    }
 
     // A valid root-level matrix cannot authorize a missing leaf, nor can another
     // leaf's sibling samples be silently borrowed when its identity is wrong.
@@ -324,6 +332,10 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         spec_k0.options.slot_obligations[0].target_readout_vector, fallback_e0,
         "k_div==0 harvest must derive readout from counterfactual twin prompt_end contrast, never e_0 fallback"
     );
+    let histories = &spec_k0.options.fit_evidence.physical_histories;
+    let paired = &histories.rows["target_lookalike"];
+    assert!(paired.chunks_exact(2).all(|p| p[0].is_some() && p[1].is_some()
+        && histories.tapes[p[0].unwrap()].spans != histories.tapes[p[1].unwrap()].spans));
     let realized = realize_native_category(&spec_k0_path, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap();
     assert!(realized.widened_slots > 0);
 
