@@ -22,6 +22,22 @@ impl StanceFiles {
     }
 }
 
+fn mounted_entry(c:&Circuit,phase:MountPolicy,scope:&mut Vec<String>,name:&str,found:&mut Vec<String>) {
+    match c {
+        Circuit::Wire(w) => {
+            if phase==MountPolicy::DynamicBank(CartridgeBank::ThinkingStance) && scope.last().is_some_and(|s|s=="thinking_entry")
+                && w.leaf_name()==Some(name) && matches!(w.organ(),crate::ir::Organ::ResidualRotation{..}) {
+                found.push(format!("{}/{name}",scope.join("/")));
+            }
+        }
+        Circuit::Scoped{segment,inner} => {scope.push(segment.clone());mounted_entry(inner,phase,scope,name,found);scope.pop();}
+        Circuit::Mounted{span,inner}=>mounted_entry(inner,span.mount,scope,name,found),
+        Circuit::Parallel(a,b)|Circuit::Seq(a,b)|Circuit::Inhibit{high:a,low:b}=>{
+            mounted_entry(a,phase,scope,name,found);mounted_entry(b,phase,scope,name,found);
+        }
+    }
+}
+
 /// Registration keys are CognitiveHabit names. File paths are relative to the registration.
 pub fn attach(
     registration_path:&Path, circuit:&Circuit, revision:&str, evidence:&mut FitEvidence,
@@ -35,9 +51,11 @@ pub fn attach(
     let mut by_history:BTreeMap<_,_>=histories.tapes.iter().cloned().enumerate().map(|(i,h)|(h,i)).collect();
     for (habit,mut files) in map {
         let (_,name)=CognitiveHabit::PRECOMMITMENT.iter().find(|(h,_)|*h==habit).context("undeclared early-thinking habit")?;
-        let mut candidates=schedule.candidates.iter().filter(|c|c.rule.rsplit('/').next()==Some(*name));
-        let leaf=candidates.next().context("precommitment habit absent from authored circuit")?;
-        ensure!(candidates.next().is_none() && leaf.sites.len()==1,"ambiguous precommitment receiver or physical layer");
+        let mut matches=Vec::new();
+        mounted_entry(circuit,MountPolicy::PermanentStatic,&mut Vec::new(),name,&mut matches);
+        let [scoped]=matches.as_slice() else {anyhow::bail!("precommitment requires one declared thinking_entry receiver under ThinkingStance for {habit:?}")};
+        let leaf=schedule.candidates.iter().find(|c|c.rule==*scoped).context("precommitment receiver absent from capture schedule")?;
+        ensure!(leaf.sites.len()==1,"ambiguous precommitment receiver layer");
         let key=&leaf.rule;
         let layer=leaf.sites[0].layer.get();
         ensure!(!evidence.stages.contains_key(key) && !histories.rows.contains_key(key) && !histories.precommitment.contains_key(key)
