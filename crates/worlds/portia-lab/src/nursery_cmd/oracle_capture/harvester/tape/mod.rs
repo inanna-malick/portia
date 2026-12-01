@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
+mod mode_label;
 mod observation;
 pub(in crate::nursery_cmd) mod sql;
 pub(in crate::nursery_cmd) use observation::ToolReceipt;
@@ -33,6 +34,8 @@ pub(in crate::nursery_cmd) struct DecisionTape {
     entry_prompt_turn: usize,
     turn: [usize; 4],
     router: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode_label_grammar: Option<mode_label::ModeLabelGrammar>,
     payload: SpanRange,
     result_fork: Option<Cursor>,
     sql: Option<sql::BoundSqlTape>,
@@ -93,6 +96,18 @@ impl Default for OperationalTape {
 
 pub(in crate::nursery_cmd) type HistoryObservations = BTreeMap<usize, ToolReceipt>;
 
+fn span_digest(span: &EpisodeWireSpan) -> Result<[u8; 32]> {
+    let mut canonical = serde_json::to_value(span)?;
+    canonical.sort_all_objects();
+    Ok(Sha256::digest(serde_json::to_vec(&canonical)?).into())
+}
+
+fn history_digest(trajectory: &str, reference_step: usize, prefix: [u8; 32]) -> String {
+    format!("{:x}", Sha256::new().chain_update(b"portia-operational-history-v1\0")
+        .chain_update(trajectory.as_bytes()).chain_update((reference_step as u64).to_le_bytes())
+        .chain_update(prefix).finalize())
+}
+
 impl OperationalTape {
     fn intern_span(&mut self, span: &EpisodeWireSpan) -> Result<usize> {
         let mut span = span.clone();
@@ -102,10 +117,7 @@ impl OperationalTape {
         if let Some(index) = self.span_ids.get(&key) {
             return Ok(*index);
         }
-        let mut canonical = serde_json::to_value(&span)?;
-        canonical.sort_all_objects();
-        self.span_digests
-            .push(Sha256::digest(serde_json::to_vec(&canonical)?).into());
+        self.span_digests.push(span_digest(&span)?);
         let index = self.spans.len();
         self.spans.push(span);
         self.span_ids.insert(key, index);
@@ -116,12 +128,11 @@ impl OperationalTape {
         &mut self,
         capture: &CalibrationTurnCapture,
         result_fork_offset: Option<usize>,
-        observations: &HistoryObservations,
-        bindings: Option<&sql::BoundSource>,
-        warranted: bool,
-        trajectory: &super::evidence::CaptureTrajectory,
-        reference_step: usize,
+        source: super::evidence::TeacherDecision<'_>,
+        tokenizer: &TokenizerHarness,
     ) -> Result<DecisionTape> {
+        let super::evidence::TeacherDecision { observations, bindings, warranted, trajectory,
+            reference_step, legal_modes, .. } = source;
         let mut history = None;
         let mut entry_prompt = Sha256::new();
         let mut actor_turns = 0;
@@ -190,15 +201,7 @@ impl OperationalTape {
             "worker history has {actor_turns} previous turns at entry {} step {reference_step}",
             trajectory.entry_prompt_turn
         );
-        let history_sha256 = format!(
-            "{:x}",
-            Sha256::new()
-                .chain_update(b"portia-operational-history-v1\0")
-                .chain_update(trajectory.trajectory_id.as_bytes())
-                .chain_update((reference_step as u64).to_le_bytes())
-                .chain_update(self.prefixes[history].digest)
-                .finalize()
-        );
+        let history_sha256 = history_digest(&trajectory.trajectory_id, reference_step, self.prefixes[history].digest);
         let mut turn = [0; 4];
         for (dst, span) in turn.iter_mut().zip(&capture.spans) {
             *dst = self.intern_span(span)?;
@@ -218,7 +221,13 @@ impl OperationalTape {
             .text
             .get(capture.payload_bytes.clone())
             .context("invalid recorded payload byte range")?;
+        let mode_label_grammar = mode_label::ModeLabelGrammar::measure(
+            legal_modes, capture.oracle_mode, &history_sha256,
+            capture.history_spans.iter().chain(&capture.spans[..router]),
+            &capture.spans[router], token, tokenizer,
+        )?;
         Ok(DecisionTape {
+            mode_label_grammar: Some(mode_label_grammar),
             history,
             history_sha256,
             entry_prompt_turn: trajectory.entry_prompt_turn,
@@ -315,6 +324,7 @@ impl OperationalTape {
         let trie = tokenizer.tok_env().tok_trie();
         let mut offsets = Vec::with_capacity(self.spans.len());
         let mut widths = vec![None; trie.vocab_size()];
+        self.span_digests.clear();
         for (index, span) in self.spans.iter().enumerate() {
             ensure!(
                 !span.token_ids.is_empty()
@@ -335,8 +345,17 @@ impl OperationalTape {
                 "worker BPE does not decode to operational span {index}"
             );
             offsets.push(ends);
+            self.span_digests.push(span_digest(span)?);
         }
-        for prefix in &mut self.prefixes {
+        for i in 0..self.prefixes.len() {
+            let (earlier, current) = self.prefixes.split_at_mut(i);
+            let prefix = &mut current[0];
+            let parent = match prefix.parent {
+                Some(index) => earlier.get(index).context("invalid captured history ancestry")?.digest,
+                None => [0; 32],
+            };
+            let span = self.span_digests.get(prefix.span).context("missing captured history span")?;
+            prefix.digest = Sha256::new().chain_update(parent).chain_update(span).finalize().into();
             if let Some(obs) = &mut prefix.observation {
                 obs.outcome.verify_wire(&self.spans[prefix.span].text)?;
                 obs.locate(&offsets[prefix.span])?;
@@ -370,6 +389,26 @@ impl OperationalTape {
                             "model emission is not the exact sampled data following the worker prefill");
                     }
                 }
+                let head = self.prefixes.get(t.history).context("unknown captured history head")?;
+                ensure!(history_digest(&d.trajectory_id, d.reference_step, head.digest) == t.history_sha256,
+                    "ModeLabel decision belongs to a different tape history");
+                let mut history = Vec::new();
+                let mut next = Some(t.history);
+                while let Some(i) = next {
+                    let prefix = self.prefixes.get(i).context("unknown captured history prefix")?;
+                    ensure!(prefix.parent.is_none_or(|p| p < i), "invalid captured history ancestry");
+                    history.push(self.spans.get(prefix.span).context("missing captured history span")?);
+                    next = prefix.parent;
+                }
+                let router = t.turn.iter().position(|&i| i == t.router.span).context("router does not belong to the recorded turn")?;
+                ensure!(router == usize::from(d.post_think.is_some()), "router disagrees with captured framing");
+                for &i in &t.turn[..router] {
+                    ensure!(i < self.spans.len(), "missing turn span before router");
+                }
+                let prefix = history.into_iter().rev().chain(t.turn[..router].iter().map(|&i| &self.spans[i]));
+                t.mode_label_grammar.as_ref().context("decision lacks its pre-action ModeLabel grammar")?
+                    .verify(d.expected_mode, &t.history_sha256, prefix,
+                        self.spans.get(t.router.span).context("missing router span")?, t.router.token, tokenizer)?;
                 t.check_capture_rows(
                     &self.spans,
                     &row_tokens[d.router_row..d.router_row + d.capture_row_count],

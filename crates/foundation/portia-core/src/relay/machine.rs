@@ -171,6 +171,24 @@ impl RelayMachine<QwenChatMlProtocol> {
         &self.state.payload_buf
     }
 
+    /// The literal set mounted at the ModeLabel cursor, including newline-straddling spellings.
+    pub fn mode_label_grammar<G: PayloadGrammarAutomaton + ?Sized>(grammar: &G) -> GrammarCartridgeSpec {
+        let mut literals = grammar
+            .legal_modes()
+            .into_iter()
+            .flat_map(|m| {
+                let label = format!(" {}]", m.as_str());
+                let straddled = format!("{label}\n");
+                [label, straddled]
+            });
+        match literals.next() {
+            None => GrammarCartridgeSpec::Unconstrained,
+            Some(first) => GrammarCartridgeSpec::LiteralSet(
+                NonEmptyLiterals::from_nonempty(first, literals),
+            ),
+        }
+    }
+
     /// Return the active [`SpanCartridge`] (`(weight_bank, grammar_spec)`) at the current phase.
     pub fn active_span_cartridge<G: PayloadGrammarAutomaton + ?Sized>(
         &self,
@@ -178,22 +196,7 @@ impl RelayMachine<QwenChatMlProtocol> {
     ) -> SpanCartridge {
         let weight_bank = self.active_cartridge_bank();
         let grammar_spec = match self.state.phase {
-            RelayPhase::ModeLabel => {
-                let mut literals = grammar
-                    .legal_modes()
-                    .into_iter()
-                    .flat_map(|m| {
-                        let label = format!(" {}]", m.as_str());
-                        let straddled = format!("{label}\n");
-                        [label, straddled]
-                    });
-                match literals.next() {
-                    None => GrammarCartridgeSpec::Unconstrained,
-                    Some(first) => GrammarCartridgeSpec::LiteralSet(
-                        NonEmptyLiterals::from_nonempty(first, literals),
-                    ),
-                }
-            }
+            RelayPhase::ModeLabel => Self::mode_label_grammar(grammar),
             RelayPhase::PlanBody => {
                 GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string())
             }

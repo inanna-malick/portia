@@ -51,3 +51,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-core && CARGO_BUILD_JOB
 `tests/workspace_tier_dag_and_hygiene_suite.rs` checks normal dependencies against the five tiers and three runtime roles. `portia-runtime`, `portia-rpc`, and `portia-tui` cannot dev-depend on `portia-compiler`. Separate `cargo tree --edges no-dev` resolutions check normal and build dependencies for solver-free libraries, shells and Tensor VM, WSM and extra-worlds isolation, and a worlds-free production CLI. The same suite caps Rust/Python source directories at eight files per language, skipping hidden directories, `target`, and `__pycache__`.
 
 Bank keys everywhere use the exact spelling from `CartridgeBank::wire_key`. Manifest mount policies serialize as `"PermanentStatic"` or an object containing one `DynamicBank` key with a canonical bank string. Role fields use bare snake-case `ExoRoleStance` labels.
+
+`RelayMachine::mode_label_grammar` supplies the exact literal set for both the live routing cursor and archived pre-action SQL grammar evidence.

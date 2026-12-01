@@ -1,0 +1,281 @@
+//! The public routing grammar and the exact consumed prefix at its first decode cursor.
+use anyhow::{ensure, Context, Result};
+use lark_bpe_proptest::TokenizerHarness;
+use portia_core::{relay::RelayMachine, GrammarCartridgeSpec, LegalModeSet, Mode, WireModeLabel};
+use portia_runtime::EpisodeWireSpan;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LabelLiteral {
+    text: String,
+    token_ids: Vec<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ModeLabelGrammar {
+    allowed_modes: Vec<WireModeLabel>,
+    literals: Vec<LabelLiteral>,
+    history_sha256: String,
+    prefix_utf8_sha256: String,
+    prefix_tokens_sha256: String,
+    grammar_sha256: String,
+}
+
+impl ModeLabelGrammar {
+    pub(super) fn measure<'a>(
+        legal: &LegalModeSet,
+        expected_mode: Mode,
+        history_sha256: &str,
+        prior: impl IntoIterator<Item = &'a EpisodeWireSpan>,
+        router: &EpisodeWireSpan,
+        cursor: usize,
+        tokenizer: &TokenizerHarness,
+    ) -> Result<Self> {
+        ensure!(
+            legal.as_slice().contains(&expected_mode),
+            "forced mode is outside the pre-action driver grammar"
+        );
+        let GrammarCartridgeSpec::LiteralSet(labels) = RelayMachine::mode_label_grammar(legal)
+        else {
+            anyhow::bail!("ModeLabel cursor requires a literal grammar");
+        };
+        let trie = tokenizer.tok_env().tok_trie();
+        let literals = labels
+            .into_inner()
+            .into_iter()
+            .map(|text| {
+                let token_ids = tokenizer.tokenize_str(&text);
+                ensure!(!token_ids.is_empty() && trie.decode(&token_ids) == text.as_bytes(),
+                "ModeLabel literal does not round-trip through the effective tokenizer: {text:?}");
+                Ok(LabelLiteral { text, token_ids })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let allowed_modes: Vec<_> = legal
+            .as_slice()
+            .iter()
+            .copied()
+            .map(WireModeLabel)
+            .collect();
+
+        let mut utf8 = Sha256::new();
+        let mut ids = Sha256::new();
+        for span in prior {
+            utf8.update(span.text.as_bytes());
+            for id in &span.token_ids {
+                ids.update(id.to_le_bytes());
+            }
+        }
+        let leading_ids = router
+            .token_ids
+            .get(..=cursor)
+            .context("router cursor outside measured token IDs")?;
+        ensure!(
+            router
+                .token_ids
+                .iter()
+                .all(|&id| (id as usize) < trie.vocab_size()),
+            "unknown router token"
+        );
+        let leading_bytes = trie.decode(leading_ids);
+        let suffix = router
+            .text
+            .as_bytes()
+            .strip_prefix(&*leading_bytes)
+            .context("public router bytes disagree with its measured token prefix")?;
+        ensure!(
+            leading_bytes.ends_with(b"[MODE:"),
+            "public routing prefix does not end at [MODE:"
+        );
+        ensure!(
+            trie.decode(&router.token_ids[leading_ids.len()..]) == suffix,
+            "router continuation differs from acknowledged tokens"
+        );
+        ensure!(
+            literals
+                .iter()
+                .any(|literal| literal.text.as_bytes() == suffix)
+                && suffix.strip_suffix(b"\n").unwrap_or(suffix)
+                    == format!(" {}]", expected_mode.as_str()).as_bytes(),
+            "acknowledged label is outside the captured grammar for the forced mode"
+        );
+        utf8.update(leading_bytes);
+        for id in leading_ids {
+            ids.update(id.to_le_bytes());
+        }
+        let prefix_utf8_sha256 = format!("{:x}", utf8.finalize());
+        let prefix_tokens_sha256 = format!("{:x}", ids.finalize());
+        let spellings: Vec<_> = literals.iter().map(|l| (&l.text, &l.token_ids)).collect();
+        let receipt = serde_json::to_vec(&(
+            "portia-mode-label-grammar-v1",
+            history_sha256,
+            &prefix_utf8_sha256,
+            &prefix_tokens_sha256,
+            &allowed_modes,
+            spellings,
+        ))?;
+        Ok(Self {
+            allowed_modes,
+            literals,
+            history_sha256: history_sha256.to_owned(),
+            prefix_utf8_sha256,
+            prefix_tokens_sha256,
+            grammar_sha256: format!("{:x}", Sha256::digest(receipt)),
+        })
+    }
+
+    pub(super) fn verify<'a>(
+        &self,
+        expected_mode: Mode,
+        history_sha256: &str,
+        prior: impl IntoIterator<Item = &'a EpisodeWireSpan>,
+        router: &EpisodeWireSpan,
+        cursor: usize,
+        tokenizer: &TokenizerHarness,
+    ) -> Result<()> {
+        ensure!(
+            !self.allowed_modes.is_empty(),
+            "captured ModeLabel grammar is empty"
+        );
+        let legal = LegalModeSet::new(self.allowed_modes.iter().map(|mode| mode.mode()));
+        ensure!(*self == Self::measure(&legal, expected_mode, history_sha256, prior, router, cursor, tokenizer)?,
+            "ModeLabel grammar witness differs from its tape, public prefix, or effective token IDs");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::relay::{BankResolutionPolicy, QwenTurnWireStyle};
+    use portia_core::SessionWritePolicy;
+    use portia_sql::session::LiveSqlSessionDriver;
+
+    #[test]
+    fn two_scripted_branches_bind_the_pre_action_mask_to_their_physical_prefix() -> Result<()> {
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE receipt(id INTEGER PRIMARY KEY);",
+            SessionWritePolicy::YoloWrites,
+        )?;
+        let cold = driver.legal_modes()?;
+        assert!(!cold.as_slice().contains(&Mode::Result));
+        let mut events = Vec::new();
+        for (mode, sql) in [
+            (Mode::Probe, "SHOW TABLES;"),
+            (Mode::Probe, "DESCRIBE receipt;"),
+            (Mode::Read, "SELECT id FROM receipt;"),
+        ] {
+            let observation = driver.execute_turn(mode, sql, |_| unreachable!());
+            assert!(observation.ok);
+            events.push(portia_runtime::SessionEvent {
+                mode,
+                route: mode.route_tag(),
+                payload: sql.into(),
+                plan: "Check.".into(),
+                action: portia_core::relay::TypedTurnAction::parse_for_mode(mode, sql)?,
+                observation,
+                ask_widget: None,
+            });
+        }
+        let observed = driver.legal_modes()?;
+        assert!(observed.as_slice().contains(&Mode::Result));
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(
+            &[b" RESULT]".to_vec(), b"[MODE:".to_vec()],
+            b"<eos>",
+        )?;
+        let mut prefix_digests = Vec::new();
+        for (legality, chosen, style, events) in [
+            (
+                &cold,
+                Mode::Probe,
+                QwenTurnWireStyle::PreThinkWithPlan,
+                &events[..0],
+            ),
+            (
+                &observed,
+                Mode::Result,
+                QwenTurnWireStyle::PostThinkDirect,
+                events.as_slice(),
+            ),
+        ] {
+            let mut history_spans = portia_runtime::emit_replay_spans_for_episode_with_style(
+                0,
+                "List the receipt IDs.",
+                portia_core::KvPrefillDisposition::ResetSessionKv,
+                events,
+                &BankResolutionPolicy::default(),
+                style,
+            )?;
+            let mut turn = portia_runtime::emit_replay_spans_for_turn_with_style(
+                events.len(),
+                chosen,
+                "Check.",
+                "",
+                &BankResolutionPolicy::default(),
+                style,
+            );
+            for span in history_spans.iter_mut().chain(&mut turn) {
+                span.token_ids = tokenizer.tokenize_str(&span.text);
+            }
+            let r = usize::from(style.is_post_think());
+            let router = &turn[r];
+            let cursor = router
+                .token_ids
+                .iter()
+                .position(|id| tokenizer.tok_env().tok_trie().token(*id) == b"[MODE:")
+                .unwrap();
+            let prior = || history_spans.iter().chain(&turn[..r]);
+            let history = format!("{:x}", Sha256::digest(b"test history"));
+            let witness = ModeLabelGrammar::measure(
+                legality,
+                chosen,
+                &history,
+                prior(),
+                router,
+                cursor,
+                &tokenizer,
+            )?;
+            let encoded = serde_json::to_value(&witness)?;
+            let restored: ModeLabelGrammar = serde_json::from_value(encoded.clone())?;
+            restored.verify(chosen, &history, prior(), router, cursor, &tokenizer)?;
+            let public_prefix: String = prior()
+                .map(|span| span.text.as_str())
+                .chain([router.text.split_once("[MODE:").unwrap().0, "[MODE:"])
+                .collect();
+            assert_eq!(
+                restored.prefix_utf8_sha256,
+                format!("{:x}", Sha256::digest(public_prefix.as_bytes()))
+            );
+            prefix_digests.push(restored.prefix_tokens_sha256.clone());
+            assert_eq!(
+                encoded["allowed_modes"],
+                serde_json::to_value(
+                    legality
+                        .as_slice()
+                        .iter()
+                        .copied()
+                        .map(Mode::as_str)
+                        .collect::<Vec<_>>()
+                )?
+            );
+            assert_eq!(restored.literals.len(), 2 * legality.as_slice().len());
+            for literal in &restored.literals {
+                assert_eq!(
+                    tokenizer.tok_env().tok_trie().decode(&literal.token_ids),
+                    literal.text.as_bytes()
+                );
+            }
+            assert!(restored
+                .verify(chosen, &history, [&turn[2]], router, cursor, &tokenizer)
+                .is_err());
+            let mut forged = encoded;
+            forged["literals"][0]["text"] = " FORGED]".into();
+            let forged: ModeLabelGrammar = serde_json::from_value(forged)?;
+            assert!(forged
+                .verify(chosen, &history, prior(), router, cursor, &tokenizer)
+                .is_err());
+        }
+        assert_ne!(prefix_digests[0], prefix_digests[1]);
+        Ok(())
+    }
+}
