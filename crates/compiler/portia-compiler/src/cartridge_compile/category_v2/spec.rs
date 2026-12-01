@@ -92,6 +92,22 @@ pub struct CategoryNativeMlpBlockSpec {
     pub max_allowed_ablation_delta_l2: f64,
 }
 
+/// Physical statement being made by the measured steering axis. The gate and its
+/// corrective writer may read different sites in the same token's forward pass.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidualContrastSite { PreMlpResidual, PostMlpResidual }
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionTarget { GateOn, GateOff }
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScopedReadout {
+    pub site: ResidualContrastSite,
+    pub towards: CorrectionTarget,
+}
+
 /// Where this obligation obtains its paired gate observations. Explicit selection
 /// prevents a multi-subcone fit from silently using unrelated global examples.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -99,7 +115,7 @@ pub struct CategoryNativeMlpBlockSpec {
 pub enum GateRowSource {
     #[default]
     Inherited,
-    ScopedSidecar { sibling_rows: BTreeMap<String, usize> },
+    ScopedSidecar { sibling_rows: BTreeMap<String, usize>, readout: ScopedReadout },
 }
 
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].

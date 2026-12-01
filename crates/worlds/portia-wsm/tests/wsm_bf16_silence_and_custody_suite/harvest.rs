@@ -178,8 +178,11 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     for (role, gate_rows) in [("positive", pos_acts), ("negative", neg_acts)] {
         let residuals = &sc_mats[&format!("stochastic_rescue.{role}_residuals")];
         assert_eq!(gate_rows.len(), residuals.len());
-        for (gate, residual) in gate_rows.iter().zip(residuals) {
-            assert_eq!(gate.iter().map(|v| v * 2.0).collect::<Vec<_>>(), *residual);
+        let output = &sc_mats[&format!("stochastic_rescue.{role}_post_mlp_residuals")];
+        assert_eq!(gate_rows.len(), output.len());
+        for ((gate, residual), post) in gate_rows.iter().zip(residuals).zip(output) {
+            assert_eq!(residual, &vec![1.0; SYNTH_D]);
+            assert_eq!(gate.iter().map(|v| v * 2.0).collect::<Vec<_>>(), *post);
         }
     }
     assert_eq!(pos_acts[0], pair.positive);
@@ -266,6 +269,17 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .post_means.as_mut().unwrap().positive[0] += 1.;
     let error = switched.validate_scoped_siblings(&spec_path).unwrap_err();
     assert!(format!("{error:#}").contains("captured post-divergence means"));
+
+    let mut reversed = parsed_spec.clone();
+    for coordinate in &mut reversed.options.slot_obligations[0].target_readout_vector { *coordinate *= -1.; }
+    let error = reversed.validate_scoped_siblings(&spec_path).unwrap_err();
+    assert!(format!("{error:#}").contains("signed readout differs"));
+    let mut wrong_site = parsed_spec.clone();
+    use portia_compiler::cartridge_compile::category_v2::{GateRowSource, ResidualContrastSite};
+    let GateRowSource::ScopedSidecar { readout, .. } = &mut wrong_site.options.slot_obligations[0].gate_rows else { unreachable!() };
+    readout.site = ResidualContrastSite::PreMlpResidual;
+    let error = wrong_site.validate_scoped_siblings(&spec_path).unwrap_err();
+    assert!(format!("{error:#}").contains("degenerate readout"));
 
     // `[witness 2]` Pure `k_div == 0` harvest (`all_kdiv0`, where every same-world pair has
     // `pre_a == pre_b` while `post_divergence_*_mean` has sentinel `dim 7 = ±99.5`):

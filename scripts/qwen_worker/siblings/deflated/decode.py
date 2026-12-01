@@ -172,7 +172,8 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
 
             cap_sink_a: dict[int, dict[str, torch.Tensor]] = {}
             cap_handles_a = _pkg._register_multi_layer_capture_hooks(
-                plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_a
+                plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_a,
+                capture_block_output=plan.capture_residual,
             )
             try:
                 h_handle = _pkg._register_site_hook(
@@ -319,7 +320,8 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                     return t
 
                 cap_handles_b = _pkg._register_multi_layer_capture_hooks(
-                    plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_b
+                    plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_b,
+                    capture_block_output=plan.capture_residual,
                 )
                 try:
                     bh = _pkg._register_site_hook(layer_mod, plan.hook_point, _batch_read_only)
@@ -387,7 +389,8 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                     return t
 
                 cap_handles_s = _pkg._register_multi_layer_capture_hooks(
-                    plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_s
+                    plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_s,
+                    capture_block_output=plan.capture_residual,
                 )
                 try:
                     sh = _pkg._register_site_hook(layer_mod, plan.hook_point, _single_read_only)
@@ -450,7 +453,8 @@ def _decode_siblings(engine: Any, plan: _SiblingPlan) -> _LaneObservations:
                 return t
 
             cap_handles_eos = _pkg._register_multi_layer_capture_hooks(
-                plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_eos
+                plan.layers, plan.capture_layers, plan.capture_residual, cap_sink_eos,
+                capture_block_output=plan.capture_residual,
             )
             try:
                 eh = _pkg._register_site_hook(layer_mod, plan.hook_point, _eos_read_only)

@@ -667,10 +667,12 @@ for line in sys.stdin:
             # `k_div == 1` would otherwise fabricate distinct `pos_rows`/`neg_rows` and exit 0!
             pe_lanes = [PRE_POS if li == 0 else PRE_NEG for li in range(max(1, k))] if MODE in ("kdiv1_missing_pre_divergence", "kdiv1_lexical_missing_pre") else [pe for _ in range(max(1, k))]
             f64_mats = {f"prompt_end.{lid}": pe_lanes}
-            f64_mats[f"prompt_end_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
+            f64_mats[f"prompt_end_residual.{lid}"] = [[1.0] * len(row) for row in f64_mats[f"prompt_end.{lid}"]]
+            f64_mats[f"prompt_end_post_mlp_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"prompt_end.{lid}"]]
             if pre_rows:
                 f64_mats[f"pre_divergence.{lid}"] = pre_rows
-                f64_mats[f"pre_divergence_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
+                f64_mats[f"pre_divergence_residual.{lid}"] = [[1.0] * len(row) for row in f64_mats[f"pre_divergence.{lid}"]]
+                f64_mats[f"pre_divergence_post_mlp_residual.{lid}"] = [[v * 2 for v in row] for row in f64_mats[f"pre_divergence.{lid}"]]
             sc_sha = write_safetensors(sc_out, f64_mats=f64_mats)
 
         resp = {

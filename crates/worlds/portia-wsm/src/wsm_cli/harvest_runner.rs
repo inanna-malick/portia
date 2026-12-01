@@ -4,7 +4,7 @@
 mod boundary;
 mod root_rows;
 pub(super) mod supervision;
-use supervision::{GateActivation, GateRows, HarvestPack, HarvestFitWitness, HarvestSupervisionMode};
+use supervision::{CorrectionObservation, GateActivation, GateRows, HarvestPack, HarvestFitWitness, HarvestSupervisionMode};
 mod twin_fallback;
 
 use super::prompt::CheckpointChatTemplateStyle;
@@ -163,7 +163,8 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         .checkpoint_revision
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| infer_snapshot_revision_from_dir(ckpt_dir));
+        .or_else(|| infer_snapshot_revision_from_dir(ckpt_dir))
+        .unwrap_or_else(|| format!("sha256:{}", installed.sha256));
     let (stop_tokens, local_bpe) = super::worker_tokenizer(
         &mut worker,
         model,
@@ -200,9 +201,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         Some(StanceCollector::new(
             StanceProbeConfig::read(path)?,
             StanceDomain::Math,
-            checkpoint_revision
-                .clone()
-                .context("missing measured checkpoint revision")?,
+            checkpoint_revision.clone(),
             inspect_layer,
         )?)
     } else {
@@ -303,6 +302,10 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
                 .extend(background.prefix_ids.iter().enumerate().map(|(row,id)| EvidenceRow {
                     world_id:id.clone(), pack:"neutral_bf16".into(), fold:EvidenceFold::Fit, role:EvidenceRole::Background, row,
                 }));
+        }
+        if !group.on_block_outputs.is_empty() {
+            sidecar_map.insert(format!("{}.positive_post_mlp_residuals", mode.obligation()), &group.on_block_outputs);
+            sidecar_map.insert(format!("{}.negative_post_mlp_residuals", mode.obligation()), &group.off_block_outputs);
         }
         sidecar_map.insert(format!("{}.positive_activations", mode.obligation()), group.on.as_slice());
         sidecar_map.insert(format!("{}.negative_activations", mode.obligation()), group.off.as_slice());
@@ -413,7 +416,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         options: CategoryCompileOptions {
             fit_evidence,
             model_family: Some(resolved_family),
-            checkpoint_revision,
+            checkpoint_revision: Some(checkpoint_revision),
             base_intermediate_size: Some(installed.base_intermediate_size),
             widened_slots: Some(widened_slots),
             activations_safetensors: Some(sidecar_ref_path),

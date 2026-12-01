@@ -3,6 +3,7 @@ use super::super::harvest_support::QuantitativeBoundaryReceipt;
 use super::*;
 use portia_core::domain::epistemic::CognitiveHabit;
 use portia_worlds_extra::category::reduction::quantitative::QuantitativeTwinFamily;
+use portia_compiler::cartridge_compile::category_v2::{CorrectionTarget, ResidualContrastSite, ScopedReadout};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -38,8 +39,17 @@ impl HarvestSupervisionMode {
         }
     }
 
-    fn correction_towards_gate_on(self) -> bool {
-        matches!(self, Self::EquationStyle | Self::TargetLookalike)
+    fn readout(self) -> ScopedReadout {
+        use CorrectionTarget::{GateOn, GateOff};
+        use ResidualContrastSite::{PreMlpResidual, PostMlpResidual};
+        let (site, towards) = match self {
+            Self::StochasticRescue => (PostMlpResidual, GateOff),
+            Self::EquationStyle => (PostMlpResidual, GateOn),
+            Self::TargetLookalike => (PreMlpResidual, GateOn),
+            Self::MagnitudeFlinch | Self::SignedIntermediate | Self::IsolateDistractor | Self::UnitScale =>
+                (PreMlpResidual, GateOff),
+        };
+        ScopedReadout { site, towards }
     }
 
     fn habit(self) -> Option<CognitiveHabit> {
@@ -119,12 +129,18 @@ impl HarvestFitRow {
     }
 }
 
+pub(super) enum CorrectionObservation {
+    Incoming,
+    BlockOutput { on: Vec<f64>, off: Vec<f64> },
+}
+
 /// Index i addresses row i of both obligation-scoped safetensors matrices. Repeated
 /// stochastic continuations of the same root remain a single independent world.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarvestSupervision {
     pub mode: HarvestSupervisionMode,
     pub habit: Option<CognitiveHabit>,
+    pub readout: ScopedReadout,
     pub obligation_id: String,
     pub rows: Vec<HarvestFitRow>,
 }
@@ -173,6 +189,8 @@ pub(super) struct GateRows {
     pub off: Vec<Vec<f64>>,
     pub on_residuals: Vec<Vec<f64>>,
     pub off_residuals: Vec<Vec<f64>>,
+    pub on_block_outputs: Vec<Vec<f64>>,
+    pub off_block_outputs: Vec<Vec<f64>>,
     pub provenance: Vec<HarvestFitRow>,
     pub histories: Vec<GateHistoryPair>,
 }
@@ -183,6 +201,8 @@ impl GateRows {
         self.off.append(&mut other.off);
         self.on_residuals.append(&mut other.on_residuals);
         self.off_residuals.append(&mut other.off_residuals);
+        self.on_block_outputs.append(&mut other.on_block_outputs);
+        self.off_block_outputs.append(&mut other.off_block_outputs);
         self.provenance.append(&mut other.provenance);
         self.histories.append(&mut other.histories);
     }
@@ -194,7 +214,12 @@ impl GateRows {
         root: &LatentRootId,
         pack: HarvestPack,
         witness: HarvestFitWitness,
+        correction: CorrectionObservation,
     ) {
+        if let CorrectionObservation::BlockOutput { on, off } = correction {
+            self.on_block_outputs.push(on);
+            self.off_block_outputs.push(off);
+        }
         self.histories.push(GateHistoryPair {
             on: on.stock_prefix,
             off: off.stock_prefix,
@@ -220,63 +245,27 @@ impl GateRows {
             "empty or unpaired supervision for {}",
             mode.obligation()
         );
-        let mut direction = vec![0.0; d];
-        let sign = if mode.correction_towards_gate_on() {
-            1.0
-        } else {
-            -1.0
+        ensure!(self.on.iter().chain(&self.off).chain(&self.on_residuals).chain(&self.off_residuals)
+            .all(|x| x.len() == d && x.iter().all(|v| v.is_finite())),
+            "invalid gate geometry for {}", mode.obligation());
+        let readout = mode.readout();
+        let (positive, negative) = match readout.site {
+            ResidualContrastSite::PreMlpResidual => (&self.on_residuals, &self.off_residuals),
+            ResidualContrastSite::PostMlpResidual => (&self.on_block_outputs, &self.off_block_outputs),
         };
-        let mut samples_per_root = BTreeMap::new();
-        for row in self
-            .provenance
-            .iter()
-            .filter(|r| r.root.partition.is_allowed_for_fit())
-        {
-            *samples_per_root.entry(&row.root).or_insert(0usize) += 1;
-        }
-        ensure!(
-            self.on
-                .iter()
-                .chain(&self.off)
-                .all(|x| x.len() == d && x.iter().all(|v| v.is_finite())),
-            "invalid gate features for {}",
-            mode.obligation()
-        );
-        for ((on, off), row) in self
-            .on_residuals
-            .iter()
-            .zip(&self.off_residuals)
-            .zip(&self.provenance)
-        {
-            if !row.root.partition.is_allowed_for_fit() {
-                continue;
-            }
-            let weight = sign / samples_per_root[&row.root] as f64;
-            ensure!(
-                on.len() == d && off.len() == d,
-                "wrong activation width in {}",
-                mode.obligation()
-            );
-            for (result, (p, n)) in direction.iter_mut().zip(on.iter().zip(off)) {
-                *result += weight * (p - n);
-            }
-        }
-        let norm = direction.iter().map(|x| x * x).sum::<f64>().sqrt();
-        ensure!(
-            norm.is_finite() && norm > 1e-12,
-            "degenerate readout in {}",
-            mode.obligation()
-        );
-        for x in &mut direction {
-            *x /= norm;
-        }
-        Ok(direction)
+        ensure!(positive.len() == self.provenance.len() && positive.first().is_some_and(|v| v.len() == d),
+            "missing same-cursor readout measurements in {}", mode.obligation());
+        let fit_rows = self.provenance.iter().enumerate()
+            .filter(|(_, r)| r.root.partition.is_allowed_for_fit())
+            .map(|(i,r)| (i, r.world_id())).collect::<Vec<_>>();
+        readout.measure(positive, negative, &fit_rows)
     }
 
     pub fn receipt(self, mode: HarvestSupervisionMode) -> HarvestSupervision {
         HarvestSupervision {
             mode,
             habit: mode.habit(),
+            readout: mode.readout(),
             obligation_id: mode.obligation().into(),
             rows: self.provenance,
         }
@@ -589,7 +578,7 @@ pub(super) fn declare_subcones(
             layer_idx: hosts.inspect,
             mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
             stratum: Some(name.into()),
-            gate_rows: GateRowSource::ScopedSidecar { sibling_rows },
+            gate_rows: GateRowSource::ScopedSidecar { sibling_rows, readout: mode.readout() },
             target_readout_vector: direction,
             write_scale: angle.radians(),
             require_exact_bf16_zero: Some(exact_bf16_zero),
