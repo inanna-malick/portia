@@ -164,7 +164,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
             &work,
             &schedule,
             &allocation,
-            &mut |registry| {
+            &mut |registry, _histories| {
                 if let Some(prior) = frozen {
                     registry.accept_calibration_operands(prior.calibration_operands());
                 }
