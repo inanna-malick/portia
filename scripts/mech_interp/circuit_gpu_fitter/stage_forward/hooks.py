@@ -5,6 +5,7 @@ from collections import defaultdict
 import torch
 
 from ...model_hooks import _get_layers
+from .intervention import replay_history
 from ...sql_organs.operational_replay import replay_token_spans
 
 
@@ -37,7 +38,7 @@ def _hook(layers, layer, kind, callback):
 
 
 @torch.inference_mode()
-def capture_receivers(model, activate, inputs, histories):
+def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None):
     """Replay each unique registered history once and collect its requested raw hook rows."""
     wanted = defaultdict(set)
     for field in inputs:
@@ -50,6 +51,8 @@ def capture_receivers(model, activate, inputs, histories):
     observed_histories = []
     for index, history in enumerate(histories):
         recorded = []
+        consumed = 0
+        total_tokens = sum(len(span["token_ids"]) for span in history["spans"])
         hooks = wanted[index]
         latest = {}
 
@@ -63,8 +66,14 @@ def capture_receivers(model, activate, inputs, histories):
         def observed(label, bank, tokens, _output):
             if set(latest) != hooks:
                 raise ValueError("forward did not consume the registered bank and receiver hooks")
-            recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": tokens[0].tolist()})
-            if len(recorded) == len(history["spans"]):
+            nonlocal consumed
+            ids = tokens[0].tolist()
+            consumed += len(ids)
+            if recorded and recorded[-1]["requested_bank"] == label["requested_bank"] and recorded[-1]["bank"] == bank:
+                recorded[-1]["token_ids"].extend(ids)
+            else:
+                recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": ids})
+            if consumed == total_tokens:
                 for key, row in latest.items():
                     if not row.numel() or not torch.isfinite(row).all().item():
                         raise ValueError(f"nonfinite or empty receiver {key}")
@@ -75,8 +84,8 @@ def capture_receivers(model, activate, inputs, histories):
             for key in hooks:
                 handle = _hook(layers, *key, lambda value, key=key: store(key, value))
                 cleanup.callback(handle.remove)
-            spans = ((span, span["requested_bank"], span["token_ids"]) for span in history["spans"])
-            replay_token_spans(model, spans, activate, observed)
+            with replay_history(layers, history, bases or {}, family) as spans:
+                replay_token_spans(model, spans, activate, observed)
         observed_histories.append({**history, "spans": recorded})
     matrices = {
         field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])
