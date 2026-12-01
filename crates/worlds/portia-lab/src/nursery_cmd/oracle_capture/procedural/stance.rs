@@ -61,7 +61,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         } else {
             SiblingObservationSplit::DevGuard
         };
-        let retained = collector.observe(cursor.world.to_string(), split, raw, |prompt| {
+        let retained = collector.observe(unit.fold.root_sha256.clone(), split, raw, |prompt| {
             let mut tree = (**source).clone();
             tree.nodes[cursor.node].user_prompt = prompt.to_owned();
             ensure!(
