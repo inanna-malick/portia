@@ -30,17 +30,6 @@ EPISODE_START_RULES = frozenset({
 })
 
 
-SUPPORTED_CIRCUIT_PLAN_SCHEMAS = frozenset({"portia-circuit-plan-v2"})
-
-V2_CATEGORY_PLAN_VALUE_ERROR = (
-    "category plans compile with portia-cli compile; expected a checkpoint-bound SQL plan"
-)
-
-
-def _reject_explicit_non_sql_v2_domain(plan: dict) -> None:
-    sql_recipe(plan)
-
-
 def _unwrap_sql_circuit_plan(plan: dict, *, opened_sidecar: Path | None = None,
                              base_dir: Path = Path(".")) -> dict:
     recipe = sql_recipe(plan)
