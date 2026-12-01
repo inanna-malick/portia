@@ -232,7 +232,9 @@ impl LiveSqlSessionDriver {
                     self.task.observations.invalidate_after_committed_write(self.db_version);
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
-                    self.task.last_read = None;
+                    if let Some(read) = self.task.last_read.take() {
+                        self.task.invalidated_read_version = Some(read.db_version);
+                    }
                     self.task.prior_read = portia_core::PriorReadState::Unread;
                     self.session_last_read = None;
                     let mut mutated_tables = BTreeSet::from([target_tbl_name.clone()]);

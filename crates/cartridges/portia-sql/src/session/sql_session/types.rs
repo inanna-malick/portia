@@ -89,7 +89,7 @@ impl Default for ReadPreviewSnapshot {
 ///
 /// Preserved across `begin_new_task()`, mid-episode cancellations/errors, and `/reset`
 /// (`session.reset`), and cleared **only** on full `reset_epistemic_session()`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionDbWriteLedger {
     pub session_writes_committed: u64,
     /// Direct mutation targets still awaiting a completed physical read.

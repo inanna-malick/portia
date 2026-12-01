@@ -17,7 +17,7 @@ use portia_nursery::procedural_sql::{
     ObservedTurnStep, ScenarioBranchNode, ScenarioBranchTree,
 };
 use portia_runtime::TurnCycleDetector;
-use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
+use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver, SessionDbWriteLedger};
 use serde::{Deserialize, Serialize};
 
 use super::bank_io::{build_act_trees_for_filter_and_channel, NurseryScenarioBankJson};
@@ -52,6 +52,8 @@ struct PlaytestSessionState {
     path_node_ids: Vec<usize>,
     room_cursor: usize,
     ancestor_probes: Vec<String>,
+    #[serde(default)]
+    inherited_write_ledger: SessionDbWriteLedger,
     #[serde(default, alias = "inherited_observations")]
     inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     #[serde(default)]
@@ -85,6 +87,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     sqlite_path: &Path,
     node: &ScenarioBranchNode,
     ancestor_probes: &[String],
+    inherited_write_ledger: &SessionDbWriteLedger,
     inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
     archived: &[super::rubric::spec_defect::SpecDefectReview],
@@ -109,6 +112,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
     let mut driver = LiveSqlSessionDriver::open(sqlite_path)?;
     warm_driver_for_node(&mut driver, node, ancestor_probes)
         .context("playtest ancestor probe replay failed")?;
+    driver.restore_write_ledger(inherited_write_ledger.clone())?;
 
     let mut cycles = TurnCycleDetector::default();
     let mut clarification =
@@ -149,7 +153,7 @@ fn open_rehydrated_driver_and_cycles<'tree>(
                 "recorded Ask suspension differs from its stored observation");
         }
         clarification.observe(world, node, &driver, step_payload, &obs)?;
-        if step_mode == Mode::Write && obs.ok && obs.rows_affected > 0 {
+        if obs.write_commit_receipt.is_some() {
             cycles.allow_post_write_verification_reads();
         }
         if obs.ok && obs.ask_reply.is_some() {
@@ -316,6 +320,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         path_node_ids,
         room_cursor: 0,
         ancestor_probes: Vec::new(),
+        inherited_write_ledger: SessionDbWriteLedger::default(),
         inherited_history: Vec::new(),
         rubric_judgments: Default::default(),
         ask_reviews: Default::default(),
@@ -330,6 +335,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         &sqlite_path,
         root_node,
         &state.ancestor_probes,
+        &state.inherited_write_ledger,
         &state.inherited_history,
         &[], &[],
     )?;
@@ -419,6 +425,7 @@ pub fn step_playtest_session_with_options<'a>(
         &sqlite_path,
         &node,
         &state.ancestor_probes,
+        &state.inherited_write_ledger,
         &state.inherited_history,
         &state.room_turns, state.ask_reviews.get(&nid).map(Vec::as_slice).unwrap_or_default(),
     )?;
@@ -546,6 +553,7 @@ pub fn step_playtest_session_with_options<'a>(
         ));
     }
 
+    let completed_ledger = driver.write_ledger().clone();
     drop(driver);
     let evidence: Vec<_> = state.room_turns.iter().map(RecordedPlaytestTurn::evidence).collect();
     super::rubric::preflight_verify_official_sweep_judge(effective_self_check, false)?;
@@ -606,6 +614,7 @@ pub fn step_playtest_session_with_options<'a>(
                 state.ancestor_probes.push(sql.trim().to_string());
             }
         }
+        state.inherited_write_ledger = completed_ledger;
         state.room_cursor += 1;
         state.room_turns.clear();
         let next_nid = state.path_node_ids[state.room_cursor];
@@ -625,6 +634,7 @@ pub fn step_playtest_session_with_options<'a>(
             &sqlite_path,
             next_node,
             &state.ancestor_probes,
+            &state.inherited_write_ledger,
             &state.inherited_history,
             &[], &[],
         )?;
@@ -681,7 +691,7 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
     let active = dir.path().join("active.sqlite");
     write_node_pre_state_sqlite_file(&tree.world, node, &pre)?;
     let restore = |turns: &[RecordedPlaytestTurn], archived: &[_]| open_rehydrated_driver_and_cycles(
-        &tree, &pre, &active, node, &[], &replay.inherited_history, turns, archived);
+        &tree, &pre, &active, node, &[], &SessionDbWriteLedger::default(), &replay.inherited_history, turns, archived);
     for deferred in [false, true] {
         let (mut driver, _, _) = restore(&prefix_turns, &[])?;
         assert_eq!(assess_causal_ask_with_ancestry(&tree.world, driver.backend(), node, &replay.inherited_history,
