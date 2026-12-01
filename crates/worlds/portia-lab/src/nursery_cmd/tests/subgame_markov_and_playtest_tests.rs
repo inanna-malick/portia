@@ -902,7 +902,8 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     let mut surfaced = node.clone();
     surfaced.public_commission_source = Some(portia_nursery::procedural_sql::tree::PublicCommissionSource {
         prompt: node.user_prompt.clone(), task_spec: node.canonical_spec.clone(),
-        treatment: None, available_bodies: 7, canonical_body: 1,
+        treatment: None, address_form: None,
+        available_bodies: 7, canonical_body: 1,
     });
     surfaced.canonical_spec = Some("Give me the date of that rate correction.".into());
     for prompt in ["Give me the date of that rate correction.", "Which date belongs on that rate correction?"] {

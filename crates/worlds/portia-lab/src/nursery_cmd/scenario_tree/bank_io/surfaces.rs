@@ -51,6 +51,8 @@ struct Answers {
 struct Commission {
     language: ScenarioLanguage,
     persona: PersonaCard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address_form: Option<portia_nursery::procedural_sql::AddressForm>,
     canonical: String,
     equivalent_bodies: Vec<String>,
     allowed_edits: BTreeMap<usize, Vec<(String, Vec<String>)>>,
@@ -69,12 +71,15 @@ impl Commission {
     }
 
     fn from_node(tree: &ScenarioBranchTree, node: &ScenarioBranchNode) -> Result<Self> {
+        let address_form = node.public_commission_source.as_ref().and_then(|s| s.address_form);
+        ensure!(address_form.is_none_or(|a| a == node.persona().address_form()), "commission address conflicts with its persona");
         let mut basis = node.clone();
         basis.restore_public_commission_source();
         let alternatives =
             portia_nursery::procedural_sql::prompts::operational_commission_variants(
                 &tree.world,
                 &basis,
+                address_form,
             )?;
         ensure!(
             alternatives.first() == Some(&basis.user_prompt),
@@ -97,13 +102,16 @@ impl Commission {
                 && alternatives.get(basis_record.canonical_body) == Some(&canonical),
             "mismatched canonical body inventory"
         );
+        // The immutable source authenticates the intended task. Only the six
+        // persona-inflected alternatives are candidates for a fresh addressed body.
+        let alternatives = if address_form.is_some() { alternatives[1..].to_vec() } else { alternatives };
         let allowed_edits: BTreeMap<usize, Vec<(String, Vec<String>)>> = alternatives
             .iter()
             .enumerate()
             .map(|(n, form)| {
                 (
                     n,
-                    applicable_edits(form, node.language())
+                    applicable_edits(form, node.language(), address_form)
                         .into_iter()
                         .map(|(phrase, replacements)| {
                             (
@@ -126,6 +134,7 @@ impl Commission {
         Ok(Self {
             language: node.language(),
             persona: node.persona(),
+            address_form,
             canonical,
             equivalent_bodies: alternatives,
             allowed_edits,
@@ -224,10 +233,16 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
                 .filter(|c| c.is_compatible_with_language(lang))
                 .collect();
             let card = compatible[rank % compatible.len()];
+            use portia_nursery::procedural_sql::{DbProjectionOp, ScenarioLanguage::*};
+            let address_form = (!tree.channel.is_subagent()
+                && node.scenario.as_ref().is_some_and(|t| t.calibration_exercise.is_none())
+                && matches!(tree.world.causal_state().map(|s| s.projection), Some(DbProjectionOp::Rollup { .. }))
+                && matches!(lang, Spanish | Russian | German | French)).then(|| card.address_form());
             let variants =
                 portia_nursery::procedural_sql::prompts::operational_commission_variants(
                     &tree.world,
                     node,
+                    address_form,
                 )?;
             ensure!(
                 variants.first() == Some(&original) && variants.len() >= 6,
@@ -249,7 +264,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
                         )
                     })?;
             }
-            let index = if tree.channel.is_subagent() || treatment.is_some() {
+            let index = if tree.channel.is_subagent() || treatment.is_some() || address_form.is_some() {
                 1 + rank % (variants.len() - 1)
             } else {
                 rank % variants.len()
@@ -259,6 +274,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
                     prompt: original,
                     task_spec: node.canonical_spec.take(),
                     treatment,
+                    address_form,
                     available_bodies: variants.len(),
                     canonical_body: index,
                 },
@@ -284,12 +300,12 @@ fn validate_pair(
         commission.canonical == canonical,
         "different canonical commission"
     );
-    ensure!(commission.equivalent_bodies.iter().all(|v| distinct_body(v,natural,node.language())),
+    ensure!(commission.equivalent_bodies.iter().all(|v| distinct_body(v,natural,node.language(),commission.address_form)),
         "Luna must author a body beyond copying an existing body or changing its greeting or punctuation");
     let matched = commission
         .equivalent_bodies
         .iter()
-        .find(|v| same_commission(v, natural, node.language()))
+        .find(|v| same_commission(v, natural, node.language(), commission.address_form))
         .context("commission scope, polarity, facts or semantic operators changed")?;
     for s in [canonical, natural] {
         validate_rewritten_utterance(&tree.world, node, s)?;
@@ -313,11 +329,15 @@ fn batch_request(
     inputs: &BTreeMap<String, Commission>,
     feedback: &str,
 ) -> Result<ChatCompletionRequest> {
-    let languages: BTreeSet<_> = inputs.values().map(|r| r.language).collect();
+    let languages: BTreeSet<_> = inputs.values().map(|r| (r.language, r.address_form)).collect();
     let mut rules = BTreeMap::new();
-    for lang in languages {
-        let r = register(lang);
-        rules.insert(lang.iso_code(), serde_json::json!({"openings":r.openings,"closings":r.closings,"equivalent_phrases":r.equivalents}));
+    for (lang, address) in languages {
+        let r = register(lang, address);
+        let key = match address {
+            None => lang.iso_code().to_owned(),
+            Some(form) => format!("{}_{form:?}", lang.iso_code()).to_lowercase(),
+        };
+        rules.insert(key, serde_json::json!({"openings":r.openings,"closings":r.closings,"equivalent_phrases":r.equivalents}));
     }
     let system = format!("You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {}. {feedback}", serde_json::to_string(&rules)?);
     Ok(ChatCompletionRequest {
@@ -862,8 +882,8 @@ mod tests {
                                         new.replace_range(start..start + from.len(), replacement);
                                         if c.equivalent_bodies
                                             .iter()
-                                            .all(|v| distinct_body(v, &new, c.language))
-                                            && same_commission(body, &new, c.language)
+                                            .all(|v| distinct_body(v, &new, c.language, c.address_form))
+                                            && same_commission(body, &new, c.language, c.address_form)
                                         {
                                             authored = Some(new);
                                             break;

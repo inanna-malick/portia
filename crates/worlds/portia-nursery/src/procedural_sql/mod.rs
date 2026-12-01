@@ -41,7 +41,7 @@ pub use prompts::{
     EnglishPromptOpening, SubagentBriefStyle,
 };
 pub use crate::roguelite_lattice::sampling::proptest_support::{draw_strategy, seeded_test_runner};
-pub use tasks::{ActorChannelCard, DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard,
+pub use tasks::{AddressForm, ActorChannelCard, DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard,
     SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnHazardCard, UserActorProfile};
 pub use tree::{EvalDifficultyTier,
     NurseryAct, SchemaArchetype, XHardFlavor};
