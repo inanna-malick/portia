@@ -1135,10 +1135,12 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
     let write = CartridgeBank::ModePayload(Mode::Write);
     let base = CartridgeBank::Base;
     let d = 24;
-    let mut gs = ModelGeometryTables::default();
-    gs.model_id = "fixture".into();
-    gs.widened_slot_capacity = 32;
-    gs.base_intermediate_size = 64;
+    let gs = ModelGeometryTables {
+        model_id: "fixture".into(),
+        widened_slot_capacity: 32,
+        base_intermediate_size: 64,
+        ..Default::default()
+    };
     let handles: Vec<_> = (0..6).map(|_| Locus::new()).collect();
     let leaf = |i: usize, layer: usize, name: &str| {
         handles[i]
