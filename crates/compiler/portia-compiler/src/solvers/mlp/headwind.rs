@@ -89,10 +89,10 @@ pub(crate) fn conditional_solver_config(
     Ok(fitted)
 }
 
+/// Fit the signed failed-minus-passing twin contrast against independent background rows.
 pub(crate) fn fit_damping(
     native: &DownstreamSwigluBlock,
-    failed: &StateMatrix,
-    passed: &StateMatrix,
+    [failed, passed]: [&StateMatrix; 2],
     background: &StateMatrix,
     wrong_minus_right: &[f64],
     max_channels: usize,
@@ -589,7 +589,16 @@ mod tests {
         assert!(rcpt.bisimulation_holds());
         assert_eq!(rcpt.headwind_audits[0].max_background_l2, 0.);
         assert_eq!(out.allocated[0].rel_slot_lo, out.allocated[0].rel_slot_hi);
-        let busy = fit_damping(&native, &fail, &pass, &fail, &[1., 0., 0., 0.], 2, 0.01, (portia_core::MountPolicy::PermanentStatic, portia_core::PhysicalSlotIndex::new(3))).unwrap();
+        let busy = fit_damping(
+            &native,
+            [&fail, &pass],
+            &fail,
+            &[1., 0., 0., 0.],
+            2,
+            0.01,
+            (portia_core::MountPolicy::PermanentStatic, portia_core::PhysicalSlotIndex::new(3)),
+        )
+        .unwrap();
         assert!(matches!(busy,DampingFit::Conditional{ counter_push, .. } if counter_push[0]<0.));
     }
     #[test]
