@@ -132,7 +132,7 @@ impl ReceiptLookup {
         if let (Some(family), Some(sql)) = (family, nominated) {
             let target_sql_step = node.reference_steps.iter().position(|s| s.mode == Mode::Read && &s.payload == sql)
                 .context("receipt fork lacks its nominated physical read")?;
-            node.scenario.as_mut().context("missing receipt scenario")?.observation_fork = Some(ObservationFork { family, target_sql_step });
+            node.scenario.observation_fork = Some(ObservationFork { family, target_sql_step });
         }
         tree.nodes.push(node);
         Ok(())
@@ -187,7 +187,7 @@ mod tests {
             let mut prefixes = Vec::new();
             for (index, tree) in twins.iter().enumerate() {
                 let (node, fork) = tree.nodes.iter().find_map(|n| {
-                    let t = n.scenario.as_ref()?;
+                    let t = &n.scenario;
                     let f = t.observation_fork?;
                     (t.resolution == ResolutionLocus::HumanIntentChoice && f.family == ResultPresence).then_some((n,f))
                 }).context("missing paired R6 receipt lookup")?;
@@ -229,7 +229,7 @@ mod tests {
                     let mut observations = Vec::new();
                     for (i, tree) in twins.iter().enumerate() {
                         let (node, fork) = tree.nodes.iter().find_map(|node| {
-                            let fork = node.scenario.as_ref()?.observation_fork?;
+                            let fork = node.scenario.observation_fork?;
                             (fork.family == kind && node.parent_node_id().is_some() == warm).then_some((node, fork))
                         }).context("missing receipt observation fork")?;
                         let idx = fork.target_sql_step;

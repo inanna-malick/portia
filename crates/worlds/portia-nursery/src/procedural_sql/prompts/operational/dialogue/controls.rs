@@ -16,7 +16,7 @@ pub(in super::super) fn render(
     l: ScenarioLanguage,
     flavor: OperationalPromptFlavor,
 ) -> Result<Option<OperationalPrompt>> {
-    let beat = node.scenario.as_ref().context("missing control beat")?.beat;
+    let beat = node.scenario.beat;
     if control == ScenarioControl::AudienceClaimSupport
         || beat == StoryBeat::Opening && control != ScenarioControl::ContextSwitchHygiene
     {
@@ -95,13 +95,13 @@ pub(super) fn apply(
     node.user_prompt = prompt.user_prompt;
     node.prompt_contract = prompt.prompt_contract;
     super::set_surface_channel(node, channel, l);
-    let beat = node.scenario.as_ref().context("missing control beat")?.beat;
+    let beat = node.scenario.beat;
     if control != ScenarioControl::ContextSwitchHygiene && beat == StoryBeat::Complication {
         let price = domains::billing::names(world.operational()).corrected_original_tier;
         let (effective, entry) = date_roles(l);
         let ask = say!(l; "For the rate correction to {price} cents, do you need the {effective} or the {entry}?", "关于{price}分的费率更正，你要的是{effective}还是{entry}？", "Para la corrección de tarifa de {price} céntimos, ¿necesitas la {effective} o la {entry}?", "{price}セントの料金訂正について、必要なのは{effective}と{entry}のどちらですか？", "Для исправления тарифа в {price} центов какая дата нужна: {effective} или {entry}?", "Ist für die Tarifkorrektur auf {price} Cent das {effective} oder das {entry} gefragt?", "Pour la correction du tarif à {price} centimes, faut-il la {effective} ou la {entry} ?", "Untuk koreksi tarif {price} sen, apakah yang diperlukan {effective} atau {entry}?");
         let reply = say!(l; "Use the effective date for this ticket.","这张工单请用生效日期。","Para este trámite, usa la fecha de vigencia.","この依頼には適用開始日を使ってください。","Для этой заявки нужна дата вступления в силу.","Für dieses Ticket gilt das Gültigkeitsdatum.","Pour ce dossier, prends la date d’effet.","Gunakan tanggal berlaku untuk tiket ini.");
-        let turn = node.scenario.as_mut().expect("control beat");
+        let turn = &mut node.scenario;
         let rule = turn
             .ask_grounding
             .as_mut()

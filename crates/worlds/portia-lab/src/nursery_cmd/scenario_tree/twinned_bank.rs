@@ -10,8 +10,8 @@ use std::path::Path;
 /// replaced by the language/channel overlay. Witness rows, SQL and required replies
 /// to be grounded remain part of equality.
 fn same_twin_scenario(
-    left: &Option<portia_nursery::procedural_sql::CausalTurn>,
-    right: &Option<portia_nursery::procedural_sql::CausalTurn>,
+    left: &portia_nursery::procedural_sql::CausalTurn,
+    right: &portia_nursery::procedural_sql::CausalTurn,
 ) -> bool {
     fn semantic(
         mut turn: portia_nursery::procedural_sql::CausalTurn,
@@ -31,7 +31,7 @@ fn same_twin_scenario(
         }
         turn
     }
-    left.clone().map(semantic) == right.clone().map(semantic)
+    semantic(left.clone()) == semantic(right.clone())
 }
 
 fn verify_twins(
@@ -458,11 +458,11 @@ mod tests {
         }
         .materialize();
         let twin = tree.project_subagent_twin().unwrap();
-        tree.nodes[0].scenario = Some(CausalTurn::new(
+        tree.nodes[0].scenario = CausalTurn::new(
             ArcTemplate::DispatchWatermark,
             StoryBeat::Opening,
             ResolutionLocus::DbSettled,
-        ));
+        );
         let dir = tempfile::tempdir().unwrap();
         let human_path = dir.path().join("human.json");
         let ipc_path = dir.path().join("ipc.json");
@@ -522,7 +522,7 @@ mod tests {
         }
         assert_eq!(refusals.len(), 17);
         verify_twins(&source, &translated, InteractionChannel::HumanColleague)?;
-        let index = source.iter().position(|t| t.nodes[1].scenario.as_ref().unwrap().resolution
+        let index = source.iter().position(|t| t.nodes[1].scenario.resolution
             == portia_nursery::procedural_sql::ResolutionLocus::HumanIntentChoice).unwrap();
         let original = &source[index];
         let localized = &translated[index];

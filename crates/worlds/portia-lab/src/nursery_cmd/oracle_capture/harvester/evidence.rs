@@ -79,10 +79,7 @@ impl CaptureTrajectory {
             entry,
             variant,
         );
-        let nominated = node
-            .scenario
-            .as_ref()
-            .and_then(|turn| turn.observation_fork.map(|fork| (turn, fork)));
+        let nominated = node.scenario.observation_fork.map(|fork| (&node.scenario, fork));
         let fork = match (nominated, variant) {
             (
                 Some((turn, nominated)),

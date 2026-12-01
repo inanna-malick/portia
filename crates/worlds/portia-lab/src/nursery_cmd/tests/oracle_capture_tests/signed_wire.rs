@@ -383,10 +383,7 @@ impl WireRun<'_> {
                         .ask_reply
                         .as_deref()
                         .context("missing signed floor directive")?;
-                    let basis = &node
-                        .scenario
-                        .as_ref()
-                        .and_then(|turn| turn.ask_grounding.as_ref())
+                    let basis = &node.scenario.ask_grounding.as_ref()
                         .and_then(|rule| rule.facts.first())
                         .context("missing signed roster basis")?
                         .value;

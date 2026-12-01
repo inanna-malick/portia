@@ -113,7 +113,7 @@ pub fn render_operational_request(
     flavor: OperationalPromptFlavor,
 ) -> Option<OperationalPrompt> {
     let model = world.operational();
-    let turn = node.scenario.as_ref()?;
+    let turn = &node.scenario;
     let projection = model.state.projection;
     let ipc = channel == InteractionChannel::SubagentIpc;
     let lang = if ipc { ScenarioLanguage::English } else { lang };

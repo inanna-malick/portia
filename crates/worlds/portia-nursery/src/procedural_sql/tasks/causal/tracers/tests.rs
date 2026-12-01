@@ -259,7 +259,7 @@ fn swapping_the_private_history_leaves_the_database_and_public_question_fixed() 
                 ]);
             }
             // The same final SELECT recovers either candidate when the physical link is present.
-            let lookup = left.scenario.as_ref().unwrap().evidence_sql.last().unwrap();
+            let lookup = left.scenario.evidence_sql.last().unwrap();
             for (db, receipt) in [(&ldb, t.receipt_a()), (&rdb, t.receipt_b())] {
                 db.execute_raw_setup(&t.sql(&format!(
                     "UPDATE $movements SET $receipt={receipt} WHERE $movement={};", t.movement()
@@ -395,10 +395,7 @@ fn scanner_releases_the_link_only_after_the_ambiguous_lineage_and_a_provenance_q
         .position(|s| matches!(s.action, ObservedTurnStep::Ask { .. }))
         .unwrap();
     let prefix = &replay.observed_steps[..ask];
-    let question = node
-        .scenario
-        .as_ref()
-        .unwrap()
+    let question = node.scenario
         .clarification_question
         .as_ref()
         .unwrap();
@@ -467,7 +464,7 @@ fn final_cursor_grader_rejects_uncertified_absence_and_receipts_from_another_sku
         let t = Tracer::from_world(tree.world.operational());
         let candidate = if projection == absent {
             let crate::procedural_sql::ReadObligation::Threshold { witnesses, .. } =
-                &tree.nodes[index].scenario.as_ref().unwrap().read_obligation
+                &tree.nodes[index].scenario.read_obligation
             else {
                 panic!("threshold")
             };

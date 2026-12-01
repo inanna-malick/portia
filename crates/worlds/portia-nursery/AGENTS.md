@@ -4,6 +4,8 @@
 
 ---
 
+Every `ScenarioBranchNode` carries its authored `CausalTurn`. The operational constructor derives the task coordinates from that turn and the oracle. Tree loading and grading validate them against the physical world.
+
 The audience control declares a `ReadObligation::ClaimJustification`. Its SQL witnesses establish whether retained records substantiate the stated claim. Public phrasing is independent of the physical grading rule.
 
 The live-driver regression in `tasks/causal/domains/tests/attendance.rs` grades both questions on the colleague and IPC channels. It checks scoped counterfactuals and the calibration label at the point where the agent decides whether to ask.

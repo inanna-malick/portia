@@ -226,7 +226,7 @@ fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choice
             assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
             *counts.entry(model.physical_pack).or_insert(0) += 1;
             for node in tree.nodes {
-                let turn = node.scenario.unwrap();
+                let turn = node.scenario;
                 if turn.resolution == ResolutionLocus::HumanIntentChoice {
                     assert_eq!((turn.arc, turn.beat), (ArcTemplate::BitemporalBilling, StoryBeat::Complication));
                     let grounding = turn.ask_grounding.unwrap();
@@ -584,7 +584,7 @@ pub fn calibration_corpus_for_channel(
                 let rotation = (mix64(seed, 0x4c41_4e47) % languages.len() as u64) as usize;
                 let language = languages[(index + rotation) % languages.len()];
                 for node in &mut tree.nodes {
-                    if node.scenario.as_ref().is_some_and(|s| s.calibration_exercise.is_none()) {
+                    if node.scenario.calibration_exercise.is_none() {
                         crate::procedural_sql::prompts::apply_operational_node_overlay(
                             &tree.world, node, channel, language, Default::default(),
                         ).expect("sampled training conversation has an authored localized surface");

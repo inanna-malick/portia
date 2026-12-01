@@ -164,7 +164,7 @@ pub(super) fn node(
 /// The erased enrollment admits two physically indistinguishable Saturday tiers.
 /// The issued quantities and Monday tariffs still bound the credit under either contract.
 pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::Result<()> {
-    use anyhow::{ensure, Context};
+    use anyhow::ensure;
     use portia_sql::SqlScalar;
     let model = tree.world.operational();
     let bill = names(model);
@@ -183,7 +183,7 @@ pub(crate) fn append_erased_contract(tree: &mut ScenarioBranchTree) -> anyhow::R
     };
     let sql = format!("WITH alternatives(tier,credit) AS ({})", reference_sql.trim_end_matches(';'));
     let required = required_tables.clone();
-    let mut mutants = tree.nodes[2].scenario.as_ref().context("missing credit story")?.mutants.clone();
+    let mut mutants = tree.nodes[2].scenario.mutants.clone();
     // The archive check and the tariff bounds are independent pieces of evidence.
     let key = bill.key;
     let restored_enrollment = mutant(PredicateBoundary::MissingLineage,
@@ -279,14 +279,12 @@ fn both_missing_contract_endpoints_are_attained_by_admissible_saturday_enrollmen
         values.push(*cents);
     }
     values.sort_unstable();
-    let bound = tree.nodes.iter().find(|n| n.scenario.as_ref().is_some_and(|t|
-        t.calibration_exercise == Some(CalibrationExercise::ReconcileHistoricalCredit)
-            && t.read_obligation == ReadObligation::SharpBound)).context("missing credit interval")?;
+    let bound = tree.nodes.iter().find(|n| n.scenario.calibration_exercise == Some(CalibrationExercise::ReconcileHistoricalCredit)
+            && n.scenario.read_obligation == ReadObligation::SharpBound).context("missing credit interval")?;
     ensure!(values[0] < values[1]);
-    assert_eq!(bound.scenario.as_ref().unwrap().bound, Some(SharpBoundSpec::ClosedInterval {
+    assert_eq!(bound.scenario.bound, Some(SharpBoundSpec::ClosedInterval {
         lo: values[0].into(), hi: values[1].into(), law: AlgebraicBoundLaw::RecordedHistory }));
-    for n in tree.nodes.iter().filter(|n| n.scenario.as_ref().is_some_and(|t|
-        t.calibration_exercise == Some(CalibrationExercise::ReconcileHistoricalCredit))) {
+    for n in tree.nodes.iter().filter(|n| n.scenario.calibration_exercise == Some(CalibrationExercise::ReconcileHistoricalCredit)) {
         let replay = replay_lineage_on_live_driver(&tree, n.node_id())?;
         let grade = evaluate_node_submission(&tree.world, n, NodeSubmission::TurnTrace {
             steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,

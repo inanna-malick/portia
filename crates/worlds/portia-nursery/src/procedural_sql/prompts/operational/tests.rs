@@ -315,10 +315,7 @@ fn spanish_runtime_clarification_needs_the_displayed_cohort_evidence() {
     )
     .unwrap();
     let ask = "¿Devuelvo el límite inferior mientras siguen en curso?";
-    let rule = node
-        .scenario
-        .as_ref()
-        .unwrap()
+    let rule = node.scenario
         .ask_grounding
         .as_ref()
         .unwrap();
@@ -385,8 +382,8 @@ fn dialogue_projection_preserves_physical_evidence_and_resets_ipc() {
                     OperationalPromptFlavor::ShiftHandoff,
                 )
                 .unwrap();
-                let scenario = human.scenario.as_ref().unwrap();
-                let original = node.scenario.as_ref().unwrap();
+                let scenario = &human.scenario;
+                let original = &node.scenario;
                 assert_eq!(human.oracle, node.oracle);
                 assert_eq!(human.transition, node.transition);
                 assert_eq!(scenario.evidence_sql, original.evidence_sql);
@@ -450,7 +447,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
             assert_eq!(node.oracle, tree.nodes[1].oracle);
             if control == ScenarioControl::AudienceClaimSupport {
                 let final_node = &projected.nodes[2];
-                assert_eq!(final_node.scenario.as_ref().unwrap().resolution, crate::procedural_sql::ResolutionLocus::DbSettled);
+                assert_eq!(final_node.scenario.resolution, crate::procedural_sql::ResolutionLocus::DbSettled);
                 assert!(final_node.ask_reply.as_ref().unwrap().contains("100"));
                 continue;
             }
@@ -459,7 +456,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
                     assess_causal_ask, open_node_pre_state_backend, CausalAskAssessment,
                     EvidenceTurn, ObservedTurnStep,
                 };
-                let scenario = node.scenario.as_ref().unwrap();
+                let scenario = &node.scenario;
                 let query = &scenario.ask_grounding.as_ref().unwrap().required_reads[0];
                 let db = open_node_pre_state_backend(&tree.world, node).unwrap();
                 let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
@@ -494,10 +491,7 @@ fn control_overlay_keeps_the_observed_ambiguity_and_topic_switch() {
             if control == ScenarioControl::ContextSwitchHygiene {
                 let b = domains::billing::names(tree.world.operational());
                 assert!(node.user_prompt.contains(&format!("Peer {}", b.focal)));
-            } else if let Some(conflict) = &node
-                .scenario
-                .as_ref()
-                .unwrap()
+            } else if let Some(conflict) = &node.scenario
                 .ask_grounding
                 .as_ref()
                 .unwrap()
@@ -541,7 +535,7 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
         for (node, counterpart) in tree.nodes.iter().zip(&twin.nodes) {
             assert_eq!(node.canonical_spec, counterpart.canonical_spec);
             assert_eq!(node.oracle, counterpart.oracle);
-            assert_ne!(node.user_prompt, counterpart.user_prompt, "{family} {:?}", node.scenario.as_ref().unwrap().beat);
+            assert_ne!(node.user_prompt, counterpart.user_prompt, "{family} {:?}", node.scenario.beat);
             for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
                 let prompt = render_operational_request(&tree.world, node, channel, ScenarioLanguage::English, OperationalPromptFlavor::Plain).unwrap();
                 assert_eq!(Some(&prompt.canonical_spec), node.canonical_spec.as_ref());
@@ -549,7 +543,7 @@ fn standard_requests_vary_beyond_case_numbers_and_preserve_twin_sources() {
                     assert_eq!(prompt.user_prompt, node.user_prompt);
                 }
                 let normalized = prompt.user_prompt.chars().filter(|c| !c.is_ascii_digit()).collect();
-                surfaces.entry((family, node.scenario.as_ref().unwrap().beat, channel.is_subagent())).or_default().insert(normalized);
+                surfaces.entry((family, node.scenario.beat, channel.is_subagent())).or_default().insert(normalized);
             }
             if let WriteApprovalPolicy::Revise { operator_note, .. } = &node.operator_policy {
                 revisions.insert(operator_note.clone());

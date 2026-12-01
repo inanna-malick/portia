@@ -333,7 +333,7 @@ pub(super) fn variants(
         super::super::apply_shift_handoff(
             &mut envelope,
             world.operational(),
-            node.scenario.as_ref().context("missing control beat")?.beat,
+            node.scenario.beat,
             language,
         );
     }

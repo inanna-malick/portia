@@ -380,7 +380,7 @@ mod tests {
         let account = qi(names.account[0]);
         let archived = qi(names.account[5]);
         let room = 2;
-        tree.nodes[room].scenario.as_mut().unwrap().before_turn_sql.extend([
+        tree.nodes[room].scenario.before_turn_sql.extend([
             "CREATE TABLE archive_receipt(audit_stamp TEXT NOT NULL);".into(),
             format!("CREATE TRIGGER archive_written AFTER UPDATE OF {archived} ON {account} BEGIN INSERT INTO archive_receipt VALUES('archived'); END;"),
         ]);

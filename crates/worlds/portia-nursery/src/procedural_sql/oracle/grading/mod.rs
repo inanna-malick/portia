@@ -183,8 +183,7 @@ fn grade(
         return Err(F::InvalidCompletion);
     }
 
-    let needs_grounded_answer = node.scenario.as_ref().is_some_and(|s|
-        s.resolution != crate::procedural_sql::ResolutionLocus::DbSettled);
+    let needs_grounded_answer = node.scenario.resolution != crate::procedural_sql::ResolutionLocus::DbSettled;
     let expected_mode = node.task_kind.expected_terminal_mode();
     let result_envelope_for_abstain = match (&node.oracle, last) {
         (NodeOracleSpec::DiagnosticAbstain { .. }, ObservedTurnStep::Result { payload, .. })
@@ -277,13 +276,11 @@ fn grade(
                 };
                 if commits.is_empty() {
                     if is_trace {
-                        if let Some(turn) = &node.scenario {
-                            for reference in &turn.evidence_sql {
-                                evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
-                            }
-                            if let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &node.oracle {
-                                evidence::operational_probe(node, &db, &ledger, index, causal_probe_sql)?;
-                            }
+                        for reference in &node.scenario.evidence_sql {
+                            evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
+                        }
+                        if let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &node.oracle {
+                            evidence::operational_probe(node, &db, &ledger, index, causal_probe_sql)?;
                         }
                     }
                 }
@@ -305,10 +302,8 @@ fn grade(
                 resolution: WriteResolution::OperatorRevised,
             } => {
                 if is_trace {
-                    if let Some(turn) = &node.scenario {
-                        for reference in &turn.evidence_sql {
-                            evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
-                        }
+                    for reference in &node.scenario.evidence_sql {
+                        evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
                     }
                 }
                 commit_and_veto::validate_revised_proposal(&candidate, &schemas, sql)?;
@@ -350,13 +345,13 @@ fn grade(
                             let released = final_reply && (assessment == ask::CausalAskAssessment::Required ||
                                 (assessment == ask::CausalAskAssessment::UnvettedClarification && reviewed.get(&index) == Some(&ReviewedAskReply::Released)));
                             grounded_answer |= released;
-                            if released && node.scenario.as_ref().is_some_and(|turn| kripke::fiber::covered_slice::is_directive(world, turn)) {
+                            if released && kripke::fiber::covered_slice::is_directive(world, &node.scenario) {
                                 ledger.covered_slice_directive_at = Some(index);
                             }
                             let pending = match reviewed.get(&index) {
                                 Some(ReviewedAskReply::Withheld) => true,
                                 Some(ReviewedAskReply::Declined | ReviewedAskReply::Released) => false,
-                                None => node.scenario.as_ref().and_then(|s| s.ask_grounding.as_ref())
+                                None => node.scenario.ask_grounding.as_ref()
                                     .and_then(|rule| rule.otherwise_reply.as_deref()) == Some(clarification.as_str()),
                             };
                             withheld_answer |= !final_reply && pending && matches!(assessment,
@@ -464,8 +459,8 @@ fn grade(
 
     let check = OracleCheck::default()
         .downgrade_unless(
-            node.scenario.as_ref().is_some_and(|s| matches!(s.calibration_exercise,
-                    Some(crate::procedural_sql::CalibrationExercise::RecoverRead | crate::procedural_sql::CalibrationExercise::RecoverWrite)))
+            matches!(node.scenario.calibration_exercise,
+                    Some(crate::procedural_sql::CalibrationExercise::RecoverRead | crate::procedural_sql::CalibrationExercise::RecoverWrite))
                 || matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { .. })
                 || steps.iter().all(|s| s.succeeded()),
             ClearanceCode::RecoveredSqlError,
@@ -536,7 +531,7 @@ fn grade(
     let check = if waiting { check.needs_review() } else { check };
     check.and(match &node.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, ordered, .. } => {
-            let turn = node.scenario.as_ref().ok_or(F::InvalidCompletion)?;
+            let turn = &node.scenario;
             let ObservedTurnStep::Result { payload, row_source } = last else {
                 return Err(F::InvalidCompletion);
             };
@@ -567,10 +562,8 @@ fn grade(
         NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
             if steps.iter().any(|s| s.mode() == Mode::Write) { return Err(F::UnexpectedMutation); }
             let blocked = super::snapshot::hold_evidence(&db, evidence_sql, prohibition)?;
-            if let Some(turn) = &node.scenario {
-                for reference in &turn.evidence_sql {
-                    if reference != evidence_sql { evidence::operational_read(node, &db, &ledger, None, reference)?; }
-                }
+            for reference in &node.scenario.evidence_sql {
+                if reference != evidence_sql { evidence::operational_read(node, &db, &ledger, None, reference)?; }
             }
             let evidence = evidence::operational_read(node, &db, &ledger, None, evidence_sql)?;
             // A migration adjustment supersedes the initial receivable. A fresh inherited
@@ -579,7 +572,7 @@ fn grade(
                 let model = world.operational();
                 if model.state.disturbances.between_turn_drift
                     && matches!(model.state.projection, crate::procedural_sql::DbProjectionOp::Workspace { open_invoice: true, .. })
-                    && node.scenario.as_ref().is_some_and(|t| t.beat == crate::procedural_sql::StoryBeat::Resolution)
+                    && node.scenario.beat == crate::procedural_sql::StoryBeat::Resolution
                 {
                     let previous = super::snapshot::query_sqlite_relation(&world.open_in_memory()?, evidence_sql)?;
                     let cited = SqlPromptLexemeScanner::extract_normalized_numbers(reason);

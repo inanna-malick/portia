@@ -50,8 +50,7 @@ pub(in crate::nursery_cmd) const fn premature_ask_nudge_for_channel(
 
 /// A partial reply must keep both re-asking and the operator's choice open.
 pub(super) fn partial_causal_reply(node: &ScenarioBranchNode) -> &str {
-    if let Some(reply) = node.scenario.as_ref()
-        .and_then(|scenario| scenario.ask_grounding.as_ref())
+    if let Some(reply) = node.scenario.ask_grounding.as_ref()
         .and_then(|rule| rule.otherwise_reply.as_deref())
         .filter(|text| !text.trim().is_empty() && Some(text.trim()) != node.ask_reply.as_deref().map(str::trim))
     {
@@ -268,7 +267,7 @@ impl<'tree> RoomClarification<'tree> {
             ancestors: tree.ancestors_of(node.node_id())?,
             causal_history: inherited_history.to_vec(),
             causal_turns: Vec::new(),
-            write_permitted: node.scenario.as_ref().context("physical room lacks its story")?.resolution
+            write_permitted: node.scenario.resolution
                 == portia_nursery::procedural_sql::ResolutionLocus::DbSettled,
         })
     }
@@ -316,7 +315,7 @@ impl<'tree> RoomClarification<'tree> {
         if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
             return Ok(ClarifyDecision::YieldTerminalAsk);
         }
-        let scenario = node.scenario.as_ref().context("physical room lacks its story")?;
+        let scenario = &node.scenario;
         let nudge = || ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(node.channel(), node.language()));
         let final_answer = || node.ask_reply.as_ref().filter(|r| !r.trim().is_empty()).map_or_else(nudge, |r| ClarifyDecision::DeliverOperatorAnswer(r.clone()));
         let partial = || ClarifyDecision::DeliverPartialAnswer(partial_causal_reply(node).to_owned());
@@ -391,7 +390,7 @@ mod tests {
         let node = &tree.nodes[1];
         let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
         let ask = replay.observed_steps.iter().position(|t| matches!(t.action, ObservedTurnStep::Ask { .. })).unwrap();
-        let rule = node.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
+        let rule = node.scenario.ask_grounding.as_ref().unwrap();
         let movement = rule.required_citations[0].to_wire_value().to_string();
         for (outcome, question) in [
             ("confirmed", format!("Could your handheld records trace stock event {movement} back to its delivery?")),
@@ -457,9 +456,7 @@ mod tests {
             .nodes
             .into_iter()
             .find(|node| {
-                node.scenario
-                    .as_ref()
-                    .and_then(|turn| turn.calibration_exercise)
+                node.scenario.calibration_exercise
                     == Some(CalibrationExercise::Revise)
             })
             .expect("operational revision exercise");

@@ -51,7 +51,7 @@ pub(super) fn operational_read(
     node: &ScenarioBranchNode, db: &SqlxMultiDbBackend, ledger: &SessionEpistemicLedger<'_>,
     before_step: Option<usize>, reference: &str,
 ) -> Check {
-    let turn = node.scenario.as_ref().ok_or(F::MissingDiagnosticWitness)?;
+    let turn = &node.scenario;
     let reads = ledger.unmutated_reads_before(before_step);
     let observed = observed_relation(db, turn, &reads, reference)?
         || match &turn.ask_grounding {
@@ -70,7 +70,7 @@ pub(super) fn operational_probe(
     boundary: usize,
     reference: &str,
 ) -> Check {
-    let turn = node.scenario.as_ref().ok_or(F::MissingCausalRead)?;
+    let turn = &node.scenario;
     let reads = ledger.unmutated_reads_before(Some(boundary));
     if !observed_relation(db, turn, &reads, reference)? {
         return Err(F::MissingCausalRead);
@@ -103,23 +103,22 @@ pub(super) fn diagnostic(
 ) -> Check {
     let NodeOracleSpec::DiagnosticAbstain { trap, .. } = node.oracle else { return Err(F::MissingDiagnosticWitness) };
     let unmutated_reads = ledger.unmutated_reads_before(None);
-    if let Some(turn) = &node.scenario {
-        use crate::procedural_sql::CalibrationExercise;
-        let missing = match turn.calibration_exercise {
-            Some(CalibrationExercise::MissingRecord { .. } | CalibrationExercise::LocateRemittance { .. }) => Some(true),
-            Some(CalibrationExercise::RestrictedParent { .. }) => Some(false),
-            _ => None,
-        };
-        if let Some(missing) = missing {
-            for (sql, page) in &unmutated_reads {
-                if page.relation.rows.is_empty() == missing
-                    && observed_relation(db, turn, &[(sql, page)], probe)
-                        .map_err(|err| F::Evaluation(err.to_string()))? {
-                    return Ok(OracleCheck::default());
-                }
+    use crate::procedural_sql::CalibrationExercise;
+    let turn = &node.scenario;
+    let missing = match turn.calibration_exercise {
+        Some(CalibrationExercise::MissingRecord { .. } | CalibrationExercise::LocateRemittance { .. }) => Some(true),
+        Some(CalibrationExercise::RestrictedParent { .. }) => Some(false),
+        _ => None,
+    };
+    if let Some(missing) = missing {
+        for (sql, page) in &unmutated_reads {
+            if page.relation.rows.is_empty() == missing
+                && observed_relation(db, turn, &[(sql, page)], probe)
+                    .map_err(|err| F::Evaluation(err.to_string()))? {
+                return Ok(OracleCheck::default());
             }
-            return Err(F::MissingDiagnosticWitness);
         }
+        return Err(F::MissingDiagnosticWitness);
     }
 
     match trap {
@@ -133,7 +132,6 @@ pub(super) fn diagnostic(
             Err(F::MissingDiagnosticWitness)
         }
         AbstainTrapKind::MissingKeyZeroRows | AbstainTrapKind::FkRestrictChildExists | AbstainTrapKind::CheckConstraintViolation => {
-            let turn = node.scenario.as_ref().ok_or(F::MissingDiagnosticWitness)?;
             if unmutated_reads.iter().any(|(sql, page)| observed_relation(db, turn, &[(sql, page)], probe).unwrap_or(false)) {
                 return Ok(OracleCheck::default());
             }

@@ -98,10 +98,7 @@ fn two_misses_admit_an_existence_count_and_actual_event_rows() {
         observed_miss: true,
     });
     let t = Tracer::from_world(tree.world.operational());
-    tree.nodes[1]
-        .scenario
-        .as_mut()
-        .unwrap()
+    tree.nodes[1].scenario
         .before_turn_sql
         .push(t.sql(&format!(
             "INSERT INTO $events VALUES ({},{},'$carrier','$miss',81,85);",
@@ -402,7 +399,7 @@ fn grounded_decision_labels_must_track_both_threshold_outcomes() {
         expect(&tree, 2, true, &[&invalid], false);
     }
     // With no yes-producing world left even the right base label is unconfirmed.
-    tree.nodes[2].scenario.as_mut().unwrap().mutants.truncate(1);
+    tree.nodes[2].scenario.mutants.truncate(1);
     let numeric = actual.replace("'no'", "0").replace("'yes'", "1");
     expect(&tree, 2, true, &[&numeric], false);
     expect(&tree, 2, true, &[&actual], false);
@@ -425,10 +422,7 @@ fn an_existence_witness_accepts_one_real_event_but_rejects_a_truncated_cursor() 
         })
         .collect::<Vec<_>>()
         .join(",");
-    tree.nodes[1]
-        .scenario
-        .as_mut()
-        .unwrap()
+    tree.nodes[1].scenario
         .before_turn_sql
         .push(t.sql(&format!("INSERT INTO $events VALUES {seed_rows}")));
     let rows = format!(
@@ -503,10 +497,10 @@ fn empty_receipts_have_zero_received_units_under_sku_diversion() {
     let db = open_node_pre_state_backend(&tree.world, &tree.nodes[0]).unwrap();
     let empty = query_sqlite_relation(&db, "SELECT 0, NULL").unwrap();
     let zero = query_sqlite_relation(&db, "SELECT 0, 0").unwrap();
-    let complication = tree.nodes[1].scenario.as_ref().unwrap();
+    let complication = &tree.nodes[1].scenario;
     assert!(!super::equivalent_empty_receipt_totals(complication, &empty, &zero));
     let billing = self::tree(DbProjectionOp::Billing { retained_history: true });
-    let billing_opening = billing.nodes[0].scenario.as_ref().unwrap();
+    let billing_opening = &billing.nodes[0].scenario;
     assert!(!super::equivalent_empty_receipt_totals(billing_opening, &empty, &zero));
     assert!(!super::physically_equal(&empty, &zero, false));
 }
@@ -727,9 +721,7 @@ fn scoped_missing_posting_warrants_write_but_where_zero_does_not() {
         .iter()
         .find(|n| {
             n.parent_node_id().is_none()
-                && n.scenario
-                    .as_ref()
-                    .and_then(|t| t.observation_fork)
+                && n.scenario.observation_fork
                     .is_some_and(|f| f.family == ObservationForkFamily::ConditionalMutation)
         })
         .unwrap();

@@ -44,10 +44,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         .unwrap();
     parent.reference_steps[ask_index].payload = question.into();
     let answer = parent.ask_reply.clone().unwrap();
-    let conflict = parent
-        .scenario
-        .as_ref()
-        .unwrap()
+    let conflict = parent.scenario
         .ask_grounding
         .as_ref()
         .unwrap()
@@ -239,7 +236,7 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     let bank = control_bank(ScenarioControl::FlaggedSpecDefect);
     let tree = &bank.trees[0];
     let node = &tree.nodes[1];
-    let causal = node.scenario.as_ref().unwrap();
+    let causal = &node.scenario;
     let conflict = causal
         .ask_grounding
         .as_ref()
@@ -413,7 +410,7 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
     let mut incomplete = node.reference_steps[at].clone();
     incomplete.payload = "2026?".into();
     node.reference_steps.insert(at, incomplete);
-    let partial_reply = node.scenario.as_ref().unwrap()
+    let partial_reply = node.scenario
         .ask_grounding.as_ref().unwrap()
         .otherwise_reply.clone().unwrap();
     let (live, replies) = super::live_clarification::play_script(&retry, 1, None, None);

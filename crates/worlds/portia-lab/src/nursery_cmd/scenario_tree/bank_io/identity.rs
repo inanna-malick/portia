@@ -416,6 +416,26 @@ mod tests {
     }
 
     #[test]
+    fn published_banks_decode_with_their_authored_causal_turns() -> Result<()> {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
+        let mut count = 0;
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "json") { continue; }
+            // The loader authenticates the original serialized material and its typed round trip.
+            let bank = super::super::load_scenario_bank_json(&path)?;
+            for tree in &bank.trees {
+                for node in &tree.nodes {
+                    assert_eq!(node.scenario.arc, tree.world.operational().story_arc());
+                    count += 1;
+                }
+            }
+        }
+        ensure!(count > 0, "published SQL bank inventory has no nodes");
+        Ok(())
+    }
+
+    #[test]
     fn published_transfer_banks_bind_the_complete_pinned_corpus_and_both_independent_datasets() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("transfer.json");

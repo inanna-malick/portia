@@ -42,9 +42,8 @@ pub use snapshot::{
 
 /// Apply the operator-independent events at the start of a beat atomically.
 fn commit_turn_events(conn: &SqlxMultiDbBackend, node: &ScenarioBranchNode) -> Result<bool> {
-    let Some(turn) = node.scenario.as_ref().filter(|turn| !turn.before_turn_sql.is_empty()) else {
-        return Ok(false);
-    };
+    let turn = &node.scenario;
+    if turn.before_turn_sql.is_empty() { return Ok(false); }
     let pool = snapshot::sqlite_pool(conn)?;
     conn.block_on(async {
         let mut tx = pool.begin().await?;
@@ -66,7 +65,7 @@ pub fn apply_turn_world_events(driver: &mut portia_sql::session::LiveSqlSessionD
 }
 
 pub fn apply_turn_world_events_to_snapshot(path: &Path, node: &ScenarioBranchNode) -> Result<()> {
-    if node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty()) {
+    if !node.scenario.before_turn_sql.is_empty() {
         commit_turn_events(&SqlxMultiDbBackend::open(DbTarget::SqliteFile(path.into()))?, node)?;
     }
     Ok(())

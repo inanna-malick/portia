@@ -35,7 +35,7 @@ pub(crate) fn domain_node(
 /// before repair; a follow-up can subsequently discover the rest of the catalog.
 pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Vec<String> {
     use crate::procedural_sql::{schema::causal::entity::BusinessEntity, CalibrationExercise};
-    let exercise = node.scenario.as_ref().and_then(|turn| turn.calibration_exercise);
+    let exercise = node.scenario.calibration_exercise;
     if exercise == Some(CalibrationExercise::StatementRecipient) {
         if let NodeOracleSpec::ReadQuery { required_tables, .. } = &node.oracle {
             // The observed statement determines whether its FK needs a second probe.
@@ -69,7 +69,7 @@ pub fn discovery_tables(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -
     }
 
     let mut tables = BTreeSet::new();
-    let mut reads: Vec<&str> = node.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)).collect();
+    let mut reads: Vec<&str> = node.scenario.evidence_sql.iter().map(String::as_str).collect();
     match &node.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, required_tables, .. } => {
             tables.extend(required_tables.iter().cloned());
@@ -148,7 +148,7 @@ fn calibration_dispatch_observation(world: &ProceduralSqlWorld) -> Option<bool> 
 impl ScenarioBranchNode {
     fn discovery_steps(&self, entering: &mut NodeWorldState, tables: &[String]) -> (Vec<ReferenceTurnStep>, bool) {
         use crate::procedural_sql::CalibrationExercise::{RelatedCount, StatementRecipient};
-        let single = self.scenario.as_ref().is_some_and(|turn| matches!(turn.calibration_exercise, Some(StatementRecipient | RelatedCount)));
+        let single = matches!(self.scenario.calibration_exercise, Some(StatementRecipient | RelatedCount));
         build_probe_steps(entering, tables, single)
     }
 
@@ -171,7 +171,7 @@ impl ScenarioBranchNode {
 }
 
 pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioBranchNode) -> Result<()> {
-    let turn = node.scenario.as_ref().context("missing operational turn")?;
+    let turn = &node.scenario;
     let db = open_node_pre_state_backend(world, node)?;
     let mut exiting = node.transition.entering.clone();
     exiting.committed_dml_history.extend(turn.before_turn_sql.iter().cloned());
@@ -261,7 +261,7 @@ pub(crate) fn hydrate_reference(world: &ProceduralSqlWorld, node: &mut ScenarioB
         NodeOracleSpec::ChitchatAsk =>
             anyhow::bail!("a causal operator turn must specify its post-clarification outcome"),
     }
-    node.scenario.as_mut().context("missing operational turn")?.observation_fork = fork;
+    node.scenario.observation_fork = fork;
     node.reference_steps = steps;
     node.transition.exiting = exiting;
     Ok(())

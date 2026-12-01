@@ -714,9 +714,9 @@ fn playtest_restores_the_original_suspension_after_the_ask_becomes_recognized() 
     });
     let mut tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0)?;
     let partial = "Which off-database evidence should I check?";
-    tree.nodes[1].scenario.as_mut().unwrap().ask_grounding.as_mut().unwrap().otherwise_reply = Some(partial.into());
+    tree.nodes[1].scenario.ask_grounding.as_mut().unwrap().otherwise_reply = Some(partial.into());
     let node = &tree.nodes[1];
-    let scenario = node.scenario.as_ref().unwrap();
+    let scenario = &node.scenario;
     let replay = replay_lineage_on_live_driver(&tree, node.node_id())?;
     let ask = replay.observed_steps.iter().position(|t| t.action.mode() == Mode::Ask).unwrap();
     let question = replay.observed_steps[ask].action.text();

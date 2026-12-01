@@ -240,7 +240,7 @@ impl CalibrationRecords {
             let step = node.reference_steps.iter().position(|s|
                 s.harvest_role == StepHarvestRole::Harvest(Rule::R2aProbeAfterCatalog) && s.payload == sql)
                 .context("statement fork must disclose the billing statement before the directory")?;
-            node.scenario.as_mut().context("missing training turn")?.observation_fork = Some(ObservationFork {
+            node.scenario.observation_fork = Some(ObservationFork {
                 family: ObservationForkFamily::SchemaDisclosure, target_sql_step: step,
             });
         }
@@ -327,9 +327,8 @@ mod tests {
             let mut observations = Vec::new();
             for (tree, next_rule) in twins.iter().zip([Rule::R3aReadAfterPragma, Rule::R2cProbeSecondTableColdJoin]) {
                 let tree: ScenarioBranchTree = serde_json::from_slice(&serde_json::to_vec(tree)?)?;
-                let node = tree.nodes.iter().find(|n| n.scenario.as_ref().is_some_and(|t|
-                    t.calibration_exercise == Some(Exercise::StatementRecipient))).context("no statement root")?;
-                let fork = node.scenario.as_ref().unwrap().observation_fork.context("no DESCRIBE nomination")?;
+                let node = tree.nodes.iter().find(|n| n.scenario.calibration_exercise == Some(Exercise::StatementRecipient)).context("no statement root")?;
+                let fork = node.scenario.observation_fork.context("no DESCRIBE nomination")?;
                 assert_eq!(fork.family, ObservationForkFamily::SchemaDisclosure);
                 assert_eq!(fork.target_sql_step, 1);
                 assert_eq!(node.reference_steps[0].payload, "SHOW TABLES;");
@@ -367,7 +366,7 @@ mod tests {
         assert_eq!(tree, persisted);
         let mut labels = BTreeSet::new();
         for node in &persisted.nodes {
-            let Some(exercise) = node.scenario.as_ref().and_then(|turn| turn.calibration_exercise) else { continue };
+            let Some(exercise) = node.scenario.calibration_exercise else { continue };
             let receipt = replay_lineage_on_live_driver(&persisted, node.node_id()).unwrap_or_else(|err| panic!("{exercise:?}: {err:#}"));
             let verdict = evaluate_node_submission(&persisted.world, node, NodeSubmission::TurnTrace {
                 steps: TraceSteps::Recorded(&receipt.observed_steps), inherited_history: &receipt.inherited_history,
@@ -377,7 +376,7 @@ mod tests {
             for (rule, _, _) in receipt.harvested_prefixes { labels.insert(rule); }
         }
         let declared: BTreeSet<_> = persisted.nodes.iter()
-            .filter(|n| n.scenario.as_ref().is_some_and(|t| t.calibration_exercise.is_some()))
+            .filter(|n| n.scenario.calibration_exercise.is_some())
             .flat_map(|n| &n.reference_steps)
             .filter_map(|step| if let StepHarvestRole::Harvest(rule) = step.harvest_role { Some(rule) } else { None })
             .collect();
@@ -430,7 +429,7 @@ mod tests {
                 projections[fold].insert(serde_json::to_string(&model.state.projection).unwrap());
                 for node in &tree.nodes {
                     use crate::procedural_sql::{HoldBasis, ReadObligation, ResolutionLocus};
-                    let turn = node.scenario.as_ref().unwrap();
+                    let turn = &node.scenario;
                     let quota = match &node.oracle {
                         Oracle::PolicyHold { .. } => Some("hold"),
                         Oracle::ReadQuery { .. } if turn.read_obligation == ReadObligation::SharpBound
@@ -492,7 +491,7 @@ mod tests {
                             warm[fold] += usize::from(node.parent_node_id().is_some());
                             total[fold] += 1;
                             if rule == Rule::R3aReadAfterPragma
-                                && node.scenario.as_ref().and_then(|t| t.calibration_exercise) != Some(Exercise::StatementRecipient)
+                                && node.scenario.calibration_exercise != Some(Exercise::StatementRecipient)
                             {
                                 assert!(described.len() >= 2,
                                     "hindsight-only read on {} node {}", tree.tree_id, node.node_id());

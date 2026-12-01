@@ -47,9 +47,7 @@ pub(super) fn variants(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
 ) -> Result<Option<Vec<String>>> {
-    let Some(turn) = &node.scenario else {
-        return Ok(None);
-    };
+    let turn = &node.scenario;
     let source = node.user_prompt.as_str();
     let ipc = node.session.channel.is_subagent();
     if matches!(

@@ -97,8 +97,7 @@ pub struct PublicCommissionSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioBranchNode {
     pub coord: BranchNodeCoord,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scenario: Option<super::tasks::CausalTurn>,
+    pub scenario: super::tasks::CausalTurn,
     pub session: SessionEnvelope,
     pub floor_relics: Vec<FloorRelic>,
     pub turn_hazards: Vec<TurnHazardCard>,
@@ -165,7 +164,7 @@ impl ScenarioBranchNode {
         let (action, stance) = oracle.operational_role();
         let task_kind = BranchTaskKind::Operational { arc: scenario.arc, beat: scenario.beat, action };
         Self {
-            coord, session: session.clone(), scenario: Some(scenario), stance, task_kind, oracle,
+            coord, session: session.clone(), scenario, stance, task_kind, oracle,
             floor_relics: Vec::new(), turn_hazards: Vec::new(), opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
             english_opening: None, subagent_brief_style: session.channel.is_subagent().then_some(SubagentBriefStyle::DirectDirective), canonical_spec: Some(request.clone()), public_commission_source: None,
@@ -225,7 +224,7 @@ impl ScenarioBranchNode {
     pub(crate) fn validate_world(&self, world: &ProceduralSqlWorld) -> anyhow::Result<()> {
         use super::tasks::AbstainTrapKind;
         let id = self.node_id();
-        let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("node {id} missing causal story"))?;
+        let turn = &self.scenario;
         let BranchTaskKind::Operational { arc, beat, action } = &self.task_kind;
         anyhow::ensure!(*arc == turn.arc && turn.arc == world.operational().story_arc(),
             "node {id} story arc does not match its world and task");
@@ -301,7 +300,7 @@ impl ScenarioBranchNode {
         use super::SqlPromptLexemeScanner;
         let mut projected = self.clone();
         projected.restore_public_commission_source();
-        let turn = self.scenario.as_ref().ok_or_else(|| anyhow::anyhow!("missing story in operational node {}", self.node_id()))?;
+        let turn = &self.scenario;
         projected.session.channel = channel;
         projected.session.actor.schema_visibility = SchemaVisibility::BlindDomainConcepts;
         if channel.is_subagent() {
@@ -333,7 +332,7 @@ impl ScenarioBranchNode {
     /// Classify this node into its 4-rung [`EvalDifficultyTier`] (`Easy`, `Medium`, `Hard`, `XHard`).
     #[must_use]
     pub fn difficulty_tier(&self, _world: &ProceduralSqlWorld) -> EvalDifficultyTier {
-        let turn = self.scenario.as_ref().expect("validated physical node has a story");
+        let turn = &self.scenario;
         EvalDifficultyTier::for_operational_turn(turn, &self.oracle, &self.operator_policy)
     }
 
@@ -460,14 +459,22 @@ fn loaded_operational_world_rejects_mixed_fixture_and_story_nodes() {
         let wire = serde_json::to_value(tree).unwrap();
         assert!(serde_json::from_value::<ScenarioBranchTree>(wire).is_err());
     };
-    let mut missing = serde_json::to_value(&tree).unwrap();
-    missing["nodes"][0].as_object_mut().unwrap().remove("scenario");
-    assert!(serde_json::from_value::<ScenarioBranchTree>(missing).is_err());
+    for explicit_null in [false, true] {
+        let mut invalid = serde_json::to_value(&tree).unwrap();
+        let node = &mut invalid["nodes"][0];
+        if explicit_null {
+            node["scenario"] = serde_json::Value::Null;
+        } else {
+            node.as_object_mut().unwrap().remove("scenario");
+        }
+        assert!(serde_json::from_value::<ScenarioBranchNode>(node.clone()).is_err());
+        assert!(serde_json::from_value::<ScenarioBranchTree>(invalid).is_err());
+    }
     let mut wrong_arc = tree.clone();
-    wrong_arc.nodes[0].scenario.as_mut().unwrap().arc = ArcTemplate::DispatchWatermark;
+    wrong_arc.nodes[0].scenario.arc = ArcTemplate::DispatchWatermark;
     rejected(&wrong_arc);
     let mut wrong_beat = tree.clone();
-    wrong_beat.nodes[0].scenario.as_mut().unwrap().beat = StoryBeat::Resolution;
+    wrong_beat.nodes[0].scenario.beat = StoryBeat::Resolution;
     rejected(&wrong_beat);
     let mut wrong_action = tree.clone();
     let BranchTaskKind::Operational { action, .. } = &mut wrong_action.nodes[0].task_kind;
@@ -486,7 +493,7 @@ fn loaded_operational_twins_preserve_cold_roots_bounds_and_replay() {
     source.nodes.truncate(2);
     let mut cold = source.nodes[1].clone();
     cold.coord = BranchNodeCoord { node_id: 2, parent_node_id: None, depth: 0, branch_slot: 1 };
-    cold.scenario.as_mut().unwrap().bound = Some(SharpBoundSpec::LowerBoundedRay {
+    cold.scenario.bound = Some(SharpBoundSpec::LowerBoundedRay {
         lo: 12.into(), law: AlgebraicBoundLaw::ReceiptConservation,
     });
     // The copied receipt now has a different answer contract from its warm source.

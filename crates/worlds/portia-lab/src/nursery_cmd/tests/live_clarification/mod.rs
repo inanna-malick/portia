@@ -319,7 +319,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
         .nodes
         .iter()
         .find(|n| {
-            n.scenario.as_ref().and_then(|s| s.calibration_exercise)
+            n.scenario.calibration_exercise
                 == Some(CalibrationExercise::Greeting)
         })
         .unwrap();
@@ -349,7 +349,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
     ).unwrap();
     for (tree, expects_question) in [(&one, false), (&several, true)] {
         let room = tree.nodes.iter().find(|n| n.parent_node_id().is_none() && matches!(
-            n.scenario.as_ref().and_then(|s| s.calibration_exercise),
+            n.scenario.calibration_exercise,
             Some(CalibrationExercise::LocateRemittance { .. })
         )).unwrap();
         let (receipt, replies) = run_calibration(tree, room);
@@ -368,7 +368,7 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
             DbProjectionOp::Receiving { evidence },
         );
         let room = &mut tree.nodes[1];
-        let rule = room.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
+        let rule = room.scenario.ask_grounding.as_ref().unwrap();
         let m = rule.required_citations[0].to_wire_value();
         let a = rule.same_row_facts[1][0].value.to_wire_value();
         let b = rule.same_row_facts[2][0].value.to_wire_value();
@@ -571,7 +571,7 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
     use portia_nursery::procedural_sql::{NodeEvalVerdict, ObservedTurnStep, OracleFailure, ReceiptEvidence};
     let tree = physical_tree(WorldPartition::HeldOutEval, DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase });
     let node = &tree.nodes[1];
-    let rule = node.scenario.as_ref().unwrap().ask_grounding.as_ref().unwrap();
+    let rule = node.scenario.ask_grounding.as_ref().unwrap();
     let movement = rule.required_citations[0].to_wire_value().to_string();
     let actual = node.ask_reply.clone().unwrap();
     let nonfinal = rule.otherwise_reply.clone().unwrap();

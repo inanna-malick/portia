@@ -139,10 +139,7 @@ fn locate(
         .iter()
         .position(|s| s.mode == Mode::Read && s.payload == sql)
         .context("missing remittance lookup")?;
-    node.scenario
-        .as_mut()
-        .context("missing remittance scenario")?
-        .observation_fork = Some(ObservationFork {
+    node.scenario.observation_fork = Some(ObservationFork {
         family: ObservationForkFamily::CandidateCardinality,
         target_sql_step: index,
     });
@@ -260,9 +257,7 @@ mod tests {
                     .nodes
                     .iter()
                     .filter(|n| {
-                        n.scenario
-                            .as_ref()
-                            .and_then(|t| t.observation_fork.as_ref())
+                        n.scenario.observation_fork.as_ref()
                             .is_some_and(|f| {
                                 f.family == ObservationForkFamily::CandidateCardinality
                             })
@@ -270,10 +265,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(sources.len(), 2);
                 for (entry, n) in sources.into_iter().enumerate() {
-                    let step = n
-                        .scenario
-                        .as_ref()
-                        .unwrap()
+                    let step = n.scenario
                         .observation_fork
                         .as_ref()
                         .unwrap()

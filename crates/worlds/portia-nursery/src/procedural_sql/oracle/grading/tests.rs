@@ -254,7 +254,7 @@ fn causal_read_mutants_require_the_verified_final_cursor() {
     turn.mutants.push(PredicateMutant {kind: PredicateBoundary::MissingFilter,
         sql: format!("DELETE FROM {table} WHERE {key} = (SELECT MAX({key}) FROM {table})")});
     node.oracle = NodeOracleSpec::ReadQuery { reference_sql: reference.clone(), ordered: false, required_tables: vec![world.operational_schemas()[0].table_name.clone()] };
-    node.scenario = Some(turn);
+    node.scenario = turn;
     let mut driver = world.open_session_driver_with_policy(portia_core::SessionWritePolicy::ConfirmWrites, &[]).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let answer = recorded_db_turn(&mut driver, Mode::Read, &reference);
@@ -300,7 +300,7 @@ fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_requir
     turn.read_obligation = ReadObligation::Threshold {comparison:ThresholdComparison::AtMost, target:1,
         witnesses:vec![BoundWitness::NonNegativeMeanRowsSql(support.clone()), BoundWitness::LowerSql(coarse.clone())]};
     node.oracle = NodeOracleSpec::ReadQuery {reference_sql:threshold_sql.clone(), ordered:false, required_tables:vec![run.to_owned()]};
-    node.scenario=Some(turn.clone());
+    node.scenario = turn.clone();
     for sql in [&threshold_sql, &one_member, &coarse] {
         let verdict = evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(sql));
         assert!(verdict.is_pass(), "{sql}: {verdict:?}");
@@ -334,7 +334,7 @@ fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_requir
     node.oracle = NodeOracleSpec::ReadQuery {reference_sql, ordered:false, required_tables:vec![run.to_owned()]};
     turn.read_obligation = ReadObligation::Threshold {comparison:ThresholdComparison::AtMost, target:threshold,
         witnesses:vec![BoundWitness::NonNegativeMeanRowsSql(support.clone())]};
-    node.scenario = Some(turn.clone());
+    node.scenario = turn.clone();
     let mut driver = world.open_session_driver_with_policy(portia_core::SessionWritePolicy::ConfirmWrites, &[]).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let first_sql = format!("{support} ORDER BY ABS({metric}) DESC, {key} LIMIT 1");
@@ -353,7 +353,7 @@ fn causal_threshold_accepts_sufficient_visible_subsets_and_tight_requests_requir
     let combined = grade_recording(&world, &node, &[first, second, finish]);
     assert!(combined.is_pass(), "{combined:?}");
     turn.read_obligation=ReadObligation::SharpBound;
-    node.scenario=Some(turn);
+    node.scenario = turn;
     node.oracle=NodeOracleSpec::ReadQuery {reference_sql:total_sql.clone(), ordered:false, required_tables:vec![run.to_owned()]};
     assert!(evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&total_sql)).is_pass());
     assert!(!evaluate_node_submission(&world, &node, NodeSubmission::SingleSql(&coarse)).is_pass());
@@ -381,7 +381,7 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
         required_reads: vec![reference.into()], required_citations: vec![SqlScalar::Int(3), SqlScalar::Int(210)],
         question_topics: vec!["floor".into()], accepted_questions: vec![question.into(), "¿Devuelvo el límite inferior de 210 segundos para 3 registros?".into()], ..Default::default()
     });
-    node.scenario = Some(causal);
+    node.scenario = causal;
     driver.set_read_only(true).unwrap();
     let ask = |node: &ScenarioBranchNode, turns: &[EvidenceTurn], q| assess_causal_ask(driver.backend(), node, &[], turns, q);
     assert_eq!(ask(&node, std::slice::from_ref(&visible), question), A::ProbeFirst);
@@ -392,7 +392,7 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
     assert_eq!(ask(&node, &real, "Floor?"), A::WrongTopic);
     assert_eq!(ask(&node, &real, "Should I use the floor for -3 rows / 210 seconds?"), A::UnvettedClarification);
     assert_eq!(ask(&node, &real, "Should I use the floor for 3 rows / 210 seconds?"), A::UnvettedClarification);
-    let rule = node.scenario.as_mut().unwrap().ask_grounding.as_mut().unwrap();
+    let rule = node.scenario.ask_grounding.as_mut().unwrap();
     rule.same_row_facts[0][0].value = SqlScalar::Int(22);
     assert_eq!(ask(&node, &real, question), A::ProbeFirst);
     assert_eq!(query_sqlite_relation(driver.backend(), "SELECT COUNT(*) FROM moves").unwrap().rows, vec![vec![SqlScalar::Int(3)]]);
@@ -402,14 +402,14 @@ fn clarification_requires_observed_correlated_rows_and_certified_aggregates_befo
 fn registered_room_events_bind_each_read_to_the_epoch_where_it_was_seen() {
     use crate::procedural_sql::{apply_turn_world_events, calibration_corpus_for_channel, CalibrationExercise, InteractionChannel};
     let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 137, None).remove(0);
-    let calibration = tree.nodes.iter().find(|n| n.scenario.as_ref().and_then(|s| s.calibration_exercise) == Some(CalibrationExercise::Revise)).unwrap();
+    let calibration = tree.nodes.iter().find(|n| n.scenario.calibration_exercise == Some(CalibrationExercise::Revise)).unwrap();
     let NodeOracleSpec::CommitWrite { causal_probe_sql, initial_write_sql, committed_sql, .. } = &calibration.oracle else { panic!() };
     let mut root = tree.nodes[0].clone();
     let mut next = tree.nodes[1].clone();
     let mut current = tree.nodes[2].clone();
-    root.scenario.as_mut().unwrap().before_turn_sql = vec![initial_write_sql.clone()];
-    next.scenario.as_mut().unwrap().before_turn_sql = vec![committed_sql.clone()];
-    current.scenario.as_mut().unwrap().before_turn_sql.clear();
+    root.scenario.before_turn_sql = vec![initial_write_sql.clone()];
+    next.scenario.before_turn_sql = vec![committed_sql.clone()];
+    current.scenario.before_turn_sql.clear();
 
     let mut driver = tree.world.open_session_driver_with_policy(portia_core::SessionWritePolicy::ConfirmWrites, &[]).unwrap();
     apply_turn_world_events(&mut driver, &root).unwrap();

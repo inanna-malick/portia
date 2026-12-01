@@ -435,7 +435,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
         if wave_idx > 0 {
             temp_driver.begin_new_task();
         }
-        if anc_node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty()) {
+        if !anc_node.scenario.before_turn_sql.is_empty() {
             temp_driver.set_read_only(false)?;
             portia_nursery::procedural_sql::apply_turn_world_events(&mut temp_driver, anc_node)?;
         }
@@ -494,7 +494,7 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
     if let Some(path) = snapshot {
         // Historical rooms declare their canonical checkpoint in entering.committed_dml_history.
         // External beats instead need the replayed epoch, including each intervening operator event.
-        if !lineage[..ancestor_count].iter().any(|node| node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty())) {
+        if !lineage[..ancestor_count].iter().any(|node| !node.scenario.before_turn_sql.is_empty()) {
             portia_nursery::procedural_sql::write_node_pre_state_sqlite_file(&tree.world, lineage[ancestor_count], path)?;
             frontier.sqlite_path = Some(path.to_path_buf());
             return Ok(frontier);
