@@ -12,7 +12,7 @@ use crate::ir::lowered_plan::{
 use crate::ir::{Circuit, HostSpan, Organ};
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{effective_rmsnorm_scale, StateMatrix};
-use crate::wire::{WireCartridgeManifestJson, WireVocabChannelPatchJson};
+use crate::wire::{HeadwindAudit, WireCartridgeManifestJson, WireVocabChannelPatchJson};
 use anyhow::{bail, Context, Result};
 use portia_core::{MountPolicy, RmsNormWeightConvention};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ const fn default_control_seed() -> u64 {
 }
 
 /// Authored destination and diagnostic document. Only the common publisher performs file I/O.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NativeControlArtifact {
     pub path: PathBuf,
     pub document: serde_json::Value,
@@ -52,7 +52,7 @@ impl NativeControlArtifact {
 }
 
 /// In-memory native coefficients, held-out measurements and requested control artifacts.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NativeRealization {
     /// Outcomes under raw and scaffolded calibration prompts, grouped by obligation and domain.
     pub scaffold_guard_outcomes: super::StanceGuardSummary,
@@ -69,9 +69,39 @@ pub struct NativeRealization {
     pub dev_neg_max_gate_bf16: Option<f64>,
     pub dev_neg_exact_zero_fraction: Option<f64>,
     pub manifest: WireCartridgeManifestJson,
-    pub(crate) installed: bool,
+    #[serde(skip)]
+    pub(super) installed_sha256: Option<[u8; 32]>,
+    pub(super) pending_headwinds: Vec<HeadwindAudit>,
     pub(crate) source_sha256: String,
     pub realized_groups: std::collections::BTreeSet<usize>,
+}
+
+impl NativeRealization {
+    /// Conditional headwinds carried into a staged join retain their original executable binding.
+    pub fn headwind_sources(&self) -> impl Iterator<Item = &HeadwindAudit> {
+        self.manifest.bisimulation_receipt.iter()
+            .flat_map(|receipt| &receipt.headwind_audits)
+            .chain(&self.pending_headwinds)
+    }
+
+    fn content_sha256(&self) -> Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash.update(b"portia.installed.native-realization.v1\0");
+        serde_json::to_writer(&mut hash, self)?;
+        Ok(hash.finalize().into())
+    }
+
+    /// Called only after the native producer has measured the installed source.
+    pub(super) fn seal_installed(&mut self) -> Result<()> {
+        self.installed_sha256 = Some(self.content_sha256()?);
+        Ok(())
+    }
+
+    pub fn verify_installed(&self) -> Result<()> {
+        let expected = self.installed_sha256.context("a native fixture cannot be published as a verified fit")?;
+        anyhow::ensure!(expected == self.content_sha256()?, "native realization changed after installed measurement");
+        Ok(())
+    }
 }
 
 /// Base native MLP weights supplied for `StaticPlacementMode::NativeSlotReplace`.

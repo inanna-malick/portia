@@ -109,7 +109,8 @@ fn emit_zero_widen_identity_bundle(
         native_replaced_slots: 0,
         annotations,
         source_sha256: String::new(),
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         realized_groups: Default::default(),
         controls: vec![],
         bisimulation_holds: true,
@@ -440,7 +441,9 @@ pub fn realize_native_category(
     anyhow::ensure!(installed_width.is_none_or(|width| width == candidate.manifest.base_intermediate_size), "native output width differs from installed checkpoint");
     use sha2::{Digest, Sha256};
     candidate.source_sha256 = format!("{:x}", Sha256::digest(raw.as_bytes()));
-    candidate.installed = installed.is_some() && !allow_synthetic;
+    if installed.is_some() && !allow_synthetic {
+        candidate.seal_installed()?;
+    }
     Ok(candidate)
 }
 
@@ -709,7 +712,8 @@ fn evaluate(input_json: &Path, raw: &str, spec: CategoryCompileOptions, plan: Pl
         native_replaced_slots: native_emitted,
         annotations,
         source_sha256: String::new(),
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         realized_groups: Default::default(),
         controls: sham_control.into_iter().chain(ab_controls).chain(lp_out_opt).collect(),
         bisimulation_holds: bisim_ok,
