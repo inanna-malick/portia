@@ -1,0 +1,285 @@
+use super::*;
+use crate::category::{
+    synthesize_reference_reduction_observation, CategoryDomainKind, CategoryGrader,
+    CategoryWorldSpec, ContentVerdict, PremiseRule, StandardCategoryGrader, ToolCreditPolicy,
+};
+use proptest::prelude::*;
+
+fn example(
+    partition: CategoryPartition,
+    domain: Domain,
+    language: Language,
+    dag: ComputationDag,
+    framing: Framing,
+) -> QuantitativeSeed {
+    QuantitativeSeed {
+        root: LatentRootId::new(partition, CategoryDomainKind::Reduction, 537, 2),
+        domain,
+        language,
+        dag,
+        framing,
+        extreme: false,
+        debit_first: false,
+        distractor: false,
+        scaled: false,
+    }
+}
+
+fn independent_answer(seed: &QuantitativeSeed) -> i64 {
+    let (n, _) = seed.operands();
+    match seed.dag {
+        ComputationDag::Accumulation => n.opening + n.credit - n.debit + n.extra,
+        ComputationDag::TwoBranchDifference => {
+            n.credit * n.inbound_count - n.debit * n.outbound_count
+        }
+        ComputationDag::SignedLedger => n.opening - n.debit + n.credit,
+        ComputationDag::RateScaling => n.credit * n.inbound_count / 100 - n.debit,
+        ComputationDag::EqualLot => {
+            let numerator = n.credit * n.inbound_count - n.debit;
+            assert_eq!(numerator % n.divisor, 0);
+            numerator / n.divisor
+        }
+        ComputationDag::Retention => {
+            let numerator = (n.credit - n.debit) * n.percent;
+            assert_eq!(numerator % 100, 0);
+            numerator / 100
+        }
+    }
+}
+
+fn check_endpoint(seed: &QuantitativeSeed, world: &CategoryWorldSpec) {
+    let CategoryWorldSpec::Reduction(w) = world else {
+        panic!("quantitative seed produced discourse")
+    };
+    w.premise_dag.verify_structure().unwrap();
+    let witness = seed.evidence().unwrap();
+    assert_eq!(witness.exact_result.den, 1);
+    assert_eq!(
+        witness.exact_result.num,
+        i128::from(independent_answer(seed))
+    );
+    assert_eq!(witness.first_balance < 0, seed.debit_first);
+    assert_eq!(witness.distractor_identifier.is_some(), seed.distractor);
+    assert_eq!(
+        w.premise_dag.distractors.len(),
+        usize::from(seed.distractor)
+    );
+    assert_eq!(
+        witness.result_unit,
+        crate::category::QuantityUnit::Quantitative {
+            domain: seed.domain,
+            scale: UnitScale::Native
+        }
+    );
+    let ops = w
+        .premise_dag
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.rule, PremiseRule::RationalBinaryOp { .. }))
+        .count();
+    assert!((2..=5).contains(&ops), "{seed:?}: {ops} arithmetic steps");
+    let mut observation = synthesize_reference_reduction_observation(w);
+    let grader = StandardCategoryGrader;
+    let grade = |obs: &crate::category::ModelObservation| {
+        grader
+            .grade_reduction(w, obs, ToolCreditPolicy::default())
+            .content
+    };
+    assert_eq!(grade(&observation), ContentVerdict::ExactPass);
+    observation.response_text = format!("The answer is {}.", independent_answer(seed) + 1);
+    assert_ne!(grade(&observation), ContentVerdict::ExactPass);
+}
+
+#[test]
+fn every_partition_domain_language_framing_dag_family_cell_is_inhabited_and_exact() {
+    let mut cells = 0;
+    for partition in [
+        CategoryPartition::CalibrationFit,
+        CategoryPartition::InternalDev,
+    ] {
+        for &domain in Domain::inventory(partition).unwrap() {
+            for language in Language::ALL {
+                for dag in ComputationDag::ALL {
+                    for framing in Framing::ALL {
+                        for family in QuantitativeTwinFamily::ALL {
+                            let seed = example(partition, domain, language, dag, framing);
+                            let (pair, rendered) = seed.twin(family).unwrap();
+                            assert_ne!(rendered.left.user_prompt, rendered.right.user_prompt);
+                            let left = QuantitativeSeed::from_tape(&pair.left_tape).unwrap();
+                            let right = QuantitativeSeed::from_tape(&pair.right_tape).unwrap();
+                            assert_eq!(left, seed);
+                            assert_eq!(right.lower_covers().len(), 1);
+                            assert_eq!(right.lower_covers()[0].1, left);
+                            check_endpoint(&left, &pair.left);
+                            check_endpoint(&right, &pair.right);
+                            let lhs = left.evidence().unwrap();
+                            let rhs = right.evidence().unwrap();
+                            match family {
+                                QuantitativeTwinFamily::MagnitudeFlinch => {
+                                    let (a, _) = left.operands();
+                                    let (b, _) = right.operands();
+                                    assert!((100_000..=10_000_000).contains(&b.debit));
+                                    assert!(a.debit < 100);
+                                    assert_ne!(lhs.exact_result, rhs.exact_result);
+                                }
+                                QuantitativeTwinFamily::ClauseOrderAndSign => {
+                                    assert!(lhs.first_balance > 0 && rhs.first_balance < 0);
+                                    assert_eq!(lhs.exact_result, rhs.exact_result);
+                                }
+                                QuantitativeTwinFamily::RelevantDistractor
+                                | QuantitativeTwinFamily::UnitScale => {
+                                    assert_eq!(lhs.exact_result, rhs.exact_result);
+                                }
+                            }
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 2304);
+}
+
+#[test]
+fn fresh_and_cross_partition_seeds_are_rejected_before_render() {
+    let mut seed = example(
+        CategoryPartition::CalibrationFit,
+        Domain::SolarAndGridTelemetry,
+        Language::De,
+        ComputationDag::SignedLedger,
+        Framing::Question,
+    );
+    assert!(matches!(
+        seed.instantiate(),
+        Err(QuantitativeError::DomainMismatch(_))
+    ));
+    seed.root.partition = CategoryPartition::InternalFresh;
+    assert_eq!(seed.evidence(), Err(QuantitativeError::Sealed));
+    assert_eq!(
+        generate_quantitative_twin(seed.root, 2, MagnitudeProfile::Mixed),
+        Err(QuantitativeError::Sealed)
+    );
+}
+
+proptest! {
+    #[test]
+    fn replay_after_json_and_reject_changed_evidence(root_seed in any::<u64>(), index in 0u64..1_000, mixed in any::<bool>()) {
+        let root=LatentRootId::new(CategoryPartition::CalibrationFit,CategoryDomainKind::Reduction,root_seed,index);
+        let band=if mixed {MagnitudeProfile::Mixed} else {MagnitudeProfile::GsmHard};
+        let (pair,rendered)=generate_quantitative_twin(root,index as usize,band).unwrap();
+        let mut persisted:crate::category::TwinPair=serde_json::from_slice(&serde_json::to_vec(&pair).unwrap()).unwrap();
+        prop_assert_eq!(replay_quantitative_twin(&persisted).unwrap(),rendered);
+        prop_assert_eq!(persisted.replay_from_tapes(),pair);
+        let left=QuantitativeSeed::from_tape(&persisted.left_tape).unwrap();
+        let right=QuantitativeSeed::from_tape(&persisted.right_tape).unwrap();
+        check_endpoint(&left,&persisted.left);check_endpoint(&right,&persisted.right);
+        persisted.right_tape= persisted.left_tape.clone();
+        prop_assert!(replay_quantitative_twin(&persisted).is_err());
+    }
+}
+
+#[test]
+fn each_language_and_framing_has_the_same_native_problem_and_held_coordinates() {
+    for partition in [
+        CategoryPartition::CalibrationFit,
+        CategoryPartition::InternalDev,
+    ] {
+        for &domain in Domain::inventory(partition).unwrap() {
+            for dag in ComputationDag::ALL {
+                let baseline = example(partition, domain, Language::En, dag, Framing::Report);
+                let (CategoryWorldSpec::Reduction(base), base_prompt) =
+                    baseline.instantiate().unwrap()
+                else {
+                    unreachable!()
+                };
+                for language in Language::ALL {
+                    for framing in Framing::ALL {
+                        let localized = QuantitativeSeed {
+                            language,
+                            framing,
+                            ..baseline.clone()
+                        };
+                        let (CategoryWorldSpec::Reduction(world), prompt) =
+                            localized.instantiate().unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        assert_eq!(world.certificate, base.certificate);
+                        assert_eq!(world.premise_dag, base.premise_dag);
+                        assert_eq!(
+                            prompt.user_prompt == base_prompt.user_prompt,
+                            language == Language::En && framing == Framing::Report
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shrink_and_projection_keep_replayable_native_evidence() {
+    use crate::category::{shrink_category_twin, ShrinkBudget, TwinTargetSide};
+    use portia_core::domain::epistemic::{
+        BoundaryGrade, BoundaryShrinkSource, CognitiveHabit, EpistemicEvidence,
+    };
+    let mut seed = example(
+        CategoryPartition::InternalDev,
+        Domain::SolarAndGridTelemetry,
+        Language::Ja,
+        ComputationDag::EqualLot,
+        Framing::Question,
+    );
+    seed.extreme = true;
+    seed.debit_first = true;
+    seed.scaled = true;
+    seed.distractor = true;
+    let (pair, _) = seed.twin(QuantitativeTwinFamily::MagnitudeFlinch).unwrap();
+    assert_eq!(pair.target_side(), Some(TwinTargetSide::Right));
+    let report = shrink_category_twin(
+        pair,
+        &crate::category::PrimaryCategoryRenderer,
+        ShrinkBudget::default(),
+        |pair, prompts| {
+            assert_eq!(replay_quantitative_twin(pair).unwrap(), *prompts);
+            true
+        },
+    );
+    assert!(report.locally_minimal_1step);
+    let minimized = QuantitativeSeed::from_tape(&report.minimized.right_tape).unwrap();
+    assert!(
+        minimized.extreme && !minimized.debit_first && !minimized.scaled && !minimized.distractor
+    );
+    let found = seed
+        .mine_boundary(seed.clone(), |candidate| {
+            let witness = candidate.evidence()?;
+            Ok::<_, QuantitativeError>(if candidate.distractor {
+                BoundaryGrade::Fail(witness)
+            } else {
+                BoundaryGrade::Pass(witness)
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.flipped_axis,
+        QuantitativeTwinFamily::RelevantDistractor
+    );
+    assert_eq!(
+        found.pass.evidence.exact_result,
+        found.fail.evidence.exact_result
+    );
+    assert!(found
+        .fail
+        .evidence
+        .epistemic_reading()
+        .habits
+        .contains(&CognitiveHabit::IsolateDistractors));
+    assert!(!found
+        .pass
+        .evidence
+        .epistemic_reading()
+        .habits
+        .contains(&CognitiveHabit::IsolateDistractors));
+}

@@ -112,7 +112,7 @@ fn replay_anchors<E: LiveTwinEpochExecutor>(
             driver.world_source,
             driver.magnitude_band,
             pair_idx,
-        );
+        )?;
         let verdict = executor.evaluate_twin(twin)?.verdict;
         let new_outcome = verdict.outcome_class;
         let transition = summary.record_transition(parent_outcome, new_outcome);
@@ -207,7 +207,7 @@ pub(super) fn open_epoch<E: LiveTwinEpochExecutor>(
             renderer_id: Some(
                 active_renderer_id_for_source(&driver.config, driver.world_source).to_owned(),
             ),
-            magnitude_band: (driver.world_source == WsmWorldSource::LunaWordShells)
+            magnitude_band: (driver.world_source == WsmWorldSource::Quantitative)
                 .then_some(driver.magnitude_band),
             domain_selection: (driver.world_source == WsmWorldSource::Category)
                 .then(|| driver.config.domain_selection()),

@@ -542,16 +542,14 @@ fn compile_tensor_vm_cli_executes_synthetic_tokenizer_and_enforces_fail_closed_f
 }
 
 #[test]
-fn luna_word_shells_export_fit_bank_and_stream_partition_firewalls() {
+fn quantitative_export_fit_bank_and_stream_partition_firewalls() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Export CalibrationFit Luna banks across standard, gsm-hard, and mixed bands:
-    for (band_flag, min_digits, max_digits) in [
-        ("standard", 1u8, 2u8),
-        ("gsm-hard", 5u8, 7u8),
-        ("mixed", 1u8, 7u8),
-    ] {
-        let out_path = dir.path().join(format!("luna_fit_{band_flag}.json"));
+    use portia_worlds_extra::category::reduction::quantitative::{
+        replay_quantitative_twin, QuantitativeSeed, QuantitativeTwinFamily, QUANTITATIVE_RENDERER_ID,
+    };
+    for band_flag in ["standard", "gsm-hard", "mixed"] {
+        let out_path = dir.path().join(format!("quantitative_fit_{band_flag}.json"));
         let cli = TestCli::try_parse_from([
             "test",
             "export-fit-bank",
@@ -560,7 +558,7 @@ fn luna_word_shells_export_fit_bank_and_stream_partition_firewalls() {
             "--seed",
             "20261128",
             "--world-source",
-            "luna-word-shells",
+            "quantitative",
             "--magnitude-band",
             band_flag,
             "--out-json",
@@ -573,31 +571,39 @@ fn luna_word_shells_export_fit_bank_and_stream_partition_firewalls() {
         assert_eq!(exported.bank.partition, CategoryPartition::CalibrationFit);
         exported.bank.validate_fit_bank().unwrap();
         assert_eq!(exported.rendered_twins.len(), 24);
-        let mut langs = std::collections::BTreeSet::new();
-        for rec in &exported.rendered_twins {
-            assert_eq!(rec.rendered.renderer_id, "portia-luna-word-shell-v1");
-            assert!(rec.stratum_key.starts_with("luna_word_shells/"));
-            let parts: Vec<&str> = rec.stratum_key.split('/').collect();
-            langs.insert(parts[2].to_string());
-            let r_digits: u8 = parts[4].parse().unwrap();
-            assert!(
-                (min_digits..=max_digits).contains(&r_digits),
-                "band {band_flag}: unexpected right digit count {r_digits}"
-            );
+        let mut families = std::collections::BTreeSet::new();
+        for (pair, rec) in exported.bank.twins.iter().zip(&exported.rendered_twins) {
+            let portia_worlds_extra::category::TwinMorphism::Reduction(
+                portia_worlds_extra::category::ReductionTwinKind::Quantitative { family, .. }
+            ) = &pair.morphism else { panic!("expected a quantitative twin") };
+            families.insert(*family);
+            let left = QuantitativeSeed::from_tape(&pair.left_tape).unwrap();
+            let right = QuantitativeSeed::from_tape(&pair.right_tape).unwrap();
+            if *family == QuantitativeTwinFamily::MagnitudeFlinch {
+                assert!(!left.extreme && right.extreme);
+            } else if band_flag != "mixed" {
+                assert_eq!(left.extreme, band_flag == "gsm-hard");
+                assert_eq!(left.extreme, right.extreme);
+            }
+            assert_eq!(rec.rendered.renderer_id, QUANTITATIVE_RENDERER_ID);
+            assert_eq!(rec.rendered, replay_quantitative_twin(pair).unwrap());
+            assert_eq!(rec.recipe, serde_json::to_value(&pair.morphism).unwrap());
+            assert_ne!(rec.rendered.left.user_prompt, rec.rendered.right.user_prompt);
+            assert_eq!(pair.right.root_id().partition, CategoryPartition::CalibrationFit);
         }
-        assert_eq!(langs.len(), 6, "expected all 6 languages en/es/fr/de/ja/zh, got {langs:?}");
+        assert_eq!(families.len(), QuantitativeTwinFamily::ALL.len());
     }
 
-    // 2. Fail closed when `--world-source luna-word-shells` is paired with `--partition fresh` or `--independent-renderer`.
+    // Fail closed when `--world-source quantitative` is paired with `--partition fresh` or `--independent-renderer`.
     let cli_fresh = TestCli::try_parse_from([
         "test",
         "stream",
         "--run-dir",
-        dir.path().join("fresh_luna").to_str().unwrap(),
+        dir.path().join("fresh_quantitative").to_str().unwrap(),
         "--partition",
         "fresh",
         "--world-source",
-        "luna-word-shells",
+        "quantitative",
     ])
     .unwrap();
     let fresh_err = execute_wsm_subcommand(cli_fresh.sub).unwrap_err();
@@ -607,22 +613,22 @@ fn luna_word_shells_export_fit_bank_and_stream_partition_firewalls() {
         "test",
         "stream",
         "--run-dir",
-        dir.path().join("indep_luna").to_str().unwrap(),
+        dir.path().join("indep_quantitative").to_str().unwrap(),
         "--world-source",
-        "luna-word-shells",
+        "quantitative",
         "--independent-renderer",
     ])
     .unwrap();
     let indep_err = execute_wsm_subcommand(cli_indep.sub).unwrap_err();
     assert!(indep_err.to_string().contains("independent-renderer"), "{indep_err}");
 
-    // 3. `LiveQwenEpochExecutor` + `run_unbounded_category_epoch_stream_with_source` streams InternalDev Luna twins and forwards `tensor_vm_bundle_dir`.
+    // `LiveQwenEpochExecutor` + `run_unbounded_category_epoch_stream_with_source` streams InternalDev quantitative twins and forwards `tensor_vm_bundle_dir`.
     let bundle_dir = dir.path().join("vm_bundle");
     fs::create_dir_all(&bundle_dir).unwrap();
     fs::write(bundle_dir.join("manifest.json"), "{}").unwrap();
     fs::write(bundle_dir.join("tables.safetensors"), b"stub").unwrap();
 
-    let mock_py = dir.path().join("mock_luna_stream_worker.py");
+    let mock_py = dir.path().join("mock_quantitative_stream_worker.py");
     fs::write(
         &mock_py,
         r#"import json, sys
@@ -678,7 +684,7 @@ for line in sys.stdin:
     .with_tensor_vm_bundle_dir(Some(bundle_dir))
     .unwrap();
 
-    let stream_dir = dir.path().join("luna_dev_stream");
+    let stream_dir = dir.path().join("quantitative_dev_stream");
     let cfg = EpochStreamConfig {
         run_dir: stream_dir.clone(),
         seed: 20261128,
@@ -691,8 +697,8 @@ for line in sys.stdin:
     };
     let recs = run_unbounded_category_epoch_stream_with_source(
         &cfg,
-        WsmWorldSource::LunaWordShells,
-        WordShellMagnitudeProfile::GsmHard,
+        WsmWorldSource::Quantitative,
+        MagnitudeProfile::GsmHard,
         &mut exec,
     )
     .unwrap();
@@ -710,17 +716,17 @@ for line in sys.stdin:
     .unwrap();
     assert_eq!(
         ep_manifest.magnitude_band,
-        Some(WordShellMagnitudeProfile::GsmHard)
+        Some(MagnitudeProfile::GsmHard)
     );
     let resume = |band| {
         crate::category::stream_epochs::EpochStreamDriver::new_with_source(
             cfg.clone(),
-            WsmWorldSource::LunaWordShells,
+            WsmWorldSource::Quantitative,
             band,
         )
     };
-    assert!(resume(WordShellMagnitudeProfile::GsmHard).is_ok());
-    assert!(resume(WordShellMagnitudeProfile::Mixed)
+    assert!(resume(MagnitudeProfile::GsmHard).is_ok());
+    assert!(resume(MagnitudeProfile::Mixed)
         .err()
         .unwrap()
         .to_string()
@@ -728,11 +734,11 @@ for line in sys.stdin:
     let manifest_path = stream_dir.join("current/epoch_manifest.json");
     let mut legacy = serde_json::to_value(&ep_manifest).unwrap();
     legacy.as_object_mut().unwrap().remove("magnitude_band");
-    fs::write(manifest_path, legacy.to_string()).unwrap();
+    fs::write(&manifest_path, legacy.to_string()).unwrap();
     for band in [
-        WordShellMagnitudeProfile::Standard,
-        WordShellMagnitudeProfile::Mixed,
-        WordShellMagnitudeProfile::GsmHard,
+        MagnitudeProfile::Standard,
+        MagnitudeProfile::Mixed,
+        MagnitudeProfile::GsmHard,
     ] {
         assert!(resume(band)
             .err()
@@ -742,8 +748,14 @@ for line in sys.stdin:
     }
     assert_eq!(
         ep_manifest.renderer_id.as_deref(),
-        Some("portia-luna-word-shell-v1")
+        Some(QUANTITATIVE_RENDERER_ID)
     );
+    for former_id in [serde_json::json!("portia-luna-word-shell-v1"), serde_json::Value::Null] {
+        let mut legacy = serde_json::to_value(&ep_manifest).unwrap();
+        legacy["renderer_id"] = former_id;
+        fs::write(&manifest_path, legacy.to_string()).unwrap();
+        assert!(resume(MagnitudeProfile::GsmHard).err().unwrap().to_string().contains("renderer_id"));
+    }
     let fixed = EpochStreamConfig {
         run_dir: dir.path().join("fixed_reduction"),
         domain: Some(portia_worlds_extra::category::CategoryDomainKind::Reduction),
@@ -751,14 +763,14 @@ for line in sys.stdin:
     };
     fs::write(&wire_log, "").unwrap();
     run_unbounded_category_epoch_stream_with_source(
-        &fixed, WsmWorldSource::Category, WordShellMagnitudeProfile::Mixed, &mut exec,
+        &fixed, WsmWorldSource::Category, MagnitudeProfile::Mixed, &mut exec,
     ).unwrap();
     let wire_prompts: Vec<String> = fs::read_to_string(wire_log).unwrap().lines()
         .map(|line| serde_json::from_str(line).unwrap()).collect();
     let expected: Vec<_> = (0..2).flat_map(|index| {
         let twin = crate::category::stream_epochs::generate_stream_twin_pair_with_source(
-            &fixed, WsmWorldSource::Category, WordShellMagnitudeProfile::Mixed, index,
-        );
+            &fixed, WsmWorldSource::Category, MagnitudeProfile::Mixed, index,
+        ).unwrap();
         [twin.rendered.left.user_prompt, twin.rendered.right.user_prompt]
     }).collect();
     assert_eq!(wire_prompts, expected);

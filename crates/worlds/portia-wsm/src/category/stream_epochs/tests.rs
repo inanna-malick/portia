@@ -200,6 +200,7 @@ fn twelve_consecutive_pairs_cover_all_twelve_recipes_and_cache_single_pass() {
             }
             TwinMorphism::Reduction(kind) => {
                 let tag = match kind {
+                    ReductionTwinKind::Quantitative { .. } => panic!("generic Category stream yielded a quantitative twin"),
                     ReductionTwinKind::ReducibilityFlip { .. } => "reducibility_flip",
                     ReductionTwinKind::PremiseDropUnderdetermined { .. } => "premise_drop",
                     ReductionTwinKind::PremiseConflictInjection { .. } => "premise_conflict",
@@ -790,25 +791,25 @@ fn cache_distinguishes_renderers_at_the_same_pair_index() {
     let (mut config, _) = resume_fixture(&dir);
     let mut cache = TwinPairStreamCache::new();
     let source = WsmWorldSource::Category;
-    let band = WordShellMagnitudeProfile::Mixed;
+    let band = MagnitudeProfile::Mixed;
     let first = cache
-        .get_or_generate_with_source(&config, source, band, 0)
+        .get_or_generate_with_source(&config, source, band, 0).unwrap()
         .rendered
         .clone();
     config.use_independent_renderer = true;
     let second = &cache
-        .get_or_generate_with_source(&config, source, band, 0)
+        .get_or_generate_with_source(&config, source, band, 0).unwrap()
         .rendered;
     assert_ne!(first.left.user_prompt, second.left.user_prompt);
     assert_eq!(
         *second,
-        generate_stream_twin_pair_with_source(&config, source, band, 0).rendered
+        generate_stream_twin_pair_with_source(&config, source, band, 0).unwrap().rendered
     );
     config.use_independent_renderer = false;
     assert_eq!(
         first,
         cache
-            .get_or_generate_with_source(&config, source, band, 0)
+            .get_or_generate_with_source(&config, source, band, 0).unwrap()
             .rendered
     );
     assert_eq!(cache.generated_pair_count(), 2);
