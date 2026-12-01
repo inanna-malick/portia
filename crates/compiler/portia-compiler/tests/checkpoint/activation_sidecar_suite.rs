@@ -435,7 +435,7 @@ fn recorded_diagnostic_capture_hydrates_signed_lanes_without_becoming_publishabl
         CompileSessionMutability::ReadWrite,
         TargetReadoutPolicy::ProductionCheckpointOnly,
         &out.path().join("manifest.json"),
-        |_| Ok(()),
+        |_, _| Ok(()),
     )
     .unwrap_err();
     assert!(err.to_string().contains("diagnostic capture"), "{err:#}");

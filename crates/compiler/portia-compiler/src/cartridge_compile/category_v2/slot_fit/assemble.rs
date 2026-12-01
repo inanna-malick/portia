@@ -61,20 +61,20 @@ fn build_obligation_solver_options(
                     .collect(),
             );
         }
-    } else if !spec.twin_family_groups.is_empty() {
+    } else if !spec.twin_groups_at(ob.layer_idx).is_empty() {
         let scoped_groups: Vec<&TwinFamilyFitGroup> = if let Some(ref ob_s) = ob.stratum {
             let matching: Vec<&TwinFamilyFitGroup> = spec
-                .twin_family_groups
+                .twin_groups_at(ob.layer_idx)
                 .iter()
                 .filter(|g| &g.stratum_key == ob_s)
                 .collect();
             if matching.len() >= 2 {
                 matching
             } else {
-                spec.twin_family_groups.iter().collect()
+                spec.twin_groups_at(ob.layer_idx).iter().collect()
             }
         } else {
-            spec.twin_family_groups.iter().collect()
+            spec.twin_groups_at(ob.layer_idx).iter().collect()
         };
         for g in scoped_groups {
             if g.target_arm_states.hidden_dim() != d || g.lookalike_arm_states.hidden_dim() != d {
@@ -357,7 +357,7 @@ pub(in super::super) fn compile_obligation_records(
         let whiten_lam = ob
             .norm_gram_whiten_lambda
             .or(spec.norm_gram_whiten_lambda);
-        let scaled: Vec<f64> = match (geom.norm_scale.as_ref(), whiten_lam) {
+        let scaled: Vec<f64> = match (geom.norm_scale_by_layer.get(&l).or(geom.norm_scale.as_ref()), whiten_lam) {
             // Stance vectors are measured residual directions, already in the write basis.
             _ if ob.contrastive_stance.is_some() => unscaled,
             (Some(sc), Some(lam)) => whiten_readout_against_norm_weight(&unscaled, sc, lam)?,

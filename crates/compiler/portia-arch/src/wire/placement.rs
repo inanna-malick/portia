@@ -132,6 +132,8 @@ pub struct PlacedLeaf {
     pub curve: Vec<StageScore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_of: Option<LayerIndex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_layer: Option<LayerIndex>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,6 +178,7 @@ impl PlacementProfileReceipt {
             if leaf.rule.trim().is_empty()
                 || !rules.insert(&leaf.rule)
                 || self.topology.site_to_step(leaf.chosen).is_none()
+                || leaf.calibrated_layer.is_some_and(|layer| leaf.chosen.layer != layer)
                 || leaf.upstream_of.is_some_and(|limit| {
                     limit.get() >= self.topology.total_physical_layers()
                         || leaf.chosen.layer >= limit
@@ -193,7 +196,8 @@ impl PlacementProfileReceipt {
                     let sites = constraint
                         .steps()
                         .filter_map(|s| self.topology.step_to_site(VisitStepIndex::new(s)))
-                        .filter(|s| leaf.upstream_of.is_none_or(|limit| s.layer < limit));
+                        .filter(|s| leaf.upstream_of.is_none_or(|limit| s.layer < limit))
+                        .filter(|s| leaf.calibrated_layer.is_none_or(|layer| s.layer == layer));
                     if constraint.topology != self.topology
                         || !sites.eq(leaf.curve.iter().map(|p| p.site))
                     {

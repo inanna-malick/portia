@@ -12,7 +12,7 @@ pub mod tables;
 pub use audit::chordal::min_positive_chordal_push_cosine;
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use extract::coalesce::build_union_forbidden_subspace;
-pub use staged::compile_circuit_staged;
+pub use staged::{compile_circuit_staged, compile_circuit_staged_with_profile};
 pub use tables::{
     AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,
     KeySpanCapture, LocusCapture, ModelGeometryTables, RuleCaptureData,
@@ -338,9 +338,8 @@ fn compile_circuit_with_leak_ceiling(
     leak_ceiling: f64,
     build_concolic_lenses: bool,
 ) -> Result<CompiledCircuit, V2CompilerError> {
-    let bound = registry.placement.as_ref().map(|m| circuit.place(m)).transpose()?;
-    let physical = bound.as_ref().map(|(c,_)| c.into_physical()).transpose()?;
-    let circuit = physical.as_ref().unwrap_or(circuit);
+    let (physical, receipt) = circuit.physical_for_compile(registry.placement.as_ref())?;
+    let circuit = physical.as_ref();
     for g in geom.gqa_layers.values() {
         g.validate()?;
     }
@@ -374,7 +373,7 @@ fn compile_circuit_with_leak_ceiling(
     )?;
     let mut result =
         assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)?;
-    result.manifest.placement_profile = bound.map(|(_, r)| r);
+    result.manifest.placement_profile = receipt;
     result
         .manifest
         .verify_schema_integrity_allowing_identity()?;

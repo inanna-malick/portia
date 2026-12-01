@@ -232,7 +232,7 @@ pub fn compile_cartridge_with_plan_validator(
     mutability: CompileSessionMutability,
     target_policy: TargetReadoutPolicy,
     out_json: &Path,
-    validate_plan: impl FnOnce(&serde_json::value::RawValue) -> Result<()>,
+    validate_plan: impl FnOnce(&serde_json::value::RawValue, &CompileCartridgeInputSpec) -> Result<()>,
 ) -> Result<(WireCartridgeManifestJson, CompileProvenanceReceipt)> {
     let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, validate_plan)?;
     let gaps = spec.capture_scope.as_ref().map_or(&[][..], |scope| scope.reasons.as_slice());

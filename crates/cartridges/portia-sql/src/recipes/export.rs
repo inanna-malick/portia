@@ -20,28 +20,25 @@ fn decode_recorded_plan(raw: &serde_json::value::RawValue) -> Result<LoweredSqlC
 }
 
 /// Reconstruct and verify the SQL circuit without reserializing the capture's wire plan.
-pub fn validate_sql_plan(raw: &serde_json::value::RawValue) -> Result<()> {
-    decode_recorded_plan(raw).map(drop)
+pub fn validate_sql_plan(raw: &serde_json::value::RawValue, spec: &CompileCartridgeInputSpec) -> Result<()> {
+    let plan = decode_recorded_plan(raw)?;
+    for (rule, recipe) in &plan.orient_router.margin_assists {
+        let mut supplied = spec.obligations.iter().flatten().filter(|o| o.obligation_id == rule.as_str());
+        let obligation = supplied.next().with_context(|| {
+            format!("missing measured margin-assist obligation at the {} decision", rule.as_str())
+        })?;
+        ensure!(supplied.next().is_none(), "duplicate measured margin-assist obligation for {rule}");
+        let Some(portia_compiler::cartridge_compile::ExplicitObligationOrgan::ProfiledMarginAssist { profile }) = &obligation.organ else {
+            anyhow::bail!("missing causal curve and physical margin/commitment readouts for {rule}");
+        };
+        ensure!(profile.plan == *recipe && obligation.expected_mode == Some(rule.expected_mode()),
+            "measured margin-assist schedule or pivot differs from recipe for {rule}");
+    }
+    Ok(())
 }
 
 pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
-    let mut decoded = None;
-    let spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw| {
-        decoded=Some(decode_recorded_plan(raw)?);
-        Ok(())
-    })?;
-    if let Some(plan)=decoded {
-        for (rule,recipe) in &plan.orient_router.margin_assists {
-            let mut supplied=spec.obligations.iter().flatten().filter(|o|o.obligation_id==rule.as_str());
-            let obligation=supplied.next().with_context(||format!("missing measured margin-assist obligation at the {} decision",rule.as_str()))?;
-            ensure!(supplied.next().is_none(),"duplicate measured margin-assist obligation for {rule}");
-            let Some(portia_compiler::cartridge_compile::ExplicitObligationOrgan::ProfiledMarginAssist{profile})=&obligation.organ else {
-                anyhow::bail!("missing causal curve and physical margin/commitment readouts for {rule}");
-            };
-            ensure!(profile.plan==*recipe && obligation.expected_mode==Some(rule.expected_mode()),"measured margin-assist schedule or pivot differs from recipe for {rule}");
-        }
-    }
-    Ok(spec)
+    CompileCartridgeInputSpec::read_with_plan_validator(path, validate_sql_plan)
 }
 
 /// Physical checkpoint metadata required to lower a SQL plan.
@@ -107,7 +104,7 @@ pub fn sql_circuit_plan_from_capture_json(
     tokenizer: Option<&Path>,
 ) -> Result<(LoweredSqlCircuitPlan, std::path::PathBuf)> {
     let mut recorded_plan = None;
-    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw| {
+    let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw, _| {
         recorded_plan = Some(decode_recorded_plan(raw)?);
         Ok(())
     })?;

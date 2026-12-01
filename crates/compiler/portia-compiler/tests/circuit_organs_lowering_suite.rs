@@ -13,7 +13,7 @@ use portia_compiler::ir::{
     WireSymbolTable,
 };
 use portia_compiler::lowering::{
-    compile_circuit, compile_circuit_staged, AxisCapture, CaptureRegistry, KeySpanCapture,
+    compile_circuit, compile_circuit_staged_with_profile, AxisCapture, CaptureRegistry, KeySpanCapture,
     ModelGeometryTables, RuleCaptureData,
 };
 use portia_compiler::numerics::sod::{ChordalAngleRad, SubmergedFiberFrame};
@@ -687,7 +687,26 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
     let round = sym.deserialize_circuit_json(&wire_json).unwrap();
     assert_eq!(round.capture_plan().unwrap().stages.len(), 2);
     let mut observed_stages = Vec::new();
-    let staged = compile_circuit_staged(&round, &geom, |stage, partial, r_acc| {
+    let topo = portia_core::RecurrentLoopTopology::feed_forward(24);
+    let band = portia_compiler::ir::StageBand::new(topo, portia_core::VisitStepIndex::new(9), portia_core::VisitStepIndex::new(10)).unwrap();
+    let placed = Circuit::wire(portia_compiler::ir::WireLeaf::new(l1.into(), Organ::ResidualRotation {
+        layer: LayerIndex::new(9), target_dir: basis_vec(d, 130, 1.0), angle: ChordalAngleRad::new(0.25),
+    }).with_name("leaf_a").with_placement(portia_compiler::ir::StagePlacement::ProfileGuided {
+        role: portia_compiler::ir::OrganRole::CausalLeverage, constraint: band,
+    })).then(l2.drives(Organ::ResidualRotation {
+        layer: LayerIndex::new(22), target_dir: basis_vec(d, 131, 1.0), angle: ChordalAngleRad::new(0.25),
+    }).named("leaf_b")).scoped("pkg");
+    let profile = portia_compiler::ir::PlacementMeasurements {
+        topology: topo,
+        curves: std::collections::BTreeMap::from([("pkg/leaf_a".into(), vec![
+            portia_compiler::ir::StageScore { site: LayerIndex::new(9).into(), readability: 3., causal_leverage: 1. },
+            portia_compiler::ir::StageScore { site: LayerIndex::new(10).into(), readability: 1., causal_leverage: 2. },
+        ])]),
+    };
+    let staged = compile_circuit_staged_with_profile(&placed, &geom, Some(&profile), |stage, partial, r_acc| {
+        if let Some(manifest) = partial {
+            assert_eq!(manifest.placement_profile.as_ref().unwrap().total_score, 2.0);
+        }
         let layer = stage.triggers.iter().next().unwrap().1;
         observed_stages.push((stage.stage_index, layer, partial.is_some()));
         let mk = |coord: usize, up: &[LayerIndex]| {
@@ -708,6 +727,7 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
     })
     .unwrap();
     assert_eq!(observed_stages, vec![(0, LayerIndex::new(10), false), (1, LayerIndex::new(22), true)]);
+    assert_eq!(staged.manifest.placement_profile.as_ref().unwrap().total_score, 2.0);
     assert!(staged.manifest.bisimulation_receipt.unwrap().bisimulation_holds());
 
     // 5. Coalesced stance + `ReflexGateClamp` Pythagorean angle & stance cosine:

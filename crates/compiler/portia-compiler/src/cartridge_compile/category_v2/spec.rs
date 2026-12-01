@@ -324,6 +324,8 @@ pub struct CategoryCompileOptions {
     pub use_strict_pre_divergence_cursors: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub twin_family_groups: Vec<TwinFamilyFitGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub twin_family_groups_by_layer: BTreeMap<usize, Vec<TwinFamilyFitGroup>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -334,6 +336,9 @@ pub struct CategoryCompileOptions {
     pub suppress_unembed: Option<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub norm_weight: Vec<f64>,
+    /// Raw post-attention RMSNorm weights at measured host layers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub norm_weight_by_layer: BTreeMap<usize, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rmsnorm_convention: Option<RmsNormWeightConvention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -394,6 +399,12 @@ pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
     Ok(val.get("schema_version").and_then(serde_json::Value::as_str)
         == Some(CIRCUIT_PLAN_V2_SCHEMA_VERSION)
         || val.get("lowered_circuit_plan_v2").is_some_and(|v| !v.is_null()))
+}
+
+impl CategoryCompileOptions {
+    pub(super) fn twin_groups_at(&self, layer: usize) -> &[TwinFamilyFitGroup] {
+        self.twin_family_groups_by_layer.get(&layer).unwrap_or(&self.twin_family_groups)
+    }
 }
 
 pub(super) fn lookup_rows(
@@ -741,6 +752,7 @@ pub(super) struct HydratedTopLevelGeometry {
     pub hidden_dim: usize,
     pub convention: RmsNormWeightConvention,
     pub norm_scale: Option<Vec<f64>>,
+    pub norm_scale_by_layer: BTreeMap<usize, Vec<f64>>,
     pub q_protected: Option<OrthonormalSubspace>,
     pub top_pos: Vec<Vec<f64>>,
     pub top_neg: Vec<Vec<f64>>,
@@ -850,6 +862,7 @@ pub(super) fn hydrate_top_level_geometry(
     let d = {
         let primary = raw_norm
             .len()
+            .max(spec.norm_weight_by_layer.values().next().map_or(0, Vec::len))
             .max(top_pos.first().map_or(0, Vec::len))
             .max(
                 obligations
@@ -944,11 +957,36 @@ pub(super) fn hydrate_top_level_geometry(
                 RmsNormWeightConvention::OnePlusOffset
             }
         });
-    if raw_norm.is_empty() && !allow_synthetic {
-        bail!("production category_v2 compile requires `norm_weight` unless allow_synthetic_fixture_targets=true");
+    let hosts: std::collections::BTreeSet<_> = obligations.iter().map(|ob| ob.layer_idx).collect();
+    let layer_specific = spec.placement_measurements.is_some() && hosts.len() > 1;
+    let mut norm_scale_by_layer = BTreeMap::new();
+    for &layer in &hosts {
+        let raw = spec.norm_weight_by_layer.get(&layer)
+            .or_else(|| sc_mats.and_then(|m| m.get(&format!("geometry.norm_weight.{layer}"))).and_then(|rows| rows.first()))
+            .or_else(|| spec.native_mlp_blocks.iter().find(|block| layer_specific && block.layer_idx == layer)
+                .map(|block| &block.post_attn_norm_weight).filter(|row| !row.is_empty()));
+        if let Some(row) = raw {
+            anyhow::ensure!(row.len() == d && row.iter().all(|x| x.is_finite()),
+                "invalid post-attention norm_weight at measured layer {layer}");
+            norm_scale_by_layer.insert(layer, effective_rmsnorm_scale(convention, row));
+        } else if layer_specific || (raw_norm.is_empty() && !allow_synthetic) {
+            bail!("production category_v2 compile requires norm_weight for selected layer {layer}");
+        }
     }
-    let norm_scale =
-        (!raw_norm.is_empty()).then(|| effective_rmsnorm_scale(convention, &raw_norm));
+    if layer_specific {
+        anyhow::ensure!(
+            [&top_pos, &top_neg, &top_pos0, &top_stock_pass_off, &top_bg, &base_guard_rows, &base_guard_neg_rows]
+                .into_iter().all(|rows| rows.is_empty()),
+            "multi-layer profile fitting requires layer-tagged fit, background and guard captures"
+        );
+        anyhow::ensure!(spec.twin_family_groups.is_empty() && spec.sibling_pairs.iter().all(|pair| pair.layer_idx.is_some()),
+            "multi-layer profile fitting requires layer-tagged twin families and sibling captures");
+        if spec.emit_label_permuted_out.is_some() {
+            anyhow::ensure!(hosts.iter().all(|&layer| !spec.twin_groups_at(layer).is_empty()),
+                "multi-layer label permutation requires calibration twins at every selected layer");
+        }
+    }
+    let norm_scale = (!raw_norm.is_empty()).then(|| effective_rmsnorm_scale(convention, &raw_norm));
     let q_protected = if prot_rows.is_empty() {
         None
     } else {
@@ -965,6 +1003,7 @@ pub(super) fn hydrate_top_level_geometry(
         hidden_dim: d,
         convention,
         norm_scale,
+        norm_scale_by_layer,
         q_protected,
         top_pos,
         top_neg,

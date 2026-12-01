@@ -43,7 +43,7 @@ pub use ir::{
     StaticPlacementMode, TriggerHandle, WireLeaf, WireSymbolTable, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
 pub use lowering::{
-    compile_circuit, compile_circuit_staged, compile_scoped_circuit, AxisCapture, CaptureRegistry,
+    compile_circuit, compile_circuit_staged, compile_circuit_staged_with_profile, compile_scoped_circuit, AxisCapture, CaptureRegistry,
     CaptureStageProvenance, CompiledCircuit, KeySpanCapture, LocusCapture,
 };
 pub use numerics::checkpoint::io::{

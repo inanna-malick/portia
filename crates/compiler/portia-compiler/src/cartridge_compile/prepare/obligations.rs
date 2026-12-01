@@ -54,14 +54,14 @@ impl CompileCartridgeInputSpec {
         Self::read_with_plan_validator(input_json, Self::reject_embedded_plan)
     }
 
-    pub(crate) fn reject_embedded_plan(_: &serde_json::value::RawValue) -> Result<()> {
+    pub(crate) fn reject_embedded_plan(_: &serde_json::value::RawValue, _: &Self) -> Result<()> {
         bail!("embedded lowered_circuit_plan requires an explicit domain plan validator")
     }
 
     /// Check structural and domain invariants without altering the metadata used for provenance.
     pub fn read_with_plan_validator(
         input_json: &Path,
-        validate_plan: impl FnOnce(&serde_json::value::RawValue) -> Result<()>,
+        validate_plan: impl FnOnce(&serde_json::value::RawValue, &Self) -> Result<()>,
     ) -> Result<Self> {
         #[derive(serde::Deserialize)]
         struct PlanHeader<'a> {
@@ -79,7 +79,7 @@ impl CompileCartridgeInputSpec {
             {
                 bail!("lowered_circuit_plan.causal_stage_count must be positive in {input_json:?}");
             }
-            validate_plan(raw).with_context(|| format!("invalid lowered_circuit_plan in {input_json:?}"))?;
+            validate_plan(raw, &spec).with_context(|| format!("invalid lowered_circuit_plan in {input_json:?}"))?;
         }
         Ok(spec)
     }
