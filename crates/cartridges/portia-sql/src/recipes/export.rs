@@ -132,12 +132,45 @@ pub enum CaptureRecipeSelection {
     Refresh,
 }
 
+/// Tokenizer source used to verify emitted recipe readouts. A captured tokenizer
+/// retains exactly the byte snapshot verified against its original publication.
+#[derive(Debug)]
+pub enum SqlPlanTokenizer {
+    Checkpoint(std::path::PathBuf),
+    Captured { path: std::path::PathBuf, tokenizer: Box<tokenizers::Tokenizer> },
+}
+
+impl SqlPlanTokenizer {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Checkpoint(path) | Self::Captured { path, .. } => path,
+        }
+    }
+
+    fn verified_capture(input_json: &Path) -> Result<Option<Self>> {
+        portia_arch::bpe_encoder::TokenizerBinding::open_optional(input_json)?
+            .map(|(path, bytes)| {
+                let mut tokenizer = tokenizers::Tokenizer::from_bytes(bytes).map_err(anyhow::Error::msg)?;
+                tokenizer.with_padding(None);
+                tokenizer.with_truncation(None).map_err(anyhow::Error::msg)?;
+                Ok(Self::Captured { path, tokenizer: Box::new(tokenizer) })
+            }).transpose()
+    }
+
+    fn verify(&self, plan: &LoweredSqlCircuitPlan) -> Result<()> {
+        match self {
+            Self::Checkpoint(path) => super::verify_sql_plan_tokenizer(plan, path),
+            Self::Captured { tokenizer, .. } => super::starter_tokens::verify_sql_plan_readouts(plan, tokenizer),
+        }
+    }
+}
+
 /// Honor an embedded wire plan. Legacy captures without one need actual checkpoint metadata.
 pub fn sql_circuit_plan_from_capture_json(
     input_json: &Path,
     tokenizer: Option<&Path>,
     selection: CaptureRecipeSelection,
-) -> Result<(LoweredSqlCircuitPlan, std::path::PathBuf)> {
+) -> Result<(LoweredSqlCircuitPlan, SqlPlanTokenizer)> {
     let mut recorded_plan = None;
     let spec = CompileCartridgeInputSpec::read_with_plan_validator(input_json, |raw, capture| {
         let plan = decode_recorded_plan(raw)?;
@@ -145,6 +178,7 @@ pub fn sql_circuit_plan_from_capture_json(
         recorded_plan = Some(plan);
         Ok(())
     })?;
+    let captured_tokenizer = SqlPlanTokenizer::verified_capture(input_json)?;
     let directory = tokenizer
         .and_then(Path::parent)
         .filter(|dir| dir.join("config.json").is_file())
@@ -168,11 +202,14 @@ pub fn sql_circuit_plan_from_capture_json(
         }
     }
     if let Some(plan) = recorded_plan.take_if(|_| selection == CaptureRecipeSelection::Recorded) {
-        let path = match tokenizer {
-            Some(path) => path.to_owned(),
-            None => checkpoint_dir()?.join("tokenizer.json"),
+        let verified = match captured_tokenizer {
+            Some(bound) => bound,
+            None => SqlPlanTokenizer::Checkpoint(match tokenizer {
+                Some(path) => path.to_owned(),
+                None => checkpoint_dir()?.join("tokenizer.json"),
+            }),
         };
-        return Ok((plan, path));
+        return Ok((plan, verified));
     }
     let directory = checkpoint_dir()?;
     let checkpoint = SqlRecipeSnapshot::for_capture(
@@ -210,8 +247,12 @@ pub fn sql_circuit_plan_from_capture_json(
             super::TurnFramingRecipe::PostThinkDirect {} => portia_core::QwenTurnWireStyle::PostThinkDirect,
         };
     }
+    let effective = match &captured_tokenizer {
+        Some(SqlPlanTokenizer::Captured { tokenizer, .. }) => tokenizer.as_ref(),
+        _ => &checkpoint.tokenizer,
+    };
     let mut plan = super::elaborate_sql_scale_circuit_plan(
-        &checkpoint.tokenizer,
+        effective,
         &checkpoint.topology,
         d_model,
         aux_layer,
@@ -235,7 +276,7 @@ pub fn sql_circuit_plan_from_capture_json(
         }
     }
     if let Some(file) = sidecar { plan.bind_capture_sidecar(file.receipt)?; }
-    Ok((plan, tokenizer_path))
+    Ok((plan, captured_tokenizer.unwrap_or(SqlPlanTokenizer::Checkpoint(tokenizer_path))))
 }
 
 /// Source files whose contents a SQL plan export must preserve.
@@ -250,15 +291,22 @@ pub fn publish_sql_circuit_plan(
     plan: &LoweredSqlCircuitPlan,
     out: &Path,
     source: SqlPlanSource<'_>,
-    path: &Path,
+    tokenizer: &SqlPlanTokenizer,
 ) -> Result<()> {
+    let path = tokenizer.path();
     check_plan_destination(out, source, Some(path))?;
+    if let SqlPlanSource::Capture(capture) = source {
+        for receipt in plan.sidecar_bindings() {
+            let sidecar = capture.parent().unwrap_or(Path::new(".")).join(&receipt.sidecar_rel_path);
+            prevent_input_alias(out, &sidecar)?;
+        }
+    }
     ensure!(
         path.is_file(),
         "expected a regular tokenizer file at {}",
         path.display()
     );
-    super::verify_sql_plan_tokenizer(plan, path)
+    tokenizer.verify(plan)
         .with_context(|| format!("verifying SQL recipe token IDs with {}", path.display()))?;
     if let Some(snapshot) = path.parent().filter(|dir| dir.join("config.json").is_file()) {
         let key = &plan.topology().compatibility;
@@ -287,7 +335,6 @@ pub fn check_plan_destination(
     source: SqlPlanSource<'_>,
     tokenizer: Option<&Path>,
 ) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     const INPUTS: [&str; 6] = [
         "model.safetensors",
         "model.safetensors.index.json",
@@ -361,17 +408,28 @@ pub fn check_plan_destination(
         .chain(capture.into_iter().chain(tokenizer).map(Path::to_owned))
         .chain(decoder)
     {
-        match fs::metadata(&input) {
-            Ok(meta) => ensure!(
-                (dest.dev(), dest.ino()) != (meta.dev(), meta.ino()),
-                "{} aliases input {}; choose a different --out-json",
-                out.display(),
-                input.display()
-            ),
-            Err(err) if err.kind() == ErrorKind::NotFound => (),
-            Err(err) => {
-                return Err(err).with_context(|| format!("checking input {}", input.display()))
-            }
+        prevent_input_alias(out, &input)?;
+    }
+    Ok(())
+}
+
+fn prevent_input_alias(out: &Path, input: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dest = match fs::metadata(out) {
+        Ok(dest) => dest,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    match fs::metadata(input) {
+        Ok(meta) => ensure!(
+            (dest.dev(), dest.ino()) != (meta.dev(), meta.ino()),
+            "{} aliases input {}; choose a different --out-json",
+            out.display(),
+            input.display()
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking input {}", input.display()))
         }
     }
     Ok(())

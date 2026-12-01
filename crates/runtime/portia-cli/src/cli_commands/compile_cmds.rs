@@ -180,9 +180,12 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
             portia_sql::recipes::SqlPlanSource::Capture(path) => portia_sql::recipes::sql_circuit_plan_from_capture_json(path, tokenizer.as_deref(),
                 if args.refresh_sql_recipe { portia_sql::recipes::CaptureRecipeSelection::Refresh }
                 else { portia_sql::recipes::CaptureRecipeSelection::Recorded })?,
-            portia_sql::recipes::SqlPlanSource::Model(model) => plan_for_model(model, tokenizer.as_deref())?,
+            portia_sql::recipes::SqlPlanSource::Model(model) => {
+                let (plan, path) = plan_for_model(model, tokenizer.as_deref())?;
+                (plan, portia_sql::recipes::SqlPlanTokenizer::Checkpoint(path))
+            }
         };
-        if let Some(explicit) = tokenizer.as_deref().filter(|path| *path != checkpoint_tokenizer) {
+        if let Some(explicit) = tokenizer.as_deref().filter(|path| *path != checkpoint_tokenizer.path()) {
             portia_sql::recipes::verify_sql_plan_tokenizer(&plan, explicit)
                 .with_context(|| format!("verifying SQL recipe with {}", explicit.display()))?;
         }

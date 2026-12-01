@@ -65,6 +65,20 @@ fn capture_export_checks_raw_and_logical_sidecar_receipts() {
     assert_eq!(bound.sidecar_bindings()[0].logical_capture_sha256, actual.logical_sha256);
     capture["lowered_circuit_plan"] = serde_json::to_value(bound).unwrap();
     assert!(read(&capture).is_ok());
+    // The original worker bytes and its activation archive suffice for recorded export after a move.
+    let bytes = include_bytes!("../../tests/fixtures/sql_recipe_tokenizer.json");
+    let tokenizer_binding = portia_arch::bpe_encoder::TokenizerBinding::publish(&path, bytes).unwrap();
+    capture.as_object_mut().unwrap().extend(serde_json::to_value(tokenizer_binding).unwrap().as_object().unwrap().clone());
+    std::fs::write(&path, serde_json::to_vec(&capture).unwrap()).unwrap();
+    let out = dir.path().join("published-plan.json");
+    let published = emit_sql_circuit_plan_from_capture_json(&path, &out).unwrap();
+    assert_eq!(serde_json::to_value(published).unwrap(), capture["lowered_circuit_plan"]);
+    for input in [matrix.clone(), dir.path().join(capture["effective_tokenizer"].as_str().unwrap())] {
+        let link = input.with_extension("hardlink");
+        std::fs::hard_link(&input, &link).unwrap();
+        assert!(emit_sql_circuit_plan_from_capture_json(&path, &link).is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), std::fs::read(&link).unwrap());
+    }
     for key in ["logical_capture_sha256", "raw_safetensors_sha256"] {
         let mut changed = capture.clone();
         changed["lowered_circuit_plan"]["sidecar_bindings"][0][key] = "ab".repeat(32).into();
