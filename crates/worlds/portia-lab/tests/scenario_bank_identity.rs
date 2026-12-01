@@ -240,7 +240,7 @@ fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
         partition,
         channel,
         seed,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: Default::default(),
     };

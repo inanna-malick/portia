@@ -116,13 +116,13 @@ fn render_bank(
     rewriter: Option<&SharedRewriteTransport>,
     concurrency: usize,
 ) -> Result<NurseryScenarioBankJson> {
-    if bank.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some()) {
-        ensure!(rewriter.is_none() && surface.is_none_or(|s| s == ScenarioPromptSurface::default()),
+    let transfer = bank.trees.iter().any(|t| t.world.operational().and_then(|w| w.transfer_dataset()).is_some());
+    if transfer {
+        ensure!(surface.is_none_or(|s| s == ScenarioPromptSurface::default()),
             "external transfer uses its frozen English commissioning surface");
         // Explicitly selecting the fixed surface must reproduce the same bank digest.
-        return Ok(bank);
     }
-    if let Some(surface) = surface {
+    if let Some(surface) = surface.filter(|_| !transfer) {
         for tree in &mut bank.trees {
             let language = surface.tree_language(tree)?;
             portia_nursery::procedural_sql::prompts::apply_operational_prompt_overlay(
@@ -148,6 +148,7 @@ fn render_bank(
         )?;
         bank.surface = saved_surface;
     }
+    if bank.rewriter_model.is_none() { super::bank_io::apply_bank_personas(&mut bank.trees)?; }
     Ok(bank)
 }
 

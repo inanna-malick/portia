@@ -85,7 +85,7 @@ fn explicit_human_reviews_regrade_only_the_matching_question_and_bounded_answers
         partition: WorldPartition::HeldOutEval,
         channel: tree.channel,
         seed: 77,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         surface: None,
         trees: vec![tree.clone()],
         canonical_intents_by_tree: Default::default(),

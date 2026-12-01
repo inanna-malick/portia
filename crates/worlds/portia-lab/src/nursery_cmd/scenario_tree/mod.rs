@@ -25,7 +25,7 @@ pub use self::bank_io::{
     build_calibration_scenario_bank, build_calibration_scenario_bank_for_channel,
     build_eval_scenario_bank, build_eval_scenario_bank_for_channel, load_scenario_bank_json,
     regrade_report_with_bank, save_verified_scenario_bank_json, select_stratified_canary_trees,
-    verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson, ScenarioPromptSurface,
+    verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson, ScenarioPromptSurface, StoredPromptSurface,
     BankTreeInventory, ScenarioBankIdentity, NURSERY_SCENARIO_BANK_SCHEMA_V3, NURSERY_SCENARIO_BANK_SCHEMA_V4,
 };
 pub use self::forensics::{
@@ -498,6 +498,8 @@ pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailur
     pub cartridge_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_surface: Option<StoredPromptSurface>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_band: Option<BiasedScaleBand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -399,6 +399,31 @@ impl SqlPromptLexemeScanner {
         }
     }
 
+    /// Compares exact public values, including signed decimals, embedded customer codes,
+    /// dates and clock separators. The operational sealer also constrains their scope.
+    pub fn verify_surface_literals(contract: &PromptContract, source: &str, candidate: &str) -> Result<(), String> {
+        fn numeric_atoms(text: &str) -> Vec<&str> {
+            let chunks = text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | ':' | '.' | '/' | ',' | '%')));
+            chunks.map(|s| s.trim_matches(['.', ',', ':']))
+                .filter(|s| s.bytes().any(|b| b.is_ascii_digit())).collect()
+        }
+        if numeric_atoms(source) != numeric_atoms(candidate) {
+            return Err("signed numeric, date, clock or identifier spelling changed".into());
+        }
+        for value in contract.required_literals.iter().filter_map(|v| match v {
+            SqlLiteralToken::Text(v) => Some(v), SqlLiteralToken::SignedNumber(_) => None,
+        }).chain(contract.required_identifiers.iter().filter(|i| i.require_verbatim).map(|i| &i.ident)) {
+            if source.contains(value) && !candidate.contains(value) {
+                return Err(format!("literal or identifier spelling changed: {value}"));
+            }
+        }
+        let quoted = |s: &str| QuotedSpans::scan(s, true).values.into_iter().map(|(_,v)|v).collect::<Vec<_>>();
+        if quoted(source) != quoted(candidate) {
+            return Err("quoted public values changed".into());
+        }
+        Ok(())
+    }
+
     /// Verify that `utterance` satisfies all required/forbidden identifier and literal constraints.
     pub fn verify_prompt_contract(contract: &PromptContract, utterance: &str) -> Result<(), String> {
         let lower_text = utterance.to_lowercase();

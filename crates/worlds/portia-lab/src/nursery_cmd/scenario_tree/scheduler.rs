@@ -253,7 +253,8 @@ fn candidate_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScenarioBranchTr
 }
 
 fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<ScheduledTreeEntry>, super::ScenarioBankIdentity)> {
-    let candidates = candidate_trees(cfg)?;
+    let mut candidates = candidate_trees(cfg)?;
+    if cfg.loaded_bank.is_none() { super::bank_io::apply_bank_personas(&mut candidates)?; }
     // A filtered sweep still binds the complete input. Run-time rewrites and the
     // actual words received by the worker are retained separately in each receipt.
     let (bank_identity, mut candidates) = if let Some(bank) = &cfg.loaded_bank {
@@ -263,7 +264,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<(Vec<Scheduled
             surface: None,
         schema_version: super::NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
             partition: WorldPartition::HeldOutEval, channel: cfg.channel, seed: if cfg.act_filter == Some(crate::nursery_cmd::NurseryActFilter::Transfer) { 0 } else { cfg.seed },
-            rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
+            luna_seal: None, selected_prompt_surface: None, rewriter_model: None, trees: candidates, canonical_intents_by_tree: BTreeMap::new(),
         };
         (bank.content_identity()?, bank.trees)
     };
@@ -572,6 +573,7 @@ pub fn run_procedural_nursery_tree_sweep(
         cartridge_path: report_cartridge_path.or(worker_cart_path),
         cartridge_sha256: report_cartridge_sha256.or(worker_cart_sha256),
         rewriter_model: report_rewriter_model,
+        prompt_surface: config.loaded_bank.as_ref().and_then(|bank| bank.selected_prompt_surface.or(bank.luna_seal.as_ref().map(|_| super::StoredPromptSurface::Luna))),
         scale_band: config.scale_band,
         act_filter: config.act_filter,
         seed: config.seed,

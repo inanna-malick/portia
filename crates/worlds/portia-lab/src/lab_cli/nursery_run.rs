@@ -54,10 +54,12 @@ fn emit_saved_bank_receipt(
 fn load_verified_channel_bank(
     load_bank_json: Option<&std::path::Path>,
     expected_channel: InteractionChannel,
+    surface: Option<crate::nursery_cmd::StoredPromptSurface>,
 ) -> Result<Option<NurseryScenarioBankJson>> {
     match load_bank_json {
         Some(load_path) => {
-            let bank = load_scenario_bank_json(load_path)?;
+            let mut bank = load_scenario_bank_json(load_path)?;
+            bank.select_prompt_surface(surface)?;
             ensure!(
                 bank.channel == expected_channel,
                 "--load-bank-json {:?} has channel `{}`, which does not match `--channel {}`",
@@ -78,7 +80,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             from_report_json,
             human_reviews_json,
             spec_defects_jsonl,
-            load_bank_json,
+            load_bank_json, prompt_surface,
             out_json,
             out_md,
         } => {
@@ -108,7 +110,9 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     let mut report: crate::nursery_cmd::ProceduralTreeSweepReport =
                         serde_json::from_str(&raw)?;
                     if let Some(ref load_path) = load_bank_json {
-                        let bank = load_scenario_bank_json(load_path)?;
+                        let mut bank = load_scenario_bank_json(load_path)?;
+                        ensure!(prompt_surface.is_none() || prompt_surface == report.prompt_surface, "requested prompt surface differs from recorded report");
+                        bank.select_prompt_surface(report.prompt_surface)?;
                         report = crate::nursery_cmd::scenario_tree::regrade_report(
                             report, &bank, human_reviews_json.as_deref(),
                         )?;
@@ -223,7 +227,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             oracle_capture_out,
             shrink_failures,
             save_bank_json,
-            load_bank_json,
+            load_bank_json, prompt_surface,
             channel,
             scale_band,
             episodes,
@@ -242,7 +246,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         } => {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
-            let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+            let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel, prompt_surface)?;
             let mut prebuilt_cal_bank: Option<NurseryScenarioBankJson> = None;
             if let Some(ref save_path) = save_bank_json {
                 let cal_seed = seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED);
@@ -347,7 +351,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             let pt_out = match command {
                 PlaytestCommand::Init {
                     dir,
-                    load_bank_json,
+                    load_bank_json, prompt_surface,
                     channel,
                     act_filter,
                     seed,
@@ -364,7 +368,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         openai_model.as_deref(),
                     )?;
                     let loaded_bank =
-                        load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+                        load_verified_channel_bank(load_bank_json.as_deref(), channel, prompt_surface)?;
                     init_playtest_session(
                         &dir,
                         PlaytestInitConfig {
@@ -384,14 +388,14 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 }
                 PlaytestCommand::Step {
                     dir,
-                    load_bank_json,
+                    load_bank_json, prompt_surface,
                     channel,
                     mode,
                     payload,
                     copy_last_read,
                     self_check,
                 } => {
-                    let _ = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+                    let _ = load_verified_channel_bank(load_bank_json.as_deref(), channel, prompt_surface)?;
                     let input = if copy_last_read {
                         crate::nursery_cmd::PlaytestPayload::LastReadWithSummary(payload.as_str())
                     } else {
@@ -413,7 +417,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             act_filter,
             scale_band,
             save_bank_json,
-            load_bank_json,
+            load_bank_json, prompt_surface,
             canary_bank_json,
             canary_trees,
             canary_offset,
@@ -447,7 +451,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
         } => {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
-            let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel)?;
+            let loaded_bank = load_verified_channel_bank(load_bank_json.as_deref(), channel, prompt_surface)?;
             let eval_seed = seed
                 .or_else(|| loaded_bank.as_ref().map(|b| b.seed))
                 .unwrap_or(DEFAULT_NURSERY_TREE_SEED);

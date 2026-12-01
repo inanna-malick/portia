@@ -225,7 +225,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 0x51B6_A4E0,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: std::collections::BTreeMap::new(),
     };
@@ -825,7 +825,7 @@ fn control_bank(
         partition: tree.world.partition(),
         channel,
         seed: 7,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: Default::default(),
     }
