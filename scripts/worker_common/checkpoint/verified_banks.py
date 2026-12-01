@@ -43,7 +43,7 @@ def recurrent_host(checkpoint, model_config=None):
     if expected is not None and (not isinstance(expected, dict) or
             not isinstance(expected.get("pin_executable_sha256"), str) or
             len(expected["pin_executable_sha256"]) != 64 or
-            (loaded is not None and expected != loaded)):
+            (model_config is not None and expected != loaded)):
         raise ValueError("Mismatched loaded recurrent host")
     return expected
 
@@ -51,6 +51,8 @@ def recurrent_host(checkpoint, model_config=None):
 def require_recurrent_release(raw, checkpoint, model_config=None):
     host = recurrent_host(checkpoint, model_config)
     release = (raw or {}).get("bank_release") or {}
+    if not isinstance(release, dict) or not isinstance(release.get("installed_substrate", {}), dict):
+        raise ValueError("Invalid bank release substrate")
     witnessed = (release.get("installed_substrate") or {}).get("recurrent_host")
     if host != witnessed or (host is not None) != (release.get("recurrent_shutters") is not None):
         raise ValueError("Resident recurrent host requires its verified phase shutter")

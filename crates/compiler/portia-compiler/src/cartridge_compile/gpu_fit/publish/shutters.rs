@@ -1,7 +1,10 @@
 //! Bind independently replayed recurrent registers when publishing dynamic banks.
 use crate::{
     cartridge_compile::gpu_fit::FitRequest,
-    wire::{deployment::{BankRoutingPlan, InstalledSubstrate}, WireCartridgeManifestJson},
+    wire::{
+        deployment::{BankRoutingPlan, InstalledSubstrate},
+        WireCartridgeManifestJson,
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
@@ -18,12 +21,20 @@ impl FitRequest {
     ) -> Result<()> {
         let identity = &self.checkpoint.compatibility;
         let measured = portia_arch::model_identity::compute_snapshot_compatibility_key(
-            checkpoint, Some(identity.canonical_model_family()), identity.compute_dtype(),
+            checkpoint,
+            Some(identity.canonical_model_family()),
+            identity.compute_dtype(),
             identity.git_tree_digest().map(str::to_owned),
         )?;
-        ensure!(&measured == identity, "installed checkpoint differs from the fit capture");
+        ensure!(
+            &measured == identity,
+            "installed checkpoint differs from the fit capture"
+        );
         let installed = InstalledSubstrate::read(checkpoint)?;
-        ensure!(self.installed_substrate_sha256.as_ref()==Some(&installed.sha256), "missing or mismatched installed substrate digest in capture");
+        ensure!(
+            self.installed_substrate_sha256.as_ref() == Some(&installed.sha256),
+            "missing or mismatched installed substrate digest in capture"
+        );
         let shutters = match (&installed.recurrent_host, &self.recurrent_shutter_request) {
             (None, None) => None,
             (Some(_), Some(request)) => {
