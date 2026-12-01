@@ -480,18 +480,20 @@ fn harvest_sql_roots(
         command(build)?;
     }
     let bank = capture.with_extension("rooms.json");
-    let mut generate = Command::new("cargo");
+    // A prebuilt lab libtest runs the same bank writer without taking Cargo's
+    // build lock inside the timed operator proof.
+    let mut generate = match std::env::var_os("PORTIA_LAB_TEST_BIN") {
+        Some(path) => Command::new(path),
+        None => {
+            let mut cargo = Command::new("cargo");
+            cargo.args(["test", "-p", "portia-lab", "--jobs", "2", "--lib", "--"]);
+            cargo
+        }
+    };
     generate
         .current_dir(repo)
         .env("PORTIA_POSTTHINK_SMOKE_BANK", &bank)
         .args([
-            "test",
-            "-p",
-            "portia-lab",
-            "--jobs",
-            "2",
-            "--lib",
-            "--",
             "--ignored",
             "--exact",
             &format!("nursery_cmd::tests::oracle_capture_tests::{bank_writer}"),
