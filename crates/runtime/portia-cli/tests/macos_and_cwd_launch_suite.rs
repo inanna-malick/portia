@@ -175,7 +175,10 @@ fn compile_prefers_relative_snapshot_over_catalog_alias() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success());
     assert!(
-        stderr.contains("supported --model") && stderr.contains("config.json"),
+        stderr.contains("conflicting snapshot identities")
+            && stderr.contains("Qwen/Qwen3.5-4B-Base")
+            && stderr.contains("Qwen/Qwen3.5-2B-Base")
+            && stderr.contains("config.json"),
         "{stderr}"
     );
     assert!(!stderr.contains("--model-family"), "{stderr}");
