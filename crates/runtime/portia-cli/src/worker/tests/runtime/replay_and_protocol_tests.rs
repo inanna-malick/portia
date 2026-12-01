@@ -244,7 +244,7 @@ fn capture_boundary_round_trips_all_python_wire_tags_and_weight_geometry_seriali
 }
 
 #[test]
-fn runtime_metadata_deserializes_available_banks_and_stdio_transport_heals_double_newline_to_198() {
+fn runtime_metadata_deserializes_banks_and_stdio_transport_preserves_sampled_plan_boundary() {
     let meta_with_banks: WorkerResponse = serde_json::from_str(
         r#"{
             "status": "runtime_metadata",
@@ -271,8 +271,7 @@ fn runtime_metadata_deserializes_available_banks_and_stdio_transport_heals_doubl
         other => panic!("expected RuntimeMetadata, got {other:?}"),
     }
 
-    // Verify double-newline `tid = 271` (`"\n\n"`) at the end of `PlanBody` consumes healed `198`
-    // (`TOKEN_NEWLINE`) and records `[198]` + `"\n"` in `CompletedRelayTurn.spans`:
+    // Whitespace can end a plan logically while its whole sampled token enters the KV cache.
     let mock_worker = tempfile::NamedTempFile::new().unwrap();
     let captured_reqs = tempfile::NamedTempFile::new().unwrap();
     let mock_py = r#"import json, sys
@@ -283,7 +282,7 @@ steps = iter([
     (501, " Check", [501]),
     (271, "\n\n", [271]),
     (4703, "SELECT 1;", [4703]),
-    (198, "\n</sql>", [198]),
+    (7701, "\n</sql>", [7701]),
 ])
 with open(log_path, "w") as lf:
     for line in sys.stdin:
@@ -314,12 +313,12 @@ with open(log_path, "w") as lf:
     let completed = worker
         .generate_turn_streaming_with_grammar(portia_runtime::TurnDecodePolicy::with_equal_limits(32), &portia_core::LegalModeSet::all(), |_| {})
         .unwrap();
-    let healed_span = completed
+    let boundary = completed
         .spans
         .iter()
-        .find(|s| s.phase == portia_core::relay::RelayPhase::PlanBody && s.text == "\n")
-        .expect("expected healed single-newline PlanBody closing span");
-    assert_eq!(healed_span.token_ids, vec![198]);
+        .find(|s| s.phase == portia_core::relay::RelayPhase::PlanBody && s.text == "\n\n")
+        .expect("expected the sampled double-newline PlanBody closing span");
+    assert_eq!(boundary.token_ids, vec![271]);
 
     let logged: Vec<serde_json::Value> = std::fs::read_to_string(captured_reqs.path())
         .unwrap()
@@ -333,7 +332,7 @@ with open(log_path, "w") as lf:
         .map(|r| r["token_id"].as_u64().unwrap())
         .collect();
     assert!(
-        consumed_tids.contains(&198) && !consumed_tids.contains(&271),
-        "worker consume_token must receive healed tid=198 instead of raw 271, got {consumed_tids:?}"
+        consumed_tids.contains(&271) && !consumed_tids.contains(&198),
+        "worker and replay ledger must keep the original boundary token, got {consumed_tids:?}"
     );
 }

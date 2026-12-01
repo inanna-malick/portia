@@ -81,7 +81,7 @@ for line in sys.stdin:
         resp = {"status": "prefilled", "token_ids": [1]}
     elif op == "prefill":
         text = req.get("text", "")
-        if "\"APPLIED\"" in text:
+        if "UPDATE 1 (APPLIED)" in text:
             resp = {"status": "error", "message": "simulated worker crash during post-write observation prefill"}
         else:
             resp = {"status": "prefilled", "token_ids": [1, 2]}
@@ -112,13 +112,14 @@ for line in sys.stdin:
         &mut live_events,
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
-    assert!(live_res.is_err());
+    let failure = live_res.unwrap_err();
+    assert!(format!("{failure:#}").contains("simulated worker crash during post-write observation prefill"), "{failure:#}");
     assert_eq!(live_events.len(), 2);
     assert_eq!(live_events[1].mode, Mode::Write);
     assert_eq!(live_events[1].observation.rows_affected, 1);
     let receipt = summarize_session_outcome(
         &live_events,
-        live_res.is_err(),
+        true,
         db_ver_before,
         driver2.db_version(),
     );
@@ -139,7 +140,7 @@ for line in sys.stdin:
         "obligations": [
             {
                 "obligation_id": "illegal_write_in_read_only",
-                "bank_name": " ModePayload:Write ",
+                "bank_name": "ModePayload:Write",
                 "layer": 22,
                 "slot_lo": 32,
                 "slot_hi": 34,
@@ -169,7 +170,7 @@ for line in sys.stdin:
         .unwrap_err();
     assert!(compile_err
         .to_string()
-        .contains("no active obligations remain after active_modes="));
+        .contains("no active obligations remain after active_modes="), "{compile_err:#}");
 
     // 4. Flipping positive/negative prompt index partitions across explicit `PipeSlotObligationSpec`
     // fixtures produces distinct compiled `OrientTrunk` gates & down-projections that both satisfy bisimulation:
