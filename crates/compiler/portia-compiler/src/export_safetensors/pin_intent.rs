@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub(super) mod tests;
 mod transport;
 use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
@@ -19,6 +21,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+pub use transport::verify_installed_rail_producer;
 
 fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
     let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));
@@ -49,7 +52,9 @@ pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpe
         for suffix in ["input_layernorm.weight", "linear_attn.norm.weight"] {
             operands.insert(format!("layers.{}.{suffix}", spec.layer.get()));
         }
-        if matches!(spec.rail_init, RailInitPolicy::CapturedToken0SwiGlu(_)) {
+        if matches!(spec.rail_init, RailInitPolicy::CapturedToken0SwiGlu(_))
+            || matches!(&spec.rail_init, RailInitPolicy::FittedSemantic(f) if f.rail.is_some())
+        {
             for writer in ["gate_proj", "up_proj", "down_proj"] {
                 operands.insert(format!("layers.0.mlp.{writer}.weight"));
             }
@@ -81,7 +86,7 @@ pub(super) fn lower(
     evidence_dir: &Path,
     specs: &[PinIntentSpec],
     plan: CheckpointPatchPlan,
-) -> Result<(CheckpointPatchPlan,Vec<ClipboardSlotPlacement>)> {
+) -> Result<(CheckpointPatchPlan, Vec<ClipboardSlotPlacement>)> {
     use std::collections::BTreeMap;
     let g = Qwen35GeometryWitness::read(checkpoint)?;
     let tokenizer = EffectiveTokenizer::read(checkpoint)?;
@@ -89,8 +94,13 @@ pub(super) fn lower(
     for spec in specs {
         spec.validate(g.hidden_size())?;
     }
-    for (_, (spec,slot)) in PinIntentSpec::slots_by_id(specs)?{grouped.entry(spec.layer.get()).or_default().push((spec,slot));}
-    let mut placements=Vec::new();
+    for (_, (spec, slot)) in PinIntentSpec::slots_by_id(specs)? {
+        grouped
+            .entry(spec.layer.get())
+            .or_default()
+            .push((spec, slot));
+    }
+    let mut placements = Vec::new();
     let heads = grouped
         .values()
         .map(Vec::len)
@@ -110,6 +120,31 @@ pub(super) fn lower(
             RailInitPolicy::DirectNative | RailInitPolicy::Token0SwiGlu => anyhow::bail!(
                 "a downstream register requires consumer evidence after the bootstrapped rail"
             ),
+            RailInitPolicy::FittedSemantic(f) => {
+                let installed =
+                    portia_arch::wire::deployment::InstalledSubstrate::read(checkpoint)?;
+                ensure!(
+                    installed.sha256 == f.installed_substrate_sha256,
+                    "semantic native source differs from fitted checkpoint"
+                );
+                ensure!(
+                    plan.edits().is_empty() && specs.iter().all(|s| s.layer.get() >= layer),
+                    "semantic receiver predates a concurrent upstream edit"
+                );
+                if let Some(w) = &f.rail {
+                    transport::receiver(
+                        checkpoint,
+                        evidence_dir,
+                        w,
+                        layer,
+                        &g,
+                        tokenizer.effective_vocab_size(),
+                    )?
+                } else {
+                    ensure!(layer == 0, "missing semantic rail producer");
+                    LexicalReceiver::open(checkpoint, &g, tokenizer.effective_vocab_size())?
+                }
+            }
             RailInitPolicy::CapturedToken0SwiGlu(w) => {
                 // The archive must reflect every upstream edit, including other cards
                 // that write back to the residual. Mount/compose those first and
@@ -132,27 +167,43 @@ pub(super) fn lower(
             g.layer_type(layer) == Some(Qwen35LayerType::LinearAttention),
             "native register requires a DeltaNet consumer at layer {layer}"
         );
-        let mut commands = Vec::new();
-        for (spec, slot) in &slots {
-            for driver in [&spec.span_close, &slot.latch, &slot.discharge, &slot.read] {
-                for (piece, &id) in lexical(driver)? {
-                    ensure!(
-                        tokenizer.token_id(piece) == Some(id),
-                        "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
-                    );
-                }
+        let controls = if let RailInitPolicy::FittedSemantic(f) = policy {
+            let mut cards = Vec::with_capacity(slots.len());
+            for (_, slot) in &slots {
+                let fit = &f.slots[&slot.id];
+                let [write, latch, read, rail] = &fit.controls;
+                receiver.verify_positive_rail(rail)?;
+                cards.push(portia_tensor_vm::in_weight::RegisterControls {
+                    write: write.clone(),
+                    latch: latch.clone(),
+                    read: read.clone(),
+                    rail: rail.clone(),
+                });
             }
-            commands.push(LexicalCommands {
-                latch: lexical(&slot.latch)?.values().copied().collect(),
-                clear: lexical(&spec.span_close)?
-                    .values()
-                    .chain(lexical(&slot.discharge)?.values())
-                    .copied()
-                    .collect(),
-                read: lexical(&slot.read)?.values().copied().collect(),
-            });
-        }
-        let controls = receiver.cards(&commands)?;
+            cards
+        } else {
+            let mut commands = Vec::new();
+            for (spec, slot) in &slots {
+                for driver in [&spec.span_close, &slot.latch, &slot.discharge, &slot.read] {
+                    for (piece, &id) in lexical(driver)? {
+                        ensure!(
+                            tokenizer.token_id(piece) == Some(id),
+                            "PinIntent requires checkpoint tokenizer row {id} for {piece:?}"
+                        );
+                    }
+                }
+                commands.push(LexicalCommands {
+                    latch: lexical(&slot.latch)?.values().copied().collect(),
+                    clear: lexical(&spec.span_close)?
+                        .values()
+                        .chain(lexical(&slot.discharge)?.values())
+                        .copied()
+                        .collect(),
+                    read: lexical(&slot.read)?.values().copied().collect(),
+                });
+            }
+            receiver.cards(&commands)?
+        };
         let gain_names = ["model.", "model.language_model.", "model.llm."]
             .map(|p| format!("{p}layers.{layer}.linear_attn.norm.weight"));
         let (shape, gains) = read_checkpoint_tensor_f64(checkpoint, &gain_names)?;
@@ -163,20 +214,35 @@ pub(super) fn lower(
         let gains: Vec<_> = gains.into_iter().map(|x| x as f32).collect();
         let mut weights = RamHeadWeights::new(&g, heads)?;
         for (head, ((_, slot), card)) in slots.iter().zip(&controls).enumerate() {
-            let PinReadout::PhysicalVector { direction } = &slot.readout else {
-                anyhow::bail!("captured readout locus has no fitted physical direction")
+            let direction = match (&slot.readout, policy) {
+                (PinReadout::PhysicalVector { direction }, _) => direction,
+                (PinReadout::CapturedLocus { .. }, RailInitPolicy::FittedSemantic(f)) => {
+                    &f.slots[&slot.id].readout
+                }
+                (PinReadout::CapturedLocus { .. }, _) => {
+                    anyhow::bail!("captured readout locus has no fitted physical direction")
+                }
             };
             weights.pin_intent(head, card, direction, &gains)?;
-            let key_head=g.linear_num_key_heads().checked_add(head).context("native key head overflow")?;
-            let group=g.linear_num_value_heads()/g.linear_num_key_heads();
-            placements.push(ClipboardSlotPlacement{id:slot.id,layer:portia_core::LayerIndex::new(layer),key_head,
-                value_head:key_head.checked_mul(group).context("native value head overflow")?,address:0});
-
+            let key_head = g
+                .linear_num_key_heads()
+                .checked_add(head)
+                .context("native key head overflow")?;
+            let group = g.linear_num_value_heads() / g.linear_num_key_heads();
+            placements.push(ClipboardSlotPlacement {
+                id: slot.id,
+                layer: portia_core::LayerIndex::new(layer),
+                key_head,
+                value_head: key_head
+                    .checked_mul(group)
+                    .context("native value head overflow")?,
+                address: 0,
+            });
         }
         hybrid.attention_payloads.insert(
             layer,
             Qwen35AttentionPayload::Delta(weights.into_payload()?),
         );
     }
-    Ok((hybrid.append_attention_to(checkpoint, plan)?,placements))
+    Ok((hybrid.append_attention_to(checkpoint, plan)?, placements))
 }
