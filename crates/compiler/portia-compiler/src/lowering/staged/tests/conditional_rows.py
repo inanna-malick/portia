@@ -127,8 +127,6 @@ def measure(root, manifest_path):
         measured["mlp_output"] = outputs[:, -1].tolist()
 
     with checked_stage_mount(model, manifest) as (switch, readback):
-        if readback != manifest:
-            raise ValueError("mounted projection readback differs from the supplied executable")
         if manifest is not None and BANK not in manifest["banks"]:
             raise ValueError("the composed checkpoint lacks its registered ThinkingStance rows")
         resolved_bank = switch(BANK if manifest is not None else "Base")
@@ -148,6 +146,9 @@ def measure(root, manifest_path):
         "model_family": FAMILY, "checkpoint_revision": REVISION,
         "installed_substrate_sha256": compute_installed_substrate_sha256(checkpoint),
         "hidden_size": HIDDEN, "base_intermediate_size": NATIVE_WIDTH,
+        # checked_stage_mount compared every live coefficient at its wire f32 bit
+        # width. Rust deserializes this readback and verifies its executable digest.
+        "readback": readback,
         "readout_tokens": readout_tokens, "axes": axes, "native": native, "rows": rows,
     }
     arm = "stock" if manifest is None else "mounted"
