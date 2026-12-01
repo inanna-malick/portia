@@ -139,13 +139,49 @@ pub(super) fn share_relation_scopes(grammar: &str) -> String {
         }
     }
     let lexical = subexpressions::share_lexical_choices(&out);
-    projection::share(subexpressions::share_repeated_groups(lexical), 0)
+    let projected = projection::share(subexpressions::share_repeated_groups(lexical), 0);
+    subexpressions::share_identical_physical_rules(projected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+    #[test]
+    fn equal_physical_rules_share_returns_without_crossing_from_scopes() {
+        let raw = r#"start: pn_l_value "FROMa" | pn_r_value "FROMb" | QUOTED
+pn_l_value: pn_l_int | A
+pn_r_value: pn_r_int | B
+pn_l_int: pn_l_number
+pn_r_int: pn_r_number
+pn_l_number: NUMBER
+pn_r_number: NUMBER
+A: "a"
+B: "b"
+NUMBER: "0"
+QUOTED: "pn_r_int"
+"#;
+        let compact = subexpressions::share_identical_physical_rules(raw.to_owned());
+        assert!(!compact.contains("\npn_r_number:"));
+        assert!(!compact.contains("\npn_r_int:"));
+        let verifier = GrammarVerifier::new(
+            TokenizerHarness::synthetic_byte_bpe(&[b"FROM".to_vec()], b"<eos>").unwrap(),
+            GrammarUnderTest::Lark(compact),
+        )
+        .unwrap();
+        for (sql, accepted) in [
+            ("0FROMa", true),
+            ("0FROMb", true),
+            ("aFROMa", true),
+            ("aFROMb", false),
+            ("bFROMa", false),
+            ("bFROMb", true),
+            ("pn_r_int", true),
+        ] {
+            assert_eq!(verifier.verify_string_greedy(sql).unwrap().is_accepted(), accepted, "{sql}");
+        }
+    }
 
     #[test]
     fn recursive_relation_scopes_preserve_lexical_boundaries_and_reject_crossed_scopes() {
