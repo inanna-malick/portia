@@ -1,7 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use safetensors_surgeon::{
-    apply_checkpoint_patch, CheckpointPatchPlan, ColFill, RawSliceFill, RowFill, TensorEdit,
+    apply_checkpoint_patch, CheckpointPatchPlan, ColFill, OutputStrategy, Qwen35HybridWidenPlan,
+    RawSliceFill, RowFill, TensorEdit,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -19,8 +20,12 @@ const CHILD_FLAG: &str = "SAFETENSORS_SURGEON_RSS_CHILD";
 
 #[test]
 fn rss_is_bounded_in_subprocess() {
+    assert_bounded_child("rss_child");
+}
+
+fn assert_bounded_child(name: &str) {
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "rss_child", "--nocapture", "--test-threads=1"])
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(CHILD_FLAG, "1")
         .output()
         .unwrap();
@@ -105,6 +110,10 @@ fn rss_child() {
     let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
     assert_eq!(header["weight0"]["shape"], json!([1, SHARD_BYTES / 4 + 1]));
 
+    assert_peak_rss();
+}
+
+fn assert_peak_rss() {
     let status = fs::read_to_string("/proc/self/status").unwrap();
     let high_water_kib = status
         .lines()
@@ -117,7 +126,7 @@ fn rss_child() {
         .unwrap();
     println!("peak RSS: {high_water_kib} KiB (limit: 65536 KiB)");
     assert!(
-        high_water_kib <= 64 * 1024,
+        high_water_kib < 64 * 1024,
         "peak RSS was {high_water_kib} KiB; limit is 65536 KiB"
     );
 }
@@ -204,4 +213,116 @@ fn create_sparse_checkpoint(input: &Path) {
         &json!({ "metadata": { "total_size": total_bytes }, "weight_map": weight_map }),
     )
     .unwrap();
+}
+
+#[test]
+fn qwen35_rss_is_bounded_in_subprocess() {
+    assert_bounded_child("qwen35_rss_child");
+}
+
+#[test]
+fn qwen35_rss_child() {
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        return;
+    }
+    for (dtype, size) in [("BF16", 2), ("F16", 2), ("F32", 4)] {
+        for sharded in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let input = temp.path().join("base");
+            fs::create_dir(&input).unwrap();
+            let prefix = if sharded {
+                "model.language_model.layers"
+            } else {
+                "model.layers"
+            };
+            let mut config = json!({
+                "num_hidden_layers": 2, "hidden_size":512, "intermediate_size":128,
+                "num_attention_heads": 4, "num_key_value_heads":2, "head_dim":16,
+                "linear_num_key_heads": 2, "linear_num_value_heads":4,
+                "linear_key_head_dim":32, "linear_value_head_dim":32,
+                "layer_types":["linear_attention","full_attention"],
+            });
+            if sharded {
+                config = json!({"text_config": config});
+            }
+            fs::write(
+                input.join("config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let mut shapes = Vec::new();
+            for i in 0..2 {
+                for (proj, dims) in [
+                    ("gate_proj", [128, 512]),
+                    ("up_proj", [128, 512]),
+                    ("down_proj", [512, 128]),
+                ] {
+                    shapes.push((format!("{prefix}.{i}.mlp.{proj}.weight"), dims.to_vec()));
+                }
+            }
+            for (proj, dims) in [
+                ("in_proj_qkv.weight", vec![256, 512]),
+                ("conv1d.weight", vec![256, 1, 4]),
+                ("A_log", vec![4]),
+                ("dt_bias", vec![4]),
+                ("in_proj_a.weight", vec![4, 512]),
+                ("in_proj_b.weight", vec![4, 512]),
+                ("in_proj_z.weight", vec![128, 512]),
+                ("out_proj.weight", vec![512, 128]),
+                ("norm.weight", vec![32]),
+            ] {
+                shapes.push((format!("{prefix}.0.linear_attn.{proj}"), dims));
+            }
+            for (proj, dims) in [
+                ("q_proj", [128, 512]),
+                ("k_proj", [32, 512]),
+                ("v_proj", [32, 512]),
+                ("o_proj", [512, 64]),
+            ] {
+                shapes.push((format!("{prefix}.1.self_attn.{proj}.weight"), dims.to_vec()));
+            }
+            let mut weight_map = BTreeMap::new();
+            let shards = if sharded { 2 } else { 1 };
+            for s in 0..shards {
+                let filename = if sharded {
+                    format!("part-{s}.safetensors")
+                } else {
+                    "model.safetensors".into()
+                };
+                let mut tensors = serde_json::Map::new();
+                let mut offset = 0;
+                for (name, shape) in shapes.iter().skip(s).step_by(shards) {
+                    let end = offset + shape.iter().product::<usize>() * size;
+                    tensors.insert(
+                        name.clone(),
+                        json!({"dtype": dtype,"shape":shape,"data_offsets":[offset,end]}),
+                    );
+                    weight_map.insert(name, filename.clone());
+                    offset = end;
+                }
+                write_sparse_shard(&input, &filename, tensors, offset as u64);
+            }
+            if sharded {
+                fs::write(
+                    input.join("model.safetensors.index.json"),
+                    serde_json::to_vec(&json!({"metadata":{},"weight_map":weight_map})).unwrap(),
+                )
+                .unwrap();
+            }
+            // New Q/K/V projection alone is 64 MiB (128 MiB in F32), exclusive of
+            // all other matrices. Materializing it would exceed the process gate.
+            let plan = Qwen35HybridWidenPlan::zero_widen_identity(
+                512,
+                1,
+                16,
+                OutputStrategy::CopyUnmodifiedShards,
+            )
+            .into_patch_plan(&input)
+            .unwrap();
+            let r = apply_checkpoint_patch(&input, &temp.path().join("wide"), &plan).unwrap();
+            assert!(r.tensor_byte_delta > 64 * 1024 * 1024);
+            print!("Qwen3.5 {dtype} sharded={sharded}: ");
+            assert_peak_rss();
+        }
+    }
 }

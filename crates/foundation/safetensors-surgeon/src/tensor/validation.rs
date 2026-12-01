@@ -172,7 +172,8 @@ pub(crate) fn validate(
                     };
                     validate_append(name, info, path, 1, added, values)?
                 }
-                TensorEdit::ReplaceMatrix2D { .. }
+                TensorEdit::SpliceAxis0Bands { .. }
+                | TensorEdit::ReplaceMatrix2D { .. }
                 | TensorEdit::ReplaceVec1D { .. }
                 | TensorEdit::ReplaceExperts3D { .. }
                 | TensorEdit::AppendVec1D { .. }
@@ -188,6 +189,66 @@ pub(crate) fn validate(
             Ok(TensorInfo {
                 dtype: info.dtype,
                 shape: vec![new_rows, new_cols],
+                data_offsets: (0, length),
+            })
+        }
+        TensorEdit::SpliceAxis0Bands { bands } => {
+            require_float_dtype(name, info.dtype)?;
+            let Some((&base_rows, trailing)) = info.shape.split_first() else {
+                return Err(invalid(
+                    path,
+                    name,
+                    "axis-zero splicing requires a non-scalar tensor",
+                ));
+            };
+            let stride = trailing
+                .iter()
+                .try_fold(1usize, |n, dim| n.checked_mul(*dim))
+                .ok_or_else(overflow)?;
+            stride
+                .checked_mul(info.dtype.bitsize() / 8)
+                .ok_or_else(overflow)?;
+            let mut input_rows = 0usize;
+            let mut output_rows = 0usize;
+            for (original, fill) in bands {
+                input_rows = input_rows.checked_add(*original).ok_or_else(overflow)?;
+                let start = output_rows.checked_add(*original).ok_or_else(overflow)?;
+                output_rows = start
+                    .checked_add(fill.added_rows().get())
+                    .ok_or_else(overflow)?;
+                if let RowFill::Values { data, added_rows } = fill {
+                    buffer_length(
+                        name,
+                        added_rows.get().checked_mul(stride).ok_or_else(overflow)?,
+                        data.len(),
+                    )?;
+                    for (index, &value) in data.iter().enumerate() {
+                        encoded_finite(
+                            name,
+                            info.dtype,
+                            value,
+                            start + index / stride,
+                            index % stride,
+                        )?;
+                    }
+                }
+            }
+            if bands.is_empty() || input_rows != base_rows {
+                return Err(invalid(
+                    path,
+                    name,
+                    "bands must partition the entire input axis",
+                ));
+            }
+            let length = output_rows
+                .checked_mul(stride)
+                .and_then(|n| n.checked_mul(info.dtype.bitsize() / 8))
+                .ok_or_else(overflow)?;
+            let mut shape = info.shape.clone();
+            shape[0] = output_rows;
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape,
                 data_offsets: (0, length),
             })
         }

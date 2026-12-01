@@ -20,6 +20,9 @@ mod read;
 mod tensor;
 
 pub use output::StagedCheckpointPublication;
+pub use plan::hybrid::{
+    Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GqaPayload, Qwen35HybridWidenPlan,
+};
 pub use projection::{
     compute_post_quant_input_subspace_leak_frob, project_dense_delta_right_orthogonal_f64,
 };
@@ -260,6 +263,10 @@ pub enum TensorEdit {
     ReplaceExperts3D {
         slices_by_index: BTreeMap<usize, Vec<u8>>,
     },
+    /// Widen each contiguous axis-zero band independently. Each pair supplies the number
+    /// of original rows to copy and the rows to insert immediately after that band.
+    /// Trailing dimensions form one contiguous row (matrix or depthwise kernel).
+    SpliceAxis0Bands { bands: Vec<(usize, RowFill)> },
     /// Row-widening edit: `[R, C] -> [R + K, C]` (preserves `[0..R, 0..C]` bytes verbatim).
     AppendRows2D { fill: RowFill },
     /// Column-widening edit: `[R, C] -> [R, C + K]` (preserves each row's `[0..C]` bytes verbatim).
@@ -341,6 +348,7 @@ pub struct CheckpointPatchPlan {
     pub output_strategy: OutputStrategy,
     pub config_intermediate_size: Option<ConfigIntermediateSizeUpdate>,
     pub config_num_experts: Option<ConfigNumExpertsUpdate>,
+    pub(crate) qwen35: Option<plan::hybrid::SourceLayout>,
 }
 
 impl CheckpointPatchPlan {
