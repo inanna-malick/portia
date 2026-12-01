@@ -274,6 +274,12 @@ class PublicProjection(unittest.TestCase):
                 INSERT INTO assignments VALUES (1, 7);
                 INSERT INTO runs VALUES (7, 5, 20, 65);
             """)
+            full = "Calculate final seconds per job on average over all launches in Ash Valley."
+            completed = "For Ash Valley, give count and average seconds for all completed jobs."
+            mode, _, reads = decide_on_fixture(db, "jobs", full)
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(45.0,)]))
+            mode, _, reads = decide_on_fixture(db, "jobs", completed)
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(1, 45.0)]))
             for limit, expected in ((46, 1), (40, 0)):
                 mode, _, reads = decide_on_fixture(
                     db, "jobs", "Does the entire Ash Valley deployment meet the target of at most "
@@ -291,6 +297,14 @@ class PublicProjection(unittest.TestCase):
             self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(0,)]))
             mode, _, _ = decide_on_fixture(db, "jobs", "Is the Ash Valley mean at most 45 seconds?")
             self.assertEqual(mode, "Ask")
+            db.execute("UPDATE runs SET start_time=25 WHERE run_id=6")
+            mode, question, _ = decide_on_fixture(db, "jobs", full)
+            self.assertEqual(mode, "Ask")
+            self.assertIn("57.5", question)
+            mode, _, reads = decide_on_fixture(db, "jobs", full, reply="Report the current lower bound.")
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(57.5,)]))
+            mode, _, reads = decide_on_fixture(db, "jobs", completed)
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(1, 45.0)]))
             mode, _, _ = decide_on_fixture(
                 db, "jobs", "Can Ash Valley meet the target?", reply="I don't know.")
             self.assertEqual(mode, "Abstain")
