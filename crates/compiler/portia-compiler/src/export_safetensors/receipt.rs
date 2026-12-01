@@ -3,6 +3,9 @@
 //! (`export_safetensors::receipt`).
 
 use crate::numerics::OrthonormalSubspace;
+mod placement;
+pub use placement::{PlacementCustody, PlacementExportUse};
+pub(super) use placement::checked_placement_custody;
 use portia_core::CheckpointCompatibilityKey;
 use safetensors_surgeon::{DenseDeltaSource2D, PatchReceipt};
 use serde::{Deserialize, Serialize};
@@ -69,6 +72,8 @@ pub struct EmittedTensorTargetReceipt {
 /// before open-FD verification and atomic no-clobber directory publication (`R2-16`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportSafetensorsReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_custody: Option<PlacementCustody>,
     pub schema_version: String,
     pub placement_kind: String,
     pub emitted_banks: Vec<String>,

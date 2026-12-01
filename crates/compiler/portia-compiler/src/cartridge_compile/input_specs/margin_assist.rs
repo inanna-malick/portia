@@ -98,6 +98,7 @@ pub(crate) fn expand(
             .map(|leaf| (leaf.rule.clone(), profile.curve.clone()))
             .collect();
         let (_, mut receipt) = c.place(&PlacementMeasurements {
+            source: None,
             topology: profile.plan.band.topology,
             curves,
         })?;

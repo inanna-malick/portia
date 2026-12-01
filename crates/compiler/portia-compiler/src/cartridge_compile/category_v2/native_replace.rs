@@ -463,6 +463,7 @@ pub(super) fn emit_native_slot_replacement_bundle(
     }
 
     let manifest = WireCartridgeManifestJson {
+        placement_study: params.spec.placement_study,
         placement_profile: params.placement_profile.cloned(),
         header: params.model_family.as_ref().map(|fam| WireCartridgeHeader {
             model_family: fam.clone(),

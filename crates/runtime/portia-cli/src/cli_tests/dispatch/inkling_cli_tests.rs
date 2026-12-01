@@ -923,6 +923,9 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
             native_slot_replace,
             model_family,
             allow_cartridge_model_mismatch,
+            placement_diagnostic,
+            placement_evidence,
+            placement_evidence_sha256,
         } => {
             let bank_selection =
                 crate::cli_commands::ExportBankSelection::try_from_cli(static_only, &include_banks)
@@ -933,6 +936,9 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
                 &out_dir,
                 bank_selection,
                 copy_unmodified_shards,
+                placement_diagnostic,
+                placement_evidence,
+                placement_evidence_sha256,
                 patch_exo_tokenizer,
                 skeleton_safetensors,
                 pad_experts_to_multiple,

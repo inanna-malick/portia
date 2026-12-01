@@ -40,3 +40,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-cli"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo check --no-default-features -p portia-cli"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-cli --no-default-features --lib"
 ```
+
+For measured candidates, `export-safetensors --placement-diagnostic` writes a checkpoint for operator evaluation. Release the same static writer with `--placement-evidence PATH/TO/result.json --placement-evidence-sha256 SHA256`, keeping its registration, selection and four cohort receipts alongside the result. Release verifies the operator-issued SHA and reads the effective local checkpoint tokenizer.

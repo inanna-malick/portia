@@ -203,6 +203,15 @@ pub enum Commands {
         include_banks: Vec<portia_core::WireBankKey>,
         #[arg(long, default_value_t = false)]
         copy_unmodified_shards: bool,
+        /// Export an experimental placement candidate for physical validation.
+        #[arg(long, conflicts_with_all=["placement_evidence","zero_widen_slots"])]
+        placement_diagnostic: bool,
+        /// Verify the operator's completed confirmation (result.json) before static export.
+        #[arg(long, requires="placement_evidence_sha256", conflicts_with="zero_widen_slots")]
+        placement_evidence: Option<PathBuf>,
+        /// SHA-256 of the operator-issued final result receipt.
+        #[arg(long, requires="placement_evidence")]
+        placement_evidence_sha256: Option<String>,
         #[arg(long, default_value_t = false, conflicts_with = "include_banks")]
         static_only: bool,
         #[arg(long, default_value_t = false)]

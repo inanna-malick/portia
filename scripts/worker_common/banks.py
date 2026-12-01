@@ -171,6 +171,8 @@ def validate_mlp_slot_ownership(banks, permanent):
 
 
 def require_dynamic_mountable(raw: dict[str, Any]) -> None:
+    if raw.get("placement_study") is not None or raw.get("placement_profile") is not None:
+        raise ValueError("Measured placement requires verification for a dynamically mounted cartridge; only static export is supported")
     for name in ("pin_intents", "native_slot_replacements"):
         if raw.get(name, []) != []:
             raise ValueError(f"{name} requires a physically exported checkpoint; run export-safetensors")

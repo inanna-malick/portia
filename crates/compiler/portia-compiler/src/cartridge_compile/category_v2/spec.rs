@@ -279,6 +279,8 @@ fn deserialize_token_rows<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CategoryCompileOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_study: Option<crate::wire::placement::PlacementIntervention>,
+    #[serde(default)]
     pub placement_measurements: Option<crate::wire::placement::PlacementMeasurements>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
