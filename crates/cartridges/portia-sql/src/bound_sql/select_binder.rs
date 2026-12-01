@@ -24,6 +24,8 @@ pub(super) struct SelectBoundScope<'a> {
     pub(super) select_aliases: BTreeSet<String>,
     pub(super) output_columns: Option<BTreeSet<String>>,
     pub(super) output_arity: Option<usize>,
+    /// Bare string literals whose PostgreSQL type can still be set by an INSERT target.
+    pub(super) pg_assignment_literals: BTreeSet<usize>,
 }
 
 pub(super) fn check_alias_arity(names: &[sqlparser::ast::Ident], arity: Option<usize>) -> Result<(), SqlBindError> {
@@ -293,6 +295,7 @@ impl<'a> QueryBinder<'a> {
         let mut derived_out_cols = Some(BTreeSet::new());
         let mut out_arity = Some(0usize);
         let mut output_origins = Vec::new();
+        let mut pg_assignment_literals = BTreeSet::new();
         for item in &select.projection {
             match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
@@ -343,6 +346,7 @@ impl<'a> QueryBinder<'a> {
                                     | Value::DollarQuotedString(_)
                             )
                         ) {
+                        pg_assignment_literals.insert(output_origins.len());
                         super::ExprResultType::Known(crate::schema::CanonicalSqlType::Text)
                     } else {
                         result_type
@@ -496,6 +500,7 @@ impl<'a> QueryBinder<'a> {
             combined_scope,
             select_aliases,
             output_columns: derived_out_cols,
+            pg_assignment_literals,
             output_arity: out_arity.filter(|&n| n > 0),
         })
     }

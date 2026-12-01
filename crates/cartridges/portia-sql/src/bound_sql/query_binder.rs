@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::schema::TableSchema;
+use crate::schema::{ColumnSchema, TableSchema};
 use sqlparser::ast::{Ident, ObjectName, Query, SetExpr};
 
 use crate::backend::SqlDialectKind;
@@ -119,24 +119,7 @@ impl<'a> QueryBinder<'a> {
                 acc.merge(sub_acc);
                 Ok((None, proj))
             }
-            SetExpr::Values(values) => {
-                let col_chk = self.schemas.is_some().then_some((env.outer_scope, None));
-                let first_len = values.rows.first().map(Vec::len);
-                for (r_idx, row) in values.rows.iter().enumerate() {
-                    if let Some(exp) = first_len {
-                        if row.len() != exp {
-                            return Err(SqlBindError::Schema(format!(
-                                "VALUES row {r_idx} has {} expressions, expected {exp}",
-                                row.len()
-                            )));
-                        }
-                    }
-                    for expr in row {
-                        self.bind_expr(expr, "VALUES", col_chk, env, acc)?;
-                    }
-                }
-                Ok((None, (None, first_len)))
-            }
+            SetExpr::Values(values) => Ok((None, (None, self.bind_values(values, env, acc, None)?))),
             SetExpr::Table(tbl) => {
                 if let Some(sch) = &tbl.schema_name {
                     if is_reserved_unquoted_for_dialect(sch, self.dialect) {
@@ -199,6 +182,32 @@ impl<'a> QueryBinder<'a> {
                 "Nested DML inside query expression is not permitted".to_string(),
             )),
         }
+    }
+
+    fn bind_values(
+        &mut self,
+        values: &sqlparser::ast::Values,
+        env: ScopeEnv<'a, '_>,
+        acc: &mut QueryScopeAcc,
+        targets: Option<&[&ColumnSchema]>,
+    ) -> Result<Option<usize>, SqlBindError> {
+        let first_len = values.rows.first().map(Vec::len);
+        let check_cols = self.schemas.is_some().then_some((env.outer_scope, None));
+        for (row_index, row) in values.rows.iter().enumerate() {
+            if first_len.is_some_and(|width| row.len() != width) {
+                return Err(SqlBindError::Schema(format!("VALUES row {row_index} has inconsistent column count")));
+            }
+            for (position, expr) in row.iter().enumerate() {
+                if targets.is_some() && self.dialect != SqlDialectKind::Sqlite && super::dml_binder::is_default_value(expr) {
+                    continue;
+                }
+                let source = self.bind_expr(expr, "VALUES", check_cols, env, acc)?;
+                if let Some(target) = targets.and_then(|cols| cols.get(position)) {
+                    super::dml_binder::check_insert_type(self.dialect, target, source)?;
+                }
+            }
+        }
+        Ok(first_len)
     }
 
     pub(super) fn bind_query_scoped(
@@ -390,14 +399,34 @@ impl<'a> QueryBinder<'a> {
         query: &Query,
         outer_env: ScopeEnv<'a, '_>,
     ) -> Result<ScopedQueryProj, SqlBindError> {
+        self.bind_query_with_targets(query, outer_env, None)
+    }
+
+    pub(super) fn bind_query_with_targets(
+        &mut self,
+        query: &Query,
+        outer_env: ScopeEnv<'a, '_>,
+        insert_targets: Option<&[&ColumnSchema]>,
+    ) -> Result<ScopedQueryProj, SqlBindError> {
         let body_ctes = self.bind_ctes(query.with.as_ref(), outer_env)?;
         let body_env = ScopeEnv {
             ctes: &body_ctes,
             outer_scope: outer_env.outer_scope,
         };
         let mut acc = QueryScopeAcc::default();
-        let (select_scope, (out_cols, out_arity)) =
-            self.bind_set_expr(&query.body, body_env, &mut acc)?;
+        let (select_scope, (out_cols, out_arity)) = match (query.body.as_ref(), insert_targets) {
+            (SetExpr::Values(values), Some(columns)) => (None, (None, self.bind_values(values, body_env, &mut acc, Some(columns))?)),
+            _ => self.bind_set_expr(&query.body, body_env, &mut acc)?,
+        };
+        if let Some(columns) = insert_targets {
+            for (index, (column, (_, output))) in columns.iter().zip(&acc.output_origins).enumerate() {
+                // PostgreSQL uses the assignment target for an unadorned string literal
+                // in INSERT ... SELECT, before resolving other SELECT outputs to text.
+                if !select_scope.as_ref().is_some_and(|scope| scope.pg_assignment_literals.contains(&index)) {
+                    super::dml_binder::check_insert_type(self.dialect, column, output.result_type)?;
+                }
+            }
+        }
 
         if let Some(order_by) = &query.order_by {
             if let Some(sel) = &select_scope {
