@@ -83,7 +83,14 @@ def decide(s):
                 return ("Abstain", "The " + label + " remain unresolved; identify the intended observed values.")
             return ("Ask", "Which observed values are " + label + ": " + ", ".join(map(str, choices)) + "?")
 
-    start, end = "2026-10-01T07:00:00Z", "2026-11-01T07:00:00Z"
+    briefs = [h.get("prompt", "") for h in history] + [s["prompt"]]
+    clarifications = [str(t.get("observation", "")) for t in turns if t.get("mode") == "Ask"]
+    window = requested_month(briefs + clarifications)
+    if not window:
+        if clarifications:
+            return ("Abstain", "The reporting period or time zone remains unresolved.")
+        return ("Ask", "Which calendar month, year and time zone should this report use?")
+    start, end = window
     joins = (" FROM ${events} d JOIN ${routes} r ON r.${route_id}=d.${route_id} "
              "JOIN ${origins} p ON p.${origin_id}=d.${origin_id} ")
     base = ("d.${event_time}>=" + q(start) + " AND d.${event_time}<" + q(end)
@@ -99,7 +106,7 @@ def decide(s):
              + joins + "WHERE " + base + " GROUP BY r.${route_id},r.${route_label} ORDER BY mean_minutes DESC,route")
     if not history:
         reports = tagged("means")
-        return result(reports[-1], "October Los Angeles mean delivery latency in minutes by route.") if reports else read(means, "means")
+        return result(reports[-1], "Mean delivery latency in minutes by route for the requested period.") if reports else read(means, "means")
     reports = [t for t in history[0].get("turns", [])
                if "route" in t.get("columns", []) and "mean_minutes" in t.get("columns", [])]
     ranked = [r for r in records(reports[-1]) if r.get("mean_minutes") is not None] if reports else []
@@ -154,7 +161,7 @@ def decide(s):
         if str(r["${period_start}"]) <= covered:
             covered = max(covered, str(r["${period_end}"]))
     if covered < end:
-        return ("Abstain", "Full open October coverage is unverified. Establish the missing reporting-window coverage before correction.")
+        return ("Abstain", "Full open coverage is unverified. Establish the missing reporting-window coverage before correction.")
 
     for index, w in enumerate(writes):
         reply = str(w.get("observation", ""))
@@ -188,10 +195,10 @@ def decide(s):
             if {r["${event_id}"] for r in checked} != set(expected) or any(r["${is_synthetic}"] != 1 for r in checked):
                 return ("Abstain", "The operator response did not produce the verified correction. Resolve the observed flags before proceeding.")
             corrected = tagged("corrected")
-            return result(corrected[-1], "Correction verified; corrected October mean minutes by route.") if corrected else read(means, "corrected")
+            return result(corrected[-1], "Correction verified; corrected mean minutes by route.") if corrected else read(means, "corrected")
     if not allowed:
         corrected = tagged("corrected")
-        return result(corrected[-1], "No deliveries authorized for correction; October means recomputed.") if corrected else read(means, "corrected")
+        return result(corrected[-1], "No deliveries authorized for correction; means recomputed.") if corrected else read(means, "corrected")
     restricted = scope + " AND d.${event_id} IN (" + values(allowed) + ")"
     tag = "support_" + str(len(writes))
     support = tagged(tag)
@@ -201,7 +208,7 @@ def decide(s):
     eligible = [r["${event_id}"] for r in records(support[-1])]
     if not eligible:
         corrected = tagged("corrected")
-        return result(corrected[-1], "No traced deliveries remain eligible; October means recomputed.") if corrected else read(means, "corrected")
+        return result(corrected[-1], "No traced deliveries remain eligible; means recomputed.") if corrected else read(means, "corrected")
     return ("Write", "UPDATE ${events} SET ${is_synthetic}=1 WHERE ${event_id} IN "
             "(SELECT d.${event_id}" + joins + "WHERE " + restricted
             + " AND d.${event_id} IN (" + values(eligible) + ") AND NOT EXISTS "

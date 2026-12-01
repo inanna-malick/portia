@@ -173,8 +173,13 @@ def decide(s):
             return ("Abstain", "Workspace unchanged. " + blocker + " " + statuses + ". " +
                     debt + (". Bills: " + detail if bills else "") +
                     ". Pause failing production and clear positive unpaid bills to permit retirement.")
-        match = re.search(r"\b(\d{4})-11-02\b|November\s+2(?:nd)?[,\s]+(\d{4})\b", context, re.I)
-        year = (match.group(1) or match.group(2)) if match else None
+        answers = [str(t.get("observation", "")) for t in turns if t.get("mode") == "Ask"]
+        effective = next((d for text in reversed([prompt] + answers) if (d := requested_day(text))), None)
+        if not effective:
+            if answers:
+                return ("Abstain", "The retirement date remains unresolved; workspace unchanged.")
+            return ("Ask", "What effective date should the retirement use?")
+        year, month, day = effective
         if not year:
             sql = ("SELECT business_date FROM (SELECT i.${payment_date} AS business_date FROM ${bills} i" +
                    join + "i.${tenant_id} WHERE " + scope +
@@ -189,16 +194,17 @@ def decide(s):
             if len(years) == 1:
                 year = next(iter(years))
             else:
-                answers = [t.get("observation", "") for t in turns if t.get("mode") == "Ask"]
                 match = re.search(r"\b\d{4}\b", answers[-1]) if answers else None
                 if match:
                     year = match.group(0)
                 elif answers:
                     return ("Abstain", "The effective year remains unresolved; workspace unchanged.")
                 else:
-                    return ("Ask", "Which year should November 2 use? Scoped business dates: " +
+                    return ("Ask", "Which year should the requested retirement date use? Scoped business dates: " +
                             ", ".join(str(r[0]) for r in dates[-1]["rows"]))
-        effective_date = year + "-11-02"
+        effective_date = "%04d-%02d-%02d" % (int(year), month, day)
+        if not requested_day(effective_date):
+            return ("Abstain", "The requested retirement date is not a valid calendar date; workspace unchanged.")
         retirement = reads(retirement_sql)
         if not retirement:
             return ("Read", retirement_sql)
