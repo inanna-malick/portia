@@ -140,6 +140,12 @@ impl StdioQwenWorkerClient {
             request: ReloadCartridgeRequest {
                 cartridge_path: cartridge_path.map(Path::to_path_buf),
                 expected_sha256: actual_sha.map(str::to_owned),
+                expected_recurrent_shutter_sha256: inspected.as_ref()
+                    .and_then(portia_arch::model_identity::InspectedCartridge::bank_release)
+                    .map(|release| release.recurrent_shutter_sha256())
+                    .transpose()
+                    .map_err(|err| WorkerLaunchError::MeasuredHelloMismatch {detail: err.to_string()})?
+                    .flatten(),
             },
         };
         match self.query_stdio_worker_on_slot(None, &req)? {
@@ -152,7 +158,10 @@ impl StdioQwenWorkerClient {
                 provenance.cartridge_mounted = reply.cartridge_mounted;
                 provenance.cartridge_sha256 = reply.cartridge_sha256.clone();
                 provenance.cartridge_path = cartridge_path.map(|p| p.display().to_string());
-                if let Some(hello) = &mut provenance.measured_hello { hello.mounted_banks_sha256 = reply.mounted_banks_sha256.clone(); }
+                if let Some(hello) = &mut provenance.measured_hello {
+                    hello.mounted_banks_sha256 = reply.mounted_banks_sha256.clone();
+                    hello.recurrent_shutter_sha256 = reply.recurrent_shutter_sha256.clone();
+                }
                 if reply.cartridge_sha256.as_deref() != actual_sha || (cartridge_path.is_none() && reply.cartridge_mounted) {
                     self.mark_unhealthy_poisoned();
                     return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());

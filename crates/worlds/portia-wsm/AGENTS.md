@@ -26,3 +26,5 @@ Quantitative harvest declares two consecutive four-degree actuators by default. 
 `tests/placement_study/` holds the frozen SQL writer pilot registration, archive reader and bounded physical regression fixtures.
 
 `--guard-roots N` acquires separate InternalDev roots. The compiler derives the signed correction strictly from CalibrationFit and measures both polarities on the guard fold. A root keeps its native domain or quantitative intervention pack across all of its observable obligations.
+
+At a stochastic sibling decision, harvest uses the normalized MLP input for the gate and the incoming residual for angle calibration. The corrective readout uses both decoder block outputs at that same token, weighted equally by fit root. The sidecar stores all three values, and compilation verifies the signed readout against its measured source.

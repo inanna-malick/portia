@@ -1,6 +1,12 @@
 //! Gate labels and steering directions belong to the evidence that produced them.
 use super::super::harvest_support::QuantitativeBoundaryReceipt;
 use super::*;
+use portia_compiler::cartridge_compile::category_v2::{
+    CorrectionTarget, ResidualContrastSite, ScopedReadout,
+};
+use portia_compiler::cartridge_compile::gpu_fit::{
+    EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence,
+};
 use portia_core::domain::epistemic::CognitiveHabit;
 use portia_worlds_extra::category::reduction::quantitative::QuantitativeTwinFamily;
 use serde::{Deserialize, Serialize};
@@ -38,8 +44,19 @@ impl HarvestSupervisionMode {
         }
     }
 
-    fn correction_towards_gate_on(self) -> bool {
-        matches!(self, Self::EquationStyle | Self::TargetLookalike)
+    fn readout(self) -> ScopedReadout {
+        use CorrectionTarget::{GateOff, GateOn};
+        use ResidualContrastSite::{PostMlpResidual, PreMlpResidual};
+        let (site, towards) = match self {
+            Self::StochasticRescue => (PostMlpResidual, GateOff),
+            Self::EquationStyle => (PostMlpResidual, GateOn),
+            Self::TargetLookalike => (PreMlpResidual, GateOn),
+            Self::MagnitudeFlinch
+            | Self::SignedIntermediate
+            | Self::IsolateDistractor
+            | Self::UnitScale => (PreMlpResidual, GateOff),
+        };
+        ScopedReadout { site, towards }
     }
 
     fn habit(self) -> Option<CognitiveHabit> {
@@ -119,12 +136,18 @@ impl HarvestFitRow {
     }
 }
 
+pub(super) enum CorrectionObservation {
+    Incoming,
+    BlockOutput { on: Vec<f64>, off: Vec<f64> },
+}
+
 /// Index i addresses row i of both obligation-scoped safetensors matrices. Repeated
 /// stochastic continuations of the same root remain a single independent world.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarvestSupervision {
     pub mode: HarvestSupervisionMode,
     pub habit: Option<CognitiveHabit>,
+    pub readout: ScopedReadout,
     pub obligation_id: String,
     pub rows: Vec<HarvestFitRow>,
 }
@@ -173,6 +196,8 @@ pub(super) struct GateRows {
     pub off: Vec<Vec<f64>>,
     pub on_residuals: Vec<Vec<f64>>,
     pub off_residuals: Vec<Vec<f64>>,
+    pub on_block_outputs: Vec<Vec<f64>>,
+    pub off_block_outputs: Vec<Vec<f64>>,
     pub provenance: Vec<HarvestFitRow>,
     pub histories: Vec<GateHistoryPair>,
 }
@@ -183,6 +208,8 @@ impl GateRows {
         self.off.append(&mut other.off);
         self.on_residuals.append(&mut other.on_residuals);
         self.off_residuals.append(&mut other.off_residuals);
+        self.on_block_outputs.append(&mut other.on_block_outputs);
+        self.off_block_outputs.append(&mut other.off_block_outputs);
         self.provenance.append(&mut other.provenance);
         self.histories.append(&mut other.histories);
     }
@@ -194,7 +221,12 @@ impl GateRows {
         root: &LatentRootId,
         pack: HarvestPack,
         witness: HarvestFitWitness,
+        correction: CorrectionObservation,
     ) {
+        if let CorrectionObservation::BlockOutput { on, off } = correction {
+            self.on_block_outputs.push(on);
+            self.off_block_outputs.push(off);
+        }
         self.histories.push(GateHistoryPair {
             on: on.stock_prefix,
             off: off.stock_prefix,
@@ -220,63 +252,60 @@ impl GateRows {
             "empty or unpaired supervision for {}",
             mode.obligation()
         );
-        let mut direction = vec![0.0; d];
-        let sign = if mode.correction_towards_gate_on() {
-            1.0
-        } else {
-            -1.0
-        };
-        let mut samples_per_root = BTreeMap::new();
-        for row in self
-            .provenance
-            .iter()
-            .filter(|r| r.root.partition.is_allowed_for_fit())
-        {
-            *samples_per_root.entry(&row.root).or_insert(0usize) += 1;
-        }
         ensure!(
             self.on
                 .iter()
                 .chain(&self.off)
+                .chain(&self.on_residuals)
+                .chain(&self.off_residuals)
                 .all(|x| x.len() == d && x.iter().all(|v| v.is_finite())),
-            "invalid gate features for {}",
+            "invalid gate geometry for {}",
             mode.obligation()
         );
-        for ((on, off), row) in self
-            .on_residuals
-            .iter()
-            .zip(&self.off_residuals)
-            .zip(&self.provenance)
-        {
-            if !row.root.partition.is_allowed_for_fit() {
-                continue;
+        let readout = mode.readout();
+        let (positive, negative) = match readout.site {
+            ResidualContrastSite::PreMlpResidual => (&self.on_residuals, &self.off_residuals),
+            ResidualContrastSite::PostMlpResidual => {
+                (&self.on_block_outputs, &self.off_block_outputs)
             }
-            let weight = sign / samples_per_root[&row.root] as f64;
-            ensure!(
-                on.len() == d && off.len() == d,
-                "wrong activation width in {}",
-                mode.obligation()
-            );
-            for (result, (p, n)) in direction.iter_mut().zip(on.iter().zip(off)) {
-                *result += weight * (p - n);
-            }
-        }
-        let norm = direction.iter().map(|x| x * x).sum::<f64>().sqrt();
+        };
         ensure!(
-            norm.is_finite() && norm > 1e-12,
-            "degenerate readout in {}",
+            positive.len() == self.provenance.len()
+                && positive.first().is_some_and(|v| v.len() == d),
+            "missing same-cursor readout measurements in {}",
             mode.obligation()
         );
-        for x in &mut direction {
-            *x /= norm;
-        }
-        Ok(direction)
+        readout.measure(positive, negative, &self.evidence_rows())
+    }
+
+    fn evidence_rows(&self) -> Vec<EvidenceRow> {
+        self.provenance
+            .iter()
+            .enumerate()
+            .flat_map(|(row, provenance)| {
+                let pack = provenance.pack.slug();
+                let world_id = provenance.world_id();
+                let fold = if provenance.root.partition.is_allowed_for_fit() {
+                    EvidenceFold::Fit
+                } else {
+                    EvidenceFold::Guard
+                };
+                [EvidenceRole::Positive, EvidenceRole::Negative].map(|role| EvidenceRow {
+                    world_id: world_id.clone(),
+                    pack: pack.into(),
+                    fold,
+                    role,
+                    row,
+                })
+            })
+            .collect()
     }
 
     pub fn receipt(self, mode: HarvestSupervisionMode) -> HarvestSupervision {
         HarvestSupervision {
             mode,
             habit: mode.habit(),
+            readout: mode.readout(),
             obligation_id: mode.obligation().into(),
             rows: self.provenance,
         }
@@ -372,6 +401,7 @@ pub(super) fn attach_histories(
                     fold: r.fold,
                     role: r.role,
                     spans: vec![CaptureBankSpan {
+                        requested_bank: CartridgeBank::Base,
                         bank: CartridgeBank::Base,
                         token_ids: ids.clone(),
                     }],
@@ -394,38 +424,10 @@ pub(super) fn attach_histories(
     Ok(())
 }
 
-pub(super) fn fit_evidence(
-    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
-) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
-    use portia_compiler::cartridge_compile::gpu_fit::{
-        EvidenceFold, EvidenceRole, EvidenceRow, FitEvidence,
-    };
+pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) -> FitEvidence {
     let stages = groups
         .iter()
-        .map(|(&mode, group)| {
-            let rows = group
-                .provenance
-                .iter()
-                .enumerate()
-                .flat_map(|(row, provenance)| {
-                    let pack = provenance.pack.slug();
-                    let world_id = provenance.world_id();
-                    let fold = if provenance.root.partition.is_allowed_for_fit() {
-                        EvidenceFold::Fit
-                    } else {
-                        EvidenceFold::Guard
-                    };
-                    [EvidenceRole::Positive, EvidenceRole::Negative].map(|role| EvidenceRow {
-                        world_id: world_id.clone(),
-                        pack: pack.into(),
-                        fold,
-                        role,
-                        row,
-                    })
-                })
-                .collect();
-            (mode.obligation().into(), rows)
-        })
+        .map(|(&mode, group)| (mode.obligation().to_owned(), group.evidence_rows()))
         .collect();
     FitEvidence {
         stages,
@@ -589,7 +591,10 @@ pub(super) fn declare_subcones(
             layer_idx: hosts.inspect,
             mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
             stratum: Some(name.into()),
-            gate_rows: GateRowSource::ScopedSidecar { sibling_rows },
+            gate_rows: GateRowSource::ScopedSidecar {
+                sibling_rows,
+                readout: mode.readout(),
+            },
             target_readout_vector: direction,
             write_scale: angle.radians(),
             require_exact_bf16_zero: Some(exact_bf16_zero),

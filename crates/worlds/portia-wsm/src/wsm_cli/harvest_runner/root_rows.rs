@@ -24,6 +24,21 @@ fn sibling_labels(a: (LaneGradeState, bool), b: (LaneGradeState, bool), equation
     }
 }
 
+/// The gate sees the normalized MLP input; a same-site intervention changes the later block output.
+struct SiblingLaneCursor {
+    lane: usize,
+    gate: GateActivation,
+    block_output: Vec<f64>,
+}
+
+struct MeasuredSiblingGate {
+    mode: HarvestSupervisionMode,
+    observation: SiblingPairObservation,
+    on: GateActivation,
+    off: GateActivation,
+    correction: CorrectionObservation,
+}
+
 impl HarvestCapture<'_> {
     pub(super) fn collect_root_rows(
         &self,
@@ -264,10 +279,35 @@ impl HarvestCapture<'_> {
             let skip_root_pos = protect_stock_pass_stems && ref_passed;
             let stock_prefix = |index: usize, offset: usize| -> Option<Vec<u32>> {
                 let lane = &reply.qwen_siblings[index];
-                if !(use_unperturbed_ref && lane.is_unperturbed_reference) { return None; }
+                if !(use_unperturbed_ref && index == 0 && lane.is_unperturbed_reference) {
+                    return None;
+                }
                 let mut ids = prompt_token_ids.clone();
                 ids.extend_from_slice(lane.emitted_token_ids.get(..offset)?);
                 Some(ids)
+            };
+            let observed_pair = |mode: HarvestSupervisionMode, side: GateSide, offset: usize,
+                                 a: SiblingLaneCursor, b: SiblingLaneCursor, post_means| {
+                let (mut on, mut off) = side.order(a, b);
+                on.gate.stock_prefix = stock_prefix(on.lane, offset);
+                off.gate.stock_prefix = stock_prefix(off.lane, offset);
+                let observation = SiblingPairObservation {
+                    pair_id: format!("{world_id}:{}:{}_vs_{}@k{offset}", mode.obligation(), on.lane, off.lane),
+                    layer_idx: Some(inspect_layer),
+                    hook_point: Some(LayerHookPoint::PreMlpNormalized),
+                    world_weight: 1.0,
+                    capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
+                        offset,
+                        positive: on.gate.pre_mlp.clone(),
+                        negative: off.gate.pre_mlp.clone(),
+                    }),
+                    post_means,
+                };
+                MeasuredSiblingGate { mode, observation, on: on.gate, off: off.gate,
+                    correction: CorrectionObservation::BlockOutput { on: on.block_output, off: off.block_output } }
+            };
+            let block_output = |prefix: &str, row: usize| {
+                world_sc_mats.as_ref()?.get(&format!("{prefix}_post_mlp_residual.{inspect_layer}"))?.get(row).cloned()
             };
             let mut world_pairs = Vec::new();
             if !skip_root_pos && !reply.pairwise_cursors.is_empty() {
@@ -291,16 +331,19 @@ impl HarvestCapture<'_> {
 
                     let capture_at = |lane, row, inline: Option<&portia_core::CapturedLayerState>| {
                         let mats = world_sc_mats.as_ref();
-                        mats.and_then(|m| GateActivation::read(m, "pre_divergence", inspect_layer, row))
+                        let gate = mats.and_then(|m| GateActivation::read(m, "pre_divergence", inspect_layer, row))
                             .or_else(|| inline.and_then(GateActivation::captured))
-                            .or_else(|| if k_div == 0 { mats.and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, lane)) } else { None })
+                            .or_else(|| if k_div == 0 { mats.and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, lane)) } else { None })?;
+                        let output = block_output("pre_divergence", row)
+                            .or_else(|| (k_div == 0).then(|| block_output("prompt_end", lane)).flatten())?;
+                        Some(SiblingLaneCursor { lane, gate, block_output: output })
                     };
                     let cursor = pw.pre_divergence_cursor.as_ref().filter(|c| c.k_div == k_div);
                     let pre_a = capture_at(a_i, 2*cur_ord, cursor.and_then(|c| c.lane_a_layers.get(&lk)));
                     let pre_b = capture_at(b_i, 2*cur_ord+1, cursor.and_then(|c| c.lane_b_layers.get(&lk)));
                     let (Some(pre_a), Some(pre_b)) = (pre_a, pre_b) else {
                         bail!(
-                        "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
+                        "missing gate or post-MLP same-cursor observation at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
                     );
                     };
 
@@ -331,28 +374,11 @@ impl HarvestCapture<'_> {
                             .or_else(|| sp.mean_feature_by_layer.get(&lk).cloned())
                     });
 
-                    let (gate_on, gate_off) = side.order(pre_a, pre_b);
-                    let (pos_idx, neg_idx) = side.order(a_i, b_i);
                     let post_means = post_a.zip(post_b).map(|(a, b)| {
                         let (positive, negative) = side.order(a,b);
                         PostDivergenceMeanPair { positive, negative }
                     });
-                    world_pairs.push((mode, SiblingPairObservation {
-                        pair_id: format!("{world_id}:{}:{pos_idx}_vs_{neg_idx}@k{k_div}", mode.obligation()),
-                        layer_idx: Some(inspect_layer),
-                        hook_point: Some(
-                            portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized,
-                        ),
-                        world_weight: 1.0,
-                        capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
-                            offset: k_div,
-                            positive: gate_on.pre_mlp,
-                            negative: gate_off.pre_mlp,
-                        }),
-                        post_means,
-                    }, gate_on.residual, gate_off.residual, supervision::GateHistoryPair {
-                        on:stock_prefix(pos_idx,k_div), off:stock_prefix(neg_idx,k_div)
-                    }));
+                    world_pairs.push(observed_pair(mode, side, k_div, pre_a, pre_b, post_means));
                 }
             } else if !skip_root_pos {
                 for a_i in 0..lanes {
@@ -374,28 +400,15 @@ impl HarvestCapture<'_> {
                             "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
                         );
                         }
-                        let pe = |lane| world_sc_mats.as_ref().and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, lane));
+                        let pe = |lane| Some(SiblingLaneCursor {
+                            lane,
+                            gate: GateActivation::read(world_sc_mats.as_ref()?, "prompt_end", inspect_layer, lane)?,
+                            block_output: block_output("prompt_end", lane)?,
+                        });
                         let (Some(ra), Some(rb)) = (pe(a_i), pe(b_i)) else {
                             bail!("missing prompt-end residual or gate feature for {world_id} lanes {a_i}/{b_i}")
                         };
-                        let (gate_on, gate_off) = side.order(ra, rb);
-                        let (pos_idx, neg_idx) = side.order(a_i, b_i);
-                        world_pairs.push((mode, SiblingPairObservation {
-                            pair_id: format!("{world_id}:{}:{pos_idx}_vs_{neg_idx}@k{k_div}", mode.obligation()),
-                            layer_idx: Some(inspect_layer),
-                            hook_point: Some(
-                                portia_core::relay::protocol::LayerHookPoint::PreMlpNormalized,
-                            ),
-                            world_weight: 1.0,
-                            capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
-                                offset: k_div,
-                                positive: gate_on.pre_mlp,
-                                negative: gate_off.pre_mlp,
-                            }),
-                            post_means: None,
-                        }, gate_on.residual, gate_off.residual, supervision::GateHistoryPair {
-                        on:stock_prefix(pos_idx,k_div), off:stock_prefix(neg_idx,k_div)
-                    }));
+                        world_pairs.push(observed_pair(mode, side, k_div, ra, rb, None));
                     }
                 }
             }
@@ -403,7 +416,7 @@ impl HarvestCapture<'_> {
             let n_wp = world_pairs.len();
             if n_wp > 0 {
                 let w_inv = 1.0 / (n_wp as f64);
-                for (mode, mut wp, on_residual, off_residual, histories) in world_pairs {
+                for MeasuredSiblingGate { mode, observation: mut wp, on, off, correction } in world_pairs {
                     wp.world_weight = w_inv;
                     if let Some(rows) = wp.pre_decision() {
                         let distinct = if exact_bf16_zero {
@@ -413,9 +426,8 @@ impl HarvestCapture<'_> {
                         };
                         if distinct {
                             groups.entry(mode).or_default().push(
-                                GateActivation { pre_mlp: rows.positive.clone(), residual: on_residual, stock_prefix: histories.on },
-                                GateActivation { pre_mlp: rows.negative.clone(), residual: off_residual, stock_prefix: histories.off },
-                                &pair.root_id, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
+                                on, off, &pair.root_id, HarvestPack::of(&pair),
+                                HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() }, correction);
                         }
                     }
                     if partition == CategoryPartition::InternalDev {

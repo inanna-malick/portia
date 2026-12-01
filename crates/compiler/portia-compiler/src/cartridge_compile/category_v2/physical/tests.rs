@@ -68,6 +68,7 @@ fn mixed_native_selection_keeps_displaced_margin_slots_and_excludes_fisher() {
         margin.into(),
         layer,
         MarginAssistCapture {
+            homogeneous_rail: None,
             native_margin_readout: vec![0., 1., 0., 0.],
             unit_bias_readout: vec![1., 0., 0., 0.],
             commitment_readout: vec![0., 0., 1., 0.],

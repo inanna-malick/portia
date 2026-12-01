@@ -61,9 +61,9 @@ def capture_receivers(model, activate, inputs, histories):
             latest[key] = value[0, -1].detach().clone()
 
         def observed(label, bank, tokens, _output):
-            if set(latest) != hooks or bank != label["bank"]:
+            if set(latest) != hooks:
                 raise ValueError("forward did not consume the registered bank and receiver hooks")
-            recorded.append({"bank": bank, "token_ids": tokens[0].tolist()})
+            recorded.append({"requested_bank": label["requested_bank"], "bank": bank, "token_ids": tokens[0].tolist()})
             if len(recorded) == len(history["spans"]):
                 for key, row in latest.items():
                     if not row.numel() or not torch.isfinite(row).all().item():
@@ -75,7 +75,7 @@ def capture_receivers(model, activate, inputs, histories):
             for key in hooks:
                 handle = _hook(layers, *key, lambda value, key=key: store(key, value))
                 cleanup.callback(handle.remove)
-            spans = ((span, span["bank"], span["token_ids"]) for span in history["spans"])
+            spans = ((span, span["requested_bank"], span["token_ids"]) for span in history["spans"])
             replay_token_spans(model, spans, activate, observed)
         observed_histories.append({**history, "spans": recorded})
     matrices = {

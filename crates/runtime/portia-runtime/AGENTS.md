@@ -43,4 +43,4 @@ Use `NormalizedWireChunk` from `portia-core` at transport boundaries; normalizat
 
 `MountedCartridgeState::Released` checks the installed checkpoint, compute dtype, complete bank inventory and protocol against the measured worker. Stdio reload and HTTP sync repeat that check. Each HTTP execution carries the replay digest observed during the handshake.
 
-Mounted recurrent registers bind the measured native pin identity, installed checkpoint and verified shutter replay on startup and reload. KV replay uses the resulting release SHA.
+Mounted recurrent registers bind the measured native pin identity, installed checkpoint and verified shutter replay on startup and reload. The worker reports the verified shutter SHA in its measured hello. A Qwen reload compares the Rust-inspected candidate shutter SHA before swapping banks and returns the mounted proof SHA. KV replay uses the composite release SHA.
