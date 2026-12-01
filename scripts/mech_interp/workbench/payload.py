@@ -155,7 +155,7 @@ def compute_payload_and_plan_cursor_silence(
                 })
 
     # Audit unclaimed step-0 / Result pos=2 bank entries via capture_row_banks runs
-    from ..fisher_compiler.capture import localized_abstain_openers
+    from portia_schemas.capture_and_plan import localized_abstain_openers, partition_observed_starters
     localized = localized_abstain_openers(meta)
     has_result_diode = False
     has_abstain_step0 = False
@@ -218,10 +218,8 @@ def compute_payload_and_plan_cursor_silence(
                 target = grp_ents[0].get('starter_token_id')
                 other_starters = []
                 if target is not None:
-                    gold = meta['capture_row_token_ids']
-                    other_starters = [i for i in p_s0 if gold[i] != target]
+                    p_s0, other_starters = partition_observed_starters(meta, p_s0, target)
                     n_s0.extend(other_starters)
-                    p_s0 = [i for i in p_s0 if gold[i] == target]
                 pg, ng, am, wm = _eval_pair(p_s0, n_s0, grp_ents)
                 _, _, local_bf16_act, local_bf16_write = _eval_pair([], guard_foreign, grp_ents, torch.bfloat16)
                 audit_rows.append({

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 from .capture import localized_abstain_openers
+from portia_schemas.capture_and_plan import partition_observed_starters
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -350,10 +351,8 @@ class _SolveInduction:
                     pos_l = [i for i in pos_l if i not in foreign]
                 payload_starter = ledge['name'] == 'payload_abstain_refusal_step0'
                 if payload_starter:
-                    gold = self.meta['capture_row_token_ids']
-                    target = ledge['promote_token_id']
-                    neg_l.extend(i for i in pos_l if gold[i] != target)
-                    pos_l = [i for i in pos_l if gold[i] == target]
+                    pos_l, other_starters = partition_observed_starters(self.meta, pos_l, ledge['promote_token_id'])
+                    neg_l.extend(other_starters)
                 v_prom = self._tok_eff(int(ledge["promote_token_id"]))
                 supp_vs = [self._tok_eff(int(t)) for t in ledge.get("suppress_token_ids", []) if self._tok_eff(int(t)) is not None]
                 if not pos_l or not neg_l or v_prom is None or not supp_vs:

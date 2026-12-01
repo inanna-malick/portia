@@ -67,7 +67,7 @@ struct Prefix {
 #[derive(Serialize, Deserialize)]
 pub(in crate::nursery_cmd) struct OperationalTape {
     schema_version: u8,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_environment_socket: bool,
     spans: Vec<EpisodeWireSpan>,
     prefixes: Vec<Prefix>,
@@ -291,6 +291,10 @@ impl OperationalTape {
     ) {
         let spans = self.spans.len();
         let prefixes = self.prefixes.len();
+        if !shard.prefixes.is_empty() {
+            self.requires_environment_socket = shard.requires_environment_socket
+                || (prefixes > 0 && self.requires_environment_socket);
+        }
         for prefix in &mut shard.prefixes {
             prefix.span += spans;
             prefix.parent = prefix.parent.map(|id| id + prefixes);
