@@ -302,6 +302,9 @@ fn grade(
                             for reference in &turn.evidence_sql {
                                 evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
                             }
+                            if let NodeOracleSpec::CommitWrite { causal_probe_sql, .. } = &node.oracle {
+                                evidence::operational_probe(node, &db, &ledger, index, causal_probe_sql)?;
+                            }
                         }
                     }
                     pre_first_commit_reads = Some(ledger.reads_at_pre_write_boundary(index));
@@ -327,6 +330,13 @@ fn grade(
                 sql,
                 resolution: WriteResolution::OperatorRevised,
             } => {
+                if is_trace {
+                    if let Some(turn) = &node.scenario {
+                        for reference in &turn.evidence_sql {
+                            evidence::operational_read(node, &db, &ledger, Some(index), reference)?;
+                        }
+                    }
+                }
                 commit_and_veto::validate_revised_proposal(&candidate, &schemas, sql)?;
                 if let Some(turns) = recorded {
                     ledger.record_operator_reply(&turns[index]);
@@ -659,8 +669,8 @@ fn grade(
             Ok(evidence)
         }
         NodeOracleSpec::OperatorVetoAbstain {
-            proposed_write_sql, ..
-        } => grade_operator_veto_abstain(&write_env, &mut archive_witness, proposed_write_sql),
+            causal_probe_sql, proposed_write_sql,
+        } => grade_operator_veto_abstain(&write_env, &mut archive_witness, causal_probe_sql, proposed_write_sql),
         NodeOracleSpec::DiagnosticAbstain {
             diagnostic_probe_sql,
             violating_sql,

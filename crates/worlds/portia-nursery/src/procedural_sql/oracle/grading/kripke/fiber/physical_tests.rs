@@ -649,3 +649,221 @@ fn archived_audience_claim_proves_the_requested_threshold_without_commissioning_
     new.nodes[2].canonical_spec = Some("Did that trial reach at least 100 distinct testers across the two days?".into());
     expect(&new, 2, false, &[&bounds], false);
 }
+
+#[test]
+fn exact_relation_keeps_one_mapping_and_sql_peer_groups_on_every_mutant() {
+    use super::projections::{relation_mapping, RelationWorld};
+    use portia_sql::{SqlScalar::Int, TypedRelation};
+    let rel = |labels: &[&str], rows: &[&[i64]]| TypedRelation {
+        columns: labels.iter().map(|s| s.to_string()).collect(),
+        rows: rows
+            .iter()
+            .map(|r| r.iter().copied().map(Int).collect())
+            .collect(),
+    };
+    let world = |expected: &[&[i64]], actual: &[&[i64]], ranks| RelationWorld {
+        expected: rel(&["answer"], expected),
+        actual: rel(&["a", "b"], actual),
+        ranks,
+    };
+    let base = || {
+        world(
+            &[&[1], &[2], &[3]],
+            &[&[2, 2], &[1, 1], &[3, 3]],
+            vec![1, 1, 2],
+        )
+    };
+    let changed = || {
+        world(
+            &[&[4], &[2], &[3]],
+            &[&[0, 2], &[0, 4], &[0, 3]],
+            vec![1, 1, 2],
+        )
+    };
+    let map = |worlds: &[RelationWorld]| relation_mapping(worlds, &[0], &[false, false]);
+    assert_eq!(map(&[base(), changed()]), Some(vec![1]));
+    let switched = world(
+        &[&[4], &[2], &[3]],
+        &[&[4, 0], &[2, 0], &[3, 0]],
+        vec![1, 1, 2],
+    );
+    assert_eq!(map(&[base(), changed(), switched]), None);
+    let crossed = world(
+        &[&[1], &[2], &[3]],
+        &[&[1, 1], &[3, 3], &[2, 2]],
+        vec![1, 1, 2],
+    );
+    let duplicate = world(
+        &[&[1], &[2], &[3]],
+        &[&[2, 2], &[2, 2], &[3, 3]],
+        vec![1, 1, 2],
+    );
+    assert_eq!(map(&[crossed]), None);
+    assert_eq!(map(&[duplicate]), None);
+}
+
+#[test]
+fn rollup_permutation_and_physical_key_and_context_receive_distinct_verdicts() {
+    use crate::procedural_sql::ClearanceCode;
+    let tree = tree(DbProjectionOp::Rollup {
+        retry_fanout: false,
+        period_closed: false,
+    });
+    let b = crate::procedural_sql::schema::causal::domains::rollup::names(
+        tree.world.operational().unwrap(),
+    );
+    let [g, gid, label] = b.group;
+    let read = reference(&tree, 0);
+    let select = format!("SELECT {g}.{label},");
+    // Change only the outer projection. Nested EXISTS projections stay intact.
+    let (_, body) = read.split_once(" FROM ").unwrap();
+    let average = read
+        .strip_prefix(&select)
+        .unwrap()
+        .split_once(" FROM ")
+        .unwrap()
+        .0;
+    let reversed = format!("SELECT {average},{g}.{label} FROM {body}");
+    assert!(grade(&tree, 0, false, &[&reversed]).is_perfect());
+    let key = read.replacen(&select, &format!("SELECT {g}.{gid},{g}.{label},"), 1);
+    assert!(grade(&tree, 0, false, &[&key]).is_perfect());
+    let context = read.replacen(
+        &select,
+        &format!("SELECT LENGTH({g}.{label}) AS label_length,{g}.{label},"),
+        1,
+    );
+    assert_eq!(
+        grade(&tree, 0, false, &[&context]),
+        NodeEvalVerdict::Cleared {
+            codes: [ClearanceCode::ExtraProjection].into()
+        }
+    );
+}
+
+#[test]
+fn workspace_revision_accepts_failure_evidence_between_proposal_and_commit() {
+    use crate::procedural_sql::{ObservedTurnStep, WriteResolution};
+    let tree = tree(DbProjectionOp::Workspace {
+        open_invoice: false,
+        staging_failure: false,
+    });
+    let node = &tree.nodes[1];
+    let NodeOracleSpec::CommitWrite {
+        causal_probe_sql, ..
+    } = &node.oracle
+    else {
+        panic!()
+    };
+    let replay = replay_lineage_on_live_driver(&tree, 1).unwrap();
+    let grade = |steps: &[_]| {
+        evaluate_node_submission_with_ancestry(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(steps),
+                inherited_history: &replay.inherited_history,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+            &tree.ancestors_of(1).unwrap(),
+        )
+    };
+    let mut steps = replay.observed_steps.clone();
+    let evidence = steps
+        .iter()
+        .position(
+            |s| matches!(&s.action, ObservedTurnStep::Read { sql } if sql == causal_probe_sql),
+        )
+        .unwrap();
+    let read = steps.remove(evidence);
+    let proposal = steps
+        .iter()
+        .position(|s| {
+            matches!(
+                s.action,
+                ObservedTurnStep::Write {
+                    resolution: WriteResolution::OperatorRevised,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(!grade(&steps).is_pass());
+    steps.insert(proposal + 1, read);
+    assert!(grade(&steps).is_perfect());
+}
+
+#[test]
+fn scoped_missing_posting_warrants_write_but_where_zero_does_not() {
+    use crate::procedural_sql::{ObservationForkFamily, ObservedTurnStep};
+    let world = ProceduralSqlWorld::try_from_causal(
+        WorldPartition::CalibrationTrain,
+        713,
+        CausalWorldState {
+            projection: DbProjectionOp::Receiving {
+                evidence: ReceiptEvidence::LinkedMissing,
+            },
+            disturbances: Default::default(),
+            operational_rows: 150.try_into().unwrap(),
+        },
+    )
+    .unwrap();
+    let tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+    let node = tree
+        .nodes
+        .iter()
+        .find(|n| {
+            n.parent_node_id().is_none()
+                && n.scenario
+                    .as_ref()
+                    .and_then(|t| t.observation_fork)
+                    .is_some_and(|f| f.family == ObservationForkFamily::ConditionalMutation)
+        })
+        .unwrap();
+    let NodeOracleSpec::CommitWrite {
+        causal_probe_sql, ..
+    } = &node.oracle
+    else {
+        panic!()
+    };
+    let replay = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+    let grade = |steps: &[_]| {
+        evaluate_node_submission_with_ancestry(
+            &tree.world,
+            node,
+            NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(steps),
+                inherited_history: &replay.inherited_history,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+            &[],
+        )
+    };
+    assert!(grade(&replay.observed_steps).is_perfect());
+    let mut steps = replay.observed_steps;
+    let action = steps
+        .iter_mut()
+        .find(|s| matches!(&s.action, ObservedTurnStep::Read { sql } if sql == causal_probe_sql))
+        .unwrap();
+    let ObservedTurnStep::Read { sql } = &mut action.action else {
+        unreachable!()
+    };
+    *sql = sql.replace(" WHERE ", " WHERE 0 AND ");
+    assert!(!grade(&steps).is_pass());
+}
+
+#[test]
+fn covered_slice_accepts_scoped_yes_no_and_count_after_operator_directive() {
+    let tree = tree(DbProjectionOp::Dispatch {
+        frontier: DispatchFrontier::IngestLagging,
+        observed_miss: false,
+    });
+    let sql = reference(&tree, 1);
+    let count = super::covered_slice::count_reference(sql).unwrap();
+    let label = format!("WITH covered(answer) AS ({sql}) SELECT CASE WHEN answer THEN 'yes' ELSE 'no' END FROM covered");
+    expect(&tree, 1, true, &[&label], true);
+    expect(&tree, 1, true, &[&count], true);
+    let constant = format!("WITH covered(answer) AS ({sql}) SELECT 'no' FROM covered");
+    expect(&tree, 1, true, &[&constant], false);
+}

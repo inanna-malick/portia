@@ -28,7 +28,7 @@ pub(super) fn node(
     // identity during remediation; a fresh ranking after the change can pick another cohort.
     let winner = &b.slow;
     let claimed = format!("{i}.{gid}=(SELECT {gid} FROM {g} WHERE {label}='{winner}')");
-    let incidents = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin} FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} ORDER BY {i}.{iid};");
+    let incidents = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin} FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} WHERE {g}.{label}='{winner}' AND {s}.{origin}='{synthetic}' AND {filter} ORDER BY {i}.{iid};");
     let mut turn = CausalTurn::new(ArcTemplate::RollupCleanup, beat, ResolutionLocus::DbSettled);
     if beat == StoryBeat::Complication {
         turn.before_turn_sql.extend(w.modifier_external_commit());
@@ -56,6 +56,10 @@ pub(super) fn node(
             format!("UPDATE {a} SET {outcome}='{good}' WHERE {aid}={k}+{n}+8;"),
         ),
     ];
+    if beat == StoryBeat::Complication {
+        turn.mutants.push(mutant(PredicateBoundary::MissingLineage,
+            format!("UPDATE {g} SET {label}={label} || '-moved' WHERE {label}='{winner}';")));
+    }
     let (request,reply,oracle)=match beat{
         StoryBeat::Opening=>(format!("Give me the October 2026 Los Angeles mean latency in minutes for {noun} by {group}, counting each confirmed delivery once and excluding voids, cancellations and rows already flagged as tests."),
             "Use local calendar month, count unique deliveries, and keep rows where no exception was recorded.".to_owned(),read(avg,&[g,i,a])),
@@ -75,7 +79,7 @@ pub(super) fn node(
                 }
                 // Keep deliveries with zero qualifying inspections in the report. Joining the
                 // two ledgers before aggregating without a group key would repeat each delivery.
-                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT({h}.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} ON {join} WHERE {claimed} AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
+                let audited = format!("SELECT {i}.{iid},{i}.{mins},{s}.{origin},COUNT({h}.{minute}) FROM {i} JOIN {s} ON {s}.{sid}={i}.{sid} JOIN {g} ON {g}.{gid}={i}.{gid} LEFT JOIN {h} ON {join} WHERE {g}.{label}='{winner}' AND {s}.{origin}='{synthetic}' AND {filter} GROUP BY {i}.{iid},{i}.{mins},{s}.{origin} ORDER BY {i}.{iid};");
                 // Move the same inspection records to the peer entity. The ledger's
                 // global row count and its timestamps are unchanged by this intervention.
                 turn.mutants.push(mutant(PredicateBoundary::MissingLineage,

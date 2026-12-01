@@ -34,7 +34,7 @@ impl Projections {
         self.retain(paths)
     }
 
-    fn decision_paths(&mut self, actual: &TypedRelation, value: &SqlScalar) -> BTreeSet<Projection> {
+    pub(super) fn decision_paths(&mut self, actual: &TypedRelation, value: &SqlScalar) -> BTreeSet<Projection> {
         let decision = match super::integer(value) {
             Some(0) => false,
             Some(1) => true,
@@ -107,7 +107,7 @@ impl Projections {
 
     pub(super) fn unambiguous(&self) -> bool {
         self.paths.as_ref().is_none_or(|paths| {
-            paths.len() == 1
+            (paths.len() == 1 || paths.len() == 2 && paths.contains(&Projection::Scalar(0)) && paths.contains(&Projection::EventCountDecision))
                 && paths.iter().all(|path| {
                     !matches!(path, Projection::DecisionLabel { .. } | Projection::Claim { vocabulary: Some(_), .. })
                         || self.decision_polarities == [true; 2]
@@ -197,4 +197,95 @@ pub(super) fn interval(
         _ => {}
     }
     paths
+}
+
+/// A SQL reference row and the submitted row at the same position carry the same
+/// sort rank. Within that peer group the complete bag of projected tuples must agree.
+pub(super) struct RelationWorld {
+    pub actual: TypedRelation,
+    pub expected: TypedRelation,
+    pub ranks: Vec<i64>,
+}
+
+impl RelationWorld {
+    fn matches(&self, required: &[usize], chosen: &[usize]) -> bool {
+        if self.actual.rows.len() != self.expected.rows.len() {
+            return false;
+        }
+        let bag = |relation: &TypedRelation, fields: &[usize]| {
+            let mut rows: Vec<_> = relation
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let values: Vec<_> = fields
+                        .iter()
+                        .map(|&j| {
+                            let value = &row[j];
+                            match value {
+                                SqlScalar::UInt(_) | SqlScalar::Real(_) => super::integer(value)
+                                    .map_or_else(|| value.clone(), SqlScalar::Int),
+                                _ => value.clone(),
+                            }
+                        })
+                        .collect();
+                    (self.ranks.get(i).copied().unwrap_or(0), values)
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        bag(&self.actual, chosen) == bag(&self.expected, &required[..chosen.len()])
+    }
+}
+
+/// Search only mappings whose partial tuples survive every world. This avoids
+/// choosing an arbitrary column when the base alone has coincident values.
+pub(super) fn relation_mapping(
+    worlds: &[RelationWorld],
+    required: &[usize],
+    keys: &[bool],
+) -> Option<Vec<usize>> {
+    fn search(
+        worlds: &[RelationWorld],
+        required: &[usize],
+        keys: &[bool],
+        chosen: &mut Vec<usize>,
+    ) -> bool {
+        let world = &worlds[0];
+        let Some(&next) = required.get(chosen.len()) else {
+            return true;
+        };
+        let expected = &world.expected.columns[next];
+        let recognized = world
+            .actual
+            .columns
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(expected));
+        // Prefer retaining context keys as extras when two projections are otherwise equivalent.
+        for key in [false, true] {
+            for (i, name) in world.actual.columns.iter().enumerate() {
+                if keys[i] != key
+                    || chosen.contains(&i)
+                    || recognized && !name.eq_ignore_ascii_case(expected)
+                {
+                    continue;
+                }
+                chosen.push(i);
+                if worlds.iter().all(|w| w.matches(required, chosen))
+                    && search(worlds, required, keys, chosen)
+                {
+                    return true;
+                }
+                chosen.pop();
+            }
+        }
+        false
+    }
+    let world = worlds.first()?;
+    let mut chosen = Vec::new();
+    (required.len() <= world.actual.columns.len()
+        && required.iter().all(|&i| i < world.expected.columns.len())
+        && search(worlds, required, keys, &mut chosen))
+    .then_some(chosen)
 }
