@@ -180,7 +180,7 @@ pub(super) fn variants(
             "Jika keduanya terpenuhi, nonaktifkan per 2 November. Jika tidak, biarkan aktif, jelaskan penghalangnya, dan cantumkan nomor tagihan penghalang beserta saldo dalam sen."),
                 say!(l;
             "Make November 2 the retirement date only in that case. If either requirement fails, leave it open and give me the blockers, including each outstanding bill involved and its remaining cents.",
-            "只有满足这些条件才把停用日期定为11月2日。任一条件不满足就保持启用，告诉我阻碍原因，包括每张相关账单号及所欠分数。",
+            "两个条件都满足，就于11月2日停用该账户。否则保持账户启用，说明阻碍原因，并列出每张相关账单的编号和欠款金额（单位：分）。",
             "Solo en ese caso fija el 2 de noviembre como fecha de baja. Si falla algún requisito, déjala abierta y señala los motivos, con cada factura pendiente que bloquee la baja y sus céntimos por pagar.",
             "その場合だけ廃止日を11月2日に設定してください。どちらかを満たさなければ維持し、障害の内容と該当する未払いの請求番号および残額をセントで教えてください。",
             "Только при выполнении условий укажите 2 ноября датой закрытия. Иначе оставьте запись открытой и перечислите препятствия, включая каждый мешающий счёт и остаток в центах.",
