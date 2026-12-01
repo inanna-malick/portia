@@ -1,5 +1,4 @@
 """Capture wire styles, token alignment and the frozen SQL Result fork."""
-from itertools import groupby
 import re
 
 from portia_schemas.capture_and_plan import is_post_think_capture
@@ -83,7 +82,7 @@ def _check_competitor_rows(mapping, row_count):
             raise ValueError(f'competitor_by_row[{key}]: expected an unsigned 32-bit integer token ID')
 
 
-def result_rows(meta, world_ids, fork, tokenizer):
+def result_rows(meta, world_ids, fork):
     """Label only the RETURN fork; all line-two tokens (including `Summary: `) are interior."""
     banks = meta['capture_row_banks']
     tokens = meta['capture_row_token_ids']
@@ -109,37 +108,15 @@ def result_rows(meta, world_ids, fork, tokenizer):
     rows_id, empty_id = _check_fork(fork, fork['return_prefix_token_ids'])
     labels = {rows_id: set(checked_indices(meta, 'nonempty_result_fork_rows')),
               empty_id: set(checked_indices(meta, 'empty_result_fork_rows'))}
-    if meta.get('operational_tape') is not None:
-        from .operational_replay import result_capture_selectors
-        found = {key: set() for key in labels}
-        for row, prefix, target in result_capture_selectors(meta, world_ids):
-            if tuple(prefix) != tuple(fork['return_prefix_token_ids']) or target not in labels:
-                raise ValueError(f'Result row {row}: physical selector differs from the calibrated fork')
-            found[target].add(row)
-        if found != labels or not all(found.values()):
-            raise ValueError('missing, stale, or overlapping capture Result fork labels')
-        selectors = set.union(*found.values())
-        interior = [i for i, bank in enumerate(banks) if bank == 'ModePayload:Result' and i not in selectors]
-        return found, interior
+    from .operational_replay import result_capture_selectors
+
     found = {key: set() for key in labels}
-    interior = []
-    for (_, bank), run in groupby(range(len(banks)), key=lambda i: (world_ids[i], banks[i])):
-        if bank != 'ModePayload:Result':
-            continue
-        indices = list(run)
-        if len(indices) < fork['min_span_tokens']:
-            raise ValueError(f"short Result capture span at {indices[0]}")
-        cursor = indices[fork['fork_token_offset']]
-        if tokens[indices[0]:cursor] != fork['return_prefix_token_ids']:
-            raise ValueError(f"Result row {indices[0]}: wrong token prefix before RETURN fork")
-        target = tokens[cursor]
-        if target not in labels or cursor not in labels[target]:
-            raise ValueError(f"Result row {cursor}: wrong token/label for v5 RETURN fork ({target})")
-        following = tokenizer.decode([tokens[cursor + 1]], clean_up_tokenization_spaces=False)
-        if not following.startswith('\n'):
-            raise ValueError(f'Result row {cursor + 1}: expected newline after RETURN branch')
-        found[target].add(cursor)
-        interior.extend(i for i in indices if i != cursor)
+    for row, prefix, target in result_capture_selectors(meta, world_ids, {'empty': empty_id, 'non_empty': rows_id}):
+        if prefix != fork['return_prefix_token_ids']:
+            raise ValueError(f'Result row {row}: physical selector differs from the calibrated fork')
+        found[target].add(row)
     if found != labels or not all(found.values()):
         raise ValueError('missing, stale, or overlapping capture Result fork labels')
+    selectors = set.union(*found.values())
+    interior = [i for i, bank in enumerate(banks) if bank == 'ModePayload:Result' and i not in selectors]
     return found, interior

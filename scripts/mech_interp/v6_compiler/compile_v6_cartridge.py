@@ -607,7 +607,7 @@ def _run_v6_pipeline(args: argparse.Namespace) -> None:
     model, tokenizer, resolved_path = load_qwen_for_mech_interp(str(snapshot), device="cuda" if torch.cuda.is_available() else "cpu")
 
     fork = result_contract(plan, tokenizer)
-    fork_rows = result_rows(meta, traj_ids, fork, tokenizer)
+    fork_rows = result_rows(meta, traj_ids, fork)
     abstain, starter_audit = calibration_audit(plan, tokenizer, meta, model)
     tapes = load_operational_tapes(meta, tokenizer)
     fit_tapes = tuple(tape for tape in tapes if tape.world_id in fit)

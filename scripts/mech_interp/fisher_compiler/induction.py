@@ -381,7 +381,8 @@ class _SolveInduction:
 
         # Result payload token contrast, positioned by the lowered circuit plan.
         res_diode = self.payload_plan.get("result_array_open_diode")
-        if not self.router_only and isinstance(res_diode, dict) and len(self.row_banks) == self.n_rows:
+        if (not self.router_only and isinstance(res_diode, dict) and len(self.row_banks) == self.n_rows
+                and "ModePayload:Result" in self.row_banks):
             runs_r: List[Tuple[str, int, int]] = []
             s_r = 0
             for i_r in range(1, self.n_rows + 1):
@@ -403,15 +404,15 @@ class _SolveInduction:
                     if (type(idx) is not int or not 0 <= idx < self.n_rows or self.row_banks[idx] != bank_name
                             or self.meta["capture_row_token_ids"][idx] != token):
                         raise ValueError(f"invalid Result selector row {idx} for token {token}")
-            if self.meta.get("operational_tape") is not None:
-                from ..sql_organs.operational_replay import result_capture_selectors
-                physical = {rows_token: set(), empty_token: set()}
-                for idx, prefix, token in result_capture_selectors(self.meta, self.traj_ids):
-                    if len(prefix) != fork_off or token not in physical:
-                        raise ValueError("Result cursor differs from checkpoint-bound plan")
-                    physical[token].add(idx)
-                if physical != labels:
-                    raise ValueError("Result class labels disagree with the recorded worker tape")
+            from ..sql_organs.operational_replay import result_capture_selectors
+            physical = {rows_token: set(), empty_token: set()}
+            branch_tokens = {'empty': empty_token, 'non_empty': rows_token}
+            for idx, prefix, token in result_capture_selectors(self.meta, self.traj_ids, branch_tokens):
+                if len(prefix) != fork_off:
+                    raise ValueError("Result cursor differs from checkpoint-bound plan")
+                physical[token].add(idx)
+            if physical != labels:
+                raise ValueError("Result class labels disagree with the recorded worker decisions")
             pos_res, neg_r10_pos2 = [], []
             neg_res_pos0, neg_res_pos1, neg_res_int3 = [], [], []
             selectors = labels[rows_token] | labels[empty_token]

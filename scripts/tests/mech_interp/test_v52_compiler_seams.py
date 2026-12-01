@@ -698,8 +698,12 @@ class CompilerSeams(unittest.TestCase):
             "capture_row_banks": banks * len(turns),
             "obligations": [dict(bank_name="OrientTrunk", obligation_id=rule, positive_prompt_indices=positive)
                             for rule, positive in [(r4, [0, 55]), (r10, [11, 22])]],
-            "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11)
-                                 for i, (rule, canonical, _) in enumerate(turns)],
+            "oracle_decisions": [dict(rule=rule, router_row=11 * i, positive_router_row=canonical, capture_row_count=11,
+                                      expected_mode='Result', warranted=True, world_id=(3 if i == 5 else 2),
+                                      result_selector=dict(result_payload_row=11*i + 6,
+                                          presence='non_empty' if nonempty else 'empty', return_prefix_token_ids=[10, 20],
+                                          target_token_id=101 if nonempty else 102, unmasked_top_token_id=None))
+                                 for i, (rule, canonical, nonempty) in enumerate(turns)],
             "nonempty_result_fork_rows": [11*i + 6 for i, (_, _, nonempty) in enumerate(turns) if nonempty],
             "empty_result_fork_rows": [28],
             "capture_row_token_ids": [101 if nonempty else 102 for _, _, nonempty in turns for _ in banks],
@@ -746,6 +750,22 @@ class CompilerSeams(unittest.TestCase):
             meta['lowered_circuit_plan'] = plan
             rows = torch.tensor(meta.pop('activations')['22'])
             meta.pop('residuals')
+            meta['capture_row_token_ids'] = [0] * len(rows)
+            meta['oracle_decisions'] = []
+            # Each retained decision covers its contiguous rows from one world.
+            meta['row_trajectory_ids'][7:10] = [1] * 3
+            def decision(start, count, world, obligation, canonical):
+                return dict(router_row=start, capture_row_count=count, positive_router_row=canonical, world_id=world,
+                            entry='cold', episode_index=start, tree_id=f'tree-{start}', node_id=0,
+                            trajectory_id=f'{start:064x}', variant='canonical_primary', warranted=True,
+                            expected_mode=obligation['expected_mode'], rule=obligation['obligation_id'])
+            for ob in meta['obligations']:
+                if ob['bank_name'] == 'OrientTrunk':
+                    meta['oracle_decisions'].extend(decision(i, 1, meta['row_trajectory_ids'][i], ob, i)
+                                                    for i in ob['positive_prompt_indices'])
+            for start, count in [(6, 1), (7, 3), (10, 2)]:
+                meta['oracle_decisions'].append(decision(start, count, meta['row_trajectory_ids'][start],
+                                                         meta['obligations'][0], None))
             generator = torch.Generator().manual_seed(17)
             for world in (0, 1):
                 for nonempty in (True, False):
@@ -758,6 +778,15 @@ class CompilerSeams(unittest.TestCase):
                     episode[fork, :2] = torch.tensor([4 if nonempty else -4, 3 if world else -3])
                     label = 'nonempty_result_fork_rows' if nonempty else 'empty_result_fork_rows'
                     meta.setdefault(label, []).append(start + fork)
+                    target = diode['promote_token_id'] if nonempty else diode['suppress_token_ids'][0]
+                    rec = decision(start, len(banks), world, meta['obligations'][1], start)
+                    rec['result_selector'] = dict(result_payload_row=start + fork, presence='non_empty' if nonempty else 'empty',
+                                                  return_prefix_token_ids=[17] * diode['fork_token_offset'],
+                                                  target_token_id=target, unmasked_top_token_id=None)
+                    meta['oracle_decisions'].append(rec)
+                    ids = [0] * len(banks)
+                    ids[fork] = target
+                    meta['capture_row_token_ids'].extend(ids)
                     rows = torch.cat([rows, episode])
                     meta['capture_row_banks'].extend(banks)
                     meta['row_trajectory_ids'].extend([world] * len(banks))

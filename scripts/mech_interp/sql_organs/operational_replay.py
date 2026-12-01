@@ -416,34 +416,58 @@ def _verify_capture_positions(tape, meta):
         raise ValueError(f'{tape.fixture}: activation row tokens, banks or worlds disagree with worker tape')
 
 
-def result_capture_selectors(meta, world_ids):
-    """Map the recorded BPE fork through the sparse payload capture row schedule."""
-    spans = meta['operational_tape']['spans']
+def _selector_from_tape(spans, tape, router_row):
+    fork = tape['result_fork']
+    if fork is None:
+        raise ValueError('Result selector is absent from the operational tape')
+    body = tape['payload']
+    span = spans[_index(fork['span'], len(spans), 'Result fork span')]
+    ids = span['token_ids']
+    start, end = body['tokens']
+    index = fork['token']
+    if (fork['span'] != body['span'] or fork['span'] != tape['turn'][2]
+            or type(index) is not int or not 0 <= start <= index < end <= len(ids)):
+        raise ValueError('Result selector lies outside its physical body')
+    positions = tape['capture_positions']
+    offsets = positions['payload_offsets']
+    if offsets.count(index - start) != 1:
+        raise ValueError('Result fork must have one activation in the sparse capture')
+    lo, hi = positions['plan_tokens'] or (0, 0)
+    row = router_row + 1 + positions['router_background_count'] + hi - lo + offsets.index(index - start)
+    return row, ids[start:index], ids[index]
+
+
+def result_capture_selectors(meta, world_ids, token_by_presence):
+    """Verify per-decision selector witnesses against captured rows and available worker tapes."""
+    operational = meta.get('operational_tape')
+    seen = set()
+    if not isinstance(meta.get('oracle_decisions'), list):
+        raise ValueError('Result fitting requires recorded oracle_decisions and selector receipts')
+    banks = meta['capture_row_banks']
+    targets = meta['capture_row_token_ids']
+    if len(world_ids) != len(banks) or len(banks) != len(targets):
+        raise ValueError('Result selector world, bank and token rows must align')
     for decision in meta['oracle_decisions']:
-        tape = decision['tape']
-        fork = tape['result_fork']
-        if fork is None:
+        selector = decision.get('result_selector')
+        start = decision['router_row']
+        end = start + decision['capture_row_count']
+        if selector is None:
+            if decision['expected_mode'] == 'Result' and 'ModePayload:Result' in banks[start:end]:
+                raise ValueError('missing physical Result selector on captured decision')
             continue
-        body = tape['payload']
-        span = spans[_index(fork['span'], len(spans), 'Result fork span')]
-        ids = span['token_ids']
-        start, end = body['tokens']
-        index = fork['token']
-        if (decision['expected_mode'] != 'Result' or fork['span'] != body['span']
-                or fork['span'] != tape['turn'][2] or not 0 <= start <= index < end <= len(ids)):
-            raise ValueError('Result selector lies outside its physical body')
-        positions = tape['capture_positions']
-        offsets = positions['payload_offsets']
-        if offsets.count(index - start) != 1:
-            raise ValueError('Result fork must have one activation in the sparse capture')
-        lo, hi = positions['plan_tokens'] or (0, 0)
-        row = decision['router_row'] + 1 + positions['router_background_count'] + hi - lo + offsets.index(index - start)
-        if (not decision['router_row'] <= row < decision['router_row'] + decision['capture_row_count']
-                or not 0 <= row < len(world_ids) or world_ids[row] != decision['world_id']
-                or meta['capture_row_banks'][row] != 'ModePayload:Result'
-                or meta['capture_row_token_ids'][row] != ids[index]):
-            raise ValueError(f'Result selector activation row {row} contradicts physical tape')
-        yield row, ids[start:index], ids[index]
+        row = _index(selector['result_payload_row'], len(world_ids), 'Result selector row')
+        target = selector['target_token_id']
+        prefix = selector['return_prefix_token_ids']
+        if (decision['expected_mode'] != 'Result' or decision['warranted'] is not True or row in seen
+                or not 0 <= start <= row < end <= len(world_ids) or world_ids[row] != decision['world_id']
+                or banks[row] != 'ModePayload:Result' or type(target) is not int or targets[row] != target
+                or selector['presence'] not in token_by_presence or token_by_presence[selector['presence']] != target
+                or not isinstance(prefix, list) or any(type(t) is not int or not 0 <= t < 2**32 for t in prefix)):
+            raise ValueError(f'Result selector activation row {row} contradicts its decision or target token')
+        if operational is not None and _selector_from_tape(operational['spans'], decision['tape'], start) != (row, prefix, target):
+            raise ValueError(f'Result selector activation row {row} contradicts its sparse capture')
+        seen.add(row)
+        yield row, prefix, target
 
 
 def load_operational_tapes(meta, tokenizer):
