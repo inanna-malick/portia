@@ -255,6 +255,7 @@ pub(crate) const fn organ_tag(organ: &Organ) -> &'static str {
         Organ::DampHeadwind { .. } => "DampHeadwind",
         Organ::MarginAssist { .. } => "MarginAssist",
         Organ::PinIntent { .. } => "PinIntent",
+        Organ::PhaseCarrier { .. } => "PhaseCarrier",
         Organ::ResidualRotation { .. } => "ResidualRotation",
         Organ::SubmergedPointer { .. } => "SubmergedPointer",
         Organ::EpistemicStamp { .. } => "EpistemicStamp",
@@ -325,6 +326,15 @@ fn validate_host_topology(
         Organ::MarginAssist { .. }
         | Organ::ResidualRotation { .. }
         | Organ::DampHeadwind { .. } => Ok(()),
+        Organ::PhaseCarrier { .. } => {
+            if host_layer != 0 || !topo.layer_attention_kinds[1..].contains(&LayerAttentionKind::GatedDeltaNet) {
+                return Err(V2CompilerError::UnsupportedTopologyOrgan {
+                    organ: name.into(), model_family: model_family.into(),
+                    reason: "phase carrier requires an L0 producer and a downstream recurrent layer".into(),
+                });
+            }
+            Ok(())
+        }
         Organ::PinIntent { clipboard } => {
             if topo.layer_attention_kinds[host_layer] != LayerAttentionKind::GatedDeltaNet {
                 return Err(V2CompilerError::UnsupportedTopologyOrgan {

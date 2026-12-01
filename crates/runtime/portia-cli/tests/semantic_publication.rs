@@ -64,7 +64,10 @@ fn digest(bytes: &[u8]) -> String {
 fn python_and_rust_bind_the_same_installed_recurrent_host() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let cfg = json!({"intermediate_size":32, "portia_recurrent_host":{"pin_executable_sha256":"a".repeat(64),"slots":[{
+    let cfg = json!({"intermediate_size":32, "portia_recurrent_host":{"pin_executable_sha256":"a".repeat(64),
+        "native_source": {"kind":"published", "source_substrate_sha256":"1".repeat(64),
+            "source_manifest_sha256":"2".repeat(64), "compilation_sha256":"3".repeat(64),
+            "slot_stages_sha256":"4".repeat(64)}, "slots":[{
         "slot": ClipboardSlotId::new_local(),"layer":1,"key_head":1,"value_head":1,"address":0,
         "phase_roles":{CartridgeBank::ThinkingStance.wire_key():"write_read"}
     }]}});
@@ -590,6 +593,44 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
             assert!(m[&format!("{fold}_latch_max_error")] <= 0.05);
         }
     }
+    // A downstream capture cannot adopt another original source or checkpoint.
+    let source_bytes = fs::read(&final_input)?;
+    let mut overlay: serde_json::Value = serde_json::from_slice(&source_bytes)?;
+    let expected_source = digest(&source_bytes);
+    let substrate = InstalledSubstrate::read(&installed)?;
+    let registration = root.join("overlay-origin.json");
+    let rejected_origin = root.join("never-published.json");
+    overlay["fit_evidence"]["native_source"] = json!({
+        "capture":{"path":"observed.json","sha256":digest(b"other source")},
+        "checkpoint":installed, "source_substrate_sha256":substrate.sha256
+    });
+    overlay["fit_evidence"]["recurrent_shutter_request"] =
+        json!({"path":"unused.json","sha256":digest(b"registered request")});
+    fs::write(&registration, serde_json::to_vec(&overlay)?)?;
+    let changed_capture = compile(&registration, &rejected_origin)?;
+    ensure!(
+        !changed_capture.status.success()
+            && String::from_utf8_lossy(&changed_capture.stderr)
+                .contains("native source input digest changed"),
+        "{}",
+        String::from_utf8_lossy(&changed_capture.stderr)
+    );
+    overlay["fit_evidence"]["native_source"]["capture"]["sha256"] = json!(expected_source);
+    overlay["fit_evidence"]["native_source"]["source_substrate_sha256"] =
+        json!(digest(b"other checkpoint"));
+    fs::write(&registration, serde_json::to_vec(&overlay)?)?;
+    let changed_checkpoint = compile(&registration, &rejected_origin)?;
+    ensure!(
+        !changed_checkpoint.status.success()
+            && String::from_utf8_lossy(&changed_checkpoint.stderr)
+                .contains("registered unmarked stock checkpoint"),
+        "{}",
+        String::from_utf8_lossy(&changed_checkpoint.stderr)
+    );
+    ensure!(
+        !rejected_origin.exists(),
+        "an unverified native source reached publication"
+    );
     evidence.stages.get_mut("control0").unwrap()[0].role = EvidenceRole::Negative;
     let bad = root.join("wrong-role.json");
     write(&bad, &evidence)?;

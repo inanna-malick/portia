@@ -220,7 +220,10 @@ class WorkerTest(unittest.TestCase):
         (root / "tokenizer.json").write_text("{}")
         save_file({"w": torch.ones(1)}, root / "model.safetensors")
         config = {"intermediate_size": 8}
-        marker = {"pin_executable_sha256": "8" * 64}
+        marker = {"pin_executable_sha256": "8" * 64, "native_source": {
+            "kind": "published", "source_substrate_sha256": "1" * 64, "source_manifest_sha256": "2" * 64,
+            "compilation_sha256": "3" * 64, "slot_stages_sha256": "4" * 64,
+        }}
         config["portia_recurrent_host"] = marker
         cfg = root / "config.json"
         cfg.write_text(json.dumps(config))

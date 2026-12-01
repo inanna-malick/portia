@@ -44,7 +44,7 @@ impl NativeRealization {
     }
 
     /// Publish the release produced by the verified compiler. All artifacts must have fresh paths.
-    pub fn publish_verified(&self, out: &Path, manifest: &WireCartridgeManifestJson) -> Result<()> {
+    pub(super) fn publish_verified(&self, out: &Path, manifest: &WireCartridgeManifestJson) -> Result<()> {
         ensure!(
             self.installed,
             "a native fixture cannot be published as a verified fit"

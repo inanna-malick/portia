@@ -384,7 +384,21 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
         .native_origin
         .as_mut()
         .unwrap();
-    original.compilation.capture_sha256 = "1".repeat(64);
+    let new_fit_world = "math:19".to_owned();
+    original
+        .compilation
+        .packs
+        .get_mut("math")
+        .unwrap()
+        .fit
+        .insert(new_fit_world.clone());
+    let FitDisposition::Fitted { worlds } =
+        original.compilation.stages.get_mut("native_latch").unwrap()
+    else {
+        panic!("expected a fitted native register");
+    };
+    worlds.fit.insert(new_fit_world);
+    original.compilation.validate().unwrap();
     changed_folds.bank_release = None;
     assert!(changed_folds
         .bind_dynamic_bank_release_with_shutters(

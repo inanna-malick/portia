@@ -769,8 +769,8 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         &packs,
         &outcomes,
     )?;
-    ensure!(source.evidence.pin_rails.keys().all(|leaf| measured_kernels.iter().any(|k|k.receivers.iter().any(|r|matches!(r,FitReceiver::Clipboard{leaf:name,..} if leaf==name)))),
-        "rail evidence names a leaf outside an authored semantic clipboard");
+    ensure!(source.evidence.receiver_rails.keys().all(|leaf| allocation.allocated_wires.iter().any(|wire| wire.label==*leaf && matches!(wire.wire.organ(), Organ::MarginAssist{..})) || measured_kernels.iter().any(|k|k.receivers.iter().any(|r|matches!(r,FitReceiver::Clipboard{leaf:name,..} if leaf==name)))),
+        "rail evidence names a leaf outside an authored margin or semantic clipboard");
     let request = FitRequest {
         schema_version: "portia-circuit-fit-request-v1".into(),
         compilation_mode: mode,
@@ -827,7 +827,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         outcomes,
         obligations,
         active_groups: active_groups.cloned(),
-        pin_rails: source.evidence.pin_rails.clone(),
+        receiver_rails: source.evidence.receiver_rails.clone(),
         operation_rows,
         measured_kernels,
         native_groups,
