@@ -46,7 +46,7 @@ def calibration_audit(plan, tokenizer, meta, model):
     obligations = {ob['obligation_id']: ob for ob in meta['obligations']}
     audit = {readout['name']: dict(promote_token_id=token, decoded_starter=starter,
                                    suppress_token_ids=readout['suppress_token_ids'])}
-    for spec in plan['step_zero_obligation_diodes']:
+    for spec in plan['turn_framing'].get('step_zero_obligation_diodes', ()):
         rule = spec['obligation_id']
         pieces = [spec['promote_starter'], *spec['suppress_starters']]
         tokens = [tokenizer.encode(piece, add_special_tokens=False) for piece in pieces]
@@ -79,6 +79,8 @@ def freeze_plan(source, capture, meta, path):
             expected, actual = original.get(key), fresh.get(key)
             if (key != 'aux_layer' and expected is None) or type(actual) is not type(expected) or actual != expected:
                 raise ValueError(f'fresh Rust plan {key} differs from harvest: {actual!r} vs {expected!r}')
+        if fresh["turn_framing"]["kind"] != original["turn_framing"]["kind"]:
+            raise ValueError("fresh Rust plan turn framing differs from harvest")
         digest = resolved_sidecar_sha256({
             'sidecar_bytes_sha256': meta.get('_opened_sidecar_bytes_sha256'),
             'activations_safetensors_sha256': original.get('activations_safetensors_sha256'),
@@ -115,8 +117,7 @@ def measure_interior_silence(manifest, meta, tensors, world_ids, guard, fork, fo
     plan = plan or {}
     required = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']
                 if ob['bank_name'] == bank or (ob['bank_name'].startswith('ModePayload:') and '_opener_' in ob['obligation_id'])}
-    ledges = {(ledge['bank_name'], ledge['name']) for group in ('shared_induction_ledges', 'step_zero_induction_ledges')
-              for ledge in plan.get(group, ())}
+    ledges = {(ledge['bank_name'], ledge['name']) for ledge in plan.get('shared_induction_ledges', ())}
     required.update(key for key in ledges if key[0].startswith('ModePayload:'))
     explicit_ids = set(plan.get('required_payload_opener_ids', ()))
     captured = {(ob['bank_name'], ob['obligation_id']) for ob in guard_meta['obligations']}

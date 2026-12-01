@@ -21,7 +21,6 @@ if str(SCRIPTS) not in sys.path:
 
 from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
 from mech_interp.fisher_compiler import (
-    _is_post_think_capture,
     compile_fisher_cartridge_from_captures,
     compile_submerged_gqa_habit_eyelid_from_captures,
     evaluate_existing_cartridge_on_split,
@@ -39,7 +38,6 @@ def _build_postthink_9b_capture_bundle(
     d_model: int = 32,
     *,
     include_empty_plan_obligations: bool = True,
-    omit_sentence_period_plan: bool = False,
 ) -> tuple[dict, dict[str, torch.Tensor]]:
     """Construct a deterministic 2-world PostThinkDirect capture bundle at 9B layers (aux=23, target=30)."""
     gen = torch.Generator().manual_seed(9030)
@@ -283,29 +281,20 @@ def _build_postthink_9b_capture_bundle(
             "base_orient_beta": 3.25,
             "prior_turn_carryover_orth_rank": 0,
         },
-        "step_zero_obligation_diodes": [
-            {
-                "obligation_id": "plan_probe_post_catalog",
-                "promote_starter": " Ins",
-                "suppress_starters": [" I"],
-                "suppress_weight": 0.85,
-                "bank_name": "ModePlan:Probe",
-                "base_amp": 1.5,
-            }
-        ],
+        "turn_framing": {"kind": "post_think_direct"},
         "shared_induction_ledges": [
             {
                 "name": "payload_abstain_refusal_step0",
                 "bank_name": "ModePayload:Abstain",
-                "preceding_bank_name": "ModePlan:Abstain",
+                "preceding_bank_name": "OrientTrunk",
                 "promote_token_id": 238998,
                 "suppress_token_ids": [40, 353],
                 "suppress_weight": 0.88,
                 "base_amp": 0.65,
             }
         ],
-        "step_zero_induction_ledges": [],
         "payload_diodes": {
+            "close_token_id": 198,
             "include_closers": True,
             "base_payload_beta": 1.45,
             "result_array_open_diode": {
@@ -316,24 +305,9 @@ def _build_postthink_9b_capture_bundle(
                 "suppress_weight": 0.88,
                 "base_amp": 2.25,
             },
-            "readonly_plan_step0_diode": {
-                "fork_token_offset": 0,
-                "min_span_tokens": 3,
-                "promote_token_id": 3301,
-                "suppress_token_ids": [32451, 24624, 353],
-                "suppress_weight": 0.88,
-                "base_amp": 2.35,
-            },
+
         },
     }
-    if not omit_sentence_period_plan:
-        plan["sentence_period_diode"] = {
-            "promote_token_id": 198,
-            "newline_family_token_ids": [198],
-            "manager_subtract_scale": 0.92,
-            "base_amp": 3.40,
-        }
-
     x23_mat = torch.stack(acts_23, dim=0)
     x30_mat = torch.stack(acts_30, dim=0)
     tensors = {
@@ -566,16 +540,6 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             rails._sync_manifest_guard_header(manifest, tensors, None, [], inputs)
 
     def test_postthink_wire_style_detection_and_token_schedule(self) -> None:
-        self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-9B-Base"), "pre_think_with_plan")
-        self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-9B"), "post_think_direct")
-        self.assertEqual(wire.resolve_qwen_wire_style(model_id="Qwen/Qwen3.5-0.8B"), "post_think_direct")
-        self.assertTrue(_is_post_think_capture({"capture_row_banks": ["OrientTrunk", "ModePayload:Read"], "obligations": []}))
-        self.assertFalse(
-            _is_post_think_capture(
-                {"capture_row_banks": ["OrientTrunk", "ModePlan:Read", "ModePayload:Read"], "obligations": []}
-            )
-        )
-
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         pieces = ["\n</s", "ql", ">"]
         tokenizer.add_tokens([*pieces, "]", "]\n", ": READ", " PROBE", ";\n"])
@@ -678,15 +642,14 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                     self.assertEqual(kwargs["neg_weight"], 85.0 * (1.55 if i in sharp else 1.0))
 
     def test_compile_and_guard_postthink_capture_with_zero_modeplan_rows(self) -> None:
-        for include_empty_plan_obs, omit_period in ((True, False), (False, True)):
-            with self.subTest(empty_plan_obs=include_empty_plan_obs, omit_period=omit_period), tempfile.TemporaryDirectory() as tmp:
+        for include_empty_plan_obs in (True, False):
+            with self.subTest(empty_plan_obs=include_empty_plan_obs), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 cap_path = root / "capture_9b_postthink.json"
                 st_path = root / "acts_9b.safetensors"
                 meta, tensors = _build_postthink_9b_capture_bundle(
                     32,
                     include_empty_plan_obligations=include_empty_plan_obs,
-                    omit_sentence_period_plan=omit_period,
                 )
                 save_file(tensors, st_path)
                 st_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
@@ -747,28 +710,8 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 self.assertFalse(any(r["status"] == "uncompiled_gap" for r in sil["rows"]))
 
     def test_9b_scale_config_and_32_layer_organ_geometry(self) -> None:
-        cfg_base, model_base = sql_compiler.resolve_scale_config("9b")
-        self.assertEqual(model_base, "Qwen/Qwen3.5-9B-Base")
-        self.assertEqual(
-            (
-                cfg_base["num_hidden_layers"],
-                cfg_base["d_model"],
-                cfg_base["intermediate_size"],
-                cfg_base["aux_layer"],
-                cfg_base["nope_layer"],
-                cfg_base["eyelid_layer"],
-                cfg_base["machine1_upstream_layer"],
-                cfg_base["target_layer"],
-                cfg_base["final_gqa_layer"],
-            ),
-            (32, 4096, 12288, 23, 26, 27, 29, 30, 31),
-        )
-        cfg_post, model_post = sql_compiler.resolve_scale_config("9b", "Qwen/Qwen3.5-9B")
-        self.assertEqual(model_post, "Qwen/Qwen3.5-9B")
-        self.assertEqual(cfg_post["target_layer"], 30)
-        self.assertEqual(cfg_post["eyelid_layer"], 27)
         with self.assertRaisesRegex(ValueError, "requires --model"):
-            sql_compiler.resolve_scale_config("9b", "Qwen/Qwen3.5-4B")
+            sql_compiler.resolve_scale_model("9b", "Qwen/Qwen3.5-4B")
 
         # Verify 32-layer Qwen3.5-9B hybrid 3:1 Gated-DeltaNet / Full-GQA (3,7,11,15,19,23,27,31) eyelid selection
         d, hd, n_q, n_kv = 64, 4, 2, 1

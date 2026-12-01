@@ -301,44 +301,48 @@ class TestFamilyNormsAndGqaLenses(unittest.TestCase):
                     "mode_prior_betas": {},
                     "mode_readout_mixes": {},
                 },
-                "sentence_period_diode": {
-                    "promote_token_id": 198,
-                    "newline_family_token_ids": [198, 271],
-                    "manager_subtract_scale": 0.9,
-                    "base_amp": 2.0,
+                "turn_framing": {
+                    "kind": "pre_think_with_plan",
+                    "sentence_period_diode": {
+                        "promote_token_id": 198,
+                        "newline_family_token_ids": [198, 271],
+                        "manager_subtract_scale": 0.9,
+                        "base_amp": 2.0,
+                    },
+                    "step_zero_induction_ledges": [
+                        {
+                            "name": "ledge_plan_probe",
+                            "bank_name": "ModePlan:Probe",
+                            "preceding_bank_name": "OrientTrunk",
+                            "promote_token_id": 5369,
+                            "suppress_token_ids": [353],
+                            "suppress_weight": 0.8,
+                            "base_amp": 1.5,
+                        }
+                    ],
+                    "step_zero_obligation_diodes": [
+                        {
+                            "obligation_id": "plan_read_step0_5369",
+                            "promote_starter": " Ins",
+                            "suppress_starters": [" Check"],
+                            "base_amp": 1.8,
+                        }
+                    ],
+                    "readonly_plan_step0_diode": {
+                        "promote_token_id": 763,
+                        "suppress_token_ids": [3301],
+                        "suppress_weight": 0.88,
+                        "base_amp": 2.0,
+                    },
                 },
-                "step_zero_induction_ledges": [
-                    {
-                        "name": "ledge_plan_probe",
-                        "bank_name": "ModePlan:Probe",
-                        "preceding_bank_name": "OrientTrunk",
-                        "promote_token_id": 5369,
-                        "suppress_token_ids": [353],
-                        "suppress_weight": 0.8,
-                        "base_amp": 1.5,
-                    }
-                ],
-                "step_zero_obligation_diodes": [
-                    {
-                        "obligation_id": "plan_read_step0_5369",
-                        "promote_starter": " Ins",
-                        "suppress_starters": [" Check"],
-                        "base_amp": 1.8,
-                    }
-                ],
                 "payload_diodes": {
+                    "close_token_id": 198,
                     "base_payload_beta": 1.0,
                     "include_closers": True,
                     "result_array_open_diode": {
                         "promote_token_id": 64331,
                         "suppress_token_ids": [8631],
                         "suppress_weight": 0.85,
-                        "base_amp": 2.0,
-                    },
-                    "readonly_plan_step0_diode": {
-                        "promote_token_id": 763,
-                        "suppress_token_ids": [3301],
-                        "suppress_weight": 0.88,
                         "base_amp": 2.0,
                     },
                 },

@@ -188,7 +188,7 @@ class CompilerSeams(unittest.TestCase):
     def test_compiler_reports_only_fit_worlds_for_opt_in_oracle_support(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
-            data = _synthetic_capture_bundle(32, 'Qwen/Qwen3.5-2B-Base', 6144)
+            data = _synthetic_capture_bundle(Path(tmp), 32, 'Qwen/Qwen3.5-2B-Base', 6144)
             # Rows following the final recorded router cursor are its prefill/plan span.
             data['row_trajectory_ids'][6:] = [1] * 6
             data['oracle_decisions'] = [
@@ -418,7 +418,7 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             sidecar = capture.parent / 'named.st'
-            data = _synthetic_capture_bundle(32, 'Qwen/Qwen3.5-0.8B-Base', 3584)
+            data = _synthetic_capture_bundle(Path(tmp), 32, 'Qwen/Qwen3.5-0.8B-Base', 3584)
             capture.write_text(json.dumps(data))
             plan = resolve_lowered_circuit_plan(capture, data)
             arrays = {f'{kind}.{layer}': torch.tensor(rows) for kind in ('activations', 'residuals')
@@ -712,6 +712,9 @@ class CompilerSeams(unittest.TestCase):
         fit.payload_plan = {
             "result_array_open_diode": dict(promote_token_id=101, suppress_token_ids=[102], base_amp=1,
                                             fork_token_offset=2, min_span_tokens=7),
+        }
+        fit.turn_framing = {
+            "kind": "pre_think_with_plan",
             "readonly_plan_step0_diode": dict(promote_token_id=103, suppress_token_ids=[104], base_amp=1),
         }
         fit.geom = {"named_token_unembeddings": {str(k): v for k, v in zip(range(101, 105), torch.eye(4).tolist())}}
@@ -740,7 +743,7 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             width = 32
-            meta = _synthetic_capture_bundle(width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
+            meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-0.8B-Base', 3584)
             capture.write_text(json.dumps(meta))
             plan = resolve_lowered_circuit_plan(capture, meta)
             diode = plan['payload_diodes']['result_array_open_diode']
@@ -808,15 +811,16 @@ class CompilerSeams(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'
             width = 32
-            meta = _synthetic_capture_bundle(width, 'Qwen/Qwen3.5-2B-Base', 6144)
+            meta = _synthetic_capture_bundle(Path(tmp), width, 'Qwen/Qwen3.5-2B-Base', 6144)
             capture.write_text(json.dumps(meta))
             plan = resolve_lowered_circuit_plan(capture, meta)
+            newline = plan["payload_diodes"]["close_token_id"]
             named = meta['compiler_weight_geometry']['named_token_unembeddings']
-            for ledge in plan['shared_induction_ledges'] + plan['step_zero_induction_ledges']:
+            for ledge in plan['shared_induction_ledges'] + plan["turn_framing"]['step_zero_induction_ledges']:
                 named[str(ledge['promote_token_id'])] = named['Abstain']
                 for tid in ledge['suppress_token_ids']:
                     named[str(tid)] = named['Read']
-            named[str(plan['sentence_period_diode']['promote_token_id'])] = named['Result']
+            named[str(plan["turn_framing"]['sentence_period_diode']['promote_token_id'])] = named['Result']
             meta['lowered_circuit_plan'] = plan
 
             rows = torch.tensor(meta.pop('activations')['22'])
@@ -845,7 +849,7 @@ class CompilerSeams(unittest.TestCase):
                     if m0_dot is None:
                         m0_dot = start + 3
             meta['obligations'].append({
-                'obligation_id': 'plan_abstain_close_0_198',
+                'obligation_id': f"plan_abstain_close_0_{newline}",
                 'bank_name': 'ModePlan:Abstain',
                 'layer': 22,
                 'positive_prompt_indices': [m0_dot],
@@ -853,8 +857,8 @@ class CompilerSeams(unittest.TestCase):
                 'background_prompt_indices': [2, 3],
                 'expected_mode': 'Abstain',
                 'readout_contrast': {
-                    'promote_token_ids': [198],
-                    'suppress_token_ids': [named_tid := int(plan['step_zero_induction_ledges'][0]['suppress_token_ids'][0])],
+                    'promote_token_ids': [newline],
+                    'suppress_token_ids': [named_tid := int(plan["turn_framing"]['step_zero_induction_ledges'][0]['suppress_token_ids'][0])],
                     'competitor_by_row': {str(m0_dot): named_tid},
                     'suppress_weight': 0.6,
                 },
@@ -896,14 +900,14 @@ class CompilerSeams(unittest.TestCase):
                     'background_prompt_indices': [2, 3],
                     'expected_mode': 'Probe',
                     'readout_contrast': {
-                        'promote_token_ids': [198],
+                        'promote_token_ids': [newline],
                         'suppress_token_ids': [named_tid],
                         'competitor_by_row': {},
                         'suppress_weight': 0.85,
                     },
                 },
                 {
-                    'obligation_id': 'plan_probe_close_0_198',
+                    'obligation_id': f"plan_probe_close_0_{newline}",
                     'bank_name': 'ModePlan:Probe',
                     'layer': 22,
                     'positive_prompt_indices': [guard_dot, probe_step0_pos[1] + 2],
@@ -911,7 +915,7 @@ class CompilerSeams(unittest.TestCase):
                     'background_prompt_indices': [2, 3],
                     'expected_mode': 'Probe',
                     'readout_contrast': {
-                        'promote_token_ids': [198],
+                        'promote_token_ids': [newline],
                         'suppress_token_ids': [named_tid],
                         'competitor_by_row': {str(guard_dot): named_tid, str(probe_step0_pos[1] + 2): named_tid},
                         'suppress_weight': 0.6,

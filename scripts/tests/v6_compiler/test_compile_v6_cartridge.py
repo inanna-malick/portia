@@ -14,11 +14,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from mech_interp.v6_compiler import (
-    _SCALE_CONFIGS,
+    SCALE_MODELS,
     _capture_supplemental_bank_rows,
     build_orient_ablation_slices,
     fuse_v6_manifest_two_tier,
-    resolve_scale_config,
+    resolve_scale_model,
 )
 from mech_interp.v6_compiler.propagator import _build_model_forward_caller
 from mech_interp.sql_organs import diagnostics_and_rails
@@ -111,7 +111,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         meta = dict(model_family=model_id, _opened_sidecar_bytes_sha256='fixture', row_trajectory_ids=[0, 1],
                     obligations=[dict(layer=30)], checkpoint_revision='fixture')
         with ExitStack() as stack:
-            for name, result in dict(load_capture_bundle=(meta, {}), freeze_plan=dict(aux_layer=23, d_model=32),
+            for name, result in dict(load_capture_bundle=(meta, {}), freeze_plan=dict(aux_layer=23, target_layer=30, d_model=32, turn_framing={"kind": "post_think_direct"}),
                                      load_qwen_for_mech_interp=(None, None, None), result_contract={}, result_rows={},
                                      calibration_audit=({}, {}), load_operational_tapes=tapes,
                                      _extract_top_vocab_basis=torch.zeros(0, 32)).items():
@@ -134,7 +134,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         meta = dict(model_family=model_id, _opened_sidecar_bytes_sha256='example', _opened_capture_bytes_sha256='example',
                     row_trajectory_ids=worlds, obligations=[obligation], checkpoint_revision='fixture',
                     sibling_pairs={'records': []}, oracle_decisions=decisions, operational_tape={'schema_version': 2})
-        plan = dict(aux_layer=0, target_layer=0, d_model=4, orient_router={'min_guard_margin': 1.5})
+        plan = dict(aux_layer=0, target_layer=0, d_model=4, turn_framing={'kind': 'post_think_direct'}, orient_router={'min_guard_margin': 1.5})
         slot = dict(_make_diode_entry(16, 4, 0), obligation_id='R3')
         manifest = dict(base_intermediate_size=16, banks={'OrientTrunk': {'0': [slot]}})
         model = nn.Module()
@@ -518,16 +518,9 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
             fuse_v6_manifest_two_tier(manifest, tensors, labels, {'0': compiler.SupplementalFusionRows(['Base'], torch.ones(1, 1), (0,))})
 
     def test_v6_9b_scale_config_and_postthink_supplemental_capture_without_modeplan(self) -> None:
-        self.assertIn("9b", _SCALE_CONFIGS)
-        cfg_base, mid_base = resolve_scale_config("9b")
-        self.assertEqual(mid_base, "Qwen/Qwen3.5-9B-Base")
-        self.assertEqual(
-            (cfg_base["aux_layer"], cfg_base["nope_layer"], cfg_base["eyelid_layer"], cfg_base["target_layer"]),
-            (23, 26, 27, 30),
-        )
-        cfg_post, mid_post = resolve_scale_config("9b", "Qwen/Qwen3.5-9B")
-        self.assertEqual(mid_post, "Qwen/Qwen3.5-9B")
-        self.assertEqual(cfg_post["d_model"], 4096)
+        self.assertIn("9b", SCALE_MODELS)
+        self.assertEqual(resolve_scale_model("9b"), "Qwen/Qwen3.5-9B-Base")
+        self.assertEqual(resolve_scale_model("9b", "Qwen/Qwen3.5-9B"), "Qwen/Qwen3.5-9B")
 
         tapes = [read_tape(0, True), read_tape(2, False)]
         user_token, read_token = 301, 300

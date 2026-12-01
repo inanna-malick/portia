@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from portia_schemas import resolved_sidecar_sha256
 from portia_schemas._json import Field, parse_json, read_json_object
 from portia_schemas.capture_and_plan import (
-    SQL_MODES, capture_sidecar_path, domain_tag, is_post_think_capture as _is_post_think_capture,
+    SQL_MODES, capture_sidecar_path, domain_tag,
     localized_abstain_openers, observed_disagreement, router_token_modes, row_trajectory_ids,
     verify_calibration_worlds,
 )
@@ -162,9 +162,12 @@ def resolve_lowered_circuit_plan(
         rust_input = capture_json_path
         if explicit:
             rust_input = Path(tmp) / "capture.json"
-            rust_input.write_text(json.dumps({"lowered_circuit_plan": recorded}), encoding="utf-8")
+            rust_input.write_text(json.dumps({"model_family": meta.get("model_family"),
+                                              "lowered_circuit_plan": recorded}), encoding="utf-8")
+        tokenizer = capture_json_path.parent / "tokenizer.json"
+        flags = ["--tokenizer", str(tokenizer)] if tokenizer.is_file() else []
         _pkg.subprocess.run([str(cli_bin), "compile", "--emit-circuit-plan", "--input-json",
-                             str(rust_input), "--out-json", str(plan_out)], check=True,
+                             str(rust_input), "--out-json", str(plan_out), *flags], check=True,
                             stdout=_pkg.subprocess.DEVNULL)
         emitted = read_json_object(plan_out)
     _reject_explicit_non_sql_v2_domain(emitted)
