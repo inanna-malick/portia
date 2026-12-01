@@ -129,6 +129,9 @@ pub struct CaptureScope {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileCartridgeInputSpec {
+    /// Signed native observations for the named leaves in the lowered circuit.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub slot_obligations: Vec<category_v2::CategorySlotObligationSpec>,
     #[serde(default, skip_serializing_if = "gpu_fit::FitEvidence::is_empty")]
     pub fit_evidence: gpu_fit::FitEvidence,
     #[serde(default)]

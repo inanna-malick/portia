@@ -198,7 +198,7 @@ pub(super) fn prepare_harvest_geometry<'a>(
     let topology = portia_compiler::ir::PlanTopologyWitness::from_checkpoint_config(compatibility, &qwen_cfg);
     let backend = tokenizers::Tokenizer::from_bytes(&tokenizer.bytes).map_err(anyhow::Error::msg)?;
     let plan = portia_sql::recipes::elaborate_sql_scale_circuit_plan(
-        &backend, &topology, expected_hidden_dim, None, resolved_layer, None, wire_style,
+        &backend, &topology, (&qwen_cfg).into(), None, resolved_layer, None, wire_style,
     ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
         aux_layer: plan.aux_layer,

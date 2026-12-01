@@ -532,10 +532,10 @@ pub(super) struct BoundCapture {
     pub matrices: SidecarRowMatrices,
 }
 
-pub(super) fn bind_sidecar_if_present(
+pub(super) fn bind_sidecar_if_present<D>(
     input_json: &Path,
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
 ) -> Result<Option<BoundCapture>> {
     let Some(ref sc_rel) = spec.activations_safetensors else {
         anyhow::ensure!(
@@ -877,9 +877,9 @@ fn is_canonical_qwen3_5_family(raw: &str) -> bool {
         || lower.contains("models--qwen--qwen3.5-")
 }
 
-pub(super) fn resolve_rmsnorm_convention(
+pub(super) fn resolve_rmsnorm_convention<D>(
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     model_family: Option<&str>,
 ) -> Result<RmsNormWeightConvention> {
     if let (Some(exp_c), Some(topo)) = (spec.rmsnorm_convention, plan.topology.as_ref()) {
