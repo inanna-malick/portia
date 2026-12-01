@@ -257,7 +257,7 @@
   },
   {
     "file": "receiving.py",
-    "sha256": "75f67b28458862abf86556170d80ff2790ede775b2a19c46610e891a6b9e8e13",
+    "sha256": "7f4b29e895704783c39c51ae03eccaecd109b503741b08eb49ce4b729df3e627",
     "derived_from": {
       "sha256": "c156f46094530e82c660955f16850c25f473525646d200278ae1a76c7c108856",
       "model": "gpt-6.1-sol",
