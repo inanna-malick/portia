@@ -464,7 +464,7 @@ impl D1IncomingAnchor {
         }
         if let Some(ref v) = self.role_stance {
             if !v.is_empty() {
-                target.role_stance = ExoRoleStance::parse_flexible(v).ok_or_else(|| {
+                target.role_stance = ExoRoleStance::from_label(v).ok_or_else(|| {
                     InklingCompilerError::InvalidSpec {
                         context: "D1IncomingAnchor::role_stance",
                         reason: format!("invalid role_stance {v:?}"),
@@ -650,7 +650,7 @@ impl D1IncomingAnchor {
             .role_stance
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "implementer".to_string());
-        let role_stance = ExoRoleStance::parse_flexible(&role_raw).ok_or_else(|| {
+        let role_stance = ExoRoleStance::from_label(&role_raw).ok_or_else(|| {
             InklingCompilerError::InvalidSpec {
                 context: "D1IncomingAnchor::role_stance",
                 reason: format!("invalid role_stance {role_raw:?}"),

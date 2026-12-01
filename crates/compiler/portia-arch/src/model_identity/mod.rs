@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 mod inspect;
 pub mod provenance;
-pub use inspect::{inspect_cartridge, inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, verify_measured_worker_hello, InspectedCartridge};
+pub use inspect::{inspect_cartridge, inspect_runtime_provenance, verify_measured_worker_hello, InspectedCartridge};
 mod shard_hash;
 
 pub use provenance::{
