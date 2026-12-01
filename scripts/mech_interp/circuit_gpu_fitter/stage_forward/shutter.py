@@ -1,6 +1,9 @@
 """Replay registered phase switches against an installed stock recurrent host."""
 
 import contextlib
+from collections import OrderedDict
+from copy import deepcopy
+from time import perf_counter
 import json
 import sys
 from pathlib import Path
@@ -33,6 +36,7 @@ class StockReplay:
         self.model = model
         self.switch = switch
         self.host = host
+        self._primes = OrderedDict()
 
     def step(self, bank, tokens, cache=None):
         self.switch(bank)
@@ -46,15 +50,23 @@ class StockReplay:
         return out
 
     def prime(self, spans):
-        cache = None
-        for span in spans:
-            cache = self.step(span["bank"], span["tokens"], cache).cache
-        return cache
+        if not spans:
+            return None
+        key = tuple((span["bank"], tuple(span["tokens"])) for span in spans)
+        if key not in self._primes:
+            cache = None
+            for span in spans:
+                cache = self.step(span["bank"], span["tokens"], cache).cache
+            if len(self._primes) == 2:
+                self._primes.popitem(last=False)
+            self._primes[key] = cache
+        self._primes.move_to_end(key)
+        return deepcopy(self._primes[key])
 
     def states(self, cache, slot):
         target = None
         others = []
-        for other in self.host["slots"]:
+        for other in [*self.host["slots"], *self.host.get("protected_siblings", ())]:
             state = cache.get_recurrent_state(other["layer"])
             row = (
                 state[0, other["value_head"], other["address"], :]
@@ -63,7 +75,7 @@ class StockReplay:
                 .cpu()
                 .tolist()
             )
-            if other["slot"] == slot["slot"]:
+            if other.get("slot", other.get("id")) == slot["slot"]:
                 target = row
             else:
                 others.append(row)
@@ -101,8 +113,54 @@ class StockReplay:
                 seen.append(out.logits[0, -1].float().cpu())
         return (seen[0] - seen[1]).tolist()
 
+    def timeline(self, cursors, case, slot, state_run):
+        """Advance one stock cache; fork only the measured token's private output."""
+        spans = case["prime_open" if cursors[0]["open"] else "prime_clear"]
+        registered = {(c["span"], c["offset"]): c for c in cursors}
+        cache = None
+        for i, span in enumerate(spans):
+            bank = span["bank"]
+            for j, token in enumerate(span["tokens"]):
+                cursor = registered.get((i, j))
+                before = None
+                if cursor is not None:
+                    if cursor["token"] != token:
+                        raise ValueError("registered token differs from stock history")
+                    if state_run:
+                        if cache is not None:
+                            before = self.states(cache, slot)[0]
+                    else:
+                        with _suppress_output(self.model, slot):
+                            off = (
+                                self.step(bank, [token], deepcopy(cache))
+                                .logits[0, -1]
+                                .float()
+                            )
+                out = self.step(bank, [token], cache)
+                cache = out.cache
+                if cursor is not None:
+                    if state_run:
+                        after = self.states(cache, slot)[0]
+                        yield {
+                            "cursor": cursor,
+                            "before": before
+                            if before is not None
+                            else [0.0] * len(after),
+                            "after": after,
+                        }
+                    else:
+                        yield {
+                            "logits_effect": (out.logits[0, -1].float() - off)
+                            .cpu()
+                            .tolist()
+                        }
 
-def run(checkpoint, manifest_path, request_path, output):
+
+def run(checkpoint, manifest_path, request_path, timing_path, output):
+    from itertools import groupby
+
+    started = perf_counter()
+    cursors = json.loads(timing_path.read_bytes())
     request = json.loads(request_path.read_bytes())
     config = json.loads((checkpoint / "config.json").read_bytes())
     host = config["portia_recurrent_host"]
@@ -171,11 +229,42 @@ def run(checkpoint, manifest_path, request_path, output):
                         path.write_text(
                             json.dumps(data, allow_nan=False, separators=(",", ":"))
                         )
+                    offset = len(request["cases"])
+                    for (index, _), group in groupby(
+                        cursors, key=lambda c: (c["case"], c["open"])
+                    ):
+                        case = request["cases"][index]
+                        for part in runner.timeline(
+                            list(group),
+                            case,
+                            slots[case["slot"]],
+                            floating == torch.float32,
+                        ):
+                            path = scratch / f"{offset}.json"
+                            row = (
+                                part
+                                if floating == torch.float32
+                                else {**json.loads(path.read_bytes()), **part}
+                            )
+                            path.write_text(
+                                json.dumps(row, allow_nan=False, separators=(",", ":"))
+                            )
+                            offset += 1
                     del runner
                 del model
             with output.open("xb") as dest:
-                for i in range(len(request["cases"])):
+                for i in range(len(request["cases"]) + len(cursors)):
                     dest.write((scratch / f"{i}.json").read_bytes() + b"\n")
+
+    print(
+        json.dumps(
+            {
+                "stock_shutter_replay_seconds": perf_counter() - started,
+                "timing_cursors": len(cursors),
+            }
+        ),
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":

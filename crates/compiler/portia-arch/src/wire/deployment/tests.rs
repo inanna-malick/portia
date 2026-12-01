@@ -237,6 +237,7 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     let old = cart.bank_release.take().unwrap();
     let slot = crate::ir_id::ClipboardSlotId::new_local();
     let host = RecurrentHost {
+        protected_siblings:Vec::new(),
         pin_executable_sha256: "c".repeat(64),
         slots: vec![RecurrentHostSlot {
             slot, layer: LayerIndex::new(1), key_head: 1, value_head: 1, address: 0,

@@ -94,6 +94,11 @@ impl HfPlainBpeEncoder {
         Self::from_file(&path)
     }
 
+    /// Decode the actual consumed IDs, including reserved ChatML delimiters.
+    pub fn decode_checkpoint_wire(&self, ids: &[u32]) -> Result<String, PlainBpeError> {
+        self.wire.decode(ids, false).map_err(encoding_error)
+    }
+
     /// Encode already framed wire exactly as worker prefill does, retaining role
     /// delimiters without applying a second template or adding BOS/EOS.
     pub fn encode_checkpoint_wire(&self, text: &str) -> Result<Vec<u32>, PlainBpeError> {

@@ -70,16 +70,7 @@ pub struct EmittedTensorTargetReceipt {
     pub edit_kind: String,
 }
 
-/// Installed DeltaNet location of an obligation. Both head indices are absolute
-/// within the widened layer. The address selects a key coordinate in that head.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardSlotPlacement {
-    pub id: portia_arch::ir_id::ClipboardSlotId,
-    pub layer: portia_core::LayerIndex,
-    pub key_head: usize,
-    pub value_head: usize,
-    pub address: usize,
-}
+pub use portia_arch::wire::deployment::recurrent::ClipboardSlotPlacement;
 
 /// Deterministic cryptographic & structural receipt persisted inside `<out_dir>/portia_export_receipt.json`
 /// before open-FD verification and atomic no-clobber directory publication (`R2-16`).
