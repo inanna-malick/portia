@@ -121,8 +121,7 @@ fn checked_file<T: DeserializeOwned>(dir: &Path, file: &str, sha: &str) -> Resul
         digest(&bytes) == sha,
         "placement evidence digest mismatch for {file}"
     );
-    Ok(serde_json::from_slice(&bytes)
-        .with_context(|| format!("decoding placement evidence {file}"))?)
+    serde_json::from_slice(&bytes).with_context(|| format!("decoding placement evidence {file}"))
 }
 
 pub(in crate::export_safetensors) fn checked_placement_custody(
@@ -132,7 +131,11 @@ pub(in crate::export_safetensors) fn checked_placement_custody(
     include_banks: &[String],
     options: &ExportSafetensorsOptions,
 ) -> Result<Option<PlacementCustody>> {
-    let measured = manifest.placement_study.is_some() || manifest.placement_profile.is_some();
+    let measured = manifest.placement_study.is_some()
+        || manifest
+            .placement_profile
+            .as_ref()
+            .is_some_and(|p| p.uses_measured_sites());
     if !measured
         && matches!(
             options.placement_evidence,
@@ -311,6 +314,7 @@ fn verify_physical_writer(
     );
     let first = canonical.check(&selection, candidate)?;
     let second = count.check(&selection, candidate)?;
+    count.check_count_control(&second)?;
     ensure!(
         first == second && first.is_disjoint(&fit),
         "confirmation worlds overlap fit or COUNT worlds are unpaired"

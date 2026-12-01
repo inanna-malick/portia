@@ -101,17 +101,18 @@ impl Fixture {
                 .iter()
                 .map(|id| {
                     json!({"world_id":id,"arms":{
-                "closed":{"target":"ABSTAIN","votes":{"stock":"READ","full":"ABSTAIN"}},
-                "open":{"target":"WRITE","votes":{"stock":"READ","full":"WRITE"}},
-                "background":{"target":null,"votes":{"stock":"READ","full":"READ"}}}})
+                "closed":{"target":"ABSTAIN","legal_modes":["READ","WRITE","ABSTAIN"],"native_grammar_sha256":digest(b"mask"),"votes":{"stock":"READ","full":"ABSTAIN"}},
+                "open":{"target":"WRITE","legal_modes":["READ","WRITE","ABSTAIN"],"native_grammar_sha256":digest(b"mask"),"votes":{"stock":"READ","full":"WRITE"}},
+                "background":{"target":null,"legal_modes":["READ","WRITE","ABSTAIN"],"native_grammar_sha256":digest(b"mask"),"votes":{"stock":"READ","full":"READ"}}}})
                 })
                 .collect();
+            let count_rows:BTreeMap<_,_>=worlds.iter().map(|id|(id,json!({"byte":{"position":3,"length":12,"closed":48,"open":49},"token":{"position":1,"length":8,"closed":12,"open":13}}))).collect();
             cohorts[name] = json!(put(
                 d,
                 &format!("{name}_confirmation.json"),
                 &json!({
                 "worlds_sha256":if name.starts_with("fresh"){digest(name.as_bytes())}else{orig.clone()},
-                "fit_world_ids":ids("fit"),"fit_wire_sha256":fit_wires,"native_archive":archive(if name.starts_with("fresh"){name}else{"original"}),"cases":cases,"operational":{"cases":decisions},
+                "matched_count_wires":count_rows,"fit_world_ids":ids("fit"),"fit_wire_sha256":fit_wires,"native_archive":archive(if name.starts_with("fresh"){name}else{"original"}),"cases":cases,"operational":{"cases":decisions},
                 "physical_identity":{"manifest_sha256":candidate,"checkpoint_revision":rev,"checkpoint_config_sha256":cfg,"transfer_registration_sha256":transfer,"control_manifests":controls}})
             ));
         }
@@ -156,6 +157,15 @@ impl Fixture {
 #[test]
 fn diagnostic_capsule_and_independent_static_approval_are_distinct() {
     let fixture = Fixture::new();
+    let mut vocab = serde_json::Map::from_iter([("[UNK]".into(), json!(0))]);
+    for (&mode, &id) in &fixture.tokens {
+        vocab.insert(format!(" {}", mode.as_str()), json!(id));
+    }
+    put(
+        fixture.dir.path(),
+        "tokenizer.json",
+        &json!({"version":"1.0","model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"},"added_tokens":[]}),
+    );
     let check = |use_| {
         checked_placement_custody(
             &fixture.manifest,
@@ -169,6 +179,23 @@ fn diagnostic_capsule_and_independent_static_approval_are_distinct() {
         )
     };
     assert!(check(PlacementExportUse::RequireEvidence).is_err());
+    let result = fixture.dir.path().join("result.json");
+    let expected_sha256 = digest(&fs::read(&result).unwrap());
+    assert!(matches!(
+        check(PlacementExportUse::Verify {
+            result: result.clone(),
+            expected_sha256
+        }),
+        Ok(Some(PlacementCustody::VerifiedStaticWriter {
+            fresh_worlds: 12,
+            ..
+        }))
+    ));
+    assert!(check(PlacementExportUse::Verify {
+        result,
+        expected_sha256: digest(b"different operator result")
+    })
+    .is_err());
     assert!(matches!(
         check(PlacementExportUse::Diagnostic).unwrap(),
         Some(PlacementCustody::Diagnostic { .. })

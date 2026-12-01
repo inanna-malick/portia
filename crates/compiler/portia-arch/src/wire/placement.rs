@@ -211,6 +211,10 @@ pub struct PlacementMeasurements {
 }
 
 impl PlacementProfileReceipt {
+    pub fn uses_measured_sites(&self) -> bool {
+        self.source.is_some() || self.leaves.iter().any(|leaf| matches!(leaf.requested, StagePlacement::ProfileGuided { .. }))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         validate_topology(self.topology)?;
         if let Some(observation) = &self.source {
