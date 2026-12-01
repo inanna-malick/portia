@@ -54,3 +54,138 @@ fn two_registers_hold_and_recover_via_stock_generate() {
     .unwrap();
     stock_hf("verify_ram", dir.path());
 }
+
+#[test]
+fn stock_generate_matches_reference_integer_emissions() {
+    verify_decimal(
+        DecimalProgram::IntegerAlu { operand_digits: 2 },
+        320,
+        24,
+        &[
+            "12+34=", "99+99=", "90-27=", "15-42=", "3-3=", "0*97=", "12*25=", "99*99=", "84/12=",
+            "72/3=", "98/1=",
+        ],
+        &[
+            "12+34", "33/0=", "7/2=", "999+1=", "turn=", "-1+9=", "4*12+3=", "1.2+3=",
+        ],
+    );
+}
+
+#[test]
+fn emitted_digits_commit_native_long_division_remainders() {
+    verify_decimal(
+        DecimalProgram::DigitSerialDivision { dividend_digits: 7 },
+        512,
+        32,
+        &[
+            "8/2=",
+            "72/3=",
+            "10000/8=",
+            "2287720/2=",
+            "7999992/8=",
+            "0/7=",
+            "9876543/1=",
+        ],
+        &[
+            "12/0=",
+            "91/8=",
+            "12345678/2=",
+            "997/3=",
+            "7+8=",
+            "-72/3=",
+            "1+72/3=",
+        ],
+    );
+}
+
+use portia_tensor_vm::in_weight::decimal::{
+    decimal_symbol, DecimalDeployment, DecimalPorts, DecimalProgram, DecimalReadout,
+};
+use portia_tensor_vm::{
+    build_qwen_single_digit_vocab, compile_tensor_vm_bundle, ReferenceTensorVm, TensorVmConfig,
+};
+
+fn verify_decimal(
+    program: DecimalProgram,
+    width: usize,
+    depth: usize,
+    valid: &[&str],
+    disarmed: &[&str],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = build_qwen_single_digit_vocab();
+    let bundle = compile_tensor_vm_bundle(&entries, TensorVmConfig::default()).unwrap();
+    let encode = |s: &str| bundle.lexer.encode_text_greedy(s).unwrap();
+    let pieces: Vec<_> = entries
+        .iter()
+        .map(|e| std::str::from_utf8(&e.piece_bytes).unwrap())
+        .collect();
+    let symbols: Vec<_> = entries
+        .iter()
+        .map(|e| decimal_symbol(&e.piece_bytes))
+        .collect();
+    let digits: Vec<_> = (0..10).map(|n| encode(&n.to_string())[0]).collect();
+    let stop = entries.iter().find(|e| e.is_stop).unwrap().token_id;
+    let epsilon = match program {
+        DecimalProgram::IntegerAlu { .. } => 0.0005_f32,
+        DecimalProgram::DigitSerialDivision { .. } => 1e-6_f32,
+    };
+    let constant_level = (width as f32 * (1.0 - epsilon)).sqrt();
+    let abi = serde_json::json!({"width":width,"depth":depth,"epsilon":epsilon,"constant":constant_level,"pieces":pieces,"symbols":symbols,
+        "digits":digits,"minus":encode(" -")[0],"space":encode(" ")[0],"stop":stop});
+    std::fs::write(
+        dir.path().join("ports.json"),
+        serde_json::to_vec(&abi).unwrap(),
+    )
+    .unwrap();
+    stock_hf("prepare_decimal", dir.path());
+    let ports = DecimalPorts {
+        constant: 18,
+        lexical_start: 0,
+        workspace_start: 23,
+        unit: 1e-6,
+        constant_level,
+        readout: DecimalReadout {
+            digit: 19,
+            emitting_digit: 20,
+            minus: 21,
+            space: 22,
+        },
+    };
+    let tables = dir.path().join("vm_tables");
+    bundle.save_to_dir(&tables).unwrap();
+    let reloaded = portia_tensor_vm::TensorVmBundle::load_from_dir(&tables).unwrap();
+    let deployment = reloaded
+        .export_qwen35_decimal(
+            &dir.path().join("base"),
+            &dir.path().join("alu"),
+            ports,
+            program,
+        )
+        .unwrap();
+    let mut cases = Vec::new();
+    for &expr in valid {
+        let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
+        let (_, emits) = vm.run_lane0_autoregressive_chunks(&[expr]).unwrap();
+        assert_eq!(emits.len(), 1, "{expr}");
+        cases.push(serde_json::json!({"text":expr,"prompt":encode(expr),"answer":emits[0]}));
+    }
+    let disarmed: Vec<_> = disarmed.iter().map(|s| encode(s)).collect();
+    let mut report = serde_json::json!({"valid":cases,"disarmed":disarmed});
+    let wrong_prefixes: &[&str] = match program {
+        DecimalProgram::IntegerAlu { .. } => &["12+34=A", "12+34= 1", "15-42= 2"],
+        DecimalProgram::DigitSerialDivision { .. } => &["72/3=A", "72/3= 1"],
+    };
+    report["wrong_prefixes"] =
+        serde_json::json!(wrong_prefixes.iter().map(|s| encode(s)).collect::<Vec<_>>());
+    if let DecimalDeployment::DigitSerialDivision(registers) = deployment {
+        report["carry"] = serde_json::json!({"prefix":encode("72/3= 2"),"wrong":encode("72/3= 1"),
+            "layer":registers.layers[0],"remainder":1});
+    }
+    std::fs::write(
+        dir.path().join("cases.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    stock_hf("verify_decimal", dir.path());
+}

@@ -129,7 +129,7 @@ fn entries_from_effective(
     let base_size = match vocab {
         Value::Object(map) => map.len(),
         Value::Array(rows) => rows.len(),
-        _ => return Err(invalid()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return Err(invalid()),
     };
     let mut slots = vec![None; base_size];
     let mut set = |id: u32, piece: &str, added: bool, special: bool| -> Result<(), TensorVmError> {
@@ -167,7 +167,7 @@ fn entries_from_effective(
                 )?;
             }
         }
-        _ => return Err(invalid()),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return Err(invalid()),
     }
     for token in added {
         set(
