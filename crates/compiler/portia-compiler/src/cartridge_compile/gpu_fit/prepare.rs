@@ -294,7 +294,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             continue;
         }
         if let Some(result) = super::operations::semantic::clipboard_outcome(
-            wire, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
+            wire, &key, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
         )? {
             super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
             if !matches!(result, FitDisposition::Fitted { .. }) {
@@ -775,7 +775,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         stages,
     };
     operation_rows.extend(measured_kernels.iter().filter_map(|op| source.evidence.stages.get(&op.key).map(|rows|(op.key.clone(),rows.clone()))));
+    ensure!(source.evidence.native_source.is_none() || (plan.bank_routing.is_some() && source.evidence.installed_substrate_sha256.is_some() && source.evidence.recurrent_shutter_request.is_some()),
+        "native source requires a new independently captured routed overlay with a registered shutter replay");
     Ok(PreparedFit {
+        native_source:source.evidence.native_source.clone(),native_origin:None,
         request,
         required_packs: program.required_packs.clone(),
         packs,
