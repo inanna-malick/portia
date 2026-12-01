@@ -528,11 +528,11 @@ pub(super) fn overlay(
     };
     use portia_compiler::lowering::online::{StageMount, StagePlacement, SubstrateMount};
     let authority = SubstrateMount::read(&installed)?;
-    let issue = |evidence: &FitEvidence| {
+    let issue = |authority: &SubstrateMount, evidence: &FitEvidence| {
         portia_compiler::lowering::online::StageForwardRequest::new(
             "phase fixture",
             &checkpoint,
-            &authority,
+            authority,
             &rig.allocation,
             &rig.stage,
             &rig.stage,
@@ -541,30 +541,66 @@ pub(super) fn overlay(
             evidence,
             StagePlacement::from(plan.bank_routing.as_ref()),
         )
+        .map(|request| request.histories.len())
     };
     ensure!(
-        issue(&online)?.histories.len() == rig.events.len(),
+        issue(&authority, &online)? == rig.events.len(),
         "issued phase check omits physical cursors"
     );
-    let host_slot = &mut online
+    // Reopen a checkpoint whose config also arms ThinkingStance on this slot.
+    // Keep the measured weights and token histories for both rejection cases.
+    let extra_dir = root.join("two-armed-phases");
+    fs::create_dir(&extra_dir)?;
+    for name in stock
+        .files
+        .keys()
+        .filter(|name| name.as_str() != "config.json")
+    {
+        let dest = extra_dir.join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::hard_link(installed.join(name), dest)?;
+    }
+    let mut extra_host = host.clone();
+    extra_host.slots[0]
+        .phase_roles
+        .insert(CartridgeBank::ThinkingStance, ShutterRole::ReadOnly);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(installed.join("config.json"))?)?;
+    config["portia_recurrent_host"] = json!(extra_host);
+    write(&extra_dir.join("config.json"), &config)?;
+    let extra = SubstrateMount::read(&extra_dir)?;
+    online
         .phase_carriers
         .get_mut("read-carrier")
         .unwrap()
         .rail
-        .baseline
-        .recurrent_host
-        .as_mut()
-        .unwrap()
-        .slots[0];
-    host_slot
-        .phase_roles
-        .insert(CartridgeBank::ThinkingStance, ShutterRole::ReadOnly);
+        .baseline = extra.installed().clone();
     ensure!(
-        issue(&online)
+        issue(&extra, &online)
             .unwrap_err()
             .to_string()
             .contains("armed phase of its installed register"),
         "online request accepted a negative measured under another armed phase"
+    );
+    let submitted = &mut online
+        .phase_carriers
+        .get_mut("read-carrier")
+        .unwrap()
+        .rail
+        .baseline;
+    submitted.recurrent_host.as_mut().unwrap().slots[0]
+        .phase_roles
+        .remove(&CartridgeBank::ThinkingStance);
+    ensure!(
+        submitted.sha256 == extra.sha256(),
+        "fixture lost its original checkpoint digest"
+    );
+    ensure!(
+        issue(&extra, &online)
+            .unwrap_err()
+            .to_string()
+            .contains("baseline differs from the physically loaded checkpoint"),
+        "online request accepted a substituted role map with the stock digest"
     );
     let input = root.join("routed.json");
     write(

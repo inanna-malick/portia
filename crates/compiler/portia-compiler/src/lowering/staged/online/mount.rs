@@ -103,15 +103,8 @@ impl<P: Borrow<BankRoutingPlan>> StagePlacement<P> {
                         "physical stage mounts a bank outside the registered routing",
                     ));
                 }
-                if histories.iter().flat_map(|h| &h.spans).any(|s| {
-                    !routing.steered_banks.contains(&s.requested_bank)
-                        && !routing
-                            .declared_base_passthrough_banks
-                            .contains(&s.requested_bank)
-                }) {
-                    return Err(bad(
-                        "requested source bank is outside the registered protocol",
-                    ));
+                for history in histories {
+                    history.verify_requested_banks(routing)?;
                 }
                 Ok(())
             }

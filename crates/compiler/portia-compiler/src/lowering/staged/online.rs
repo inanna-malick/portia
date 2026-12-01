@@ -78,7 +78,8 @@ impl super::replay::ReceiverCursor {
     fn installed_carrier_slot<'a>(
         self,
         alloc: &RegisterAllocationPlan,
-        evidence: &'a FitEvidence,
+        evidence: &FitEvidence,
+        installed: &'a portia_arch::wire::deployment::InstalledSubstrate,
     ) -> Result<Option<&'a portia_arch::wire::deployment::recurrent::RecurrentHostSlot>, V2CompilerError> {
         let Self::DisarmedCarrier { group, slot } = self else {
             return Ok(None);
@@ -94,7 +95,10 @@ impl super::replay::ReceiverCursor {
         if !measured.rail.guard.admits(Some(slot)) {
             return Err(bad("carrier guard excludes a different native register"));
         }
-        let host = measured.rail.baseline.recurrent_host.as_ref()
+        if &measured.rail.baseline != installed {
+            return Err(bad("carrier baseline differs from the physically loaded checkpoint"));
+        }
+        let host = installed.recurrent_host.as_ref()
             .ok_or_else(|| bad("carrier control lacks its installed recurrent host"))?;
         alloc.phase_carrier_host_slot(group, host).map(Some)
     }
@@ -152,7 +156,7 @@ impl<'a> StageForwardRequest<'a> {
             }
             let mut ids = Vec::new();
             let cursor = cursors[&key];
-            let carrier_slot = cursor.installed_carrier_slot(alloc, evidence)?;
+            let carrier_slot = cursor.installed_carrier_slot(alloc, evidence, installed_substrate_sha256.installed())?;
             for row in rows {
                 let origin = source
                     .tapes
