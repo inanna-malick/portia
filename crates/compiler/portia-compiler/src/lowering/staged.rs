@@ -16,10 +16,10 @@ use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJ
 use crate::wire::layer::LayerMap;
 use portia_core::{LayerIndex, MountPolicy, WireBankKey};
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 pub(crate) type PrebuiltBusMap = BTreeMap<
-    NonZeroU64,
+    EpistemicBusId,
     (
         EpistemicBus,
         PrebuiltBusCodebook,
@@ -32,7 +32,7 @@ pub(crate) fn prebuild_bus_codebooks(
     plan: &RegisterAllocationPlan,
     geom: &ModelGeometryTables,
 ) -> Result<PrebuiltBusMap, V2CompilerError> {
-    let mut buses: BTreeMap<NonZeroU64, (EpistemicBus, BTreeSet<EpistemicAxis>, usize)> =
+    let mut buses: BTreeMap<EpistemicBusId, (EpistemicBus, BTreeSet<EpistemicAxis>, usize)> =
         BTreeMap::new();
     for w in &plan.allocated_wires {
         match w.wire.organ() {
@@ -211,12 +211,13 @@ where
         Some(&kv_groups),
     )?;
     let bus_meta = prebuild_bus_codebooks(&reg_plan, geom)?;
-    let codebooks_only: BTreeMap<NonZeroU64, PrebuiltBusCodebook> = bus_meta
+    let codebooks_only: BTreeMap<EpistemicBusId, PrebuiltBusCodebook> = bus_meta
         .iter()
         .map(|(&id, (_, pre, _, _))| (id, pre.clone()))
         .collect();
 
     let mut registry = CaptureRegistry::new();
+    let symbols = crate::ir::IrDocument::from_allocation(&reg_plan);
     let mut cached_arts: BTreeMap<usize, CompiledGroupArtifact> = BTreeMap::new();
     let mut partial_manifest: Option<WireCartridgeManifestJson> = None;
 
@@ -249,6 +250,7 @@ where
                 cached_arts.insert(g.group_id, art);
             }
             let mut partial = build_partial_stage_manifest(&cached_arts, geom);
+            partial.pin_intents = partial.pin_intents.into_iter().map(|pin| symbols.published_clipboard(pin)).collect::<Result<_,_>>()?;
             partial.placement_profile = receipt.clone();
             partial_manifest = Some(partial);
         }

@@ -19,7 +19,7 @@ use crate::solvers::mlp::control::{synthesize_reflex_gate_clamp_generator, Refle
 use crate::wire::WireSlotEntryJson;
 use portia_core::{GrammarCartridgeSpec, LayerIndex, Mode, MountPolicy};
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 #[derive(Clone)]
 pub(crate) struct PrebuiltBusCodebook {
@@ -61,7 +61,7 @@ pub(crate) struct CompiledGroupArtifact {
     pub resolved_unit_omega: Vec<f64>,
     pub deltanet_audits: Vec<DeltaNetControlAudit>,
     pub reflex_audits: Vec<ReflexClampAudit>,
-    pub bus_post_bf16_wv_leaks: Vec<(NonZeroU64, f64)>,
+    pub bus_post_bf16_wv_leaks: Vec<(EpistemicBusId, f64)>,
 }
 
 pub(crate) fn extract_mode_grammar_entry(span: &HostSpan) -> Option<(Mode, GrammarCartridgeSpec)> {
@@ -76,7 +76,7 @@ pub(crate) fn extract_leaf_generator(
     cap: &RuleCaptureData,
     registry: &CaptureRegistry,
     geom: &ModelGeometryTables,
-    bus_codebooks: &BTreeMap<NonZeroU64, PrebuiltBusCodebook>,
+    bus_codebooks: &BTreeMap<EpistemicBusId, PrebuiltBusCodebook>,
 ) -> Result<ExtractedLeafGenerator, V2CompilerError> {
     let name = &alloc.label;
     let host_layer = LayerIndex::new(alloc.host_mlp_layer);

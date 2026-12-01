@@ -490,6 +490,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
                 }
             }
         }
+        super::PinIntentSpec::slots_by_id(&self.pin_intents)?;
         for spec in &self.pin_intents {
             let width = *inferred_d
                 .get_or_insert_with(|| spec.slots.first().map_or(0, |slot| slot.readout.len()));

@@ -1,6 +1,7 @@
 //! Token-bound residual controls and late readout vectors for the Qwen3.5 obligation clipboard.
 
 use crate::error::V2CompilerError;
+use crate::ir_id::ClipboardSlotId;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,8 @@ pub struct PinIntentPort {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinIntentSlot {
+    /// Semantic obligation identity, independent of its eventual head and address.
+    pub id: ClipboardSlotId,
     pub latch: PinIntentPort,
     pub discharge: PinIntentPort,
     pub read: PinIntentPort,
@@ -32,6 +35,25 @@ pub struct PinIntentSpec {
 }
 
 impl PinIntentSpec {
+    /// Collect all slot definitions from a composed program in semantic ID order.
+    /// A shared ID denotes one obligation and may have only one definition.
+    pub fn slots_by_id(
+        specs: &[Self],
+    ) -> Result<BTreeMap<ClipboardSlotId, (&Self, &PinIntentSlot)>, V2CompilerError> {
+        let mut by_id = BTreeMap::new();
+        for spec in specs {
+            for slot in &spec.slots {
+                if by_id.insert(slot.id, (spec, slot)).is_some() {
+                    return Err(V2CompilerError::WireIntegrity(format!(
+                        "duplicate PinIntent clipboard slot {:?}",
+                        slot.id
+                    )));
+                }
+            }
+        }
+        Ok(by_id)
+    }
+
     pub fn ports(&self) -> impl Iterator<Item = &PinIntentPort> {
         std::iter::once(&self.span_close).chain(
             self.slots
@@ -47,6 +69,7 @@ impl PinIntentSpec {
         if !(2..=4).contains(&self.slots.len()) {
             return Err(invalid("expected 2 to 4 obligation slots"));
         }
+        Self::slots_by_id(std::slice::from_ref(self))?;
         let mut writes = BTreeSet::from([self.span_close.wire]);
         let mut reads = BTreeMap::new();
         for p in self.ports() {
@@ -116,6 +139,10 @@ mod tests {
         for count in 0..=5 {
             let slots = (0..count)
                 .map(|i| PinIntentSlot {
+                    id: ClipboardSlotId::recipe(
+                        crate::ir_id::IrScope::recipe("portia.test.clipboard"),
+                        std::num::NonZeroU64::new(i as u64 + 1).unwrap(),
+                    ),
                     latch: port(i * 2),
                     discharge: port(i * 2 + 1),
                     read: port(11),
@@ -129,6 +156,22 @@ mod tests {
             };
             assert_eq!(p.validate(12).is_ok(), (2..=4).contains(&count));
             if count == 2 {
+                let mut reordered = p.clone();
+                reordered.slots.reverse();
+                let slots = PinIntentSpec::slots_by_id(std::slice::from_ref(&reordered)).unwrap();
+                assert_eq!(
+                    slots
+                        .values()
+                        .map(|(_, s)| s.latch.wire)
+                        .collect::<Vec<_>>(),
+                    [0, 2]
+                );
+                // A repeated semantic ID on another layer is still a second definition.
+                reordered.layer = LayerIndex::new(1);
+                assert!(PinIntentSpec::slots_by_id(&[p.clone(), reordered]).is_err());
+                let mut duplicate = p.clone();
+                duplicate.slots[1].id = duplicate.slots[0].id;
+                assert!(duplicate.validate(12).is_err());
                 assert!(p.validate(11).is_err());
                 p.slots[1].read = p.slots[0].discharge.clone();
                 assert!(p.validate(12).is_err());

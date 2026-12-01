@@ -40,7 +40,7 @@ pub use ir::{
     DownstreamMlpTarget, EpistemicBridgeAudit, EpistemicBus, EpistemicBusPlan, GqaWindow,
     HeadPartition, HostSpan, KeySpanLocus, Locus, LoweredCircuitPlan, ModeGrammarBinding,
     NonEmptyHeads, Organ, PlanTopologyWitness, PointerActuation, SidecarBindingReceipt, Sign,
-    StaticPlacementMode, TriggerHandle, WireLeaf, WireSymbolTable, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
+    StaticPlacementMode, TriggerHandle, WireLeaf, IrBindings, IrDocument, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
 pub use lowering::{
     compile_circuit, compile_circuit_staged, compile_circuit_staged_with_profile, compile_scoped_circuit, AxisCapture, CaptureRegistry,

@@ -1,5 +1,6 @@
 //! Exact interval dynamic programming for the series-parallel Circuit algebra.
-use super::super::{Circuit, Organ, WireLeaf};
+use super::super::{Circuit, EpistemicBus, Organ, WireLeaf};
+use crate::ir::bus::check::verify_same_bus_geometry;
 use crate::error::V2CompilerError;
 use crate::wire::placement::{
     validate_topology, PlacedLeaf, PlacementMeasurements, PlacementProfileReceipt, StagePlacement,
@@ -7,6 +8,7 @@ use crate::wire::placement::{
 };
 use portia_core::{LoopSiteCoord, MountPolicy, RecurrentLoopTopology, VisitStepIndex};
 use std::collections::{BTreeMap, BTreeSet};
+use portia_arch::ir_id::EpistemicBusId;
 use std::num::NonZeroU64;
 
 pub(crate) fn error(reason: impl Into<String>) -> V2CompilerError {
@@ -56,14 +58,19 @@ pub(crate) fn candidates(
     }
 }
 
-fn walk(
-    c: &Circuit,
+fn walk<'a>(
+    c: &'a Circuit,
     scope: &str,
     out: &mut Vec<CandidateCapture>,
+    buses: &mut BTreeMap<EpistemicBusId, &'a EpistemicBus>,
     topology: Option<RecurrentLoopTopology>,
 ) -> Result<(), V2CompilerError> {
     match c {
         Circuit::Wire(w) => {
+            if let Organ::EpistemicStamp { bus, .. } | Organ::EpistemicRead { bus, .. } = w.organ() {
+                let definition = buses.entry(bus.id()).or_insert(bus);
+                verify_same_bus_geometry(definition, bus)?;
+            }
             let local = w
                 .leaf_name
                 .clone()
@@ -79,12 +86,12 @@ fn walk(
             });
         }
         Circuit::Parallel(a, b) | Circuit::Seq(a, b) | Circuit::Inhibit { high: a, low: b } => {
-            walk(a, scope, out, topology)?;
-            walk(b, scope, out, topology)?;
+            walk(a, scope, out, buses, topology)?;
+            walk(b, scope, out, buses, topology)?;
         }
-        Circuit::Mounted { inner, .. } => walk(inner, scope, out, topology)?,
+        Circuit::Mounted { inner, .. } => walk(inner, scope, out, buses, topology)?,
         Circuit::Scoped { segment, inner } => {
-            walk(inner, &format!("{scope}{segment}/"), out, topology)?
+            walk(inner, &format!("{scope}{segment}/"), out, buses, topology)?
         }
     }
     Ok(())
@@ -98,7 +105,7 @@ pub(crate) fn capture(
         validate_topology(t).map_err(error)?;
     }
     let mut leaves = Vec::new();
-    walk(c, "", &mut leaves, topology)?;
+    walk(c, "", &mut leaves, &mut BTreeMap::new(), topology)?;
     let mut checkpoint = topology;
     for leaf in &leaves {
         if let StagePlacement::ProfileGuided { constraint, .. } = leaf.requested {
@@ -135,7 +142,7 @@ struct State {
     first: usize,
     last: usize,
     mounts: BTreeSet<(usize, MountPolicy)>,
-    buses: BTreeMap<NonZeroU64, usize>,
+    buses: BTreeMap<EpistemicBusId, usize>,
     sequence_starts: BTreeMap<NonZeroU64, usize>,
 }
 #[derive(Clone)]

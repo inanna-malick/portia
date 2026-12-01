@@ -12,12 +12,12 @@ use crate::solvers::deltanet::scrub::audit_decay_scrub_post_bf16;
 use crate::solvers::mlp::control::{audit_reflex_gate_clamp_post_bf16, ReflexClampAudit};
 use crate::wire::CompiledSlotBf16;
 use portia_core::LayerIndex;
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 pub(crate) enum PendingOrganAudit {
     None,
     Epistemic {
-        bus_id: NonZeroU64,
+        bus_id: EpistemicBusId,
         gqa_layer: usize,
     },
     DecayScrub {
@@ -52,7 +52,7 @@ pub(crate) fn run_post_bf16_pending_audit(
     geom: &ModelGeometryTables,
     deltanet_audits: &mut Vec<DeltaNetControlAudit>,
     reflex_audits: &mut Vec<ReflexClampAudit>,
-    bus_leaks: &mut Vec<(NonZeroU64, f64)>,
+    bus_leaks: &mut Vec<(EpistemicBusId, f64)>,
 ) -> Result<(), V2CompilerError> {
     match audit {
         PendingOrganAudit::None => {}

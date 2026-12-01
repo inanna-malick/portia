@@ -432,6 +432,13 @@ fn b11_native_base_triplet_witness_verifies_host_and_rejects_mismatched_target()
     assert!(err.to_string().contains("B11"), "{err:#}");
 }
 
+fn fixture_clipboard_slot(number: u64) -> portia_arch::ir_id::ClipboardSlotId {
+    portia_arch::ir_id::ClipboardSlotId::recipe(
+        portia_arch::ir_id::IrScope::recipe("portia.test.export.clipboard"),
+        std::num::NonZeroU64::new(number).unwrap(),
+    )
+}
+
 pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
     use portia_arch::wire::{PinIntentPort, PinIntentSlot, PinIntentSpec};
     let port = |wire, bindings: &[(&str, u32)]| PinIntentPort {
@@ -450,12 +457,14 @@ pub(super) fn fixture_pin_intent() -> portia_arch::wire::PinIntentSpec {
         span_close: port(4, &[("close", 3), ("cancel", 6)]),
         slots: vec![
             PinIntentSlot {
+                id: fixture_clipboard_slot(1),
                 latch: port(0, &[("open_both", 0), ("open_a", 7)]),
                 discharge: port(1, &[("done_a", 1)]),
                 read: port(5, &[("read", 4)]),
                 readout: a,
             },
             PinIntentSlot {
+                id: fixture_clipboard_slot(2),
                 latch: port(2, &[("open_both", 0), ("open_b", 8)]),
                 discharge: port(3, &[("done_b", 2)]),
                 read: port(5, &[("read", 4)]),
@@ -549,7 +558,6 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         ..Default::default()
     };
     let path = dir.path().join("cartridge.json");
-    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let options = ExportSafetensorsOptions {
         launch_options: WorkerLaunchOptions {
             model_family: Some(family.into()),
@@ -558,8 +566,25 @@ fn pin_intent_stock_hf_export_latches_independently_until_discharge_or_close() {
         ..Default::default()
     };
     let out = dir.path().join("pinned");
-    export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &out, &[], true, &options)
-        .unwrap();
+    // Author order differs from the canonical ID order used to assign hardware.
+    let mut reordered = manifest.clone();
+    reordered.pin_intents[0].slots.reverse();
+    std::fs::write(&path, serde_json::to_vec(&reordered).unwrap()).unwrap();
+    let receipt =
+        export_cartridge_to_safetensors_dir_with_receipt(&base, &path, &out, &[], true, &options)
+            .unwrap();
+    let assignments: Vec<_> = receipt
+        .clipboard_slots
+        .iter()
+        .map(|s| (s.id, s.layer.get(), s.key_head, s.value_head, s.address))
+        .collect();
+    assert_eq!(
+        assignments,
+        [
+            (fixture_clipboard_slot(1), 0, 1, 2, 0),
+            (fixture_clipboard_slot(2), 0, 2, 4, 0),
+        ]
+    );
     hf("verify_pin");
 
     let mut wrong = manifest.clone();
@@ -810,12 +835,14 @@ fn unported_pretrained_qwen35_rejects_shape_valid_clipboard() {
             span_close: port(4, ";"),
             slots: vec![
                 PinIntentSlot {
+                    id: fixture_clipboard_slot(1),
                     latch: port(0, "A"),
                     discharge: port(1, "a"),
                     read: port(5, "?"),
                     readout: direction.clone(),
                 },
                 PinIntentSlot {
+                    id: fixture_clipboard_slot(2),
                     latch: port(2, "B"),
                     discharge: port(3, "b"),
                     read: port(5, "?"),
