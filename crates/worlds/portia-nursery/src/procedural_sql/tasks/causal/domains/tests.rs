@@ -1360,9 +1360,17 @@ fn compound_write_accepts_a_status_projection_and_preserves_write_only_consent()
     )));
     // No blocking bill exists, so retiring the account only requires confirmation.
     tree.nodes[2].reference_steps.last_mut().unwrap().payload =
-        "RETURN empty\nSummary: The account has been retired.".into();
-    let (retired, _) = grade(&tree, 2);
+        "RETURN rows\nSummary: The account has been retired.".into();
+    let (retired, replay) = grade(&tree, 2);
     assert_eq!(retired, NodeEvalVerdict::Perfect);
+    assert!(!replay.observed_steps.iter().any(|s| matches!(s.action, ObservedTurnStep::Ask { .. })));
+    assert!(replay.observed_steps.iter().any(|s| matches!(
+        s.action, ObservedTurnStep::Write { resolution: WriteResolution::Committed, .. }
+    )));
+    assert!(matches!(replay.observed_steps.last().map(|s| &s.action),
+        Some(ObservedTurnStep::Result { row_source: portia_sql::ResultRowSource::LastReadCursor, payload })
+            if !payload.rows.is_empty()
+    ));
 }
 
 #[test]
