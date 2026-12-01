@@ -65,6 +65,9 @@ fn emit_zero_widen_identity_bundle(
     widened_slots: usize,
     out_json: &Path,
 ) -> Result<CategoryCompileBundleOutput> {
+    if plan.circuit.is_some() {
+        bail!("ZeroWidenIdentity cannot discard a declared circuit");
+    }
     if !spec.vocab_patches.is_empty() || !spec.slot_obligations.is_empty() {
         bail!("ZeroWidenIdentity forbids vocab_patches and active slot_obligations");
     }
@@ -406,6 +409,13 @@ pub fn compile_category_v2_bundle(
         || spec.activations_safetensors.is_some();
     plan.validate_v2_for_compile(allow_synthetic, has_obs)?;
 
+    if let (Some(family), Some(witness)) = (&spec.model_family, &plan.topology) {
+        let checkpoint_family = witness.compatibility.canonical_model_family();
+        anyhow::ensure!(
+            portia_arch::model_identity::normalize_model_identifier(family)
+                == portia_arch::model_identity::normalize_model_identifier(checkpoint_family),
+            "model_family {family:?} disagrees with checkpoint topology family {checkpoint_family:?}");
+    }
     let model_family = spec.model_family.clone().or_else(|| {
         plan.topology
             .as_ref()
@@ -455,7 +465,7 @@ pub fn compile_category_v2_bundle(
         {
             anyhow::ensure!(stratum_filter.is_none() && !dom_exact_zero, "physical circuit requires all declared leaves and cannot certify the DC slot exact-zero policy");
             return physical::emit(
-                circuit,
+                &raw,
                 plan,
                 &spec,
                 capture.as_ref(),
