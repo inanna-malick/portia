@@ -109,6 +109,7 @@ pub(in crate::recipes) fn sql_fit_program(
         }
     }
     Ok(FitProgram {
+        required_stages: kernels.iter().map(|stage|stage.key.clone()).collect(),
         required_packs: ["original", "logbook", "journal", "docket"]
             .map(str::to_owned)
             .into(),

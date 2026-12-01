@@ -1,5 +1,6 @@
 //! Fit and verify each physical DeltaNet clipboard slot on its declared recurrent-input hook.
 mod cursors;
+pub(in crate::cartridge_compile::gpu_fit) mod precursor;
 mod rail;
 use super::super::{operands::Array, *};
 use crate::ir::{
@@ -127,7 +128,7 @@ impl Publication<'_> {
                 &prepared.circuit,
                 &prepared.allocation,
                 wire.coalesce_group_id,
-                &prepared.source_directory,
+                &prepared.stage_directory,
                 &request.plan_sha256,
                 request.checkpoint.compatibility.checkpoint_config_sha256(),
             )?;

@@ -168,7 +168,7 @@ impl Stencil<'_, '_> {
     }
 }
 
-pub(super) fn verify(
+pub(in crate::cartridge_compile::gpu_fit) fn verify(
     op: &PlannedKernel,
     stage: &FitStage,
     inputs: &BTreeMap<String, Array>,

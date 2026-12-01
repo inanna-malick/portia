@@ -92,8 +92,8 @@ pub fn realize_bound_native_groups<D:Clone>(input:&Path,source:&str,plan:&Lowere
     plan.capture_stages = prepared.circuit.capture_plan()?.stages;
     plan.circuit = Some(prepared.circuit.clone());
     ensure!(!group_ids.is_empty(), "empty native category group selection");
-    ensure!(spec.options.emit_sham_c1_out.is_none() && spec.options.emit_slot_ablations_dir.is_none()
-        && spec.options.emit_label_permuted_out.is_none() && spec.options.vocab_patches.is_empty(),
+    ensure!(options.emit_sham_c1_out.is_none() && options.emit_slot_ablations_dir.is_none()
+        && options.emit_label_permuted_out.is_none() && options.vocab_patches.is_empty(),
         "mixed groups require organ-specific controls and cannot absorb auxiliary vocabulary edits");
     let physical_rules = prepared.circuit.capture_plan()?.candidates;
     let mut stance = BTreeSet::new();

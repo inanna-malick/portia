@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
-    prepare_fit_with_native, publish_fit, write_json, FitSource, PreparedFit,
+    prepare_fit_at, publish_fit, write_json, FitSource, PreparedFit,
 };
 use portia_compiler::wire::fitting::CompilationMode;
 use std::collections::{BTreeMap,BTreeSet};
@@ -48,19 +48,19 @@ pub struct FitArgs {
     pub fit_device: Option<String>,
 }
 
-fn prepare(
+fn prepare_for_stage(
     path: &Path,
     mode: CompilationMode,
     dir: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
-    replay:Option<&StageEvidenceArchive>, groups:Option<&BTreeSet<usize>>,
+    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, _installed:Option<&Path>,
 ) -> Result<PreparedFit> {
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
     {
         let (plan, mut evidence) = raw.author(path)?;
-        if let Some(archive)=replay {evidence.stage_replay=Some(archive.clone());}
-        return prepare_fit_with_native(
+        if let Some((archive,_))=replay {evidence.stage_replay=Some(archive.clone());}
+        return prepare_fit_at(
             &FitSource {
                 input: path,
                 plan: &plan,
@@ -73,7 +73,7 @@ fn prepare(
                 scoped_hosts: Default::default(),
             },
             mode,
-            dir, &BTreeSet::new(), groups,
+            dir, &BTreeSet::new(), groups,replay.map(|(_,p)|p),
         );
     }
     if let Some(spec) = category {
@@ -81,11 +81,11 @@ fn prepare(
         let options = &spec.options;
         spec.validate_scoped_siblings(path)?;
         let mut evidence=options.fit_evidence.clone();
-        if let Some(archive)=replay {evidence.stage_replay=Some(archive.clone());}
+        if let Some((archive,_))=replay {evidence.stage_replay=Some(archive.clone());}
         let native_leaves=options.slot_obligations.iter()
             .filter(|ob|ob.physical_capture.is_some() || ob.contrastive_stance.is_some())
             .map(|ob|ob.obligation_id.clone()).collect();
-        return prepare_fit_with_native(
+        return prepare_fit_at(
             &FitSource {
                 plan,
                 input: path,
@@ -107,17 +107,18 @@ fn prepare(
                 obligations: &[],
             },
             mode,
-            dir,&native_leaves,groups,
+            dir,&native_leaves,groups,replay.map(|(_,p)|p),
         );
     }
     let mut spec = portia_sql::recipes::read_sql_capture(path)?;
-    if let Some(archive)=replay {spec.fit_evidence.stage_replay=Some(archive.clone());}
+    if let Some((archive,_))=replay {spec.fit_evidence.stage_replay=Some(archive.clone());}
     let raw = spec
         .lowered_circuit_plan
         .as_ref()
         .context("missing authored SQL plan")?;
     let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
-    prepare_fit_with_native(
+    let native_leaves=spec.slot_obligations.iter().filter(|ob|ob.physical_capture.is_some()).map(|ob|ob.obligation_id.clone()).collect();
+    prepare_fit_at(
         &FitSource {
             plan: plan.lowered(),
             input: path,
@@ -137,14 +138,17 @@ fn prepare(
             obligations: spec.obligations.as_deref().unwrap_or(&[]),
         },
         mode,
-        dir,&BTreeSet::new(),groups,
+        dir,&native_leaves,groups,replay.map(|(_,p)|p),
     )
 }
 
 fn realize_native(input:&Path,prepared:&PreparedFit,installed:Option<&Path>)->Result<Option<NativeRealization>> {
     if prepared.native_groups.is_empty() {return Ok(None);}
     let installed=installed.context("native physical groups require the installed checkpoint")?;
-    Ok(Some(portia_compiler::cartridge_compile::category_v2::realize_native_groups(input,prepared,&prepared.native_groups,installed)?))
+    let candidate=if portia_compiler::cartridge_compile::is_category_v2_compile_input(input)? {
+        portia_compiler::cartridge_compile::category_v2::realize_native_groups(input,prepared,&prepared.native_groups,installed)?
+    } else {portia_sql::recipes::realize_sql_native_groups(input,prepared,&prepared.native_groups,installed)?};
+    Ok(Some(candidate))
 }
 
 pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, read_only: bool) -> Result<()> {
@@ -213,7 +217,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         None
     };
     if args.emit_fit_request {
-        let prepared = prepare(input, mode.into(), dir, category.as_ref(),None,None)?;
+        let prepared = prepare_for_stage(input, mode.into(), dir, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
         prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
         ensure!(!prepared.request.stages.is_empty(), "native-only compilation does not issue a numerical request");
         return write_json(out, &prepared.request);
@@ -223,13 +227,13 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
         (Some(r), Some(s)) => (
             r.clone(),
             s.clone(),
-            prepare(
+            prepare_for_stage(
                 input,
                 mode.into(),
                 r.parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
-                category.as_ref(), None,None,
+                category.as_ref(), None,None,args.installed_checkpoint.as_deref(),
             )?,
         ),
         _ => {
@@ -247,7 +251,7 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .keep();
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
-            let prepared = prepare(input, mode.into(), &saved, category.as_ref(),None,None)?;
+            let prepared = prepare_for_stage(input, mode.into(), &saved, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
             prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             if prepared.request.stages.is_empty() {
                 let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
@@ -256,13 +260,24 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 return Ok(());
             }
             write_json(&req, &prepared.request)?;
+            run_numerical(&req,&rsp,args)?;
+            (req, rsp, prepared)
+        }
+    };
+    let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
+    let manifest=publish_fit(prepared,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
+    println!("{}", serde_json::to_string(&manifest.compilation)?);
+    Ok(())
+}
+
+fn run_numerical(req:&Path,rsp:&Path,args:&FitArgs)->Result<()> {
             let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
             let mut worker = Command::new(python);
             worker
                 .args(["-m", "mech_interp.circuit_gpu_fitter", "--request"])
-                .arg(&req)
+                .arg(req)
                 .arg("--response")
-                .arg(&rsp);
+                .arg(rsp);
             if let Some(p) = &args.installed_checkpoint {
                 worker.arg("--checkpoint").arg(p);
             }
@@ -283,11 +298,5 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 "numerical fit failed; archived request at {}",
                 req.display()
             );
-            (req, rsp, prepared)
-        }
-    };
-    let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;
-    let manifest=publish_fit(prepared,Some((&request,&response)),args.installed_checkpoint.as_deref(),native.as_ref(),out)?;
-    println!("{}", serde_json::to_string(&manifest.compilation)?);
     Ok(())
 }

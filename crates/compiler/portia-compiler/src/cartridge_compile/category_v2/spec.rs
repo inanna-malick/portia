@@ -927,9 +927,9 @@ pub(super) fn resolve_rmsnorm_convention<D>(
         }))
 }
 
-pub(super) fn hydrate_top_level_geometry(
+pub(super) fn hydrate_top_level_geometry<D>(
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     model_family: Option<&str>,
     allow_synthetic: bool,
     obligations: &[CategorySlotObligationSpec],

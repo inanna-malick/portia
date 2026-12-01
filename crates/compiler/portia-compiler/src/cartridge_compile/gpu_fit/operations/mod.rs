@@ -1,5 +1,7 @@
 //! Numerical operations with outputs consumed by several *existing* circuit receivers.
 pub(super) mod semantic;
+pub(super) mod relational;
+pub(super) mod transport;
 use super::*;
 use crate::ir::{regalloc::RegisterAllocationPlan, Organ};
 use crate::wire::fitting::{CompilationMode, FitDisposition, FitOmission, WorldFolds};
