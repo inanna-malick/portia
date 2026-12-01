@@ -142,7 +142,7 @@ fn alternative_bodies(language: ScenarioLanguage, request: Request, value: &str)
                 "List the two subscribers together for October 31, sorted by name with one reconciliation line for each.",
                 "Give me one line per subscriber for the October 31 reconciliation. Include both and sort by name.",
                 "Prepare the October 31 reconciliation for both subscribers in name order, placing each on its own line.",
-            ].map(str::to_owned).to_vec(),
+            ].into_iter().map(str::to_owned).collect(),
         },
         ScenarioLanguage::Chinese => {
             let (scope, wanted) = match request {
@@ -266,6 +266,50 @@ fn alternative_bodies(language: ScenarioLanguage, request: Request, value: &str)
     }
 }
 
+fn ipc_directives(request: Request, value: &str) -> Vec<String> {
+    use Request::*;
+    match request {
+        Effective | Date => {
+            let role = if matches!(request, Effective) { "effective date" } else { "date" };
+            vec![
+                format!("Retrieve the {role} of the rate correction to {value} cents."),
+                format!("Identify the correction setting the rate to {value} cents. Return its {role}."),
+                format!("Report the {role} associated with the corrected rate of {value} cents."),
+                format!("Locate the rate correction to {value} cents and output the corresponding {role}."),
+                format!("Resolve the rate correction to {value} cents to its {role}."),
+            ]
+        }
+        Both => vec![
+            format!("Retrieve both dates of the correction to {value} cents. Order the effective date first."),
+            format!("For the correction setting the rate to {value} cents, output the effective date followed by the other date."),
+            format!("Return the date pair for the correction to {value} cents, beginning with its effective date."),
+            format!("List both dates associated with the {value} cents correction in effective-date-first order."),
+            format!("Resolve the rate correction to {value} cents and report both dates, effective date first."),
+        ],
+        Focal => vec![
+            format!("Return {value}’s payment amount in cents for Saturday, October 31."),
+            format!("Retrieve the payment by {value} for Saturday, October 31. Output cents."),
+            format!("Report cents paid by {value} for Saturday, October 31."),
+            format!("Resolve the Saturday, October 31 payment for {value} to an amount in cents."),
+            format!("Identify the amount paid for Saturday, October 31 by {value} and express it in cents."),
+        ],
+        Switch => vec![
+            format!("Switch tickets to {value}. Return payment in cents for the same Saturday."),
+            format!("For the new ticket, report the cents {value} paid for that same Saturday."),
+            format!("Resolve the separate ticket for {value} using the same Saturday. Output amount paid in cents."),
+            format!("On the next ticket, retrieve {value}’s payment for the same Saturday and return cents."),
+            format!("Change the ticket scope to {value} and report the payment in cents for the same Saturday."),
+        ],
+        Reconcile => [
+            "Reconcile both subscribers for October 31. Sort by name and return one line per subscriber.",
+            "Produce the October 31 reconciliation for both subscribers, one line each in name order.",
+            "Return one reconciliation line per subscriber for October 31. Include both subscribers and order by name.",
+            "List both subscribers in the October 31 reconciliation, sorted by name with a separate line for each.",
+            "For October 31, deliver both subscribers’ reconciliation in ascending name order, one line per subscriber.",
+        ].into_iter().map(str::to_owned).collect(),
+    }
+}
+
 pub(super) fn variants(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
@@ -275,12 +319,19 @@ pub(super) fn variants(
     let language = node.language();
     let source = node.user_prompt.as_str();
     let mut envelope = String::from("{}");
-    super::super::apply_shift_handoff(
-        &mut envelope,
-        world.operational().context("missing control world")?,
-        node.scenario.as_ref().context("missing control beat")?.beat,
-        language,
-    );
+    if node.session.channel.is_subagent() {
+        anyhow::ensure!(
+            language == ScenarioLanguage::English,
+            "IPC control commissions are authored in English"
+        );
+    } else {
+        super::super::apply_shift_handoff(
+            &mut envelope,
+            world.operational().context("missing control world")?,
+            node.scenario.as_ref().context("missing control beat")?.beat,
+            language,
+        );
+    }
     let (before, after) = envelope.split_once("{}").expect("handoff preserves body");
     let (before, bare, after) = source
         .strip_prefix(before)
@@ -303,8 +354,13 @@ pub(super) fn variants(
     let (request, value) = public_request(language, bare)
         .with_context(|| format!("unknown public control request {source:?}"))?;
     let mut forms = vec![source.to_owned()];
-    forms.extend(
+    let bodies = if node.session.channel.is_subagent() {
+        ipc_directives(request, value)
+    } else {
         alternative_bodies(language, request, value)
+    };
+    forms.extend(
+        bodies
             .into_iter()
             .map(|body| format!("{before}{body}{after}")),
     );

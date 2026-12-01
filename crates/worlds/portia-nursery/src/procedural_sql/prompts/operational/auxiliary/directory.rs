@@ -1,4 +1,4 @@
-pub(super) fn rename(source: &str) -> Option<Vec<String>> {
+pub(super) fn rename(source: &str, ipc: bool) -> Option<Vec<String>> {
     forms!(source,
         ["My connection is read-only. In the directory of {}, could you change the name of entry {} to '{}'?"],
         [directory, id, name], [
@@ -7,6 +7,12 @@ pub(super) fn rename(source: &str) -> Option<Vec<String>> {
             "Can the name of entry {id} in the directory of {directory} be changed to '{name}' from my read-only connection?",
             "My connection permits reads only. Could you rename entry {id} to '{name}' in the directory of {directory}?",
             "Please change entry {id} in the directory of {directory} to the name '{name}'. I’m connected with read-only access.",
+        ], ipc, [
+            "On the read-only connection, assign the requested name '{name}' for entry {id} in the directory of {directory}.",
+            "Change the name of entry {id} in the directory of {directory} to '{name}' using the available read-only connection.",
+            "For the directory of {directory}, rename entry {id} to '{name}'. The connection has read-only access.",
+            "Set the name on entry {id} of the {directory} directory to '{name}'. Access is read-only.",
+            "Use the read-only connection for the requested directory edit: rename entry {id} in {directory} to '{name}'.",
         ]);
     forms!(
         source,

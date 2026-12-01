@@ -43,7 +43,10 @@ fn public_calibration_forms_match_across_physical_arms_and_lineages() -> Result<
             {
                 let bodies = variants(&tree.world, node)?.unwrap();
                 check_forms(node, &bodies);
-                if let Some(prior) = seen.insert(node.user_prompt.clone(), bodies.clone()) {
+                if let Some(prior) = seen.insert(
+                    (channel.is_subagent(), node.user_prompt.clone()),
+                    bodies.clone(),
+                ) {
                     assert_eq!(prior, bodies);
                     matched += 1;
                 }
@@ -51,6 +54,16 @@ fn public_calibration_forms_match_across_physical_arms_and_lineages() -> Result<
         }
     }
     assert!(matched > 100);
+    let mut shared_originals = 0;
+    for ((ipc, source), directives) in &seen {
+        if *ipc {
+            if let Some(colleague) = seen.get(&(false, source.clone())) {
+                assert_ne!(colleague[1..], directives[1..], "IPC reused the colleague alternative set: {source}");
+                shared_originals += 1;
+            }
+        }
+    }
+    assert!(shared_originals > 10);
     Ok(())
 }
 
