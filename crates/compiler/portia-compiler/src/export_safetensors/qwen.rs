@@ -1,5 +1,6 @@
 mod certified;
 use super::*;
+use portia_arch::wire::deployment::{InstalledSubstrate, recurrent::NativeSourceCommitment};
 
 /// Stream-patch `checkpoint_dir` into `out_dir` under `R2-16` staged no-clobber publication,
 /// returning the full [`ExportSafetensorsReceipt`] persisted at `<out_dir>/portia_export_receipt.json`.
@@ -19,6 +20,39 @@ enum ExportInput<'a>{
     CheckedPin{manifest:&'a WireCartridgeManifestJson, evidence_dir:&'a Path},
 }
 impl ExportInput<'_>{
+    fn native_source(
+        &self,
+        source: &InstalledSubstrate,
+        cart: &WireCartridgeManifestJson,
+        provenance: &RuntimeProvenance,
+    ) -> Result<NativeSourceCommitment> {
+        if matches!(self, Self::CheckedPin { .. }) {
+            return Ok(NativeSourceCommitment::StageProjection {
+                source_substrate_sha256: source.sha256.clone(),
+            });
+        }
+        ensure!(cart.banks.is_empty(), "a published native source must contain its complete permanent executable");
+        let compilation = cart.compilation.as_ref()
+            .context("a marked native export requires its original compilation receipt")?;
+        ensure!(compilation.executable_sha256 == cart.physical_executable_sha256()?,
+            "original compilation covers a different executable");
+        let mut duties = BTreeMap::new();
+        for pin in &cart.pin_intents {
+            if let portia_arch::wire::RailInitPolicy::FittedSemantic(controls) = &pin.rail_init {
+                controls.validate_receipt(compilation)?;
+                ensure!(controls.installed_substrate_sha256 == source.sha256,
+                    "native duty was fit on a different checkpoint");
+                for (slot, fitted) in &controls.slots {
+                    ensure!(duties.insert(*slot, fitted.stage_key.clone()).is_none(),
+                        "duplicate native duty");
+                }
+            }
+        }
+        let manifest_sha = provenance.cartridge_sha256.clone()
+            .context("missing original published manifest SHA")?;
+        Ok(NativeSourceCommitment::published(source.sha256.clone(), manifest_sha, compilation, &duties)?)
+    }
+
     fn signed_file(&self)->Result<&Path>{match self{Self::Manifest(p)=>Ok(p),Self::CheckedPin{..}=>bail!("this export requires a published manifest")}}
     fn evidence_dir(&self)->Result<&Path>{match self{Self::Manifest(p)=>p.parent().context("missing manifest parent"),Self::CheckedPin{evidence_dir,..}=>Ok(evidence_dir)}}
 }
@@ -131,7 +165,20 @@ fn export_qwen_input(checkpoint_dir:&Path,input:ExportInput<'_>,out_dir:&Path,in
     };
 
     validate_checkpoint_identity(&cart, &hf)?;
-    let native_pin_digest=(!cart.pin_intents.is_empty()).then(||cart.physical_executable_sha256()).transpose()?;
+    let native_pin_digest = (!cart.pin_intents.is_empty()).then(|| cart.physical_executable_sha256()).transpose()?;
+    let installs_shutters = cart.pin_intents.iter().any(|pin| {
+        matches!(&pin.rail_init, portia_arch::wire::RailInitPolicy::FittedSemantic(controls)
+            if controls.slots.values().any(|slot| !slot.phase_roles.is_empty()))
+    });
+    let original = if installs_shutters {
+        ensure!(include_banks.is_empty() && options.native_slot_edits.is_empty()
+                && resolved_projected_dense_edits.is_empty() && !options.launch_options.allow_cartridge_model_mismatch,
+                "a marked native installation requires the original static manifest and exact checkpoint");
+        let source = InstalledSubstrate::read(checkpoint_dir)?;
+        ensure!(source.recurrent_host.is_none(), "a marked native program must start from its original checkpoint");
+        let binding = input.native_source(&source, &cart, &prov)?;
+        Some((source, binding))
+    } else { None };
     let placement_custody = receipt::checked_placement_custody(
         &cart, checkpoint_dir, &prov, include_banks, options,
     )?;
@@ -644,8 +691,17 @@ fn export_qwen_input(checkpoint_dir:&Path,input:ExportInput<'_>,out_dir:&Path,in
         exported_widened_slots,
         &emitted_banks,
     )?;
-    if let Some(sha)=native_pin_digest {
-        pin_intent::install_recurrent_marker(staged.stage_dir(),&cart.pin_intents,&clipboard_slots,&sha)?;
+    if let Some(sha) = native_pin_digest {
+        let mut binding = None;
+        if let Some((source, origin)) = original {
+            source.verify_at(checkpoint_dir)?;
+            if let (ExportInput::Manifest(path), NativeSourceCommitment::Published {source_manifest_sha256, ..}) = (&input, &origin) {
+                let current = format!("{:x}", Sha256::digest(std::fs::read(path)?));
+                ensure!(current == *source_manifest_sha256, "original native manifest changed during export");
+            }
+            binding = Some(origin);
+        }
+        pin_intent::install_recurrent_marker(staged.stage_dir(), &cart.pin_intents, &clipboard_slots, &sha, binding)?;
     }
     let mut export_receipt = ExportSafetensorsReceipt {
         clipboard_slots,

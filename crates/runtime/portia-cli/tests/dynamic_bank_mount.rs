@@ -172,11 +172,19 @@ fn mock_mount(recurrent: bool) {
     .unwrap();
     let source_sha = InstalledSubstrate::read(dir).unwrap().sha256;
     if recurrent {
+        let base = seal(dir, 0.125, &source_sha);
+        let slot = ClipboardSlotId::new_local();
         config["portia_recurrent_host"] = serde_json::to_value(RecurrentHost {
+            native_source: recurrent_origin::registration(
+                base.compilation.as_ref().unwrap(),
+                &source_sha,
+                &"d".repeat(64),
+                slot,
+            ),
             protected_siblings: Vec::new(),
             pin_executable_sha256: "d".repeat(64),
             slots: vec![RecurrentHostSlot {
-                slot: ClipboardSlotId::new_local(),
+                slot,
                 layer: LayerIndex::new(1),
                 key_head: 1,
                 value_head: 1,
