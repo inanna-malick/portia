@@ -94,18 +94,129 @@ impl PlanTopologyWitness {
 }
 
 /// Versioned domain-parametric lowered circuit plan (`v2`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
     pub schema_version: String,
     pub placement: CircuitPlacementKind,
     pub topology: Option<PlanTopologyWitness>,
     pub domain_spec: D,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit: Option<Circuit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capture_stages: Vec<CaptureStageSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidecar_bindings: Vec<SidecarBindingReceipt>,
+}
+
+/// A published local symbol is meaningful only for these exact canonical plan bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(serialize = "", deserialize = ""))]
+pub struct PlanSymbolRef<T: portia_arch::ir_id::IrTag> {
+    pub plan_sha256: String,
+    pub symbol: portia_arch::ir_id::ScopedIrId<T>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WirePlan<D> {
+    schema_version: String,
+    placement: CircuitPlacementKind,
+    topology: Option<PlanTopologyWitness>,
+    domain_spec: D,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    circuit: Option<crate::ir::handles::circuit_serde::RawCircuit<crate::ir::StagePlacement>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    capture_stages: Vec<CaptureStageSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sidecar_bindings: Vec<SidecarBindingReceipt>,
+}
+
+impl<D> LoweredCircuitPlan<D> {
+    fn wire_plan<'a>(&'a self, doc: &mut crate::ir::IrDocument) -> Result<WirePlan<&'a D>, String> {
+        let mut c = self.circuit.clone();
+        let mut stages = self.capture_stages.clone();
+        doc.encode_parts(c.as_mut(), &mut stages)?;
+        Ok(WirePlan {
+            schema_version: self.schema_version.clone(),
+            placement: self.placement.clone(),
+            topology: self.topology.clone(),
+            domain_spec: &self.domain_spec,
+            circuit: c.as_ref().map(Into::into),
+            capture_stages: stages,
+            sidecar_bindings: self.sidecar_bindings.clone(),
+        })
+    }
+}
+
+impl<D: Serialize> Serialize for LoweredCircuitPlan<D> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.wire_plan(&mut crate::ir::IrDocument::new())
+            .map_err(serde::ser::Error::custom)?
+            .serialize(s)
+    }
+}
+impl<'de, D: Deserialize<'de>> Deserialize<'de> for LoweredCircuitPlan<D> {
+    fn deserialize<S: serde::Deserializer<'de>>(s: S) -> Result<Self, S::Error> {
+        let raw = WirePlan::deserialize(s)?;
+        let mut circuit = raw.circuit.map(Into::into);
+        let mut stages = raw.capture_stages;
+        crate::ir::IrDocument::new()
+            .decode_parts(circuit.as_mut(), &mut stages)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            schema_version: raw.schema_version,
+            placement: raw.placement,
+            topology: raw.topology,
+            domain_spec: raw.domain_spec,
+            circuit,
+            capture_stages: stages,
+            sidecar_bindings: raw.sidecar_bindings,
+        })
+    }
+}
+
+impl<D: Serialize + PlanDomain> LoweredCircuitPlan<D> {
+    fn published_symbols(&self) -> Result<(String, crate::ir::IrDocument), V2CompilerError> {
+        use sha2::{Digest, Sha256};
+        let mut doc = crate::ir::IrDocument::new();
+        let mut plan = self.wire_plan(&mut doc).map_err(V2CompilerError::WireIntegrity)?;
+        // A compact recipe may have identical source bytes across compiler revisions.
+        // Detached evidence belongs to its actual expanded circuit and assigned symbols.
+        if plan.circuit.is_none() {
+            if let Some(embedded) = self.domain_spec.embedded_circuit() {
+                doc = crate::ir::IrDocument::new();
+                let mut expanded = embedded.clone();
+                doc.encode_parts(Some(&mut expanded), &mut plan.capture_stages)
+                    .map_err(V2CompilerError::WireIntegrity)?;
+                plan.circuit = Some((&expanded).into());
+            }
+        }
+        let bytes = serde_json::to_vec(&plan)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        Ok((format!("{:x}", Sha256::digest(bytes)), doc))
+    }
+    pub fn publish_symbol<T: portia_arch::ir_id::IrTag>(
+        &self,
+        id: portia_arch::ir_id::ScopedIrId<T>,
+    ) -> Result<PlanSymbolRef<T>, V2CompilerError> {
+        let (plan_sha256, doc) = self.published_symbols()?;
+        let symbol = doc
+            .published_id(id)
+            .ok_or_else(|| V2CompilerError::WireIntegrity("symbol absent from plan".into()))?;
+        Ok(PlanSymbolRef {
+            plan_sha256,
+            symbol,
+        })
+    }
+    pub fn resolve_symbol<T: portia_arch::ir_id::IrTag>(
+        &self,
+        reference: &PlanSymbolRef<T>,
+    ) -> Result<portia_arch::ir_id::ScopedIrId<T>, V2CompilerError> {
+        let (sha, doc) = self.published_symbols()?;
+        if sha != reference.plan_sha256 {
+            return Err(V2CompilerError::WireIntegrity(
+                "symbol reference belongs to a different canonical plan".into(),
+            ));
+        }
+        doc.local_id(reference.symbol)
+            .ok_or_else(|| V2CompilerError::WireIntegrity("unbound published symbol".into()))
+    }
 }
 
 pub(crate) const fn organ_tag(organ: &Organ) -> &'static str {

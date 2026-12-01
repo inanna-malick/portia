@@ -377,11 +377,12 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 .context("composing native MLP replacements with widening")?;
         }
     }
+    let mut clipboard_slots = Vec::new();
     if !cart.pin_intents.is_empty() {
         if cart.pin_intents.iter().any(|s|matches!(s.rail_init,portia_arch::wire::RailInitPolicy::CapturedToken0SwiGlu(_))) {
             ensure!(cart.vocab_patches.is_empty() && resolved_projected_dense_edits.is_empty(),"transport witness requires a separately staged upstream checkpoint");
         }
-        plan = pin_intent::lower(checkpoint_dir,cartridge_json.parent().context("missing cartridge parent")?, &cart.pin_intents, plan)?;
+        (plan,clipboard_slots) = pin_intent::lower(checkpoint_dir,cartridge_json.parent().context("missing cartridge parent")?, &cart.pin_intents, plan)?;
     }
 
     for proj in &resolved_projected_dense_edits {
@@ -618,6 +619,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         &emitted_banks,
     )?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        clipboard_slots,
         placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: placement.as_str().to_string(),

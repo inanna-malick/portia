@@ -19,7 +19,7 @@ use portia_core::hylo::CollapsibleExt;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
+use portia_arch::ir_id::EpistemicBusId;
 
 /// Single topological forward-pass capture stage in a [`CapturePlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +252,7 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
         })
         .collect();
 
-    let mut bus_map: BTreeMap<NonZeroU64, EpistemicBusPlan> = BTreeMap::new();
+    let mut bus_map: BTreeMap<EpistemicBusId, EpistemicBusPlan> = BTreeMap::new();
     for alloc in &reg_plan.allocated_wires {
         match alloc.wire.organ() {
             Organ::EpistemicStamp { bus, axis, .. } => {

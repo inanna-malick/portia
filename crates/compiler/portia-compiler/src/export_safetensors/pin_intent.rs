@@ -1,4 +1,5 @@
 mod transport;
+use super::receipt::ClipboardSlotPlacement;
 use anyhow::{ensure, Context, Result};
 use portia_arch::{
     model_identity::EffectiveTokenizer,
@@ -80,18 +81,16 @@ pub(super) fn lower(
     evidence_dir: &Path,
     specs: &[PinIntentSpec],
     plan: CheckpointPatchPlan,
-) -> Result<CheckpointPatchPlan> {
+) -> Result<(CheckpointPatchPlan,Vec<ClipboardSlotPlacement>)> {
     use std::collections::BTreeMap;
     let g = Qwen35GeometryWitness::read(checkpoint)?;
     let tokenizer = EffectiveTokenizer::read(checkpoint)?;
     let mut grouped = BTreeMap::<usize, Vec<_>>::new();
     for spec in specs {
         spec.validate(g.hidden_size())?;
-        grouped
-            .entry(spec.layer.get())
-            .or_default()
-            .extend(spec.slots.iter().map(|slot| (spec, slot)));
     }
+    for (_, (spec,slot)) in PinIntentSpec::slots_by_id(specs)?{grouped.entry(spec.layer.get()).or_default().push((spec,slot));}
+    let mut placements=Vec::new();
     let heads = grouped
         .values()
         .map(Vec::len)
@@ -168,11 +167,16 @@ pub(super) fn lower(
                 anyhow::bail!("captured readout locus has no fitted physical direction")
             };
             weights.pin_intent(head, card, direction, &gains)?;
+            let key_head=g.linear_num_key_heads().checked_add(head).context("native key head overflow")?;
+            let group=g.linear_num_value_heads()/g.linear_num_key_heads();
+            placements.push(ClipboardSlotPlacement{id:slot.id,layer:portia_core::LayerIndex::new(layer),key_head,
+                value_head:key_head.checked_mul(group).context("native value head overflow")?,address:0});
+
         }
         hybrid.attention_payloads.insert(
             layer,
             Qwen35AttentionPayload::Delta(weights.into_payload()?),
         );
     }
-    Ok(hybrid.append_attention_to(checkpoint, plan)?)
+    Ok((hybrid.append_attention_to(checkpoint, plan)?,placements))
 }

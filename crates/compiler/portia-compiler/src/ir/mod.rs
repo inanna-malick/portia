@@ -37,7 +37,7 @@ pub use crate::wire::placement::{OrganRole, PlacementProfileReceipt, StageBand, 
 pub use capture_plan::{CapturePlan, CaptureStageSpec, EpistemicBusPlan};
 pub use epistemic_bus::{EpistemicBridgeAudit, EpistemicBus, Sign};
 pub use gqa_window::{GqaWindow, HeadPartition, NonEmptyHeads, PointerActuation};
-pub use handles::{Axis, KeySpanLocus, Locus, TriggerHandle, WireSymbolTable};
+pub use handles::{Axis, KeySpanLocus, Locus, TriggerHandle, IrBindings, IrDocument};
 pub use lowered_plan::{
     bind_and_verify_activation_sidecar, CircuitDomainSpec, CircuitPlacementKind,
     LoweredCircuitPlan, PlanTopologyWitness, SidecarBindingReceipt, StaticPlacementMode,
@@ -337,7 +337,8 @@ impl Circuit {
             .ok_or_else(|| V2CompilerError::WireIntegrity("empty adiabatic sequence".into()))
     }
 
-    fn leaves(&self) -> Vec<&WireLeaf> {
+    /// Leaves in deterministic, left-to-right document order.
+    pub fn leaves(&self) -> Vec<&WireLeaf> {
         let mut leaves = Vec::new();
         let mut pending = vec![self];
         while let Some(node) = pending.pop() {
