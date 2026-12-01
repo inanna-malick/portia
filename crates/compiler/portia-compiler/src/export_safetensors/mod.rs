@@ -15,8 +15,9 @@
 
 mod hf_config;
 mod pin_intent;
-pub use pin_intent::verify_installed_rail_producer;
+pub use pin_intent::{prepare_rail_capture,verify_installed_rail_producer};
 pub mod receipt;
+pub use receipt::stage_forward::{verify_stage_forward,StageForwardFingerprint};
 
 pub use receipt::{
     EmittedTensorTargetReceipt, ExportSafetensorsReceipt, PlacementExportUse, ProjectedDenseEditSpec,
@@ -321,6 +322,7 @@ pub use staging::{
 
 mod qwen;
 pub use qwen::export_cartridge_to_safetensors_dir_with_receipt;
+pub(crate) use qwen::export_checked_pin_rows;
 
 #[cfg(test)]
 mod tests;

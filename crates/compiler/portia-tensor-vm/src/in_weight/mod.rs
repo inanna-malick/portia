@@ -34,6 +34,34 @@ pub struct RegisterControls {
     pub rail: Vec<f32>,
 }
 
+impl RegisterControls {
+    fn shared_read_gate(&self, i: usize) -> f32 {
+        // The positive rail supplies a real physical read threshold. For
+        // certified +/-1 controls and a rail in [.25,4], z_on >= 28.
+        32. * self.read[i] - self.rail[i]
+    }
+
+    pub(crate) fn verify_deployed_read_gate(
+        &self,
+        row: &[f32],
+        active: bool,
+    ) -> Result<(), TensorVmError> {
+        use half::bf16;
+        let projection: f32 = row
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| bf16::from_f32(self.shared_read_gate(i)).to_f32() * v)
+            .sum();
+        let z = bf16::from_f32(projection).to_f32();
+        if !z.is_finite() || z * (if active { 1. } else { -1. }) < 24. {
+            return Err(invalid(
+                "rounded joint native z gate loses its signed saturation margin",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// New heads follow the checkpoint's native key:value grouping. Each card uses
 /// the first value head in its own group; the remaining siblings emit zero.
 pub struct RamHeadWeights {
@@ -58,9 +86,9 @@ impl RamHeadWeights {
         let hidden = g.hidden_size();
         let key_dim = g.linear_key_head_dim();
         let value_dim = g.linear_value_head_dim();
-        if heads == 0 || key_dim < 2 || value_dim < 3 {
+        if heads == 0 || key_dim < 2 || value_dim < 4 {
             return Err(invalid(
-                "native register requires a separate parking key and three value coordinates",
+                "native register requires a separate parking key and four paired value coordinates",
             ));
         }
         let group = g.linear_num_value_heads() / g.linear_num_key_heads();
@@ -125,19 +153,23 @@ impl RamHeadWeights {
         let vhead = head * self.group;
         let first = vhead * self.value_dim;
         for (i, &out_weight) in readout.iter().enumerate() {
-            // SiLU(+24) is linear; SiLU(-24) is negligible. On a hold the
+            // SiLU(+32) is linear; SiLU(-32) is negligible. On a hold the
             // sink keeps the key normalizer away from zero. Q never reads it.
-            self.key[addr * h + i] = 24. * controls.write[i];
-            self.key[sink * h + i] = -24. * controls.write[i];
-            self.query[addr * h + i] = 24. * controls.read[i];
+            self.key[addr * h + i] = 32. * controls.write[i];
+            self.key[sink * h + i] = -32. * controls.write[i];
+            self.query[addr * h + i] = 32. * controls.read[i];
             self.beta[vhead * h + i] = 32. * controls.write[i];
             self.value[first * h + i] = 16. * controls.latch[i];
             self.value[(first + 1) * h + i] = -16. * controls.latch[i];
-            self.value[(first + 2) * h + i] = 16. * controls.rail[i];
+            // Ballast repeats the opposite pair in private channels. Swapping
+            // the bit permutes a single codeword; RMSNorm therefore applies
+            // the same denominator to both symbols at a given write magnitude.
+            self.value[(first + 2) * h + i] = 16. * controls.latch[i];
+            self.value[(first + 3) * h + i] = -16. * controls.latch[i];
             // Both output channels see exactly the same gate, including its
             // BF16 rounding; each gets its own checkpoint RMSNormGated gain.
             for row in [first, first + 1] {
-                self.read_gate[row * h + i] = 32. * controls.read[i];
+                self.read_gate[row * h + i] = controls.shared_read_gate(i);
             }
             self.out[i * self.width + first] = out_weight / value_gains[0];
             self.out[i * self.width + first + 1] = -out_weight / value_gains[1];

@@ -181,16 +181,23 @@ pub fn certify_semantic_controls(
     } else {
         Some(measure(e.guard_indices)?)
     };
-    let mut rows = rows.chunks_exact(h);
-    let mut next = || rows.next().expect("validated four physical rows").to_vec();
+    let controls = RegisterControls {
+        write: rows[..h].to_vec(),
+        latch: rows[h..2 * h].to_vec(),
+        read: rows[2 * h..3 * h].to_vec(),
+        rail: rows[3 * h..].to_vec(),
+    };
+    for &i in e.fit_indices.iter().chain(e.guard_indices) {
+        let x: Vec<_> = e.activations[i * h..(i + 1) * h]
+            .iter()
+            .copied()
+            .map(quant)
+            .collect();
+        controls.verify_deployed_read_gate(&x, e.targets[4 * i + 2] > 0.)?;
+    }
     Ok(VerifiedSemanticControls {
         control_sha256: control_sha256(candidate),
-        controls: RegisterControls {
-            write: next(),
-            latch: next(),
-            read: next(),
-            rail: next(),
-        },
+        controls,
         fit,
         guard,
     })
