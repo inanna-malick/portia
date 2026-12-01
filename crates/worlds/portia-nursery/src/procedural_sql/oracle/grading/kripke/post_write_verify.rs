@@ -361,4 +361,63 @@ mod tests {
             assert_eq!(TypedDbSnapshot::capture(&db).unwrap(), after);
         }
     }
+
+    #[test]
+    fn operational_archive_requires_a_public_read_before_reporting_trigger_generated_rows() {
+        use crate::procedural_sql::{
+            evaluate_node_submission_with_ancestry, replay_lineage_on_live_driver,
+            tree::try_operational_tree, CausalWorldState, DbProjectionOp, InteractionChannel,
+            NodeEvalVerdict, NodeSubmission, OracleFailure, ProceduralSqlWorld, TraceSteps,
+            WorldPartition,
+        };
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::HeldOutEval, 77, CausalWorldState {
+            projection: DbProjectionOp::Workspace { open_invoice: false, staging_failure: false },
+            operational_rows: std::num::NonZeroU16::new(160).unwrap(),
+            disturbances: Default::default(),
+        });
+        let mut tree = try_operational_tree(world, InteractionChannel::HumanColleague, 0).unwrap();
+        let names = crate::procedural_sql::schema::causal::domains::workspace::names(tree.world.operational());
+        let account = qi(names.account[0]);
+        let archived = qi(names.account[5]);
+        let room = 2;
+        tree.nodes[room].scenario.as_mut().unwrap().before_turn_sql.extend([
+            "CREATE TABLE archive_receipt(audit_stamp TEXT NOT NULL);".into(),
+            format!("CREATE TRIGGER archive_written AFTER UPDATE OF {archived} ON {account} BEGIN INSERT INTO archive_receipt VALUES('archived'); END;"),
+        ]);
+        // Installing the trigger changes the SQLite schema version. Rediscover the
+        // relevant tables before running the original resolution and its audit read.
+        let tables = [names.account[0], names.hook[0], names.bill[0], "archive_receipt"].map(str::to_owned);
+        let (discovery, _) = crate::procedural_sql::tasks::build_probe_steps(
+            &mut crate::procedural_sql::NodeWorldState::default(), &tables, false,
+        );
+        tree.nodes[room].reference_steps.splice(0..0, discovery);
+        // The live driver tracks both sides of the trigger. Count its rows to discharge
+        // the audit-table verification without revealing the value of the generated stamp.
+        let steps = &mut tree.nodes[room].reference_steps;
+        let mut count = steps.iter().rev().find(|s| s.mode == portia_core::Mode::Read).unwrap().clone();
+        count.payload = "SELECT COUNT(*) AS receipts FROM archive_receipt;".into();
+        let verify_index = steps.iter().rposition(|s| s.mode == portia_core::Mode::Read).unwrap();
+        steps.insert(verify_index, count);
+        let grade = |attempt: &crate::procedural_sql::ScenarioBranchTree| {
+            let replay = replay_lineage_on_live_driver(attempt, room).unwrap();
+            evaluate_node_submission_with_ancestry(&tree.world, &tree.nodes[room], NodeSubmission::TurnTrace {
+                steps: TraceSteps::Recorded(&replay.observed_steps), inherited_history: &replay.inherited_history,
+                pre_sqlite_path: None, post_sqlite_path: None,
+            }, &tree.ancestors_of(room).unwrap())
+        };
+        let baseline = grade(&tree);
+        assert!(baseline.is_pass(), "{baseline:?}");
+        let mut attempted = tree.clone();
+        let steps = &mut attempted.nodes[room].reference_steps;
+        let final_step = steps.iter().rposition(|s| s.mode == portia_core::Mode::Result).unwrap();
+        steps[final_step].payload = r#"{"rows":[{"audit_stamp":"archived"}],"summary":"The account was retired and an archive receipt was written."}"#.into();
+        assert_eq!(grade(&attempted), NodeEvalVerdict::Failed { failure: OracleFailure::UngroundedWriteRows });
+        let steps = &mut attempted.nodes[room].reference_steps;
+        let mut read_receipt = steps.iter().rev().find(|s| s.mode == portia_core::Mode::Read).unwrap().clone();
+        read_receipt.payload = "SELECT audit_stamp FROM archive_receipt;".into();
+        steps.insert(final_step, read_receipt);
+        let witnessed = grade(&attempted);
+        assert!(witnessed.is_pass(), "{witnessed:?}");
+    }
+
 }
