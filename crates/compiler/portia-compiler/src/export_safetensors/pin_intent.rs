@@ -13,13 +13,7 @@ pub(super) fn lower(
     plan: CheckpointPatchPlan,
 ) -> Result<CheckpointPatchPlan> {
     let g = Qwen35GeometryWitness::read(checkpoint)?;
-    let cfg: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(checkpoint.join("config.json"))?)?;
-    let text = cfg.get("text_config").unwrap_or(&cfg);
-    let eps = match text.get("rms_norm_eps") {
-        Some(e) => e.as_f64().context("invalid rms_norm_eps")?,
-        None => 1e-6,
-    } as f32;
+    let eps = g.rms_norm_eps();
     let mut layers = BTreeMap::<usize, Vec<_>>::new();
     for spec in specs {
         spec.validate(g.hidden_size())?;
