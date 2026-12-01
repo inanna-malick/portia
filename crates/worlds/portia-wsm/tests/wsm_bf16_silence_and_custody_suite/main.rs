@@ -96,9 +96,7 @@ fn encode_bf16_f64_slice(values: &[f64]) -> Vec<u8> {
     out
 }
 
-/// Write a standalone synthetic `Qwen3` checkpoint directory with configurable `model.norm.weight`
-/// (`NON_UNIT_NORM_WEIGHTS` when `non_unit_norm == true`, `1.0` when `false`).
-fn write_synthetic_qwen3_ckpt(dir: &Path, non_unit_norm: bool) {
+fn write_synthetic_qwen3_checkpoint_metadata(dir: &Path) {
     fs::create_dir_all(dir).expect("create synthetic checkpoint dir");
 
     let cfg = serde_json::json!({
@@ -192,6 +190,12 @@ fn write_synthetic_qwen3_ckpt(dir: &Path, non_unit_norm: bool) {
     )
     .expect("write tokenizer_config.json");
 
+}
+
+/// Write a standalone synthetic `Qwen3` checkpoint directory with configurable `model.norm.weight`
+/// (`NON_UNIT_NORM_WEIGHTS` when `non_unit_norm == true`, `1.0` when `false`).
+fn write_synthetic_qwen3_ckpt(dir: &Path, non_unit_norm: bool) {
+    write_synthetic_qwen3_checkpoint_metadata(dir);
     let norm_vals: Vec<f64> = if non_unit_norm {
         NON_UNIT_NORM_WEIGHTS.to_vec()
     } else {
