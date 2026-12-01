@@ -116,6 +116,65 @@ class StageForwardTests(unittest.TestCase):
         norm = self.model.model.layers[1].post_attention_layernorm
         torch.testing.assert_close(norm(rows["receiver.1"].bfloat16()).double(), rows["receiver.0"], atol=0, rtol=0)
 
+    def test_hidden_receivers_skip_only_unrequested_logits(self):
+        from mech_interp.sql_organs.operational_replay import replay_token_spans
+
+        model = self.model.eval()
+        contrasts = [{"tensor": "margin", "history_indices": [0, 0], "promote": [3], "suppress": [4]}]
+        def capture(contrasts):
+            return capture_receivers(model, lambda _: "Base", self.inputs, self.histories, logit_contrasts=contrasts)
+
+        def full_replay(model, spans, mount, observed, *, logits_at):
+            return replay_token_spans(model, spans, mount, observed)
+
+        calls = []
+        handle = model.lm_head.register_forward_hook(lambda m, args, output: calls.append(args[0].shape))
+        try:
+            with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward.hooks.replay_token_spans", full_replay):
+                history, expected = capture(contrasts)
+            self.assertEqual(len(calls), 4)
+            calls.clear()
+            mixed_history, mixed = capture(contrasts)
+            self.assertEqual(len(calls), 1)
+            calls.clear()
+            hidden_history, hidden = capture(())
+            self.assertEqual(len(calls), 0)
+            # A wrapper with custom forward hooks must retain those per-span calls.
+            wrapper = model.register_forward_pre_hook(lambda m, args: None)
+            try:
+                capture(())
+            finally:
+                wrapper.remove()
+            self.assertEqual(len(calls), 4)
+        finally:
+            handle.remove()
+        self.assertEqual(mixed_history, history)
+        self.assertEqual(hidden_history, history)
+        self.assertEqual(set(mixed), set(expected))
+        self.assertEqual(set(hidden), set(expected) - {"margin"})
+        for key, tensor in expected.items():
+            torch.testing.assert_close(mixed[key], tensor, rtol=0, atol=0)
+            if key in hidden:
+                torch.testing.assert_close(hidden[key], tensor, rtol=0, atol=0)
+
+    def test_other_model_wrappers_retain_their_full_forward(self):
+        from mech_interp.sql_organs.operational_replay import replay_token_spans
+
+        class Wrapped(torch.nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.inner = model
+
+            def forward(self, **kwargs):
+                return self.inner(**kwargs)
+
+        model = Wrapped(self.model).eval()
+        seen = []
+        replay_token_spans(model, [(None, "Base", [2, 3]), (None, "Base", [4])],
+                           lambda bank: bank, lambda _, bank, ids, out: seen.append(out.logits.shape),
+                           logits_at=())
+        self.assertEqual(seen, [(1, 1, 24), (1, 1, 24)])
+
     def test_measured_history_and_bf16_hooks_survive_pinned_local_reload(self):
         proof = self.fingerprint(self.ckpt, self.manifest, None)
         req = self.request(proof["installed_substrate_sha256"], proof["executable_sha256"])
