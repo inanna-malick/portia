@@ -378,6 +378,7 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
             })
             .collect(),
         stage_replay: Some(StageEvidenceArchive {
+            retained_groups: None,
             plan_sha256: digest(&serde_json::to_vec(&plan)?),
             checkpoint_config_sha256: identity.checkpoint_config_sha256().to_string(),
             allocation_sha256: alloc.physical_sha256()?,
