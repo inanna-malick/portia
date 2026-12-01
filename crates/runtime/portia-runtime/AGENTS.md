@@ -44,3 +44,5 @@ Use `NormalizedWireChunk` from `portia-core` at transport boundaries; normalizat
 `MountedCartridgeState::Released` checks the installed checkpoint, compute dtype, complete bank inventory and protocol against the measured worker. Stdio reload and HTTP sync repeat that check. Each HTTP execution carries the replay digest observed during the handshake.
 
 Mounted recurrent registers bind the measured native pin identity, installed checkpoint and verified shutter replay on startup and reload. The worker reports the verified shutter SHA in its measured hello. A Qwen reload compares the Rust-inspected candidate shutter SHA before swapping banks and returns the mounted proof SHA. KV replay uses the composite release SHA.
+
+Post calibration can fork a competing ModeLabel on the router KV after the final mode-opening token. It uses the same legal-mode literals and masked sampling as the live relay. The worker returns to its original slot before the forced reference action continues. The trace retains the complete sampled label BPEs and the measured state at the preceding thinking opener.
