@@ -16,21 +16,24 @@ FAMILY = "Qwen/Qwen3-0.6B"
 REVISION = "conditional-four-leaf-v1"
 HIDDEN = 24
 NATIVE_WIDTH = 16
-VOCAB = 128
+VOCAB = 160
+PAIRS_PER_FOLD = 3
 BANK = "ThinkingStance"
 
 
 def histories():
     for duty in range(4):
         for fold_index, fold in enumerate(("fit", "guard")):
-            for pair in range(2):
-                world = 4 * duty + 2 * fold_index + pair
+            for pair in range(PAIRS_PER_FOLD):
+                world = (2 * duty + fold_index) * PAIRS_PER_FOLD + pair
                 for role, kind in enumerate(("failed", "passed", "background")):
                     # Twins share a physical prefix. Controls have independent
                     # prefixes and worlds in each disjoint fold.
                     background = kind == "background"
-                    prefix = 1 + 2 * world + int(background)
-                    signal = 33 + 3 * world + role
+                    # Signals occupy 1..72, output contrasts 96..103 and
+                    # prefixes 104..151. IDs 0 and 159 frame the tiny model.
+                    prefix = 104 + 2 * world + int(background)
+                    signal = 1 + 3 * world + role
                     yield {
                         "duty": duty,
                         "fold": fold,
@@ -47,7 +50,7 @@ def prepare(checkpoint, rows, readout_tokens):
         vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=NATIVE_WIDTH,
         num_hidden_layers=1, num_attention_heads=3, num_key_value_heads=3,
         head_dim=8, tie_word_embeddings=False, rms_norm_eps=1e-6,
-        bos_token_id=0, eos_token_id=127, dtype="bfloat16",
+        bos_token_id=0, eos_token_id=VOCAB - 1, dtype="bfloat16",
     )
     model = Qwen3ForCausalLM(config).eval().to(torch.bfloat16)
     for p in model.parameters():
