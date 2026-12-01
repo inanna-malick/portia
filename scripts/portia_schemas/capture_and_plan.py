@@ -1,6 +1,8 @@
 """Metadata projections, not tensor loaders or a second implementation of the Rust DSL."""
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,28 +35,79 @@ def row_trajectory_ids(data: object) -> list[int]:
     return [item.uint(_U32_MAX) for item in Field(data).get("row_trajectory_ids", []).items()]
 
 
+# Wire discriminants of DbProjectionOp and the underlying physical ArcTemplate.
+_CALIBRATION_ARCS = {
+    "dispatch": "dispatch_watermark",
+    "receiving": "pallet_reconciliation",
+    "billing": "bitemporal_billing",
+    "billing_remittance": "bitemporal_billing",
+    "cohort": "censored_cohort",
+    "cohort_rollup": "censored_cohort",
+    "rollup": "rollup_cleanup",
+    "workspace": "governed_remediation",
+    "workspace_directory": "governed_remediation",
+    "transfer": "external_transfer",
+}
+
+
 def verify_calibration_worlds(data: object) -> None:
-    """Cross-check the physical inputs of new seed-based folds before a fit/guard split."""
+    """Validate Rust's full seed identities, short trajectory aliases and projected SQL receipts."""
     root = Field(data)
     if "calibration_worlds" not in root.obj():
+        tape = root.get("operational_tape", None)
+        if tape.value is not None and tape.get("schema_version", None).value == 2:
+            Field(None, "$.calibration_worlds").fail("missing native v2 calibration root inventory")
         return
     receipts = root.get("calibration_worlds")
-    owners, seeds, episodes = {}, {}, set()
+    roots, dimensions, baselines, materializations, episodes = {}, {}, {}, {}, set()
     for row in receipts.items():
         world = row.get("world_id").uint(_U32_MAX)
-        seed = row.get("seed").uint(2**64 - 1)
+        seed = row.get("seed").uint()
         episode = row.get("episode_index").uint()
-        if episode in episodes or seed != seeds.setdefault(world, seed):
-            row.fail("duplicate episode or conflicting seed for calibration fold")
+        if episode in episodes:
+            row.get("episode_index").fail("duplicate calibration episode")
         episodes.add(episode)
+
+        # Rust hashes serde_json::to_vec(&(WorldPartition::CalibrationTrain, seed)).
+        digest = hashlib.sha256(f'["calibration_train",{seed}]'.encode("ascii")).digest()
+        root_sha = row.get("root_sha256").text()
+        if root_sha != digest.hex():
+            row.get("root_sha256").fail("root digest differs from the calibration partition and seed")
+        if world != (int.from_bytes(digest[:4], "little") | 0x8000_0000):
+            row.get("world_id").fail("trajectory alias differs from the root digest")
+        if roots.setdefault(world, root_sha) != root_sha:
+            row.get("world_id").fail("independent calibration roots collide on a short trajectory ID")
+
+        pack = row.get("pack").one_of(("original", "logbook", "journal", "docket", "registry", "ledger", "service"))
+        count = row.get("operational_rows").uint(0xFFFF)
+        if not count:
+            row.get("operational_rows").fail("expected a nonzero row count")
+        projection = row.get("projection_baseline")
+        tag, payload = projection.variant()
+        arc = row.get("arc").text()
+        if _CALIBRATION_ARCS.get(tag) != arc:
+            projection.fail("unknown projection or inconsistent canonical arc")
+        shape = (pack, arc, count)
+        if dimensions.setdefault(root_sha, shape) != shape:
+            row.fail("one calibration root has conflicting pack, arc or operational row count")
+
+        if not payload.obj():
+            payload.fail("expected a populated projection baseline")
+        payload_json = json.dumps(payload.obj(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        # Transfer cases preserve their full pinned baseline. All other interventions
+        # in one physical projection family return to the same baseline.
+        family = (root_sha, tag, payload_json if tag == "transfer" else None)
+        baseline = (payload_json, row.get("pair_neutral_sha256").text())
+        if baselines.setdefault(family, baseline) != baseline:
+            projection.fail("conflicting pair-neutral baseline within a calibration projection family")
         for name in ("physical_sha256", "pair_neutral_sha256"):
             field = row.get(name)
-            digest = field.text()
-            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            sql_digest = field.text()
+            if len(sql_digest) != 64 or any(c not in "0123456789abcdef" for c in sql_digest):
                 field.fail("expected a canonical SHA-256 digest")
-            if owners.setdefault(digest, world) != world:
+            if materializations.setdefault(sql_digest, root_sha) != root_sha:
                 field.fail("same physical SQL world declared in independent calibration folds")
-    if not seeds or set(row_trajectory_ids(data)) != seeds.keys():
+    if not roots or set(row_trajectory_ids(data)) != roots.keys():
         receipts.fail("world receipts must cover exactly the captured row folds")
 
 
@@ -194,6 +247,7 @@ class CaptureMetadata:
 
     @classmethod
     def from_dict(cls, data: object, *, capture_path: Path | None = None) -> CaptureMetadata:
+        verify_calibration_worlds(data)
         root = Field(data)
         rows = root.get("obligations", None)
         context = {} if capture_path is None else dict(opened_sidecar=capture_sidecar_path(capture_path, data),
