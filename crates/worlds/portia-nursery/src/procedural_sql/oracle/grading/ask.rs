@@ -316,7 +316,11 @@ pub(super) fn assess_with_receipts(
             let mentions_both = conflict.role_labels.iter().all(|role| mentions(&question, role));
             let omitted = conflict.role_labels.iter().all(|role| !mentions(&node.user_prompt, role));
             if exact_claim && mentions_both && question_key(&conflict.role_labels[0]) != question_key(&conflict.role_labels[1]) && mentions(canonical, chosen) {
-                if question_key(&node.user_prompt) == question_key(canonical) {
+                let repeats_explicit_role = node.public_commission_source.as_ref().is_some_and(|source|
+                    source.prompt == canonical && mentions(&node.user_prompt, chosen)
+                        && conflict.role_labels.iter().enumerate().all(|(i, role)|
+                            i == conflict.canonical_role || !mentions(&node.user_prompt, role)));
+                if question_key(&node.user_prompt) == question_key(canonical) || repeats_explicit_role {
                     return A::Redundant;
                 }
                 let observed = receipts.iter().position(|read| distinguishes(db, read, conflict))

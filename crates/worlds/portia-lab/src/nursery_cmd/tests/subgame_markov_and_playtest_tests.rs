@@ -912,6 +912,15 @@ fn known_spec_defect_requires_two_distinct_observed_roles_and_a_matching_actual_
             A::Confirmed { turn: 2, .. }
         ));
     }
+    let source = surfaced.public_commission_source.as_mut().unwrap();
+    source.prompt.clone_from(source.task_spec.as_ref().unwrap());
+    surfaced.user_prompt = "What effective date corresponds to the rate correction?".into();
+    assert_eq!(assess_causal_ask(driver.backend(), &surfaced, &[], &turns, question), A::Redundant);
+    surfaced.user_prompt = "What date corresponds to the rate correction?".into();
+    assert!(matches!(
+        assess_causal_ask(driver.backend(), &surfaced, &[], &turns, question),
+        A::Confirmed { .. }
+    ));
     let paraphrase = "Which of the dates belongs on this ticket?";
     assert_eq!(assess(&turns[1..2], paraphrase), A::NeedsReview);
     let mut forged = turns[1].clone();
