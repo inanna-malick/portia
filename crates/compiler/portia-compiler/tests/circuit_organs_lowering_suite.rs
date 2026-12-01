@@ -696,11 +696,11 @@ fn submerged_fiber_lie_coalescing_linker_collisions_staged_kleisli_and_pythagore
     })).then(l2.drives(Organ::ResidualRotation {
         layer: LayerIndex::new(22), target_dir: basis_vec(d, 131, 1.0), angle: ChordalAngleRad::new(0.25),
     }).named("leaf_b")).scoped("pkg");
-    let profile = portia_compiler::ir::PlacementMeasurements {
+    let profile = portia_compiler::wire::placement::PlacementMeasurements {
         topology: topo,
         curves: std::collections::BTreeMap::from([("pkg/leaf_a".into(), vec![
-            portia_compiler::ir::StageScore { site: LayerIndex::new(9).into(), readability: 3., causal_leverage: 1. },
-            portia_compiler::ir::StageScore { site: LayerIndex::new(10).into(), readability: 1., causal_leverage: 2. },
+            portia_compiler::wire::placement::StageScore { site: LayerIndex::new(9).into(), readability: 3., causal_leverage: 1. },
+            portia_compiler::wire::placement::StageScore { site: LayerIndex::new(10).into(), readability: 1., causal_leverage: 2. },
         ])]),
     };
     let staged = compile_circuit_staged_with_profile(&placed, &geom, Some(&profile), |stage, partial, r_acc| {
