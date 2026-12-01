@@ -271,6 +271,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
                 let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
+                probe.check_registration(k,source.evidence,&source_dir)?;
                 let tensors=probe.read(k,archive,&stage_dir,substrate,&allocation)?;
                 for (name,matrix) in tensors {ensure!(supplemental.insert(name,matrix).is_none(),"two numerical kernels claim the same joined operand");}
             }

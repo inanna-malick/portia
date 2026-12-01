@@ -58,7 +58,7 @@ class Selectors:
     guard_background: tuple[int, ...]
 
     @classmethod
-    def read(cls, field: Field) -> Selectors:
+    def read(cls, field: Field, *, separate_role_arrays=False) -> Selectors:
         members(field, set(cls.__annotations__))
         rows = {}
         for key in cls.__annotations__:
@@ -66,6 +66,12 @@ class Selectors:
             if len(set(selected)) != len(selected):
                 field.get(key).fail("duplicate physical row index")
             rows[key] = selected
+        if separate_role_arrays:
+            # Each relational role indexes a different physical matrix.
+            for role in ("positive", "negative", "background"):
+                if set(rows[f"fit_{role}"]) & set(rows[f"guard_{role}"]):
+                    field.fail(f"fit and guard {role} rows overlap")
+            return cls(**rows)
         fit = set().union(*(v for k, v in rows.items() if k.startswith("fit_")))
         guard = set().union(*(v for k, v in rows.items() if k.startswith("guard_")))
         if fit & guard:
@@ -105,7 +111,7 @@ class Stage:
             k,
             inputs,
             outputs,
-            Selectors.read(field.get("selectors")),
+            Selectors.read(field.get("selectors"), separate_role_arrays=k.get("kind").text() == "nope_relational_bridge"),
         )
 
 
