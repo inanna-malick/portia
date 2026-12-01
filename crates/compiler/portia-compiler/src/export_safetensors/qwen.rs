@@ -1,3 +1,4 @@
+mod certified;
 use super::*;
 
 /// Stream-patch `checkpoint_dir` into `out_dir` under `R2-16` staged no-clobber publication,
@@ -51,6 +52,10 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 manifest,
             } => (provenance, WireSiteCartridgeManifestJson::from(&*manifest)),
         };
+        ensure!(
+            !site_cart.has_physical_audit(),
+            "physical headwind/margin export requires an audited dense BF16 checkpoint"
+        );
         if !options.native_slot_edits.is_empty() || !site_cart.native_slot_replacements.is_empty() {
             bail!("native SwiGLU slot replacements require a dense Qwen checkpoint");
         }
@@ -127,6 +132,8 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         validated_banks.push((bank, bank_map));
     }
 
+    // Preserve the original certified wires for independent verification after staging.
+    let physical_audit = cart.has_physical_audit();
     let native_slot_edits = if cart.native_slot_replacements.is_empty() {
         options.native_slot_edits.clone()
     } else {
@@ -136,7 +143,12 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
             &cart.native_slot_replacements,
         )
         .context("verifying B11 pre-edit native slot triplet witnesses before export")?;
-        let declared: Vec<_> = std::mem::take(&mut cart.native_slot_replacements)
+        let native = if physical_audit {
+            cart.native_slot_replacements.clone()
+        } else {
+            std::mem::take(&mut cart.native_slot_replacements)
+        };
+        let declared: Vec<_> = native
             .into_iter()
             .map(LayerNativeMlpReplaceSpec::from)
             .collect();
@@ -164,6 +176,13 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
                 widened_slots: cart.widened_slots,
             }
         });
+    certified::check_selection(
+        &cart,
+        include_banks,
+        &placement,
+        options,
+        !resolved_projected_dense_edits.is_empty(),
+    )?;
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
@@ -560,6 +579,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let staged = stage_checkpoint_patch_no_clobber(checkpoint_dir, out_dir, &plan)
         .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed")?;
 
+    certified::read_back(staged.stage_dir(), &hf, &cart, exported_widened_slots)?;
     pin_intent::verify_signals(staged.stage_dir(), &cart.pin_intents)
         .context("verifying staged PinIntent control signals")?;
     if is_tied_ckpt {

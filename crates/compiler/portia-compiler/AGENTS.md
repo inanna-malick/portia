@@ -64,3 +64,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 `export_safetensors/pin_intent.rs` maps the manifest clipboard onto head groups in a stock Qwen3.5 DeltaNet layer and composes the result with the other checkpoint edits.
 
 - `cartridge_compile/input_specs/margin_assist.rs` resolves a measured one-token assist into consecutive physical obligations before capture hydration is consumed. It requires per-site direction, native margin, commitment, and upstream mount evidence.
+
+`export_safetensors/qwen/certified.rs` verifies each audited native or widened BF16 gate, up and down triplet in the staged checkpoint before publication. Certified exports require the full measured bank set and reject additional export-only edits.

@@ -78,6 +78,8 @@ impl From<&LayerNativeMlpReplaceSpec> for WireNativeMlpReplaceSpecJson {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeadwindAudit {
     #[serde(default)]
+    pub executable_sha256: String,
+    #[serde(default)]
     pub evidence_sha256: String,
     #[serde(default)]
     pub guard_twin_count: usize,
@@ -97,6 +99,8 @@ pub struct HeadwindAudit {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginAssistAudit {
+    #[serde(default)]
+    pub executable_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank: Option<portia_core::WireBankKey>,
     pub layer: usize,

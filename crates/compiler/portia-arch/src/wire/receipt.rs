@@ -258,7 +258,8 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
             .iter()
             .all(crate::wire::audit::deltanet::DeltaNetControlAudit::passed),
         margin_assists_ok: r.margin_assists.iter().all(|audit| {
-            (3.0..=5.0).contains(&audit.microturn_degrees)
+            valid_sha(&audit.executable_sha256)
+                && (3.0..=5.0).contains(&audit.microturn_degrees)
                 && audit.clear_pivots > 0
                 && audit.deficient_pivots > 0
                 && audit.released_rows > 0
@@ -266,7 +267,8 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
                 && (0.0..=0.02).contains(&audit.max_relative_release)
         }),
         headwind_ok: r.headwind_audits.iter().all(|audit| {
-            (2..=8).contains(&audit.channels.len())
+            valid_sha(&audit.executable_sha256)
+                && (2..=8).contains(&audit.channels.len())
                 && audit
                     .channels
                     .iter()
@@ -291,6 +293,13 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
             .iter()
             .all(crate::wire::audit::reflex::ReflexClampAudit::passed),
     }
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 const fn default_leak_ceiling() -> f64 {
