@@ -33,8 +33,8 @@ impl RegisteredRailCapture {
             "invalid consumer capture filename");
         let base = dir.canonicalize()?;
         let path = base.join(name).canonicalize()?;
-        ensure!(path.starts_with(&base) && hash_file(&path)? == witness.capture_sha256,
-            "physical rail capture escaped custody or changed");
+        ensure!(path.starts_with(&base), "physical rail capture escaped its registered directory");
+        ensure!(hash_file(&path)? == witness.capture_sha256, "physical rail capture digest mismatch");
 
         let (_, header) = read_safetensors_header(&path)?;
         let metadata = header.metadata().as_ref().context("missing physical consumer provenance")?;
