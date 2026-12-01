@@ -97,7 +97,7 @@ pub(super) fn emit_subquery(
         from.each_ref().map(String::as_str),
     );
     let (extra_scalar, extra_exists) = if allow_correlation {
-        (" | anal_inner_scalar", " | anal_inner_exists")
+        (" | anal_alias_inner_scalar", " | anal_alias_inner_exists")
     } else {
         ("", "")
     };

@@ -256,12 +256,14 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
     ));
     for (sql, expected) in [
         ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction j WHERE j.pid = p.id);", true),
+        ("SELECT p.id FROM parent p WHERE NOT EXISTS (SELECT 1 FROM junction WHERE pid = p.id);", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT cte.id FROM cte;", true),
         ("WITH cte AS (SELECT p.id FROM parent p) SELECT * FROM cte;", true),
         ("WITH cte AS (SELECT id FROM parent) SELECT p.* FROM junction p;", true),
         ("WITH cte AS (SELECT id FROM junction) SELECT p.* FROM parent p;", false),
         ("WITH parent AS (SELECT id FROM junction) SELECT * FROM parent;", true),
         ("WITH PARENT AS (SELECT id FROM junction) SELECT * FROM parent;", true),
+        ("WITH parent(number) AS (SELECT id FROM junction) SELECT * FROM parent;", true),
         ("WITH PaReNt AS (SELECT id FROM junction) SELECT * FROM parent;", false),
         ("WITH parent AS (SELECT j.id FROM junction j) SELECT parent.* FROM parent;", true),
         ("WITH q AS (SELECT id FROM junction), parent AS (SELECT id FROM q) SELECT * FROM parent;", true),
