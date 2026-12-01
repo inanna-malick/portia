@@ -81,6 +81,9 @@ pub fn export_zero_widen_checkpoint_with_family(
         emitted_banks: Vec::new(),
         source_compatibility,
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
+            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
+            .transpose()?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,
@@ -362,6 +365,9 @@ pub(super) fn export_inkling_3d_cartridge(
         emitted_banks,
         source_compatibility: prov.compatibility_key.as_deref().cloned(),
         patch_receipt: staged.patch_receipt().clone(),
+        installed_substrate: staged.stage_dir().join("tokenizer.json").try_exists()?
+            .then(||portia_arch::wire::deployment::InstalledSubstrate::from_staged(staged.stage_dir(), staged.patch_receipt()))
+            .transpose()?,
         physical_targets,
         qwen3_fim_rows_sha256_before: None,
         qwen3_fim_rows_sha256_after: None,

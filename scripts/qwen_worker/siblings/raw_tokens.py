@@ -252,7 +252,7 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
             engine.select_kv_slot(slot_id)
             slot = engine._current_slot()
             append_ids = [int(t) for t in (req.get("append_token_ids") or [])]
-            target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}))
+            target_bank = resolve_fallback_bank_key(bank, getattr(engine, "cartridges", {}), getattr(engine, "_verified_release", None))
             if getattr(slot, "mux_spec_sha256", None) is not None:
                 full_ids = [int(t) for t in slot.session_token_ids] + append_ids
                 if not full_ids:

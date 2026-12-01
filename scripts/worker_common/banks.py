@@ -182,12 +182,14 @@ def require_dynamic_mountable(raw: dict[str, Any]) -> None:
             raise ValueError(f"{name} requires a physically exported checkpoint; run export-safetensors")
 
 
-def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
+def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int, verified_release=None) -> None:
     """Validate every mounted MLP slot entry's dimensions, bounds, non-overlap, and finite weights."""
-    require_dynamic_mountable(raw)
+    require_dynamic_mountable(raw, verified_release)
     cartridge_family(raw)
     capacity = raw.get("widened_slots")
-    if not isinstance(capacity, int) or isinstance(capacity, bool) or not 1 <= capacity <= 128:
+    passthrough = verified_release is not None and not verified_release.steered
+    minimum = 0 if passthrough else 1
+    if not isinstance(capacity, int) or isinstance(capacity, bool) or not minimum <= capacity <= 128:
         raise ValueError("Invalid widened_slots: expected 1..128")
     hdr = raw.get("header") or {}
     if raw.get("base_intermediate_size", base_m) != base_m or hdr.get("base_intermediate_size", base_m) != base_m:
@@ -231,7 +233,7 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
                         raise ValueError(f"Invalid dimensions for {key}")
                     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for r in vals for v in r):
                         raise ValueError(f"Nonfinite or invalid weight in {key}")
-    if not entry_count:
+    if not entry_count and not passthrough:
         raise ValueError("Empty executable cartridge")
     validate_mlp_slot_ownership(bank_map, permanent)
 
@@ -410,9 +412,11 @@ def token_pair_wire_bytes(bank: Any, token_id: int) -> bytes:
     return f"{canonical_manifest_bank(bank)}\t{int(token_id)}\n".encode("utf-8")
 
 
-def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
+def resolve_fallback_bank_key(bank: Any, available_banks: Any, release=None) -> str:
     """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `BASE_BANK`."""
     bank_key = canonical_manifest_bank(bank)
+    if release is not None:
+        return release.resolve(bank_key, available_banks)
     return bank_key if bank_key != BASE_BANK and bank_key in available_banks else BASE_BANK
 
 

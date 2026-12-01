@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from worker_common.checkpoint.verified_banks import inspect_bank_release
 from worker_common.banks import (
     _GPT2_UNICODE_TO_BYTE,
     _clone_past_key_values,
@@ -151,13 +152,15 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         )
 
         if raw_bundle is not None:
+            release = inspect_bank_release(raw_bundle, resolved, cpath, hashlib.sha256(cartridge_bytes).hexdigest())
             validate_bundle_tensors(
                 raw_bundle,
                 d_model=self.d_model,
                 base_m=self.base_intermediate_size,
                 num_layers=len(decoder_layers),
+                verified_release=release,
             )
-            self._load_and_widen_cartridge_bundle(raw_bundle)
+            self._load_and_widen_cartridge_bundle(raw_bundle, release)
             # Perform initial mount to `Base` (installing permanent_static if any) before reporting executable_ready:
             self._mount_bank("Base")
         else:
@@ -263,6 +266,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         artifact_family: str | None = None
         raw_bundle: dict[str, Any] | None = None
 
+        release = None
         if cartridge_path is not None:
             cpath = resolve_cartridge_file(Path(cartridge_path))
             raw_bytes = cpath.read_bytes()
@@ -303,7 +307,8 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                     capabilities=_QWEN_CAPABILITIES,
                     allow_mismatch=allow_mismatch,
                 )
-            new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle)
+            release = inspect_bank_release(raw_bundle, prov.get("resolved_model_path") or prov.get("resolved_local_path"), cpath, manifest_sha)
+            new_carts, new_perm, new_grams, new_mods, max_hi = self._stage_validated_bundle_maps(raw_bundle, release)
             if max_hi > self.extended_intermediate_size:
                 added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
                 self._widen_mlp_layers(self.base_intermediate_size, added)
@@ -314,9 +319,11 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         prev_perm = getattr(self, "permanent_static_layers", {})
         prev_grams = getattr(self, "manifest_mode_grammars", {})
         prev_mods = set(getattr(self, "modified_layers", set()) or set())
+        prev_release = getattr(self, "_verified_release", None)
         prev_sha = getattr(self, "_mounted_banks_sha256", None)
         prev_bank = getattr(self, "active_bank", "Base")
 
+        self._verified_release = release
         self.cartridges = new_carts
         self.permanent_static_layers = new_perm
         self.manifest_mode_grammars = new_grams
@@ -326,6 +333,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             self._mount_bank("Base")
         except BaseException:
             if not getattr(self, "_worker_poisoned", False):
+                self._verified_release = prev_release
                 self.cartridges = prev_carts
                 self.permanent_static_layers = prev_perm
                 self.manifest_mode_grammars = prev_grams
@@ -345,6 +353,9 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
             torch_mod=self.torch,
             compute_dtype=getattr(self, "load_dtype", None),
         )
+
+        if release is not None:
+            self._mounted_banks_sha256 = release.replay_sha256
 
         slots, _ = self._ensure_kv_slot_table()
         self._write_model_rope_deltas(None)

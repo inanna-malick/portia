@@ -160,7 +160,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
             provenance_record: layer_manifest.provenance_record.clone(),
-            compilation: layer_manifest.compilation,
+            compilation: layer_manifest.compilation.clone(),
             placement_study: layer_manifest.placement_study,
             placement_profile: layer_manifest.placement_profile.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,

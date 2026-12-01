@@ -46,8 +46,9 @@ class _ManifestLoader:
         gate_cap: float = 4.0,
         up_cap: float = 25.0,
         device: Any = "cpu",
+        verified_release=None,
     ) -> _pkg.VisitStepSidecarBank:
-        require_dynamic_mountable(raw)
+        require_dynamic_mountable(raw, verified_release)
         _pkg.cartridge_family(raw)
         sc_spec = raw.get("softcapped_swiglu")
         if isinstance(sc_spec, dict):
@@ -65,6 +66,7 @@ class _ManifestLoader:
         if not isinstance(bank_map, dict) or not isinstance(permanent, dict):
             raise ValueError("banks and permanent_static must be site maps")
 
+        passthrough = verified_release is not None and not verified_release.steered
         is_vocab_only = bool(raw_vpatches) and not bank_map and not permanent
         capacity = raw.get("widened_slots", 0 if is_vocab_only else None)
         if (
@@ -72,7 +74,7 @@ class _ManifestLoader:
             or isinstance(capacity, bool)
             or capacity < 0
             or capacity > 128
-            or (capacity == 0 and not is_vocab_only)
+            or (capacity == 0 and not (is_vocab_only or passthrough))
         ):
             raise ValueError(f"Invalid widened_slots {capacity!r}: expected 1..128 (or 0 on vocab-only manifests)")
 
@@ -246,11 +248,12 @@ class _ManifestLoader:
                         )
                         out.mount_sidecar(bank_name, sidecar)
 
-        if not entry_count and not out._vocab_patches:
+        if not entry_count and not out._vocab_patches and not passthrough:
             raise ValueError("Empty executable sidecar cartridge")
         for (b_name, v_step), s_set in occupied.items():
             if b_name != "__permanent_static__" and s_set.intersection(
                 occupied.get(("__permanent_static__", v_step), set())
             ):
                 raise ValueError(f"Permanent static and dynamic slots overlap at visit_step {v_step}")
+        out.verified_release = verified_release
         return out

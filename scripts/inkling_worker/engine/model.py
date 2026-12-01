@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from .. import engine as _pkg
 
+from worker_common.checkpoint.verified_banks import inspect_bank_release
+
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -203,6 +205,9 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         if cartridge_bundle is not None:
             self.sidecar_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
                 cartridge_bundle,
+                verified_release=inspect_bank_release(cartridge_bundle, provenance.get("resolved_model_path"),
+                                                      provenance.get("cartridge_path"), provenance.get("cartridge_sha256"),
+                                                      inkling=True),
                 d_model=self.d_model,
                 base_m=self.base_intermediate_size,
                 topology=self.topology,
@@ -281,6 +286,9 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
                     h_sb.update(b_name.encode("utf-8") + b"\0")
                 mounted_sha = h_sb.hexdigest()
 
+        release = getattr(getattr(self, "sidecar_bank", None), "verified_release", None)
+        if release is not None:
+            mounted_sha = release.replay_sha256
         eff_cart_fam = (
             cartridge_family_override
             if cartridge_family_override is not None
@@ -323,6 +331,8 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         sb = getattr(self, "sidecar_bank", None)
         if sb is None or not bool(sb.is_mounted):
             return "stock"
+        if getattr(sb, "verified_release", None) is not None:
+            return sb.verified_release.replay_sha256
         raw_csha = self.runtime_provenance.get("cartridge_sha256")
         if isinstance(raw_csha, str) and len(raw_csha) == 64:
             return raw_csha.lower()
@@ -393,6 +403,8 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
         bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_bundle,
+            verified_release=inspect_bank_release(raw_bundle, self.runtime_provenance.get("resolved_model_path"),
+                                                  blob_path, valid, inkling=True),
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
             topology=self.topology,
@@ -400,7 +412,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             up_cap=up_cap,
             device=self.device,
         )
-        bank._overlay_sha = valid
+        bank._overlay_sha = bank.verified_release.replay_sha256 if bank.verified_release is not None else valid
         bank.bind_model(self.model, self.text_model)
         self._overlay_banks_by_sha[valid] = bank
         while len(self._overlay_banks_by_sha) > 16:
@@ -631,6 +643,8 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
         )
         new_bank = _pkg.VisitStepSidecarBank.from_cartridge_manifest(
             raw_bundle,
+            verified_release=inspect_bank_release(raw_bundle, self.runtime_provenance.get("resolved_model_path"),
+                                                  blob_path, sha, inkling=True),
             d_model=self.d_model,
             base_m=self.base_intermediate_size,
             topology=self.topology,
@@ -638,7 +652,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             up_cap=up_cap,
             device=self.device,
         )
-        new_bank._overlay_sha = sha if bool(new_bank.is_mounted) else "stock"
+        new_bank._overlay_sha = new_bank.verified_release.replay_sha256 if new_bank.verified_release is not None else (sha if new_bank.is_mounted else "stock")
 
         old_bank = self.sidecar_bank
         old_bank.unbind_model()

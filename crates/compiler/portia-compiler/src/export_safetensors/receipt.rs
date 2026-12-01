@@ -80,6 +80,9 @@ pub struct ExportSafetensorsReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_compatibility: Option<CheckpointCompatibilityKey>,
     pub patch_receipt: PatchReceipt,
+    /// Executable checkpoints with a tokenizer can serve as the native substrate for a later bank release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_substrate: Option<portia_arch::wire::deployment::InstalledSubstrate>,
     pub physical_targets: Vec<EmittedTensorTargetReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen3_fim_rows_sha256_before: Option<String>,
