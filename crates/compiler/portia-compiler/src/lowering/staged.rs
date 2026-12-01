@@ -12,6 +12,7 @@ mod archive;
 pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
 mod calibration;
 mod native;
+pub mod online;
 pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};
 mod replay;
 mod verify;

@@ -282,6 +282,8 @@ impl StageReplay {
                             None => return Err(err("receiver row has no signed polarity")),
                         };
                         role == origin.role
+                            || matches!(t,TriggerHandle::Locus(locus) if stage.benign_contrasts.contains(&(locus,l)))
+                                && origin.role == EvidenceRole::Negative
                     }
                     ReceiverInput::Off(..) => origin.role != EvidenceRole::Positive,
                     ReceiverInput::HeadwindGuard(t, l, kind) => {
