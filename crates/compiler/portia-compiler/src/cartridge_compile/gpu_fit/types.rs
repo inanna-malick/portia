@@ -171,12 +171,15 @@ pub struct EvidenceRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalFitHistories {
+    /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
     pub tapes: Vec<crate::lowering::CaptureHistory>,
     pub rows: BTreeMap<String,Vec<Option<usize>>>,
 }
 
 impl PhysicalFitHistories {
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();
