@@ -392,7 +392,7 @@ impl Observations {
             circuit: Some(circuit.clone()),
             capture_stages: circuit.capture_plan()?.stages,
             fitting: Some(crate::cartridge_compile::gpu_fit::FitProgram {
-                required_packs: BTreeSet::from([NAMES[3].into()]),
+                required_packs: BTreeSet::from(NAMES.map(String::from)),
                 ..Default::default()
             }),
             sidecar_bindings: vec![

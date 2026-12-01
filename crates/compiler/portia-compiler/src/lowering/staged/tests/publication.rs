@@ -152,6 +152,21 @@ pub(super) fn exercise(
         release.physical_executable_sha256()?
     );
     assert_eq!(receipt.plan_sha256, archive.plan_sha256);
+    assert_eq!(
+        receipt.required_packs,
+        BTreeSet::from(super::NAMES.map(String::from))
+    );
+    for (duty, name) in super::NAMES.iter().enumerate() {
+        let enrolled = |fold| {
+            stock
+                .pick(duty, fold, Kind::Failed)
+                .iter()
+                .map(|r| r.world_id.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(receipt.packs[*name].fit, enrolled(EvidenceFold::Fit));
+        assert_eq!(receipt.packs[*name].guard, enrolled(EvidenceFold::Guard));
+    }
     let expected_worlds = |fold| {
         stock
             .rows
