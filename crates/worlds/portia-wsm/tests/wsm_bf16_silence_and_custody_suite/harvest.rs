@@ -133,6 +133,13 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .get("stochastic_rescue.negative_activations")
         .expect("expected non-empty negative_activations in sidecar");
     let pair = parsed_spec.options.sibling_pairs.iter().find_map(|p| p.pre_decision().filter(|r| r.positive != r.negative)).unwrap();
+    for (role, gate_rows) in [("positive", pos_acts), ("negative", neg_acts)] {
+        let residuals = &sc_mats[&format!("stochastic_rescue.{role}_residuals")];
+        assert_eq!(gate_rows.len(), residuals.len());
+        for (gate, residual) in gate_rows.iter().zip(residuals) {
+            assert_eq!(gate.iter().map(|v| v * 2.0).collect::<Vec<_>>(), *residual);
+        }
+    }
     assert_eq!(pos_acts[0], pair.positive);
     assert_eq!(neg_acts[0], pair.negative);
     let write = &parsed_spec.options.slot_obligations[0].target_readout_vector;

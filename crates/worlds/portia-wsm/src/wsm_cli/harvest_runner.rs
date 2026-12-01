@@ -4,7 +4,7 @@
 mod boundary;
 mod root_rows;
 pub(super) mod supervision;
-use supervision::{GateRows, HarvestFitWitness, HarvestSupervisionMode};
+use supervision::{GateActivation, GateRows, HarvestFitWitness, HarvestSupervisionMode};
 mod twin_fallback;
 
 use super::prompt::CheckpointChatTemplateStyle;
@@ -76,7 +76,7 @@ struct HarvestRows {
     sibling_pairs: Vec<SiblingPairObservation>,
     root_records: Vec<WsmHarvestRootRecord>,
     zero_pass_roots: Vec<WsmHarvestRootRecord>,
-    twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<Vec<f64>>)>,
+    twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<GateActivation>)>,
 }
 
 pub(super) struct WsmHarvestConfig<'a> {
@@ -261,6 +261,8 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     for (&mode, group) in &groups {
         sidecar_map.insert(format!("{}.positive_activations", mode.obligation()), group.on.as_slice());
         sidecar_map.insert(format!("{}.negative_activations", mode.obligation()), group.off.as_slice());
+        sidecar_map.insert(format!("{}.positive_residuals", mode.obligation()), group.on_residuals.as_slice());
+        sidecar_map.insert(format!("{}.negative_residuals", mode.obligation()), group.off_residuals.as_slice());
     }
     if !prompt_end_rows.is_empty() {
         sidecar_map.insert(
@@ -391,6 +393,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             lowered_circuit_plan_v2: plan,
         },
         options: CategoryCompileOptions {
+            fit_evidence: supervision::fit_evidence(&groups),
             model_family: Some(resolved_family),
             checkpoint_revision,
             base_intermediate_size: base_inter,

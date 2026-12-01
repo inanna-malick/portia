@@ -53,7 +53,7 @@ impl HarvestCapture<'_> {
         let mut sibling_pairs: Vec<SiblingPairObservation> = Vec::new();
         let mut root_records: Vec<WsmHarvestRootRecord> = Vec::with_capacity(roots);
         let mut zero_pass_roots: Vec<WsmHarvestRootRecord> = Vec::new();
-        let mut twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<Vec<f64>>)> =
+        let mut twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<GateActivation>)> =
             Vec::with_capacity(roots);
 
         for root_idx in 0..roots {
@@ -168,7 +168,7 @@ impl HarvestCapture<'_> {
                     bank: CartridgeBank::Base,
                     kv_slot: None,
                     capture_layers: vec![inspect_layer],
-                    capture_residual: false,
+                    capture_residual: true,
                     record_post_eos_final_forward: false,
                     sidecar_safetensors_out: Some(world_sc_path.clone()),
                     emit_sidecar_blob: false,
@@ -205,31 +205,13 @@ impl HarvestCapture<'_> {
                 reply.sidecar_sha256.as_deref(),
                 &world_id,
             )?;
-            let pre_key = format!("pre_divergence.{inspect_layer}");
             let post_key = format!("post_divergence_mean.{inspect_layer}");
-            let pe_key = format!("prompt_end.{inspect_layer}");
             let lk = LayerIndex::new(inspect_layer);
-            let mut target_pe_opt: Option<Vec<f64>> = None;
-            if let Some(pe_mat) = world_sc_mats.as_ref().and_then(|m| m.get(&pe_key)) {
-                if let Some(first_pe) = pe_mat.first() {
-                    prompt_end_rows.push(first_pe.clone());
-                    target_pe_opt = Some(first_pe.clone());
-                }
-            }
-            if target_pe_opt.is_none() {
-                target_pe_opt = reply.pairwise_cursors.iter().find_map(|pw| {
-                    pw.pre_divergence_cursor
-                        .as_ref()
-                        .filter(|c| c.k_div == 0)
-                        .and_then(|c| {
-                            c.lane_a_layers
-                                .get(&lk)
-                                .or_else(|| c.lane_b_layers.get(&lk))
-                        })
-                        .map(|st| st.pre_mlp.clone())
-                });
-            }
-
+            let target_pe_opt = world_sc_mats.as_ref().and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, 0))
+                .or_else(|| reply.pairwise_cursors.iter()
+                    .filter_map(|pw| pw.pre_divergence_cursor.as_ref()).filter(|c| c.k_div == 0)
+                    .find_map(|c| c.lane_a_layers.get(&lk).or_else(|| c.lane_b_layers.get(&lk)).and_then(GateActivation::captured)));
+            if let Some(pe) = &target_pe_opt { prompt_end_rows.push(pe.pre_mlp.clone()); }
             let mut lane_states = Vec::with_capacity(lanes);
             let mut lane_has_eq = Vec::with_capacity(lanes);
             let mut pass_lanes = 0usize;
@@ -274,7 +256,7 @@ impl HarvestCapture<'_> {
                 if let Some(stem_mat) = world_sc_mats.as_ref().and_then(|m| m.get(&ref_stem_key)) {
                     stock_pass_off_rows.extend(stem_mat.iter().cloned());
                 } else if let Some(ref pe0) = target_pe_opt {
-                    stock_pass_off_rows.push(pe0.clone());
+                    stock_pass_off_rows.push(pe0.pre_mlp.clone());
                 }
             }
 
@@ -299,48 +281,15 @@ impl HarvestCapture<'_> {
                         (lane_states[b_i], lane_has_eq[b_i]), equation_trigger_cursor) else { continue };
                     let k_div = pw.k_div.expect("checked is_some");
 
-                    let pre_a = world_sc_mats
-                        .as_ref()
-                        .and_then(|m| m.get(&pre_key))
-                        .and_then(|rows| rows.get(2 * cur_ord).cloned())
-                        .or_else(|| {
-                            pw.pre_divergence_cursor
-                                .as_ref()
-                                .filter(|c| c.k_div == k_div)
-                                .and_then(|c| c.lane_a_layers.get(&lk))
-                                .map(|st| st.pre_mlp.clone())
-                        })
-                        .or_else(|| {
-                            if k_div == 0 {
-                                world_sc_mats
-                                    .as_ref()
-                                    .and_then(|m| m.get(&pe_key))
-                                    .and_then(|rows| rows.get(a_i).cloned())
-                            } else {
-                                None
-                            }
-                        });
-                    let pre_b = world_sc_mats
-                        .as_ref()
-                        .and_then(|m| m.get(&pre_key))
-                        .and_then(|rows| rows.get(2 * cur_ord + 1).cloned())
-                        .or_else(|| {
-                            pw.pre_divergence_cursor
-                                .as_ref()
-                                .filter(|c| c.k_div == k_div)
-                                .and_then(|c| c.lane_b_layers.get(&lk))
-                                .map(|st| st.pre_mlp.clone())
-                        })
-                        .or_else(|| {
-                            if k_div == 0 {
-                                world_sc_mats
-                                    .as_ref()
-                                    .and_then(|m| m.get(&pe_key))
-                                    .and_then(|rows| rows.get(b_i).cloned())
-                            } else {
-                                None
-                            }
-                        });
+                    let capture_at = |lane, row, inline: Option<&portia_core::CapturedLayerState>| {
+                        let mats = world_sc_mats.as_ref();
+                        mats.and_then(|m| GateActivation::read(m, "pre_divergence", inspect_layer, row))
+                            .or_else(|| inline.and_then(GateActivation::captured))
+                            .or_else(|| if k_div == 0 { mats.and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, lane)) } else { None })
+                    };
+                    let cursor = pw.pre_divergence_cursor.as_ref().filter(|c| c.k_div == k_div);
+                    let pre_a = capture_at(a_i, 2*cur_ord, cursor.and_then(|c| c.lane_a_layers.get(&lk)));
+                    let pre_b = capture_at(b_i, 2*cur_ord+1, cursor.and_then(|c| c.lane_b_layers.get(&lk)));
                     let (Some(pre_a), Some(pre_b)) = (pre_a, pre_b) else {
                         bail!(
                         "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
@@ -389,11 +338,11 @@ impl HarvestCapture<'_> {
                         world_weight: 1.0,
                         capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
                             offset: k_div,
-                            positive: gate_on,
-                            negative: gate_off,
+                            positive: gate_on.pre_mlp,
+                            negative: gate_off.pre_mlp,
                         }),
                         post_means,
-                    }));
+                    }, gate_on.residual, gate_off.residual));
                 }
             } else if !skip_root_pos {
                 for a_i in 0..lanes {
@@ -415,14 +364,9 @@ impl HarvestCapture<'_> {
                             "missing pre_divergence activation row at layer {inspect_layer} for {world_id} lanes ({a_i}, {b_i}) at k_div={k_div}"
                         );
                         }
-                        let pe_mat = (k_div == 0)
-                            .then(|| world_sc_mats.as_ref().and_then(|m| m.get(&pe_key)))
-                            .flatten();
-                        let (Some(ra), Some(rb)) = (
-                            pe_mat.and_then(|r| r.get(a_i).cloned()),
-                            pe_mat.and_then(|r| r.get(b_i).cloned()),
-                        ) else {
-                            continue;
+                        let pe = |lane| world_sc_mats.as_ref().and_then(|m| GateActivation::read(m, "prompt_end", inspect_layer, lane));
+                        let (Some(ra), Some(rb)) = (pe(a_i), pe(b_i)) else {
+                            bail!("missing prompt-end residual or gate feature for {world_id} lanes {a_i}/{b_i}")
                         };
                         let (gate_on, gate_off) = side.order(ra, rb);
                         let (pos_idx, neg_idx) = side.order(a_i, b_i);
@@ -435,11 +379,11 @@ impl HarvestCapture<'_> {
                             world_weight: 1.0,
                             capture: SiblingCapture::PreDecision(StrictPreDecisionPair {
                                 offset: k_div,
-                                positive: gate_on,
-                                negative: gate_off,
+                                positive: gate_on.pre_mlp,
+                                negative: gate_off.pre_mlp,
                             }),
                             post_means: None,
-                        }));
+                        }, gate_on.residual, gate_off.residual));
                     }
                 }
             }
@@ -447,7 +391,7 @@ impl HarvestCapture<'_> {
             let n_wp = world_pairs.len();
             if n_wp > 0 {
                 let w_inv = 1.0 / (n_wp as f64);
-                for (mode, mut wp) in world_pairs {
+                for (mode, mut wp, on_residual, off_residual) in world_pairs {
                     wp.world_weight = w_inv;
                     if let Some(rows) = wp.pre_decision() {
                         let distinct = if exact_bf16_zero {
@@ -456,7 +400,9 @@ impl HarvestCapture<'_> {
                             rows_l2_distinct(&rows.positive, &rows.negative)
                         };
                         if distinct {
-                            groups.entry(mode).or_default().push(rows.positive.clone(), rows.negative.clone(),
+                            groups.entry(mode).or_default().push(
+                                GateActivation { pre_mlp: rows.positive.clone(), residual: on_residual },
+                                GateActivation { pre_mlp: rows.negative.clone(), residual: off_residual },
                                 &pair.root_id, HarvestFitWitness::Sibling { pair_id: wp.pair_id.clone() });
                         }
                     }
