@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + Clarabel + GQA ASID + AlphaEdit+ + Concolic MAP-Elites)"
 
 [dependencies]
+portia-sql-types.workspace = true
 portia-compiler-inkling.workspace = true
 portia-numerics.workspace = true
 

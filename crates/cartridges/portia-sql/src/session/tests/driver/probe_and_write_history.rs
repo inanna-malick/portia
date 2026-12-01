@@ -6,7 +6,10 @@ use portia_core::{Mode, WriteConfirmState};
 fn distinct_read_drilldown_has_a_scaled_threshold_and_one_strike_repeats() {
     for probed_count in [1usize, 4] {
         let setup: String = (0..probed_count).map(|index| format!("CREATE TABLE t{index}(id INTEGER);")).collect();
-        let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
+            &setup,
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         driver.mark_all_tables_probed().unwrap();
         let threshold = 5.max(probed_count + 2);
         for index in 0..threshold {
@@ -23,7 +26,10 @@ fn distinct_read_drilldown_has_a_scaled_threshold_and_one_strike_repeats() {
 
 #[test]
 fn cursor_result_attaches_current_task_completed_select() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (1);").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (1);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.mark_all_tables_probed().unwrap();
     for (sql, kind) in [("SELECT id FROM sample;", "rows"), ("SELECT id FROM sample WHERE id = 2;", "empty")] {
         driver.begin_new_task();
@@ -38,12 +44,16 @@ fn cursor_result_attaches_current_task_completed_select() {
 #[test]
 fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_backend() {
     let mem_driver =
-        LiveSqlSessionDriver::open_target(crate::DbTarget::SqliteMemory, false).unwrap();
+        LiveSqlSessionDriver::open(
+            crate::DbTarget::SqliteMemory,
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
     assert_eq!(mem_driver.dialect(), crate::SqlDialectKind::Sqlite);
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          CREATE VIEW v_pops AS SELECT facility_id, pop_code FROM pop_facilities;
-         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');"
+         INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(!driver.catalog_discovered());
@@ -104,7 +114,7 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
 fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_history_resets() {
     use crate::PendingWriteObligation;
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
         portia_core::SessionWritePolicy::YoloWrites,
@@ -181,7 +191,7 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 
 #[test]
 fn readonly_toggle_restores_yolo_policy_and_reserved_keyword_table_tracks_clean_epoch() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE products (id INTEGER PRIMARY KEY, price INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE \"order\" (\"index\" INTEGER PRIMARY KEY, note TEXT NOT NULL);
@@ -248,7 +258,7 @@ fn readonly_toggle_restores_yolo_policy_and_reserved_keyword_table_tracks_clean_
 #[test]
 fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_changes() {
     use crate::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE sites(id INTEGER PRIMARY KEY, capacity INTEGER);
          CREATE TABLE crews(id INTEGER PRIMARY KEY);
          CREATE VIEW site_report AS SELECT id, capacity FROM sites;
@@ -323,7 +333,7 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
         ),
         "post-write verification SELECT * must be unblocked after idempotent write"
     );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
     let noop_verify = driver.execute_turn(Mode::Read, select, |_| unreachable!());
     assert_eq!(
         noop_verify.operation,
@@ -355,12 +365,12 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
 
     let write = driver.execute_turn(Mode::Write, "UPDATE sites SET capacity = 15 WHERE id = 1;", |_| unreachable!());
     assert!(write.ok, "{write:?}");
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
     let premature = driver.execute_turn(Mode::Result, "RETURN rows\nDone", |_| unreachable!());
     assert!(!premature.ok);
     let verification = driver.execute_turn(Mode::Read, select, |_| unreachable!());
     assert_eq!(verification.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
-    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert!(!driver.task_epistemic_phase().commit.awaiting_verification());
     let ver_wire = format_observation_wire_chunk(&verification).unwrap();
     assert!(ver_wire.contains("-- session_tx: committed UPDATE sites (1 row(s) affected); UPDATE sites (1 row(s) affected)"));
     let ParsedSqlToolResponse::ReadOk {
@@ -399,7 +409,7 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
     let inserts: String = (1..=25)
         .map(|i| format!("INSERT INTO metrics VALUES({i}, {});", i * 10))
         .collect();
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         &format!("CREATE TABLE metrics(id INTEGER PRIMARY KEY, val INTEGER); {inserts}"),
         portia_core::SessionWritePolicy::YoloWrites,
     )
@@ -447,7 +457,10 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
 
 #[test]
 fn empty_catalog_result_requires_discovery_and_rejects_the_rows_cursor() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let empty = "RETURN empty\nNo tables.";
     assert!(driver.payload_grammar_spec(Mode::Result).is_err());
     assert!(!driver.execute_turn(Mode::Result, empty, |_| unreachable!()).ok);
@@ -461,7 +474,10 @@ fn empty_catalog_result_requires_discovery_and_rejects_the_rows_cursor() {
 fn describe_only_unlocks_complete_blocks_and_omitted_tables_can_be_retried() {
     let column = "x".repeat(18_000);
     let setup = format!("CREATE TABLE first_table({column} TEXT); CREATE TABLE second_table({column} TEXT);");
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let first = driver.execute_turn(Mode::Probe, "DESCRIBE first_table, second_table;", |_| unreachable!());
     let wire = format_observation_wire_chunk(&first).unwrap();
     assert!(first.ok && wire.len() <= MAX_WIRE_PROBE_BYTES);
@@ -487,15 +503,18 @@ fn describe_reserves_the_omission_notice_at_the_exact_budget_boundary() {
     assert!(partial.ends_with("-- (2 DESCRIBE blocks omitted due to wire budget)"));
     assert!(partial.len() <= exact_pair);
     let setup = format!("CREATE TABLE too_wide({} TEXT);", "x".repeat(DESCRIBE_BODY_BYTES));
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let obs = driver.execute_turn(Mode::Probe, "DESCRIBE too_wide;", |_| unreachable!());
     assert!(!obs.ok && obs.error.unwrap().contains("too_wide"));
     assert!(driver.probed_table_names().is_empty());
 }
 
 #[test]
-fn only_direct_targets_discharge_write_obligations_across_tasks() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+fn observed_trigger_targets_and_direct_targets_have_independent_verification() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
          CREATE TABLE flap_events (flap_id INTEGER PRIMARY KEY AUTOINCREMENT, router_id INTEGER NOT NULL, note TEXT NOT NULL);
          CREATE TABLE notes (note_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
@@ -519,16 +538,17 @@ fn only_direct_targets_discharge_write_obligations_across_tasks() {
     assert!(w1.ok, "{w1:?}");
     assert!(w1.write_commit_receipt.unwrap().mutated_tables.contains(&TableName::from("flap_events")));
     driver.begin_new_task();
-    assert!(driver.has_unverified_writes() && !driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.has_unverified_writes());
+    assert_eq!(driver.task_epistemic_phase().commit, crate::TaskCommitState::None);
     let w2 = driver.execute_turn(
         Mode::Write,
         "UPDATE notes SET body = 'acked' WHERE note_id = 10;",
         |_| unreachable!(),
     );
     assert!(w2.ok, "{w2:?}");
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
 
-    // The trigger table can provide candidate rows, while both obligations remain.
+    // This read verifies the observed trigger effect from the previous task.
     let r_child_1 = driver.execute_turn(
         Mode::Read,
         "SELECT flap_id, note FROM flap_events WHERE router_id = 1;",
@@ -536,9 +556,9 @@ fn only_direct_targets_discharge_write_obligations_across_tasks() {
     );
     assert_eq!(
         r_child_1.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    assert!(driver.task_epistemic_phase().commit.awaiting_verification());
 
     // Repeating the identical `flap_events` read at the same `db_version` is `Candidate` (one-shot!)
     // and latches `repeated_read`:
@@ -563,7 +583,7 @@ fn only_direct_targets_discharge_write_obligations_across_tasks() {
         r_notes.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
-    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+    assert_eq!(driver.task_epistemic_phase().commit, crate::TaskCommitState::Verified);
     assert!(driver.has_unverified_writes());
     assert!(driver.execute_turn(Mode::Result, "RETURN rows\nCurrent notes.", |_| unreachable!()).ok);
     let other_member = driver.execute_turn(
@@ -588,7 +608,8 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
     );
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE sensors (id INTEGER PRIMARY KEY, reading INTEGER NOT NULL);
-         INSERT INTO sensors VALUES (1, 42), (2, 84);"
+         INSERT INTO sensors VALUES (1, 42), (2, 84);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
@@ -647,7 +668,7 @@ fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combina
 
 #[test]
 fn readonly_opened_session_is_monotonically_locked_and_cannot_escalate_via_set_read_only_false() {
-    let mut ro_session = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut ro_session = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
          INSERT INTO items VALUES (1, 'anchor');",
         SessionWritePolicy::ReadOnly,

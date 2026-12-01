@@ -17,11 +17,12 @@ use std::collections::BTreeSet;
 fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1), (2);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     driver.mark_all_tables_probed().unwrap();
     let prior = driver.execute_read("prior".into(), "SELECT id FROM items WHERE id = 1;");
     assert!(prior.ok, "{prior:?}");
-    driver.write_ledger.record_committed_write(driver.dialect_table_name("items"));
+    driver.write_ledger.record_committed_write([driver.dialect_table_name("items")]);
     let task = driver.task.clone();
     let ledger = driver.write_ledger.clone();
     let cursor = driver.session_last_read.clone();
@@ -34,7 +35,8 @@ fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification()
     assert_eq!(outcome.rows.len(), 2);
     let handoff = crate::session::tests::InterruptOnSecondPoll::new(&cancellation, driver.interrupt_handle());
     assert!(!cancellation.is_cancelled());
-    let rejected = driver.finish_read("cancelled".into(), sql, Ok(outcome), &handoff);
+    let bound = driver.validate_read_sql(sql).unwrap();
+    let rejected = driver.finish_read("cancelled".into(), sql, &bound, Ok(outcome), &handoff);
     assert_eq!(handoff.poll_count(), 2);
     assert!(!rejected.ok && rejected.error.unwrap().contains("SQLITE_INTERRUPT"));
     assert!(!external.is_cancelled());
@@ -45,9 +47,13 @@ fn cancellation_after_stream_cleanup_preserves_cursor_and_pending_verification()
 
 #[test]
 fn interrupt_during_error_cleanup_takes_precedence_without_touching_task_state() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(id INTEGER);").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items(id INTEGER);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.task.ask_latch.record_nudge();
     driver.task.last_execution_limit_hit = Some(crate::SqlStreamLimitHit::MaxRows { limit: 1 });
+    driver.mark_all_tables_probed().unwrap();
     let before = driver.task.clone();
     let cancellation = driver.operation_cancellation();
     let sql = "SELECT missing_column FROM items;";
@@ -55,7 +61,8 @@ fn interrupt_during_error_cleanup_takes_precedence_without_touching_task_state()
     assert!(matches!(result, Err(ReadonlyQueryError::Database(_))), "{result:?}");
     assert!(!cancellation.is_cancelled());
     driver.interrupt_handle().interrupt();
-    let rejected = driver.finish_read("cancelled".into(), sql, result, &cancellation);
+    let bound = driver.validate_read_sql("SELECT id FROM items;").unwrap();
+    let rejected = driver.finish_read("cancelled".into(), sql, &bound, result, &cancellation);
     assert!(!rejected.ok && rejected.error.unwrap().contains("SQLITE_INTERRUPT"));
     assert_eq!(driver.task, before);
 }
@@ -67,16 +74,16 @@ impl LiveSqlSessionDriver {
         self.sync_external_mutations();
         let sql = strip_markdown_code_fence(raw_sql);
         let schema_version = self.backend.sqlite_schema_version();
-        let relations = match self.validate_read_sql(sql) {
-            Ok(relations) => relations,
+        let bound = match self.validate_read_sql(sql) {
+            Ok(bound) => bound,
             Err(error) => return self.reject_read(event_id, error, &cancellation),
         };
         let budget: SqlQueryBudget = self.execution_budget.into();
         let result = self.backend.query_readonly(sql, budget, Some(&cancellation));
-        if let Err(err) = self.revalidate_probed_relations(schema_version, &relations) {
+        if let Err(err) = self.revalidate_probed_relations(schema_version, &bound.referenced_qualified_tables) {
             return self.reject_read(event_id, format!("GrammarTrieValidationError: {err}"), &cancellation);
         }
-        self.finish_read(event_id, sql, result, &cancellation)
+        self.finish_read(event_id, sql, &bound, result, &cancellation)
     }
 
     fn reject_read(&mut self, event_id: String, error: String, cancellation: &dyn SqlCancellation) -> DriverObservation {
@@ -87,7 +94,7 @@ impl LiveSqlSessionDriver {
         self.fail_obs(event_id, Mode::Read, error, None)
     }
 
-    fn validate_read_sql(&self, sql: &str) -> Result<BTreeSet<crate::QualifiedTableRef>, String> {
+    fn validate_read_sql(&self, sql: &str) -> Result<crate::BoundReadQuery, String> {
         if self.task.write_confirm.is_vetoed() && !self.with_epistemic_cartridge(|cart| cart.read_legal()).unwrap_or(false) {
             return Err("Mode::Read is sealed by operator veto".into());
         }
@@ -98,7 +105,7 @@ impl LiveSqlSessionDriver {
         }
         match bind_sql_for_dialect(sql, dialect, Some(&probed)) {
             Ok(BoundSqlStatement::Read(read)) => self.validate_probed_relations(&probed, &read.referenced_qualified_tables)
-                .map(|()| read.referenced_qualified_tables)
+                .map(|()| read)
                 .map_err(|err| format!("GrammarTrieValidationError: {err}")),
             Ok(BoundSqlStatement::Probe(_)) => Err("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe".into()),
             Err(SqlBindError::Probe(probe_err)) => Err(format!("InvalidReadSQL: SHOW/DESCRIBE requires Mode::Probe ({probe_err})")),
@@ -107,7 +114,7 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    fn finish_read(&mut self, event_id: String, sql: &str, result: Result<ReadonlyQueryOutcome, ReadonlyQueryError>,
+    fn finish_read(&mut self, event_id: String, sql: &str, bound: &crate::BoundReadQuery, result: Result<ReadonlyQueryOutcome, ReadonlyQueryError>,
         cancellation: &dyn SqlCancellation) -> DriverObservation {
         if cancellation.is_cancelled() {
             return self.read_error(event_id, ReadonlyQueryError::QueryCancelled);
@@ -145,12 +152,29 @@ impl LiveSqlSessionDriver {
                     return self.reject_read(event_id, format!("ReadProvenanceError: {e}"), cancellation);
                 }
             },
+            SqlDialectKind::Postgres | SqlDialectKind::MySql if self.write_ledger.has_unverified_committed_write() => {
+                match self.inspect_schema_metadata().and_then(|catalog| Ok(crate::engine::server_read_base_tables(
+                    bound, &catalog, dialect, &self.backend.active_schema_name()?, rows.is_empty(),
+                ))) {
+                    Ok(tables) => tables,
+                    Err(e) => return self.reject_read(event_id, format!("ReadProvenanceError: {e}"), cancellation),
+                }
+            }
             SqlDialectKind::Postgres | SqlDialectKind::MySql => referenced_tables.clone(),
         };
-        let phys_keys: BTreeSet<TableName> = physical_tables
-            .iter()
-            .map(|table| self.dialect_table_name(table.as_str()))
-            .collect();
+        let mut phys_keys = BTreeSet::new();
+        for table in &physical_tables {
+            let name = self.dialect_table_name(table);
+            if !self.write_ledger.pending_write_verifications.contains(&name) { continue; }
+            if dialect == SqlDialectKind::Sqlite && rows.is_empty() {
+                match crate::projected_origins(&self.backend, sql, table) {
+                    Ok(origins) if origins.iter().any(Option::is_some) => {}
+                    Ok(_) => continue,
+                    Err(e) => return self.reject_read(event_id, format!("ReadProvenanceError: {e}"), cancellation),
+                }
+            }
+            phys_keys.insert(name);
+        }
         let read_purpose = if self
             .write_ledger
             .pending_write_verifications

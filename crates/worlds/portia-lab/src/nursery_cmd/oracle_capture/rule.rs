@@ -1,10 +1,11 @@
 //! Sealed pure-SQL `1C` `EpistemicRuleTag` algebra (`|EpistemicRuleTag| == 20`), procedural harvest config,
 //! and receipt types for [`super::oracle_capture`].
 
+use portia_sql_types::EpistemicRuleTag;
 use crate::nursery_cmd::scenario_tree::SharedRewriteTransport;
 use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
-use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode};
+use portia_core::{CartridgeRequestSpec, Mode};
 use portia_nursery::procedural_sql::{
     InteractionChannel, ScenarioBranchTree, DEFAULT_CALIBRATION_WORLD_COUNT,
 };

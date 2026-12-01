@@ -129,7 +129,7 @@ use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,
 };
 use portia_core::relay::{
-    has_completed_close_tag_outside_literals, normalize_wire_chunk, sql_has_unclosed_quote,
+    has_completed_close_tag_outside_literals, normalize_wire_chunk,
     verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,
     UnconstrainedGrammarCartridge,
 };
@@ -156,13 +156,13 @@ impl portia_core::CoalgebraDomainEnv<portia_core::relay::protocol::QwenChatMlPro
     for MockDomainEnv
 {
     type Observation = common::MockObs;
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.socket
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.last_access
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.last_access = Some(access);
     }
 
@@ -751,8 +751,8 @@ fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
     };
     assert_eq!(turn_index, 2);
     assert_eq!(widget, AskWidgetKind::WriteSqlConfirm { sql: "UPDATE accounts SET balance = 800 WHERE id = 7;".into() });
-    verify_single_pen_schedule(&completed_turn.spans).expect("single-pen schedule");
-    assert!(spans_so_far.iter().any(|s| matches!(
+    verify_single_pen_schedule(&completed_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).expect("single-pen schedule");
+    assert!(!spans_so_far.iter().any(|s| matches!(
         s.kind,
         EpisodeSpanKind::UserPromptSegment { segment: PrefillSegmentKind::Schema, .. }
     )));
@@ -827,8 +827,8 @@ for raw in sys.stdin:
     assert_eq!(rcpt2.status, SessionOutcomeStatus::Completed);
 
     // 4. Deterministic wire/scanner seams (`'abc\'`, `<schema>` newline, `<tool_response>` literal, `Mode::Ask` JSON/brace):
-    assert!(!sql_has_unclosed_quote("SELECT 'abc\\'"));
-    assert!(has_completed_close_tag_outside_literals("SELECT 'abc\\';\n</sql>", Mode::Read));
+    assert!(!portia_sql_types::lexer::sql_has_unclosed_quote("SELECT 'abc\\'"));
+    assert!(has_completed_close_tag_outside_literals("SELECT 'abc\\';\n</sql>", Mode::Read, portia_sql_types::lexer::sql_has_unclosed_quote));
     let prompt = "<schema>CREATE TABLE t(id INT);</schema>\n";
     let rebuilt: String = partition_user_prompt_prefill_spans(
         prompt,
@@ -842,11 +842,11 @@ for raw in sys.stdin:
     let sql_chunk = "</think>\n<sql>\nSELECT '<tool_response>\n{\"b\": 1}\n</tool_response>';\n";
     assert_eq!(normalize_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
     let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
-    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask));
-    assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
+    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask, portia_sql_types::lexer::sql_has_unclosed_quote));
+    assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result, portia_sql_types::lexer::sql_has_unclosed_quote));
     assert!(TypedTurnAction::parse_for_mode(Mode::Result, "{Summary}: 24\" rack offline").is_err());
 
-    let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted);
+    let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted, portia_sql_types::lexer::sql_has_unclosed_quote);
     let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
     for (tid, p) in [(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K"), (TOKEN_CLOSE_BRACKET, "]")] {
         m.step_trunk_token_under_grammar(tid, p, &UnconstrainedGrammarCartridge).unwrap();
@@ -1013,7 +1013,7 @@ fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
 #[test]
 fn sql_task_prefix_matches_live_coalgebra_and_fails_closed_on_mismatched_tape() {
     use portia_core::machine::PrefillDemand;
-    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
     use portia_runtime::{
         drive_episode_sync, replay_episode_from_tape, EpisodeReplayTape, EpisodeStep,
         EpistemicDomainEnv,

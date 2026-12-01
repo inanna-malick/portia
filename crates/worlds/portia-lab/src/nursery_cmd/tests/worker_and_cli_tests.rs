@@ -3,7 +3,7 @@
 
 use super::*;
 use portia_core::domain::BiasedScaleBand;
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use portia_worlds_extra::rust_ast::spec::RustAstFailure;
 use proptest::prelude::*;
 

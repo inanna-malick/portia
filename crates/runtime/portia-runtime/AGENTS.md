@@ -4,6 +4,8 @@
 
 ---
 
+User-authored text is a single `Prefill:User` message, including literal schema markup. The typed session socket and warm permission transition retain their dedicated framing.
+
 ## Module Map (`<= 8` `.rs` Files per Directory)
 
 - `episode/coalgebra/{turn_boundary,continuations}.rs` contain only pure transitions; I/O stays in drivers. `stdio_client/protocol/transport.rs` defines transport outcomes and operations, separate from serde wire messages.

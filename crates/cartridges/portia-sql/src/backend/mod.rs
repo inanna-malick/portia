@@ -173,6 +173,17 @@ pub(crate) struct SqliteWriteEpochDelta {
     pub sequence_changed: bool,
 }
 
+/// Scope of the relation identities observed by a guarded transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteEffectCoverage {
+    /// The transaction backend identified the affected relations in the active schema.
+    ObservedTransaction,
+    /// Other tables may have been affected. Only explicitly witnessed targets are known.
+    #[default]
+    OtherTablesUnknown,
+}
+
 /// Durable transaction-committed write receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardedWriteOutcome {
@@ -182,6 +193,7 @@ pub struct GuardedWriteOutcome {
     /// MySQL reports direct statement rows and the direct target only.
     pub rows_affected: usize,
     pub mutated_tables: BTreeSet<QualifiedTableRef>,
+    pub effect_coverage: WriteEffectCoverage,
     pub(crate) sqlite_epoch_delta: Option<SqliteWriteEpochDelta>,
 }
 

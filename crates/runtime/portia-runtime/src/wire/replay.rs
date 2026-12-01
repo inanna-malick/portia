@@ -196,7 +196,7 @@ pub(crate) fn fold_recorded_turn(
     style: QwenTurnWireStyle,
     records: &[PenSpanRecord],
 ) -> Result<()> {
-    verify_single_pen_schedule(records)?;
+    verify_single_pen_schedule(records, portia_sql_types::lexer::sql_has_unclosed_quote)?;
     if !records.last().is_some_and(|record| record.phase == RelayPhase::TurnComplete && record.text == TURN_CLOSE_SUFFIX) {
         return Err(RuntimeError::invalid_transition("recorded turn lacks terminal turn-close prefill"));
     }
@@ -313,8 +313,8 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
     final_ask: FinalAskReplayPolicy,
     wire_style: QwenTurnWireStyle,
     sql: Option<(
-        portia_core::SqlSessionSocket,
-        Option<portia_core::SessionAccessMode>,
+        portia_sql_types::SqlSessionSocket,
+        Option<portia_sql_types::SessionAccessMode>,
     )>,
 ) -> Result<Vec<EpisodeWireSpan>> {
     let prompt_parts =

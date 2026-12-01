@@ -7,6 +7,7 @@ fn live_turn_sequence_emits_normalized_wire_chunks_and_explicit_kv_disposition()
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
          INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 

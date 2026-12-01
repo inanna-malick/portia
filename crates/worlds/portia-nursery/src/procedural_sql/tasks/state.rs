@@ -1,8 +1,9 @@
 //! Recorded turn effects, SQL oracles, replay state, and reference discovery steps.
 
+use portia_sql_types::EpistemicRuleTag;
 use std::collections::{BTreeMap, BTreeSet};
 
-use portia_core::{EpistemicRuleTag, Mode};
+use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
 use super::AbstainTrapKind;
@@ -248,7 +249,7 @@ impl NodeWorldState {
 
 pub(crate) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnStep {
     ReferenceTurnStep {
-        mode: rule.expected_mode(),
+        mode: rule.expected_mode::<Mode>(),
         harvest_role: StepHarvestRole::Harvest(rule),
         driver_effect: StepDriverEffect::Execute { ask_reply: None },
         payload,

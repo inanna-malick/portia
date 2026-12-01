@@ -49,7 +49,8 @@ fn clarification_reply_parser_preserves_unicode_and_json_envelopes() {
 fn driver_formats_conversational_ask_payloads_and_extracts_clarification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE campaigns (campaign_id INTEGER PRIMARY KEY, slug TEXT NOT NULL, status TEXT NOT NULL);
-         INSERT INTO campaigns VALUES (101, 'MATTERHORN-STARTER-7', 'ACTIVE'), (102, 'ZERMATT-RYE-4', 'ACTIVE');"
+         INSERT INTO campaigns VALUES (101, 'MATTERHORN-STARTER-7', 'ACTIVE'), (102, 'ZERMATT-RYE-4', 'ACTIVE');",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -85,7 +86,8 @@ fn driver_tracks_insert_update_delete_operations_and_authorizer_provenance_on_un
         "CREATE TABLE accounts (id INTEGER PRIMARY KEY, holder TEXT NOT NULL, balance INT NOT NULL);
          CREATE TABLE audit_flags (account_id INTEGER PRIMARY KEY, flagged INT NOT NULL);
          INSERT INTO accounts VALUES (1, 'Inanna', 500);
-         INSERT INTO audit_flags VALUES (1, 0);"
+         INSERT INTO audit_flags VALUES (1, 0);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -140,7 +142,8 @@ fn approved_write_commits_and_counts_trigger_side_effects() {
          CREATE TRIGGER trg_fanout_after_update AFTER UPDATE ON wallets
          BEGIN
              UPDATE shadow_ledger SET delta = NEW.balance - OLD.balance WHERE wallet_id = NEW.id;
-         END;"
+         END;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -184,7 +187,8 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
          CREATE TRIGGER trg_a_updates_b AFTER UPDATE ON a
          BEGIN
              UPDATE b SET val = NEW.val WHERE id = NEW.id;
-         END;"
+         END;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
 
@@ -209,6 +213,9 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
         r2.operation,
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
+
+    let side_effect = driver.execute_turn(Mode::Read, "SELECT val FROM b WHERE id = 1", |_| unreachable!());
+    assert_eq!(side_effect.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
 
     let w_b = driver.execute_turn(Mode::Write, "UPDATE b SET val = 100 WHERE id = 1", |_| {
         Ok(portia_core::SessionInterruptReply::ApproveWrite)

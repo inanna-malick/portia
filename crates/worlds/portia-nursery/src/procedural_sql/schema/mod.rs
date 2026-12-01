@@ -206,7 +206,7 @@ impl ProceduralSqlWorld {
             }
             setup.push('\n');
         }
-        LiveSqlSessionDriver::from_setup_sql_with_policy(&setup, policy)
+        LiveSqlSessionDriver::from_setup_sql(&setup, policy)
             .context("open LiveSqlSessionDriver on ProceduralSqlWorld")
     }
 

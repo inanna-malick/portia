@@ -5,6 +5,7 @@
 
 mod ask_exec;
 mod epoch_state;
+mod grammar_cache;
 mod probe_exec;
 mod read_exec;
 mod types;
@@ -21,7 +22,6 @@ use portia_core::{
 };
 use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -55,7 +55,10 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
     use crate::backend::{collect_bounded_stream, ReadonlyQueryError, SqlQueryBudget};
     use std::task::Poll;
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("SELECT 1;").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "SELECT 1;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let external = Arc::new(AtomicBool::new(false));
     driver.set_cancel_flag(Some(Arc::clone(&external)));
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -101,8 +104,8 @@ fn interrupt_during_final_stream_poll_cancels_eof_and_truncated_read() {
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
 pub struct LiveSqlSessionDriver {
-    caller: portia_core::InteractionChannel,
-    last_disclosed_access: Option<portia_core::SessionAccessMode>,
+    caller: portia_sql_types::InteractionChannel,
+    last_disclosed_access: Option<portia_sql_types::SessionAccessMode>,
     pub(super) backend: SqlxMultiDbBackend,
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
@@ -120,6 +123,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) disclosed_schemas: BTreeMap<TableName, crate::schema::TableSchema>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
+    grammar_cache: Mutex<grammar_cache::SessionGrammarCache>,
     pub(super) write_policy: SessionWritePolicy,
     pub(super) configured_writable_policy: Option<SessionWritePolicy>,
     pub(super) execution_budget: SqlExecutionBudget,
@@ -134,18 +138,18 @@ fn db_access_for_policy(policy: SessionWritePolicy) -> DbAccessMode {
 }
 
 impl LiveSqlSessionDriver {
-    pub fn set_interaction_channel(&mut self, caller: portia_core::InteractionChannel) {
+    pub fn set_interaction_channel(&mut self, caller: portia_sql_types::InteractionChannel) {
         self.caller = caller;
     }
 
-    pub fn set_previous_task_access(&mut self, access: Option<portia_core::SessionAccessMode>) {
+    pub fn set_previous_task_access(&mut self, access: Option<portia_sql_types::SessionAccessMode>) {
         self.last_disclosed_access = access;
     }
 
     #[must_use]
-    pub fn session_socket(&self) -> portia_core::SqlSessionSocket {
-        use portia_core::SessionAccessMode::{ReadOnly, ReadWrite};
-        portia_core::SqlSessionSocket {
+    pub fn session_socket(&self) -> portia_sql_types::SqlSessionSocket {
+        use portia_sql_types::SessionAccessMode::{ReadOnly, ReadWrite};
+        portia_sql_types::SqlSessionSocket {
             dialect: self.dialect(),
             access: if self.backend.is_read_only() {
                 ReadOnly
@@ -156,40 +160,8 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_policy(path, SessionWritePolicy::ConfirmWrites)
-    }
-
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_policy(path, SessionWritePolicy::ReadOnly)
-    }
-
-    pub fn open_with_policy(path: impl AsRef<Path>, policy: SessionWritePolicy) -> Result<Self> {
-        Self::open_target_with_policy(DbTarget::parse(&path.as_ref().to_string_lossy())?, policy)
-    }
-
-    pub fn open_with_mode(
-        path: impl AsRef<Path>,
-        read_only: bool,
-    ) -> Result<Self> {
-        let policy = if read_only {
-            SessionWritePolicy::ReadOnly
-        } else {
-            SessionWritePolicy::ConfirmWrites
-        };
-        Self::open_with_policy(path, policy)
-    }
-
-    pub fn open_target(target: DbTarget, read_only: bool) -> Result<Self> {
-        let policy = if read_only {
-            SessionWritePolicy::ReadOnly
-        } else {
-            SessionWritePolicy::ConfirmWrites
-        };
-        Self::open_target_with_policy(target, policy)
-    }
-
-    pub fn open_target_with_policy(target: DbTarget, policy: SessionWritePolicy) -> Result<Self> {
+    /// Open a typed database target. Bare SQLite paths must name an existing regular file.
+    pub fn open(target: DbTarget, policy: SessionWritePolicy) -> Result<Self> {
         if let DbTarget::SqliteFile(ref p) = target {
             if !p.exists() {
                 bail!("SQLite database file not found: {:?}", p);
@@ -199,45 +171,26 @@ impl LiveSqlSessionDriver {
             }
         }
         let access = db_access_for_policy(policy);
-        Self::from_backend_with_policy(
+        Self::from_backend(
             SqlxMultiDbBackend::open_target_with_access(target, access)?,
             policy,
         )
     }
 
-    pub fn open_session_with_policy(
+    pub fn open_connection(
         raw_db: &str,
         isolate_sqlite_copy: bool,
         policy: SessionWritePolicy,
     ) -> Result<Self> {
         let access = db_access_for_policy(policy);
-        Self::from_backend_with_policy(
+        Self::from_backend(
             SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?,
             policy,
         )
     }
 
-    pub fn open_session(
-        raw_db: &str,
-        isolate_sqlite_copy: bool,
-        access: DbAccessMode,
-    ) -> Result<Self> {
-        let policy = match access {
-            DbAccessMode::ReadOnly => SessionWritePolicy::ReadOnly,
-            DbAccessMode::ReadWrite => SessionWritePolicy::ConfirmWrites,
-        };
-        Self::open_session_with_policy(raw_db, isolate_sqlite_copy, policy)
-    }
-
-    pub fn open_in_memory() -> Result<Self> {
-        Self::open_target_with_policy(DbTarget::SqliteMemory, SessionWritePolicy::ConfirmWrites)
-    }
-
-    pub fn from_setup_sql(setup_sql: &str) -> Result<Self> {
-        Self::from_setup_sql_with_policy(setup_sql, SessionWritePolicy::ConfirmWrites)
-    }
-
-    pub fn from_setup_sql_with_policy(
+    /// Seed a fresh in-memory database before imposing the requested session policy.
+    pub fn from_setup_sql(
         setup_sql: &str,
         policy: SessionWritePolicy,
     ) -> Result<Self> {
@@ -248,19 +201,10 @@ impl LiveSqlSessionDriver {
         if !setup_sql.trim().is_empty() {
             backend.execute_raw_setup(setup_sql)?;
         }
-        Self::from_backend_with_policy(backend, policy)
+        Self::from_backend(backend, policy)
     }
 
-    pub fn from_backend(backend: SqlxMultiDbBackend) -> Result<Self> {
-        let policy = if backend.opened_read_only() {
-            SessionWritePolicy::ReadOnly
-        } else {
-            SessionWritePolicy::ConfirmWrites
-        };
-        Self::from_backend_with_policy(backend, policy)
-    }
-
-    pub fn from_backend_with_policy(
+    pub fn from_backend(
         mut backend: SqlxMultiDbBackend,
         policy: SessionWritePolicy,
     ) -> Result<Self> {
@@ -313,6 +257,7 @@ impl LiveSqlSessionDriver {
             disclosed_schemas: BTreeMap::new(),
             session_last_read: None,
             catalog_metadata_cache: Mutex::new(Some(initial_cache)),
+            grammar_cache: Mutex::default(),
             write_policy: policy,
             configured_writable_policy,
             execution_budget: SqlExecutionBudget::default(),
@@ -519,13 +464,13 @@ impl LiveSqlSessionDriver {
 }
 
 impl EpistemicDomainEnv for LiveSqlSessionDriver {
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         Some(self.session_socket())
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.last_disclosed_access
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.set_previous_task_access(Some(access));
     }
 

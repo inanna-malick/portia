@@ -158,7 +158,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                         driver.backend(),
                         node,
                         &operator,
-                        driver.task_epistemic_phase().has_committed_write,
+                        driver.task_epistemic_phase().commit.has_commit(),
                         &sql,
                     )? } else { portia_core::SessionInterruptReply::VetoWrite };
                     match machine.resume_ask_reply(driver, worker, &reply) {
@@ -288,7 +288,10 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let effective_parent_wire = inherited.wire_history;
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
-    let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path)?;
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(child_sqlite_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )?;
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
     if let Some(ledger) = inherited.write_ledger {
         driver.restore_write_ledger((*ledger).clone())?;

@@ -1,6 +1,7 @@
 //! Canonical procedural work-unit partitioning (`ProceduralHarvestWorkUnit`) and multi-worker
 //! `--jobs <N>` parallel execution + deterministic shard rebasing over [`crate::worker_pool`].
 
+use portia_sql_types::EpistemicRuleTag;
 use super::harvester::OnPolicyOracleHarvester;
 use super::procedural::{
     build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
@@ -11,7 +12,7 @@ use crate::worker_pool::{
 };
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode, WireBankKey};
+use portia_core::{CartridgeRequestSpec, Mode, WireBankKey};
 use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
     StdioQwenWorkerClient,

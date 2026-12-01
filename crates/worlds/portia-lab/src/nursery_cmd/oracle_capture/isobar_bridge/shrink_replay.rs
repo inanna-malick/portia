@@ -1,4 +1,5 @@
-//! Opt-in diagnostic replay on a disposable harvester. Its rows are never merged into fit input.
+//! Replay checkpoint failures on a disposable harvester. Boundary rows retain their training-world fold.
+use portia_sql_types::EpistemicRuleTag;
 use super::super::{
     harvester::{
         evidence::{CaptureEntry, ObservationArm, ObservedRouterChoice, ResultSelector, VerifiedPairs, WarrantedSqlPayload},
@@ -10,7 +11,7 @@ use super::super::{
 use super::physical_size::{measure_reduction, AxisRestorations, SqliteSize};
 use super::{same_pen_and_banks, same_span_role, shrink_isobar_pair, verify_observation_fork, VerifiedObservationFork};
 use anyhow::{ensure, Context, Result};
-use portia_core::{domain::ResultRowPresence, EpistemicRuleTag, Mode};
+use portia_core::{domain::ResultRowPresence, Mode};
 use portia_nursery::procedural_sql::{
     tree::try_operational_tree, CausalWorldState, OperationalDisturbances, ScenarioBranchNode,
     ScenarioBranchTree, StepDriverEffect, StoryBeat, WorldPartition,
@@ -19,6 +20,9 @@ use portia_nursery::InteractionChannel;
 use portia_runtime::{EpisodeSpanKind, EpisodeWireSpan, StdioQwenWorkerClient};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use portia_core::domain::epistemic::{BoundaryGrade, BoundaryShrinkSource, MinimalBoundaryTwin};
+use portia_nursery::roguelite_lattice::OperationalShrinkAxis;
+use sha2::{Digest, Sha256};
 use std::num::NonZeroU16;
 
 #[derive(Serialize)]
@@ -56,7 +60,53 @@ struct ReplayArm {
     original_model_mode: Option<Mode>,
     replayed_model_mode: Option<Mode>,
     original_failure_reproduced: bool,
+    #[serde(skip)]
+    layers: portia_core::LayerMap<portia_core::CapturedLayerState>,
     history_spans: Vec<EpisodeWireSpan>,
+}
+
+/// Measured decision on the same trajectory, teacher warrant and replayed SQLite state.
+/// Keep the physical wire digest rather than copying a full KV history into every BFS frontier.
+#[derive(Serialize)]
+pub(in crate::nursery_cmd) struct MeasuredDecision {
+    rule: EpistemicRuleTag,
+    warrant: (Mode, Option<ResultRowPresence>),
+    observed: ObservedRouterChoice,
+    result_selector: Option<ResultSelector>,
+    physical_size: SqliteSize,
+    history_sha256: String,
+    // Row in boundary.{pass,fail}.{activations,residuals}.L for every captured layer L.
+    activation_row: usize,
+    #[serde(skip)]
+    layers: portia_core::LayerMap<portia_core::CapturedLayerState>,
+}
+
+pub(in crate::nursery_cmd) type SqlBoundaryTwin =
+    MinimalBoundaryTwin<CausalWorldState, OperationalShrinkAxis, MeasuredDecision>;
+
+impl ReplayArm {
+    fn decision_grade(self) -> Result<BoundaryGrade<MeasuredDecision>> {
+        let agreement = match self.replayed_result_selector {
+            Some(s) => s.unmasked_top_token_id.map(|observed| observed == s.target_token_id),
+            None if self.original_result_selector.is_none() => self.replayed_choice.agrees(self.warrant.0),
+            None => None,
+        };
+        let passed = match agreement {
+            Some(true) => true,
+            Some(false) if self.original_failure_reproduced => false,
+            _ => return Ok(BoundaryGrade::Inapplicable),
+        };
+        let measured = MeasuredDecision {
+            rule: self.rule,
+            warrant: self.warrant,
+            observed: self.replayed_choice,
+            result_selector: self.replayed_result_selector,
+            physical_size: self.size,
+            activation_row: 0, layers: self.layers,
+            history_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&self.history_spans)?)),
+        };
+        Ok(if passed { BoundaryGrade::Pass(measured) } else { BoundaryGrade::Fail(measured) })
+    }
 }
 
 fn span_matches(a: &EpisodeWireSpan, b: &EpisodeWireSpan) -> bool {
@@ -82,6 +132,8 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
         || original.sql != regenerated.sql
         || original.next_sql_payload.as_ref().map(|p| &p.sql) != regenerated.next_sql_payload.as_ref().map(|p| &p.sql)
         || original.rule != regenerated.rule
+        || original.result_selector.map(|s| (s.return_token_id, s.target_token_id))
+            != regenerated.result_selector.map(|s| (s.return_token_id, s.target_token_id))
         || original.warrant != regenerated.warrant
     {
         return false;
@@ -269,7 +321,25 @@ impl ReplayWorker<'_> {
             return Ok(None);
         }
         let original_failure_reproduced = same_model_failure(original, &arm);
+        let row = arm.result_selector.map_or(arm.router_row, |s| s.result_payload_row);
+        let mut layers = portia_core::LayerMap::new();
+        let mut record = |layer, pre: &portia_compiler::CaptureRows, residual: &portia_compiler::CaptureRows| -> Result<()> {
+            ensure!(row < pre.len() && row < residual.len(), "missing measured boundary cursor at layer {layer}, row {row}");
+            layers.insert(portia_core::LayerIndex(layer), portia_core::CapturedLayerState {
+                pre_mlp: pre.row(row).to_vec(), residual: Some(residual.row(row).to_vec()),
+            });
+            Ok(())
+        };
+        record(sink.target_layer, &sink.pre_rows, &sink.res_rows)?;
+        // The capture protocol permits a target-only worker. A partially supplied
+        // auxiliary matrix has packed row numbers and cannot identify this cursor.
+        if let Some(aux) = sink.aux_layer.filter(|l| *l != sink.target_layer && !sink.aux_pre_rows.is_empty()) {
+            ensure!(sink.aux_pre_rows.len() == sink.pre_rows.len() && sink.aux_res_rows.len() == sink.res_rows.len(),
+                "partially supplied auxiliary boundary layer {aux} has no reliable row alignment");
+            record(aux, &sink.aux_pre_rows, &sink.aux_res_rows)?;
+        }
         Ok(Some(ReplayArm {
+            layers,
             state: arm.state,
             size,
             restorations,
@@ -378,6 +448,21 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
             },
             |a| a.original_failure_reproduced,
         )? {
+            // Search from a physically replayed, minimized failure. If minimizing the paired
+            // isobar already repaired this arm, its original failure is the search root.
+            for (index, arm) in source.iter().enumerate().filter(|(_, arm)| model_failure(arm)) {
+                let start = if result.recordings[index].original_failure_reproduced {
+                    result.worlds[index]
+                } else {
+                    arm.state
+                };
+                pair.boundaries[index] = start.projection.mine_boundary(start, |state| {
+                    let Some(replay) = driver.replay(trees[index], arm, *state, original_sizes[index])? else {
+                        return Ok(BoundaryGrade::Inapplicable);
+                    };
+                    replay.decision_grade()
+                }, |fail, pass| fail.physical_size != pass.physical_size && fail.history_sha256 != pass.history_sha256)?;
+            }
             if result.worlds == original {
                 continue;
             }
@@ -396,4 +481,28 @@ pub(in crate::nursery_cmd) fn shrink_captured_pairs(
         }
     }
     Ok(())
+}
+
+
+/// Store only the accepted fail/pass endpoints. Their dedicated matrices stay separate from
+/// raw fit and guard rows, and the parent record supplies the world, task and source trajectory.
+pub(in crate::nursery_cmd) fn take_boundary_matrices(pairs: &mut VerifiedPairs) -> Result<BTreeMap<String, Vec<Vec<f64>>>> {
+    let mut matrices: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+    let boundaries = pairs.records.iter_mut().flat_map(|r| r.boundaries.iter_mut().flatten());
+    let mut expected_layers = None;
+    for (row, twin) in boundaries.enumerate() {
+        for (grade, endpoint) in [("pass", &mut twin.pass), ("fail", &mut twin.fail)] {
+            let layers: Vec<_> = endpoint.evidence.layers.keys().copied().collect();
+            ensure!(expected_layers.get_or_insert_with(|| layers.clone()) == &layers,
+                "boundary endpoints have different capture layers at row {row}");
+            endpoint.evidence.activation_row = row;
+            for (layer, state) in std::mem::take(&mut endpoint.evidence.layers) {
+                matrices.entry(format!("boundary.{grade}.activations.{}", layer.0)).or_default().push(state.pre_mlp);
+                if let Some(residual) = state.residual {
+                    matrices.entry(format!("boundary.{grade}.residuals.{}", layer.0)).or_default().push(residual);
+                }
+            }
+        }
+    }
+    Ok(matrices)
 }

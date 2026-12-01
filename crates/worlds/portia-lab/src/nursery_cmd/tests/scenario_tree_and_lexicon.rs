@@ -90,7 +90,10 @@ fn calibration_train_held_out_eval_and_examples_sqlite_lexicons_are_strictly_dis
     let mut fixture_names: BTreeSet<String> = BTreeSet::new();
     for path in &fixture_paths {
         let eval_drv =
-            LiveSqlSessionDriver::open_read_only(path).expect("open eval fixture read-only");
+            LiveSqlSessionDriver::open(
+                portia_sql::DbTarget::SqliteFile(path.into()),
+                portia_core::SessionWritePolicy::ReadOnly,
+            ).expect("open eval fixture read-only");
         for table in eval_drv.inspect_schema_metadata().expect("eval fixture schema") {
             fixture_names.insert(table.table_name.to_lowercase());
             for col in &table.columns {

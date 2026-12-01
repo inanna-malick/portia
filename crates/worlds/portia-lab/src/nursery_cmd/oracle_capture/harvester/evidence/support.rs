@@ -1,7 +1,7 @@
 //! Per-rule capture support and coverage across selected physical worlds.
 use super::{world_fold, CaptureEntry, OracleDecision};
 use crate::nursery_cmd::oracle_capture::procedural::ProceduralHarvestWorkUnit;
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 

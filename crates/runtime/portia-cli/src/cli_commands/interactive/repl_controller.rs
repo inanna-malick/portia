@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn repl_turn_limit_is_visible_and_preserves_the_session() {
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY);",
             SessionWritePolicy::ReadOnly,
         )
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn repl_interrupted_turn_after_committed_write_preserves_unverified_tables_and_warns() {
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 500);",
             SessionWritePolicy::YoloWrites,
@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn repl_reset_preserves_unverified_write_ledger_and_external_writer_emits_zero_false_warnings() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut driver = LiveSqlSessionDriver::open_with_policy(
-            tmp.path(),
+        let mut driver = LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
             SessionWritePolicy::YoloWrites,
         )
         .unwrap();
@@ -444,7 +444,10 @@ mod tests {
         );
 
         // 1. Concurrent external SQLite writer inserts row 2 while Portia's turn fails with 0 Portia writes:
-        let ext_db = crate::driver::LiveSqlSessionDriver::open(tmp.path()).unwrap();
+        let ext_db = crate::driver::LiveSqlSessionDriver::open(
+            portia_sql::DbTarget::SqliteFile(tmp.path().into()),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         let mut fail_worker = spawn_test_stdio_worker_for_turns(&[]);
         let mut kv_has_tool_obs = false;
         let mut needs_reset = true;
@@ -530,6 +533,7 @@ mod tests {
     fn repl_interrupted_turn_without_writes_sets_needs_session_reset() {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
         )
         .unwrap();
         let mut tui_state = TwoPaneTuiState::new(

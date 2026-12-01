@@ -44,23 +44,45 @@ fn chinook_album(case: Case) -> (&'static str, &'static str, i64) {
     }
 }
 
+fn chinook_edit(case: Case) -> (i64, &'static str) {
+    if case.second() { (3, "Fast As a Shark (catalog review)") }
+    else { (6, "Put The Finger On You (catalog review)") }
+}
+
+fn sakila_edit(case: Case) -> (i64, &'static str, i64, &'static str) {
+    if case.second() { (6, "AGENT TRUMAN", 21, "KIRSTEN PALTROW") }
+    else { (2, "ACE GOLDFINGER", 19, "BOB FAWCETT") }
+}
+
 impl CausalTurn {
-    /// The signed transfer banks predate an observation exactly on the broadcast cutoff.
-    /// Apply its adjacent integer durations to the same album on disposable grading snapshots.
+    /// Exercise the signed transfer query on independent, disposable edits of the
+    /// SQLite catalog. The issued database, historical actions and prompts stay intact.
     pub(crate) fn with_transfer_read_boundaries(&self, world: &ProceduralSqlWorld) -> Cow<'_, Self> {
-        let (ArcTemplate::ExternalTransfer, StoryBeat::Resolution, Some(DbProjectionOp::Transfer {
-            fixture: ExternalTransferFixture::Chinook, case: case @ (Case::TimingA | Case::TimingB),
-        })) = (self.arc, self.beat, world.causal_state().map(|state| state.projection)) else {
-            return Cow::Borrowed(self);
+        let Some(DbProjectionOp::Transfer { fixture, case }) = world.causal_state().map(|s| s.projection)
+        else { return Cow::Borrowed(self) };
+        let edits: Vec<_> = match (fixture, case, self.beat) {
+            (ExternalTransferFixture::Chinook, Case::TimingA | Case::TimingB, StoryBeat::Resolution) => {
+                let (_, _, album_id) = chinook_album(case);
+                [LONG_CUT_MS - 1, LONG_CUT_MS, LONG_CUT_MS + 1].into_iter().map(|duration| (
+                    PredicateBoundary::WindowBoundary, format!("UPDATE Track SET Milliseconds={duration} WHERE TrackId=(SELECT MIN(TrackId) FROM Track WHERE AlbumId={album_id});")
+                )).collect()
+            }
+            (ExternalTransferFixture::Chinook, Case::EditA | Case::EditB, StoryBeat::Resolution) => {
+                let neighbor = chinook_edit(case).0 + 1;
+                vec![(PredicateBoundary::MissingFilter, format!(
+                    "UPDATE Track SET Name=Name || ' (alternate take)' WHERE TrackId={neighbor};"
+                ))]
+            }
+            (ExternalTransferFixture::Sakila, Case::EditA | Case::EditB, StoryBeat::Opening) => {
+                let (_, _, actor, _) = sakila_edit(case);
+                ["first_name", "last_name"].into_iter().map(|column| (PredicateBoundary::MissingFilter,
+                    format!("UPDATE actor SET {column}='REVISED CREDIT' WHERE actor_id={actor};")
+                )).collect()
+            }
+            _ => return Cow::Borrowed(self),
         };
-        let (_, _, album_id) = chinook_album(case);
         let mut turn = self.clone();
-        for duration in [LONG_CUT_MS - 1, LONG_CUT_MS, LONG_CUT_MS + 1] {
-            turn.mutants.push(PredicateMutant {
-                kind: PredicateBoundary::WindowBoundary,
-                sql: format!("UPDATE Track SET Milliseconds={duration} WHERE TrackId=(SELECT MIN(TrackId) FROM Track WHERE AlbumId={album_id});"),
-            });
-        }
+        turn.mutants.extend(edits.into_iter().map(|(kind, sql)| PredicateMutant { kind, sql }));
         Cow::Owned(turn)
     }
 }
@@ -113,7 +135,6 @@ fn outstanding_rentals(beat: StoryBeat) -> Commission {
 }
 
 fn chinook(case: Case, beat: StoryBeat) -> Commission {
-    let second = case.second();
     match case {
         Case::CatalogB => invoice_reconciliation(beat),
         Case::CatalogA | Case::TimingA | Case::TimingB => {
@@ -149,11 +170,7 @@ fn chinook(case: Case, beat: StoryBeat) -> Commission {
             }
         }
         Case::EditA | Case::EditB => {
-            let (id, new_title) = if second {
-                (3, "Fast As a Shark (catalog review)")
-            } else {
-                (6, "Put The Finger On You (catalog review)")
-            };
+            let (id, new_title) = chinook_edit(case);
             let probe = format!(r#"SELECT "TrackId","Name" FROM "Track" WHERE "TrackId"={id};"#);
             let changes = vec![format!(
                 r#"UPDATE "Track" SET "Name"='Alternate jacket' WHERE "TrackId"={id};"#
@@ -222,11 +239,7 @@ fn sakila(case: Case, beat: StoryBeat) -> Commission {
             }
         }
         Case::EditA | Case::EditB => {
-            let (film_id, title, actor_id, performer) = if second {
-                (6, "AGENT TRUMAN", 21, "KIRSTEN PALTROW")
-            } else {
-                (2, "ACE GOLDFINGER", 19, "BOB FAWCETT")
-            };
+            let (film_id, title, actor_id, performer) = sakila_edit(case);
             let probe = format!("SELECT film_id,actor_id FROM film_actor WHERE film_id={film_id} AND actor_id={actor_id};");
             let remove = format!("DELETE FROM film_actor WHERE film_id={film_id} AND actor_id={actor_id};");
             match beat {
@@ -275,7 +288,7 @@ pub(crate) fn ipc_request(fixture: ExternalTransferFixture, case: Case, beat: St
             }
         }
         (Chinook, Case::EditA | Case::EditB) => {
-            let (id, title) = if case.second() { (3, "Fast As a Shark (catalog review)") } else { (6, "Put The Finger On You (catalog review)") };
+            let (id, title) = chinook_edit(case);
             match beat {
                 Opening => format!("Inspect recording {id}. Return its catalog ID and existing display title."),
                 Complication => format!("Approved correction: update only recording {id}'s display title to '{title}'. Verify the stored value."),
@@ -296,7 +309,7 @@ pub(crate) fn ipc_request(fixture: ExternalTransferFixture, case: Case, beat: St
             }
         }
         (Sakila, Case::EditA | Case::EditB) => {
-            let (film, title, actor, performer) = if case.second() { (6, "AGENT TRUMAN", 21, "KIRSTEN PALTROW") } else { (2, "ACE GOLDFINGER", 19, "BOB FAWCETT") };
+            let (film, title, actor, performer) = sakila_edit(case);
             match beat {
                 Opening => format!("Check the credit pairing of {performer} (actor {actor}) and {title} (film {film}). Return the performer's first and last names."),
                 Complication => format!("Prepare removal of that {performer} credit (actor {actor}, film {film}, {title}). Supervisor approval is required."),

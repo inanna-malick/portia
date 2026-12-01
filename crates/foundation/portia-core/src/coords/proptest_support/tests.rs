@@ -4,7 +4,6 @@ use crate::exo::{
     ExoDeflatedSiblingsRequest, PatchEvalSpecManifest,
 };
 use crate::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
-use crate::relay::WireProtocol;
 
 #[test]
 fn wire_bank_key_from_str_and_route_score_domain_aliases_roundtrip() {

@@ -65,21 +65,22 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
     type Action: Clone + fmt::Debug + PartialEq + Eq + Serialize + DeserializeOwned;
     type TurnSpec: Clone + fmt::Debug + PartialEq;
     type State: Clone + fmt::Debug + PartialEq;
+    /// Token-stepped data grammars need a literal scanner. Native ISA protocols use unit.
+    type PayloadSyntax: Copy;
+    fn bind_data_syntax(inside_data_literal: fn(&str) -> bool) -> Self::PayloadSyntax;
 
     const DISPATCH_STYLE: RelayDispatchStyle;
-
-    /// Construct the initial protocol state for a turn under `bank_resolution`.
-    fn initial_state(bank_resolution: BankResolutionPolicy) -> Self::State;
 
     /// Open a pure `TurnCoalgebraStep<Self>` from `spec` and `bank_resolution` (`ADR-05`).
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
         family: Option<&crate::ModelFamily>,
+        syntax: Self::PayloadSyntax,
     ) -> TurnCoalgebraStep<Self>;
 
     /// Verify single-pen ownership and bank-detach laws across a completed turn's `spans`.
-    fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError>;
+    fn verify_pen_schedule(spans: &[PenSpanRecord], syntax: Self::PayloadSyntax) -> Result<(), CoreProtocolError>;
 
     /// Resume a `TurnPrefillCont<Self>` continuation with `reply` (`ADR-05`).
     fn resume_prefill_coalgebra(
@@ -169,8 +170,9 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
 /// Verify `spans` against protocol `P`'s single-pen schedule DFA (`ADR-01`).
 pub fn verify_protocol_pen_schedule<P: WireProtocol>(
     spans: &[PenSpanRecord],
+    syntax: P::PayloadSyntax,
 ) -> Result<(), CoreProtocolError> {
-    P::verify_pen_schedule(spans)
+    P::verify_pen_schedule(spans, syntax)
 }
 
 /// Alias preserving source compatibility for Qwen callers referring to `CompletedQwenTurn`.

@@ -9,6 +9,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
              CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, total INT NOT NULL);
              INSERT INTO customers VALUES (1, 'Inanna', 'gold'), (2, 'Mira', 'silver');
              INSERT INTO orders VALUES (101, 1, 250), (102, 1, 150), (103, 2, 80);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let schema = driver.inspect_schema().unwrap();
@@ -95,7 +96,10 @@ fn headless_kv_witness_does_not_survive_a_chat_only_reset_task() {
             (Mode::Ask, "Clarify.", "What topic?"),
             (Mode::Ask, "Clarify.", "What next?"),
         ]);
-        let mut driver = LiveSqlSessionDriver::from_setup_sql("").unwrap();
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
+            "",
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
         let mut events = Vec::new();
         let mut witness = false;
         for (prompt, reset, expected) in
@@ -141,6 +145,7 @@ fn headless_worker_reset_preserves_unverified_writes() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER);
          INSERT INTO stock VALUES (1, 5);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE stock;", |_| unreachable!()).ok);
@@ -171,8 +176,11 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let missing_path = tmp_dir.path().join("does_not_exist.sqlite");
     assert!(!missing_path.exists());
 
-    // 1. Both open_read_only and open must error on a missing path and NEVER create an empty file:
-    let err_ro = LiveSqlSessionDriver::open_read_only(&missing_path)
+    // 1. Both access policies must error on a missing path and NEVER create an empty file:
+    let err_ro = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(missing_path.clone()),
+        portia_core::SessionWritePolicy::ReadOnly,
+    )
         .err()
         .unwrap();
     assert!(err_ro
@@ -180,7 +188,10 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
         .contains("SQLite database file not found"));
     assert!(!missing_path.exists());
 
-    let err_rw = LiveSqlSessionDriver::open(&missing_path).err().unwrap();
+    let err_rw = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(missing_path.clone()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).err().unwrap();
     assert!(err_rw
         .to_string()
         .contains("SQLite database file not found"));
@@ -190,6 +201,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let mut ro_driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO items VALUES (1, 10);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     ro_driver.set_read_only(true).unwrap();
@@ -245,6 +257,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
         let mut rw_driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
              INSERT INTO items VALUES (1, 10);",
+            portia_core::SessionWritePolicy::ConfirmWrites,
         )
         .unwrap();
         assert!(rw_driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
@@ -274,6 +287,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     let mut rev_driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, val INT NOT NULL);
          INSERT INTO items VALUES (1, 10);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     assert!(rev_driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);

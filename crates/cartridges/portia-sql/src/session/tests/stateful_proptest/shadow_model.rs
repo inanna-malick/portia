@@ -83,7 +83,7 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
     ]
 }
 
-type RejectedStatements = BTreeMap<String, (crate::SqlWriteOp, &'static str)>;
+type RejectedStatements = BTreeMap<String, Option<(crate::SqlWriteOp, &'static str)>>;
 
 /// Independent first-principles reference model (`A^⊥` — zero calls to production
 /// `EpistemicSqlGrammarCartridge::legal_modes` or `TaskEpistemicState` helpers).
@@ -154,7 +154,7 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed += 1;
     }
 
-    pub(super) fn observe_rejected_write(&mut self, sql: &str, op: crate::SqlWriteOp, target_table: &'static str) {
+    pub(super) fn observe_rejected_write(&mut self, sql: &str, fk: Option<(crate::SqlWriteOp, &'static str)>) {
         let ver = self.db_version;
         let (ep, ops) = self
             .rejected_write_ops_at_version
@@ -163,16 +163,16 @@ impl ShadowSqliteEpistemicModel {
             ops.clear();
             *ep = ver;
         }
-        ops.insert(sql.trim().to_owned(), (op, target_table));
+        ops.insert(sql.trim().to_owned(), fk);
     }
 
-    fn has_unprobed_fk_neighbor(&self, target_table: &str) -> bool {
+    fn has_unprobed_fk_neighbor(&self, op: crate::SqlWriteOp, target_table: &str) -> bool {
         if !self.probed_tables.contains(&TableName::from(target_table)) {
             return false;
         }
-        let fk_nbr: Option<&str> = match target_table {
-            "accounts" => Some("audit_log"),
-            "audit_log" => Some("accounts"),
+        let fk_nbr: Option<&str> = match (op, target_table) {
+            (crate::SqlWriteOp::Delete, "accounts") => Some("audit_log"),
+            (crate::SqlWriteOp::Insert | crate::SqlWriteOp::Update, "audit_log") => Some("accounts"),
             _ => None,
         };
         fk_nbr.is_some_and(|nbr| !self.probed_tables.contains(&TableName::from(nbr)))
@@ -190,9 +190,14 @@ impl ShadowSqliteEpistemicModel {
         self.task_write_executed = true;
         self.session_writes_committed += 1;
         self.pending_write = crate::PendingWriteObligation::None;
-        let target = TableName::from(target);
-        self.pending_write_verifications.push(target.clone());
-        self.pending_task_targets.insert(target);
+        let effects = std::iter::once(target).chain((target == "accounts" && mutated_data).then_some("audit_log"));
+        for relation in effects {
+            let name = TableName::from(relation);
+            if !self.pending_write_verifications.contains(&name) {
+                self.pending_write_verifications.push(name.clone());
+            }
+            self.pending_task_targets.insert(name);
+        }
     }
 
     pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) -> ReadPurpose {
@@ -289,8 +294,8 @@ impl ShadowSqliteEpistemicModel {
             };
         let unprobed_fk_insert_seal = probe_ok
             && match &self.rejected_write_ops_at_version {
-                Some((ep, ops)) if *ep == self.db_version => ops.values().any(|(op, tbl)| {
-                    *op == crate::SqlWriteOp::Insert && self.has_unprobed_fk_neighbor(tbl)
+                Some((ep, ops)) if *ep == self.db_version => ops.values().flatten().any(|(op, tbl)| {
+                    *op == crate::SqlWriteOp::Insert && self.has_unprobed_fk_neighbor(*op, tbl)
                 }),
                 Some(_) | None => false,
             };
@@ -298,10 +303,7 @@ impl ShadowSqliteEpistemicModel {
             Some((epoch, statements)) if *epoch == self.db_version && !statements.is_empty() => {
                 statements.len() >= 2
                     || ((repeat_exhausted || relations_saturated) && (probe_ok || !unread_probed_nonempty))
-                    || (probe_ok && statements.values().any(|(op, table)| {
-                        matches!(op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
-                            && self.has_unprobed_fk_neighbor(table)
-                    }))
+                    || (probe_ok && statements.values().flatten().any(|(op, table)| self.has_unprobed_fk_neighbor(*op, table)))
             }
             Some(_) | None => false,
         };
@@ -327,7 +329,7 @@ impl ShadowSqliteEpistemicModel {
                     && (self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
         let read_ok = if self.operator_vetoed { any_probed && self.task_write_executed && unverified_write } else { any_probed
-            && !(self.pending_write_verifications.is_empty() && (repeat_exhausted || relations_saturated)
+            && !(!self.pending_write_verifications.iter().any(|t| self.probed_tables.contains(t)) && (repeat_exhausted || relations_saturated)
                 && !unread_probed_nonempty
                 && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok)) };
 

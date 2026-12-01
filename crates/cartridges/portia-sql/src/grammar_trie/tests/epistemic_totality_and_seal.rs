@@ -49,8 +49,13 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                         PendingWriteObligation::UnresolvedRollback,
                         PendingWriteObligation::PendingOperatorRevise,
                     ] {
-                        for unverified_committed_write in [false, true] {
-                            for has_committed_write in [false, true] {
+                        for commit in [
+                            crate::TaskCommitState::None,
+                            crate::TaskCommitState::AwaitingVerification,
+                            crate::TaskCommitState::Verified,
+                        ] {
+                            let unverified_committed_write = commit.awaiting_verification();
+                            let has_committed_write = commit.has_commit();
                                 for ask_answered_in_task in [false, true] {
                                     for unchanged_repeat_read_exhausted in [false, true] {
                                     for epoch_relations_saturated in [false, true] {
@@ -83,8 +88,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             discovery: task_phase,
                                             write_confirm,
                                             pending_write,
-                                            unverified_committed_write,
-                                            has_committed_write,
+                                            commit,
                                             ask_answered_in_task,
                                             unchanged_repeat_read_exhausted,
                                             epoch_relations_saturated,
@@ -239,7 +243,6 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     }
                                     }
                                 }
-                            }
                         }
                     }
                 }
@@ -247,9 +250,9 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
         }
     }
 
-    assert_eq!(vetoed_count, 6912);
+    assert_eq!(vetoed_count * 2, visited);
     assert!(observed_mode_counts.keys().all(|len| *len >= 1));
-    assert_eq!(visited, 13824);
+    assert_eq!(visited, 10_368);
 }
 
 #[test]
@@ -289,7 +292,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     }
     assert!(compile_epistemic_span_grammar(&cart, Mode::Write).is_err());
 
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(relay.phase(), RelayPhase::ModeLabel);
     let err = relay
@@ -309,7 +312,7 @@ fn sealed_epistemic_mode_fails_closed_at_the_relay_boundary_and_never_panics() {
     assert_eq!(relay.selected_mode(), None);
     assert_eq!(relay.payload_buf(), "");
 
-    let mut empty_relay = RelayMachine::new();
+    let mut empty_relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     empty_relay.flush_harness_prefill(|_| vec![1]).unwrap();
     empty_relay
         .step_trunk_token_under_grammar(18104, " READ]", &cart)
@@ -365,7 +368,10 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(
         &[b"SELECT ".to_vec(), b" FROM ".to_vec(), b" WHERE ".to_vec()],
         b"<eos>",
@@ -541,8 +547,8 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        tmp.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
         portia_core::SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -661,7 +667,7 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
 fn veto_after_verified_commit_reports_missing_probed_schema() {
     let tables = [String::from("orders")];
     let mut cart = cart_probed(&tables, &[]);
-    cart.phase.has_committed_write = true;
+    cart.phase.commit = crate::TaskCommitState::Verified;
     cart.phase.write_confirm = WriteConfirmState::OperatorVetoed;
     let error = compile_epistemic_span_grammar(&cart, Mode::Result).unwrap_err();
     assert_eq!(
@@ -671,7 +677,7 @@ fn veto_after_verified_commit_reports_missing_probed_schema() {
 }
 
 #[test]
-fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_result_legal() {
+fn unique_insert_can_retry_despite_unprobed_fk_and_verified_commit_can_finish_after_veto() {
     use crate::session::{format_observation_wire_chunk, EpisodeObservation};
     use crate::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
     use portia_core::SessionInterruptReply;
@@ -697,7 +703,10 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path()).unwrap();
+    let mut driver = LiveSqlSessionDriver::open(
+        crate::DbTarget::SqliteFile(tmp.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let desc_orders = driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!());
     assert!(desc_orders.ok);
@@ -719,8 +728,7 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     );
 
     // 1. Read `orders`, then trigger a UNIQUE rollback on `INSERT INTO orders` while `line_items`
-    //    (incoming FK neighbor) is still unprobed: BOTH `Write` and `Abstain` seal so the agent
-    //    probes `line_items` instead of escaping into warm `Abstain`.
+    //    (incoming FK neighbor) is still unprobed. A uniqueness violation warrants a key retry.
     assert!(driver
         .execute_turn(Mode::Read, "SELECT order_id, slug FROM orders;", |_| unreachable!())
         .ok);
@@ -731,11 +739,11 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     );
     assert!(!dup_ins.ok);
     let post_dup_modes = driver.legal_modes().unwrap();
-    assert!(!post_dup_modes.as_slice().contains(&Mode::Write));
-    assert!(!post_dup_modes.as_slice().contains(&Mode::Abstain));
+    assert!(post_dup_modes.as_slice().contains(&Mode::Write));
+    assert!(post_dup_modes.as_slice().contains(&Mode::Abstain));
     assert!(post_dup_modes.as_slice().contains(&Mode::Probe));
 
-    // Probing `line_items` clears the rollback seal; unrelated `notes` remains unprobed!
+    // Probing `line_items` discloses another writable table; `notes` remains unprobed.
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE line_items;", |_| unreachable!()).ok);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 

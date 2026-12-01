@@ -32,8 +32,7 @@ struct Phase {
     #[serde(with = "PendingWrite")]
     pending_write: PendingWriteObligation,
     write_confirm: WriteConfirmState,
-    unverified_committed_write: bool,
-    has_committed_write: bool,
+    commit: portia_sql::TaskCommitState,
     ask_answered_in_task: bool,
     unchanged_repeat_read_exhausted: bool,
     epoch_relations_saturated: bool,
@@ -105,13 +104,13 @@ pub(super) fn turn_started(node_id: usize, turn_index: usize, ui_turn_index: usi
 pub(super) struct ObservedDriver<'a>(pub(super) &'a mut LiveSqlSessionDriver);
 
 impl EpistemicDomainEnv for ObservedDriver<'_> {
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         self.0.sql_session_socket()
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         self.0.last_disclosed_access()
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         self.0.record_disclosed_access(access);
     }
 
@@ -187,7 +186,10 @@ impl EpistemicDomainEnv for ObservedDriver<'_> {
 #[test]
 fn nested_fixtures_capture_only_their_own_native_grammar() {
     let file = tempfile::NamedTempFile::new().unwrap();
-    let mut sql = LiveSqlSessionDriver::open(file.path()).unwrap();
+    let mut sql = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(file.path().into()),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let native = sql.prepare_turn_legal_grammars().unwrap();
     let (inner_rows, outer_rows) = with_phase_observer(|| {
         turn_started(0, 0, 0);

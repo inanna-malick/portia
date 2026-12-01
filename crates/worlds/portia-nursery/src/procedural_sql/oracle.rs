@@ -443,10 +443,10 @@ pub fn replay_lineage_checking_target_steps(
                 check(&mut driver, step_index, step)?;
             }
             if let StepHarvestRole::Harvest(rule) = step.harvest_role {
-                if rule.expected_mode() != step.mode {
+                if rule.expected_mode::<Mode>() != step.mode {
                     bail!(
                         "rule {rule} expected mode {:?}, got {:?}",
-                        rule.expected_mode(),
+                        rule.expected_mode::<Mode>(),
                         step.mode
                     );
                 }

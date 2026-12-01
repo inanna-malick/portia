@@ -114,7 +114,7 @@ proptest! {
         let step = InklingExoIsaProtocol::begin_turn_coalgebra(
             BankResolutionPolicy::AllRequestedMounted,
             &spec,
-            None,
+            None, ()
         );
         let TurnCoalgebraStep::GenerateSpan { cont, .. } = step else {
             panic!("InklingExoIsaProtocol must open with GenerateSpan");
@@ -238,17 +238,17 @@ proptest! {
             token_ids: vec![TOK_MODEL_END_SAMPLING],
         });
 
-        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&spans).is_ok());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&spans, ()).is_ok());
 
         // Mutation checks: (a) failing to detach consumer_bank -> Base on 200_010, (b) injecting 200_054.
         let mut un_detached = spans.clone();
         let close_payload_idx = un_detached.len() - 2;
         un_detached[close_payload_idx].consumer_bank = prod_bank;
-        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&un_detached).is_err());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&un_detached, ()).is_err());
 
         let mut with_img_tok = spans.clone();
         with_img_tok[1].token_ids.push(TOK_IMAGE_PLACEHOLDER);
-        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&with_img_tok).is_err());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&with_img_tok, ()).is_err());
 
         let bad_thinking_reply = ExoIsaTurnOutput {
             channel: selected_channel,
@@ -302,7 +302,7 @@ proptest! {
         let TurnCoalgebraStep::Complete(completed) = cont.resume(reply).expect("valid span turn") else {
             panic!("TurnSpanCont::resume must complete InklingExoIsaProtocol turn");
         };
-        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&completed.spans).is_ok());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&completed.spans, ()).is_ok());
         prop_assert!(completed.spans.iter().any(|s| s.phase == RelayPhase::ThinkingBody));
         prop_assert_eq!(completed.mode, selected_channel);
         prop_assert_eq!(
@@ -365,7 +365,7 @@ proptest! {
             built_reply,
         )
         .expect("finalize_span_output on build_option_c_spans");
-        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&finalized_built.spans).is_ok());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&finalized_built.spans, ()).is_ok());
         prop_assert!(
             finalized_built
                 .full_wire_text
@@ -409,7 +409,7 @@ proptest! {
         let policy = BankResolutionPolicy::AllRequestedMounted;
 
         // Drive pure TurnCoalgebraStep<QwenChatMlProtocol> and count grammar mounts per phase.
-        let mut step = QwenChatMlProtocol::begin_turn_coalgebra(policy.clone(), &spec, None);
+        let mut step = QwenChatMlProtocol::begin_turn_coalgebra(policy.clone(), &spec, None, portia_sql_types::lexer::sql_has_unclosed_quote);
         let mut grammar_mounts_by_phase: BTreeMap<String, usize> = BTreeMap::new();
         let mut sample_queue = Vec::new();
         sample_queue.push((mode.qwen35_first_token_id(), format!(" {}", mode.as_str())));
@@ -467,7 +467,7 @@ proptest! {
         prop_assert_eq!(grammar_mounts_by_phase.get("PayloadBody"), Some(&1));
 
         // Drive imperative RelayMachine over the identical tokens and assert 100% CompletedRelayTurn parity!
-        let mut machine = RelayMachine::with_bank_resolution(policy);
+        let mut machine = RelayMachine::with_bank_resolution(policy, portia_sql_types::lexer::sql_has_unclosed_quote);
         machine.bind_legal_modes(&spec);
         let mut idx = 0usize;
         while machine.phase() != RelayPhase::TurnComplete {

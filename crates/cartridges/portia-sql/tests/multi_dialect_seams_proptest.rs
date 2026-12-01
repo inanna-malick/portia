@@ -52,7 +52,7 @@ fn parse_wire_resp(wire: &str) -> portia_sql::session::ParsedSqlToolResponse {
 
 #[test]
 fn inherited_verification_excludes_only_the_pending_mutation_target() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE a(id INTEGER PRIMARY KEY); CREATE TABLE b(id INTEGER PRIMARY KEY); INSERT INTO a VALUES(1); INSERT INTO b VALUES(1);",
         SessionWritePolicy::YoloWrites,
     ).unwrap();
@@ -77,7 +77,7 @@ fn inherited_verification_excludes_only_the_pending_mutation_target() {
 }
 #[test]
 fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, hostname TEXT NOT NULL);
          CREATE TABLE flap_events (
              flap_id INTEGER PRIMARY KEY,
@@ -233,7 +233,8 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
 fn s4a_and_q3a_incomplete_reads_seal_result_preserve_prior_witness_and_emit_clean_wire() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE logs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-         INSERT INTO logs VALUES (1, printf('%0256d', 1)), (2, printf('%0256d', 2));"
+         INSERT INTO logs VALUES (1, printf('%0256d', 1)), (2, printf('%0256d', 2));",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
@@ -478,8 +479,8 @@ fn q4b_above_10k_rows_sqlite_delta_has_zero_cliff_and_turn_catalog_cache_runs_on
         .unwrap();
     drop(seed_db);
 
-    let mut driver = LiveSqlSessionDriver::open_with_policy(
-        tmp.path(),
+    let mut driver = LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(tmp.path().into()),
         SessionWritePolicy::YoloWrites,
     )
     .unwrap();
@@ -590,7 +591,8 @@ proptest! {
     ) {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
-             INSERT INTO items VALUES (1, printf('%0128d', 1)), (2, printf('%0128d', 2));"
+             INSERT INTO items VALUES (1, printf('%0128d', 1)), (2, printf('%0128d', 2));",
+            SessionWritePolicy::ConfirmWrites,
         )
         .unwrap();
         driver.mark_all_tables_probed().unwrap();
@@ -677,7 +679,7 @@ proptest! {
         } else {
             "CREATE TABLE kv (k INTEGER PRIMARY KEY, v INT NOT NULL);"
         };
-        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
             ddl,
             SessionWritePolicy::YoloWrites,
         )
@@ -766,7 +768,7 @@ fn ddl_sketch_and_tabular_result_end_to_end_contracts() {
             (107, 'TRENCH-9', 233, 'ok');";
 
     let mut driver =
-        LiveSqlSessionDriver::from_setup_sql_with_policy(setup, SessionWritePolicy::YoloWrites)
+        LiveSqlSessionDriver::from_setup_sql(setup, SessionWritePolicy::YoloWrites)
             .unwrap();
     let harness = synthetic_tokenizer();
 

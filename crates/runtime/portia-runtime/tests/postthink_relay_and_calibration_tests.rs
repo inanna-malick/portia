@@ -296,7 +296,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
         (CartridgeBank::Base, PenOwner::PayloadPen, TOKEN_THINK_CLOSE, false)
     );
     assert_eq!(fast_turn.spans.len(), fast_wire_spans.len());
-    verify_single_pen_schedule(&fast_turn.spans).unwrap();
+    verify_single_pen_schedule(&fast_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
 
     // 2. Token-stepped fallback when generate_raw_tokens returns WorkerFatalError::UnknownOp:
     let mut fallback_worker = PostThinkMockWorker::new_post_think(
@@ -343,7 +343,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     assert_eq!(fallback_turn.action, fast_turn.action);
     assert_eq!(fallback_turn.full_wire_text, fast_turn.full_wire_text);
     assert_eq!(fallback_turn.spans.len(), fallback_wire_spans.len());
-    verify_single_pen_schedule(&fallback_turn.spans).unwrap();
+    verify_single_pen_schedule(&fallback_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
 
     // Replay parity check:
     let replay = emit_replay_spans_for_completed_turn(0, &fast_turn, &BankResolutionPolicy::AllRequestedMounted).unwrap();
@@ -903,7 +903,7 @@ proptest! {
         };
 
         let policy = BankResolutionPolicy::AllRequestedMounted;
-        let mut relay = RelayMachine::with_wire_style(policy.clone(), QwenTurnWireStyle::PostThinkDirect);
+        let mut relay = RelayMachine::with_wire_style(policy.clone(), QwenTurnWireStyle::PostThinkDirect, portia_sql_types::lexer::sql_has_unclosed_quote);
         relay.flush_harness_prefill(|_| vec![1]).unwrap();
         relay
             .step_thinking_body_span(vec![2], &think_body, Some(TOKEN_THINK_CLOSE), "</think>")
@@ -1004,7 +1004,7 @@ fn qwen3_straddled_mode_token_replays_under_next_bank() {
     let tokens = portia_core::bpe::QwenThinkingTokens::for_family(Some(&family));
     for style in [QwenTurnWireStyle::PreThinkWithPlan, QwenTurnWireStyle::PostThinkDirect] {
         for policy in [BankResolutionPolicy::AllRequestedMounted, BankResolutionPolicy::UnpatchedBaseTrunk] {
-            let mut relay = RelayMachine::for_qwen_turn(policy.clone(), style, tokens);
+            let mut relay = RelayMachine::for_qwen_turn(policy.clone(), style, tokens, portia_sql_types::lexer::sql_has_unclosed_quote);
             relay.flush_harness_prefill(|_| vec![100]).unwrap();
             if style.is_post_think() {
                 relay.step_trunk_token(QWEN3_THINK_CLOSE, "</think>").unwrap();

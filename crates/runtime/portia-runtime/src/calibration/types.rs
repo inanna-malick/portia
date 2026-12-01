@@ -90,7 +90,7 @@ pub enum CalibrationHistoryEntry {
     UserPrompt(String),
     SqlUserPrompt {
         prompt: String,
-        socket: portia_core::SqlSessionSocket,
+        socket: portia_sql_types::SqlSessionSocket,
     },
     AssistantTurn {
         mode: Mode,
@@ -105,7 +105,7 @@ pub enum CalibrationHistoryEntry {
 }
 
 impl CalibrationHistoryEntry {
-    pub(super) fn sql_access(&self) -> Option<portia_core::SessionAccessMode> {
+    pub(super) fn sql_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         match self {
             Self::SqlUserPrompt { socket, .. } => Some(socket.access),
             _ => None,
@@ -206,7 +206,7 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
         )
         .into());
     }
-    let mut rest = portia_core::SqlSessionSocket::strip_system_envelope(prefix_wire)
+    let mut rest = portia_sql_types::SqlSessionSocket::strip_system_envelope(prefix_wire)
         .map_or(prefix_wire, |(_, rest)| rest);
     let mut prev_role: Option<&str> = None;
     let mut block_idx = 0usize;
@@ -428,7 +428,7 @@ pub fn classify_payload_capture_boundaries(
             .accepted_close_tags()
             .contains(&close.trim())
         {
-            portia_core::relay::select_projection_head(&full_body)
+            portia_sql_types::lexer::select_projection_head(&full_body)
         } else {
             None
         }

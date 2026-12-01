@@ -68,14 +68,44 @@ pub enum PendingWriteObligation {
     PendingOperatorRevise,
 }
 
+/// Backend evidence for a rolled-back statement. SQLite uses a shared extended
+/// code for ON DELETE RESTRICT and RAISE in a trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteRejection {
+    ForeignKey { op: crate::SqlWriteOp, target: crate::TableName },
+    SqliteTriggerOrDeleteRestrict { target: crate::TableName },
+    Statement,
+}
+
+/// Commit and verification evidence within the current task epoch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCommitState {
+    #[default]
+    None,
+    AwaitingVerification,
+    Verified,
+}
+
+impl TaskCommitState {
+    #[must_use]
+    pub const fn has_commit(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[must_use]
+    pub const fn awaiting_verification(self) -> bool {
+        matches!(self, Self::AwaitingVerification)
+    }
+}
+
 /// Orthogonal observations used by both the mode router and the payload grammar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EpistemicPhaseState {
     pub discovery: DiscoveryPhase,
     pub pending_write: PendingWriteObligation,
     pub write_confirm: WriteConfirmState,
-    pub unverified_committed_write: bool,
-    pub has_committed_write: bool,
+    pub commit: TaskCommitState,
     pub ask_answered_in_task: bool,
     pub unchanged_repeat_read_exhausted: bool,
     pub epoch_relations_saturated: bool,
@@ -84,7 +114,7 @@ pub struct EpistemicPhaseState {
 
 impl EpistemicPhaseState {
     fn result_row_bounds(&self) -> (usize, Option<usize>) {
-        if self.unverified_committed_write || !self.prior_read.is_last_read_non_empty() {
+        if self.commit.awaiting_verification() || !self.prior_read.is_last_read_non_empty() {
             (0, Some(0))
         } else {
             (1, None)
@@ -111,7 +141,7 @@ pub struct EpistemicSqlGrammarCartridge<'a> {
     pub executed_epoch_reads: &'a [String],
     /// Durable direct targets that must be verified before a repeated mutation.
     pub pending_write_targets: &'a [crate::TableName],
-    pub rejected_epoch_writes: &'a [String],
+    pub rejected_epoch_writes: &'a [WriteRejection],
 }
 
 #[derive(Clone, Copy)]
@@ -132,11 +162,11 @@ impl ResultForm<'_> {
         };
         const CURSOR_VETO: &str = "operator Veto is latched with zero committed writes";
         let vetoed = phase.write_confirm.is_vetoed();
-        if phase.unverified_committed_write {
+        if phase.commit.awaiting_verification() {
             return Err("Unverified committed write requires verification via Mode::Read before Result");
         }
         if vetoed {
-            if !phase.has_committed_write {
+            if !phase.commit.has_commit() {
                 return Err(reason(
                     "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed",
                     CURSOR_VETO,
@@ -151,7 +181,7 @@ impl ResultForm<'_> {
 
         let observed = phase.discovery == DiscoveryPhase::DataObserved;
         match self {
-            Self::Explicit(_) if phase.has_committed_write => return Ok(()),
+            Self::Explicit(_) if phase.commit.has_commit() => return Ok(()),
             Self::Cursor(cart) if vetoed => {
                 return if cart.probed_schemas().is_empty() {
                     Err("no table schema is currently probed")
@@ -245,58 +275,43 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
-    /// True iff `target_table` is a probed schema with at least one outgoing (`foreign_keys`)
-    /// or incoming (`referenced_by`) FK neighbor that has not yet been probed via `DESCRIBE`.
-    fn target_has_unprobed_fk_neighbor(&self, target_table: &str) -> bool {
+    fn target_has_unprobed_fk_neighbor(&self, op: crate::SqlWriteOp, target: &crate::TableName) -> bool {
         if !self.probe_available() {
             return false;
         }
-        let target_key = crate::TableName::for_dialect(target_table, self.dialect);
         let Some(schema) = self.probed_schemas().iter().find(|s| {
-            crate::TableName::for_dialect(&s.table_name, self.dialect) == target_key
+            &crate::TableName::for_dialect(&s.table_name, self.dialect) == target
         }) else {
             return false;
         };
         let probed = self.probed_table_set();
-        let unprobed_catalog_set: Option<BTreeSet<crate::TableName>> =
-            (self.catalog.is_discovered() && !self.has_unsurfaced_tables).then(|| {
-                self.unprobed_tables()
-                    .into_iter()
-                    .map(|t| crate::TableName::for_dialect(t, self.dialect))
-                    .collect()
-            });
         let is_unprobed = |raw: &str| {
-            let nbr = crate::TableName::for_dialect(raw, self.dialect);
-            match &unprobed_catalog_set {
-                Some(unprobed) => unprobed.contains(&nbr),
-                None => !probed.contains(&nbr),
-            }
+            let neighbor = crate::TableName::for_dialect(raw, self.dialect);
+            !probed.contains(&neighbor) && (self.has_unsurfaced_tables ||
+                self.surfaced_table_names.iter().any(|n| crate::TableName::for_dialect(n, self.dialect) == neighbor))
         };
-        schema
-            .foreign_keys
-            .iter()
-            .any(|fk| is_unprobed(&fk.parent_table))
-            || schema
-                .referenced_by
-                .iter()
-                .any(|fk| is_unprobed(&fk.child_table))
+        match op {
+            crate::SqlWriteOp::Insert | crate::SqlWriteOp::Update => schema.foreign_keys.iter()
+                .any(|fk| is_unprobed(&fk.parent_table)),
+            crate::SqlWriteOp::Delete => schema.referenced_by.iter()
+                .any(|fk| is_unprobed(&fk.child_table)),
+        }
     }
 
-    /// True iff a rolled-back `INSERT` in the active epoch targeted a probed table that still has
-    /// an unprobed outgoing or incoming (`referenced_by`) FK neighbor.
+    fn has_unprobed_fk_rollback(&self, op_filter: Option<crate::SqlWriteOp>) -> bool {
+        self.rejected_epoch_writes.iter().any(|reason| match reason {
+            WriteRejection::ForeignKey { op, target } => op_filter.is_none_or(|wanted| wanted == *op)
+                && self.target_has_unprobed_fk_neighbor(*op, target),
+            WriteRejection::SqliteTriggerOrDeleteRestrict { target } =>
+                op_filter.is_none_or(|wanted| wanted == crate::SqlWriteOp::Delete)
+                    && self.target_has_unprobed_fk_neighbor(crate::SqlWriteOp::Delete, target),
+            WriteRejection::Statement => false,
+        })
+    }
+
     #[must_use]
     pub fn has_unprobed_fk_insert_rollback_seal(&self) -> bool {
-        if !self.probe_available() || self.rejected_epoch_writes.is_empty() {
-            return false;
-        }
-        self.rejected_epoch_writes.iter().any(|sql| {
-            matches!(
-                crate::bound_sql::bind_sql_for_dialect(sql, self.dialect, None),
-                Ok(crate::bound_sql::BoundSqlStatement::Write(w))
-                    if w.op == crate::SqlWriteOp::Insert
-                        && self.target_has_unprobed_fk_neighbor(&w.target.table)
-            )
-        })
+        self.has_unprobed_fk_rollback(Some(crate::SqlWriteOp::Insert))
     }
 
     /// True iff `Mode::Write` is sealed in the active epoch because either:
@@ -321,17 +336,12 @@ impl EpistemicSqlGrammarCartridge<'_> {
         {
             return true;
         }
-        if !self.probe_available() {
-            return false;
-        }
-        self.rejected_epoch_writes.iter().any(|sql| {
-            matches!(
-                crate::bound_sql::bind_sql_for_dialect(sql, self.dialect, None),
-                Ok(crate::bound_sql::BoundSqlStatement::Write(w))
-                    if matches!(w.op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
-                        && self.target_has_unprobed_fk_neighbor(&w.target.table)
-            )
-        })
+        self.has_unprobed_fk_rollback(None)
+    }
+
+    pub(super) fn has_probed_pending_write_target(&self) -> bool {
+        self.probed_schemas().iter().any(|schema| self.pending_write_targets.contains(
+            &crate::TableName::for_dialect(&schema.table_name, self.dialect)))
     }
 
     /// `Mode::Read` requires at least one probed relation and seals once either an identical
@@ -341,13 +351,13 @@ impl EpistemicSqlGrammarCartridge<'_> {
     #[must_use]
     pub fn read_legal(&self) -> bool {
         if self.phase.write_confirm.is_vetoed() {
-            return self.phase.has_committed_write && self.phase.unverified_committed_write
+            return self.phase.commit.awaiting_verification()
                 && !self.probed_schemas().is_empty();
         }
         if self.probed_schemas().is_empty() {
             return false;
         }
-        if self.pending_write_targets.is_empty()
+        if !self.has_probed_pending_write_target()
             && (self.phase.unchanged_repeat_read_exhausted || self.phase.epoch_relations_saturated)
             && self.unread_probed_tables_after_epoch_reads().is_empty()
             && (self.probe_available()
@@ -374,7 +384,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
                 .any(|schema| schema.relation_kind == crate::schema::RelationKind::BaseTable
                     && !self.pending_write_targets.contains(&crate::TableName::for_dialect(&schema.table_name, self.dialect)))
             && !self.phase.write_confirm.is_vetoed()
-            && !self.phase.unverified_committed_write
+            && !self.phase.commit.awaiting_verification()
             && !self.has_unprobed_rollback_seal()
             && (self.phase.pending_write != PendingWriteObligation::UnresolvedRollback
                 || matches!(self.phase.discovery, DiscoveryPhase::DataObserved))
@@ -447,7 +457,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
         let committed_on_probed =
-            self.phase.has_committed_write && !self.probed_schemas().is_empty();
+            self.phase.commit.has_commit() && !self.probed_schemas().is_empty();
         if committed_on_probed
             && (self.phase.write_confirm.is_vetoed()
                 || self.phase.pending_write == PendingWriteObligation::None)
@@ -463,7 +473,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
         if self.phase.pending_write == PendingWriteObligation::PendingOperatorRevise {
             return false;
         }
-        if !self.phase.has_committed_write && self.has_unprobed_fk_insert_rollback_seal() {
+        if !self.phase.commit.has_commit() && self.has_unprobed_fk_insert_rollback_seal() {
             return false;
         }
         matches!(self.phase.discovery, DiscoveryPhase::DataObserved)

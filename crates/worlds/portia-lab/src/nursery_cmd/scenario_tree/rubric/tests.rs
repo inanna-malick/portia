@@ -769,10 +769,11 @@ fn nonpoint_result_prose_stays_pending_until_a_bound_aware_reaction_is_available
     tree.world.write_sqlite_file(path.path()).unwrap();
     let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     driver.mark_all_tables_probed().unwrap();
-    let read = driver.execute_turn(Mode::Read, reference_sql, |_| unreachable!());
+    let equivalent = format!("SELECT * FROM ({}) AS observed", reference_sql.trim_end_matches(';'));
+    let read = driver.execute_turn(Mode::Read, &equivalent, |_| unreachable!());
     assert!(read.ok, "{:?}", read.error);
     let read = EvidenceTurn::from_recorded(
-        ObservedTurnStep::accepted(Mode::Read, reference_sql),
+        ObservedTurnStep::accepted(Mode::Read, &equivalent),
         &portia_sql::session::format_observation_wire_chunk(&read).unwrap(),
     );
     let mut prepare = |summary: &str| {

@@ -1,4 +1,4 @@
-//! Canonical normalized user prompt envelopes, `<schema>` segment partitioning,
+//! Canonical normalized user prompt envelopes, physical SQL session sockets,
 //! `ObservationWireChunk`, ChatML sanitization, annotated wire spans, and exact 4-span replay.
 
 mod replay;
@@ -105,7 +105,7 @@ pub fn build_followup_prompt<E: crate::EpistemicDomainEnv + ?Sized>(
     ))
 }
 
-/// Planned `HarnessPen` user-prompt prefill span (`Prefill:User` vs `Prefill:Schema`).
+/// Planned `HarnessPen` task-entry prefill span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedPrefillSpan {
     part: TaskPromptPart,
@@ -118,10 +118,10 @@ pub struct PlannedPrefillSpan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskPromptPart {
-    Socket(portia_core::SqlSessionSocket),
+    Socket(portia_sql_types::SqlSessionSocket),
     Prompt {
         segment: PrefillSegmentKind,
-        access_change: Option<portia_core::SessionAccessMode>,
+        access_change: Option<portia_sql_types::SessionAccessMode>,
     },
 }
 
@@ -144,9 +144,9 @@ impl PlannedPrefillSpan {
 }
 
 fn changed_access(
-    socket: Option<portia_core::SqlSessionSocket>,
-    previous: Option<portia_core::SessionAccessMode>,
-) -> Option<portia_core::SessionAccessMode> {
+    socket: Option<portia_sql_types::SqlSessionSocket>,
+    previous: Option<portia_sql_types::SessionAccessMode>,
+) -> Option<portia_sql_types::SessionAccessMode> {
     let current = socket?.access;
     previous.filter(|&old| old != current).map(|_| current)
 }
@@ -154,7 +154,7 @@ fn changed_access(
 /// Frame a user turn with any physical change in access disclosed before the user text.
 pub fn format_task_user_prompt_envelope(
     user_prompt: &str,
-    transition: Option<portia_core::SessionAccessMode>,
+    transition: Option<portia_sql_types::SessionAccessMode>,
 ) -> String {
     match transition {
         Some(access) => format_user_prompt_envelope(&format!(
@@ -165,20 +165,7 @@ pub fn format_task_user_prompt_envelope(
     }
 }
 
-fn find_schema_close_outside_sql_quotes(ddl_and_rest: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = ddl_and_rest[from..].find("</schema>") {
-        let pos = from + rel;
-        if !portia_core::relay::sql_has_unclosed_quote(&ddl_and_rest[..pos]) {
-            return Some(pos);
-        }
-        from = pos + "</schema>".len();
-    }
-    None
-}
-
-/// Partition `<|im_start|>user\n{user_prompt}<|im_end|>\n` into `Prefill:User` and optional
-/// `Prefill:Schema` (`<schema>...</schema>`) prefill segments under `bank_policy`.
+/// Mount the complete framed user message under the user prefill bank.
 #[must_use]
 pub fn partition_user_prompt_prefill_spans(
     user_prompt: &str,
@@ -193,8 +180,8 @@ pub fn partition_task_prompt_prefill_spans(
     user_prompt: &str,
     initial_disposition: KvPrefillDisposition,
     bank_policy: &BankResolutionPolicy,
-    socket: Option<portia_core::SqlSessionSocket>,
-    previous_access: Option<portia_core::SessionAccessMode>,
+    socket: Option<portia_sql_types::SqlSessionSocket>,
+    previous_access: Option<portia_sql_types::SessionAccessMode>,
 ) -> Vec<PlannedPrefillSpan> {
     let cold = initial_disposition.should_reset_kv();
     let transition = if cold {
@@ -203,7 +190,19 @@ pub fn partition_task_prompt_prefill_spans(
         changed_access(socket, previous_access)
     };
     let envelope = format_task_user_prompt_envelope(user_prompt, transition);
-    let mut parts = partition_envelope(envelope, initial_disposition, bank_policy, transition);
+    let user_bank = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
+    let resolved_bank = bank_policy.resolve(user_bank);
+    let mut parts = vec![PlannedPrefillSpan {
+        part: TaskPromptPart::Prompt {
+            segment: PrefillSegmentKind::User,
+            access_change: transition,
+        },
+        requested_bank: if resolved_bank == user_bank { user_bank } else { CartridgeBank::Base },
+        resolved_bank,
+        kv_disposition: initial_disposition,
+        chunk: NormalizedWireChunk::from_user_prompt_envelope(&envelope),
+        text: envelope,
+    }];
     if let Some(socket) = socket.filter(|_| cold) {
         parts[0].kv_disposition = KvPrefillDisposition::AppendIntraTurnKv;
         let text = socket.system_envelope();
@@ -222,92 +221,10 @@ pub fn partition_task_prompt_prefill_spans(
     parts
 }
 
-fn partition_envelope(
-    envelope: String,
-    initial_disposition: KvPrefillDisposition,
-    bank_policy: &BankResolutionPolicy,
-    mut access_change: Option<portia_core::SessionAccessMode>,
-) -> Vec<PlannedPrefillSpan> {
-    let schema_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema);
-    let user_raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::User);
-    let schema_res = bank_policy.resolve(schema_raw);
-    let user_res = bank_policy.resolve(user_raw);
-    let schema_req = if schema_res == schema_raw {
-        schema_raw
-    } else {
-        CartridgeBank::Base
-    };
-    let user_req = if user_res == user_raw {
-        user_raw
-    } else {
-        CartridgeBank::Base
-    };
-
-    if schema_res == schema_raw {
-        if let Some(s_open) = envelope.find("<schema>") {
-            let body_start = s_open + "<schema>".len();
-            if let Some(s_close_rel) = find_schema_close_outside_sql_quotes(&envelope[body_start..]) {
-                let raw_end = body_start + s_close_rel + "</schema>".len();
-                let s_end = raw_end + usize::from(&envelope[raw_end..] == "\n<|im_end|>\n");
-                let mut cur_disp = initial_disposition;
-                let mut out = Vec::with_capacity(3);
-                for (seg, req_bank, res_bank, slice) in [
-                    (
-                        PrefillSegmentKind::User,
-                        user_req,
-                        user_res,
-                        &envelope[..s_open],
-                    ),
-                    (
-                        PrefillSegmentKind::Schema,
-                        schema_req,
-                        schema_res,
-                        &envelope[s_open..s_end],
-                    ),
-                    (
-                        PrefillSegmentKind::User,
-                        user_req,
-                        user_res,
-                        &envelope[s_end..],
-                    ),
-                ] {
-                    if !slice.is_empty() {
-                        out.push(PlannedPrefillSpan {
-                            part: TaskPromptPart::Prompt {
-                                segment: seg,
-                                access_change: access_change.take(),
-                            },
-                            requested_bank: req_bank,
-                            resolved_bank: res_bank,
-                            kv_disposition: cur_disp,
-                            text: slice.to_string(),
-                            chunk: NormalizedWireChunk::from_user_prompt_envelope(slice),
-                        });
-                        cur_disp = KvPrefillDisposition::AppendIntraTurnKv;
-                    }
-                }
-                return out;
-            }
-        }
-    }
-
-    vec![PlannedPrefillSpan {
-        part: TaskPromptPart::Prompt {
-            segment: PrefillSegmentKind::User,
-            access_change,
-        },
-        requested_bank: user_req,
-        resolved_bank: user_res,
-        kv_disposition: initial_disposition,
-        chunk: NormalizedWireChunk::from_user_prompt_envelope(&envelope),
-        text: envelope,
-    }]
-}
-
 #[cfg(test)]
 mod task_prompt_tests {
     use super::*;
-    use portia_core::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
+    use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
 
     #[test]
     fn sql_socket_and_access_transition_are_exactly_once() {
@@ -341,6 +258,8 @@ mod task_prompt_tests {
                             socket
                         }
                     );
+                    assert_eq!(cold.len(), 2);
+                    assert_eq!(cold[1].text, format_user_prompt_envelope(prompt));
                     assert_eq!(cold[0].requested_bank, CartridgeBank::Base);
                     assert_eq!(cold[0].kv_disposition, KvPrefillDisposition::ResetSessionKv);
                     assert_eq!(
@@ -363,6 +282,7 @@ mod task_prompt_tests {
                             Some(socket),
                             Some(previous),
                         );
+                        assert_eq!(warm.len(), 1);
                         let change = (previous != access).then_some(access);
                         assert_eq!(
                             warm[0].kind(3),

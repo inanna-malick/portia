@@ -277,7 +277,7 @@ struct OracleCaptureBundleJson {
     router_mode_first_tokens: BTreeMap<u32, portia_core::Mode>,
     calibration_worlds: Vec<procedural::CalibrationWorldFingerprint>,
     room_counts_by_depth: BTreeMap<usize, usize>,
-    rule_support: BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
+    rule_support: BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
     observation_fork_arms: BTreeMap<String, Vec<evidence::ObservationArm>>,
     sibling_pairs: evidence::VerifiedPairs,
     capture_row_token_ids: Vec<u32>,
@@ -290,7 +290,7 @@ fn capture_scope(
     config: &OracleCaptureHarvestConfig, units: &[procedural::ProceduralHarvestWorkUnit],
     obligations: &[portia_compiler::cartridge_compile::PipeSlotObligationSpec],
     sibling_pairs: &evidence::VerifiedPairs,
-    support: &BTreeMap<portia_core::EpistemicRuleTag, RuleSupport>,
+    support: &BTreeMap<portia_sql_types::EpistemicRuleTag, RuleSupport>,
 ) -> CaptureScope {
     use portia_sql::recipes::ModelScaleTier;
     let worlds = harvester.row_trajectory_ids.iter().copied().collect::<std::collections::BTreeSet<_>>();
@@ -317,8 +317,8 @@ fn capture_scope(
     if scope.fit_worlds == 0 || scope.guard_worlds == 0 {
         scope.reasons.push("both independent fit and guard folds are required".into());
     }
-    for rule in portia_core::EpistemicRuleTag::ALL {
-        if config.channel.is_subagent() && rule == portia_core::EpistemicRuleTag::R0ChitchatAsk { continue; }
+    for rule in portia_sql_types::EpistemicRuleTag::ALL {
+        if config.channel.is_subagent() && rule == portia_sql_types::EpistemicRuleTag::R0ChitchatAsk { continue; }
         let positive = obligations.iter().find(|ob| ob.obligation_id == rule.as_str())
             .map_or(&[][..], |ob| ob.positive_prompt_indices.as_slice());
         for (parity, split) in [(0, "fit"), (1, "guard")] {
@@ -384,6 +384,7 @@ fn finalize_oracle_capture_harvest(
             worker, setup, config, units, &harvester.evidence.candidates, &mut sibling_pairs,
         )?;
     }
+    let boundary_matrices = isobar_bridge::take_boundary_matrices(&mut sibling_pairs)?;
     let verified_observation_pairs = sibling_pairs.records.len();
     let scope = capture_scope(&harvester, setup, config, units, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
@@ -424,7 +425,7 @@ fn finalize_oracle_capture_harvest(
             }
         }
     }
-    for (key, mat) in &geom_matrices {
+    for (key, mat) in boundary_matrices.iter().chain(&geom_matrices) {
         sidecar_tensors.insert(key.clone(), SidecarRows::Geometry(mat.as_slice()));
     }
     write_f64_sidecar_views(&sidecar_path, &sidecar_tensors)

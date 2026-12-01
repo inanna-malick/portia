@@ -5,7 +5,7 @@ pub use super::super::observation::SqlExecutionLimitHit;
 use super::super::observation::{ReadPurpose, TableName};
 pub use crate::engine::DatabaseSnapshot;
 use crate::SqlQueryBudget;
-use crate::{DiscoveryPhase, EpistemicPhaseState, PendingWriteObligation};
+use crate::{DiscoveryPhase, EpistemicPhaseState, PendingWriteObligation, TaskCommitState};
 use portia_core::{PriorReadState, ReadCompleteness, WriteConfirmState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,7 +92,7 @@ impl Default for ReadPreviewSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionDbWriteLedger {
     pub session_writes_committed: u64,
-    /// Direct mutation targets still awaiting a completed physical read.
+    /// Observed direct and secondary mutation targets still awaiting a completed physical read.
     pub pending_write_verifications: Vec<TableName>,
 }
 
@@ -102,9 +102,13 @@ impl SessionDbWriteLedger {
         !self.pending_write_verifications.is_empty()
     }
 
-    pub fn record_committed_write(&mut self, target: TableName) {
+    pub fn record_committed_write(&mut self, targets: impl IntoIterator<Item = TableName>) {
         self.session_writes_committed += 1;
-        self.pending_write_verifications.push(target);
+        for target in targets {
+            if !self.pending_write_verifications.contains(&target) {
+                self.pending_write_verifications.push(target);
+            }
+        }
     }
 
     pub fn discharge_verified_tables(&mut self, phys_keys: &BTreeSet<TableName>) {
@@ -150,7 +154,7 @@ impl TaskAskLatch {
 pub struct EpochObservationWindow {
     db_version: u64,
     seen_reads: BTreeMap<String, [u8; 32]>,
-    rejected_writes: BTreeSet<String>,
+    rejected_writes: BTreeMap<String, crate::WriteRejection>,
     unchanged_repeat_read: bool,
     nonverify_reads: BTreeSet<String>,
 }
@@ -212,7 +216,6 @@ impl EpochObservationWindow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEpistemicState {
     pub committed_writes: Vec<super::super::observation::WriteCommitReceipt>,
-    pub writes_committed: u64,
     pub pending_write: PendingWriteObligation,
     pub task_probes_executed: u64,
     pub db_reads_executed: u64,
@@ -232,13 +235,13 @@ impl TaskEpistemicState {
         self.write_confirm = WriteConfirmState::OperatorVetoed;
     }
 
-    pub fn record_rejected_write(&mut self, version: u64, sql: &str) {
+    pub fn record_rejected_write(&mut self, version: u64, sql: &str, reason: crate::WriteRejection) {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return;
         }
         self.observations.roll_to(version);
-        self.observations.rejected_writes.insert(trimmed.to_owned());
+        self.observations.rejected_writes.insert(trimmed.to_owned(), reason);
     }
 
     #[must_use]
@@ -251,39 +254,26 @@ impl TaskEpistemicState {
     }
 
     #[must_use]
-    pub fn rejected_writes_for_version(&self, version: u64) -> Vec<String> {
-        self.observations
-            .at_version(version)
-            .map_or_else(Vec::new, |window| {
-                window.rejected_writes.iter().cloned().collect()
-            })
+    pub fn rejected_writes_for_version(&self, version: u64) -> &BTreeMap<String, crate::WriteRejection> {
+        static EMPTY: BTreeMap<String, crate::WriteRejection> = BTreeMap::new();
+        self.observations.at_version(version).map_or(&EMPTY, |window| &window.rejected_writes)
     }
 
     pub(super) fn has_unverified_write(&self, ledger: &SessionDbWriteLedger) -> bool {
-        self.committed_writes.iter().any(|receipt|
-            receipt.target_table.as_ref().is_some_and(|target| ledger.pending_write_verifications.contains(target)))
+        self.committed_writes.iter().any(|receipt| receipt.mutated_tables.iter()
+            .any(|target| ledger.pending_write_verifications.contains(target)))
     }
 
     /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.
     #[must_use]
     pub const fn data_observed(&self) -> bool {
-        self.db_reads_executed > 0 || self.writes_committed > 0
+        self.db_reads_executed > 0 || !self.committed_writes.is_empty()
     }
 
     #[must_use]
-    pub fn epistemic_phase(&self, probed_table_count: usize) -> EpistemicPhaseState {
-        self.epistemic_phase_at_version(self.observations.db_version, probed_table_count)
-    }
-
-    #[must_use]
-    pub fn epistemic_phase_at_version(&self, version: u64, probed_table_count: usize) -> EpistemicPhaseState {
-        self.epistemic_phase_with_ledger(Some(version), &SessionDbWriteLedger::default(), probed_table_count)
-    }
-
-    #[must_use]
-    pub fn epistemic_phase_with_ledger(
+    pub fn epistemic_phase_at_version(
         &self,
-        version: Option<u64>,
+        version: u64,
         write_ledger: &SessionDbWriteLedger,
         probed_table_count: usize,
     ) -> EpistemicPhaseState {
@@ -292,21 +282,24 @@ impl TaskEpistemicState {
             (false, 0) => DiscoveryPhase::TaskStart,
             (false, _) => DiscoveryPhase::Probing,
         };
-        let window = self
-            .observations
-            .at_version(version.unwrap_or(self.observations.db_version));
+        let window = self.observations.at_version(version);
         let threshold = 5.max(probed_table_count.saturating_add(2));
         EpistemicPhaseState {
             discovery,
             pending_write: self.pending_write,
             write_confirm: self.write_confirm,
-            unverified_committed_write: self.has_unverified_write(write_ledger),
-            has_committed_write: self.writes_committed > 0,
+            commit: if self.committed_writes.is_empty() {
+                TaskCommitState::None
+            } else if self.has_unverified_write(write_ledger) {
+                TaskCommitState::AwaitingVerification
+            } else {
+                TaskCommitState::Verified
+            },
             ask_answered_in_task: self.ask_latch.is_sealed_now(),
             unchanged_repeat_read_exhausted: window.is_some_and(|obs| obs.unchanged_repeat_read),
             epoch_relations_saturated: window.is_some_and(|obs| obs.nonverify_reads.len() >= threshold),
             prior_read: match (self.prior_read, &self.last_read) {
-                (_, Some(snap)) if version.is_some_and(|epoch| epoch != snap.db_version) => {
+                (_, Some(snap)) if version != snap.db_version => {
                     PriorReadState::Unread
                 }
                 (PriorReadState::Unread, Some(snap)) => {

@@ -11,9 +11,12 @@ use super::{cart_probed, cart_probing_unobserved, cart_undiscovered, col_new, *}
 fn oversized_first_entry_unlocks_pagination_but_not_describe() {
     use crate::session::{LiveSqlSessionDriver, MAX_WIRE_PROBE_BYTES};
     let oversized = "a".repeat(MAX_WIRE_PROBE_BYTES);
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&format!(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &format!(
         "CREATE TABLE {oversized}(id INTEGER); CREATE TABLE visible(id INTEGER);"
-    ))
+    ),
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    )
     .unwrap();
     let failure = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
     assert!(!failure.ok);
@@ -52,7 +55,10 @@ fn failed_catalog_page_is_not_an_empty_catalog_witness() {
     use crate::session::{LiveSqlSessionDriver, MAX_WIRE_PROBE_BYTES};
     let oversized = "a".repeat(MAX_WIRE_PROBE_BYTES);
     let mut driver =
-        LiveSqlSessionDriver::from_setup_sql(&format!("CREATE TABLE {oversized}(id INTEGER);")).unwrap();
+        LiveSqlSessionDriver::from_setup_sql(
+            &format!("CREATE TABLE {oversized}(id INTEGER);"),
+            portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
     assert!(!driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     driver.backend().execute_raw_setup(&format!("DROP TABLE {oversized};")).unwrap();
     let cursor = "RETURN empty\nNo tables.";
@@ -67,7 +73,10 @@ fn failed_catalog_page_is_not_an_empty_catalog_witness() {
 fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     use crate::session::{format_observation_wire_chunk, parse_sql_tool_response_wire, LiveSqlSessionDriver, ParsedSqlToolResponse};
     let setup: String = (0..45).map(|index| format!("CREATE TABLE log_{index:02}(id INTEGER);")).collect();
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     driver.set_write_policy(portia_core::SessionWritePolicy::ReadOnly).unwrap();
     assert_eq!(
         driver.payload_grammar_spec(Mode::Probe).unwrap(),
@@ -132,7 +141,10 @@ fn catalog_identifiers_copy_into_describe_without_backslash_collisions() {
     use crate::session::LiveSqlSessionDriver;
     let names = ["a\r\nhub", r"a\r\nhub", "z\"\\\n"];
     let setup: String = names.iter().map(|name| format!("CREATE TABLE {} (id INTEGER);", SqlDialectKind::quote_ansi_ident(name))).collect();
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(&setup).unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &setup,
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let show = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
     let tokens: Vec<_> = show.probe_wire_sql().unwrap().lines().map(|line| line.strip_prefix("-- ").unwrap().strip_suffix(" (0 rows, cols: id)").unwrap()).collect();
     assert_eq!(tokens, [r#"E"a\r\nhub""#, r#""a\r\nhub""#, r#"E"z""\\\n""#]);
@@ -318,9 +330,12 @@ fn catalog_count_rollover_preserves_preview_page_and_witness() {
 #[test]
 fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
     use crate::session::{render_show_tables_catalog_sql_paged, witnessed_catalog_page, LiveSqlSessionDriver};
-    let driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE parent(\"x\ny\" INTEGER PRIMARY KEY);
+    let driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE parent(\"x\ny\" INTEGER PRIMARY KEY);
         CREATE TABLE items(\"a\nb\" INTEGER PRIMARY KEY, \"a\\nb\" TEXT, \"not\rcopyable\" TEXT,
-            \"child\nkey\" INTEGER REFERENCES parent(\"x\ny\"));").unwrap();
+            \"child\nkey\" INTEGER REFERENCES parent(\"x\ny\"));",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let schemas = driver.backend().discover_schemas().unwrap();
     let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
     assert_eq!(page.lines().next().unwrap(), r#"-- items (0 rows, pk: E"a\nb", fk: E"child\nkey" -> parent.E"x\ny", cols: "a\nb", +1 more)"#);
@@ -350,7 +365,10 @@ fn catalog_keys_round_trip_and_preview_excludes_multiline_columns() {
 #[test]
 fn small_catalog_describe_occurrences_match_the_parser() {
     use crate::session::LiveSqlSessionDriver;
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE a(id INT); CREATE TABLE b(id INT);").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE a(id INT); CREATE TABLE b(id INT);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
     let GrammarCartridgeSpec::LarkGrammar(grammar) = driver.payload_grammar_spec(Mode::Probe).unwrap() else { panic!("expected probe grammar") };
     let allowed = "DESCRIBE a; DESCRIBE a; DESCRIBE b, a;";
@@ -364,8 +382,11 @@ fn small_catalog_describe_occurrences_match_the_parser() {
 #[test]
 fn live_keys_and_case_folded_legacy_fk_owners_replay_separately() {
     use crate::session::{LiveSqlSessionDriver, render_show_tables_catalog_sql_paged, witnessed_catalog_page};
-    let driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE parent(\"x\\ny\" INTEGER PRIMARY KEY, \"x\ny\" TEXT);
-        CREATE TABLE child(ref INTEGER REFERENCES PARENT(\"x\\ny\"));").unwrap();
+    let driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE parent(\"x\\ny\" INTEGER PRIMARY KEY, \"x\ny\" TEXT);
+        CREATE TABLE child(ref INTEGER REFERENCES PARENT(\"x\\ny\"));",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let schemas = driver.backend().discover_schemas().unwrap();
     let (page, _, _) = render_show_tables_catalog_sql_paged(&schemas, None, None, None).unwrap();
     let live = witnessed_catalog_page(&page, &schemas, None, None, None, SqlDialectKind::Sqlite).unwrap();
@@ -381,8 +402,11 @@ fn live_keys_and_case_folded_legacy_fk_owners_replay_separately() {
 #[test]
 fn framed_catalog_counts_uncopyable_columns_without_disclosing_them() {
     use crate::session::{format_observation_wire_chunk, witnessed_catalog_page, LiveSqlSessionDriver};
-    let mut driver = LiveSqlSessionDriver::from_setup_sql("CREATE TABLE items(\"rate<schema\" REAL, name TEXT, \" \" TEXT, \"a\nb\" TEXT);
-        CREATE VIEW v AS SELECT name, \"rate<schema\" FROM items;").unwrap();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE items(\"rate<schema\" REAL, name TEXT, \" \" TEXT, \"a\nb\" TEXT);
+        CREATE VIEW v AS SELECT name, \"rate<schema\" FROM items;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!());
     let wire = format_observation_wire_chunk(&obs).unwrap();
     let body = portia_core::ObservationWireChunk::extract_tool_response_body(&wire).unwrap().trim();
@@ -432,7 +456,8 @@ fn describe_count_uses_complete_read_evidence_and_validates_recorded_qualifiers(
     use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
     let driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE t(id INTEGER DEFAULT (7 + 2)); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
-         SELECT i+1 FROM n WHERE i < 2001) INSERT INTO t SELECT i FROM n;"
+         SELECT i+1 FROM n WHERE i < 2001) INSERT INTO t SELECT i FROM n;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     ).unwrap();
     let catalog = driver.inspect_schema_metadata().unwrap();
     let table = &catalog[0];
@@ -465,7 +490,9 @@ fn batch_describe_marks_composite_pk_order_with_and_without_stats() {
     use crate::session::LiveSqlSessionDriver;
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE pairs(left_id INTEGER NOT NULL, right_id INTEGER NOT NULL, PRIMARY KEY(right_id, left_id));
-         INSERT INTO pairs VALUES(5, 7); CREATE TABLE empty_pairs AS SELECT * FROM pairs WHERE 0;").unwrap();
+         INSERT INTO pairs VALUES(5, 7); CREATE TABLE empty_pairs AS SELECT * FROM pairs WHERE 0;",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
     let schemas = driver.backend().discover_schemas().unwrap();
     let pairs = schemas.iter().find(|schema| schema.table_name == "pairs").unwrap();
     let empty = crate::session::render_describe_table_ddl_sketch(None, pairs);
@@ -570,7 +597,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     let grammar = LegalModeSet::all();
     assert_eq!(grammar.legal_modes(), Mode::ALL.to_vec());
 
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(
         relay.active_span_cartridge(&grammar),
         SpanCartridge::unconstrained(CartridgeBank::OrientTrunk)
@@ -825,7 +852,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
         assert!(!ro_cart.legal_modes().contains(&Mode::Write));
     }
 
-    let mut relay = RelayMachine::new();
+    let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     relay.flush_harness_prefill(|_| vec![1]).unwrap();
     assert_eq!(
         relay.active_span_cartridge(&unprobed_unknown_catalog),

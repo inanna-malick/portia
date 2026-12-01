@@ -74,7 +74,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
     );
 
     let mk_step = |rule: EpistemicRuleTag, payload: String| ReferenceTurnStep {
-        mode: rule.expected_mode(),
+        mode: rule.expected_mode::<Mode>(),
         harvest_role: StepHarvestRole::Harvest(rule),
         driver_effect: StepDriverEffect::Execute { ask_reply: None },
         payload,

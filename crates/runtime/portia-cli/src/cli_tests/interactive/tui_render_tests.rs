@@ -7,6 +7,7 @@ fn two_pane_tui_renders_interaction_and_annotated_context_window_with_cartridge_
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, holder TEXT NOT NULL, credits INT NOT NULL);
              INSERT INTO wallets VALUES (101, 'Inanna', 500);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(
@@ -116,6 +117,7 @@ fn two_pane_tui_aligns_cjk_and_emoji_wide_characters_via_unicode_width() {
                 drop_rate_bps INT NOT NULL
              );
              INSERT INTO bgp_incidents VALUES ('inc-01', 'NRT-TOKYO-04', 'ACTIVE', 450);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
     )
     .unwrap();
     let mut tui_state = TwoPaneTuiState::new(

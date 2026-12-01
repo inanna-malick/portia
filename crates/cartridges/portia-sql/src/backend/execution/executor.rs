@@ -510,6 +510,10 @@ impl SqlxMultiDbBackend {
                 write_op: parsed_op,
                 rows_affected,
                 mutated_tables,
+                effect_coverage: match self.dialect() {
+                    SqlDialectKind::MySql => crate::backend::WriteEffectCoverage::OtherTablesUnknown,
+                    SqlDialectKind::Sqlite | SqlDialectKind::Postgres => crate::backend::WriteEffectCoverage::ObservedTransaction,
+                },
                 sqlite_epoch_delta,
             })
         })
