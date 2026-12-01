@@ -450,7 +450,7 @@ class TestTopicFenceCompiler(unittest.TestCase):
 
                 run("--emit-circuit-plan", "--out-json", plan_path)
                 plan = json.loads(plan_path.read_bytes())
-                self.assertEqual(plan["domain_spec"]["domain_name"], "topic_fence")
+                self.assertEqual(plan["domain_spec"]["domain"], "topic_fence")
                 self.assertEqual(plan["topology"]["compatibility"], archive["topology"]["compatibility"])
                 self.assertTrue((plan_path.parent / plan["sidecar_bindings"][0]["sidecar_rel_path"]).is_file())
                 req = directory / "request.json"

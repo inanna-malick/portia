@@ -15,8 +15,9 @@
 
 mod hf_config;
 mod pin_intent;
-pub use pin_intent::{prepare_rail_capture,verify_installed_rail_producer};
+pub use pin_intent::{prepare_rail_frame,prepare_rail_capture,verify_installed_rail_producer};
 pub mod receipt;
+pub use receipt::shutter_probe;
 pub use receipt::stage_forward::{verify_stage_forward,StageForwardFingerprint};
 
 pub use receipt::{

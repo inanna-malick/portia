@@ -3,7 +3,7 @@
 //!   `model = "Qwen/Qwen3-0.6B-Base"` resolved through worker handshake `resolved_model_path`
 //!   pointing to a local temp checkpoint with non-unit `model.norm.weight != 1.0`, CWD-relative
 //!   outputs across distinct subdirectories (`sub_a/spec.json` vs `sub_b/sc.safetensors`),
-//!   `compile_category_v2_bundle(..., allow_synthetic = false)` cross-subdir resolution, and strict
+//!   native installed-category cross-subdir resolution, and strict
 //!   isolation keeping `post_divergence_*_mean` out of `positive_activations` / `negative_activations`
 //!   under both `k_div >= 1` (`pre_distinct`) and pure `k_div == 0` (`pre_pos == pre_neg`) harvests.
 //! - **(b) Hardware-native `wsm bf16-gate` qualification:**
@@ -23,7 +23,7 @@
 //!   `describe_stage_injection_target`.
 
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
-use portia_compiler::cartridge_compile::compile_category_v2_bundle;
+use portia_compiler::cartridge_compile::{category_v2::realize_native_category, TargetReadoutPolicy};
 use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_compiler::read_activation_sidecar;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
@@ -589,14 +589,15 @@ for line in sys.stdin:
         pre_rows = []
         post_rows = []
         if k >= 2:
-            for b_i in range(1, k):
+            from itertools import combinations
+            for a_i, b_i in combinations(range(k), 2):
                 if use_kdiv1:
-                    pa = list(PRE_POS_DISTINCT)
+                    pa = list(PRE_POS_DISTINCT if a_i == 0 else PRE_NEG_DISTINCT)
                     pb = list(PRE_NEG_DISTINCT)
                     k_div = 1
                     csource = {"source": "after_consumed_emitted_token", "emitted_index": 0}
                     shared_pfx = [500]
-                    tok_a = [310]
+                    tok_a = siblings[a_i]["emitted_token_ids"][k_div:]
                     tok_b = [300 + b_i]
                 else:
                     pa = list(pe)
@@ -604,18 +605,19 @@ for line in sys.stdin:
                     k_div = 0
                     csource = {"source": "prompt_end_at_zero"}
                     shared_pfx = []
-                    tok_a = [310]
+                    tok_a = siblings[a_i]["emitted_token_ids"][k_div:]
                     tok_b = [300 + b_i]
 
                 row_a_post_idx = len(post_rows)
-                post_rows.append(post_pos_sentinel)
+                side_a_post = post_pos_sentinel if a_i == 0 else post_neg_sentinel
+                post_rows.append(side_a_post)
                 row_b_post_idx = len(post_rows)
                 post_rows.append(post_neg_sentinel)
                 pre_rows.append(pa)
                 pre_rows.append(pb)
 
                 pairwise.append({
-                    "lane_a": 0,
+                    "lane_a": a_i,
                     "lane_b": b_i,
                     "k_div": k_div,
                     "verdict": "diverged",
@@ -627,11 +629,11 @@ for line in sys.stdin:
                         "lane_b_layers": {str(lid): {"pre_mlp": pb}},
                     },
                     "post_divergence_span": {
-                        "lane_index": 0,
+                        "lane_index": a_i,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_a,
                         "stop_reason": {"kind": "stop_token", "token_id": 2},
-                        "mean_feature_by_layer": {str(lid): post_pos_sentinel},
+                        "mean_feature_by_layer": {str(lid): side_a_post},
                         "sidecar_row_range": [row_a_post_idx, row_a_post_idx + 1],
                     },
                     "post_divergence_span_b": {

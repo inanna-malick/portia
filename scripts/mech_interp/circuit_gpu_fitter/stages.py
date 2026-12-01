@@ -266,13 +266,23 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
                 "background",
                 "forbidden",
             },
+            {"ddl_residuals", "query_residuals", "decoy_residuals"},
         )
-        members(stage.kernel, {"kind", "rank"})
+        members(stage.kernel, {"kind", "rank"}, {"gqa_layer", "copy_heads"})
         ddl, query = data["ddl_positive"], data["query_positive"]
         decoys = _csr(data["decoys"], data["decoy_offsets"])
         if ddl.ndim != 2 or ddl.shape != query.shape or len(decoys) != ddl.shape[0]:
             raise ValueError("misaligned physical relational positives and decoy groups")
-        pairs = [RelationalMatchPair(d, q, de) for d, q, de in zip(ddl, query, decoys)]
+        if "gqa_layer" in stage.kernel.obj():
+            if not {"ddl_residuals","query_residuals","decoy_residuals"} <= data.keys():
+                raise ValueError("native relational placement needs observed pre-attention residuals distinct from the upstream MLP hook")
+            rk, rq = data["ddl_residuals"], data["query_residuals"]
+            if rk.shape != ddl.shape or rq.shape != query.shape or data["decoy_residuals"].shape != data["decoys"].shape:
+                raise ValueError("misaligned physical gate inputs and GQA residuals")
+            rd = _csr(data["decoy_residuals"],data["decoy_offsets"])
+            pairs=[RelationalMatchPair(d,q,de,kr,qr,dr) for d,q,de,kr,qr,dr in zip(ddl,query,decoys,rk,rq,rd)]
+        else:
+            pairs = [RelationalMatchPair(d, q, de) for d, q, de in zip(ddl, query, decoys)]
         positive = _indices_by_sequence(pairs, stage.selectors.fit_positive)
         held = (
             _indices_by_sequence(pairs, stage.selectors.guard_positive)
@@ -283,7 +293,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
         sel = stage.selectors
         result = fit_relational_bridge(
             model,
-            stage.layer,
+            stage.kernel.get("gqa_layer", stage.layer).uint(),
             positive,
             _indices(ddl_off, sel.fit_negative),
             _indices(query_off, sel.fit_negative),
@@ -291,6 +301,7 @@ def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
             v_forb_basis=data["forbidden"],
             rank_r=stage.kernel.get("rank").uint(),
             guard_pairs=held,
+            requested_heads=tuple(v.uint() for v in stage.kernel.get("copy_heads").items()) if "copy_heads" in stage.kernel.obj() else None,
         )
         out = {
             f"{side}_{role}": getattr(getattr(result, side), role)

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from worker_common.checkpoint.verified_banks import inspect_bank_release
+from worker_common.checkpoint.verified_banks import inspect_bank_release, require_recurrent_release
 from worker_common.banks import (
     _GPT2_UNICODE_TO_BYTE,
     _clone_past_key_values,
@@ -152,6 +152,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
         )
 
         release = None
+        require_recurrent_release(raw_bundle, resolved, getattr(getattr(self, "model", None), "config", None))
         if raw_bundle is not None:
             release = inspect_bank_release(raw_bundle, resolved, cpath, hashlib.sha256(cartridge_bytes).hexdigest(), allow_mismatch=allow_cartridge_model_mismatch, compute_dtype=self.load_dtype)
             validate_bundle_tensors(
@@ -315,6 +316,7 @@ class LiveQwen35Engine(_KvSlotLifecycle, _EngineSession, _TokenGeneration, _MlpB
                 added = max(int(raw_bundle.get("widened_slots", 128)), max_hi - self.base_intermediate_size)
                 self._widen_mlp_layers(self.base_intermediate_size, added)
         else:
+            require_recurrent_release(None, prov.get("resolved_model_path") or prov.get("resolved_local_path"), getattr(getattr(self, "model", None), "config", None))
             new_carts, new_perm, new_grams, new_mods = {}, {}, {}, set()
 
         prev_carts = getattr(self, "cartridges", {})

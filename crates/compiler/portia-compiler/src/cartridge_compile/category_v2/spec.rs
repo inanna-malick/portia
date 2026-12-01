@@ -55,13 +55,7 @@ impl NativeControlArtifact {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeRealization {
     /// Outcomes under raw and scaffolded calibration prompts, grouped by obligation and domain.
-    pub scaffold_guard_outcomes: BTreeMap<
-        String,
-        BTreeMap<
-            crate::discovery::epistemic::stance::StanceDomain,
-            crate::discovery::epistemic::stance::StanceGuardOutcomes,
-        >,
-    >,
+    pub scaffold_guard_outcomes: super::StanceGuardSummary,
     pub schema_version: String,
     pub model_family: Option<String>,
     pub placement_kind: String,
@@ -105,7 +99,7 @@ pub struct CategoryNativeMlpBlockSpec {
 pub enum GateRowSource {
     #[default]
     Inherited,
-    ScopedSidecar { sibling_pair_ids: std::collections::BTreeSet<String> },
+    ScopedSidecar { sibling_rows: BTreeMap<String, usize> },
 }
 
 /// Per-slot compilation obligation inside [`CategoryV2CompileInputSpec`].
@@ -937,9 +931,9 @@ pub(super) fn resolve_rmsnorm_convention<D>(
         }))
 }
 
-pub(super) fn hydrate_top_level_geometry(
+pub(super) fn hydrate_top_level_geometry<D>(
     spec: &CategoryCompileOptions,
-    plan: &LoweredCircuitPlan,
+    plan: &LoweredCircuitPlan<D>,
     model_family: Option<&str>,
     allow_synthetic: bool,
     obligations: &[CategorySlotObligationSpec],

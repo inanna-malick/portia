@@ -133,6 +133,15 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
     mode: CompilationMode,
     request_dir: &Path,
 ) -> Result<PreparedFit> {
+    prepare_fit_with_native(source,mode,request_dir,&BTreeSet::new(),None)
+}
+
+/// Prepare the authorized allocation groups from a capture. A prefix can only produce a temporary candidate.
+pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
+    source: &FitSource<'_, D>, mode: CompilationMode, request_dir: &Path,
+    native_leaves: &BTreeSet<String>, active_groups: Option<&BTreeSet<usize>>,
+) -> Result<PreparedFit> {
+    ensure!(active_groups.is_none() || mode == CompilationMode::WindTunnelRapid, "a partial allocation cannot seal a release");
     let plan = source.plan;
     plan.validate_v2()?;
     let topo = plan
@@ -197,6 +206,13 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
     let mut obligations = BTreeMap::new();
     let mut consumed = BTreeSet::new();
     let mut used_kernel = BTreeSet::new();
+    let mut native_groups = BTreeSet::new();
+    let mut native_seen = BTreeSet::new();
+    ensure!(program.kernels.iter().all(|k|matches!(k.kernel,FitKernel::FisherDiode{..}) || !k.receivers.is_empty()), "analytical operation requires declared physical receivers");
+    if let Some(groups) = active_groups {
+        ensure!(groups.iter().all(|&group|group < allocation.coalesced_groups.len()), "stage request names an unknown physical group");
+    }
+
     let packs = source.evidence.packed()?;
     let mut receivers = BTreeMap::new();
     let measured_kernels = program
@@ -210,8 +226,15 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
             !k.key.is_empty() && !outcomes.contains_key(&k.key) && k.depends_on.is_empty(),
             "duplicate or unresolved independent analytical kernel"
         );
-        let (outcome, stage) = super::operations::stage(k, &allocation, source.evidence, mode)?;
+        let active = active_groups.is_none_or(|groups| k.receivers.iter().all(|r|allocation.allocated_wires.iter().any(|w|
+            w.wire.leaf_name.as_ref().unwrap_or(&w.label)==r.leaf() && groups.contains(&w.coalesce_group_id))));
+        let (outcome, stage) = if active {
+            super::operations::stage(k, &allocation, source.evidence, mode)?
+        } else {
+            (FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable},None)
+        };
         for r in &k.receivers {
+            if matches!(r, FitReceiver::Clipboard { .. }) { continue; }
             ensure!(
                 receivers.insert(r.leaf().to_string(), (k, r)).is_none(),
                 "multiple numerical fits claim one physical receiver"
@@ -242,6 +265,62 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
             !outcomes.contains_key(&key),
             "ambiguous numerical leaf name {key}"
         );
+        let by_native = native_leaves.contains(&key);
+        if by_native { native_seen.insert(key.clone()); }
+        if active_groups.is_some_and(|active|!active.contains(&wire.coalesce_group_id)) {
+            consumed.insert(key.clone());
+            outcomes.insert(key.clone(),FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable});
+            if let Some(kernel)=program.kernels.iter().find(|k|k.key==key) {used_kernel.insert(&kernel.key);}
+            continue;
+        }
+        if let Some(result) = super::operations::semantic::clipboard_outcome(
+            wire, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
+        )? {
+            ensure!(matches!(plan.placement, crate::ir::CircuitPlacementKind::StaticHfSafetensors { .. }), "fitted semantic controls require a permanent static deployment");
+            if !matches!(result, FitDisposition::Fitted { .. }) {
+                for k in &measured_kernels {
+                    if k.receivers.iter().any(|r| matches!(r,FitReceiver::Clipboard {leaf,..} if leaf==&key)) {
+                        stages.retain(|s| s.key!=k.key);
+                        outcomes.insert(k.key.clone(),result.clone());
+                    }
+                }
+            }
+            consumed.insert(key.clone());
+            outcomes.insert(key,result);
+            continue;
+        }
+        if by_native {
+            ensure!(!receivers.contains_key(&key) && !program.kernels.iter().any(|k|k.key==key), "{key}: both numerical and native compilation claim this physical leaf");
+            let group=&allocation.coalesced_groups[wire.coalesce_group_id];
+            ensure!(group.member_wire_indices.iter().all(|&n|{let w=&allocation.allocated_wires[n];native_leaves.contains(w.wire.leaf_name.as_ref().unwrap_or(&w.label))}), "{key}: a physical group must have one solver");
+            let rows=source.evidence.stages.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let mut selection=FitSelectors::default();let mut folds=WorldFolds::default();
+            for row in rows {
+                selectors(&mut selection,row.fold,row.role).push(row.row);
+                if row.role!=EvidenceRole::Background {
+                    match row.fold {EvidenceFold::Fit=>&mut folds.fit,EvidenceFold::Guard=>&mut folds.guard}.insert(row.world_id.clone());
+                }
+            }
+            let upstream_missing=group.predecessor_groups.iter().any(|&id| allocation.coalesced_groups[id].member_wire_indices.iter().any(|&n| {
+                let w=&allocation.allocated_wires[n]; !matches!(outcomes.get(w.wire.leaf_name.as_ref().unwrap_or(&w.label)),Some(FitDisposition::Fitted{..}))
+            }));
+            let missing=if upstream_missing {Some(FitOmission::UpstreamUnavailable)} else {insufficient(&selection,mode)};
+            let outcome=if let Some(reason)=missing {
+                ensure!(mode==CompilationMode::WindTunnelRapid,"release native stage {key} missing {reason:?}");
+                FitDisposition::Omitted{reason}
+            } else {
+                let archive=source.evidence.stage_replay.as_ref().context("native realization requires measured physical receiver histories")?;
+                let staged=archive.predecessor_fit_rows(&physical,&allocation,wire.coalesce_group_id,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
+                for row in rows {
+                    let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
+                    let id=table.get(row.row).context("native evidence selector exceeds the receiver matrix")?;
+                    ensure!(id.world_id==row.world_id && id.pack==row.pack && id.fold==row.fold && id.role==row.role, "{key}: native fit evidence disagrees with measured receiver history");
+                }
+                native_groups.insert(wire.coalesce_group_id);
+                FitDisposition::Fitted{worlds:folds}
+            };
+            consumed.insert(key.clone());outcomes.insert(key,outcome);continue;
+        }
         let fitted_operand = receivers
             .get(&key)
             .copied()
@@ -591,17 +670,26 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
         ensure!(mode == CompilationMode::WindTunnelRapid || matches!(disposition, FitDisposition::Fitted { .. }),
             "required release stage {duty:?} was never fitted");
     }
-    ensure!(!stages.is_empty(), "no inhabited numerical stages");
+    ensure!(&native_seen==native_leaves,"native declaration is absent from the physical circuit");
+    ensure!(!stages.is_empty() || !native_groups.is_empty(), "no inhabited numerical or native stages");
     crate::wire::fitting::CompilationReceipt::validate_coverage(
         mode,
         &program.required_packs,
         &packs,
         &outcomes,
     )?;
+    ensure!(source.evidence.pin_rails.keys().all(|leaf| measured_kernels.iter().any(|k|k.receivers.iter().any(|r|matches!(r,FitReceiver::Clipboard{leaf:name,..} if leaf==name)))),
+        "rail evidence names a leaf outside an authored semantic clipboard");
     let request = FitRequest {
         schema_version: "portia-circuit-fit-request-v1".into(),
         compilation_mode: mode,
         plan_sha256,
+        recurrent_shutter_request: source.evidence.recurrent_shutter_request.as_ref().map(|file| -> Result<TensorFile> {
+            ensure!(plan.bank_routing.is_some(), "recurrent shutter requests require a dynamic bank policy");
+            let path=source.input.parent().unwrap_or(Path::new(".")).join(&file.path).canonicalize()?;
+            ensure!(digest(&std::fs::read(&path)?)==file.sha256, "recurrent shutter request SHA mismatch");
+            Ok(TensorFile {path, sha256:file.sha256.clone()})
+        }).transpose()?,
         installed_substrate_sha256: source.evidence.installed_substrate_sha256.clone(),
         source_sha256: digest(&std::fs::read(source.input)?),
         checkpoint: FitCheckpoint {
@@ -643,7 +731,12 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
         packs,
         outcomes,
         obligations,
+        pin_rails: source.evidence.pin_rails.clone(),
+        operation_rows: measured_kernels.iter()
+            .filter_map(|op| source.evidence.stages.get(&op.key).map(|rows| (op.key.clone(), rows.clone()))).collect(),
         measured_kernels,
+        native_groups,
+        partial:active_groups.is_some(),
         circuit: physical.into_owned(),
         allocation,
         stage_replay: source.evidence.stage_replay.clone(),

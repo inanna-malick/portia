@@ -1,7 +1,6 @@
 //! Power-user BPE token & `CartridgeBank` boundary inspector (`SidebarMode::RawTokenTrace`, `Ctrl+T` / `/trace`).
 
 use super::epochs::coalesce_cartridge_epochs_for_scale;
-use super::tokens::build_inline_control_token_line_spans;
 use crate::state::{ContextSpanKind, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::relay::RelayPhase;
@@ -138,11 +137,7 @@ pub fn build_right_context_window_lines(
             if raw_line.is_empty() && !state.show_inline_token_ids {
                 continue;
             }
-            let mut spans = if state.show_inline_token_ids && qwen35 {
-                build_inline_control_token_line_spans("  ", raw_line, has_nl)
-            } else {
-                vec![MixedTextContent::new(format!("  {raw_line}"))]
-            };
+            let mut spans = vec![MixedTextContent::new(format!("  {raw_line}"))];
             if emitted == 0 {
                 if let Some(note) = &router_note {
                     spans.push(
@@ -154,6 +149,22 @@ pub fn build_right_context_window_lines(
             }
             emitted += 1;
             lines.push(spans);
+        }
+        if state.show_inline_token_ids {
+            for span in &ep.spans {
+                if !span.control_badges.is_empty() {
+                    let mut badges = vec![MixedTextContent::new(format!(
+                        "  span {} controls ", span.global_span_index
+                    ))];
+                    for badge in &span.control_badges {
+                        let piece = sanitize_terminal_single_line(&badge.raw_piece);
+                        badges.push(MixedTextContent::new(format!(
+                            "«{} {piece}» ", badge.token_id
+                        )).color(Color::Cyan));
+                    }
+                    lines.push(badges);
+                }
+            }
         }
     }
     lines

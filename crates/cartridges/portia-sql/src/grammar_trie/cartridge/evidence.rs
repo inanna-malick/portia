@@ -6,9 +6,9 @@ use portia_core::domain::epistemic::{
 use portia_sql_types::{EpistemicRuleTag, SqlScalar};
 use serde::{Deserialize, Serialize};
 
-/// A returned base-table measurement outside the Tukey fences of its physical column.
+/// Archived description of a measured outlier, readable without the original population.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VerifiedSqlOutlier {
+pub struct SqlOutlierReceipt {
     table: String,
     column: String,
     value: f64,
@@ -16,6 +16,24 @@ pub struct VerifiedSqlOutlier {
     third_quartile: f64,
     population: usize,
 }
+
+impl SqlOutlierReceipt {
+    fn outside_fences(&self) -> bool {
+        let spread = 1.5 * (self.third_quartile - self.first_quartile);
+        self.population >= 8
+            && spread.is_finite()
+            && spread > 0.0
+            && self.value.is_finite()
+            && (self.value < self.first_quartile - spread
+                || self.value > self.third_quartile + spread)
+    }
+}
+
+/// A measurement returned by the public query and present in the supplied physical population.
+/// Deserialization yields a receipt; producing a witness requires checking the population again.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct VerifiedSqlOutlier(SqlOutlierReceipt);
 
 impl VerifiedSqlOutlier {
     pub fn in_population<'a>(
@@ -44,7 +62,7 @@ impl VerifiedSqlOutlier {
         let first_quartile = values[values.len().div_ceil(4) - 1];
         let third_quartile = values[(3 * values.len()).div_ceil(4) - 1];
         for value in observed.into_iter().filter_map(numeric) {
-            let witness = Self {
+            let receipt = SqlOutlierReceipt {
                 table: table.to_owned(),
                 column: column.to_owned(),
                 value,
@@ -52,22 +70,12 @@ impl VerifiedSqlOutlier {
                 third_quartile,
                 population: values.len(),
             };
-            if witness.outside_fences() && values.binary_search_by(|v| v.total_cmp(&value)).is_ok()
+            if receipt.outside_fences() && values.binary_search_by(|v| v.total_cmp(&value)).is_ok()
             {
-                return Some(witness);
+                return Some(Self(receipt));
             }
         }
         None
-    }
-
-    fn outside_fences(&self) -> bool {
-        let spread = 1.5 * (self.third_quartile - self.first_quartile);
-        self.population >= 8
-            && spread.is_finite()
-            && spread > 0.0
-            && self.value.is_finite()
-            && (self.value < self.first_quartile - spread
-                || self.value > self.third_quartile + spread)
     }
 }
 
@@ -137,10 +145,7 @@ impl EpistemicEvidence for SqlDecisionEvidence {
             self.rule,
             R::R4ResultReadonlyAnswer | R::R10ResultAfterVerify
         ) && self.visibility == Visibility::EvidenceObserved
-            && self
-                .outlier
-                .as_ref()
-                .is_some_and(VerifiedSqlOutlier::outside_fences)
+            && self.outlier.is_some()
         {
             habits.insert(H::TrustVerifiedOutliers);
         }

@@ -484,10 +484,7 @@ impl TopicFenceCapture {
                 },
             },
             topology: Some(self.topology.clone()),
-            domain_spec: CircuitDomainSpec::Custom {
-                domain_name: "topic_fence".into(),
-                metadata: BTreeMap::from([("fence".into(), self.fence.clone())]),
-            },
+            domain_spec: CircuitDomainSpec::TopicFence { fence: self.fence.clone() },
             capture_stages: circuit.capture_plan()?.stages,
             circuit: Some(circuit),
             sidecar_bindings: vec![self.binding.clone()],

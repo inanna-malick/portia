@@ -177,7 +177,7 @@ pub(crate) fn plan_for_model(
     Ok((plan, tokenizer_path))
 }
 
-fn validate_target_database(db: Option<&Path>) -> Result<()> {
+pub(crate) fn validate_target_database(db: Option<&Path>) -> Result<()> {
     let Some(db_path) = db else { return Ok(()) };
     let raw_db = db_path.to_string_lossy();
     let target =

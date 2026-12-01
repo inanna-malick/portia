@@ -1532,10 +1532,7 @@ fn detached_capture_references_bind_canonical_plan_and_fragment_instantiation_is
                 schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
                 placement: CircuitPlacementKind::DynamicRuntimeSpan,
                 topology: None,
-                domain_spec: CircuitDomainSpec::Custom {
-                    domain_name: "hygiene".into(),
-                    metadata: Default::default(),
-                },
+                domain_spec: CircuitDomainSpec::DomainIndependent,
                 circuit: Some(c),
                 capture_stages: stages,
                 sidecar_bindings: Vec::new(),

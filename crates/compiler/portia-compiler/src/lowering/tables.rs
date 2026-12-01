@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
     pub(crate) expected_headwind: BTreeMap<(TriggerHandle,LayerIndex),crate::solvers::mlp::headwind::HeadwindEvidence>,
-    checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
     pub(crate) measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
+    pub(crate) checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
     pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
         BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::margin::MarginAssistCapture>,

@@ -1,5 +1,5 @@
 //! Full content identity of the native checkpoint beneath a phase-switched cartridge.
-use super::{hash_record, invalid};
+use super::{hash_record, invalid,recurrent::RecurrentHost};
 use crate::error::V2CompilerError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,8 @@ pub struct InstalledSubstrate {
     pub files: BTreeMap<String, String>,
     /// Framed active tokenizer identity reported by the measured worker handshake.
     pub worker_tokenizer_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_host: Option<RecurrentHost>,
     pub sha256: String,
 }
 
@@ -103,16 +105,20 @@ impl InstalledSubstrate {
         if worker_config != files["config.json"] {
             return Err(invalid("installed config changed during worker identity measurement"));
         }
-        let sha256 = hash_record(
-            b"portia.installed_substrate.v2",
-            &(base_intermediate_size, &files, &worker_tokenizer_sha256),
-        )?;
-        Ok(Self {
-            base_intermediate_size,
-            files,
-            worker_tokenizer_sha256,
-            sha256,
-        })
+        let recurrent_host = config.get("portia_recurrent_host").map(|v| serde_json::from_value::<RecurrentHost>(v.clone())).transpose().map_err(invalid)?;
+        if let Some(host) = &recurrent_host { host.validate()?; }
+        let mut installed = Self {base_intermediate_size, files, worker_tokenizer_sha256, recurrent_host, sha256:String::new()};
+        installed.sha256 = installed.digest()?;
+        Ok(installed)
+    }
+
+    fn digest(&self) -> Result<String,V2CompilerError> {
+        if let Some(host)=&self.recurrent_host {
+            host.validate()?;
+            hash_record(b"portia.installed_substrate.recurrent.v1",&(self.base_intermediate_size,&self.files,&self.worker_tokenizer_sha256,&host.pin_executable_sha256))
+        } else {
+            hash_record(b"portia.installed_substrate.v2",&(self.base_intermediate_size,&self.files,&self.worker_tokenizer_sha256))
+        }
     }
 
     pub(super) fn validate(&self) -> Result<(), V2CompilerError> {
@@ -125,11 +131,7 @@ impl InstalledSubstrate {
                 .files
                 .values()
                 .any(|s| !portia_core::provenance::is_valid_sha256_hex(s))
-            || self.sha256
-                != hash_record(
-                    b"portia.installed_substrate.v2",
-                    &(self.base_intermediate_size, &self.files, &self.worker_tokenizer_sha256),
-                )?
+            || self.sha256 != self.digest()?
         {
             return Err(invalid("invalid installed substrate content receipt"));
         }

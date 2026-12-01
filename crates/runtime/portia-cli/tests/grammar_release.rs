@@ -65,7 +65,7 @@ fn native_grammar_compiles_without_tensor_receipts_and_binds_every_reachable_ban
     let mut input = json!({
         "lowered_circuit_plan_v2":{
             "schema_version":"portia-circuit-plan-v2","placement":{"placement_kind":"dynamic_runtime_span"},
-            "domain_spec":{"domain":"custom","domain_name":"native grammar","metadata":{}},
+            "domain_spec":{"domain":"domain_independent"},
             "topology":{"compatibility":key,"rmsnorm_convention":"one_plus_offset","query_layout":"interleaved_output_gate","layer_attention_kinds":["full_gqa"],"tie_word_embeddings":true,"passthrough_rotary_dim":0},
             "fitting":{"grammar_only":{"mode_grammars":grammars}},"bank_routing":routes
         },

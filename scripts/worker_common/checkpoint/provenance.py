@@ -370,6 +370,10 @@ def compute_measured_worker_hello(
         "head_dim": head_dim,
         "vocab_size": vocab_size,
     }
+    from .verified_banks import recurrent_host
+    resident = recurrent_host(sdir, cfg)
+    if resident is not None:
+        measured_hello["resident_pin_sha256"] = resident["pin_executable_sha256"]
     if isinstance(mounted_banks_sha256, str) and len(mounted_banks_sha256) == 64:
         measured_hello["mounted_banks_sha256"] = mounted_banks_sha256.lower()
     generation_stops = _pkg._extract_eos_ids(cfg, text_cfg, tokenizer, generation=getattr(model, "generation_config", None))

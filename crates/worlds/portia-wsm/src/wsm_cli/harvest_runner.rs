@@ -31,14 +31,13 @@ use portia_compiler::ir::lowered_plan::{
     LoweredCircuitPlan, StaticPlacementMode, CIRCUIT_PLAN_V2_SCHEMA_VERSION,
 };
 use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
-use portia_compiler::Qwen35CheckpointConfig;
 use portia_core::relay::protocol::sibling_deflation::{
     partition_qwen_sibling_tokens, LayerHookPoint, QwenDeflatedSiblingsRequest, QwenDeflationArm,
     QwenInterventionSiteSpec, QwenSiblingTurnSpec, SiblingDivergenceVerdict,
     SiblingPairVerdictKind,
 };
 use portia_core::{
-    CartridgeBank, ComputeDtype, LayerIndex, MountPolicy, NormalizedWireChunk, PenOwner,
+    CartridgeBank, LayerIndex, MountPolicy, NormalizedWireChunk, PenOwner,
 };
 use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use portia_worlds_extra::category::reduction::quantitative::{generate_quantitative_twin, MagnitudeProfile};
@@ -51,6 +50,7 @@ use portia_worlds_extra::category::{
     WorldRenderer,
 };
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -76,7 +76,7 @@ struct HarvestRows {
     sibling_pairs: Vec<SiblingPairObservation>,
     root_records: Vec<WsmHarvestRootRecord>,
     zero_pass_roots: Vec<WsmHarvestRootRecord>,
-    twin_fallback_candidates: Vec<(usize, TwinPair, bool, Option<GateActivation>)>,
+    twin_fallback_candidates: Vec<TwinPair>,
 }
 
 pub(super) struct WsmHarvestConfig<'a> {
@@ -135,7 +135,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         .as_ref()
         .map(|mh| mh.compute_dtype)
         .or_else(|| worker.provenance.dtype.as_deref().and_then(parse_dtype))
-        .unwrap_or(ComputeDtype::Bfloat16);
+        .context("WSM harvest worker did not attest the compute dtype")?;
     let effective_ckpt_dir = resolve_effective_harvest_ckpt_dir(&worker, model);
     let ckpt_dir = effective_ckpt_dir.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -152,6 +152,11 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         .map(String::from)
         .or_else(|| model_family.map(|s| s.trim().to_string()))
         .unwrap_or_else(|| model.to_owned());
+    let installed = portia_arch::wire::deployment::InstalledSubstrate::read(ckpt_dir)?;
+    if let Some(hello) = &worker.provenance.measured_hello {
+        ensure!(hello.intermediate_size == installed.base_intermediate_size,
+            "worker MLP width {} differs from installed checkpoint width {}", hello.intermediate_size, installed.base_intermediate_size);
+    }
     let topo = build_harvest_topology_witness(ckpt_dir, &resolved_family, effective_dtype)?;
     let hosts = supervision::HarvestHosts::new(world_source, topo.layer_attention_kinds.len(), inspect_layer, motor_turns)?;
     let norm_vec = load_required_harvest_norm_weight(ckpt_dir)?;
@@ -207,9 +212,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     };
     let mut boundaries = capture.mine_quantitative_boundaries(
         &mut worker,
-        rows.twin_fallback_candidates
-            .iter()
-            .map(|(_, pair, _, _)| pair),
+        rows.twin_fallback_candidates.iter(),
         stance.as_mut(),
     )?;
     if let Some(mut stance) = stance {
@@ -223,7 +226,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     if guard_roots > 0 {
         let mut guard = capture.collect_root_rows(&mut worker, guard_roots, CategoryPartition::InternalDev)?;
         let guard_boundaries = capture.mine_quantitative_boundaries(
-            &mut worker, guard.twin_fallback_candidates.iter().map(|(_, pair, _, _)| pair), None,
+            &mut worker, guard.twin_fallback_candidates.iter(), None,
         )?;
         if guard.groups.is_empty() && world_source == WsmWorldSource::Category {
             capture.collect_twin_fallback(&mut worker, &mut guard)?;
@@ -285,6 +288,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
     sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
     let mut fit_evidence = supervision::fit_evidence(&groups);
+    fit_evidence.installed_substrate_sha256 = Some(installed.sha256);
     let paired_means = supervision::paired_post_means(&groups, &sibling_pairs, inspect_layer)?;
     for (&mode, measured) in &paired_means {
         let key = mode.obligation();
@@ -327,6 +331,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         sidecar_map.insert("quantitative_boundary_fail".into(), &boundaries.failures);
         sidecar_map.insert("quantitative_boundary_pass".into(), &boundaries.passes);
     }
+    supervision::attach_histories(&mut fit_evidence, &groups, &background, hosts)?;
     write_sidecar_atomic(out_sidecar_safetensors, &sidecar_map)?;
     let (mut binding_rcpt, _) =
         bind_and_verify_activation_sidecar(out_sidecar_safetensors, None, None)
@@ -345,47 +350,6 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     binding_rcpt.sidecar_rel_path = sidecar_ref_path.to_string_lossy().into_owned();
 
     let has_post_midpoints = sibling_pairs.iter().any(|p| p.post_means.is_some());
-    let mut domain_meta = BTreeMap::new();
-    domain_meta.insert("total_roots".to_string(), roots.to_string());
-    domain_meta.insert("lanes_per_root".to_string(), lanes.to_string());
-    domain_meta.insert(
-        "zero_pass_root_count".to_string(),
-        zero_pass_roots.len().to_string(),
-    );
-    domain_meta.insert(
-        "zero_pass_root_ids".to_string(),
-        zero_pass_roots
-            .iter()
-            .map(|r| r.world_id.as_str())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    domain_meta.insert("inspect_layer".to_string(), inspect_layer.to_string());
-    domain_meta.insert("hook_point".to_string(), "pre_mlp_normalized".to_string());
-    domain_meta.insert(
-        "measured_capture_dtype".to_string(),
-        effective_dtype.as_str().to_string(),
-    );
-    domain_meta.insert(
-        "world_source".to_string(),
-        world_source.as_str().to_string(),
-    );
-    domain_meta.insert(
-        "magnitude_band".to_string(),
-        magnitude_band.to_string(),
-    );
-    if exact_bf16_zero {
-        domain_meta.insert("exact_bf16_zero".to_string(), "true".to_string());
-        domain_meta.insert(
-            "background_prefixes_captured".to_string(),
-            background.prefixes_captured.to_string(),
-        );
-        domain_meta.insert(
-            "background_activation_rows".to_string(),
-            bg_rows.len().to_string(),
-        );
-    }
-
     let plan = LoweredCircuitPlan {
         fitting: Some(supervision::fit_program(world_source, hosts, equation_trigger_cursor)),
         bank_routing: None,
@@ -394,42 +358,14 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots },
         },
         topology: Some(topo.clone()),
-        domain_spec: CircuitDomainSpec::Custom {
-            domain_name: "wsm_category_harvest".to_string(),
-            metadata: domain_meta,
+        domain_spec: match world_source {
+            WsmWorldSource::Category => CircuitDomainSpec::CategoryTwins { require_exact_bf16_zero: exact_bf16_zero },
+            WsmWorldSource::Quantitative => CircuitDomainSpec::QuantitativeTwins { require_exact_bf16_zero: exact_bf16_zero },
         },
         circuit: Some(circuit),
         capture_stages,
         sidecar_bindings: vec![binding_rcpt.clone()],
     };
-
-    let base_inter = worker
-        .provenance
-        .measured_hello
-        .as_ref()
-        .map(|mh| mh.intermediate_size)
-        .filter(|&m| m > 0)
-        .or_else(|| {
-            let ckpt_dir = effective_ckpt_dir.as_deref()?;
-            Qwen35CheckpointConfig::from_checkpoint_dir(ckpt_dir)
-                .ok()
-                .map(|c| c.base_intermediate_size)
-                .filter(|&m| m > 0)
-                .or_else(|| {
-                    let cfg_bytes = fs::read(ckpt_dir.join("config.json")).ok()?;
-                    let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes).ok()?;
-                    cfg_val
-                        .get("intermediate_size")
-                        .or_else(|| {
-                            cfg_val
-                                .get("text_config")
-                                .and_then(|tc| tc.get("intermediate_size"))
-                        })
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|v| v as usize)
-                        .filter(|&m| m > 0)
-                })
-        });
 
     let spec = CategoryV2CompileInputSpec {
         plan: PlanInput::Nested {
@@ -439,7 +375,7 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             fit_evidence,
             model_family: Some(resolved_family),
             checkpoint_revision,
-            base_intermediate_size: base_inter,
+            base_intermediate_size: Some(installed.base_intermediate_size),
             widened_slots: Some(widened_slots),
             activations_safetensors: Some(sidecar_ref_path),
             activations_safetensors_sha256: Some(binding_rcpt.raw_safetensors_sha256.clone()),
@@ -468,7 +404,9 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
         roots: root_records,
         divergent_pairs_count: sibling_pairs.len(),
         quantitative_boundaries: boundaries.receipts,
-        measured_capture_dtype: effective_dtype.as_str().to_string(),
+        measured_capture_dtype: effective_dtype,
+        world_source,
+        magnitude_band,
         supervision: groups.into_iter().map(|(mode, rows)| rows.receipt(mode)).collect(),
         exact_bf16_zero,
         background_prefixes_captured: background.prefixes_captured,

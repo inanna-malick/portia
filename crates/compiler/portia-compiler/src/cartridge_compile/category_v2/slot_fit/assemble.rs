@@ -191,30 +191,19 @@ impl ScopedGateRows {
         off: &[Vec<f64>],
     ) -> Result<Self> {
         use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
-        use std::collections::{BTreeMap, BTreeSet};
         let mut rows = Self::default();
-        let mut witnesses = BTreeMap::new();
-        let mut folds = BTreeMap::new();
-        let mut seen_roles = BTreeSet::new();
         let evidence = evidence.stages.get(key).with_context(|| format!("missing physical fold labels for {key}"))?;
-        for r in evidence.iter().filter(|r| r.role != EvidenceRole::Background) {
-            anyhow::ensure!(r.row < on.len() && seen_roles.insert((r.row, r.role)),
-                "{key}: missing or duplicate scoped row {}", r.row);
-            let identity = (&r.world_id, &r.pack, r.fold);
-            anyhow::ensure!(witnesses.insert(r.row, identity).is_none_or(|old| old == identity)
-                && folds.insert(&r.world_id, r.fold).is_none_or(|old| old == r.fold),
-                "{key}: conflicting pair identity or fold for world {}", r.world_id);
-            match (r.fold, r.role) {
-                (EvidenceFold::Fit, EvidenceRole::Positive) => rows.fit_on.push(on[r.row].clone()),
-                (EvidenceFold::Fit, EvidenceRole::Negative) => rows.fit_off.push(off[r.row].clone()),
-                (EvidenceFold::Guard, EvidenceRole::Positive) => rows.guard_on.push(on[r.row].clone()),
-                (EvidenceFold::Guard, EvidenceRole::Negative) => rows.guard_off.push(off[r.row].clone()),
-                (_, EvidenceRole::Background) => unreachable!("handled separately"),
-            }
+        for r in evidence {
+            let source = match (r.fold, r.role) {
+                (EvidenceFold::Fit, EvidenceRole::Positive) => (on, &mut rows.fit_on),
+                (EvidenceFold::Fit, EvidenceRole::Negative) => (off, &mut rows.fit_off),
+                (EvidenceFold::Guard, EvidenceRole::Positive) => (on, &mut rows.guard_on),
+                (EvidenceFold::Guard, EvidenceRole::Negative) => (off, &mut rows.guard_off),
+                (_, EvidenceRole::Background) => continue,
+            };
+            source.1.push(source.0.get(r.row).context("unbound scoped gate row")?.clone());
         }
-        anyhow::ensure!(on.len() == off.len() && seen_roles.len() == 2 * on.len()
-            && !rows.fit_on.is_empty() && !rows.fit_off.is_empty(),
-            "{key}: each scoped pair needs opposite role labels and a nonempty fit fold");
+        anyhow::ensure!(!rows.fit_on.is_empty() && !rows.fit_off.is_empty(), "{key}: empty fit fold");
         Ok(rows)
     }
 }
@@ -235,7 +224,7 @@ pub(in super::super) fn compile_obligation_records(
         use super::super::spec::GateRowSource;
         let (scoped, selected) = match &ob.gate_rows {
             GateRowSource::Inherited => (None, None),
-            GateRowSource::ScopedSidecar { sibling_pair_ids } => {
+            GateRowSource::ScopedSidecar { sibling_rows } => {
                 anyhow::ensure!(ob.positive_activations.is_empty() && ob.negative_activations.is_empty(),
                     "obligation {} declares both inline and scoped gate rows", ob.obligation_id);
                 let rows = |suffix| sc_mats.and_then(|m| m.get(&format!("{}.{suffix}", ob.obligation_id)))
@@ -243,20 +232,16 @@ pub(in super::super) fn compile_obligation_records(
                 let on = rows("positive_activations")?;
                 let off = rows("negative_activations")?;
                 anyhow::ensure!(!on.is_empty() && on.len() == off.len(), "unpaired scoped rows in {}", ob.obligation_id);
-                (Some(ScopedGateRows::from_evidence(&ob.obligation_id, &spec.fit_evidence, on, off)?), Some(sibling_pair_ids))
+                (Some(ScopedGateRows::from_evidence(&ob.obligation_id, &spec.fit_evidence, on, off)?), Some(sibling_rows))
             }
         };
         let ob_pairs: Vec<SiblingPairObservation> = spec
             .sibling_pairs
             .iter()
-            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l) && selected.is_none_or(|ids| ids.contains(&p.pair_id)))
+            .filter(|p| p.layer_idx.is_none_or(|pl| pl == l) && selected.is_none_or(|ids| ids.contains_key(&p.pair_id)))
             .cloned()
             .collect();
-        if let Some(ids) = selected {
-            let actual: std::collections::BTreeSet<_> = ob_pairs.iter().map(|p| p.pair_id.clone()).collect();
-            anyhow::ensure!(&actual == ids && actual.len() == ob_pairs.len(),
-                "invalid scoped sibling IDs for {}", ob.obligation_id);
-        } else if !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
+        if selected.is_none() && !spec.sibling_pairs.is_empty() && ob_pairs.is_empty() {
             bail!(
                 "sibling_pairs supplied ({} total), but 0 match obligation `{}` at layer_idx={l}",
                 spec.sibling_pairs.len(),

@@ -4,7 +4,7 @@ mod placement;
 mod fit;
 
 use crate::compile::{
-    compile_cartridge_for_target, compile_model_source, plan_for_model, TargetReadoutPolicy,
+    compile_model_source, plan_for_model,
 };
 use crate::model_identity::{
     compute_snapshot_compatibility_key, inspect_cartridge,
@@ -18,7 +18,6 @@ use portia_core::{
     CartridgeRequestSpec, CheckpointCompatibilityKey, ComputeDtype, LayerIndex, LoopSiteCoord, WireBankKey,
 };
 use portia_rpc::{run_rpc_stdio_server, serve_unix_socket};
-use portia_sql::SessionMutability;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -99,6 +98,8 @@ pub struct CartridgeFingerprintSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank_release_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
 }
 
@@ -150,6 +151,9 @@ pub struct CompileArgs {
     /// Resolve a RailCapturePlan against the original and producer-installed checkpoints.
     #[arg(long,requires="input_json",conflicts_with_all=["emit_placement_request","emit_circuit_plan","compilation_mode"])]
     pub emit_rail_capture_request: bool,
+    /// Resolve a RailFramePlan and its coactive physical addresses against the tied checkpoint.
+    #[arg(long,requires="input_json",conflicts_with_all=["emit_rail_capture_request","emit_placement_request","emit_circuit_plan","compilation_mode"])]
+    pub emit_rail_frame_request: bool,
     /// Re-elaborate the current SQL recipe for the captured sites against the original checkpoint.
     #[arg(long, requires_all = ["emit_circuit_plan", "input_json"])]
     pub refresh_sql_recipe: bool,
@@ -162,11 +166,15 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let t0 = std::time::Instant::now();
     let input = args.input_json.as_deref();
     let out_json = Path::new(&args.out_json);
-    if args.emit_rail_capture_request {
+    if args.emit_rail_capture_request || args.emit_rail_frame_request {
         let input=input.context("rail request requires a capture plan")?;
         let base=input.parent().unwrap_or(Path::new("."));
         let plan=serde_json::from_reader(std::fs::File::open(input)?)?;
-        let request=portia_compiler::export_safetensors::prepare_rail_capture(&plan,base)?;
+        let request=if args.emit_rail_frame_request {
+            serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_frame(&serde_json::from_value(plan)?,base)?)?
+        } else {
+            serde_json::to_value(portia_compiler::export_safetensors::prepare_rail_capture(&serde_json::from_value(plan)?,base)?)?
+        };
         let parent=out_json.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let out=tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(out.as_file(),&request)?;
@@ -252,70 +260,8 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let input_json = input
         .context("--input-json is required unless --emit-circuit-plan and --model are supplied")?;
     if args.emit_placement_request { return placement::emit(input_json,out_json); }
-    if let Some(mode)=args.fitting.compilation_mode {
-        return fit::compile(input_json,out_json,&args.fitting,mode);
-    }
-    if portia_compiler::cartridge_compile::is_category_v2_compile_input(input_json)? {
-        let out = portia_compiler::cartridge_compile::compile_category_v2_bundle(
-            input_json,
-            args.allow_synthetic_fixture_targets,
-            out_json,
-        )?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let mut receipt = serde_json::to_value(&out)?;
-        if let Some(obj) = receipt.as_object_mut() {
-            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
-            obj.insert("elapsed_ms".to_string(), serde_json::json!(elapsed_ms));
-        }
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
-        return Ok(());
-    }
-    let mutability = if args.read_only {
-        SessionMutability::ReadOnly
-    } else {
-        SessionMutability::ReadWrite
-    };
-    let readout_mode =
-        TargetReadoutPolicy::from_allow_synthetic(args.allow_synthetic_fixture_targets);
-    let (cartridge, provenance) = compile_cartridge_for_target(
-        input_json,
-        args.db.as_deref().map(Path::new),
-        mutability,
-        readout_mode,
-        out_json,
-    )?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let model_family = cartridge
-        .header
-        .as_ref()
-        .map(|h| h.model_family.as_str())
-        .or(cartridge.model_id.as_deref());
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "ok": true,
-            "out_json": out_json,
-            "schema_version": "portia-wire-v2",
-            "model_family": model_family,
-            "widened_slots": cartridge.widened_slots,
-            "capture_source": provenance.capture_source,
-            "obligation_source": provenance.obligation_source,
-            "hidden_dim": provenance.hidden_dim,
-            "read_only": provenance.read_only,
-            "active_modes": provenance.active_modes,
-            "bisimulation_holds": provenance.bisim.bisimulation_holds(),
-            "min_positive_gate_pre_silu": provenance.bisim.min_positive_gate_pre_silu,
-            "max_negative_gate_pre_silu": provenance.bisim.max_negative_gate_pre_silu,
-            "min_positive_chordal_cosine": provenance.bisim.min_positive_chordal_cosine,
-            "max_negative_swiglu_leak_l2": provenance.bisim.max_negative_swiglu_leak_l2,
-            "decoded_mode_matches": provenance.bisim.mode_decode.matches(),
-            "mode_decode_checked": provenance.bisim.mode_decode.checked(),
-            "residual_source": provenance.bisim.residual_source,
-            "banks": cartridge.banks.keys().collect::<Vec<_>>(),
-            "elapsed_ms": elapsed_ms,
-        }))?
-    );
-    Ok(())
+    crate::compile::validate_target_database(args.db.as_deref().map(Path::new))?;
+    fit::compile(input_json,out_json,&args.fitting,args.fitting.compilation_mode.unwrap_or(fit::FitMode::ReleaseSealed),args.read_only)
 }
 
 pub fn compile_garak_subcommand(
@@ -542,6 +488,7 @@ fn fingerprint_with_evidence(
                 manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
                 placement_custody,
                 bank_release_sha256: None,
+                recurrent_shutter_sha256: None,
                 checkpoint_compatibility: provenance.compatibility_key.as_deref().cloned(),
                 provenance,
                 base_intermediate_size: 0,
@@ -565,6 +512,7 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Layer,
                     placement_custody,
+                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
                     bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
@@ -593,6 +541,7 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Site,
                     placement_custody,
+                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
                     bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,

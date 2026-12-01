@@ -59,6 +59,52 @@ pub fn prepare_rail_capture(plan:&portia_arch::wire::RailCapturePlan,relative_to
         consumer_prefixes:plan.consumer_prefixes.clone(),frame:plan.frame.clone(), producer_slot_lo:plan.producer_slot_lo,probe_count:plan.probe_count,amplitude:plan.amplitude})
 }
 
+pub fn prepare_rail_frame(plan:&portia_arch::wire::RailFramePlan,relative:&Path)->Result<portia_arch::wire::RailFrameRequest>{
+    use portia_arch::wire::{CoactiveFrameOperand,RailFrameRequest,deployment::InstalledSubstrate};
+    let checkpoint=relative.join(&plan.baseline_checkpoint);
+    let base=InstalledSubstrate::read(&checkpoint)?;
+    let geometry=Qwen35GeometryWitness::read(&checkpoint)?;
+    let h=geometry.hidden_size();
+    ensure!(plan.rank>0 && plan.rank<=h && plan.probe_count>0 && plan.probe_count<=h && plan.probe_count<=portia_core::TOTAL_RESERVED_SLOTS/2
+        && [plan.amplitude,plan.max_word_projection,plan.max_reader_norm].into_iter().all(|v|v.is_finite() && v>0.)
+        && !plan.consumer_layers.is_empty() && plan.consumer_layers.iter().copied().collect::<BTreeSet<_>>().len()==plan.consumer_layers.len(),
+        "invalid rail rank, probe count, consumer assignment or preregistered bounds");
+    let config:serde_json::Value=serde_json::from_reader(File::open(checkpoint.join("config.json"))?)?;
+    ensure!(config.get("text_config").and_then(|c|c.get("tie_word_embeddings")).or_else(||config.get("tie_word_embeddings")).and_then(|v|v.as_bool())==Some(true),"rail spectral proposal requires a physically tied checkpoint");
+    crate::numerics::checkpoint::io::verify_tied_vocab_tensors_equal(&checkpoint)?;
+    let locate=|suffix:&str| -> Result<_> {
+        let keys=["model.","model.language_model.","model.llm."].map(|p|format!("{p}{suffix}"));
+        let (_,key,_,info)=resolve_checkpoint_tensor_shard(&checkpoint,&keys)?;
+        Ok((key,info))
+    };
+    let (word_tensor,word)=locate("embed_tokens.weight")?;
+    let (final_norm_tensor,gain)=locate("norm.weight")?;
+    ensure!(word.dtype==Dtype::BF16 && word.shape.len()==2 && word.shape[1]==h && gain.shape==[h],"invalid tied-word table or final gain");
+    let mut consumer_norm_tensors=Vec::new();
+    for l in &plan.consumer_layers{
+        ensure!(geometry.layer_type(*l)==Some(safetensors_surgeon::Qwen35LayerType::LinearAttention),"unknown native rail receiver");
+        let (name,info)=locate(&format!("layers.{l}.input_layernorm.weight"))?;
+        ensure!(info.shape==[h],"invalid native receiver gain");
+        consumer_norm_tensors.push(name);
+    }
+    let mut seen=BTreeSet::new();
+    for op in &plan.coactive_operands{
+        let (name,index,reader)=match op{
+            CoactiveFrameOperand::Reader{tensor,index,norm_tensor}=>{
+                let (_,_,_,gamma)=resolve_checkpoint_tensor_shard(&checkpoint,&[norm_tensor])?;
+                ensure!(gamma.shape==[h],"co-active reader RMS gain shape mismatch");
+                (tensor,*index,true)
+            },
+            CoactiveFrameOperand::Writer{tensor,index}=>(tensor,*index,false),
+        };
+        let (_,_,_,matrix)=resolve_checkpoint_tensor_shard(&checkpoint,&[name])?;
+        ensure!(seen.insert((name,index,reader)) && matrix.shape.len()==2 && if reader{matrix.shape[1]==h && index<matrix.shape[0]}else{matrix.shape[0]==h && index<matrix.shape[1]},
+            "invalid or duplicate physical coactive frame operand");
+    }
+    Ok(RailFrameRequest{schema_version:"portia-rail-frame-v1",baseline:base,rank:plan.rank,hidden_size:h,physical_vocab:word.shape[0],word_tensor,final_norm_tensor,consumer_norm_tensors,
+        coactive_operands:plan.coactive_operands.clone(),max_word_projection:plan.max_word_projection,max_reader_norm:plan.max_reader_norm,amplitude:plan.amplitude,probe_count:plan.probe_count})
+}
+
 struct Matrix {
     file: BufReader<File>,
     start: u64,

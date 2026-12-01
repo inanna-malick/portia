@@ -286,3 +286,6 @@ impl StanceCaptureInput {
         }
     }
 }
+
+mod allocated;
+pub(super) use allocated::realize_allocated_stances;
