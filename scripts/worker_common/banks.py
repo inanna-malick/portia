@@ -428,6 +428,16 @@ def token_pair_wire_bytes(bank: Any, token_id: int) -> bytes:
     return f"{canonical_manifest_bank(bank)}\t{int(token_id)}\n".encode("utf-8")
 
 
+def resolve_declared_bank(requested, available, steered, passthrough):
+    """Resolve a bank against the declared partition and physically occupied hardware."""
+    requested = canonical_manifest_bank(requested)
+    if requested in passthrough:
+        return BASE_BANK
+    if requested in steered and requested in available:
+        return requested
+    raise ValueError(f"Missing or unreachable released bank {requested!r}")
+
+
 def resolve_fallback_bank_key(bank: Any, available_banks: Any, release=None) -> str:
     """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `BASE_BANK`."""
     bank_key = canonical_manifest_bank(bank)

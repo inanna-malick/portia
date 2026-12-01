@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from worker_common.banks import requires_placement_evidence
+from worker_common.banks import requires_placement_evidence, resolve_declared_bank
 
 from .cli_binary import resolve_portia_cli_binary
 
@@ -22,11 +22,7 @@ class VerifiedBankRelease:
     recurrent_shutter_sha256: str | None
 
     def resolve(self, requested, available):
-        if requested in self.passthrough:
-            return "Base"
-        if requested in self.steered and requested in available:
-            return requested
-        raise ValueError(f"Missing or unreachable released bank {requested!r}")
+        return resolve_declared_bank(requested, available, self.steered, self.passthrough)
 
 
 def recurrent_host(checkpoint, model_config=None):
