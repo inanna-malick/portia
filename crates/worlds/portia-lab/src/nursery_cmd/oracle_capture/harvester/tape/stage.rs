@@ -160,11 +160,12 @@ impl OperationalTape {
             }
             if let Some(last) = out
                 .last_mut()
-                .filter(|last| last.bank == span.resolved_bank)
+                .filter(|last| last.bank == span.resolved_bank && last.requested_bank == span.requested_bank)
             {
                 last.token_ids.extend_from_slice(ids);
             } else {
                 out.push(CaptureBankSpan {
+                    requested_bank: span.requested_bank,
                     bank: span.resolved_bank,
                     token_ids: ids.to_vec(),
                 });
@@ -193,17 +194,17 @@ mod tests {
 
     #[test]
     fn stage_row_positions_follow_observed_banks_and_prediction_boundaries() -> Result<()> {
-        let span = |ids: &[u32], resolved: &str| {
+        let span = |ids: &[u32], requested: &str, resolved: &str| {
             json!({
                 "kind": EpisodeSpanKind::AssistantCollapsedSpan {turn_index:0, collapsed_index:0},
-                "pen":"HarnessPen", "requested_bank":"OrientTrunk", "resolved_bank":resolved,
+                "pen":"HarnessPen", "requested_bank":requested, "resolved_bank":resolved,
                 "token_ids":ids, "text":"fixture"
             })
         };
         let tape: OperationalTape = serde_json::from_value(json!({
-            "schema_version":2,"spans":[span(&[10,11],"Base"),span(&[12],"Base"),
-                 span(&[13,14,15],"OrientTrunk"),span(&[16,17],"ModePlan:Read"),
-                 span(&[18,19],"ModePayload:Read"),span(&[20,21],"Base")],
+            "schema_version":2,"spans":[span(&[10,11],"Base","Base"),span(&[12],"Prefill:ToolObs","Base"),
+                 span(&[13,14,15],"OrientTrunk","OrientTrunk"),span(&[16,17],"ModePlan:Read","ModePlan:Read"),
+                 span(&[18,19],"ModePayload:Read","ModePayload:Read"),span(&[20,21],"Base","Base")],
             "prefixes":[{"span":0,"parent":null},{"span":1,"parent":0}],
             "driver_replies":{}
         }))?;
@@ -225,10 +226,14 @@ mod tests {
             assert_eq!(
                 spans[0],
                 CaptureBankSpan {
+                    requested_bank: CartridgeBank::Base,
                     bank: CartridgeBank::Base,
-                    token_ids: vec![10, 11, 12]
+                    token_ids: vec![10, 11]
                 }
             );
+            assert_eq!(spans[1].bank, CartridgeBank::Base);
+            assert_eq!(spans[1].requested_bank, CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::ToolObs));
+            assert_eq!(spans[1].token_ids, [12]);
             assert_eq!(
                 spans
                     .iter()

@@ -22,7 +22,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.stage_forward is not None:
         if args.placement_capture is not None or args.rail_baseline is not None:
-            parser.error("--placement-capture and --rail-baseline require --request")
+            parser.error("measurement flags require --request")
         from .stage_forward import measure_stage
 
         measure_stage(args.stage_forward, args.response, checkpoint_path=args.checkpoint, device=args.device)

@@ -519,6 +519,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     let body = thinking_tokens.checked_raw_body(&reply.text, &reply.emitted_token_ids, reply.stop_reason)?;
                     span0_tids.extend_from_slice(&reply.emitted_token_ids);
                     *model_emission = Some(CalibrationThoughtEmission {
+                        stop_reason: Some(reply.stop_reason),
                         span_tokens: Some([emission_start, span0_tids.len()]),
                         text: reply.text.clone(),
                         token_ids: reply.emitted_token_ids,
@@ -547,6 +548,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     }) =>
                 {
                     let emitted = model_emission.insert(CalibrationThoughtEmission {
+                        stop_reason: Some(portia_core::relay::GenerationStopReason::LengthCapCensored),
                         span_tokens: Some([emission_start, emission_start]),
                         ..CalibrationThoughtEmission::default()
                     });
@@ -558,6 +560,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             Some(decode_policy.thinking_sampling),
                         )?;
                         if sampled.token_id == thinking_tokens.im_end || sampled.token_id == thinking_tokens.endoftext {
+                            emitted.stop_reason = Some(portia_core::relay::GenerationStopReason::StopToken { token_id: sampled.token_id });
                             let candidate = format!("{text}{}", sampled.token_piece);
                             portia_core::bpe::exact_thinking_body(&candidate)?;
                             break;
@@ -578,6 +581,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                             emitted.text.push_str(&sampled.token_piece);
                         }
                         if let Some(body) = body {
+                            emitted.stop_reason = Some(portia_core::relay::GenerationStopReason::StopToken { token_id: sampled.token_id });
                             return Ok(body.to_owned());
                         }
                     }
