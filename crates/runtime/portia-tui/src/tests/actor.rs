@@ -77,10 +77,16 @@ turns = [
         [2001, "INSERT INTO items (id, label) VALUES (2, 'step_one');\n</sql>"],
     ],
     [
+        [18104, " READ"],
+        [60, "]"],
+        [1001, "Verify the second item.\n"],
+        [2001, "SELECT id, label FROM items WHERE id = 2;\n</sql>"],
+    ],
+    [
         [34549, " RESULT"],
         [60, "]"],
         [1001, "Confirm step one.\n"],
-        [2001, '{"rows": [], "summary": "Inserted step_one."}\n</result>'],
+        [2001, "RETURN rows\nSummary: Inserted step_one.\n</result>"],
     ],
     [
         [18104, " READ"],
@@ -95,10 +101,16 @@ turns = [
         [2001, "INSERT INTO items (id, label) VALUES (3, 'step_two');\n</sql>"],
     ],
     [
+        [18104, " READ"],
+        [60, "]"],
+        [1001, "Verify the third item.\n"],
+        [2001, "SELECT id, label FROM items WHERE id = 3;\n</sql>"],
+    ],
+    [
         [34549, " RESULT"],
         [60, "]"],
         [1001, "Confirm step two.\n"],
-        [2001, '{"rows": [], "summary": "Inserted step_two."}\n</result>'],
+        [2001, "RETURN rows\nSummary: Inserted step_two.\n</result>"],
     ],
 ]
 turn_idx = 0
@@ -143,6 +155,20 @@ for line in sys.stdin:
     );
     let mut actor = spawn_session_actor(driver, worker, tui_state, 8, None);
     let mut rx = actor.take_event_rx().unwrap();
+    let assert_verified_item = |snapshot: &TuiSessionSnapshot, id: u64, label: &str| {
+        let last = snapshot.interactions.last();
+        let Some(InteractionItem::Observation { observation, .. }) = last else {
+            panic!("expected a terminal observation for {label}, got {last:?}");
+        };
+        let result = observation
+            .resolved_result
+            .as_ref()
+            .expect("verified result");
+        assert_eq!(
+            serde_json::to_value(&result.rows).unwrap(),
+            serde_json::json!([{ "id": id, "label": label }]),
+        );
+    };
 
     actor
         .cmd_tx
@@ -150,6 +176,7 @@ for line in sys.stdin:
         .unwrap();
     let after_step1 = wait_until_idle_snapshot(&rt, &mut rx, |s| s.tables[0].row_count == TableRowCount::Exact(2));
     assert_eq!(after_step1.tables[0].row_count, TableRowCount::Exact(2));
+    assert_verified_item(&after_step1, 2, "step_one");
 
     {
         let mid_labels: Vec<String> =
@@ -174,6 +201,7 @@ for line in sys.stdin:
         .unwrap();
     let after_step2 = wait_until_idle_snapshot(&rt, &mut rx, |s| s.tables[0].row_count == TableRowCount::Exact(3));
     assert_eq!(after_step2.tables[0].row_count, TableRowCount::Exact(3));
+    assert_verified_item(&after_step2, 3, "step_two");
 
     actor.shutdown();
 
