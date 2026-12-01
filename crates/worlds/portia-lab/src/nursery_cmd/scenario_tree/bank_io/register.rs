@@ -157,6 +157,8 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 &["记录了", "记载了"],
                 &["请列出", "请列明"],
                 &["核对", "核实"],
+                &["请检查两个条件", "请核实以下两个条件"],
+                &["说明阻碍原因", "解释阻碍原因"],
                 &["给我", "为我"],
                 &["请告诉我", "我想知道"],
                 &["全部", "所有"],
@@ -395,8 +397,13 @@ pub(super) fn remove_frame<'a>(mut text: &'a str, reg: &Register) -> &'a str {
     }
     for closing in &reg.closings {
         if let Some(body) = text.strip_suffix(closing) {
-            text = body.trim_end();
-            break;
+            let body = body.trim_end();
+            // The same polite words can finish a substantive predicate in Japanese.
+            // Strip only a separate closing sentence, including after a question.
+            if body.is_empty() || body.ends_with(['.', '?', '!', '。', '？', '！']) {
+                text = body;
+                break;
+            }
         }
     }
     text
@@ -603,6 +610,16 @@ mod tests {
             "Сколько секунд в среднем?",
             "Сколько секунд в среднем выражении?",
             Russian
+        ));
+        assert!(same_commission(
+            "その12個がすでに計上されたか判断できるか確認してください。",
+            "その12個がすでに計上されたか判断できるか確認をお願いします。",
+            Japanese,
+        ));
+        assert!(same_commission(
+            "停用前请检查两个条件。",
+            "停用前请核实以下两个条件。",
+            Chinese,
         ));
         for invalid in [
             "Keep only A if B was reported.",
