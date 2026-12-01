@@ -143,6 +143,11 @@ fn true_cpu_fitter_round_trip_seals_signed_native_residuals_and_rejects_crossed_
         String::from_utf8_lossy(&run.stderr)
     );
     let manifest = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&out)?)?;
+    for slot in manifest.permanent_static.values().flatten() {
+        for coefficient in slot.w_gate.iter().chain(&slot.w_up).chain(&slot.w_down).flatten() {
+            assert_eq!(coefficient.to_bits() & 0xffff, 0, "unrepresentable installed BF16 coefficient");
+        }
+    }
     let receipt = manifest.compilation.as_ref().unwrap();
     assert_eq!(receipt.mode, CompilationMode::ReleaseSealed);
     assert_eq!(receipt.worlds().fit.len(), 12);
