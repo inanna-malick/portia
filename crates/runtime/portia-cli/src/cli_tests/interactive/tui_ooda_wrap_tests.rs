@@ -78,9 +78,14 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
             "UPDATE alpine_levain_batches SET poster_altitude_m = 2500 WHERE batch_id = 1;",
         ),
         (
+            Mode::Read,
+            "Verify batch 1 after the update.",
+            "SELECT poster_altitude_m FROM alpine_levain_batches WHERE batch_id = 1;",
+        ),
+        (
             Mode::Result,
             "Summarize applied update.",
-            r##"{"rows": [], "summary": "# Batch Updated\nUpdated `poster_altitude_m` to 2500 for `chamonix-2026`."}"##,
+            r##"{"rows": [{"poster_altitude_m": 2500}], "summary": "# Batch Updated\nUpdated `poster_altitude_m` to 2500 for `chamonix-2026`."}"##,
         ),
     ]);
 
@@ -93,7 +98,7 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
         |_sql| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     )
     .unwrap();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
     assert_eq!(events[0].mode, Mode::Probe);
     assert_eq!(events[1].mode, Mode::Read);
     assert_eq!(events[2].mode, Mode::Write);
@@ -118,8 +123,8 @@ fn tui_word_wrap_ooda_stage_rendering_and_conversational_vs_write_confirm() {
     assert!(formatted_repl.contains("╰─ [OODA: RESULT -> result] Assistant:"));
 
     for width in [120usize, 140usize, 180usize] {
-        let plain = render_two_pane_tui_frame(&tui_state, width, 90, false);
-        let ansi = render_two_pane_tui_frame(&tui_state, width, 90, true);
+        let plain = render_two_pane_tui_frame(&tui_state, width, 120, false);
+        let ansi = render_two_pane_tui_frame(&tui_state, width, 120, true);
 
         assert!(
             plain.contains("[OODA: INQUIRE] You:"),

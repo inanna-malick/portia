@@ -14,6 +14,8 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     let schema = driver.inspect_schema().unwrap();
     assert_eq!(schema.len(), 2);
 
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE customers, orders;", |_| unreachable!()).ok);
+
     // 1. Direct execution with ALLOW permits a bounded WRITE without a prior row read:
     let initial_write = driver.execute_turn(
         Mode::Write,
@@ -50,6 +52,10 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     assert!(mass_write.ok);
     assert_eq!(mass_write.rows_affected, 2);
 
+    let verify_mass = driver.execute_turn(Mode::Read,
+        "SELECT total FROM orders WHERE customer_id = 1 ORDER BY order_id", |_| unreachable!());
+    assert_eq!(verify_mass.rows, vec![vec![serde_json::json!(999)], vec![serde_json::json!(999)]]);
+
     // 4. With `--yolo`, bounded single-row UPDATE executes without invoking the confirmation callback:
     driver
         .set_write_policy(portia_core::SessionWritePolicy::YoloWrites)
@@ -62,14 +68,18 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
     assert!(single_write.ok);
     assert_eq!(single_write.rows_affected, 1);
 
-    // 5. Consecutive WRITE needs no mandatory reread:
+    // A second mutation remains blocked until a complete read verifies the submitted target.
     let stale_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 350 WHERE order_id = 101",
         |_| unreachable!("--yolo must not invoke ask_callback on Mode::Write"),
     );
-    assert!(stale_write.ok);
-    assert_eq!(stale_write.rows_affected, 1);
+    assert!(!stale_write.ok && stale_write.write_commit_receipt.is_none());
+    let verification = driver.execute_turn(Mode::Read,
+        "SELECT total FROM orders WHERE order_id = 101", |_| unreachable!());
+    assert_eq!(verification.rows, vec![vec![serde_json::json!(300)]]);
+    assert!(driver.execute_turn(Mode::Write,
+        "UPDATE orders SET total = 350 WHERE order_id = 101", |_| unreachable!()).write_committed());
 }
 
 #[test]
@@ -133,6 +143,7 @@ fn headless_worker_reset_preserves_unverified_writes() {
          INSERT INTO stock VALUES (1, 5);",
     )
     .unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE stock;", |_| unreachable!()).ok);
     let write = driver.execute_turn(
         Mode::Write,
         "UPDATE stock SET qty = 7 WHERE id = 1",
@@ -183,6 +194,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
     .unwrap();
     ro_driver.set_read_only(true).unwrap();
     assert!(ro_driver.is_read_only());
+    assert!(ro_driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
 
     let read_obs =
         ro_driver.execute_turn(Mode::Read, "SELECT * FROM items;", |_| Ok(portia_core::SessionInterruptReply::ClarifyAnswer(String::new())));
@@ -235,6 +247,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
              INSERT INTO items VALUES (1, 10);",
         )
         .unwrap();
+        assert!(rw_driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
         let mut neg_reader = io::Cursor::new(neg.as_bytes());
         let parsed_raw = read_interactive_ask_reply_from_reader_with_mode(
             &mut neg_reader,
@@ -263,6 +276,7 @@ fn driver_rejects_missing_db_without_creating_file_and_enforces_read_only_and_eo
          INSERT INTO items VALUES (1, 10);",
     )
     .unwrap();
+    assert!(rev_driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
     let mut rev_reader = io::Cursor::new(&b"REVISE: keep val at 25 instead\n"[..]);
     let rev_raw = read_interactive_ask_reply_from_reader_with_mode(
         &mut rev_reader,
