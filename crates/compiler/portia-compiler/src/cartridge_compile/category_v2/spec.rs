@@ -423,6 +423,15 @@ pub fn is_category_v2_compile_input(input_json: &Path) -> Result<bool> {
 }
 
 impl CategoryCompileOptions {
+    /// Physical register budget used by both the probe scheduler and category compiler.
+    pub fn placement_capacity(&self, placement:&crate::ir::CircuitPlacementKind)->anyhow::Result<usize>{
+        use crate::ir::{CircuitPlacementKind,StaticPlacementMode};
+        match placement {
+            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::WidenedMlp { widened_slots } | StaticPlacementMode::ZeroWidenIdentity { widened_slots } } => Ok(*widened_slots),
+            CircuitPlacementKind::StaticHfSafetensors { static_mode: StaticPlacementMode::NativeSlotReplace | StaticPlacementMode::ProjectedDenseAndVocab } => Ok(0),
+            CircuitPlacementKind::FixedTensorExecutor{..}|CircuitPlacementKind::DynamicRuntimeSpan => self.widened_slots.ok_or_else(||anyhow::anyhow!("a measured placement needs the declared physical slot capacity")),
+        }
+    }
     pub(super) fn twin_groups_at(&self, layer: usize) -> &[TwinFamilyFitGroup] {
         self.twin_family_groups_by_layer.get(&portia_core::LayerIndex::new(layer)).unwrap_or(&self.twin_family_groups)
     }
@@ -1054,7 +1063,7 @@ pub(super) fn hydrate_top_level_geometry(
 
     let convention = resolve_rmsnorm_convention(spec, plan, model_family)?;
     let hosts: std::collections::BTreeSet<_> = obligations.iter().map(|ob| ob.layer_idx).collect();
-    let layer_specific = spec.placement_measurements.is_some() && hosts.len() > 1;
+    let layer_specific = hosts.len() > 1;
     let mut norm_scale_by_layer = BTreeMap::new();
     for &layer in &hosts {
         let raw = spec.norm_weight_by_layer.get(&portia_core::LayerIndex::new(layer))

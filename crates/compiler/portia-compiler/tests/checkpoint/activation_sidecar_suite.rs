@@ -106,6 +106,7 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         capture_scope: None,
+        placement_measurements: None,
         sibling_pairs: None,
         oracle_decisions: Vec::new(),
         activations_safetensors: None,

@@ -468,6 +468,7 @@ fn finalize_oracle_capture_harvest(
         room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
             capture_scope: Some(scope),
+            placement_measurements: None,
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },
             activations_safetensors: Some(PathBuf::from(&sidecar_file_name)),
             activations_safetensors_sha256: Some(sidecar_digest),
