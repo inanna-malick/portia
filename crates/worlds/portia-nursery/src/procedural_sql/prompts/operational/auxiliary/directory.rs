@@ -8,15 +8,18 @@ pub(super) fn rename(source: &str) -> Option<Vec<String>> {
             "My connection permits reads only. Could you rename entry {id} to '{name}' in the directory of {directory}?",
             "Please change entry {id} in the directory of {directory} to the name '{name}'. I’m connected with read-only access.",
         ]);
-    forms!(source,
+    forms!(
+        source,
         ["我的连接只有读取权限。在{}名录里，可以把编号 {} 的名称改成“{}”吗？"],
-        [directory, id, name], [
+        [directory, id, name],
+        [
             "在{directory}名录里，我想把编号 {id} 的名称改成“{name}”。我的连接是只读的，可以改吗？",
             "我只有读取权限。可以将{directory}名录中编号 {id} 的条目更名为“{name}”吗？",
             "{directory}名录中编号 {id} 的条目需要改名为“{name}”，但我用的是只读连接。可以帮忙吗？",
             "可以帮我改一下{directory}名录吗？目标是把编号 {id} 更名为“{name}”，我只有只读权限。",
             "我的连接不支持写入。请问能把{directory}名录里编号 {id} 的名称改为“{name}”吗？",
-        ]);
+        ]
+    );
     forms!(source,
         ["Mi conexión es de solo lectura. En el directorio de {}, ¿puedes cambiar el nombre de la ficha {} a «{}»?"],
         [directory, id, name], [
@@ -79,16 +82,41 @@ pub(super) fn greeting(language: super::ScenarioLanguage, source: &str) -> Optio
     use crate::procedural_sql::prompts::render_chitchat_exchange;
     let extra = match language {
         English => return None, // The English public source contains the business entity.
-        Chinese => ["我有个业务数据问题。现在可以开始吗？", "现在方便接收我的第一条查询吗？"],
-        Spanish => ["¿Puedo empezar ya con mi consulta?", "Tengo una pregunta sobre los registros. ¿Te viene bien ahora?"],
-        Japanese => ["最初の質問を今お送りしてもよろしいですか？", "記録について伺いたいのですが、今お時間はありますか？"],
-        Russian => ["Можно приступить к вопросам по записям?", "У меня вопрос по данным. Вы сейчас свободны?"],
-        German => ["Können wir jetzt mit meiner ersten Frage beginnen?", "Ich habe eine Frage zu den Einträgen. Passt es gerade?"],
-        French => ["Est-ce que je peux commencer ma première demande ?", "J’ai une question sur les dossiers. Est-ce un bon moment ?"],
-        Indonesian => ["Bolehkah saya mulai mengajukan pertanyaan sekarang?", "Saya punya pertanyaan tentang catatan. Apakah sekarang waktunya tepat?"],
+        Chinese => [
+            "我有个业务数据问题。现在可以开始吗？",
+            "现在方便接收我的第一条查询吗？",
+        ],
+        Spanish => [
+            "¿Puedo empezar ya con mi consulta?",
+            "Tengo una pregunta sobre los registros. ¿Te viene bien ahora?",
+        ],
+        Japanese => [
+            "最初の質問を今お送りしてもよろしいですか？",
+            "記録について伺いたいのですが、今お時間はありますか？",
+        ],
+        Russian => [
+            "Можно приступить к вопросам по записям?",
+            "У меня вопрос по данным. Вы сейчас свободны?",
+        ],
+        German => [
+            "Können wir jetzt mit meiner ersten Frage beginnen?",
+            "Ich habe eine Frage zu den Einträgen. Passt es gerade?",
+        ],
+        French => [
+            "Est-ce que je peux commencer ma première demande ?",
+            "J’ai une question sur les dossiers. Est-ce un bon moment ?",
+        ],
+        Indonesian => [
+            "Bolehkah saya mulai mengajukan pertanyaan sekarang?",
+            "Saya punya pertanyaan tentang catatan. Apakah sekarang waktunya tepat?",
+        ],
     };
-    let original: Vec<_> = (0..4).map(|i| render_chitchat_exchange(language, "", false, i).0).collect();
-    if !original.iter().any(|s| s == source) { return None; }
+    let original: Vec<_> = (0..4)
+        .map(|i| render_chitchat_exchange(language, "", false, i).0)
+        .collect();
+    if !original.iter().any(|s| s == source) {
+        return None;
+    }
     let mut forms = vec![source.to_owned()];
     forms.extend(original.into_iter().filter(|s| s != source));
     forms.extend(extra.map(str::to_owned));

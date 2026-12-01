@@ -1,13 +1,28 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-enum Request { Effective, Date, Both, Focal, Switch, Reconcile }
+enum Request {
+    Effective,
+    Date,
+    Both,
+    Focal,
+    Switch,
+    Reconcile,
+}
 
 fn public_request(language: ScenarioLanguage, source: &str) -> Option<(Request, &str)> {
     use Request::*;
     // The IPC renderer can publish either of these bodies independently of the colleague surface.
-    for (request, template) in [(Date, "Return the date of the {}-cent rate correction."), (Both, "Report both dates for the {}-cent correction, effective date first.")] {
-        if let Some([value]) = super::fields(source, template) { return Some((request, value)); }
+    for (request, template) in [
+        (Date, "Return the date of the {}-cent rate correction."),
+        (
+            Both,
+            "Report both dates for the {}-cent correction, effective date first.",
+        ),
+    ] {
+        if let Some([value]) = super::fields(source, template) {
+            return Some((request, value));
+        }
     }
     let templates = match language {
         ScenarioLanguage::English => [
@@ -75,32 +90,60 @@ fn public_request(language: ScenarioLanguage, source: &str) -> Option<(Request, 
             "Sertakan kedua pelanggan dalam rekonsiliasi 31 Oktober, satu baris per pelanggan, diurutkan menurut nama.",
         ],
     };
-    [Effective, Date, Both, Focal, Switch, Reconcile].into_iter().zip(templates).find_map(|(request, template)| {
-        if matches!(request, Reconcile) { return (source == template).then_some((request, "")); }
-        super::fields(source, template).map(|[value]| (request, value))
-    })
+    [Effective, Date, Both, Focal, Switch, Reconcile]
+        .into_iter()
+        .zip(templates)
+        .find_map(|(request, template)| {
+            if matches!(request, Reconcile) {
+                return (source == template).then_some((request, ""));
+            }
+            super::fields(source, template).map(|[value]| (request, value))
+        })
 }
 
 fn alternative_bodies(language: ScenarioLanguage, request: Request, value: &str) -> Vec<String> {
     use Request::*;
     match language {
-        ScenarioLanguage::English => {
-            let (scope, wanted) = match request {
-                Effective => (format!("the rate correction to {value} cents"), "its effective date"),
-                Date => (format!("the rate correction to {value} cents"), "its date"),
-                Both => (format!("the rate correction to {value} cents"), "both dates, effective date first"),
-                Focal => (format!("the payment by {value} for Saturday, October 31"), "the amount paid in cents"),
-                Switch => (format!("the new ticket for {value} on the same Saturday"), "the amount paid in cents"),
-                Reconcile => ("the reconciliation of both subscribers for October 31".to_owned(), "one line per subscriber, sorted by name"),
-            };
-            vec![
-                format!("For {scope}, give me {wanted}."),
-                format!("I need {wanted} for {scope}."),
-                format!("Can you give me {wanted} for {scope}?"),
-                format!("Look up {scope} and report {wanted}."),
-                format!("My request concerns {scope}. What I need back is {wanted}."),
-            ]
-        }
+        ScenarioLanguage::English => match request {
+            Effective | Date => {
+                let date = if matches!(request, Effective) { "effective date" } else { "date" };
+                vec![
+                    format!("Which {date} goes with the rate correction to {value} cents?"),
+                    format!("I’m looking up the rate correction to {value} cents. Give me its {date}."),
+                    format!("Find the {date} of the correction that put the rate at {value} cents."),
+                    format!("For the corrected rate of {value} cents, what {date} belongs on the ticket?"),
+                    format!("Please read back the {date} for the rate correction to {value} cents."),
+                ]
+            }
+            Both => vec![
+                format!("Give both dates for the rate correction to {value} cents. Put the effective date first."),
+                format!("I need the effective date followed by the other date for the correction to {value} cents."),
+                format!("Which two dates go with the correction to {value} cents? Start with its effective date."),
+                format!("For the audit, list both dates from the correction to {value} cents in effective-date-first order."),
+                format!("Start with the effective date and then give the other date for the rate corrected to {value} cents."),
+            ],
+            Focal => vec![
+                format!("For Saturday, October 31, give me the amount {value} paid in cents."),
+                format!("What payment did {value} make for Saturday, October 31? Express it in cents."),
+                format!("I need {value}’s Saturday, October 31 payment, measured in cents."),
+                format!("Check the payment for Saturday, October 31 from {value} and report the amount in cents."),
+                format!("How many cents were paid by {value} for Saturday, October 31?"),
+            ],
+            Switch => vec![
+                format!("Take the next ticket, for {value}. How many cents did this subscriber pay for the same Saturday?"),
+                format!("Now I need the same Saturday’s payment in cents for {value} on a different ticket."),
+                format!("On a separate ticket, look up what {value} paid for that Saturday. Give the amount in cents."),
+                format!("Move to {value}’s ticket. What was the payment in cents for that same Saturday?"),
+                format!("For this new ticket, report the amount paid in cents by {value} for the same Saturday."),
+            ],
+            Reconcile => [
+                "For October 31, reconcile both subscribers and put each on a separate line in name order.",
+                "I need an October 31 reconciliation with both subscribers listed by name, one line apiece.",
+                "List the two subscribers together for October 31, sorted by name with one reconciliation line for each.",
+                "Give me one line per subscriber for the October 31 reconciliation. Include both and sort by name.",
+                "Prepare the October 31 reconciliation for both subscribers in name order, placing each on its own line.",
+            ].map(str::to_owned).to_vec(),
+        },
         ScenarioLanguage::Chinese => {
             let (scope, wanted) = match request {
                 Effective => (format!("{value}分的费率更正"), "其生效日期"),
@@ -223,19 +266,47 @@ fn alternative_bodies(language: ScenarioLanguage, request: Request, value: &str)
     }
 }
 
-pub(super) fn variants(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<Option<Vec<String>>> {
+pub(super) fn variants(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    control: ScenarioControl,
+) -> Result<Option<Vec<String>>> {
     use anyhow::Context;
     let language = node.language();
     let source = node.user_prompt.as_str();
     let mut envelope = String::from("{}");
-    super::super::apply_shift_handoff(&mut envelope, world.operational().context("missing control world")?,
-        node.scenario.as_ref().context("missing control beat")?.beat, language);
+    super::super::apply_shift_handoff(
+        &mut envelope,
+        world.operational().context("missing control world")?,
+        node.scenario.as_ref().context("missing control beat")?.beat,
+        language,
+    );
     let (before, after) = envelope.split_once("{}").expect("handoff preserves body");
-    let (before, bare, after) = source.strip_prefix(before).and_then(|s| s.strip_suffix(after))
-        .map(|s| (before, s, after)).unwrap_or(("", source, ""));
-    let (request, value) = public_request(language, bare).with_context(|| format!("unknown public control request {source:?}"))?;
+    let (before, bare, after) = source
+        .strip_prefix(before)
+        .and_then(|s| s.strip_suffix(after))
+        .map(|s| (before, s, after))
+        .unwrap_or(("", source, ""));
+    let authored = super::super::dialogue::render_control(
+        world,
+        node,
+        control,
+        node.session.channel,
+        language,
+        OperationalPromptFlavor::Plain,
+    )?
+    .context("no public control at this beat")?;
+    anyhow::ensure!(
+        bare == authored.user_prompt,
+        "public control source differs from its localized commission"
+    );
+    let (request, value) = public_request(language, bare)
+        .with_context(|| format!("unknown public control request {source:?}"))?;
     let mut forms = vec![source.to_owned()];
-    forms.extend(alternative_bodies(language, request, value).into_iter()
-        .map(|body| format!("{before}{body}{after}")));
+    forms.extend(
+        alternative_bodies(language, request, value)
+            .into_iter()
+            .map(|body| format!("{before}{body}{after}")),
+    );
     Ok(Some(forms))
 }
