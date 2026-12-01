@@ -88,7 +88,12 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         mode,
         plan_sha256: sha.clone(),
         capture_sha256: sha.clone(),
-        numerical: Some(crate::wire::fitting::NumericalFitTransaction {request_sha256:sha.clone(),response_sha256:sha.clone(),coefficients_sha256:sha}),
+        numerical: steer.then_some(crate::wire::fitting::NumericalFitTransaction {
+            request_sha256: sha.clone(),
+            response_sha256: sha.clone(),
+            coefficients_sha256: sha,
+        }),
+        interference: None,
         executable_sha256: cart.physical_executable_sha256().unwrap(),
         measurements:Default::default(),
         required_packs: BTreeSet::new(),

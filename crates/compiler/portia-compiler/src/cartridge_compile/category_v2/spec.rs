@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) const fn default_write_scale() -> f64 {
     0.25
@@ -38,11 +36,25 @@ const fn default_control_seed() -> u64 {
     0x5A17_2C20_2026_0001
 }
 
-/// Summary receipt returned by [`super::compile_category_v2_bundle`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CategoryCompileBundleOutput {
+/// Authored destination and diagnostic document. Only the common publisher performs file I/O.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeControlArtifact {
+    pub path: PathBuf,
+    pub document: serde_json::Value,
+    /// Mutually exclusive deployable label control or infeasibility receipt.
+    pub superseded_path: Option<PathBuf>,
+}
+
+impl NativeControlArtifact {
+    pub(super) fn new(path: impl Into<PathBuf>, document: serde_json::Value) -> Self {
+        Self { path: path.into(), document, superseded_path: None }
+    }
+}
+
+/// In-memory native coefficients, held-out measurements and requested control artifacts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeRealization {
     /// Outcomes under raw and scaffolded calibration prompts, grouped by obligation and domain.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scaffold_guard_outcomes: BTreeMap<
         String,
         BTreeMap<
@@ -55,21 +67,17 @@ pub struct CategoryCompileBundleOutput {
     pub placement_kind: String,
     pub widened_slots: usize,
     pub native_replaced_slots: usize,
-    pub out_json: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sham_c1_out_json: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label_permuted_out_json: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slot_ablation_out_jsons: Vec<PathBuf>,
+    /// Additional positive measurements. These keys never contain executable fields.
+    pub annotations: serde_json::Map<String, serde_json::Value>,
+    pub controls: Vec<NativeControlArtifact>,
     pub bisimulation_holds: bool,
     pub exact_bf16_zero_verified: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_neg_max_gate_bf16: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_neg_exact_zero_fraction: Option<f64>,
-    #[serde(skip)]
     pub manifest: WireCartridgeManifestJson,
+    pub(crate) installed: bool,
+    pub(crate) source_sha256: String,
+    pub realized_groups: std::collections::BTreeSet<usize>,
 }
 
 /// Base native MLP weights supplied for `StaticPlacementMode::NativeSlotReplace`.
@@ -517,55 +525,6 @@ pub(super) fn collect_rot_obs(
         Circuit::Scoped { inner, .. } => collect_rot_obs(inner, span, out)?,
     }
     Ok(())
-}
-
-pub(super) fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<()> {
-    use std::io::Write;
-    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("failed creating parent directory {}", parent.display()))?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("artifact.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".tmp.{file_name}.{}.{nanos}.{seq}",
-        std::process::id()
-    ));
-
-    let payload = serde_json::to_vec_pretty(val)?;
-    let write_res = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed creating temp file {}", tmp_path.display()))?;
-        f.write_all(&payload)
-            .with_context(|| format!("failed writing temp file {}", tmp_path.display()))?;
-        f.sync_all()
-            .with_context(|| format!("failed fsyncing temp file {}", tmp_path.display()))?;
-        drop(f);
-        std::fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "failed atomically renaming {} -> {}",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
 }
 
 pub(super) struct BoundCapture {
@@ -1082,7 +1041,7 @@ pub(super) fn hydrate_top_level_geometry(
     }
     if !spec.sibling_cov_gamma.is_finite() {
         return Err(V2CompilerError::NonFiniteValue {
-            context: "compile_category_v2_bundle(sibling_cov_gamma)",
+            context: "realize_native_category(sibling_cov_gamma)",
         }
         .into());
     }

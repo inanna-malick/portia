@@ -84,7 +84,7 @@ impl ManagedSqlSession {
                 "widened_slots": self.worker.mounted_cartridge().widened_slots(scale.widened_slots),
                 "base_intermediate_size": scale.base_intermediate_size,
                 "router_layer": scale.router_layer,
-                "worker_provenance": self.worker.provenance,
+                "worker_provenance": self.worker.provenance(),
             },
             "cartridge_epochs": epochs,
             "spans": spans_out,
