@@ -7,7 +7,8 @@ use portia_compiler::{
     },
     model_identity::WorkerLaunchOptions,
     wire::{
-        DarkReadoutClaim, OmegaDarkFrame, RailCapturePlan, RailConsumerWitness, WireSlotEntryJson,
+        DarkReadoutClaim, OmegaDarkFrame, RailCapturePlan, RailConsumerWitness, RailGuard,
+        WireSlotEntryJson,
     },
 };
 use portia_core::{LayerIndex, Mode};
@@ -44,9 +45,11 @@ pub(super) fn capture_rail(
     frame: OmegaDarkFrame,
     prefixes: Vec<Vec<u32>>,
     name: &str,
+    guard: RailGuard,
 ) -> Result<RailConsumerWitness> {
     let baseline = InstalledSubstrate::read(source)?;
     let plan = RailCapturePlan {
+        guard,
         baseline_checkpoint: source.to_owned(),
         producer_checkpoint: preview.to_owned(),
         layer: 1,
@@ -99,6 +102,7 @@ pub(super) fn prepare(root: &Path, fixture: &Path) -> Result<RailConsumerWitness
         frame,
         vec![vec![], vec![21], vec![22]],
         "native-rail",
+        RailGuard::WholeModel,
     )?;
     success(
         py().arg(fixture)
@@ -360,6 +364,9 @@ pub(super) fn overlay(
         frame.clone(),
         prefixes,
         "overlay-rail",
+        RailGuard::DisarmInstalledReadout {
+            slot: installed_slot,
+        },
     )?;
     let protocol = BankProtocol::QwenPostThinkDirect;
     let steered = BTreeSet::from([phase]);
