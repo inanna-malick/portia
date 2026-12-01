@@ -1,6 +1,7 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 mod placement;
+mod fit;
 
 use crate::compile::{
     compile_cartridge_for_target, compile_model_source, plan_for_model, TargetReadoutPolicy,
@@ -123,6 +124,8 @@ pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
 
 #[derive(Debug, clap::Args)]
 pub struct CompileArgs {
+    #[command(flatten)]
+    pub fitting: fit::FitArgs,
     /// Capture JSON. Omit only with both --emit-circuit-plan and --model.
     #[arg(long, required_unless_present = "model")]
     pub input_json: Option<PathBuf>,
@@ -228,6 +231,9 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let input_json = input
         .context("--input-json is required unless --emit-circuit-plan and --model are supplied")?;
     if args.emit_placement_request { return placement::emit(input_json,out_json); }
+    if let Some(mode)=args.fitting.compilation_mode {
+        return fit::compile(input_json,out_json,&args.fitting,mode);
+    }
     if portia_compiler::cartridge_compile::is_category_v2_compile_input(input_json)? {
         let out = portia_compiler::cartridge_compile::compile_category_v2_bundle(
             input_json,

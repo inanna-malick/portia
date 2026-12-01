@@ -1,0 +1,476 @@
+//! Derive row selectors, numerical targets and physical addresses from a single resolved circuit.
+use super::*;
+use crate::cartridge_compile::{
+    MountTarget, PipeSlotObligationSpec, SlotRange, TensorPipeCaptureResponse,
+};
+use crate::ir::lowered_plan::{bind_and_verify_activation_sidecar, PlanDomain, SidecarRowMatrices};
+use crate::ir::regalloc::allocate_neural_registers;
+use crate::ir::{LoweredCircuitPlan, Organ};
+use crate::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
+use crate::wire::fitting::{CompilationMode, FitDisposition, FitOmission, WorldFolds};
+use anyhow::{bail, ensure, Context, Result};
+use portia_core::LayerIndex;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub(super) fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub struct FitSource<'a, D> {
+    pub input: &'a Path,
+    pub plan: &'a LoweredCircuitPlan<D>,
+    pub evidence: &'a FitEvidence,
+    pub checkpoint_revision: &'a str,
+    pub base_intermediate_size: usize,
+    pub widened_slots: usize,
+    pub placement: Option<&'a crate::wire::placement::PlacementMeasurements>,
+    pub obligations: &'a [PipeSlotObligationSpec],
+    pub scoped_hosts: BTreeMap<&'a str, usize>,
+}
+
+fn selectors(s: &mut FitSelectors, fold: EvidenceFold, role: EvidenceRole) -> &mut Vec<usize> {
+    match (fold, role) {
+        (EvidenceFold::Fit, EvidenceRole::Positive) => &mut s.fit_positive,
+        (EvidenceFold::Fit, EvidenceRole::Negative) => &mut s.fit_negative,
+        (EvidenceFold::Fit, EvidenceRole::Background) => &mut s.fit_background,
+        (EvidenceFold::Guard, EvidenceRole::Positive) => &mut s.guard_positive,
+        (EvidenceFold::Guard, EvidenceRole::Negative) => &mut s.guard_negative,
+        (EvidenceFold::Guard, EvidenceRole::Background) => &mut s.guard_background,
+    }
+}
+
+fn rows_key(role: EvidenceRole) -> &'static str {
+    match role {
+        EvidenceRole::Positive => "positive",
+        EvidenceRole::Negative => "negative",
+        EvidenceRole::Background => "background",
+    }
+}
+
+fn insufficient(s: &FitSelectors, mode: CompilationMode) -> Option<FitOmission> {
+    if s.fit_positive.is_empty() {
+        Some(FitOmission::NoFitPositive)
+    } else if s.fit_negative.is_empty() {
+        Some(FitOmission::NoFitNegative)
+    } else if mode == CompilationMode::ReleaseSealed && s.guard_positive.is_empty() {
+        Some(FitOmission::NoGuardPositive)
+    } else if mode == CompilationMode::ReleaseSealed && s.guard_negative.is_empty() {
+        Some(FitOmission::NoGuardNegative)
+    } else {
+        None
+    }
+}
+
+impl FitEvidence {
+    fn packed(&self) -> Result<BTreeMap<String, WorldFolds>> {
+        let mut packs: BTreeMap<String, WorldFolds> = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for row in self.stages.values().flatten() {
+            ensure!(
+                !row.world_id.trim().is_empty() && !row.pack.trim().is_empty(),
+                "missing physical fold identity"
+            );
+            let key = (row.fold, row.pack.as_str());
+            ensure!(
+                ids.insert(&row.world_id, key).is_none_or(|old| old == key),
+                "world {:?} crosses physical packs or folds",
+                row.world_id
+            );
+            let pair = packs.entry(row.pack.clone()).or_default();
+            match row.fold {
+                EvidenceFold::Fit => &mut pair.fit,
+                EvidenceFold::Guard => &mut pair.guard,
+            }
+            .insert(row.world_id.clone());
+        }
+        Ok(packs)
+    }
+}
+
+fn supplemental_file(
+    request_dir: &Path,
+    matrices: &SidecarRowMatrices,
+) -> Result<Option<TensorFile>> {
+    if matrices.is_empty() {
+        return Ok(None);
+    }
+    let temp = tempfile::NamedTempFile::new_in(request_dir)?;
+    write_f64_row_matrices_sidecar(
+        temp.path(),
+        &matrices
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_slice()))
+            .collect(),
+    )?;
+    let hash = digest(&std::fs::read(temp.path())?);
+    let path = request_dir.join(format!("fit-inputs-{hash}.safetensors"));
+    match temp.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
+            digest(&std::fs::read(&path)?) == hash,
+            "existing supplemental bytes changed"
+        ),
+        Err(e) => return Err(e.error.into()),
+    }
+    Ok(Some(TensorFile {
+        path: path.canonicalize()?,
+        sha256: hash,
+    }))
+}
+
+pub fn prepare_fit<D: PlanDomain + Serialize>(
+    source: &FitSource<'_, D>,
+    mode: CompilationMode,
+    request_dir: &Path,
+) -> Result<PreparedFit> {
+    let plan = source.plan;
+    plan.validate_v2()?;
+    let topo = plan
+        .topology
+        .as_ref()
+        .context("fitting requires measured checkpoint topology")?;
+    ensure!(
+        !source.checkpoint_revision.trim().is_empty(),
+        "missing physical checkpoint revision"
+    );
+    let program = plan
+        .fitting
+        .as_ref()
+        .context("lowered circuit has no fitting program or predeclared pack inventory")?;
+    if let Some(routes) = &plan.bank_routing {
+        routes.validate()?;
+    }
+    let [binding] = plan.sidecar_bindings.as_slice() else {
+        bail!("fitting requires one raw and logically bound activation archive")
+    };
+    let path = source
+        .input
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(&binding.sidecar_rel_path)
+        .canonicalize()?;
+    let (_, geometry) = bind_and_verify_activation_sidecar(
+        &path,
+        Some(&binding.raw_safetensors_sha256),
+        Some(&binding.logical_capture_sha256),
+    )?;
+    let circuit = plan
+        .circuit
+        .as_ref()
+        .or_else(|| plan.domain_spec.embedded_circuit())
+        .context("tensor fitting requires the declared circuit")?;
+    let (physical, profile) =
+        circuit.physical_for_compile(source.placement, source.widened_slots, None)?;
+    if !plan.capture_stages.is_empty() {
+        ensure!(
+            physical.capture_plan()?.stages == plan.capture_stages,
+            "capture schedule differs from resolved circuit"
+        );
+    }
+    let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    if let Some(receipt) = &profile {
+        crate::ir::placement::verify_selected_allocation(receipt, &allocation)?;
+    }
+    let mut outcomes = BTreeMap::new();
+    let mut stages = Vec::new();
+    let mut allocated = BTreeMap::new();
+    let mut supplemental = SidecarRowMatrices::new();
+    let mut verification = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
+    let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
+    let mut obligations = BTreeMap::new();
+    let mut consumed = BTreeSet::new();
+    let mut used_kernel = BTreeSet::new();
+    let packs = source.evidence.packed()?;
+    for wire in &allocation.allocated_wires {
+        let key = wire
+            .wire
+            .leaf_name
+            .as_deref()
+            .unwrap_or(&wire.label)
+            .to_string();
+        ensure!(
+            !outcomes.contains_key(&key),
+            "ambiguous numerical leaf name {key}"
+        );
+        let rows = source
+            .evidence
+            .stages
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        consumed.insert(key.clone());
+        let authored: Vec<_> = program.kernels.iter().filter(|k| k.key == key).collect();
+        ensure!(authored.len() <= 1, "duplicate authored fit kernel {key}");
+        let authored = authored.first().copied();
+        if let Some(k) = authored {
+            ensure!(
+                k.layer.get() == wire.host_mlp_layer,
+                "{key} kernel moved off allocated host"
+            );
+            used_kernel.insert(&k.key);
+        }
+        let layer = LayerIndex::new(wire.host_mlp_layer);
+        let mut selected = FitSelectors::default();
+        let mut worlds = WorldFolds::default();
+        let mut known = BTreeSet::new();
+        let mut pres = Vec::new();
+        let mut residuals = Vec::new();
+        let scoped = geometry.contains_key(&format!("{key}.positive_activations"));
+        if scoped {
+            ensure!(
+                source.scoped_hosts.get(key.as_str()) == Some(&wire.host_mlp_layer),
+                "{key}: scoped evidence does not belong to the resolved physical layer"
+            );
+        }
+        let mut seen_rows = BTreeMap::new();
+        for r in rows {
+            ensure!(
+                known.insert((r.role, r.row)),
+                "{key}: duplicate evidence row within role"
+            );
+            let bank = if scoped { Some(r.role) } else { None };
+            ensure!(
+                seen_rows
+                    .insert((bank, r.row), (&r.world_id, r.fold, r.role))
+                    .is_none(),
+                "{key}: overlapping or conflicting supervision"
+            );
+            match r.fold {
+                EvidenceFold::Fit => &mut worlds.fit,
+                EvidenceFold::Guard => &mut worlds.guard,
+            }
+            .insert(r.world_id.clone());
+            let index = if matches!(wire.wire.organ(), Organ::ResidualRotation { .. }) {
+                let (a, b) = if scoped {
+                    let role = rows_key(r.role);
+                    (
+                        format!("{key}.{role}_activations"),
+                        format!("{key}.{role}_residuals"),
+                    )
+                } else {
+                    (format!("activations.{layer}"), format!("residuals.{layer}"))
+                };
+                let pre = geometry
+                    .get(&a)
+                    .and_then(|v| v.get(r.row))
+                    .with_context(|| format!("{key}: missing {a} row {}", r.row))?;
+                let res = geometry
+                    .get(&b)
+                    .and_then(|v| v.get(r.row))
+                    .with_context(|| format!("{key}: missing measured {b} row {}", r.row))?;
+                ensure!(
+                    pre.len() == res.len() && !pre.is_empty(),
+                    "{key}: residual and pre-MLP widths differ"
+                );
+                pres.push(pre.clone());
+                residuals.push(res.clone());
+                pres.len() - 1
+            } else {
+                r.row
+            };
+            selectors(&mut selected, r.fold, r.role).push(index);
+        }
+        let group = &allocation.coalesced_groups[wire.coalesce_group_id];
+        let missing_predecessor = group.predecessor_groups.iter().any(|p| {
+            allocation.coalesced_groups[*p]
+                .member_wire_indices
+                .iter()
+                .any(|&idx| {
+                    let leaf = &allocation.allocated_wires[idx];
+                    !matches!(
+                        outcomes.get(leaf.wire.leaf_name.as_deref().unwrap_or(&leaf.label)),
+                        Some(FitDisposition::Fitted { .. })
+                    )
+                })
+        });
+        let unsupported = if !group.predecessor_groups.is_empty()
+            && (source.evidence.stage_replay.is_none() || missing_predecessor)
+        {
+            Some(FitOmission::UpstreamUnavailable)
+        } else if group.member_wire_indices.len() > 1 || !wire.inhibited_by.is_empty() {
+            Some(FitOmission::MissingMeasurements)
+        } else if authored.is_some_and(|a| {
+            a.depends_on
+                .iter()
+                .any(|d| !matches!(outcomes.get(d), Some(FitDisposition::Fitted { .. })))
+        }) {
+            Some(FitOmission::UpstreamUnavailable)
+        } else {
+            insufficient(&selected, mode)
+        };
+        let omit = |why: FitOmission| -> Result<FitDisposition> {
+            ensure!(
+                mode == CompilationMode::WindTunnelRapid,
+                "release stage {key} lacks evidence: {why:?}"
+            );
+            Ok(FitDisposition::Omitted { reason: why })
+        };
+        if let Some(why) = unsupported {
+            outcomes.insert(key.clone(), omit(why)?);
+            continue;
+        }
+        let slots = wire.rel_slot_hi - wire.rel_slot_lo;
+        let (kernel, inputs) = if let Organ::ResidualRotation {
+            target_dir, angle, ..
+        } = wire.wire.organ()
+        {
+            let radians = angle.radians();
+            let target = target_dir
+                .iter()
+                .map(|v| v * radians.signum())
+                .collect::<Vec<_>>();
+            let kernel = FitKernel::FisherDiode {
+                slots,
+                angle_rad: radians.abs(),
+            };
+            ensure!(
+                target.len() == pres[0].len() && target.iter().any(|&x| x != 0.),
+                "{key}: declared target has no measured hidden-width direction"
+            );
+            ensure!(
+                authored.is_none_or(|a| a.kernel == kernel && a.inputs.is_empty()),
+                "{key}: runtime Fisher settings differ from authored rotation"
+            );
+            let prefix = format!("fit.{key}");
+            let inputs: BTreeMap<String, String> = ["activations", "residuals", "target"]
+                .into_iter()
+                .map(|r| (r.into(), format!("{prefix}.{r}")))
+                .collect();
+            let pre = verification.entry(layer).or_default();
+            let res = verification_residuals.entry(layer).or_default();
+            let base = pre.len();
+            pre.extend(pres.iter().cloned());
+            res.extend(residuals.iter().cloned());
+            let indices = |fit: &[usize], guard: &[usize]| {
+                fit.iter().chain(guard).map(|i| base + i).collect()
+            };
+            let mount = MountTarget::resolved(wire.span.mount);
+            let mut ob = PipeSlotObligationSpec {
+                obligation_id: key.clone(),
+                organ: None,
+                readout_contrast: None,
+                layer,
+                mount: mount.clone(),
+                slots: SlotRange::try_new(wire.rel_slot_lo, wire.rel_slot_hi)?,
+                positive_prompt_indices: indices(&selected.fit_positive, &selected.guard_positive),
+                negative_prompt_indices: indices(&selected.fit_negative, &selected.guard_negative),
+                background_prompt_indices: indices(
+                    &selected.fit_background,
+                    &selected.guard_background,
+                ),
+                v_target: target.clone(),
+                theta_rad: radians.abs(),
+                gate_target: 1.,
+                gate_neg_target: -6.,
+                expected_mode: None,
+            };
+            if let Some(original) = source.obligations.iter().find(|ob| ob.obligation_id == key) {
+                ensure!(
+                    original.layer == layer && original.mount == mount && original.organ.is_none(),
+                    "{key}: native obligations disagree with resolved organ"
+                );
+                ob.expected_mode = original.expected_mode;
+                ob.gate_target = original.gate_target;
+                ob.gate_neg_target = original.gate_neg_target;
+            }
+            obligations.insert(key.clone(), ob);
+            supplemental.insert(inputs["activations"].clone(), pres);
+            supplemental.insert(inputs["residuals"].clone(), residuals);
+            supplemental.insert(inputs["target"].clone(), vec![target]);
+            (kernel, inputs)
+        } else if let Some(a) = authored {
+            ensure!(
+                a.kernel
+                    .inputs()
+                    .iter()
+                    .all(|role| a.inputs.contains_key(*role)),
+                "{key}: missing numerical operand"
+            );
+            (a.kernel.clone(), a.inputs.clone())
+        } else {
+            outcomes.insert(key.clone(), omit(FitOmission::MissingMeasurements)?);
+            continue;
+        };
+        let outputs = kernel
+            .outputs()
+            .iter()
+            .map(|r| (r.to_string(), format!("stage.{key}.{r}")))
+            .collect();
+        allocated.insert(
+            key.clone(),
+            (
+                MountTarget::resolved(wire.span.mount),
+                wire.rel_slot_lo,
+                wire.rel_slot_hi,
+            ),
+        );
+        outcomes.insert(key.clone(), FitDisposition::Fitted { worlds });
+        stages.push(FitStage {
+            key,
+            layer,
+            kernel,
+            inputs,
+            selectors: selected,
+            outputs,
+        });
+    }
+    ensure!(
+        source.evidence.stages.keys().all(|k| consumed.contains(k)),
+        "capture includes supervision for an absent circuit leaf"
+    );
+    ensure!(
+        program.kernels.iter().all(|k| used_kernel.contains(&k.key)),
+        "plan includes numerical kernels outside its circuit"
+    );
+    ensure!(!stages.is_empty(), "no inhabited numerical stages");
+    crate::wire::fitting::CompilationReceipt::validate_coverage(
+        mode,
+        &program.required_packs,
+        &packs,
+        &outcomes,
+    )?;
+    let request = FitRequest {
+        schema_version: "portia-circuit-fit-request-v1".into(),
+        compilation_mode: mode,
+        plan_sha256: digest(&serde_json::to_vec(plan)?),
+        source_sha256: digest(&std::fs::read(source.input)?),
+        checkpoint: FitCheckpoint {
+            compatibility: topo.compatibility.clone(),
+            revision: source.checkpoint_revision.to_owned(),
+        },
+        capture: CaptureFile {
+            path,
+            sha256: binding.raw_safetensors_sha256.clone(),
+            logical_sha256: binding.logical_capture_sha256.clone(),
+        },
+        supplemental: supplemental_file(request_dir, &supplemental)?,
+        stages,
+    };
+    Ok(PreparedFit {
+        request,
+        required_packs: program.required_packs.clone(),
+        packs,
+        outcomes,
+        obligations,
+        circuit: physical.into_owned(),
+        allocation,
+        stage_replay: source.evidence.stage_replay.clone(),
+        source_directory: source
+            .input
+            .canonicalize()?
+            .parent()
+            .context("missing capture parent")?
+            .to_owned(),
+        installed_substrate_sha256: source.evidence.installed_substrate_sha256.clone(),
+        base_intermediate_size: source.base_intermediate_size,
+        widened_slots: source.widened_slots,
+        placement_profile: profile,
+        allocated,
+        routing: plan.bank_routing.clone(),
+        capture: TensorPipeCaptureResponse::new(verification)
+            .with_residuals(verification_residuals),
+    })
+}
