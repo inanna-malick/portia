@@ -1,4 +1,6 @@
 //! Deployment-independent record of the exact fitting request, captured worlds and executable.
+mod native_origin;
+pub use native_origin::NativeOrigin;
 use crate::error::V2CompilerError;
 use portia_core::provenance::is_valid_sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -48,6 +50,9 @@ pub struct NumericalFitTransaction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompilationReceipt {
+    /// Completed fit that was physically installed before measuring the overlay.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub native_origin:Option<Box<NativeOrigin>>,
     pub mode: CompilationMode,
     pub plan_sha256: String,
     pub capture_sha256: String,
@@ -119,6 +124,9 @@ impl CompilationReceipt {
                     "numerical artifacts must match the actual compilation disposition",
                 ))
             }
+        }
+        if let Some(prior)=&self.native_origin {
+            prior.validate_for_overlay(&prior.installed_substrate_sha256,&prior.host,self)?;
         }
         if self.measurements.iter().any(|(k,m)|!matches!(self.stages.get(k),Some(FitDisposition::Fitted{..}))||m.is_empty()||m.values().any(|v|!v.is_finite())){
             return Err(invalid("physical measurement belongs to an absent stage or is nonfinite"));
