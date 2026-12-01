@@ -101,11 +101,18 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
             .contains("duplicate JSON object key")
     );
     let mut altered = bank.clone();
-    altered["trees"][1]["nodes"][0]["user_prompt"] =
-        "Different instruction on an unselected tree.".into();
+    let alternate_prompt = "Different instruction on an unselected tree.";
+    altered["trees"][1]["nodes"][0]["user_prompt"] = alternate_prompt.into();
     assert!(
         serde_json::from_value::<portia_lab::NurseryScenarioBankJson>(altered.clone()).is_err()
     );
+    write(dir, "input.json", &altered);
+    rejected(
+        dir,
+        &regrade,
+        "authored canonical spec and issued canonical prompt differ",
+    );
+    altered["trees"][1]["nodes"][0]["canonical_spec"] = alternate_prompt.into();
     write(dir, "input.json", &altered);
     rejected(dir, &regrade, "SHA-256");
     let mut extra = bank.clone();
