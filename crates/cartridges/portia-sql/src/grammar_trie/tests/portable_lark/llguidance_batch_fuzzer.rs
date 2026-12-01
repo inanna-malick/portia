@@ -215,10 +215,18 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
     else {
         panic!("expected wide Read LarkGrammar");
     };
+    let folded_sql = "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_2;";
+    let absent_sql = "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_3;";
+    validate_completed_sql_against_schemas_for_dialect(SqlDialectKind::Sqlite, folded_sql, &wide_schemas)
+        .unwrap();
+    assert!(validate_completed_sql_against_schemas_for_dialect(
+        SqlDialectKind::Sqlite, absent_sql, &wide_schemas,
+    ).is_err());
     verify_lark_suite(
         "wide_50x15_read",
         wide_read_lark,
         vec![
+            format!("{folded_sql}\n</sql>"),
             "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
             "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
             "SELECT \"Accounts_Ledger_2\".record_id, \"group\".field_t01_c05 FROM \"Accounts_Ledger_2\" JOIN \"group\" ON \"Accounts_Ledger_2\".record_id = \"group\".record_id;\n</sql>".into(),
@@ -229,7 +237,7 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             "SELECT `order` FROM domain_table_49;\n</sql>".into(),
             "SELECT a.missing_col FROM domain_table_49 a;\n</sql>".into(),
             "SELECT field_t99_c99 FROM domain_table_49;\n</sql>".into(),
-            "SELECT Accounts_Ledger_2.record_id FROM accounts_ledger_2;\n</sql>".into(),
+            format!("{absent_sql}\n</sql>"),
         ],
     );
     verified_suites += 1;

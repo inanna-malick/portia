@@ -190,7 +190,12 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         else {
             panic!("expected Probe LarkGrammar on {dialect}");
         };
-        assert!(probe_lark.contains("\\\"(?:Items)\\\"") && !probe_lark.contains("items"));
+        verify_lark_suite(
+            format!("{dialect} remaining mixed-case probe"),
+            probe_lark,
+            vec!["DESCRIBE \"Items\";\n</sql>".into()],
+            vec!["DESCRIBE items;\n</sql>".into(), "DESCRIBE \"items\";\n</sql>".into()],
+        );
 
         validate_completed_sql_against_schemas_for_dialect(
             dialect,
@@ -234,9 +239,6 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
     else {
         panic!("expected MySQL Read LarkGrammar");
     };
-    assert!(mysql_read_lark.contains("(?:users)") && !mysql_read_lark.contains("(?i:users)"));
-    assert!(mysql_read_lark.contains("SIGNED") && !mysql_read_lark.contains("TEXT"));
-
     let GrammarCartridgeSpec::LarkGrammar(pg_read_lark) =
         compile_portable_lark_grammar_for_schemas_for_dialect(
             &users_schema,

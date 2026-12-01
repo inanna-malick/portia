@@ -495,13 +495,19 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
             .is_accepted(),
         "post-commit Verification SELECT * must be unblocked after db_version advances"
     );
-    assert!(driver
-        .execute_turn(Mode::Read, "SELECT * FROM items;", |_| unreachable!())
-        .ok);
+    let verification = driver.execute_turn(Mode::Read, "SELECT * FROM items;", |_| unreachable!());
+    assert!(verification.ok && verification.rows.len() == 2);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
-    assert_eq!(
-        driver.payload_grammar_spec(Mode::Result).unwrap(),
-        portia_core::GrammarCartridgeSpec::sql_result_commit_with_row_bounds(0, None)
+    let GrammarCartridgeSpec::LarkGrammar(result_lark) =
+        driver.payload_grammar_spec(Mode::Result).unwrap()
+    else {
+        panic!("expected Result LarkGrammar");
+    };
+    verify_lark_suite(
+        "nonempty post-commit verification cursor",
+        result_lark,
+        vec!["RETURN rows\nSummary: Verified the items.\n</result>".into()],
+        vec!["RETURN empty\nSummary: Verified the items.\n</result>".into()],
     );
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
 
