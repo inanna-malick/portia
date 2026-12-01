@@ -231,7 +231,19 @@ pub(crate) fn hydrate_sql_sidecar_if_present(
     spec: &mut CompileCartridgeInputSpec,
     input_json: &Path,
 ) -> Result<()> {
-    hydrate_and_verify_sql_sidecar(spec, input_json, None).map(|_| ())
+    #[derive(serde::Deserialize)]
+    struct PlanBindings {
+        #[serde(default)]
+        sidecar_bindings: Vec<SidecarBindingReceipt>,
+    }
+    let bindings = spec.lowered_circuit_plan.as_ref().map(|raw| serde_json::from_str::<PlanBindings>(raw.get()))
+        .transpose()?.map(|plan| plan.sidecar_bindings).unwrap_or_default();
+    let expected = match bindings.as_slice() {
+        [] => None,
+        [receipt] if spec.activations_safetensors.as_deref() == Some(Path::new(&receipt.sidecar_rel_path)) => Some(receipt),
+        _ => bail!("capture sidecar path does not identify the SQL plan's activation receipt"),
+    };
+    hydrate_and_verify_sql_sidecar(spec, input_json, expected).map(|_| ())
 }
 
 fn ensure_row_dims(label: &str, rows: &[Vec<f64>], d: usize) -> Result<()> {

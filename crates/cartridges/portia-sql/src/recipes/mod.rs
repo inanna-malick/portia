@@ -26,7 +26,7 @@ mod export;
 mod starter_tokens;
 use portia_sql_types::EpistemicRuleTag;
 pub use starter_tokens::{load_sql_tokenizer, verify_sql_plan_tokenizer, SqlRecipeTokens};
-pub use adapter::SqlPlanDomain;
+pub use adapter::{LoweredSqlCircuitPlan, SqlPlanDomain};
 pub use export::{
     check_plan_destination, emit_sql_circuit_plan_from_capture_json, publish_sql_circuit_plan, read_sql_capture,
     sql_circuit_plan_from_capture_json, validate_sql_plan, SqlPlanSource, SqlRecipeSnapshot,
@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 pub use portia_compiler::wire::placement::MarginAssistPlan;
 pub const SQL_ORIENT_MICROTURN_RAD: f64 = 4.0_f64.to_radians();
 
-pub const SQL_CIRCUIT_PLAN_SCHEMA_VERSION: &str = "portia-sql-circuit-plan-v1";
+
 
 /// Parameters of a single harvested capture obligation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -214,12 +214,10 @@ pub struct ModeWideRouterPlan {
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub margin_assists: BTreeMap<EpistemicRuleTag, MarginAssistPlan>,
     /// Required minimum of each rule's held-out, worst positive subcone-union gate.
-    #[serde(default = "default_min_guard_margin")]
     pub min_guard_margin: f64,
     pub protected_contrast_pairs: Vec<[EpistemicRuleTag; 2]>,
     pub mode_readout_mixes: BTreeMap<Mode, ModeReadoutMixSpec>,
     pub mode_prior_betas: BTreeMap<Mode, f64>,
-    #[serde(default = "readouts::default_exit_speaker_boost_rules")]
     pub exit_speaker_boost_rules: Vec<EpistemicRuleTag>,
     pub sharp_boundary_rules: Vec<EpistemicRuleTag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -466,9 +464,8 @@ impl SqlRelayLayers {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "LoweredSqlCircuitPlanWire")]
-pub struct LoweredSqlCircuitPlan {
-    pub schema_version: String,
+#[serde(try_from = "SqlRecipeWire")]
+pub struct SqlRecipe {
     pub turn_framing: TurnFramingRecipe,
     pub scale_tier: ModelScaleTier,
     pub harvest_targets: HarvestTargets,
@@ -497,8 +494,7 @@ pub struct LoweredSqlCircuitPlan {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LoweredSqlCircuitPlanWire {
-    schema_version: String,
+struct SqlRecipeWire {
     turn_framing: TurnFramingRecipe,
     scale_tier: ModelScaleTier,
     harvest_targets: HarvestTargets,
@@ -523,25 +519,23 @@ struct LoweredSqlCircuitPlanWire {
     payload_diodes: PayloadSpanDiodePlan,
 }
 
-impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
+impl TryFrom<SqlRecipeWire> for SqlRecipe {
     type Error = V2CompilerError;
 
-    fn try_from(mut wire: LoweredSqlCircuitPlanWire) -> Result<Self, Self::Error> {
+    fn try_from(wire: SqlRecipeWire) -> Result<Self, Self::Error> {
         if !wire.orient_router.min_guard_margin.is_finite() || wire.orient_router.min_guard_margin <= 0.0 {
             return Err(V2CompilerError::InvalidConfig {
                 context: "ModeWideRouterPlan::min_guard_margin",
                 reason: "held-out positive margin must be finite and positive".into(),
             });
         }
-        if let Some(ref mut unblend) = wire.gqa_habit_unblend {
-            unblend
-                .rules_by_disposition
-                .entry(EyelidDisposition::CloseHabitHeads)
-                .or_default();
-            unblend
-                .rules_by_disposition
-                .entry(EyelidDisposition::KeepOpen)
-                .or_default();
+        if wire.gqa_habit_unblend.as_ref().is_some_and(|plan| {
+            [EyelidDisposition::CloseHabitHeads, EyelidDisposition::KeepOpen]
+                .iter().any(|bucket| !plan.rules_by_disposition.contains_key(bucket))
+        }) {
+            return Err(V2CompilerError::InvalidConfig {
+                context: "GqaHabitGateUnblendPlan", reason: "both rule dispositions must be declared".into(),
+            });
         }
         let relay_layers = wire.relay_layers.unwrap_or(SqlRelayLayers { next_gqa: None, next_deltanet: None });
         if wire.payload_diodes.write_openers.len() != 3 {
@@ -575,7 +569,6 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             });
         }
         Ok(Self {
-            schema_version: wire.schema_version,
             turn_framing: wire.turn_framing,
             scale_tier: wire.scale_tier,
             harvest_targets: wire.harvest_targets,

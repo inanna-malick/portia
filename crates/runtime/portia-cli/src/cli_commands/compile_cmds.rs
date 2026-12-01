@@ -196,7 +196,7 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
                 "out_json": out_json,
-                "schema_version": plan.schema_version,
+                "schema_version": portia_compiler::ir::CIRCUIT_PLAN_V2_SCHEMA_VERSION,
                 "scale_tier": plan.scale_tier,
                 "d_model": plan.d_model,
                 "width_scale": plan.width_scale,

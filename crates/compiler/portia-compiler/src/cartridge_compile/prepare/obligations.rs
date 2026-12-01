@@ -63,22 +63,8 @@ impl CompileCartridgeInputSpec {
         input_json: &Path,
         validate_plan: impl FnOnce(&serde_json::value::RawValue, &Self) -> Result<()>,
     ) -> Result<Self> {
-        #[derive(serde::Deserialize)]
-        struct PlanHeader<'a> {
-            schema_version: Option<&'a str>,
-            causal_stage_count: Option<usize>,
-        }
-
         let spec = Self::read_json(input_json)?;
         if let Some(raw) = &spec.lowered_circuit_plan {
-            let header: PlanHeader = serde_json::from_str(raw.get())
-                .with_context(|| format!("invalid lowered_circuit_plan header in {input_json:?}"))?;
-            // A v2 envelope carries stages in its domain plan. Its owner validates that plan below.
-            if header.schema_version != Some(crate::ir::CIRCUIT_PLAN_V2_SCHEMA_VERSION)
-                && header.causal_stage_count.unwrap_or(0) == 0
-            {
-                bail!("lowered_circuit_plan.causal_stage_count must be positive in {input_json:?}");
-            }
             validate_plan(raw, &spec).with_context(|| format!("invalid lowered_circuit_plan in {input_json:?}"))?;
         }
         Ok(spec)

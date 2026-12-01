@@ -5,13 +5,12 @@
 
 use crate::error::V2CompilerError;
 use crate::ir::{CaptureStageSpec, Circuit, HostSpan, Organ, WireLeaf};
-use crate::numerics::{canonicalize_zero_f64, read_activation_sidecar_with_sha256};
+use crate::numerics::activation_sidecar::read_bound_activation_sidecar;
 use portia_core::{
     CheckpointCompatibilityKey, LayerAttentionKind, MountPolicy, QueryLayout,
     RmsNormWeightConvention,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -478,34 +477,8 @@ pub type SidecarRowMatrices = BTreeMap<String, Vec<Vec<f64>>>;
 pub fn compute_logical_sidecar_sha256(
     matrices: &SidecarRowMatrices,
 ) -> Result<String, V2CompilerError> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"portia_activation_sidecar_logical_v1\0");
-    hasher.update((matrices.len() as u64).to_le_bytes());
-    for (name, rows) in matrices {
-        hasher.update((name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update((rows.len() as u64).to_le_bytes());
-        let expected_cols = rows.first().map_or(0, Vec::len);
-        for row in rows {
-            if row.len() != expected_cols {
-                return Err(V2CompilerError::DimensionMismatch {
-                    context: "compute_logical_sidecar_sha256",
-                    expected: expected_cols,
-                    actual: row.len(),
-                });
-            }
-            hasher.update((row.len() as u64).to_le_bytes());
-            for &v in row {
-                if !v.is_finite() {
-                    return Err(V2CompilerError::NonFiniteValue {
-                        context: "compute_logical_sidecar_sha256",
-                    });
-                }
-                hasher.update(canonicalize_zero_f64(v).to_le_bytes());
-            }
-        }
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    use crate::numerics::activation_sidecar::{logical_sidecar_sha256, SidecarRows};
+    logical_sidecar_sha256(&matrices.iter().map(|(name, rows)| (name.clone(), SidecarRows::Geometry(rows))).collect())
 }
 
 /// Open `sidecar_path` once (`single-FD`), compute raw `.safetensors` SHA-256 and logical f64
@@ -515,8 +488,9 @@ pub fn bind_and_verify_activation_sidecar(
     expected_raw_sha256: Option<&str>,
     expected_logical_sha256: Option<&str>,
 ) -> Result<(SidecarBindingReceipt, SidecarRowMatrices), V2CompilerError> {
-    let (raw_safetensors_sha256, matrices) = read_activation_sidecar_with_sha256(sidecar_path)?;
-    let logical_capture_sha256 = compute_logical_sidecar_sha256(&matrices)?;
+    let (digests, matrices) = read_bound_activation_sidecar(sidecar_path)?;
+    let raw_safetensors_sha256 = digests.bytes_sha256;
+    let logical_capture_sha256 = digests.logical_sha256;
     let path_str = sidecar_path.display().to_string();
 
     if let Some(exp_raw) = expected_raw_sha256 {

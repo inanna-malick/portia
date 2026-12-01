@@ -101,6 +101,29 @@ pub type ActivationSidecarMatrices = BTreeMap<String, Vec<Vec<f64>>>;
 pub fn read_activation_sidecar_with_sha256(
     path: &Path,
 ) -> Result<(String, ActivationSidecarMatrices), V2CompilerError> {
+    let (digests, rows) = read_bound_activation_sidecar(path)?;
+    Ok((digests.bytes_sha256, rows))
+}
+
+/// Verify a checkpoint capture without retaining its decoded matrices.
+pub fn activation_sidecar_digests(path: &Path) -> Result<ActivationSidecarDigests, V2CompilerError> {
+    decode_activation_sidecar(path, false).map(|(digests, _)| digests)
+}
+
+pub struct ActivationSidecarDigests {
+    pub bytes_sha256: String,
+    pub logical_sha256: String,
+}
+
+pub fn read_bound_activation_sidecar(path: &Path)
+    -> Result<(ActivationSidecarDigests, ActivationSidecarMatrices), V2CompilerError>
+{
+    decode_activation_sidecar(path, true)
+}
+
+fn decode_activation_sidecar(path: &Path, retain_rows: bool)
+    -> Result<(ActivationSidecarDigests, ActivationSidecarMatrices), V2CompilerError>
+{
     let file = File::open(path)
         .map_err(|e| wire_err(format!("failed to open activation sidecar {}: {e}", path.display())))?;
     let len = file
@@ -119,7 +142,10 @@ pub fn read_activation_sidecar_with_sha256(
         .map_err(|e| wire_err(format!("corrupt `.safetensors` in {}: {e}", path.display())))?;
 
     let mut out = BTreeMap::new();
-    for (name, view) in archive.tensors() {
+    let mut tensors = archive.tensors();
+    tensors.sort_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+    let mut logical = LogicalDigest::new(tensors.len());
+    for (name, view) in tensors {
         let &[nrows, ncols] = view.shape() else {
             return Err(wire_err(format!(
                 "activation sidecar tensor `{name}` in {} must be 2D [rows, cols], got {:?}",
@@ -152,13 +178,16 @@ pub fn read_activation_sidecar_with_sha256(
         if raw.len() != nrows.saturating_mul(row_stride) {
             return Err(wire_err(format!("byte length mismatch on `{name}` in {}", path.display())));
         }
-        let mut rows = Vec::with_capacity(nrows);
+        logical.matrix(&name, nrows);
+        let mut rows = Vec::new();
         for (r_idx, row_bytes) in raw.chunks_exact(row_stride).enumerate() {
-            rows.push(decode_row_f64(path, &name, dtype, r_idx, row_bytes, ncols)?);
+            let row = decode_row_f64(path, &name, dtype, r_idx, row_bytes, ncols)?;
+            logical.row(&row);
+            if retain_rows { rows.push(row); }
         }
-        out.insert(name, rows);
+        if retain_rows { out.insert(name, rows); }
     }
-    Ok((sha256_hex, out))
+    Ok((ActivationSidecarDigests { bytes_sha256: sha256_hex, logical_sha256: logical.finish() }, out))
 }
 
 /// Memory-map a `.safetensors` activation sidecar and decode every 2D tensor (`F64`, `F32`,
@@ -212,16 +241,65 @@ pub fn write_f64_row_matrices_sidecar(
         .iter()
         .map(|(name, rows)| (name.clone(), SidecarRows::Geometry(rows)))
         .collect();
-    write_f64_sidecar_views(path, &views)
+    write_f64_sidecar_views(path, &views).map(drop)
+}
+
+struct LogicalDigest(Sha256);
+
+impl LogicalDigest {
+    fn new(matrices: usize) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"portia_activation_sidecar_logical_v1\0");
+        digest.update((matrices as u64).to_le_bytes());
+        Self(digest)
+    }
+
+    fn matrix(&mut self, name: &str, rows: usize) {
+        self.0.update((name.len() as u64).to_le_bytes());
+        self.0.update(name.as_bytes());
+        self.0.update((rows as u64).to_le_bytes());
+    }
+
+    fn row(&mut self, values: &[f64]) {
+        self.0.update((values.len() as u64).to_le_bytes());
+        for &value in values {
+            self.0.update(canonicalize_zero_f64(value).to_le_bytes());
+        }
+    }
+
+    fn finish(self) -> String { format!("{:x}", self.0.finalize()) }
+}
+
+/// A representation-independent digest over the ordered, decoded rows.
+pub fn logical_sidecar_sha256(views: &BTreeMap<String, SidecarRows<'_>>) -> Result<String, V2CompilerError> {
+    let mut digest = LogicalDigest::new(views.len());
+    for (name, &rows) in views {
+        digest.matrix(name, rows.len());
+        let cols = if rows.len() > 0 { rows.row(0)?.len() } else { 0 };
+        for i in 0..rows.len() {
+            let row = rows.row(i)?;
+            if row.len() != cols {
+                return Err(V2CompilerError::DimensionMismatch {
+                    context: "logical activation sidecar row", expected: cols, actual: row.len(),
+                });
+            }
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(V2CompilerError::NonFiniteValue { context: "logical activation sidecar" });
+            }
+            digest.row(&row);
+        }
+    }
+    Ok(digest.finish())
 }
 
 /// Emit a single canonical archive from borrowed geometry and sealed activation shards.
 pub fn write_f64_sidecar_views(
     path: &Path,
     matrices: &BTreeMap<String, SidecarRows<'_>>,
-) -> Result<(), V2CompilerError> {
+) -> Result<String, V2CompilerError> {
     use std::io::{BufWriter, Write};
 
+    let logical_sha256 = logical_sidecar_sha256(matrices)?;
     let mut header_map = serde_json::Map::with_capacity(matrices.len());
     let mut byte_cursor: usize = 0;
 
@@ -232,20 +310,6 @@ pub fn write_f64_sidecar_views(
                 "cannot write empty matrix `{name}` to {}",
                 path.display()
             )));
-        }
-        for r_idx in 0..rows.len() {
-            let r = rows.row(r_idx)?;
-            if r.len() != ncols {
-                return Err(wire_err(format!(
-                    "ragged row {r_idx} in `{name}`: expected {ncols}, got {}",
-                    r.len()
-                )));
-            }
-            for (c_idx, &v) in r.iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(non_finite_err(path, name, r_idx, c_idx));
-                }
-            }
         }
         let elem_count = rows
             .len()
@@ -300,5 +364,6 @@ pub fn write_f64_sidecar_views(
     }
     writer
         .flush()
-        .map_err(|e| wire_err(format!("failed flushing sidecar {}: {e}", path.display())))
+        .map_err(|e| wire_err(format!("failed flushing sidecar {}: {e}", path.display())))?;
+    Ok(logical_sha256)
 }

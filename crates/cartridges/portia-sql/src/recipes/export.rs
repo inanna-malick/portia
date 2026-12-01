@@ -5,18 +5,7 @@ use std::path::Path;
 use std::{fs, io::ErrorKind};
 
 fn decode_recorded_plan(raw: &serde_json::value::RawValue) -> Result<LoweredSqlCircuitPlan> {
-    use portia_compiler::ir::{LoweredCircuitPlan, CIRCUIT_PLAN_V2_SCHEMA_VERSION};
-    #[derive(serde::Deserialize)]
-    struct Version<'a> {
-        schema_version: Option<&'a str>,
-    }
-    let version: Version<'_> = serde_json::from_str(raw.get())?;
-    if version.schema_version == Some(CIRCUIT_PLAN_V2_SCHEMA_VERSION) {
-        let wrapper: LoweredCircuitPlan<super::SqlPlanDomain> = serde_json::from_str(raw.get())?;
-        wrapper.validate_topology_and_placement()?;
-        return LoweredSqlCircuitPlan::try_from(wrapper).map_err(Into::into);
-    }
-    serde_json::from_str(raw.get()).context("invalid lowered SQL circuit plan")
+    serde_json::from_str(raw.get()).context("invalid lowered SQL circuit plan envelope")
 }
 
 /// Reconstruct and verify the SQL circuit without reserializing the capture's wire plan.
@@ -98,6 +87,25 @@ impl SqlRecipeSnapshot {
     }
 }
 
+fn bind_export_sidecar(plan: &mut LoweredSqlCircuitPlan, capture: &CompileCartridgeInputSpec, path: &Path) -> Result<()> {
+    let Some(sidecar) = &capture.activations_safetensors else {
+        ensure!(plan.sidecar_bindings().is_empty() && capture.activations_safetensors_sha256.is_none(),
+            "SQL capture declares a sidecar binding without an activation sidecar");
+        return Ok(());
+    };
+    let actual = portia_compiler::numerics::activation_sidecar::activation_sidecar_digests(
+        &path.parent().unwrap_or(Path::new(".")).join(sidecar))?;
+    if let Some(expected) = &capture.activations_safetensors_sha256 {
+        ensure!(actual.bytes_sha256 == *expected, "SQL capture raw activation sidecar SHA-256 differs");
+    }
+    let receipt = portia_compiler::ir::SidecarBindingReceipt {
+        sidecar_rel_path: sidecar.to_str().context("sidecar path must be UTF-8")?.into(),
+        raw_safetensors_sha256: actual.bytes_sha256,
+        logical_capture_sha256: actual.logical_sha256,
+    };
+    plan.bind_capture_sidecar(receipt).map_err(Into::into)
+}
+
 /// Honor an embedded wire plan. Legacy captures without one need actual checkpoint metadata.
 pub fn sql_circuit_plan_from_capture_json(
     input_json: &Path,
@@ -122,7 +130,8 @@ pub fn sql_circuit_plan_from_capture_json(
             None => SqlRecipeSnapshot::cache_dir(spec.model_family.as_deref().context("capture has no adjacent snapshot or checkpoint identity; supply its checkpoint tokenizer")?),
         }
     };
-    if let Some(plan) = recorded_plan {
+    if let Some(mut plan) = recorded_plan {
+        bind_export_sidecar(&mut plan, &spec, input_json)?;
         let path = match tokenizer {
             Some(path) => path.to_owned(),
             None => checkpoint_dir()?.join("tokenizer.json"),
@@ -163,7 +172,7 @@ pub fn sql_circuit_plan_from_capture_json(
     {
         style = portia_core::QwenTurnWireStyle::PostThinkDirect;
     }
-    let plan = super::elaborate_sql_scale_circuit_plan(
+    let mut plan = super::elaborate_sql_scale_circuit_plan(
         &checkpoint.tokenizer,
         &checkpoint.topology,
         d_model,
@@ -173,6 +182,7 @@ pub fn sql_circuit_plan_from_capture_json(
         style,
     )
     .with_context(|| format!("lowering SQL recipe with {}", tokenizer_path.display()))?;
+    bind_export_sidecar(&mut plan, &spec, input_json)?;
     Ok((plan, tokenizer_path))
 }
 
@@ -198,6 +208,10 @@ pub fn publish_sql_circuit_plan(
     );
     super::verify_sql_plan_tokenizer(plan, path)
         .with_context(|| format!("verifying SQL recipe token IDs with {}", path.display()))?;
+    if let Some(snapshot) = path.parent().filter(|dir| dir.join("config.json").is_file()) {
+        let checkpoint = SqlRecipeSnapshot::open(snapshot, Some(plan.topology().compatibility.canonical_model_family()))?;
+        ensure!(&checkpoint.topology == plan.topology(), "SQL plan topology or checkpoint identity differs from the selected snapshot");
+    }
     portia_compiler::report::write_json_bytes_atomic(out, &serde_json::to_vec_pretty(plan)?)
         .with_context(|| format!("writing circuit plan {}", out.display()))
 }
