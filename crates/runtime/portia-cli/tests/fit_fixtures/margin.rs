@@ -32,6 +32,7 @@ fn stock_margin_replays_held_out_logits_and_rejects_substituted_observations() -
         frame,
         vec![vec![], vec![21], vec![22]],
         "margin-rail",
+        portia_compiler::wire::RailGuard::WholeModel,
     )?;
     let substrate = InstalledSubstrate::read(&installed)?;
     let compatibility = compute_snapshot_compatibility_key(
