@@ -158,8 +158,7 @@ def _parse_and_reemit_bank(raw: Any, *, forbid_base: bool = False) -> str:
     if raw != raw.strip():
         raise ValueError(f"Non-canonical whitespace in bank wire key {raw!r}")
     canon = banks.canonical_manifest_bank(raw)
-    norm = banks.normalize_bank_key(raw)
-    if canon != norm or canon != raw:
+    if canon != raw:
         raise ValueError(f"Non-canonical CartridgeBank wire key {raw!r} (canon={canon!r})")
     if forbid_base and canon == banks.BASE_BANK:
         raise ValueError("CartridgeBank::Base is forbidden in NonBaseCartridgeBank")
@@ -1434,6 +1433,7 @@ class MeasuredWorkerHelloModel(StrictBase):
     head_dim: StrictInt
     vocab_size: StrictInt
     mounted_banks_sha256: StrictStr | None = None
+    resident_pin_sha256: StrictStr | None = None
     eos_token_ids: list[StrictInt] = Field(default_factory=list)
     capabilities: list[StrictStr] = Field(default_factory=list)
 
@@ -1455,6 +1455,8 @@ class MeasuredWorkerHelloModel(StrictBase):
             "head_dim": int(self.head_dim),
             "vocab_size": int(self.vocab_size),
         }
+        if self.resident_pin_sha256 is not None:
+            out["resident_pin_sha256"] = blob_store.validate_sha256_hex(self.resident_pin_sha256)
         if self.mounted_banks_sha256 is not None:
             out["mounted_banks_sha256"] = blob_store.validate_sha256_hex(self.mounted_banks_sha256)
         if self.eos_token_ids:
@@ -3369,8 +3371,9 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
             }),
     );
 
-    let hello = prop::option::of((arb_sha256_hex(), arb_sha256_hex()).prop_map(
-        |(cfg_sha, tok_sha)| MeasuredWorkerHello {
+    let measured_digests = (arb_sha256_hex(), arb_sha256_hex(), prop::option::of(arb_sha256_hex()));
+    let hello = prop::option::of(measured_digests.prop_map(
+        |(cfg_sha, tok_sha, resident_pin_sha256)| MeasuredWorkerHello {
             canonical_model_family: "Qwen/Qwen3-0.6B-Base".to_string(),
             config_sha256: cfg_sha,
             tokenizer_sha256: tok_sha,
@@ -3386,7 +3389,7 @@ fn arb_runtime_provenance() -> BoxedStrategy<RuntimeProvenance> {
             num_key_value_heads: 8,
             head_dim: 128,
             vocab_size: 151_936,
-            resident_pin_sha256: None,
+            resident_pin_sha256,
             mounted_banks_sha256: None,
             eos_token_ids: vec![151_645, 151_643],
             capabilities: BTreeSet::new(),
