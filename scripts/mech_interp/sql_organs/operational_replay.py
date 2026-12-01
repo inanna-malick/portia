@@ -615,8 +615,18 @@ def replay_tape(model, mounter, manifest, tape, *, stop=None, observe=None):
 
 
 @torch.no_grad()
-def replay_token_spans(model, spans, mount, observed):
-    """Run consecutive token spans with one KV cache, after mounting each bank."""
+def replay_token_spans(model, spans, mount, observed, *, logits_at=None):
+    """Replay each span, producing logits at the requested exclusive token cursors (all by default)."""
+    decoder = None
+    if logits_at is not None and type(model).__module__.startswith("transformers.") and not model.training:
+        from transformers import Qwen3ForCausalLM, Qwen3_5ForCausalLM
+
+        # The stock text wrappers call this same decoder and then apply lm_head.
+        # Other implementations retain their own complete forward contract.
+        if (type(model) in (Qwen3ForCausalLM, Qwen3_5ForCausalLM) and "forward" not in vars(model)
+                and not model._forward_pre_hooks and not model._forward_hooks):
+            decoder = model.base_model
+    consumed = 0
     past = None
     output = None
     device = next(model.parameters()).device
@@ -625,7 +635,11 @@ def replay_token_spans(model, spans, mount, observed):
             raise ValueError("cannot replay an empty token span")
         actual_bank = mount(bank)
         tokens = torch.tensor([ids], dtype=torch.long, device=device)
-        output = model(input_ids=tokens, past_key_values=past, use_cache=True, logits_to_keep=1)
+        consumed += len(ids)
+        if decoder is not None and consumed not in logits_at:
+            output = decoder(input_ids=tokens, past_key_values=past, use_cache=True)
+        else:
+            output = model(input_ids=tokens, past_key_values=past, use_cache=True, logits_to_keep=1)
         past = output.past_key_values
         if past is None:
             raise ValueError(f"checkpoint returned no recurrent cache on {actual_bank}")
