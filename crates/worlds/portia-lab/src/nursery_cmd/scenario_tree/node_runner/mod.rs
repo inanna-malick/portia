@@ -357,6 +357,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             Err(err) => LiveRoomRunOutcome::aborted(&err),
         },
     };
+    let session_socket = driver.session_socket();
     drop(driver);
 
     let observed_steps: Vec<ObservedTurnStep> = events
@@ -478,7 +479,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         next_wire.extend(emit_completed_room_replay_spans(
             node.depth(),
             &node.user_prompt,
-            (driver.session_socket(), previous_access),
+            (session_socket, previous_access),
             disp,
             &events,
             &bank_policy,
