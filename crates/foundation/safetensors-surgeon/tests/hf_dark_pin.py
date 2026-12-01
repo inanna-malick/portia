@@ -26,7 +26,7 @@ def prepare_pin(
         hidden_size=32,
         intermediate_size=32,
         num_hidden_layers=3 if teardown else 2,
-        layer_types=["full_attention", "linear_attention", "linear_attention"] if teardown
+        layer_types=["linear_attention", "full_attention", "linear_attention"] if teardown
         else ["full_attention", "linear_attention"] if transported
         else ["linear_attention", "full_attention"],
         num_attention_heads=2,
@@ -46,7 +46,7 @@ def prepare_pin(
     # A dense common mean is the explicit precondition of this direct positive
     # rail. Every lexical coordinate and every backbone writer stays populated.
     # A second seed pairs two ordinary rows antipodally as a refusal control.
-    layer = 1 if transported else 0
+    layer = 2 if teardown else (1 if transported else 0)
     if transported:
         # Finite but weak rows in two residual directions model an observable,
         # low-energy subspace. The fixture declares their conditioning.

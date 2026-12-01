@@ -123,8 +123,7 @@ pub fn prepare_rail_capture(
             && original.hidden_size() == installed.hidden_size()
             && original.layer_types().eq(installed.layer_types())
             && plan.layer > 0
-            && installed.layer_type(plan.layer)
-                == Some(safetensors_surgeon::Qwen35LayerType::LinearAttention),
+            && installed.layer_type(plan.layer).is_some(),
         "rail capture baseline/producer geometry or tokenizer mismatch"
     );
     let base_words = Matrix::checkpoint(&base, "embed_tokens.weight")?;
@@ -245,8 +244,8 @@ pub fn prepare_rail_frame(
     let mut consumer_norm_tensors = Vec::new();
     for l in &plan.consumer_layers {
         ensure!(
-            geometry.layer_type(*l) == Some(safetensors_surgeon::Qwen35LayerType::LinearAttention),
-            "unknown native rail receiver"
+            *l > 0 && geometry.layer_type(*l).is_some(),
+            "rail receiver must be a physical layer downstream of the producer"
         );
         let (name, info) = locate(&format!("layers.{l}.input_layernorm.weight"))?;
         ensure!(info.shape == [h], "invalid native receiver gain");

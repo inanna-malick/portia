@@ -265,9 +265,7 @@ pub fn materialize_reference_rail_teardown(
         .last()
         .context("reference teardown requires a native Delta layer")?;
     ensure!(
-        plan.layer > 0
-            && plan.layer < layer
-            && g.layer_type(plan.layer) == Some(Qwen35LayerType::LinearAttention),
+        plan.layer > 0 && plan.layer < layer,
         "reference teardown must follow the last interior consumer"
     );
     let dir = calibration_file.parent().unwrap_or(Path::new("."));
