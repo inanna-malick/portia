@@ -5,6 +5,39 @@ use portia_core::relay::TypedTurnAction;
 use portia_core::{Mode, WriteConfirmState};
 
 #[test]
+fn warm_payload_rechecks_external_ddl_and_data_under_wal() -> anyhow::Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let target = DbTarget::SqliteFile(file.path().into());
+    let external = SqlxMultiDbBackend::open_with_mode(target.clone(), false)?;
+    external.execute_raw_setup(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO accounts VALUES (1, 'Delta');
+         CREATE TABLE invoices (id INTEGER PRIMARY KEY, cents INTEGER);
+         CREATE TABLE pragma_data_version (data_version INTEGER);
+         CREATE TABLE pragma_schema_version (schema_version INTEGER);",
+    )?;
+    let mut driver = LiveSqlSessionDriver::open(target, portia_core::SessionWritePolicy::ConfirmWrites)?;
+    driver.mark_all_tables_probed()?;
+    let first = driver.payload_grammar_spec(Mode::Read)?;
+    assert_eq!(first, driver.payload_grammar_spec(Mode::Read)?);
+    assert!(driver.execute_turn(Mode::Read, "SELECT * FROM accounts;", |_| unreachable!()).ok);
+    let before = driver.payload_grammar_spec(Mode::Read)?;
+    external.execute_batch("UPDATE accounts SET name='Echo' WHERE id=1;")?;
+    assert_ne!(driver.payload_grammar_spec(Mode::Read)?, before, "external DML must reopen the fenced read");
+    external.execute_batch("ALTER TABLE accounts ADD COLUMN private_balance INTEGER;")?;
+    let current = driver.probed_table_names();
+    assert!(current.contains(&crate::TableName::for_dialect("invoices", driver.dialect())));
+    assert!(!current.contains(&crate::TableName::for_dialect("accounts", driver.dialect())));
+    let portia_core::GrammarCartridgeSpec::LarkGrammar(s) = driver.payload_grammar_spec(Mode::Read)? else {
+        panic!("expected the READ Lark");
+    };
+    assert!(!s.contains("private_balance"));
+    assert_ne!(first, portia_core::GrammarCartridgeSpec::LarkGrammar(s));
+    Ok(())
+}
+
+#[test]
 fn discovered_empty_tables_allow_insert_and_zero_row_updates_without_reads() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE entries (id INTEGER PRIMARY KEY, value INTEGER);
