@@ -153,18 +153,26 @@ def read_arm(root, run, arm, source, seen=None):
     return rows, count, pct
 
 
-def write_split(root, destination, run, receipt):
+def write_split(root, destination, run, receipt, *, require_complete_transcripts=False):
     arms, scores, seen = {}, {}, {}
+    missing = []
     for arm, source in zip(ARMS, (run.stock_source_json, run.sham_source_json, run.source_json)):
         if source is None:
-            if receipt and receipt.get(arm+'_pct') is not None:
+            if require_complete_transcripts:
+                missing.append(f'{run.split}: missing {arm} source')
+            elif receipt and receipt.get(arm+'_pct') is not None:
                 raise ValueError(f'{run.run_id}: missing {arm} source')
             continue
         rows, count, pct = read_arm(root, run, arm, source, seen)
+        if require_complete_transcripts and rows is None:
+            missing.append(f'{run.split}: {arm} report {source} has only an aggregate score and '
+                           'requires a per-item transcript')
         if receipt and (receipt['n_items'] != count or receipt[arm+'_pct'] != pct):
             raise ValueError(f'{run.run_id}: {arm} report disagrees with release receipt')
         arms[arm] = rows
         scores[arm] = (count, pct)
+    if missing:
+        raise ValueError('\n'.join(missing))
     main = arms['portia']
     for arm, rows in arms.items():
         if scores[arm][0] != len(main) or (rows is not None and rows.keys() != main.keys()):
@@ -189,7 +197,7 @@ def write_split(root, destination, run, receipt):
     return f'| `{run.split}` | `{run.run_id}` | ' + ' | '.join(label(arm) for arm in ARMS) + ' |'
 
 
-def export(root, out, runs, receipts=None):
+def export(root, out, runs, receipts=None, *, require_complete_transcripts=False):
     splits = sorted(run.split for run in runs)
     if not splits or len(set(splits)) != len(splits):
         raise ValueError('expected a nonempty selection with one winner per split')
@@ -208,10 +216,19 @@ def export(root, out, runs, receipts=None):
             lines.extend([f'  - name: {field}', '    dtype: '+('bool' if field.endswith('_passed') else 'string')])
         lines.extend(['---', '# Portia: sealed evaluation transcripts', '',
                       'Each row is one official item. `prompt` preserves the transcript text, including any few-shot examples or chat framing. Responses and boolean verdicts are joined by `item_id`, never by line number.', '',
-                      'Fractions are passes / items, recomputed from the transcripts. Null means **not recorded**, not a failure. A dash means there was no Sham arm. The three legacy Qwen Stock runs have only published aggregate scores; there are no Stock responses or per-item Stock verdicts to compare on those splits.', '',
+                      'Fractions are passes / items, recomputed from the transcripts. Null marks an unrecorded response or verdict. A dash means there was no Sham arm. Stock scores marked “published aggregate only” come from the official summary.', '',
                       '| Split | Release receipt | Stock | Sham-C1 | Portia |', '|---|---|---:|---:|---:|'])
+        errors = []
         for run in sorted(runs, key=lambda run: run.split):
-            lines.append(write_split(root, stage/'data'/f'{run.split}.jsonl', run, (receipts or {}).get(run.run_id)))
+            try:
+                lines.append(write_split(root, stage/'data'/f'{run.split}.jsonl', run, (receipts or {}).get(run.run_id),
+                                         require_complete_transcripts=require_complete_transcripts))
+            except (ValueError, FileNotFoundError) as error:
+                if not require_complete_transcripts:
+                    raise
+                errors.append(str(error))
+        if errors:
+            raise ValueError('\n'.join(errors))
         lines.extend(['', '```python', 'from datasets import load_dataset',
                       f'rows = load_dataset("./eval_dataset", split="{splits[0]}")', '```', ''])
         (stage/'README.md').write_text('\n'.join(lines), encoding='utf-8')
@@ -222,6 +239,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out-dir', required=True, type=Path, help='new or empty dataset directory')
     parser.add_argument('--reports-dir', type=Path, default=REPORTS, help='root of the official JSON/JSONL files')
+    parser.add_argument('--require-complete-transcripts', action='store_true',
+                        help='require per-item Stock, Sham and Portia transcripts for every split')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--vault-runs-dir', type=Path, help='directory of ledger receipt JSON files')
     source.add_argument('--manifest-json', type=Path, help='JSON array of ledger receipts, same selection as --vault-runs-dir')
@@ -234,9 +253,13 @@ def main(argv=None):
         winners = select_receipts(inputs)
         runs = [receipt_run(row, args.reports_dir) for row in winners]
         receipts = {row['run_id']: row for row in winners}
-    export(args.reports_dir, args.out_dir, runs, receipts)
+    export(args.reports_dir, args.out_dir, runs, receipts,
+           require_complete_transcripts=args.require_complete_transcripts)
     print(f'Wrote {len(runs)} splits to {args.out_dir}')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error))
