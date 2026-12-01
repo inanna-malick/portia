@@ -521,6 +521,8 @@ fn q4b_above_10k_rows_sqlite_delta_has_zero_cliff_and_turn_catalog_cache_runs_on
     );
 
     // Non-idempotent `UPDATE` on row 12,345 advances `db_version` and `table_versions["big_ledger"]` to `1`:
+    assert!(driver.execute_turn(Mode::Read,
+        "SELECT balance FROM big_ledger WHERE id = 12345;", |_| unreachable!()).ok);
     let real_upd = driver.execute_turn(
         Mode::Write,
         "UPDATE big_ledger SET balance = 999999 WHERE id = 12345;",
@@ -725,6 +727,9 @@ proptest! {
                 }
             }
             prop_assert_eq!(driver.db_version(), expected_version);
+            if obs.write_committed() {
+                prop_assert!(driver.execute_turn(Mode::Read, "SELECT k, v FROM kv;", |_| unreachable!()).ok);
+            }
         }
     }
 }
