@@ -467,6 +467,7 @@ fn finalize_oracle_capture_harvest(
         tokenizer,
         room_counts_by_depth,
         compile_input: CompileCartridgeInputSpec {
+            fit_evidence: procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations)?,
             capture_scope: Some(scope),
             placement_measurements: None,
             status: if diagnostic { CaptureStatus::DiagnosticActivations } else { CaptureStatus::Activations },

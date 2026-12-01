@@ -557,6 +557,8 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
         angle: ChordalAngleRad::new(0.25),
     });
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -722,6 +724,8 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
         angle: ChordalAngleRad::new(0.22),
     });
     let widened_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -863,6 +867,8 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     let (ckpt_dir, block_jsons, _, _, _) =
         mini_qwen_ckpt(tmp.path(), "lp_native", d, m, &[6, 7], &[6, 7], 0.25);
     let native_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
@@ -957,6 +963,8 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
         }));
 
     let plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
@@ -1182,6 +1190,8 @@ fn sham_c1_vocab_requires_base_and_emits_w0_plus_orth_delta() {
         ),
     ] {
         let plan = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement,
             topology: Some(PlanTopologyWitness {
@@ -1330,6 +1340,8 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     let tilted_unit = normalize_unit_vec(&tilted_raw).expect("unit tilted readout");
 
     let plan_soft_off = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -1502,6 +1514,8 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     let (ckpt_dir, block_jsons, _, _, _) =
         mini_qwen_ckpt(tmp.path(), "exact_s_idxs", d, m, &[6, 7], &[6, 7], 0.25);
     let native_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
@@ -1584,6 +1598,8 @@ fn missing_base_inter_and_export_placement_guards() {
     // 1. [witness]: Omitting `base_intermediate_size` (with `topology: None` and `native_mlp_blocks: []`)
     // MUST fail closed instead of silently defaulting to `3072`.
     let plan_no_topo = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
@@ -1973,6 +1989,8 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     // and `slot_ablation_1` -> `second_on_l0` (Layer 0), plus `expected_base_triplet_sha256` on
     // active, sham_c1, label_permuted, and slot_ablation manifests.
     let native_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::NativeSlotReplace,
@@ -2150,6 +2168,8 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
 
     // 2. WidenedMlp: reverse-layer `slot_ablation_0` -> `first_on_l1` (Layer 1 zeroed, Layer 0 active).
     let wid_plan = LoweredCircuitPlan {
+        fitting: None,
+        bank_routing: None,
         schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
         placement: CircuitPlacementKind::StaticHfSafetensors {
             static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },

@@ -193,6 +193,7 @@ where
         provenance_record: None,
         pin_intents: Vec::new(),
         native_slot_replacements: Vec::new(),
+        compilation: None,
         placement_study: None,
         placement_profile: None,
         base_intermediate_size: base_m,
@@ -201,6 +202,7 @@ where
         permanent_static: BTreeMap::new(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: None,
     };

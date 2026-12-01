@@ -306,6 +306,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        compilation: None,
         placement_study: None,
         placement_profile,
         base_intermediate_size: geom.base_intermediate_size,
@@ -316,6 +317,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
     };

@@ -181,6 +181,7 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
     }
     let spec = CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
+        fit_evidence: Default::default(),
         capture_scope: None,
         placement_measurements: None,
         sibling_pairs: None,

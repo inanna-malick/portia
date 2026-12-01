@@ -96,6 +96,10 @@ impl PlanTopologyWitness {
 /// Versioned domain-parametric lowered circuit plan (`v2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoweredCircuitPlan<D = CircuitDomainSpec> {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub fitting: Option<crate::cartridge_compile::gpu_fit::FitProgram>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub bank_routing: Option<portia_arch::wire::deployment::BankRoutingPlan>,
     pub schema_version: String,
     pub placement: CircuitPlacementKind,
     pub topology: Option<PlanTopologyWitness>,
@@ -579,6 +583,8 @@ mod tests {
             angle,
         });
         let dn_plan = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 8 },
@@ -721,6 +727,8 @@ mod tests {
 
         // [control]: ZeroWidenIdentity (> 0) succeeds without topology or circuit.
         let zw_ok = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::ZeroWidenIdentity { widened_slots: 8 },
@@ -747,6 +755,8 @@ mod tests {
 
         // [witness 1]: Non-ZeroWidenIdentity without topology fails closed unless allow_synth=true.
         let no_topo = LoweredCircuitPlan {
+            fitting: None,
+            bank_routing: None,
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.to_string(),
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 4 },
