@@ -108,7 +108,7 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     let write_policy = runtime.policy.write_policy()?;
     let cwd = std::env::current_dir().context("failed resolving current working directory")?;
     let launch = runtime.resolve_worker(&cwd)?;
-    let driver =
+    let mut driver =
         open_local_session_driver_with_policy(db, &cwd, runtime.policy.isolate_copy, write_policy)?;
     driver.set_interaction_channel(runtime.policy.caller);
     let redacted_db = driver.backend().working_db_display().clone();

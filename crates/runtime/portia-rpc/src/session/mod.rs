@@ -77,7 +77,7 @@ impl ManagedSqlSession {
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);
         let max_turns = args.max_turns.unwrap_or(64).max(1);
 
-        let driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
+        let mut driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
 
         driver.set_interaction_channel(args.caller.unwrap_or_default());
         let model_source = match args
