@@ -1,0 +1,271 @@
+use super::*;
+use crate::ir::{Locus, OrganRole, StageBand};
+use crate::numerics::sod::ChordalAngleRad;
+use crate::wire::placement::{
+    ConsecutiveStep, MotorContrast, PhysicalPlacementMeasurement, PlacementMeasurementSource,
+    PlacementObservation, SensorContrast,
+};
+use portia_core::{LayerHookPoint, LayerIndex};
+use proptest::prelude::*;
+
+pub(crate) fn measured(
+    c: &Circuit,
+    topology: RecurrentLoopTopology,
+    capacity: usize,
+    value: impl Fn(&PlacementProbe) -> f64,
+) -> PlacementMeasurements {
+    let p = c
+        .placement_measurement_requests(topology, capacity, None)
+        .unwrap();
+    let source = PlacementMeasurementSource {
+        checkpoint_revision: "test-checkpoint".into(),
+        hook: LayerHookPoint::PreMlpNormalized,
+        registration_sha256: "a".repeat(64),
+        worlds_sha256: "b".repeat(64),
+        fit_worlds: vec!["fit".into()],
+        guard_worlds: vec!["guard".into()],
+    };
+    let observations = p
+        .probes
+        .into_iter()
+        .map(|probe| {
+            let fit = value(&probe);
+            let folds = [("fit".to_string(), fit), ("guard".into(), -fit)];
+            let measurement = match probe.role {
+                OrganRole::Readability => PhysicalPlacementMeasurement::Readability {
+                    readout_sha256: "d".repeat(64),
+                    worlds: folds
+                        .into_iter()
+                        .map(|(id, v)| {
+                            (
+                                id,
+                                SensorContrast {
+                                    positive_projection: v,
+                                    negative_projection: 0.,
+                                },
+                            )
+                        })
+                        .collect(),
+                },
+                OrganRole::ActuatorTransmission => {
+                    PhysicalPlacementMeasurement::ActuatorTransmission {
+                        readout_sha256: "e".repeat(64),
+                        motor_executable_sha256: "f".repeat(64),
+                        angle_rad: 4.0_f64.to_radians(),
+                        promote_token: 3,
+                        suppress_token: 1,
+                        worlds: folds
+                            .into_iter()
+                            .map(|(id, v)| {
+                                (
+                                    id,
+                                    MotorContrast {
+                                        stock_margin: 2.,
+                                        turn_margin: 2. + v,
+                                        sham_margin: 2.,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    }
+                }
+            };
+            let upstream_executable_sha256 =
+                (!probe.predecessor_groups.is_empty()).then(|| "c".repeat(64));
+            PlacementObservation {
+                probe,
+                upstream_executable_sha256,
+                measurement,
+            }
+        })
+        .collect();
+    PlacementMeasurements {
+        source,
+        topology,
+        observations,
+    }
+}
+
+fn guided(t: RecurrentLoopTopology, lo: usize, hi: usize, role: OrganRole) -> StagePlacement {
+    StagePlacement::ProfileGuided {
+        role,
+        constraint: StageBand::new(t, VisitStepIndex::new(lo), VisitStepIndex::new(hi)).unwrap(),
+    }
+}
+fn wire(name: &str, site: StagePlacement) -> Circuit {
+    Circuit::wire(
+        WireLeaf::new(
+            Locus::new().into(),
+            Organ::ResidualRotation {
+                layer: LayerIndex::new(0),
+                target_dir: vec![1.],
+                angle: ChordalAngleRad::new(0.2),
+            },
+        )
+        .with_name(name)
+        .with_placement(site),
+    )
+}
+
+#[test]
+fn crossed_sensor_motor_optima_and_guard_are_independent() {
+    let t = RecurrentLoopTopology::feed_forward(3);
+    let c = wire("r", guided(t, 0, 2, OrganRole::Readability))
+        & wire("t", guided(t, 0, 2, OrganRole::ActuatorTransmission));
+    let m = measured(&c, t, 4, |p| match p.role {
+        OrganRole::Readability => [3., 2., 1.][p.site.layer.get()],
+        OrganRole::ActuatorTransmission => [1., 2., 8.][p.site.layer.get()],
+    });
+    let (_, r) = c.place_with_resources(&m, 4, None).unwrap();
+    assert_eq!(
+        r.leaves
+            .iter()
+            .map(|l| l.chosen.layer.get())
+            .collect::<Vec<_>>(),
+        [0, 2]
+    );
+    assert_eq!((r.total_score, r.guard_score), (11., -11.));
+    assert!(c.verify_placement(&r, 4, None).is_ok());
+
+    let mut inferior = r.clone();
+    inferior.selected = 0;
+    assert!(inferior.validate().is_err());
+    let mut truncated = r.clone();
+    truncated.feasible.pop();
+    assert!(c.verify_placement(&truncated, 4, None).is_err());
+    let mut incomplete = m.clone();
+    incomplete.observations.pop();
+    assert!(c.place_with_resources(&incomplete, 4, None).is_err());
+    let mut mixed = m.clone();
+    mixed.observations[0].measurement = m
+        .observations
+        .iter()
+        .find(|o| o.probe.role == OrganRole::ActuatorTransmission)
+        .unwrap()
+        .measurement
+        .clone();
+    assert!(c.place_with_resources(&mixed, 4, None).is_err());
+    let mut donor = m;
+    for o in &mut donor.observations {
+        if let PhysicalPlacementMeasurement::ActuatorTransmission { angle_rad, .. } =
+            &mut o.measurement
+        {
+            *angle_rad = 0.;
+        }
+    }
+    assert!(c.place_with_resources(&donor, 4, None).is_err());
+}
+
+#[test]
+fn scarce_slots_and_signed_predecessors_change_the_feasible_optimum() {
+    let t = RecurrentLoopTopology::feed_forward(3);
+    let a = wire("r", guided(t, 0, 1, OrganRole::Readability));
+    let b = wire("t", guided(t, 1, 2, OrganRole::ActuatorTransmission));
+    let c = a >> b;
+    let mut m = measured(&c, t, 2, |p| p.site.layer.get() as f64);
+    let req = c.placement_measurement_requests(t, 2, None).unwrap();
+    let alt = req
+        .feasible
+        .iter()
+        .find(|a| a.sites.iter().map(|s| s.layer.get()).eq([0, 2]))
+        .unwrap();
+    let wanted = alt.probes[1].unwrap();
+    // Same downstream site with a different preceding physical reader produces opposite gains.
+    let PhysicalPlacementMeasurement::ActuatorTransmission { worlds, .. } =
+        &mut m.observations[wanted].measurement
+    else {
+        panic!()
+    };
+    worlds.get_mut("fit").unwrap().turn_margin = 12.;
+    let (_, r) = c.place_with_resources(&m, 2, None).unwrap();
+    assert_eq!(
+        r.leaves
+            .iter()
+            .map(|l| l.chosen.layer.get())
+            .collect::<Vec<_>>(),
+        [0, 2]
+    );
+    assert!(r.verify_upstream("t", Some(&"c".repeat(64))).is_ok());
+    assert!(r.verify_upstream("t", Some(&"d".repeat(64))).is_err());
+    assert!(r.verify_upstream("r", Some(&"c".repeat(64))).is_err());
+    m.observations[wanted].upstream_executable_sha256 = None;
+    assert!(c.place_with_resources(&m, 2, None).is_err());
+
+    let c = wire("a", guided(t, 0, 1, OrganRole::Readability))
+        & wire("b", guided(t, 0, 1, OrganRole::Readability));
+    let m = measured(&c, t, 2, |p| if p.site.layer.get() == 0 { 2. } else { 1. });
+    let (_, r) = c.place_with_resources(&m, 2, None).unwrap();
+    assert_eq!(
+        r.leaves
+            .iter()
+            .map(|l| l.chosen.layer.get())
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(r.feasible.len(), 2);
+    assert!(c.placement_measurement_requests(t, 1, None).is_err());
+}
+
+#[test]
+fn complete_three_turn_window_and_execution_visits_survive_replay() {
+    let t = RecurrentLoopTopology::feed_forward(5);
+    let band = StageBand::new(t, VisitStepIndex::new(0), VisitStepIndex::new(4)).unwrap();
+    let make = |i, name| {
+        wire(
+            name,
+            StagePlacement::ProfileGuided {
+                role: OrganRole::ActuatorTransmission,
+                constraint: band
+                    .in_sequence(ConsecutiveStep {
+                        group: NonZeroU64::new(1).unwrap(),
+                        offset: i,
+                        length: 3,
+                    })
+                    .unwrap(),
+            },
+        )
+    };
+    let c = make(0, "a") >> make(1, "b") >> make(2, "c");
+    let m = measured(&c, t, 2, |p| match p.rule.as_str() {
+        "a" => [10., 9., 0., 0., 0.][p.site.layer.get()],
+        "b" => [0., 0., 9., 0., 0.][p.site.layer.get()],
+        _ => [0., 0., 0., 9., 10.][p.site.layer.get()],
+    });
+    let (_, r) = c.place_with_resources(&m, 2, None).unwrap();
+    assert_eq!(r.total_score, 27.);
+    assert_eq!(
+        r.leaves
+            .iter()
+            .map(|l| l.chosen.layer.get())
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    let t = RecurrentLoopTopology::INKLING_2_MINI_3PASS;
+    let c = wire("a", guided(t, 17, 19, OrganRole::Readability));
+    let m = measured(&c, t, 2, |p| t.site_to_step(p.site).unwrap().get() as f64);
+    let (bound, r) = c.place_with_resources(&m, 2, None).unwrap();
+    assert_eq!(r.leaves[0].chosen.to_string(), "7@1");
+    assert!(bound.into_physical().is_err());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn exact_assignment_matches_independent_constrained_oracle(weights in prop::array::uniform12(-4i8..=4i8), shape in 0..3usize) {
+        let t=RecurrentLoopTopology::feed_forward(3);
+        let [a,b,c,d]=std::array::from_fn(|i|wire(&i.to_string(),guided(t,0,2,OrganRole::Readability)));
+        let c=match shape{0=>(a&b)>>(c&d),1=>(a>>b)&(c>>d),_=>(a&b).inhibits(c>>d)};
+        let m=measured(&c,t,8,|p|weights[3*p.rule.parse::<usize>().unwrap()+p.site.layer.get()] as f64);
+        let (_,r)=c.place_with_resources(&m,8,None).unwrap();
+        let mut best=None;
+        for a in 0..3 { for b in 0..3 { for c in 0..3 { for d in 0..3 {
+            let ok=match shape{0=>a.max(b)<c.min(d),1=>a<b && c<d,_=>c<d && (a==c||a==d||b==c||b==d)};
+            let coords=[a,b,c,d];
+            let value=coords.iter().enumerate().map(|(i,s)|f64::from(weights[i*3+s])).sum::<f64>();
+            if ok && best.as_ref().is_none_or(|(v,_)|value>*v){best=Some((value,coords));}
+        }}}}
+        let (value,coords)=best.unwrap();
+        prop_assert_eq!(r.total_score,value);
+        prop_assert_eq!(r.leaves.iter().map(|l|l.chosen.layer.get()).collect::<Vec<_>>(),coords.to_vec());
+    }
+}

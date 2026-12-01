@@ -110,6 +110,7 @@ pub(super) fn episode_spec(d: usize, n_probe: usize) -> CompileCartridgeInputSpe
         status: CaptureStatus::Activations,
         fit_evidence: Default::default(),
         capture_scope: None,
+        placement_measurements: None,
         sibling_pairs: None,
         oracle_decisions: Vec::new(),
         activations_safetensors: None,

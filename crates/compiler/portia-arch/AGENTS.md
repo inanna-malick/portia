@@ -18,7 +18,7 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 
 Keep model identity out of task content. Share `portia-core` coordinate maps and provenance wire types rather than introducing a second JSON contract.
 
-- `src/wire/placement.rs` owns checkpoint-bounded visit bands, separate readability and causal measurements, and independently validated placement receipts.
+- `src/wire/placement.rs` owns checkpoint-bounded visit bands. Its `placement/evidence.rs` validates signed whitened readability and physical four-degree motor measurements, disjoint fit/guard worlds and replayable allocation choices.
 
 `wire/manifest/executable.rs` binds every executable field of a headwind- or margin-certified manifest to its physical audit, including companion bank slots, native replacements and recurrent controls. Physical layer coordinates have the same binding after site-manifest conversion.
 

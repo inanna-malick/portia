@@ -77,6 +77,9 @@ pub enum V2CompilerError {
         downstream: usize,
     },
 
+    #[error("native headwind attribution at layer {layer} requires one joint collateral audit")]
+    NativeHeadwindHostOccupied { layer: usize },
+
     #[error("slot register capacity exhausted on bank `{bank}` layer {layer}: requested {requested} slots, limit {capacity}")]
     SlotCapacityExhausted {
         bank: String,
