@@ -264,7 +264,9 @@ impl HarvestCapture<'_> {
             let skip_root_pos = protect_stock_pass_stems && ref_passed;
             let stock_prefix = |index: usize, offset: usize| -> Option<Vec<u32>> {
                 let lane = &reply.qwen_siblings[index];
-                if !(use_unperturbed_ref && lane.is_unperturbed_reference) { return None; }
+                if !(use_unperturbed_ref && index == 0 && lane.is_unperturbed_reference) {
+                    return None;
+                }
                 let mut ids = prompt_token_ids.clone();
                 ids.extend_from_slice(lane.emitted_token_ids.get(..offset)?);
                 Some(ids)

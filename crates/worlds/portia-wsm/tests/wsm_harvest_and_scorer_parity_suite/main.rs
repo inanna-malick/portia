@@ -241,10 +241,12 @@ fn write_harvest_qwen3_metadata(dir: &Path, include_config: bool) {
     .expect("write tokenizer.json");
     fs::write(
         dir.join("tokenizer_config.json"),
-        br#"{"tokenizer_class":"Qwen2Tokenizer"}"#,
+        serde_json::to_vec(&serde_json::json!({
+            "tokenizer_class": "Qwen2Tokenizer",
+            "chat_template": "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        })).expect("serialize checkpoint chat template"),
     )
     .expect("write tokenizer_config.json");
-
 }
 
 fn write_harvest_qwen3_ckpt(dir: &Path, include_config: bool, include_norm: bool) {
@@ -539,7 +541,7 @@ for line in sys.stdin:
                 "query_layout": "plain",
                 "tie_word_embeddings": True,
                 "hidden_size": geometry.get("hidden_size", 1024),
-                "intermediate_size": geometry.get("intermediate_size", 3072),
+                "intermediate_size": int(os.environ.get("MOCK_HELLO_MLP_WIDTH", geometry.get("intermediate_size", 3072))),
                 "num_hidden_layers": geometry.get("num_hidden_layers", 28),
                 "num_attention_heads": geometry.get("num_attention_heads", 16),
                 "num_key_value_heads": geometry.get("num_key_value_heads", 8),

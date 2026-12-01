@@ -266,6 +266,7 @@ fn grade_boundary(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
     use portia_worlds_extra::category::reduction::quantitative::QuantitativeTwinFamily;
     use portia_worlds_extra::category::{

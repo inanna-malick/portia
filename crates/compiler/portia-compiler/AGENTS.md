@@ -84,4 +84,3 @@ The same installed-rail verifier checks entire checkpoint custody and reads the 
 Native category realization returns typed coefficients, diagnostics and control documents in memory. Mixed builds use the global physical group IDs and allocated slots. Verified publication in `cartridge_compile/gpu_fit/publish/native.rs` stages every diagnostic control before exposing the positive manifest.
 
 `lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
-

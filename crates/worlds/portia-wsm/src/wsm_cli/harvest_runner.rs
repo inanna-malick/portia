@@ -50,7 +50,6 @@ use portia_worlds_extra::category::{
     WorldRenderer,
 };
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 struct HarvestCapture<'a> {
