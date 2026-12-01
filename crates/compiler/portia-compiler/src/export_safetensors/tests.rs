@@ -1082,7 +1082,7 @@ fn verify_transport_case(prepare: &str) {
     let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
         "model.layers.1.post_attention_layernorm.weight").unwrap();
     let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
-    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{homogeneous_rail:Some(Box::new(original.clone())),
+    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(original.clone())),
         unit_bias_readout:row.into_iter().map(f64::from).collect(),native_margin_readout:vec![0.;gamma.len()],
         commitment_readout:vec![0.;gamma.len()],target_margin:1.,saturation_deficit:1.};
     let mut registry=crate::lowering::CaptureRegistry::new();

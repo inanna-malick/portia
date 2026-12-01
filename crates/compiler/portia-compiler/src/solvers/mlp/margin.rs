@@ -9,12 +9,22 @@ use half::bf16;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarginFitScale {
+    pub reference_floor:f64,
+    pub mean_pivot_radius:f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginAssistCapture {
     pub native_margin_readout: Vec<f64>,
     /// Producer identity and measured consumer prefixes for a homogeneous threshold.
     /// The normal binder verifies the installed producer and gain-compensated reader.
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub homogeneous_rail: Option<Box<portia_arch::wire::RailConsumerWitness>>,
+    /// Rail floor and actuator radius measured using the independent fit fold.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub fit_scale: Option<MarginFitScale>,
     pub unit_bias_readout: Vec<f64>,
     pub commitment_readout: Vec<f64>,
     pub target_margin: f64,
@@ -58,11 +68,18 @@ impl MarginAssistCapture {
         let axis = normalize_unit_vec(direction).ok_or_else(|| invalid("zero direction"))?;
         // SiLU(kx)/k approximates ReLU with maximum absolute error < 0.279/k.
         // The difference of two such hinges saturates at one deficit unit.
-        let steepness = 64.;
-        let radius = (0..cap.pos_residuals.nrows())
-            .map(|i| l2_norm(cap.pos_residuals.row(i)))
-            .sum::<f64>()
-            / cap.pos_residuals.nrows() as f64;
+        // On a homogeneous rail, gate arguments are multiplied by the local
+        // reference r and commitment is near 1/r. Thus the relative error
+        // of two hinges is bounded by 2 * 0.279 / (k*r). Use only the
+        // positive fit-fold floor; the independent guard is evaluated below.
+        let floor=self.fit_scale.as_ref().map_or(1.,|scale|scale.reference_floor);
+        if !floor.is_finite() || floor<=0. || (self.fit_scale.is_some() && self.homogeneous_rail.is_none()) {
+            return Err(invalid("invalid fit-fold homogeneous rail floor"));
+        }
+        let steepness = 64. / floor;
+        let radius = self.fit_scale.as_ref().map_or_else(|| {
+            (0..cap.pos_residuals.nrows()).map(|i|l2_norm(cap.pos_residuals.row(i))).sum::<f64>()/cap.pos_residuals.nrows() as f64
+        },|scale|scale.mean_pivot_radius);
         if !radius.is_finite() || radius <= 0. {
             return Err(invalid("invalid pivot residual radius"));
         }
@@ -206,11 +223,13 @@ impl MarginAssistCapture {
         }
         for i in 0..released.nrows() {
             let row = released.row(i);
-            if self.homogeneous_rail.is_some() {
+            let reference = if self.homogeneous_rail.is_some() {
                 let rail=dot_f64(&self.unit_bias_readout,row);
                 if !rail.is_finite() || rail<=0. {return Err(invalid("unobserved homogeneous rail at a release control"));}
-            }
-            let commitment = dot_f64(&self.commitment_readout, row);
+                rail
+            } else {1.};
+            // The physical saturation is reference * commitment on both pivot and release.
+            let commitment = reference * dot_f64(&self.commitment_readout, row);
             if !commitment.is_finite() || commitment.abs() > 0.01 {
                 return Err(invalid(
                     "commitment readout remained active beyond the pivot",
@@ -277,7 +296,8 @@ mod tests {
             layer,
             MarginAssistCapture {
                 native_margin_readout: vec![0., 1., 0., 0.],
-                homogeneous_rail: None,
+                fit_scale: None,
+            homogeneous_rail: None,
                 unit_bias_readout: vec![1., 0., 0., 0.],
                 commitment_readout: vec![0., 0., 1., 0.],
                 target_margin: 1.,
@@ -331,7 +351,7 @@ mod tests {
         };
         let reference=RailConsumerWitness{frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
             rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],baseline:substrate.clone(),request_sha256:String::new(),producer:substrate,capture_file:String::new(),capture_sha256:String::new()};
-        let envelope=MarginAssistCapture{homogeneous_rail:Some(Box::new(reference)),unit_bias_readout:vec![1.,0.,0.,0.],
+        let envelope=MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(reference)),unit_bias_readout:vec![1.,0.,0.,0.],
             native_margin_readout:vec![0.,1.,0.,0.],commitment_readout:vec![0.,0.,1.,0.],target_margin:1.,saturation_deficit:1.};
         let rows=|name,input:&[[f64;4]]| StateMatrix::from_rows(name,&input.iter().map(|x|x.to_vec()).collect::<Vec<_>>()).unwrap();
         // Both deficient rows have native margin / rail = 1/2. Their

@@ -114,6 +114,22 @@ impl CaptureRegistry {
     pub fn bind_installed_margin_assist(&mut self, trigger: TriggerHandle, layer: LayerIndex, envelope: crate::solvers::mlp::margin::MarginAssistCapture, checkpoint: &std::path::Path) -> Result<(), V2CompilerError> {
         let witness=envelope.homogeneous_rail.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("missing homogeneous rail witness".into()))?;
         let reader=Self::installed_margin_reader(checkpoint,layer,witness)?;
+        self.bind_verified_margin(trigger,layer,envelope,&reader)
+    }
+
+    pub(crate) fn fit_installed_margin(&mut self, trigger:TriggerHandle, layer:LayerIndex, checkpoint:&std::path::Path, rail:&portia_arch::wire::RailConsumerWitness, rows:&crate::solvers::mlp::margin::observed::MarginRows<'_>) -> Result<(),V2CompilerError> {
+        let reader=Self::installed_margin_reader(checkpoint,layer,rail)?;
+        let envelope=if let Some(frozen)=self.margin_assists.get(&(trigger,layer)) {
+            if frozen.homogeneous_rail.as_deref()!=Some(rail) {return Err(V2CompilerError::WireIntegrity("counterfactual substituted another margin rail".into()));}
+            rows.verify(frozen)?;
+            frozen.clone()
+        } else {
+            rows.fit(rail,reader.iter().copied().map(f64::from).collect())?
+        };
+        self.bind_verified_margin(trigger,layer,envelope,&reader)
+    }
+
+    fn bind_verified_margin(&mut self,trigger:TriggerHandle,layer:LayerIndex,envelope:crate::solvers::mlp::margin::MarginAssistCapture,reader:&[f32])->Result<(),V2CompilerError> {
         if reader.len()!=envelope.unit_bias_readout.len() || reader.iter().zip(&envelope.unit_bias_readout).any(|(&actual,&given)|f64::from(actual)!=given) {
             return Err(V2CompilerError::WireIntegrity("margin readout differs from the installed gain-compensated rail at its pre-MLP consumer".into()));
         }
