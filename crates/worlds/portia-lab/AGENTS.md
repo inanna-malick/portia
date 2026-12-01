@@ -31,7 +31,7 @@
 - `src/synth_user/`: deterministic, Luna and OpenAI transports, rewrites and coroner integration.
 - `src/lab_cli/runner.rs`: Rust AST sweeps and combined nursery reports. `tests.rs` exercises the real unified parser and dispatch modes.
 
-`tests/fixtures/public_worker/grammar_timing.py` measures cold matcher construction and warm sibling acquisition on saved public-worker grammars for local checkpoint tokenizers. Its JSON records every wall-time sample and the slowest shape.
+`tests/fixtures/public_worker/grammar_timing.py` measures cold matcher construction and warm sibling acquisition on saved public-worker grammars for local checkpoint tokenizers. Run both effective Base and Post checkpoint tokenizers with an inclusive 350 ms cold-acquisition ceiling and an exclusive 5 ms warm-clone limit on every wall sample. The JSON includes every wall and thread-CPU sample, the slowest shape, and native compiler limits. A matcher error fails the run.
 
 ## Trunk-Grafting Guidance & Invariants
 

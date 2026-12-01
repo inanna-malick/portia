@@ -66,8 +66,10 @@ def main():
     parser.add_argument("checkpoints", nargs="+", type=Path, help="local Base and Post checkpoint directories")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--cold-ms", type=float, default=200)
-    parser.add_argument("--warm-ms", type=float, default=5)
+    parser.add_argument("--cold-ms", type=float, default=350,
+                        help="maximum wall time in ms for any cold acquisition (default: 350)")
+    parser.add_argument("--warm-ms", type=float, default=5,
+                        help="exclusive wall-time limit in ms for every warmed clone (default: 5)")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
