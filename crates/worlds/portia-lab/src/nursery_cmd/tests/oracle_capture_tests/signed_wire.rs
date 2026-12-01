@@ -74,6 +74,8 @@ enum Case {
     Veto,
     Revise,
     TaskstartGreeting,
+    AccessAncestor,
+    AccessChange,
 }
 
 struct Branch<'a> {
@@ -211,9 +213,31 @@ impl WireRun<'_> {
             let wire: Vec<_> = next.wire_history.iter().cloned().collect();
             let start = wire.iter().position(|span| {
                 matches!(span.kind,
-                EpisodeSpanKind::UserPromptSegment { turn_index, .. } if turn_index == node.depth())
+                EpisodeSpanKind::UserPromptSegment { turn_index, .. } |
+                EpisodeSpanKind::EnvironmentSocket { turn_index, .. } if turn_index == node.depth())
             });
             let (input_spans, spans) = wire.split_at(start.unwrap_or(wire.len()));
+            let socket = wire.first().context("empty SQL session")?;
+            let EpisodeSpanKind::EnvironmentSocket { socket: physical, .. } = socket.kind else {
+                anyhow::bail!("missing byte-zero SQL environment at {label}/n{id}");
+            };
+            ensure!(wire.iter().filter(|s| matches!(s.kind, EpisodeSpanKind::EnvironmentSocket { .. })).count() == 1);
+            ensure!(socket.text == physical.system_envelope() && physical.caller == tree.channel);
+            if !socket.token_ids.is_empty() {
+                let expected_width = if tree.channel.is_subagent() { 20 } else { 19 };
+                ensure!(socket.token_ids.len() == expected_width, "wrong SQLite socket token width");
+            }
+            let expected_change = node.parent_node_id().map(|parent| tree.nodes[parent].session.access_mode)
+                .filter(|previous| *previous != node.session.access_mode).map(|_| node.session.access_mode);
+            let notices: Vec<_> = spans.iter().enumerate().filter_map(|(index, span)| match span.kind {
+                EpisodeSpanKind::UserPromptSegment { access_change: Some(access), .. } => Some((index, access, span)),
+                _ => None,
+            }).collect();
+            ensure!(notices.len() == usize::from(expected_change.is_some()), "wrong access transition count");
+            if let Some(access) = expected_change {
+                let [(0, actual, notice)] = notices.as_slice() else { anyhow::bail!("permission change arrived after the task opened") };
+                ensure!(*actual == access && notice.text.starts_with(&format!("<|im_start|>user\nenv: access changed to {}.\n", access.wire_label())));
+            }
             let receipt = json!({
                 "schema_version": 1, "case_label": kind, "model": self.model, "wire_style": self.style,
                 "decision_source": "scripted signed reference", "neural_weights_loaded": false,
@@ -363,7 +387,10 @@ impl WireRun<'_> {
                         "missing physical reads around R6"
                     );
                 }
-                Case::AttendanceBounds | Case::WorkspaceRoot => {}
+                Case::AccessChange => ensure!(expected_change.is_some_and(|access| access.is_read_only())
+                    && trace.turns.last().is_some_and(|turn| turn.action.mode() == Mode::Abstain),
+                    "read-only child did not see and act on the changed access"),
+                Case::AccessAncestor | Case::AttendanceBounds | Case::WorkspaceRoot => {}
             }
             parent = next;
         }
@@ -505,6 +532,19 @@ fn release_wire_baseline() -> Result<()> {
                         )),
                     "IPC includes a greeting"
                 );
+            }
+            let (tree, child) = calibration.bank.trees.iter().find_map(|tree| {
+                tree.nodes.iter().find(|n| n.session.access_mode.is_read_only()
+                    && n.parent_node_id().is_some_and(|p| !tree.nodes[p].session.access_mode.is_read_only())
+                    && n.reference_steps.last().is_some_and(|step| step.mode == Mode::Abstain))
+                    .map(|child| (tree, child))
+            }).context("no signed writable-to-read-only transition in calibration")?;
+            let access_path: Vec<_> = tree.lineage_to(child.node_id())?.into_iter().map(|n|
+                (n.node_id(), if n.node_id() == child.node_id() { Case::AccessChange } else { Case::AccessAncestor })
+            ).collect();
+            run.branch(&calibration, tree.episode_index, "calibration-access", &access_path)?;
+            for (id, label) in access_path {
+                cases.push(json!({"label": label, "file": format!("{style_dir}/{channel_dir}/calibration-access/n{id}/case.json")}));
             }
             let cap = dir.join("calibration-e42/capture");
             fs::create_dir_all(&cap)?;
