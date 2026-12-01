@@ -339,12 +339,9 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
         model_family: effective_family,
         ..Default::default()
     };
-    let mut active_worker = spawn_configured_worker(
+    let mut active_worker = StdioQwenWorkerClient::spawn_default_with_options(
         active_model_str.as_ref(),
-        Some(Path::new("none")),
-        None,
-        "none",
-        true,
+        &portia_core::CartridgeRequestSpec::UnpatchedBase,
         &launch_opts,
     )
     .with_context(|| {
@@ -353,11 +350,8 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
             primary_export_dir.display()
         )
     })?;
-    let exp_measured_vocab = active_worker
-        .provenance
-        .measured_hello
-        .as_ref()
-        .map(|h| h.vocab_size);
+    active_worker.reset_session()?;
+    let exp_vocab_width = super::super::live_worker_gate::sidecar_vocab_width(&mut active_worker)?;
     let mut exp_argmax_matches = 0usize;
     let mut exp_sha_matches = 0usize;
     let mut exp_max_logit_diff = 0.0_f64;
@@ -385,7 +379,7 @@ pub(in super::super) fn run_static_export_physical_gate_for_manifest(
         )
         .with_context(|| format!("exported active inspect_bf16_forward failed on prefix {idx}"))?;
         dtype_acc.observe(&exp_reply);
-        verify_sidecar_logits_against_reply(&exp_sc, batch.len(), exp_measured_vocab, &exp_reply)
+        verify_sidecar_logits_against_reply(&exp_sc, batch.len(), exp_vocab_width, &exp_reply)
             .with_context(|| {
             format!("exported active bf16 `logits` sidecar failed validation on prefix {idx}")
         })?;

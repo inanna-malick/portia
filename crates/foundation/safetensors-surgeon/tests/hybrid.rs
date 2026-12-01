@@ -2,7 +2,8 @@ use proptest::prelude::*;
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use safetensors_surgeon::{
     apply_checkpoint_patch, LayerMlpAppendSpec, OutputStrategy, Qwen35AttentionPayload,
-    Qwen35DeltaPayload, Qwen35GqaPayload, Qwen35HybridWidenPlan,
+    Qwen35DeltaPayload, Qwen35GeometryWitness, Qwen35GqaPayload, Qwen35HybridWidenPlan,
+    Qwen35LayerType,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -294,7 +295,7 @@ impl Case {
             spec.attention_payloads
                 .insert(1, Qwen35AttentionPayload::Gqa(a));
         }
-        let mut cfg = json!({"hidden_size":h, "intermediate_size":m, "num_hidden_layers":2,
+        let mut cfg = json!({"model_type":"qwen3_5_text", "hidden_size":h, "intermediate_size":m, "num_hidden_layers":2,
             "num_key_value_heads":heads,"num_attention_heads":heads*q_group,"head_dim":dim,
             "linear_num_key_heads":heads,"linear_num_value_heads":vheads,"linear_key_head_dim":dim,
             "linear_value_head_dim":vdim,"layer_types":["linear_attention","full_attention"],"attention_bias":optional});
@@ -355,6 +356,66 @@ proptest! {
 }
 
 #[test]
+fn geometry_witness_requires_an_explicit_supported_model_family() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.json");
+    let case = Case {
+        h: 3,
+        dim: 2,
+        group: 2,
+        heads: 2,
+        added: 1,
+        nested: true,
+        optional: true,
+        custom: false,
+    };
+    let (_, mut doc, _) = case.build();
+    // An outer Qwen VLM and its nested dense-text config use distinct HF model types.
+    write_json(&config, &doc);
+    let valid = Qwen35GeometryWitness::read(temp.path()).unwrap();
+    assert_eq!(
+        valid.layer_types().collect::<Vec<_>>(),
+        [
+            Qwen35LayerType::LinearAttention,
+            Qwen35LayerType::FullAttention
+        ]
+    );
+    assert_eq!(valid.layer_type(2), None);
+    let mut wrong_mirror = doc.clone();
+    wrong_mirror["hidden_size"] = json!(99);
+    write_json(&config, &wrong_mirror);
+    assert!(Qwen35GeometryWitness::read(temp.path()).is_err());
+
+
+    for (root, text) in [
+        (Some("qwen3_5"), None),
+        (None, Some("qwen3_5_text")),
+        (Some("llama"), Some("qwen3_5_text")),
+        (Some("qwen3_5"), Some("llama")),
+        (None, None),
+    ] {
+        doc.as_object_mut().unwrap().remove("model_type");
+        doc["text_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model_type");
+        if let Some(root) = root {
+            doc["model_type"] = json!(root);
+        }
+        if let Some(text) = text {
+            doc["text_config"]["model_type"] = json!(text);
+        }
+        write_json(&config, &doc);
+        match (root, text) {
+            (Some("qwen3_5"), None) | (None, Some("qwen3_5_text")) => {
+                assert_eq!(Qwen35GeometryWitness::read(temp.path()).unwrap(), valid)
+            }
+            _ => assert!(Qwen35GeometryWitness::read(temp.path()).is_err()),
+        }
+    }
+}
+
+#[test]
 fn malformed_layouts_and_stale_plans_leave_destinations_alone() {
     let case = Case {
         h: 3,
@@ -407,6 +468,11 @@ fn malformed_layouts_and_stale_plans_leave_destinations_alone() {
         delta.a_log = Some(value);
         assert!(malformed.into_patch_plan(&input).is_err());
     }
+    let q_norm = "model.language_model.layers.1.self_attn.q_norm.weight";
+    let missing_norm = fixture.0.remove(q_norm).unwrap();
+    fixture.save(&input, Dtype::F16, true);
+    assert!(spec.clone().into_patch_plan(&input).is_err());
+    fixture.0.insert(q_norm.into(), missing_norm);
     let bias = fixture
         .0
         .remove("model.language_model.layers.0.linear_attn.dt_bias")

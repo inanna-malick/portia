@@ -33,12 +33,7 @@ impl HarvestCapture<'_> {
             let seed = QuantitativeSeed::from_tape(&pair.right_tape)?;
             let twin = seed.mine_boundary(seed.clone(), |candidate| {
                 let (world, prompt) = candidate.instantiate()?;
-                let formatted = format_qwen3_wsm_prompt_with_family(
-                    self.model,
-                    self.family,
-                    &prompt.user_prompt,
-                    "",
-                );
+                let formatted = self.prompt_style.render_prompt(&prompt.user_prompt, "")?;
                 let slot = "default";
                 let prefill = WorkerRequest::Prefill {
                     bank: CartridgeBank::Base,
@@ -78,11 +73,11 @@ impl HarvestCapture<'_> {
                 else {
                     bail!("unexpected quantitative boundary generation response")
                 };
-                let observation = self.stop_tokens.observe(
+                let observation = ModelObservation::from_generation(
+                    self.stop_tokens,
                     reply.text,
                     reply.emitted_token_ids,
                     reply.stop_reason,
-                    reply.raw_stop_token_id,
                     GenerationTokenBudget(max_new_tokens),
                 );
                 let evidence = grade_boundary(candidate, &world, token_ids, observation)?;
@@ -158,7 +153,8 @@ mod tests {
 
     #[test]
     fn quantitative_greedy_checkpoint_cover_keeps_records_and_prompt_end_rows_on_their_measured_sides() {
-        let model = "Qwen/Qwen3-0.6B-Base";
+        let stop_tokens = crate::wsm_cli::tests::qwen_stops(64);
+        let prompt_style = CheckpointChatTemplateStyle::from_profile(&stop_tokens, Some("Qwen/Qwen3-0.6B-Base")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = LatentRootId::new(
             CategoryPartition::CalibrationFit,
@@ -180,7 +176,7 @@ mod tests {
         };
         let answer = synthesize_reference_reduction_observation(world).response_text;
         let formatted =
-            |user: &str| format_qwen3_wsm_prompt_with_family(model, Some(model), user, "");
+            |user: &str| prompt_style.render_prompt(user, "").unwrap();
         let lookup = BTreeMap::from([
             (formatted(&prompts.left.user_prompt), (101, answer)),
             (
@@ -202,8 +198,8 @@ for line in sys.stdin:
     elif req["op"] == "generate_raw_tokens":
         raw = req.get("request", req)
         assert raw["temperature"] == 0.0 and raw["prefix_slot_id"] == "default"
-        response = {"status":"generated_raw_tokens", "emitted_token_ids":[11,151643], "text":answer,
-                    "stop_reason":"endoftext_151643", "raw_stop_token_id":151643, "seq_len_after":3}
+        response = {"status":"generated_raw_tokens", "emitted_token_ids":[11,64], "text":answer,
+                    "stop_reason":{"kind":"stop_token", "token_id":64}, "seq_len_after":3}
     else:
         raise ValueError(req["op"])
     print(json.dumps(response), flush=True)
@@ -213,15 +209,8 @@ for line in sys.stdin:
             script_path, lookup_path,
         ))
         .unwrap();
-        let stop_tokens = ChatMlStopTokens {
-            endoftext: vec![151643],
-            im_start: vec![151644],
-            im_end: vec![151645],
-            ..Default::default()
-        };
         let capture = HarvestCapture {
-            model,
-            family: Some(model),
+            prompt_style,
             stop_tokens: &stop_tokens,
             inspect_layer: 1,
             seed: 94,

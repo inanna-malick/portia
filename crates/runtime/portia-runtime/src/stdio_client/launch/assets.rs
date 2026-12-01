@@ -105,8 +105,7 @@ pub(super) fn candidate_asset_roots() -> Vec<PathBuf> {
 
 #[must_use]
 pub fn resolve_explicit_cartridge_against_roots(explicit: &Path) -> PathBuf {
-    if is_unpatched_base_or_stock_sentinel(explicit) || explicit.is_file() || explicit.is_absolute()
-    {
+    if explicit.is_file() || explicit.is_absolute() {
         return explicit.to_path_buf();
     }
     candidate_asset_roots()
@@ -146,23 +145,20 @@ pub(super) fn resolve_worker_cartridge_path_from_spec(
     model: &str,
     effective_spec: &CartridgeRequestSpec,
     options: &WorkerLaunchOptions,
-) -> Result<PathBuf> {
+) -> Result<Option<PathBuf>> {
     let normalized_model = normalize_model_identifier(model);
     let norm_opts = normalize_launch_options_family(options);
     let family = resolve_model_family(&normalized_model, norm_opts.model_family.as_deref())
         .map_err(RuntimeError::from_env_error)?;
     match effective_spec {
-        CartridgeRequestSpec::UnpatchedBase => Ok(PathBuf::from("none")),
+        CartridgeRequestSpec::UnpatchedBase => Ok(None),
         CartridgeRequestSpec::ExplicitFile(exp) => {
-            if is_unpatched_base_or_stock_sentinel(exp) {
-                return Ok(PathBuf::from("none"));
-            }
             if exp.is_file() {
-                return Ok(exp.clone());
+                return Ok(Some(std::path::absolute(exp)?));
             }
             if exp.is_relative() {
                 if let Some(found) = roots.iter().map(|r| r.join(exp)).find(|p| p.is_file()) {
-                    return Ok(found);
+                    return Ok(Some(found));
                 }
             }
             Err(ModelIdentityError::missing_cartridge(
@@ -180,14 +176,14 @@ pub(super) fn resolve_worker_cartridge_path_from_spec(
                     .map(|root| root.join("artifacts").join(filename))
                     .find(|path| path.is_file())
                 {
-                    return Ok(found);
+                    return Ok(Some(found));
                 }
             }
             if is_inkling_model_identifier(&normalized_model)
                 || family.as_ref().is_some_and(ModelFamily::is_inkling)
                 || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
             {
-                return Ok(PathBuf::from("none"));
+                return Ok(None);
             }
             Err(
                 ModelIdentityError::missing_cartridge(normalized_model, family.as_ref(), None)
@@ -197,21 +193,9 @@ pub(super) fn resolve_worker_cartridge_path_from_spec(
     }
 }
 
-fn resolve_worker_cartridge_path_with_roots(
-    roots: &[PathBuf],
-    model: &str,
-    cartridge: Option<&Path>,
-    options: &WorkerLaunchOptions,
-) -> Result<PathBuf> {
-    let effective_spec = resolve_effective_cartridge_request_spec(
-        &CartridgeRequestSpec::from_optional_cli_path(cartridge),
-    );
-    resolve_worker_cartridge_path_from_spec(roots, model, &effective_spec, options)
-}
-
 #[must_use]
-pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<&Path>) -> String {
-    match CartridgeRequestSpec::from_optional_cli_path(cartridge) {
+pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: &CartridgeRequestSpec) -> String {
+    match cartridge {
         CartridgeRequestSpec::UnpatchedBase => return "none (Base W_0)".to_string(),
         CartridgeRequestSpec::ExplicitFile(p) => return p.display().to_string(),
         CartridgeRequestSpec::AutoDefaultForModel => {}
@@ -219,7 +203,7 @@ pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<
     if let Ok(env_cart) = std::env::var("PORTIA_CARTRIDGE_JSON") {
         let trimmed = env_cart.trim();
         if !trimmed.is_empty() {
-            if is_unpatched_base_or_stock_sentinel(Path::new(trimmed)) {
+            if is_unpatched_base_cartridge_sentinel(Path::new(trimmed)) {
                 return "none (Base W_0, env)".to_string();
             }
             return format!("{trimmed} (env)");
@@ -241,13 +225,13 @@ pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<
 }
 
 #[must_use]
-pub fn resolve_default_cartridge_label(cartridge: Option<&Path>) -> String {
+pub fn resolve_default_cartridge_label(cartridge: &CartridgeRequestSpec) -> String {
     resolve_default_cartridge_label_for_model("Qwen/Qwen3.5-0.8B-Base", cartridge)
 }
 
 pub fn resolve_default_worker_argv(
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
 ) -> Result<(String, Vec<String>)> {
     resolve_worker_argv_with_options(model, cartridge, &WorkerLaunchOptions::default())
 }
@@ -256,7 +240,7 @@ pub(super) fn build_worker_argv_with_resolved(
     roots: &[PathBuf],
     normalized_model: String,
     resolved_family: Option<&ModelFamily>,
-    resolved_cart: &Path,
+    resolved_cart: Option<&Path>,
     options: &WorkerLaunchOptions,
 ) -> (String, Vec<String>) {
     let python_bin = std::env::var("PORTIA_PYTHON")
@@ -305,7 +289,7 @@ pub(super) fn build_worker_argv_with_resolved(
         "--model-path".into(),
         normalized_model,
         "--cartridge-json".into(),
-        resolved_cart.to_string_lossy().into_owned(),
+        resolved_cart.map_or_else(|| "none".to_string(), |p| p.to_string_lossy().into_owned()),
     ];
     if let Some(family) = &options.model_family {
         args.extend(["--model-family".into(), normalize_model_identifier(family)]);
@@ -318,7 +302,7 @@ pub(super) fn build_worker_argv_with_resolved(
 
 pub(super) fn resolve_worker_argv_with_options(
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
     options: &WorkerLaunchOptions,
 ) -> Result<(String, Vec<String>)> {
     let roots = candidate_asset_roots();
@@ -328,17 +312,17 @@ pub(super) fn resolve_worker_argv_with_options(
         resolve_model_family(&normalized_model, norm_opts.model_family.as_deref())
             .map_err(RuntimeError::from_env_error)?;
     let resolved_cart =
-        resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, &norm_opts)?;
+        resolve_worker_cartridge_path_from_spec(&roots, model, &resolve_effective_cartridge_request_spec(cartridge), &norm_opts)?;
     Ok(build_worker_argv_with_resolved(
         &roots,
         normalized_model,
         resolved_family.as_ref(),
-        &resolved_cart,
+        resolved_cart.as_deref(),
         &norm_opts,
     ))
 }
 
-pub fn resolve_default_worker_command(model: &str, cartridge: Option<&Path>) -> Result<String> {
+pub fn resolve_default_worker_command(model: &str, cartridge: &CartridgeRequestSpec) -> Result<String> {
     let (python_bin, args) = resolve_default_worker_argv(model, cartridge)?;
     let mut parts = vec![python_bin];
     for a in args {

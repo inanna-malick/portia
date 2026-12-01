@@ -1,90 +1,129 @@
 use super::{exists, io_error, json};
 use crate::SurgeonError;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-/// Load a Hugging Face tokenizer from a checkpoint directory, its `tokenizer.json`, or a
-/// standalone backend export. The checkpoint's decoder may extend its vocabulary and specify
-/// token matching flags. A separately named export already includes those settings.
+const MATCH_FLAGS: [&str; 5] = ["special", "single_word", "lstrip", "rstrip", "normalized"];
+
+struct CheckpointTokenizer {
+    effective: Value,
+    unchanged_bytes: Option<Vec<u8>>,
+}
+
+/// Load a checkpoint's vocabulary plus its sibling added-token decoder. Standalone backend
+/// exports already contain the effective settings. Unchanged files retain their exact bytes.
 pub fn read_checkpoint_tokenizer(path: &Path) -> Result<Vec<u8>, SurgeonError> {
+    let tokenizer = load(path)?;
+    match tokenizer.unchanged_bytes {
+        Some(bytes) => Ok(bytes),
+        None => serde_json::to_vec(&tokenizer.effective).map_err(|source| SurgeonError::Json {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// Read the same validated backend as a JSON value for checkpoint profile consumers.
+pub fn read_checkpoint_tokenizer_value(path: &Path) -> Result<Value, SurgeonError> {
+    Ok(load(path)?.effective)
+}
+
+fn load(path: &Path) -> Result<CheckpointTokenizer, SurgeonError> {
     let file = if path.is_dir() {
         path.join("tokenizer.json")
     } else {
         path.to_owned()
     };
     let bytes = std::fs::read(&file).map_err(|e| io_error(&file, e))?;
+    let mut effective: Value =
+        serde_json::from_slice(&bytes).map_err(|source| SurgeonError::Json {
+            path: file.clone(),
+            source,
+        })?;
+    let mut unchanged_bytes = Some(bytes);
     let config = file.with_file_name("tokenizer_config.json");
-    if file.file_name().is_none_or(|s| s != "tokenizer.json") || !exists(&config)? {
-        return Ok(bytes);
+    if file
+        .file_name()
+        .is_some_and(|name| name == "tokenizer.json")
+        && exists(&config)?
+    {
+        let mut config_doc = json(&config)?;
+        let invalid = |detail: String| {
+            SurgeonError::TokenizerMismatch(format!("{}: {detail}", config.display()))
+        };
+        let fields = config_doc
+            .as_object_mut()
+            .ok_or_else(|| invalid("expected a tokenizer config object".into()))?;
+        if let Some(decoder) = fields.remove("added_tokens_decoder") {
+            let Value::Object(entries) = decoder else {
+                return Err(invalid("expected an added_tokens_decoder object".into()));
+            };
+            if !entries.is_empty() {
+                merge_decoder(&mut effective, entries).map_err(invalid)?;
+                unchanged_bytes = None;
+            }
+        }
     }
-    let mut config_doc = json(&config)?;
-    let invalid = |message: String| {
-        SurgeonError::TokenizerMismatch(format!("{}: {message}", config.display()))
-    };
-    let config_fields = config_doc
-        .as_object_mut()
-        .ok_or_else(|| invalid("expected a tokenizer config object".into()))?;
-    let Some(decoder) = config_fields.remove("added_tokens_decoder") else {
-        return Ok(bytes);
-    };
-    let Value::Object(entries) = decoder else {
-        return Err(invalid("expected an added_tokens_decoder object".into()));
-    };
-    if entries.is_empty() {
-        return Ok(bytes);
-    }
-    let mut doc: Value = serde_json::from_slice(&bytes).map_err(|source| SurgeonError::Json {
-        path: file.clone(),
-        source,
-    })?;
-    let added = merge_decoder(&mut doc, entries).map_err(invalid)?;
-    validate_bindings(&doc["model"]["vocab"], &added).map_err(invalid)?;
-    doc["added_tokens"] = Value::Array(added.into_values().collect());
-    serde_json::to_vec(&doc).map_err(|source| SurgeonError::Json { path: file, source })
+    validate_effective_tokenizer(&effective)?;
+    Ok(CheckpointTokenizer {
+        effective,
+        unchanged_bytes,
+    })
 }
 
-fn merge_decoder(
-    doc: &mut Value,
-    entries: Map<String, Value>,
-) -> Result<BTreeMap<u32, Value>, String> {
+fn token_id(token: &Value) -> Result<u32, String> {
+    token["id"]
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or_else(|| "invalid added token ID".to_owned())
+}
+
+fn merge_decoder(doc: &mut Value, entries: Map<String, Value>) -> Result<(), String> {
+    let doc = doc
+        .as_object_mut()
+        .ok_or_else(|| "expected tokenizer object".to_owned())?;
     let mut by_id = BTreeMap::new();
-    if let Some(added) = doc.get_mut("added_tokens") {
-        let added = added
-            .as_array_mut()
-            .ok_or_else(|| "expected an added_tokens array".to_owned())?;
-        for token in std::mem::take(added) {
-            let id = token["id"]
-                .as_u64()
-                .and_then(|id| u32::try_from(id).ok())
-                .ok_or_else(|| "invalid added token ID".to_owned())?;
+    if let Some(added) = doc.remove("added_tokens") {
+        let Value::Array(tokens) = added else {
+            return Err("expected an added_tokens array".into());
+        };
+        for token in tokens {
+            let id = token_id(&token)?;
             if by_id.insert(id, token).is_some() {
                 return Err(format!("duplicate added token ID {id}"));
             }
         }
     }
-    for (key, mut token) in entries {
+    for (key, token) in entries {
         let id = key
             .parse::<u32>()
             .map_err(|_| format!("invalid decoder ID {key:?}"))?;
         if id.to_string() != key {
             return Err(format!("noncanonical decoder ID {key:?}"));
         }
-        let fields = token
-            .as_object_mut()
-            .ok_or_else(|| format!("expected token object at {id}"))?;
+        let Value::Object(mut fields) = token else {
+            return Err(format!("expected token object at {id}"));
+        };
         let content = fields
             .get("content")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("missing token content at {id}"))?;
-        if by_id
-            .get(&id)
-            .is_some_and(|old| old["content"].as_str() != Some(content))
-        {
-            return Err(format!(
-                "decoder token {content:?} conflicts with checkpoint ID {id}"
-            ));
+            .ok_or_else(|| format!("missing decoder token content at {id}"))?;
+        if let Some(old) = by_id.get(&id) {
+            if old["content"].as_str() != Some(content) {
+                return Err(format!(
+                    "decoder token {content:?} conflicts with checkpoint ID {id}"
+                ));
+            }
+            for flag in MATCH_FLAGS {
+                if let Some(original) = old.get(flag) {
+                    if fields.get(flag).is_some_and(|other| other != original) {
+                        return Err(format!("conflicting {flag} at token {id}"));
+                    }
+                    fields.insert(flag.into(), original.clone());
+                }
+            }
         }
         if fields
             .get("id")
@@ -93,80 +132,112 @@ fn merge_decoder(
             return Err(format!("decoder token has conflicting ID at {id}"));
         }
         fields.insert("id".into(), id.into());
-        let special = bool_field(fields, "special", false)?;
-        for field in ["single_word", "lstrip", "rstrip", "normalized"] {
-            bool_field(fields, field, field == "normalized" && !special)?;
+        for flag in MATCH_FLAGS {
+            let default = flag == "normalized" && fields["special"] == Value::Bool(false);
+            fields.entry(flag).or_insert(Value::Bool(default));
         }
-        by_id.insert(id, token);
+        by_id.insert(id, fields.into());
     }
-
-    Ok(by_id)
+    doc.insert(
+        "added_tokens".into(),
+        Value::Array(by_id.into_values().collect()),
+    );
+    Ok(())
 }
 
-// tokenizers assigns missing pieces in numeric order when deserializing. A gap or a
-// spelling at two different IDs would silently select a different embedding row.
-fn validate_bindings(vocab: &Value, by_id: &BTreeMap<u32, Value>) -> Result<(), String> {
-    let mut content_ids = BTreeMap::new();
-    for (&id, token) in by_id {
-        let content = token["content"]
-            .as_str()
-            .ok_or_else(|| format!("missing token content at {id}"))?;
-        if content_ids.insert(content, id).is_some() {
-            return Err(format!("duplicate added token spelling {content:?}"));
-        }
-    }
-    let mut in_model = BTreeSet::new();
-    let mut check_model_piece = |piece: &str, id: u64| -> Result<(), String> {
-        let id = u32::try_from(id).map_err(|_| "model token ID overflows u32".to_owned())?;
-        if let Some(expected) = content_ids.get(piece) {
-            if *expected != id {
+/// Validate the embedding-row assignments of an effective Hugging Face tokenizer,
+/// including a standalone worker-exported backend received in memory.
+pub fn validate_effective_tokenizer(doc: &Value) -> Result<(), SurgeonError> {
+    validate_bindings(doc).map_err(SurgeonError::TokenizerMismatch)
+}
+
+fn validate_bindings(doc: &Value) -> Result<(), String> {
+    let vocab = &doc["model"]["vocab"];
+    let base_size = match vocab {
+        Value::Object(entries) => entries.len(),
+        Value::Array(entries) => entries.len(),
+        _ => return Err("missing model vocabulary".to_owned()),
+    };
+    let mut next_id = base_size;
+    let mut added_ids = HashMap::new();
+    let mut added_names = HashMap::new();
+    if let Some(tokens) = doc.get("added_tokens") {
+        let tokens = tokens
+            .as_array()
+            .ok_or_else(|| "expected an added_tokens array".to_owned())?;
+        for token in tokens {
+            let id = token_id(token)?;
+            let name = token["content"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("missing token content at {id}"))?;
+            // Hugging Face assigns new rows in array order when loading a backend.
+            if id as usize >= base_size {
+                if id as usize != next_id {
+                    return Err(format!("added token {id} would be assigned ID {next_id}"));
+                }
+                next_id += 1;
+            }
+            if added_ids.insert(id, name).is_some() || added_names.insert(name, id).is_some() {
                 return Err(format!(
-                    "model assigns {piece:?} to {id}, decoder assigns {expected}"
+                    "duplicate added token ID or spelling at {id} ({name:?})"
                 ));
             }
-            in_model.insert(id);
-        } else if by_id.contains_key(&id) {
+            for flag in MATCH_FLAGS {
+                if token.get(flag).is_some_and(|v| !v.is_boolean()) {
+                    return Err(format!("added token {id} {flag} must be a boolean"));
+                }
+            }
+        }
+    }
+
+    let check_binding = |piece: &str, id: u32| -> Result<(), String> {
+        if added_names.get(piece).is_some_and(|other| *other != id)
+            || added_ids.get(&id).is_some_and(|other| *other != piece)
+        {
             return Err(format!(
-                "model token {piece:?} conflicts with added token at {id}"
+                "model token {piece:?} at {id} conflicts with added token bindings"
             ));
         }
         Ok(())
     };
-    let mut next_id = match vocab {
+    match vocab {
         Value::Object(vocab) => {
+            let mut used = vec![false; vocab.len()];
             for (piece, id) in vocab {
-                check_model_piece(
-                    piece,
-                    id.as_u64()
-                        .ok_or_else(|| "invalid model token ID".to_owned())?,
-                )?;
+                let id = id
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .ok_or_else(|| format!("invalid model token ID for {piece:?}"))?;
+                let slot = used.get_mut(id as usize).ok_or_else(|| {
+                    format!(
+                        "model token ID {id} exceeds vocabulary of {} entries",
+                        vocab.len()
+                    )
+                })?;
+                if std::mem::replace(slot, true) {
+                    return Err(format!("duplicate model token ID {id}"));
+                }
+                check_binding(piece, id)?;
             }
-            vocab.len()
         }
         Value::Array(vocab) => {
+            let mut names = HashSet::with_capacity(vocab.len());
             for (id, entry) in vocab.iter().enumerate() {
                 let piece = entry[0]
                     .as_str()
                     .ok_or_else(|| "invalid unigram vocabulary entry".to_owned())?;
-                check_model_piece(piece, id as u64)?;
+                if !names.insert(piece) {
+                    return Err(format!("duplicate unigram piece {piece:?}"));
+                }
+                check_binding(
+                    piece,
+                    u32::try_from(id).map_err(|_| "unigram ID exceeds u32".to_owned())?,
+                )?;
             }
-            vocab.len()
         }
         _ => return Err("missing model vocabulary".to_owned()),
     };
-    for &id in by_id.keys().filter(|id| !in_model.contains(id)) {
-        if id as usize != next_id {
-            return Err(format!("added token {id} would be assigned ID {next_id}"));
-        }
-        next_id += 1;
-    }
-    Ok(())
-}
 
-fn bool_field(fields: &mut Map<String, Value>, name: &str, default: bool) -> Result<bool, String> {
-    fields
-        .entry(name)
-        .or_insert(Value::Bool(default))
-        .as_bool()
-        .ok_or_else(|| format!("added token {name} must be a boolean"))
+    Ok(())
 }

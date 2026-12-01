@@ -112,7 +112,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).unwrap();
 
     let trace = tempfile::NamedTempFile::new().unwrap();
-    worker.load_manifest_from_cartridge_path(std::path::Path::new("none")).unwrap();
+    worker.load_manifest_from_cartridge_path(None).unwrap();
     worker.set_trace_jsonl(trace.path()).unwrap();
     let mut events = Vec::new();
     run_headless_epistemic_turn_sequence_into(

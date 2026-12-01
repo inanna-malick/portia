@@ -45,7 +45,7 @@ use portia_core::relay::protocol::{
     GenerateRawTokensRequest, InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint,
     QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
     QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    QwenStopReason, SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
+    GenerationStopReason, SiblingPairVerdictKind, TopTokenLogit, WhitenerArtifactRef,
 };
 use portia_core::relay::{GrammarCartridgeSpec, NonEmptyLiterals, RelayPhase};
 use portia_core::{
@@ -1932,19 +1932,30 @@ class RespGeneratedSpanBatchPartial(StrictBase):
         }
 
 
+class StopTokenModel(StrictBase):
+    kind: Literal["stop_token"]
+    token_id: StrictInt
+
+
+class StopDelimiterModel(StrictBase):
+    kind: Literal["stop_delimiter"]
+
+
+class LengthCapModel(StrictBase):
+    kind: Literal["length_cap_censored"]
+
+
+GenerationStopReasonModel = Annotated[
+    Union[StopTokenModel, StopDelimiterModel, LengthCapModel], Field(discriminator="kind")
+]
+
+
 class QwenSiblingOutcomeModel(StrictBase):
     lane_index: StrictInt = 0
     is_unperturbed_reference: StrictBool = False
     emitted_token_ids: list[StrictInt]
     text: StrictStr = ""
-    stop_reason: Literal[
-        "im_end_151645",
-        "endoftext_151643",
-        "im_start_151644",
-        "other_stop_token",
-        "length_cap_censored",
-    ]
-    raw_stop_token_id: StrictInt | None = None
+    stop_reason: GenerationStopReasonModel
     stem_token_count: StrictInt = 0
 
     def to_wire(self) -> dict[str, Any]:
@@ -1952,13 +1963,11 @@ class QwenSiblingOutcomeModel(StrictBase):
             "lane_index": int(self.lane_index),
             "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
             "text": str(self.text),
-            "stop_reason": str(self.stop_reason),
+            "stop_reason": self.stop_reason.model_dump(),
             "stem_token_count": int(self.stem_token_count),
         }
         if self.is_unperturbed_reference:
             out["is_unperturbed_reference"] = True
-        if self.raw_stop_token_id is not None:
-            out["raw_stop_token_id"] = int(self.raw_stop_token_id)
         return out
 
 
@@ -2046,14 +2055,7 @@ class RespGeneratedRawTokens(StrictBase):
     status: Literal["generated_raw_tokens"]
     emitted_token_ids: list[StrictInt]
     text: StrictStr = ""
-    stop_reason: Literal[
-        "im_end_151645",
-        "endoftext_151643",
-        "im_start_151644",
-        "other_stop_token",
-        "length_cap_censored",
-    ]
-    raw_stop_token_id: StrictInt | None = None
+    stop_reason: GenerationStopReasonModel
     seq_len_after: StrictInt = 0
 
     def to_wire(self) -> dict[str, Any]:
@@ -2061,36 +2063,25 @@ class RespGeneratedRawTokens(StrictBase):
             "status": "generated_raw_tokens",
             "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
             "text": str(self.text),
-            "stop_reason": str(self.stop_reason),
+            "stop_reason": self.stop_reason.model_dump(),
             "seq_len_after": int(self.seq_len_after),
         }
-        if self.raw_stop_token_id is not None:
-            out["raw_stop_token_id"] = int(self.raw_stop_token_id)
         return out
 
 
 class RawTokensBatchItemModel(StrictBase):
     emitted_token_ids: list[StrictInt]
     text: StrictStr = ""
-    stop_reason: Literal[
-        "im_end_151645",
-        "endoftext_151643",
-        "im_start_151644",
-        "other_stop_token",
-        "length_cap_censored",
-    ]
-    raw_stop_token_id: StrictInt | None = None
+    stop_reason: GenerationStopReasonModel
     seq_len_after: StrictInt = 0
 
     def to_wire(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "emitted_token_ids": [int(t) for t in self.emitted_token_ids],
             "text": str(self.text),
-            "stop_reason": str(self.stop_reason),
+            "stop_reason": self.stop_reason.model_dump(),
             "seq_len_after": int(self.seq_len_after),
         }
-        if self.raw_stop_token_id is not None:
-            out["raw_stop_token_id"] = int(self.raw_stop_token_id)
         return out
 
 
@@ -3589,8 +3580,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                             is_unperturbed_reference: false,
                             emitted_token_ids: toks_a,
                             text: "a".to_string(),
-                            stop_reason: QwenStopReason::ImEnd151645,
-                            raw_stop_token_id: Some(151_645),
+                            stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
                             stem_token_count: 2,
                         },
                         QwenSiblingLaneOutput {
@@ -3598,8 +3588,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                             is_unperturbed_reference: false,
                             emitted_token_ids: toks_b,
                             text: "b".to_string(),
-                            stop_reason: QwenStopReason::LengthCapCensored,
-                            raw_stop_token_id: None,
+                            stop_reason: GenerationStopReason::LengthCapCensored,
                             stem_token_count: 2,
                         },
                     ],
@@ -3622,8 +3611,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
             reply: GenerateRawTokensReply {
                 emitted_token_ids: toks,
                 text: "raw".to_string(),
-                stop_reason: QwenStopReason::ImEnd151645,
-                raw_stop_token_id: Some(151_645),
+                stop_reason: GenerationStopReason::StopToken { token_id: 151_645 },
                 seq_len_after: 12,
                 final_mux_state: None,
                 tensor_vm_any_active: None,
@@ -3636,8 +3624,7 @@ fn arb_worker_response() -> BoxedStrategy<WorkerResponse> {
                 items: vec![GenerateRawTokensReply {
                     emitted_token_ids: toks,
                     text: "batch".to_string(),
-                    stop_reason: QwenStopReason::OtherStopToken,
-                    raw_stop_token_id: None,
+                    stop_reason: GenerationStopReason::StopDelimiter,
                     seq_len_after: 8,
                     final_mux_state: None,
                     tensor_vm_any_active: None,

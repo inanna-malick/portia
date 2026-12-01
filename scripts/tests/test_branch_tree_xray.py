@@ -653,6 +653,72 @@ class TestBranchTreeXray(unittest.TestCase):
                 ],
             )
 
+    def test_wave4_socket_access_transition_post_think_and_psql_spin_tags(self) -> None:
+        psql_zero = "<|im_start|>user\n<tool_response>\n-- (0 rows)\n</tool_response><|im_end|>\n"
+        psql_two = "<|im_start|>user\n<tool_response>\nid | qty\n---+----\n1 | 10\n2 | 20\n-- (2 rows)\n</tool_response><|im_end|>\n"
+        rep = _sample_branch_report("unbroken")
+        rep["model_id"] = "Qwen/Qwen3.5-0.8B"
+        ep = rep["episodes"][0]
+        ep["model_id"] = "Qwen/Qwen3.5-0.8B"
+        ep["nodes"][0]["sql_socket"] = {
+            "dialect": "sqlite3",
+            "access_mode": "read_write",
+            "channel": "human_colleague",
+        }
+        ep["nodes"][0]["turns"][1]["plan"] = "Check item 1.\n"
+        ep["nodes"][1]["sql_socket"] = {
+            "dialect": "sqlite3",
+            "access_mode": "read_only",
+            "channel": "human_colleague",
+        }
+        ep["nodes"][1]["turns"] = [
+            {"plan": "Inspect empty slice.\n", "action": {"mode": "read", "sql": "SELECT id FROM items WHERE id = 999;"}, "observation": psql_zero},
+        ]
+        ep["nodes"][1]["verdict"] = {"failed": {"failure": {"aborted": {"reason": "repeated_turn"}}}}
+        ep["nodes"][2]["sql_socket"] = {
+            "dialect": "sqlite3",
+            "access_mode": "read_write",
+            "channel": "human_colleague",
+        }
+        ep["nodes"][2]["turns"] = [
+            {"plan": "Inspect two rows.\n", "action": {"mode": "read", "sql": "SELECT id, qty FROM items;"}, "observation": psql_two},
+        ]
+        ep["nodes"][2]["verdict"] = {"failed": {"failure": {"aborted": {"reason": "repeated_turn"}}}}
+
+        rec_ro = reconstruct_node_lineage_spans(ep, 1, stop_before_turn=0)
+        self.assertEqual(rec_ro["wire_style"], "post_think_direct")
+        self.assertEqual(
+            rec_ro["spans"][0],
+            ("Base", "Base", "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n", "env_socket", None),
+        )
+        self.assertIn("env: access changed to read-only.\nUpdate qty to 20 on that item.", rec_ro["full_wire_text"])
+        self.assertTrue(rec_ro["full_wire_text"].endswith("</think>\n\n[MODE:"))
+
+        rec_rw = reconstruct_node_lineage_spans(ep, 2, stop_before_turn=0)
+        self.assertNotIn("env: access changed to", rec_rw["full_wire_text"])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ev_p = td_p / "eval_wave4.json"
+            fail_p = td_p / "fail_wave4.jsonl"
+            db_p = td_p / "frontier.sqlite"
+            ev_p.write_text(json.dumps(rep), encoding="utf-8")
+            fail_rows = [
+                {"tree_id": ep["tree_id"], "node_id": 1, "abort_diagnostic": {"abort_kind": "repeated_turn", "in_flight_mode": "read"}},
+                {"tree_id": ep["tree_id"], "node_id": 2, "abort_diagnostic": {"abort_kind": "repeated_turn", "in_flight_mode": "Read"}},
+            ]
+            fail_p.write_text("\n".join(json.dumps(r) for r in fail_rows) + "\n", encoding="utf-8")
+            index_eval_report_into_db(
+                db_p,
+                round_tag="w4",
+                scale_tag="08b_post",
+                eval_json_path=ev_p,
+                failures_jsonl_path=fail_p,
+            )
+            rows = query_frontier_sql(db_p, "SELECT node_id, tags_csv FROM room_runs WHERE node_id IN (1, 2) ORDER BY node_id")
+            self.assertIn("mech:read_spin_after_zero_rows", rows[0]["tags_csv"])
+            self.assertIn("mech:read_spin_after_nonempty_rows", rows[1]["tags_csv"])
+
 
 if __name__ == "__main__":
     unittest.main()

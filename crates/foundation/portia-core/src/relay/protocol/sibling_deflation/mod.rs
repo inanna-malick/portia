@@ -2,7 +2,6 @@
 //! raw unframed Qwen token generation, and teacher-forced `bf16` layer inspection (`ADR-06`, `WSM`).
 
 use super::{ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest};
-use crate::bpe::{QWEN3_EOS_ENDOFTEXT, QWEN3_IM_END, QWEN3_IM_START};
 use crate::coords::{keyed_by_layer, CapturedLayerState, LayerMap};
 use crate::exo::{is_valid_lowercase_sha256_hex, KvSlotId};
 use crate::{CartridgeBank, CoreProtocolError};
@@ -24,10 +23,6 @@ const fn default_base_bank() -> CartridgeBank {
 
 const fn default_top_k_logits_16() -> usize {
     16
-}
-
-fn default_qwen3_stop_token_ids() -> Vec<u32> {
-    vec![QWEN3_IM_END, QWEN3_EOS_ENDOFTEXT]
 }
 
 const fn is_false(b: &bool) -> bool {
@@ -161,7 +156,6 @@ pub struct QwenSiblingTurnSpec {
     pub min_p: f64,
     #[serde(default, alias = "seed_base")]
     pub seed: u64,
-    #[serde(default = "default_qwen3_stop_token_ids")]
     pub stop_token_ids: Vec<u32>,
     #[serde(default = "default_base_bank")]
     pub bank: CartridgeBank,
@@ -270,30 +264,21 @@ impl QwenDeflatedSiblingsRequest {
     }
 }
 
-/// Disambiguated Qwen generation termination reason (`151645` vs `151643` vs `151644` vs cap censorship).
+/// Why generation ended on the loaded checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum QwenStopReason {
-    #[serde(rename = "im_end_151645")]
-    ImEnd151645,
-    #[serde(rename = "endoftext_151643")]
-    EndOfText151643,
-    #[serde(rename = "im_start_151644")]
-    ImStart151644,
-    #[serde(rename = "other_stop_token")]
-    OtherStopToken,
-    #[serde(rename = "length_cap_censored")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GenerationStopReason {
+    StopToken { token_id: u32 },
+    StopDelimiter,
     LengthCapCensored,
 }
 
-impl QwenStopReason {
+impl GenerationStopReason {
     #[must_use]
-    pub const fn from_raw_stop_token(raw_stop_token_id: Option<u32>) -> Self {
-        match raw_stop_token_id {
-            Some(QWEN3_IM_END) => Self::ImEnd151645,
-            Some(QWEN3_EOS_ENDOFTEXT) => Self::EndOfText151643,
-            Some(QWEN3_IM_START) => Self::ImStart151644,
-            Some(_) => Self::OtherStopToken,
-            None => Self::LengthCapCensored,
+    pub const fn token_id(self) -> Option<u32> {
+        match self {
+            Self::StopToken { token_id } => Some(token_id),
+            Self::StopDelimiter | Self::LengthCapCensored => None,
         }
     }
 
@@ -334,9 +319,7 @@ pub struct PostDivergenceBranchSpan {
     pub token_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absolute_positions: Vec<usize>,
-    pub stop_reason: QwenStopReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_stop_token_id: Option<u32>,
+    pub stop_reason: GenerationStopReason,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "keyed_by_layer")]
     pub mean_feature_by_layer: LayerMap<Vec<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,8 +362,8 @@ pub enum SiblingDivergenceVerdict {
     },
     IdenticalNoDivergence {
         shared_emitted_tokens: Vec<u32>,
-        stop_reason_a: QwenStopReason,
-        stop_reason_b: QwenStopReason,
+        stop_reason_a: GenerationStopReason,
+        stop_reason_b: GenerationStopReason,
     },
 }
 
@@ -440,7 +423,6 @@ pub fn partition_qwen_sibling_tokens(
         absolute_positions: (prompt_len + k_div..prompt_len + tokens_a.len()).collect(),
         token_ids: suffix_a,
         stop_reason: lane_a.stop_reason,
-        raw_stop_token_id: lane_a.raw_stop_token_id,
         mean_feature_by_layer: LayerMap::new(),
         post_eos_final_layers: None,
         sidecar_row_range: None,
@@ -451,7 +433,6 @@ pub fn partition_qwen_sibling_tokens(
         absolute_positions: (prompt_len + k_div..prompt_len + tokens_b.len()).collect(),
         token_ids: suffix_b,
         stop_reason: lane_b.stop_reason,
-        raw_stop_token_id: lane_b.raw_stop_token_id,
         mean_feature_by_layer: LayerMap::new(),
         post_eos_final_layers: None,
         sidecar_row_range: None,
@@ -487,9 +468,7 @@ pub struct QwenSiblingLaneOutput {
     pub emitted_token_ids: Vec<u32>,
     #[serde(default)]
     pub text: String,
-    pub stop_reason: QwenStopReason,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_stop_token_id: Option<u32>,
+    pub stop_reason: GenerationStopReason,
     #[serde(default)]
     pub stem_token_count: usize,
 }

@@ -177,6 +177,46 @@ def _is_terminal_yield_turn(canon_mode: str, action: Dict[str, Any], is_last_tur
     return False
 
 
+def infer_qwen_turn_wire_style(
+    model_id: Optional[str],
+    explicit_wire_style: Optional[str] = None,
+) -> str:
+    """Mirror `ModelFamily::default_qwen_wire_style` (`model_source.rs:187-208`)."""
+    if explicit_wire_style:
+        norm = str(explicit_wire_style).strip().lower().replace("-", "_")
+        if norm in ("post_think_direct", "pre_think_with_plan"):
+            return norm
+        raise ValueError(f"Unsupported QwenTurnWireStyle {explicit_wire_style!r}")
+    m = (model_id or "").strip().lower()
+    if ("qwen3" in m or "qwen3.5" in m) and "-base" not in m and not m.endswith("base"):
+        return "post_think_direct"
+    return "pre_think_with_plan"
+
+
+def _normalize_access_label(raw_access: Optional[str]) -> Optional[str]:
+    if not raw_access:
+        return None
+    norm = str(raw_access).strip().lower().replace("_", "-")
+    if norm in ("read-only", "read-write"):
+        return norm
+    raise ValueError(f"Invalid SQL session access mode {raw_access!r}")
+
+
+def _format_sql_session_socket_envelope(socket: Dict[str, Any]) -> str:
+    dialect_raw = str(socket.get("dialect") or "sqlite3").strip().lower()
+    dialect = "sqlite3" if dialect_raw in ("sqlite", "sqlite3") else dialect_raw
+    access = _normalize_access_label(socket.get("access_mode") or socket.get("access")) or "read-write"
+    caller_raw = str(socket.get("caller") or socket.get("channel") or "human_colleague").strip().lower()
+    caller = "subagent IPC" if "subagent" in caller_raw or caller_raw == "ipc" else "colleague session"
+    return f"<|im_start|>system\nenv: {dialect}, {access}, {caller} (schema undisclosed).<|im_end|>\n"
+
+
+def _format_task_user_envelope(user_prompt: str, access_transition: Optional[str]) -> str:
+    if access_transition:
+        return f"<|im_start|>user\nenv: access changed to {access_transition}.\n{user_prompt}<|im_end|>\n"
+    return f"<|im_start|>user\n{user_prompt}<|im_end|>\n"
+
+
 def emit_exact_turn_wire_spans(
     canon_mode: str,
     plan: str,
@@ -185,38 +225,67 @@ def emit_exact_turn_wire_spans(
     *,
     include_observation: bool,
     role_prefix: str = "",
+    wire_style: str = "pre_think_with_plan",
 ) -> List[BranchWireSpan]:
-    """Mirror `crates/runtime/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn` byte-for-byte."""
+    """Mirror `crates/runtime/portia-runtime/src/wire/replay.rs:emit_replay_spans_for_turn_with_style` byte-for-byte."""
     open_tag, close_tag = _pkg.MODE_ROUTE_TAGS[canon_mode]
-    clean_plan = plan.rstrip("\r\n")
-    plan_sep = "" if not clean_plan else " "
     pfx = f"{role_prefix}:" if role_prefix else ""
-    spans = [
-        _pkg.BranchWireSpan(
-            "OrientTrunk",
-            "OrientTrunk",
-            f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]",
-            f"{pfx}orient",
-        ),
-        _pkg.BranchWireSpan(
-            f"ModePlan:{canon_mode}",
-            f"ModePlan:{canon_mode}",
-            f"\nPlan:{plan_sep}{clean_plan}\n",
-            f"{pfx}plan",
-        ),
-        _pkg.BranchWireSpan(
-            f"ModePayload:{canon_mode}",
-            f"ModePayload:{canon_mode}",
-            f"</think>\n{open_tag}\n{payload}\n",
-            f"{pfx}payload",
-        ),
-        _pkg.BranchWireSpan(
-            "Base",
-            "Base",
-            f"{close_tag}<|im_end|>\n",
-            f"{pfx}close",
-        ),
-    ]
+    if wire_style == "post_think_direct":
+        spans = [
+            _pkg.BranchWireSpan(
+                "Base",
+                "Base",
+                f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{plan}</think>",
+                f"{pfx}think",
+            ),
+            _pkg.BranchWireSpan(
+                "OrientTrunk",
+                "OrientTrunk",
+                f"{_pkg.POST_THINK_MODE_OPEN_FRAMING} {canon_mode.upper()}]",
+                f"{pfx}orient",
+            ),
+            _pkg.BranchWireSpan(
+                f"ModePayload:{canon_mode}",
+                f"ModePayload:{canon_mode}",
+                f"\n{open_tag}\n{payload}\n",
+                f"{pfx}payload",
+            ),
+            _pkg.BranchWireSpan(
+                "Base",
+                "Base",
+                f"{close_tag}<|im_end|>\n",
+                f"{pfx}close",
+            ),
+        ]
+    else:
+        clean_plan = plan.rstrip("\r\n")
+        plan_sep = "" if not clean_plan else " "
+        spans = [
+            _pkg.BranchWireSpan(
+                "OrientTrunk",
+                "OrientTrunk",
+                f"{_pkg.TURN_OPEN_PREFILL} {canon_mode.upper()}]",
+                f"{pfx}orient",
+            ),
+            _pkg.BranchWireSpan(
+                f"ModePlan:{canon_mode}",
+                f"ModePlan:{canon_mode}",
+                f"\nPlan:{plan_sep}{clean_plan}\n",
+                f"{pfx}plan",
+            ),
+            _pkg.BranchWireSpan(
+                f"ModePayload:{canon_mode}",
+                f"ModePayload:{canon_mode}",
+                f"</think>\n{open_tag}\n{payload}\n",
+                f"{pfx}payload",
+            ),
+            _pkg.BranchWireSpan(
+                "Base",
+                "Base",
+                f"{close_tag}<|im_end|>\n",
+                f"{pfx}close",
+            ),
+        ]
     if include_observation and observation:
         obs_role = f"{pfx}{canon_mode.lower()}_obs"
         spans.append(
@@ -288,16 +357,52 @@ def reconstruct_node_lineage_spans(
             "spans": spans_cat,
             "full_wire_text": wire_txt or f"<token_ids:{len(tok_tuple) + len(emit_prefix)}>",
         }
+    wire_style = infer_qwen_turn_wire_style(
+        target_node.get("model_id") or episode.get("model_id"),
+        target_node.get("wire_style") or episode.get("wire_style"),
+    )
     spans: List[BranchWireSpan] = []
+    disclosed_access: Optional[str] = None
+    first_socket = chain[0].get("sql_socket") or target_node.get("sql_socket") or episode.get("sql_socket")
+    if isinstance(first_socket, dict):
+        spans.append(
+            _pkg.BranchWireSpan(
+                "Base",
+                "Base",
+                _format_sql_session_socket_envelope(first_socket),
+                "env_socket",
+            )
+        )
+        disclosed_access = _normalize_access_label(
+            first_socket.get("access_mode") or first_socket.get("access")
+        ) or "read-write"
+
+    def _next_room_envelope(room_prompt: str, room_node: Optional[Dict[str, Any]]) -> str:
+        nonlocal disclosed_access
+        if disclosed_access is None or not isinstance(room_node, dict):
+            return _format_task_user_envelope(room_prompt, None)
+        sock = room_node.get("sql_socket")
+        cur_access = _normalize_access_label(
+            (sock.get("access_mode") or sock.get("access")) if isinstance(sock, dict) else room_node.get("access_mode")
+        )
+        if cur_access and cur_access != disclosed_access:
+            disclosed_access = cur_access
+            return _format_task_user_envelope(room_prompt, cur_access)
+        return _format_task_user_envelope(room_prompt, None)
 
     # 1. Ancestor rooms:
     if target_node.get("lineage") == "unbroken" and len(chain) > 1:
-        for anc in chain[:-1]:
+        for anc_i, anc in enumerate(chain[:-1]):
+            anc_env = (
+                _format_task_user_envelope(anc["user_prompt"], None)
+                if anc_i == 0
+                else _next_room_envelope(anc["user_prompt"], anc)
+            )
             spans.append(
                 _pkg.BranchWireSpan(
                     "Prefill:User",
                     "Prefill:User",
-                    f"<|im_start|>user\n{anc['user_prompt']}<|im_end|>\n",
+                    anc_env,
                     "ancestor_room",
                 )
             )
@@ -314,11 +419,13 @@ def reconstruct_node_lineage_spans(
                         t_rec.get("observation", ""),
                         include_observation=inc_obs,
                         role_prefix="ancestor_room",
+                        wire_style=wire_style,
                     )
                 )
     elif target_node.get("inherited_history"):
         # Rescued lineage fallback: reconstruct from `inherited_history` Room entries.
-        for h_room in target_node["inherited_history"]:
+        anc_chain = chain[:-1]
+        for h_idx, h_room in enumerate(target_node["inherited_history"]):
             if isinstance(h_room, dict) and "request" in h_room:
                 req_txt = h_room["request"]
                 h_turns = h_room.get("turns") or []
@@ -327,13 +434,24 @@ def reconstruct_node_lineage_spans(
                 h_turns = h_room["room"].get("turns") or []
             else:
                 continue
+            anc_meta = anc_chain[h_idx] if h_idx < len(anc_chain) else None
+            anc_env = (
+                _format_task_user_envelope(req_txt, None)
+                if h_idx == 0
+                else _next_room_envelope(req_txt, anc_meta)
+            )
             spans.append(
                 _pkg.BranchWireSpan(
                     "Prefill:User",
                     "Prefill:User",
-                    f"<|im_start|>user\n{req_txt}<|im_end|>\n",
+                    anc_env,
                     "ancestor_room",
                 )
+            )
+            synth_plan = (
+                "Complete prior task step.\n"
+                if wire_style == "post_think_direct"
+                else "Complete prior task step."
             )
             for t_i, t_rec in enumerate(h_turns):
                 act = t_rec["action"]
@@ -342,20 +460,26 @@ def reconstruct_node_lineage_spans(
                 spans.extend(
                     _pkg.emit_exact_turn_wire_spans(
                         m_c,
-                        "Complete prior task step.",
+                        synth_plan,
                         pay,
                         obs_txt,
                         include_observation=bool(obs_txt),
                         role_prefix="ancestor_room",
+                        wire_style=wire_style,
                     )
                 )
 
     # 2. Current node user prompt + turns up to `fork_turn_idx`:
+    target_env = (
+        _format_task_user_envelope(target_node["user_prompt"], None)
+        if len(chain) == 1
+        else _next_room_envelope(target_node["user_prompt"], target_node)
+    )
     spans.append(
         _pkg.BranchWireSpan(
             "Prefill:User",
             "Prefill:User",
-            f"<|im_start|>user\n{target_node['user_prompt']}<|im_end|>\n",
+            target_env,
             "user_prompt",
         )
     )
@@ -375,18 +499,38 @@ def reconstruct_node_lineage_spans(
                 t_rec.get("observation", ""),
                 include_observation=True,
                 role_prefix="current",
+                wire_style=wire_style,
             )
         )
 
-    # Stop right on `<|im_start|>assistant\n<think>\n[MODE:` (`OrientTrunk` readout cursor!):
-    spans.append(
-        _pkg.BranchWireSpan(
-            "OrientTrunk",
-            "OrientTrunk",
-            _pkg.TURN_OPEN_PREFILL,
-            "mode_fork_cursor",
+    # Stop right on `[MODE:` (`OrientTrunk` readout cursor under `wire_style`):
+    if wire_style == "post_think_direct":
+        fork_plan = cur_turns[fork_idx].get("plan", "") if fork_idx < len(cur_turns) else ""
+        spans.append(
+            _pkg.BranchWireSpan(
+                "Base",
+                "Base",
+                f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{fork_plan}</think>",
+                "current:think",
+            )
         )
-    )
+        spans.append(
+            _pkg.BranchWireSpan(
+                "OrientTrunk",
+                "OrientTrunk",
+                _pkg.POST_THINK_MODE_OPEN_FRAMING,
+                "mode_fork_cursor",
+            )
+        )
+    else:
+        spans.append(
+            _pkg.BranchWireSpan(
+                "OrientTrunk",
+                "OrientTrunk",
+                _pkg.TURN_OPEN_PREFILL,
+                "mode_fork_cursor",
+            )
+        )
 
     observed_fork_mode = None
     if fork_idx < len(cur_turns):
@@ -403,6 +547,7 @@ def reconstruct_node_lineage_spans(
         "task_kind": target_node.get("task_kind"),
         "fork_turn_index": fork_idx,
         "observed_fork_mode": observed_fork_mode,
+        "wire_style": wire_style,
         "spans": spans,
         "full_wire_text": "".join(s.text for s in spans),
     }

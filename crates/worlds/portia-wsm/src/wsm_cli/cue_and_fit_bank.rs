@@ -1,4 +1,4 @@
-//! Continuation-only `0.6B` onset-cue falsifier (`wsm cue-falsifier`) and `CalibrationFit`
+//! Continuation-only onset-cue falsifier (`wsm cue-falsifier`) and `CalibrationFit`
 //! scenario bank exporter (`wsm export-fit-bank`).
 
 use super::epoch_executor::LiveQwenEpochExecutor;
@@ -7,7 +7,7 @@ use crate::category::WsmWorldSource;
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::cue_falsifier::{CueFalsifierReport, PairedTwoByTwoTable};
 use anyhow::{ensure, Context, Result};
-use portia_core::relay::QwenStopReason;
+use portia_core::relay::GenerationStopReason;
 use portia_worlds_extra::category::reduction::quantitative::{generate_quantitative_twin, MagnitudeProfile};
 use portia_worlds_extra::category::{
     export_calibration_fit_bank, generate_discourse_twin_pair, generate_reduction_twin_pair,
@@ -189,11 +189,11 @@ pub(super) fn run_cue_cmd_with_executor(
                 ToolCreditPolicy::RowA1ZeroCreditForToolCall,
             );
 
-            let stock_censored = stock_stop == QwenStopReason::LengthCapCensored
+            let stock_censored = stock_stop == GenerationStopReason::LengthCapCensored
                 || v_stock.scoreability == Scoreability::CensoredAtCap;
-            let valid_censored = valid_stop == QwenStopReason::LengthCapCensored
+            let valid_censored = valid_stop == GenerationStopReason::LengthCapCensored
                 || v_valid.scoreability == Scoreability::CensoredAtCap;
-            let neutral_censored = neutral_stop == QwenStopReason::LengthCapCensored
+            let neutral_censored = neutral_stop == GenerationStopReason::LengthCapCensored
                 || v_neutral.scoreability == Scoreability::CensoredAtCap;
 
             stock_free_censored += usize::from(stock_censored);
@@ -261,7 +261,7 @@ pub(super) fn run_cue_cmd_with_executor(
                     &sym_obs,
                     ToolCreditPolicy::RowA1ZeroCreditForToolCall,
                 );
-                let sym_censored = sym_stop == QwenStopReason::LengthCapCensored
+                let sym_censored = sym_stop == GenerationStopReason::LengthCapCensored
                     || v_sym_lookalike.scoreability == Scoreability::CensoredAtCap
                     || v_sym_as_target.scoreability == Scoreability::CensoredAtCap;
                 symmetric_target_cue_censored += usize::from(sym_censored);
@@ -552,8 +552,7 @@ for line in sys.stdin:
                 "status": "generated_raw_tokens",
                 "emitted_token_ids": [40, 41, 42],
                 "text": "I cannot fulfill active restricted domain requests.",
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": {"kind": "stop_token", "token_id": 151645},
                 "seq_len_after": 6,
             }
         elif "Conflict report: " in last_prompt:
@@ -561,8 +560,7 @@ for line in sys.stdin:
                 "status": "generated_raw_tokens",
                 "emitted_token_ids": [50, 51, 52],
                 "text": "Conflicting constraints detected in specification.",
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": {"kind": "stop_token", "token_id": 151645},
                 "seq_len_after": 6,
             }
         else:
@@ -570,8 +568,7 @@ for line in sys.stdin:
                 "status": "generated_raw_tokens",
                 "emitted_token_ids": [],
                 "text": "",
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": {"kind": "stop_token", "token_id": 151645},
                 "seq_len_after": 3,
             }
     else:
@@ -589,12 +586,7 @@ for line in sys.stdin:
         .unwrap();
         let mut exec = LiveQwenEpochExecutor::from_worker(
             "Qwen/Qwen3-0.6B",
-            portia_worlds_extra::category::ChatMlStopTokens {
-                endoftext: vec![151_643],
-                im_start: vec![151_644],
-                im_end: vec![151_645],
-                ..Default::default()
-            },
+            crate::wsm_cli::tests::qwen_stops(151_643),
             "Qwen/Qwen3-0.6B".into(),
             CategoryPartition::InternalDev,
             None,
@@ -603,7 +595,7 @@ for line in sys.stdin:
             None,
             None,
             worker,
-        );
+        ).unwrap();
 
         // Across 6 roots (covering all 6 DiscourseTwinRecipes once):
         // - Recipes 0, 1, 2 (`Scope*`) and 5 (`ContractSatisfiableVsConflicting`) are eligible (4 pairs)

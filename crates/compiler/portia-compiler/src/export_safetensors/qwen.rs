@@ -34,7 +34,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            cartridge_json,
+            (!is_unpatched_base_cartridge_sentinel(cartridge_json)).then_some(cartridge_json),
             &options.launch_options,
         )
         .context(
@@ -70,7 +70,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     } else {
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            cartridge_json,
+            (!is_unpatched_base_cartridge_sentinel(cartridge_json)).then_some(cartridge_json),
             &options.launch_options,
         )
         .context(

@@ -236,6 +236,7 @@ fn qwen35_rss_child() {
                 "model.layers"
             };
             let mut config = json!({
+                "model_type": "qwen3_5_text",
                 "num_hidden_layers": 2, "hidden_size":512, "intermediate_size":128,
                 "num_attention_heads": 4, "num_key_value_heads":2, "head_dim":16,
                 "linear_num_key_heads": 2, "linear_num_value_heads":4,

@@ -3,7 +3,7 @@ use super::*;
 pub(in super::super) fn verify_sidecar_logits_against_reply(
     sidecar_path: &Path,
     expected_seq_len: usize,
-    measured_vocab_size: Option<usize>,
+    effective_vocab_size: Option<usize>,
     reply: &InspectBf16ForwardReply,
 ) -> Result<()> {
     ensure!(
@@ -40,10 +40,10 @@ pub(in super::super) fn verify_sidecar_logits_against_reply(
         "bf16 sidecar {} `logits` has 0 vocab columns",
         sidecar_path.display()
     );
-    if let Some(exp_vocab) = measured_vocab_size {
+    if let Some(exp_vocab) = effective_vocab_size {
         ensure!(
             cols == exp_vocab,
-            "bf16 sidecar {} `logits` vocab width ({cols}) != measured_hello.vocab_size ({exp_vocab})",
+            "bf16 sidecar {} `logits` vocab width ({cols}) != effective tokenizer size ({exp_vocab})",
             sidecar_path.display()
         );
     }
@@ -105,7 +105,7 @@ pub(in super::super) fn verify_sidecar_logits_against_reply(
         .map(normalize_worker_compute_dtype)
         .as_deref()
         == Some("bfloat16");
-    if tie_count == 1 || (measured_vocab_size == Some(cols) && is_bf16_worker) {
+    if tie_count == 1 || (effective_vocab_size == Some(cols) && is_bf16_worker) {
         ensure!(
             argmax_idx == first_argmax_idx,
             "reply.argmax_token_id ({argmax_idx}) != recomputed final-position bf16 argmax ({first_argmax_idx}) in {}",

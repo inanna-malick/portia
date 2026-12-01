@@ -119,6 +119,25 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn persisted_gym_cartridge_reads_legacy_forms_and_preserves_explicit_sentinel_files() {
+    use portia_core::CartridgeRequestSpec;
+
+    let mut config = serde_json::to_value(GymRunConfig::default()).unwrap();
+    for (wire, expected) in [
+        (serde_json::Value::Null, CartridgeRequestSpec::AutoDefaultForModel),
+        (serde_json::json!("none"), CartridgeRequestSpec::UnpatchedBase),
+        (serde_json::json!("old.json"), CartridgeRequestSpec::ExplicitFile("old.json".into())),
+        (serde_json::json!({"kind":"explicit_file","path":"stock"}), CartridgeRequestSpec::ExplicitFile("stock".into())),
+    ] {
+        config["cartridge"] = wire;
+        let parsed: GymRunConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(parsed.cartridge, expected);
+        let encoded = serde_json::to_value(parsed).unwrap();
+        assert_eq!(encoded["cartridge"], serde_json::to_value(expected).unwrap());
+    }
+}
+
+#[test]
 fn verifier_reward_strict_rejects_crash_sentinel_zero_byte_and_apply_failed() {
     for neg in ["-1", "-1\n", " -1.0 ", "-2"] {
         let err = parse_verifier_reward_strict("boa-task", None, Some(neg), "pytest segfault")
@@ -512,7 +531,7 @@ fn single_task_gym_resume_validates_identity_before_skipping_a_completed_episode
         manifest_json: Some(manifest_path.clone()),
         suite: GymSuiteFilter::SingleTask(tid.to_owned()),
         model: checkpoint.to_str().unwrap().to_owned(),
-        cartridge: Some("none".into()),
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         out_json: Some(report_path.clone()),
         resume: true,
         ..GymRunConfig::default()

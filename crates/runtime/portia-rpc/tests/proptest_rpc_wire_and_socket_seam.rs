@@ -154,7 +154,7 @@ proptest! {
         let fx = wire_fixture();
         let cli_args = RpcServerCliArgs {
             default_model: "0.8b-base".into(),
-            default_cartridge: None,
+            default_cartridge: Default::default(),
             worker_cmd: Some(fx.worker_cmd.clone()),
             model_family: None,
             allow_cartridge_model_mismatch: false,

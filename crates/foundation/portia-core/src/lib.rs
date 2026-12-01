@@ -101,7 +101,7 @@ pub use relay::{
     PlannedTrunkStep, PostDivergenceBranchSpan, PreDivergenceCursor, PreDivergenceCursorSource,
     QwenChatMlProtocol, QwenDeflatedSiblingsReply, QwenDeflatedSiblingsRequest, QwenDeflationArm,
     QwenInterventionSiteSpec, QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec,
-    QwenStopReason, QwenTurnWireStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind,
+    GenerationStopReason, QwenTurnWireStyle, SiblingDivergenceVerdict, SiblingPairVerdictKind,
     SpanCartridge, SpanGrammarSource, TopTokenLogit, UnconstrainedGrammarCartridge,
     WhitenerArtifactRef, WireModeLabel, WireProtocol,
 };

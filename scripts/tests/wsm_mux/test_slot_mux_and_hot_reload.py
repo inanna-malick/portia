@@ -42,8 +42,11 @@ TOK_EMIT_PREFIX_CARRIED: int = 23
 class _TinyTok:
     eos_token_id = 31
 
+    def __init__(self, size: int = VOCAB_TINY):
+        self.size = size
+
     def __len__(self) -> int:
-        return VOCAB_TINY
+        return self.size
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         _ = add_special_tokens
@@ -75,9 +78,9 @@ def _build_engine(
     eng.requested_model = family
     eng.resolved_model = family
     eng.checkpoint_revision = None
-    eng.tokenizer = _TinyTok()
     eng.model = model
     cfg = getattr(model.config, "text_config", None) or model.config
+    eng.tokenizer = _TinyTok(cfg.vocab_size)
     eng.d_model = int(cfg.hidden_size)
     eng.device = dev
     eng.load_dtype = dtype
@@ -782,7 +785,7 @@ class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
         eng_q35.select_kv_slot("q35_pref")
         eng_q35.prefill("Base", "HarnessPen", "", reset_kv=True, token_batches=[[p0, p1, p2]])
 
-        handle_worker_request(eng_q35, {"op": "reload_cartridge", "cartridge_path": "none"})
+        handle_worker_request(eng_q35, {"op": "reload_cartridge", "cartridge_path": None})
         self.assertIsNone(eng_q35._kv_slots["q35_cons"].past_key_values)
         self.assertEqual(eng_q35._kv_slots["q35_cons"].session_token_ids, [p0, p1, p2])
 
@@ -800,6 +803,45 @@ class TestWsmWave2eSlotMuxAndReload(unittest.TestCase):
             self.assertTrue(torch.equal(eng_q35._kv_slots["q35_pref"].last_logits, q35_ref4))
         finally:
             h_q35.remove()
+
+    def test_inspect_bf16_excludes_padded_rows_from_all_receipts(self) -> None:
+        from safetensors.torch import load_file
+
+        cfg = Qwen3Config(vocab_size=16, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                          num_attention_heads=2, num_key_value_heads=1, head_dim=4)
+        model = Qwen3ForCausalLM(cfg).to(dtype=torch.bfloat16).eval()
+        engine = _build_engine(model)
+        engine.tokenizer = _TinyTok(9)
+        def pad_logits(_module, _args, logits):
+            replacement = torch.zeros_like(logits)
+            replacement[..., 3] = 2.0
+            replacement[..., 9:] = 300.0
+            return replacement
+
+        hook = model.lm_head.register_forward_hook(pad_logits)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                sidecar = str(Path(tmp) / "input.safetensors")
+                export = str(Path(tmp) / "logits.safetensors")
+                req = {"token_ids": [2, 4], "record_sidecar_out": sidecar,
+                       "export_logits_safetensors": export, "top_k_logits": 32}
+                reply = inspect_bf16_forward_qwen(engine, req)
+                expected = torch.zeros(2, 9, dtype=torch.bfloat16)
+                expected[:, 3] = 2
+                for path in (sidecar, export):
+                    self.assertTrue(torch.equal(load_file(path)["logits"], expected))
+                self.assertEqual(reply["argmax_token_id"], 3)
+                self.assertEqual(reply["full_logits_linf"], 2.0)
+                self.assertEqual(reply["full_logits_sha256"],
+                                 hashlib.sha256(expected.float().numpy().tobytes()).hexdigest())
+                self.assertEqual({r["token_id"] for r in reply["next_token_top_logits"]}, set(range(9)))
+                with self.assertRaisesRegex(ValueError, "outside the effective tokenizer"):
+                    inspect_bf16_forward_qwen(engine, {"token_ids": [9]})
+                engine.tokenizer = _TinyTok(17)
+                with self.assertRaisesRegex(ValueError, "LM head"):
+                    inspect_bf16_forward_qwen(engine, {"token_ids": [2]})
+        finally:
+            hook.remove()
 
     def test_inspect_bf16_forward_native_bf16_supported_cpu_and_cuda(self) -> None:
         """`[witness 3c]` `inspect_bf16_forward_qwen` includes `"native_bf16_supported"` as `None`

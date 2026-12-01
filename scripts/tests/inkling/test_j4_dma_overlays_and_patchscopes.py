@@ -74,7 +74,6 @@ from worker_common.grammar import (  # noqa: E402
     GrammarCache,
     PinnedGpuBitmaskBuffer,
     SYNTHETIC_LLG_EOS_TOKEN,
-    TOK_ENDOFTEXT_DEFAULT,
     _strip_reserved_special_tokens_json,
     build_ll_tokenizer,
 )
@@ -92,7 +91,7 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
         from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
 
         _, hf_tok, engine = fresh_mini_engine()
-        cache = GrammarCache(max_entries=16, tokenizer=hf_tok, ll_tokenizer=engine.ll_tokenizer)
+        cache = GrammarCache(natural_vocab_limit=engine.natural_vocab_limit, max_entries=16, tokenizer=hf_tok, ll_tokenizer=engine.ll_tokenizer)
 
         # 1. Thread-safe concurrent `GrammarCache.acquire_matcher`:
         specs = [f'start: "tok_{i}"' for i in range(8)]
@@ -108,6 +107,7 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
         # 2. Multi-slot `[B_max, ceil(V/32)]` `PinnedGpuBitmaskBuffer` isolation + `bf16` + `is_stopped()` guards:
         raw_vocab_sz = int(engine.text_config.vocab_size)
         ring = PinnedGpuBitmaskBuffer(
+            natural_vocab_limit=engine.natural_vocab_limit,
             vocab_size=raw_vocab_sz,
             device=engine.device,
             ll_tokenizer=engine.ll_tokenizer,

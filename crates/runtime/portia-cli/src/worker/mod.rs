@@ -19,7 +19,7 @@ pub use portia_runtime::{
     build_initial_prompt, emit_session_outcome_stderr, format_user_prompt_envelope,
     is_unpatched_base_cartridge_sentinel, resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, spawn_configured_worker, truncate_wire_cell_value,
-    validate_explicit_cartridge_path, CachedTurnGrammar, CaptureBoundary, CaptureRequest,
+    validate_cartridge_request, CachedTurnGrammar, CaptureBoundary, CaptureRequest,
     CaptureValues, CapturedLayerState, ConsumeTokenOutcome, MountedCartridgeState,
     ObservationWireChunk, PrefillOutcome, SampledTokenOutcome,
     SessionOutcomeStatus, SessionRunError, SessionSummaryReceipt, StdioQwenWorkerClient,
@@ -53,7 +53,7 @@ pub fn resolve_default_worker_argv(
     model: &str,
     cartridge: Option<&std::path::Path>,
 ) -> anyhow::Result<(String, Vec<String>)> {
-    let (python_bin, args) = portia_runtime::resolve_default_worker_argv(model, cartridge)
+    let (python_bin, args) = portia_runtime::resolve_default_worker_argv(model, &portia_core::CartridgeRequestSpec::from_optional_cli_path(cartridge))
         .map_err(runtime_error_into_anyhow)?;
     let env_py_set = std::env::var("PORTIA_PYTHON")
         .ok()

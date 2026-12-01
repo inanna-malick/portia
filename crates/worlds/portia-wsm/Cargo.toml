@@ -24,6 +24,7 @@ uuid.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+lark-bpe-proptest.workspace = true
 proptest.workspace = true
 
 [[bin]]

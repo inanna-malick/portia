@@ -18,7 +18,7 @@ pub use sibling_deflation::{
     InspectBf16ForwardReply, InspectBf16ForwardRequest, LayerHookPoint, PostDivergenceBranchSpan,
     PreDivergenceCursor, PreDivergenceCursorSource, QwenDeflatedSiblingsReply,
     QwenDeflatedSiblingsRequest, QwenDeflationArm, QwenInterventionSiteSpec,
-    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, QwenStopReason,
+    QwenPairwiseCursorRecord, QwenSiblingLaneOutput, QwenSiblingTurnSpec, GenerationStopReason,
     ReloadCartridgeReply, ReloadCartridgeRequest, SiblingDivergenceVerdict, SiblingPairVerdictKind,
     TopTokenLogit, WhitenerArtifactRef, MAX_QWEN_DEFLATION_STEM_SPAN,
 };

@@ -37,7 +37,7 @@ unsafe extern "C" {
 #[derive(Debug, Clone, Default)]
 pub struct DaemonSpawnConfig {
     pub default_model: Option<ModelSourceSpec>,
-    pub default_cartridge: Option<PathBuf>,
+    pub default_cartridge: CartridgeRequestSpec,
     pub worker_cmd: Option<String>,
     pub model_family: Option<String>,
     pub allow_cartridge_model_mismatch: bool,
@@ -65,21 +65,14 @@ impl DaemonSpawnConfig {
 
     /// Project the same worker selection onto a session request to an already-running daemon.
     pub fn to_open_session_args(&self, db: String) -> Result<OpenSessionArgs> {
-        let cartridge = self
-            .default_cartridge
-            .as_deref()
-            .map(|path| -> Result<String> {
-                let raw = path
-                    .to_str()
-                    .context("--cartridge must be UTF-8 for session.open")?;
-                let decoded = CartridgeRequestSpec::from_optional_str(Some(raw));
-                if decoded.as_sentinel_or_path().map(Path::as_os_str) != Some(path.as_os_str()) {
-                    bail!("--cartridge {path:?} cannot round-trip through session.open");
-                }
-                decoded.require_wire_canonical()?;
-                Ok(raw.to_owned())
-            })
-            .transpose()?;
+        let anchored = self.anchored_cartridge()?;
+        let cartridge = anchored.cli_arg().map(|arg| -> Result<String> {
+            let raw = arg.into_string().map_err(|_| anyhow!("--cartridge must be UTF-8 for session.open"))?;
+            if CartridgeRequestSpec::from_optional_str(Some(&raw)) != anchored {
+                bail!("--cartridge {raw:?} cannot round-trip through session.open");
+            }
+            Ok(raw)
+        }).transpose()?;
         Ok(OpenSessionArgs {
             db,
             model: self.wire_model_id()?,
@@ -89,6 +82,11 @@ impl DaemonSpawnConfig {
             allow_cartridge_model_mismatch: self.allow_cartridge_model_mismatch.then_some(true),
             ..OpenSessionArgs::default()
         })
+    }
+
+    fn anchored_cartridge(&self) -> Result<CartridgeRequestSpec> {
+        let cwd = std::env::current_dir().context("failed resolving client working directory")?;
+        Ok(self.default_cartridge.clone().anchor_client_path(&cwd)?)
     }
 
     pub(super) fn daemon_argv(&self, socket_path: &Path) -> Result<Vec<OsString>> {
@@ -103,14 +101,8 @@ impl DaemonSpawnConfig {
         if let Some(model) = self.wire_model_id()? {
             args.push(option("--resolved-default-model", model));
         }
-        if let Some(cart) = &self.default_cartridge {
-            let cwd =
-                std::env::current_dir().context("failed resolving client working directory")?;
-            let anchored = CartridgeRequestSpec::from_optional_cli_path(Some(cart))
-                .anchor_client_path(&cwd)?;
-            if let Some(path) = anchored.as_sentinel_or_path() {
-                args.push(option("--default-cartridge", path));
-            }
+        if let Some(arg) = self.anchored_cartridge()?.cli_arg() {
+            args.push(option("--default-cartridge", arg));
         }
         if let Some(cmd) = &self.worker_cmd {
             args.push(option("--worker-cmd", cmd));
@@ -133,7 +125,7 @@ impl TryFrom<DaemonSpawnConfig> for RpcServerCliArgs {
             default_model: config
                 .wire_model_id()?
                 .unwrap_or_else(|| Self::DEFAULT_MODEL.to_owned()),
-            default_cartridge: config.default_cartridge,
+            default_cartridge: config.anchored_cartridge()?,
             worker_cmd: config.worker_cmd,
             model_family: config.model_family,
             allow_cartridge_model_mismatch: config.allow_cartridge_model_mismatch,

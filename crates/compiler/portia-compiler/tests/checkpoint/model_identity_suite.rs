@@ -83,15 +83,15 @@ fn recorded_manifest_aliases_match_and_unknown_labels_require_the_mismatch_overr
 
     write_family("qwen-4b-base");
     let options = WorkerLaunchOptions::default();
-    let resolved = inspect_runtime_provenance("4b-base", &artifact, &options).unwrap();
+    let resolved = inspect_runtime_provenance("4b-base", Some(&artifact), &options).unwrap();
     assert_eq!(resolved.requested_model, "4b-base");
     assert_eq!(resolved.cartridge_model_family, Some("4b-base".parse().unwrap()));
     write_family("local-development-model");
-    let error = inspect_runtime_provenance("4b-base", &artifact, &options).unwrap_err();
+    let error = inspect_runtime_provenance("4b-base", Some(&artifact), &options).unwrap_err();
     assert!(matches!(error.downcast_ref::<ModelIdentityError>(),
         Some(ModelIdentityError::CartridgeModelMismatch { .. })));
     let overridden = WorkerLaunchOptions { allow_cartridge_model_mismatch: true, ..options };
-    assert_eq!(inspect_runtime_provenance("4b-base", &artifact, &overridden).unwrap().cartridge_model_family, None);
+    assert_eq!(inspect_runtime_provenance("4b-base", Some(&artifact), &overridden).unwrap().cartridge_model_family, None);
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn explicit_model_family_cannot_relabel_a_known_checkpoint() {
         allow_cartridge_model_mismatch: true,
         ..Default::default()
     };
-    assert!(inspect_runtime_provenance("0.8b-base", Path::new("none"), &options).is_err());
+    assert!(inspect_runtime_provenance("0.8b-base", None, &options).is_err());
 }
 
 #[test]
@@ -240,14 +240,14 @@ fn snapshot_key_detects_in_place_weight_mutation_and_runtime_cartridge_drift() {
     .unwrap();
     let prov = inspect_runtime_provenance(
         dir_a.path().to_str().unwrap(),
-        &cart_ok,
+        Some(&cart_ok),
         &WorkerLaunchOptions::default(),
     )
     .unwrap();
     assert_eq!(prov.compatibility_key.as_deref(), Some(&key_mut));
     assert!(inspect_runtime_provenance(
         dir_a.path().to_str().unwrap(),
-        &cart_stale,
+        Some(&cart_stale),
         &WorkerLaunchOptions::default()
     )
     .is_err());
@@ -260,7 +260,7 @@ fn snapshot_key_detects_in_place_weight_mutation_and_runtime_cartridge_drift() {
     .unwrap();
     assert!(inspect_runtime_provenance(
         dir_a.path().to_str().unwrap(),
-        &cart_bad,
+        Some(&cart_bad),
         &WorkerLaunchOptions::default()
     )
     .is_err());
@@ -363,7 +363,7 @@ fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guard
     .unwrap();
     let prov = inspect_runtime_provenance(
         dir.path().to_str().unwrap(),
-        &cart,
+        Some(&cart),
         &WorkerLaunchOptions::default(),
     )
     .unwrap();
@@ -388,7 +388,7 @@ fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guard
     std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
     let att_err = inspect_runtime_provenance(
         dir.path().to_str().unwrap(),
-        &cart,
+        Some(&cart),
         &WorkerLaunchOptions::default(),
     )
     .unwrap_err();

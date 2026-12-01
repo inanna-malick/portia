@@ -21,7 +21,8 @@ mod tensor;
 
 pub use output::StagedCheckpointPublication;
 pub use plan::hybrid::{
-    Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GqaPayload, Qwen35HybridWidenPlan,
+    Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GeometryWitness, Qwen35GqaPayload,
+    Qwen35HybridWidenPlan, Qwen35LayerType,
 };
 pub use projection::{
     compute_post_quant_input_subspace_leak_frob, project_dense_delta_right_orthogonal_f64,
@@ -40,8 +41,9 @@ pub use inkling::{
 };
 pub use read::{
     discover_checkpoint_shards, discover_safetensors_shards, load_checkpoint_headers,
-    read_checkpoint_tensor_f64, read_checkpoint_tokenizer, read_safetensors_header, read_safetensors_header_bytes,
-    resolve_checkpoint_tensor_shard, validate_shard_filename, DiscoveredCheckpointShards,
+    read_checkpoint_tensor_f64, read_checkpoint_tokenizer, read_checkpoint_tokenizer_value,
+    read_safetensors_header, read_safetensors_header_bytes, resolve_checkpoint_tensor_shard,
+    validate_effective_tokenizer, validate_shard_filename, DiscoveredCheckpointShards,
 };
 
 use safetensors::Dtype;
@@ -221,6 +223,13 @@ pub enum DenseDeltaSource2D {
     },
 }
 
+/// One run of original axis-zero rows followed by newly inserted rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Axis0SpliceBand {
+    pub copy_rows_before: usize,
+    pub insert: RowFill,
+}
+
 /// A single tensor transformation applied during streaming shard rewrite.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TensorEdit {
@@ -263,10 +272,13 @@ pub enum TensorEdit {
     ReplaceExperts3D {
         slices_by_index: BTreeMap<usize, Vec<u8>>,
     },
-    /// Widen each contiguous axis-zero band independently. Each pair supplies the number
-    /// of original rows to copy and the rows to insert immediately after that band.
+    /// Widen contiguous axis-zero bands in source order.
+    /// After the final insertion, copy `trailing_copy_rows` original rows unchanged.
     /// Trailing dimensions form one contiguous row (matrix or depthwise kernel).
-    SpliceAxis0Bands { bands: Vec<(usize, RowFill)> },
+    SpliceAxis0Bands {
+        bands: Vec<Axis0SpliceBand>,
+        trailing_copy_rows: usize,
+    },
     /// Row-widening edit: `[R, C] -> [R + K, C]` (preserves `[0..R, 0..C]` bytes verbatim).
     AppendRows2D { fill: RowFill },
     /// Column-widening edit: `[R, C] -> [R, C + K]` (preserves each row's `[0..C]` bytes verbatim).

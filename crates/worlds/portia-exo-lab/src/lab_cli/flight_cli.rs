@@ -36,8 +36,7 @@ use portia_exo::{
     JjSandbox, WorkspaceLease,
 };
 use portia_runtime::{
-    connect_configured_http_worker, resolve_default_cartridge_label_for_model,
-    spawn_configured_worker, ConfiguredWorkerClient,
+    connect_worker_from_specs, resolve_default_cartridge_label_for_model, ConfiguredWorkerClient,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -50,54 +49,19 @@ static FLIGHT_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn connect_flight_worker(
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
     worker_url: Option<&str>,
     worker_cmd: Option<&str>,
 ) -> Result<ConfiguredWorkerClient> {
     let endpoint = WorkerEndpointSpec::try_from_cli(worker_url, worker_cmd)?;
-    let cart_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge);
-    let eff_cartridge = cart_spec.as_sentinel_or_path();
     let launch_opts = WorkerLaunchOptions {
         model_family: Some(ModelFamily::INKLING_2_MINI_ID.to_string()),
         allow_cartridge_model_mismatch: false,
         trace_jsonl: None,
     };
-    let cart_label = resolve_default_cartridge_label_for_model(model, eff_cartridge);
-    match endpoint {
-        WorkerEndpointSpec::ResidentHttp(url) => {
-            let client = connect_configured_http_worker(
-                model,
-                eff_cartridge,
-                &url,
-                &cart_label,
-                false,
-                &launch_opts,
-            )?;
-            Ok(ConfiguredWorkerClient::Http(client))
-        }
-        WorkerEndpointSpec::CustomShellStdio(cmd) => {
-            let client = spawn_configured_worker(
-                model,
-                eff_cartridge,
-                Some(cmd.as_str()),
-                &cart_label,
-                false,
-                &launch_opts,
-            )?;
-            Ok(ConfiguredWorkerClient::Stdio(client))
-        }
-        WorkerEndpointSpec::ManagedLocalStdio => {
-            let client = spawn_configured_worker(
-                model,
-                eff_cartridge,
-                None,
-                &cart_label,
-                false,
-                &launch_opts,
-            )?;
-            Ok(ConfiguredWorkerClient::Stdio(client))
-        }
-    }
+    let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
+    Ok(connect_worker_from_specs(model, cartridge, &endpoint, &cart_label, false, &launch_opts)?)
+
 }
 
 fn resolve_effective_worker_endpoints<'a>(
@@ -127,7 +91,7 @@ fn try_connect_optional_flight_worker(
     if eff_url.is_none() && eff_cmd.is_none() {
         return Ok(None);
     }
-    let w = connect_flight_worker(&state.model, state.cartridge.as_deref(), eff_url, eff_cmd)?;
+    let w = connect_flight_worker(&state.model, &state.cartridge, eff_url, eff_cmd)?;
     Ok(Some(w))
 }
 
@@ -214,7 +178,7 @@ fn resume_flight_slice(mut state: FlightSessionState, steps: Option<u32>) -> Res
         resolve_plain_bpe_encoder(&state.model, state.tokenizer_json.as_deref())?;
     let mut worker = connect_flight_worker(
         &state.model,
-        state.cartridge.as_deref(),
+        &state.cartridge,
         state.worker_url.as_deref(),
         state.worker_cmd.as_deref(),
     )?;

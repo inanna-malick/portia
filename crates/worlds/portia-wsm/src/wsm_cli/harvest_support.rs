@@ -231,21 +231,12 @@ fn read_bf16_mlp_input_sidecar_rows(
     Ok(Some(rows))
 }
 
-pub(super) fn background_vocab_rows(worker: &StdioQwenWorkerClient, snapshot: Option<&Path>) -> Result<u32> {
-    let width = worker.measured_hello().map(|hello| hello.vocab_size).or_else(|| {
-        let cfg = Qwen35CheckpointConfig::from_checkpoint_dir(snapshot?).ok()?;
-        cfg.vocab_size
-    }).filter(|&width| width > 0).context("BF16 background prefixes require the checkpoint vocabulary size")?;
-    Ok(u32::try_from(width)?)
-}
-
 pub(super) fn capture_harvest_bf16_background_rows(
     worker: &mut StdioQwenWorkerClient,
-    ckpt_dir: &Path,
+    stops: &portia_arch::model_identity::ResolvedStopProfile,
     inspect_layer: usize,
     hidden_dim: usize,
     num_background_prefixes: usize,
-    role_start: Option<u32>,
     tmp_dir: &Path,
 ) -> Result<CapturedBf16Background> {
     ensure!(
@@ -253,9 +244,8 @@ pub(super) fn capture_harvest_bf16_background_rows(
         "--num-background-prefixes must be >= {} when --exact-bf16-zero is enabled, got {num_background_prefixes}",
         MIN_LIVE_BF16_SILENCE_PREFIXES
     );
-    let vocab_rows = background_vocab_rows(worker, Some(ckpt_dir))?;
-    let mut batches = default_live_bf16_background_prefixes(num_background_prefixes, vocab_rows, role_start);
-    batches.extend(static_silent_background_prefixes(vocab_rows, role_start));
+    let mut batches = default_live_bf16_background_prefixes(num_background_prefixes, stops)?;
+    batches.extend(static_silent_background_prefixes(stops)?);
 
     let lk = LayerIndex::new(inspect_layer);
     let mut bg_rows = Vec::new();

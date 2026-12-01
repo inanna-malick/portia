@@ -503,9 +503,12 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         "history": [{"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"}],
         "prompt": "final q"
     });
+    let render = |dir: &Path| -> Result<String> {
+        format_ifeval_doc(&doc, &CheckpointChatTemplateStyle::read(dir, None)?)
+    };
     let base_ckpt = tmp.path().join("Qwen3-0.6B-Base");
     fs::create_dir_all(&base_ckpt).unwrap();
-    assert!(format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &base_ckpt, None).is_err());
+    assert!(render(&base_ckpt).is_err());
 
     let no_tmpl_ckpt = tmp.path().join("qwen_notmpl");
     fs::create_dir_all(&no_tmpl_ckpt).unwrap();
@@ -514,17 +517,17 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
         r#"{"tokenizer_class":"Qwen2Tokenizer"}"#,
     )
     .unwrap();
-    assert!(format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &no_tmpl_ckpt, None).is_err());
+    assert!(render(&no_tmpl_ckpt).is_err());
 
     let plain_chat_ckpt = tmp.path().join("qwen_chat_nothink");
     fs::create_dir_all(&plain_chat_ckpt).unwrap();
     fs::write(
             plain_chat_ckpt.join("tokenizer_config.json"),
-            r#"{"chat_template":"{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"}"#,
+            r#"{"chat_template":"{% for m in messages %}{{ '<|im_start|>' ~ m.role ~ '\\n' ~ m.content ~ '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}"}"#,
         )
         .unwrap();
     let plain_rendered =
-        format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &plain_chat_ckpt, None).unwrap();
+        render(&plain_chat_ckpt).unwrap();
     assert!(plain_rendered.ends_with("<|im_start|>assistant\n"));
     assert!(!plain_rendered.contains("<think>"));
 
@@ -532,10 +535,55 @@ json.dump({'n': len(rows), 'rows': rows}, open(sys.argv[3], 'w'))
     fs::create_dir_all(&qwen3_chat_ckpt).unwrap();
     fs::write(
         qwen3_chat_ckpt.join("tokenizer_config.json"),
-        r#"{"chat_template":"<|im_start|>assistant\n<think>\n\n</think>\n\n"}"#,
+        r#"{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}{{ '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}"}"#,
     )
     .unwrap();
     let qwen3_rendered =
-        format_qwen3_chatml_ifeval_doc_for_checkpoint(&doc, &qwen3_chat_ckpt, None).unwrap();
+        render(&qwen3_chat_ckpt).unwrap();
     assert!(qwen3_rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+}
+
+#[test]
+fn phi_and_falcon_use_checkpoint_role_markers_whitespace_and_prefixes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phi = r#"{% for m in messages %}{{ '<|' ~ m.role ~ '|>' ~ m.content ~ '<|end|>' }}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}"#;
+    let falcon = r#"{% for m in messages %}{{ '<|' ~ m.role ~ '|>\n' ~ m.content.strip() ~ eos_token ~ '\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}"#;
+    let config = serde_json::json!({
+        "eos_token": {"content": "<|endoftext|>"},
+        "chat_template": [{"name":"default","template":phi}],
+    });
+    fs::write(tmp.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+    let style = CheckpointChatTemplateStyle::read(tmp.path(), Some("microsoft/Phi-4-mini-instruct")).unwrap();
+    let named = tmp.path().join("chat_templates");
+    fs::create_dir(&named).unwrap();
+    fs::write(named.join("tool_use.jinja"), "unused").unwrap();
+    assert!(CheckpointChatTemplateStyle::read(tmp.path(), None).is_err());
+    let doc = serde_json::json!({
+        "system":"scope",
+        "history":[{"role":"user","content":"A"},{"role":"assistant","content":"B"}],
+        "prompt":"C",
+    });
+    assert_eq!(format_ifeval_doc(&doc, &style).unwrap(),
+        "<|system|>scope<|end|><|user|>A<|end|><|assistant|>B<|end|><|user|>C<|end|><|assistant|>");
+    assert_eq!(style.render_prompt("x", "Derivation: ").unwrap(), "<|user|>x<|end|><|assistant|>Derivation: ");
+
+    fs::write(tmp.path().join("chat_template.jinja"), falcon).unwrap();
+    let style = CheckpointChatTemplateStyle::read(tmp.path(), Some("tiiuae/Falcon3-3B-Instruct")).unwrap();
+    assert_eq!(style.render_prompt(" A ", "Answer: ").unwrap(),
+        "<|user|>\nA<|endoftext|>\n<|assistant|>\nAnswer: ");
+}
+
+
+#[test]
+fn checkpoint_role_witness_uses_rendered_output_and_skips_rejected_optional_roles() {
+    use portia_arch::model_identity::CheckpointChatTemplate;
+    let src = r#"{# <|system|> #}{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('no system') }}{% endif %}{% if tools %}<|start_header_id|>{% endif %}{{ '<|' ~ m.role ~ '|>' ~ m.content }}{% endfor %}"#;
+    let template = CheckpointChatTemplate::compile(src, None).unwrap();
+    let surfaces = template.role_boundary_surfaces().unwrap();
+    for marker in ["<|user|>", "<|assistant|>", "<|tool|>"] {
+        assert!(surfaces.iter().any(|s| s.contains(marker)));
+    }
+    for absent in ["<|system|>", "<|start_header_id|>", "PortiaNeutralMessage"] {
+        assert!(!surfaces.iter().any(|s| s.contains(absent)));
+    }
 }

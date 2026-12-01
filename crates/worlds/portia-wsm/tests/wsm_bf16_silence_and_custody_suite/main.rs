@@ -28,8 +28,7 @@ use portia_compiler::model_identity::compute_snapshot_compatibility_key;
 use portia_compiler::read_activation_sidecar;
 use portia_compiler::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
 use portia_core::{ComputeDtype, LayerIndex};
-use portia_arch::bpe_encoder::{HfPlainBpeEncoder, PlainBpeEncoder};
-use portia_wsm::wsm_cli::format_qwen3_wsm_prompt;
+use portia_arch::bpe_encoder::{HfPlainBpeEncoder};
 use portia_wsm::category::reduction_frames::render_independent_reduction;
 use portia_wsm::category::IndependentAuthorRenderer;
 use portia_wsm::wsm_cmd::bf16_gate::{
@@ -57,7 +56,7 @@ use std::process::Command;
 
 const SYNTH_D: usize = 16;
 const SYNTH_M: usize = 64;
-const SYNTH_VOCAB: usize = 32;
+const SYNTH_VOCAB: usize = 256;
 const SYNTH_LAYERS: usize = 2;
 const SYNTH_Q_HEADS: usize = 2;
 const SYNTH_KV_HEADS: usize = 1;
@@ -357,16 +356,14 @@ fn build_harvest_twin_prompt_lookup(ckpt_dir: &Path, seed: u64, roots: usize) ->
         let look_r = PrimaryCategoryRenderer
             .render_fit_or_dev_world(look_w, &mut look_t)
             .expect("render lookalike world");
-        let tgt_fmt = format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B-Base", &tgt_r.user_prompt, "");
-        let look_fmt = format_qwen3_wsm_prompt("Qwen/Qwen3-0.6B-Base", &look_r.user_prompt, "");
+        let tgt_fmt = tgt_r.user_prompt.clone();
+        let look_fmt = look_r.user_prompt.clone();
 
         for enc in [&ckpt_enc, &hub_enc].into_iter().flatten() {
-            if let Ok(ids) = enc.encode_plain(&tgt_fmt) {
-                let v = ids.into_vec();
+            if let Ok(v) = enc.encode_checkpoint_wire(&tgt_fmt) {
                 target_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
             }
-            if let Ok(ids) = enc.encode_plain(&look_fmt) {
-                let v = ids.into_vec();
+            if let Ok(v) = enc.encode_checkpoint_wire(&look_fmt) {
                 lookalike_tok_sigs.push(serde_json::to_string(&v).expect("tok sig"));
             }
         }
@@ -529,7 +526,7 @@ for line in sys.stdin:
         side = classify_tokens(tids)
         pe = TARGET_PE if side == "target" else LOOKALIKE_PE
         layers_out = {}
-        bf16_sc = {"logits": [[0.25] * 32 for _ in range(max(1, len(tids)))]}
+        bf16_sc = {"logits": [[0.25] * 256 for _ in range(max(1, len(tids)))]}
         for lid in req.get("inspect_layers", [0]):
             layers_out[str(lid)] = {
                 "gate_max": -9.0,
@@ -583,8 +580,7 @@ for line in sys.stdin:
                 "is_unperturbed_reference": False,
                 "emitted_token_ids": emitted,
                 "text": txt,
-                "stop_reason": "other_stop_token",
-                "raw_stop_token_id": 2,
+                "stop_reason": {"kind": "stop_token", "token_id": 2},
                 "stem_token_count": len(emitted),
             })
 
@@ -633,8 +629,7 @@ for line in sys.stdin:
                         "lane_index": 0,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_a,
-                        "stop_reason": "other_stop_token",
-                        "raw_stop_token_id": 2,
+                        "stop_reason": {"kind": "stop_token", "token_id": 2},
                         "mean_feature_by_layer": {str(lid): post_pos_sentinel},
                         "sidecar_row_range": [row_a_post_idx, row_a_post_idx + 1],
                     },
@@ -642,8 +637,7 @@ for line in sys.stdin:
                         "lane_index": b_i,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_b,
-                        "stop_reason": "other_stop_token",
-                        "raw_stop_token_id": 2,
+                        "stop_reason": {"kind": "stop_token", "token_id": 2},
                         "mean_feature_by_layer": {str(lid): post_neg_sentinel},
                         "sidecar_row_range": [row_b_post_idx, row_b_post_idx + 1],
                     },

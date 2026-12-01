@@ -58,7 +58,7 @@ def compute_config_json_sha256(snapshot_dir: Path | str | None) -> str:
 
 def compute_framed_tokenizer_sha256(snapshot_dir: Path | str | None) -> str:
     """Lowercase hex SHA-256 over framed `<filename>\\0<raw_bytes>\\0` across
-    `["tokenizer.json", "tokenizer_config.json"]` (`shard_hash.rs` parity)."""
+    the tokenizer files followed by standalone Jinja templates (`shard_hash.rs` parity)."""
     if snapshot_dir is None:
         return ""
     sdir = _pkg.Path(snapshot_dir)
@@ -66,10 +66,11 @@ def compute_framed_tokenizer_sha256(snapshot_dir: Path | str | None) -> str:
         return ""
     tok_hasher = _pkg.hashlib.sha256()
     found_tok = False
-    for name in ("tokenizer.json", "tokenizer_config.json"):
+    named = sorted(p.relative_to(sdir).as_posix() for p in (sdir / "chat_templates").glob("*.jinja") if p.is_file())
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", *named):
         p = sdir / name
         if p.is_file():
-            found_tok = True
+            found_tok |= name in ("tokenizer.json", "tokenizer_config.json")
             tok_hasher.update(name.encode("utf-8"))
             tok_hasher.update(b"\0")
             tok_hasher.update(p.read_bytes())

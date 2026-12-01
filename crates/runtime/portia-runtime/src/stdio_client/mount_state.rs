@@ -8,16 +8,6 @@ pub use portia_arch::model_identity::{is_unpatched_base_cartridge_sentinel, Runt
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{CartridgeBank, CartridgeRequestSpec};
 use std::collections::BTreeSet;
-use std::path::Path;
-
-/// Return `true` when `cartridge` is an unpatched-base sentinel (`"none"` or `"stock"`, case-insensitive).
-#[must_use]
-pub fn is_unpatched_base_or_stock_sentinel(cartridge: &Path) -> bool {
-    is_unpatched_base_cartridge_sentinel(cartridge)
-        || cartridge
-            .to_str()
-            .is_some_and(CartridgeRequestSpec::is_unpatched_sentinel)
-}
 
 /// Pure resolver applying `PORTIA_CARTRIDGE_JSON` when `cli_spec` is
 /// [`CartridgeRequestSpec::AutoDefaultForModel`] (`"none"` / `"stock"` -> `UnpatchedBase`,
@@ -29,9 +19,6 @@ pub fn resolve_cartridge_request_spec_with_env(
 ) -> CartridgeRequestSpec {
     match cli_spec {
         CartridgeRequestSpec::UnpatchedBase => CartridgeRequestSpec::UnpatchedBase,
-        CartridgeRequestSpec::ExplicitFile(p) if is_unpatched_base_or_stock_sentinel(p) => {
-            CartridgeRequestSpec::UnpatchedBase
-        }
         CartridgeRequestSpec::ExplicitFile(p) => CartridgeRequestSpec::ExplicitFile(p.clone()),
         CartridgeRequestSpec::AutoDefaultForModel => {
             CartridgeRequestSpec::from_optional_str(env_cartridge_json)
@@ -95,7 +82,9 @@ impl MountedCartridgeState {
 }
 
 /// Validate an explicitly supplied `--cartridge` JSON path before spawning the worker.
-pub fn validate_explicit_cartridge_path(cartridge: &Path) -> Result<()> {
-    let _ = load_manifest_mode_grammars_and_banks(cartridge)?;
+pub fn validate_cartridge_request(cartridge: &CartridgeRequestSpec) -> Result<()> {
+    if let CartridgeRequestSpec::ExplicitFile(path) = cartridge {
+        load_manifest_mode_grammars_and_banks(path)?;
+    }
     Ok(())
 }

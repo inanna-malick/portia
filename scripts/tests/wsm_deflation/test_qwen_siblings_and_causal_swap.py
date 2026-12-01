@@ -18,7 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
-from qwen_worker.siblings import _count_recursive_hooks  # noqa: E402
+from qwen_worker.siblings import _count_recursive_hooks, _resolve_stop_ids  # noqa: E402
 from worker_common.banks import widen_qwen_mlp_projections  # noqa: E402
 
 
@@ -88,6 +88,22 @@ def _build_engine(model: torch.nn.Module, family: str, widen: int = 2) -> LiveQw
 
 
 class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
+    def test_stops_follow_checkpoint_evidence_and_explicit_requests(self) -> None:
+        engine = SimpleNamespace(
+            model=SimpleNamespace(
+                config=SimpleNamespace(model_type="qwen3_5", vocab_size=248100, eos_token_id=47),
+                generation_config=SimpleNamespace(eos_token_id=[73, 67]),
+            ),
+            tokenizer=SimpleNamespace(eos_token_id=67),
+        )
+        self.assertEqual(_resolve_stop_ids(engine, None), (73, 67))
+        self.assertEqual(_resolve_stop_ids(engine, [151645, 151643]), (151645, 151643))
+        self.assertEqual(_resolve_stop_ids(engine, []), ())
+        engine.runtime_provenance = {"measured_hello": {"eos_token_ids": []}}
+        self.assertEqual(_resolve_stop_ids(engine, None), (73, 67))
+        engine.runtime_provenance = {"measured_hello": {"eos_token_ids": [91]}}
+        self.assertEqual(_resolve_stop_ids(engine, None), (91,))
+
     def test_padding_and_thinking_controls_cannot_win_worker_decodes(self) -> None:
         cfg = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=16, head_dim=8,
                           num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1)
@@ -203,7 +219,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 self.assertEqual(lb["emitted_token_ids"], ls["emitted_token_ids"])
                 for lane in (lb, ls):
                     self.assertNotIn(63, lane["emitted_token_ids"])
-                    self.assertNotEqual(lane.get("raw_stop_token_id"), 63)
+                    self.assertNotEqual(lane["stop_reason"], {"kind": "stop_token", "token_id": 63})
 
             self.assertTrue(basis_out.is_file())
             self.assertTrue(sidecar_out.is_file())
@@ -326,7 +342,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
         )
         self.assertEqual(branch_raw["status"], "generated_raw_tokens")
         self.assertEqual(len(branch_raw["emitted_token_ids"]), 3)
-        self.assertEqual(branch_raw["stop_reason"], "length_cap_censored")
+        self.assertEqual(branch_raw["stop_reason"], {"kind": "length_cap_censored"})
         self.assertEqual(branch_raw["seq_len_after"], 8)
         self.assertEqual(len(eng._kv_slots["root"].session_token_ids), 3)
 

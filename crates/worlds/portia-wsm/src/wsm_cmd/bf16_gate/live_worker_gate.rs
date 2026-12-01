@@ -12,11 +12,51 @@ use super::{
     Bf16SilenceLayerSummary, MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
 use anyhow::{ensure, Context, Result};
+use portia_arch::model_identity::{ResolvedStopProfile, RoleBoundaryRequirement};
 use portia_core::relay::protocol::{InspectBf16ForwardReply, InspectBf16ForwardRequest};
 use portia_core::{CartridgeBank, LayerIndex};
 use portia_runtime::{StdioQwenWorkerClient, WorkerTransport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// Inputs to the live BF16 gate, sampled from the loaded tokenizer or supplied by a caller.
+pub enum Bf16BackgroundPrefixes<'a> {
+    Deterministic { count: usize },
+    Explicit(&'a [Vec<u32>]),
+}
+
+fn worker_profile(
+    worker: &mut StdioQwenWorkerClient,
+    model_hint: Option<&str>,
+) -> Result<ResolvedStopProfile> {
+    let model = model_hint
+        .unwrap_or(&worker.provenance.requested_model)
+        .to_owned();
+    let (profile, _) = crate::wsm_cli::worker_tokenizer(
+        worker,
+        &model,
+        false,
+        RoleBoundaryRequirement::StopTokensOnly,
+    )?;
+    Ok(profile)
+}
+
+pub(super) fn sidecar_vocab_width(worker: &mut StdioQwenWorkerClient) -> Result<Option<usize>> {
+    let has_snapshot = worker
+        .provenance
+        .resolved_model_path
+        .as_ref()
+        .is_some_and(|p| Path::new(p).join("tokenizer.json").is_file());
+    if has_snapshot
+        || worker.provenance.effective_tokenizer_sha256.is_some()
+        || worker.measured_hello().is_some()
+    {
+        Ok(Some(worker_profile(worker, None)?.effective_vocab_size()))
+    } else {
+        // An explicit-prefix diagnostic transport can exercise sidecar consistency without a checkpoint.
+        Ok(None)
+    }
+}
 
 /// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` ->
 /// `restore_sidecar_path`) gate on a single worker PID (`0` subprocess respawn), requiring
@@ -49,38 +89,15 @@ pub fn run_live_worker_bf16_silence_gate_with_options(
     thresholds: &Bf16SilenceGateThresholds,
     allow_fp16_dev: bool,
 ) -> Result<Bf16SilenceGateReport> {
-    run_live_worker_bf16_silence_gate_with_model_and_options(
-        worker,
-        cartridge_path,
-        inspect_layers,
-        prefix_token_batches,
-        thresholds,
-        allow_fp16_dev,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_live_worker_bf16_silence_gate_with_model_and_options(
-    worker: &mut StdioQwenWorkerClient,
-    cartridge_path: &Path,
-    inspect_layers: &[usize],
-    prefix_token_batches: &[Vec<u32>],
-    thresholds: &Bf16SilenceGateThresholds,
-    allow_fp16_dev: bool,
-    model_hint: Option<&str>,
-    model_family_hint: Option<&str>,
-) -> Result<Bf16SilenceGateReport> {
     run_live_worker_bf16_silence_gate_with_exported_checkpoint(
         worker,
         cartridge_path,
         inspect_layers,
-        prefix_token_batches,
+        Bf16BackgroundPrefixes::Explicit(prefix_token_batches),
         thresholds,
         allow_fp16_dev,
-        model_hint,
-        model_family_hint,
+        None,
+        None,
         None,
     )
 }
@@ -90,13 +107,22 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
     worker: &mut StdioQwenWorkerClient,
     cartridge_path: &Path,
     inspect_layers: &[usize],
-    prefix_token_batches: &[Vec<u32>],
+    prefixes: Bf16BackgroundPrefixes<'_>,
     thresholds: &Bf16SilenceGateThresholds,
     allow_fp16_dev: bool,
     model_hint: Option<&str>,
     model_family_hint: Option<&str>,
     exported_checkpoint_dir: Option<&Path>,
 ) -> Result<Bf16SilenceGateReport> {
+    let sampled;
+    let (prefix_token_batches, effective_vocab) = match prefixes {
+        Bf16BackgroundPrefixes::Deterministic { count } => {
+            let profile = worker_profile(worker, model_hint)?;
+            sampled = super::default_live_bf16_background_prefixes(count, &profile)?;
+            (sampled.as_slice(), Some(profile.effective_vocab_size()))
+        }
+        Bf16BackgroundPrefixes::Explicit(batches) => (batches, sidecar_vocab_width(worker)?),
+    };
     ensure!(
         prefix_token_batches.len() >= MIN_LIVE_BF16_SILENCE_PREFIXES,
         "run_live_worker_bf16_silence_gate requires >= {} background token prefixes, got {}",
@@ -107,6 +133,13 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
         prefix_token_batches.iter().all(|b| !b.is_empty()),
         "run_live_worker_bf16_silence_gate requires non-empty token prefix batches"
     );
+
+    if let Some(width) = effective_vocab {
+        ensure!(
+            prefix_token_batches.iter().flatten().all(|&id| (id as usize) < width),
+            "BF16 prefix contains a token outside the effective tokenizer ({width} rows)"
+        );
+    }
 
     let parsed = parse_gate_manifest(cartridge_path)?;
     let cartridge_sha256 = parsed.sha256.clone();
@@ -122,7 +155,7 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
 
     let initial_pid = worker.worker_pid();
     let stock_reload = worker
-        .reload_cartridge_in_place(Some(Path::new("none")), None)
+        .reload_cartridge_in_place(None, None)
         .context("failed unmounting worker to stock 'none' in place")?;
     ensure!(
         stock_reload.worker_pid == initial_pid,
@@ -134,11 +167,6 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
         "expected cartridge_mounted=false after reloading 'none'"
     );
 
-    let measured_vocab = worker
-        .provenance
-        .measured_hello
-        .as_ref()
-        .map(|h| h.vocab_size);
     let sidecar_tmp = tempfile::tempdir().context("failed creating bf16 sidecar tempdir")?;
     let mut stock_replies = Vec::with_capacity(prefix_token_batches.len());
     let mut stock_sidecars = Vec::with_capacity(prefix_token_batches.len());
@@ -167,7 +195,7 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
             "stock inspect_bf16_forward did not emit required sidecar file {} on prefix {idx}",
             sidecar_path.display()
         );
-        verify_sidecar_logits_against_reply(&sidecar_path, batch.len(), measured_vocab, &reply)
+        verify_sidecar_logits_against_reply(&sidecar_path, batch.len(), effective_vocab, &reply)
             .with_context(|| {
                 format!("stock bf16 `logits` sidecar failed validation on prefix {idx}")
             })?;
@@ -342,7 +370,7 @@ pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
                 verify_sidecar_logits_against_reply(
                     &active_sidecar,
                     batch.len(),
-                    measured_vocab,
+                    effective_vocab,
                     &active_reply,
                 )
                 .with_context(|| {

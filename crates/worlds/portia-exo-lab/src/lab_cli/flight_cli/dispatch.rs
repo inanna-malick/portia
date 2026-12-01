@@ -35,21 +35,9 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 .as_deref()
                 .map(str::parse::<D1ExperimentArm>)
                 .transpose()?;
-            let start_cart_spec =
-                CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
-            if parsed_arm == Some(D1ExperimentArm::Stock)
-                && matches!(start_cart_spec, CartridgeRequestSpec::ExplicitFile(_))
-            {
-                bail!(
-                    "conflicting flight arm: `--arm stock` cannot mount an explicit file cartridge (B9)"
-                );
-            }
-            let cartridge = match (parsed_arm, &start_cart_spec) {
-                (Some(D1ExperimentArm::Stock), CartridgeRequestSpec::AutoDefaultForModel) => {
-                    Some(PathBuf::from("none"))
-                }
-                _ => cartridge,
-            };
+            let cartridge = FlightSessionState::start_cartridge(
+                parsed_arm, CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref())
+            )?;
             let preset =
                 parse_hardware_profile_preset(&profile).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut resource_profile = RunResourceProfile::from_preset(preset);
@@ -88,7 +76,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     GitCommitSha::try_new(&base_rev_raw).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let mut worker = connect_flight_worker(
                     &model,
-                    cartridge.as_deref(),
+                    &cartridge,
                     worker_url.as_deref(),
                     worker_cmd.as_deref(),
                 )?;
@@ -173,7 +161,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
 
                 let mut worker = connect_flight_worker(
                     &model,
-                    cartridge.as_deref(),
+                    &cartridge,
                     worker_url.as_deref(),
                     worker_cmd.as_deref(),
                 )?;
@@ -396,7 +384,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 worker_cmd.as_deref(),
             )?;
             let mut worker =
-                connect_flight_worker(&state.model, state.cartridge.as_deref(), eff_url, eff_cmd)?;
+                connect_flight_worker(&state.model, &state.cartridge, eff_url, eff_cmd)?;
 
             let receipt = run_on_lab_runtime(async {
                 match state.target.clone() {

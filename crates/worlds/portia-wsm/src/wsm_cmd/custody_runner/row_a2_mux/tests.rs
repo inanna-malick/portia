@@ -1,5 +1,7 @@
 use super::*;
-use crate::wsm_cli::RoleBoundaryRequirement;
+use portia_arch::model_identity::{ResolvedStopProfile, RoleBoundaryRequirement};
+use portia_worlds_extra::category::ModelObservation;
+use lark_bpe_proptest::synthetic_checkpoint_vocab;
 use portia_core::{ComputeDtype, MeasuredWorkerHello, QueryLayout, RmsNormWeightConvention};
 use portia_runtime::MountedCartridgeState;
 use std::collections::BTreeSet;
@@ -34,7 +36,6 @@ fn synth_hello(
 
 #[test]
 fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
-    use crate::wsm_cli::checkpoint_stop_tokens;
     use portia_worlds_extra::category::{GenerationTokenBudget, ObservedStopReason};
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -42,7 +43,7 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
     let write =
         |name: &str, data: serde_json::Value| fs::write(path.join(name), data.to_string()).unwrap();
     let decode = |name, width, eos, raw: Option<&[u8]>| {
-        checkpoint_stop_tokens(
+        ResolvedStopProfile::from_checkpoint(
             Some(path),
             raw,
             Some(&synth_hello(name, width, eos)),
@@ -55,23 +56,22 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
         ("Qwen3-0.6B-Base", 151_936, 151_643u32),
         ("Qwen3.5-0.8B-Base", 248_320, 248_044),
     ] {
-        let special = |piece, id| json!({"id":id,"content":piece,"special":true});
+
         write(
             "tokenizer.json",
-            json!({"added_tokens":[special("<|endoftext|>",base),
-            special("<|im_start|>",base+1),special("<|im_end|>",base+2),
-            {"id":base+15,"content":"</tool_call>","special":false}]}),
+            synthetic_checkpoint_vocab(base + 16, &[(base, "<|endoftext|>", true),
+            (base + 1, "<|im_start|>", true), (base + 2, "<|im_end|>", true),
+            (base + 15, "</tool_call>", false)]),
         );
         let stops = decode(family, width, vec![base], None);
         assert_eq!(stops.stop_ids(true), vec![base, base + 2, base + 1]);
         assert_eq!(stops.stop_ids(false), vec![base, base + 2]);
-        assert_eq!(stops.tool_call_close, Some(base + 15));
+        assert_eq!(stops.tool_call_close(), Some(base + 15));
         for (id, leak) in [(151_644, base == 151_643), (base + 1, true)] {
-            let obs = stops.observe(
+            let obs = ModelObservation::from_generation(&stops,
                 "normal text".into(),
                 vec![id, base + 2],
-                QwenStopReason::OtherStopToken,
-                Some(base + 2),
+                GenerationStopReason::StopToken { token_id: base + 2 },
                 budget,
             );
             assert_eq!(obs.emitted_role_turn_leak(), leak);
@@ -85,7 +85,7 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
             }
         }
         assert_eq!(
-            stops.worker_stop(QwenStopReason::OtherStopToken, Some(base.into()), budget),
+            ObservedStopReason::from_generation(&stops, GenerationStopReason::StopToken { token_id: base }, budget),
             ObservedStopReason::EndOfTextToken {
                 token_id: base.into()
             }
@@ -97,7 +97,7 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
         json!({"added_tokens_decoder":{"151644":{"content":"<|im_start|>","special":true}}}),
     );
     let bytes =
-        json!({"added_tokens":[{"id":7,"content":"<|im_start|>","special":true}]}).to_string();
+        synthetic_checkpoint_vocab(12, &[(7, "<|im_start|>", true)]).to_string();
     assert_eq!(
         decode("opaque", 100, vec![11], Some(bytes.as_bytes())).stop_ids(true),
         vec![11, 7]
@@ -105,7 +105,9 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
 
     write(
         "tokenizer.json",
-        json!({"model":{"vocab":{"<custom_eos>":11}},"added_tokens":[]}),
+        synthetic_checkpoint_vocab(200_027, &[(11, "<custom_eos>", false),(199_999, "<|endoftext|>", true),
+                (200_019,"<|assistant|>",true),(200_020,"<|end|>",true),(200_021,"<|user|>",true),
+                (200_022,"<|system|>",true),(200_023,"<|tool|>",true),(200_025,"<|tool_call|>",true),(200_026,"<|/tool_call|>",true)]),
     );
     write(
         "special_tokens_map.json",
@@ -126,25 +128,26 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
         phi.stop_ids(true),
         vec![200_020, 199_999, 200_021, 200_019, 200_022, 200_023]
     );
-    assert_eq!(phi.tool_call_open, Some(200_025));
-    assert_eq!(phi.tool_call_close, Some(200_026));
+    assert_eq!(phi.tool_call_open(), Some(200_025));
+    assert_eq!(phi.tool_call_close(), Some(200_026));
     assert!(matches!(
-        phi.classify(200_023.into()),
+        ObservedStopReason::classify(&phi, 200_023.into()),
         ObservedStopReason::NextRoleTurnLeak { .. }
     ));
     assert!(matches!(
-        phi.classify(199_999.into()),
+        ObservedStopReason::classify(&phi, 199_999.into()),
         ObservedStopReason::EndOfTextToken { .. }
     ));
 
     write(
         "tokenizer_config.json",
-        json!({"chat_template":"{{ '<|user|>' + user + '<|assistant|>' }}"}),
+        json!({"chat_template":"{# <|tool|> #}{% for m in messages %}{{ '<|' ~ m.role ~ '|>' ~ m.content }}{% endfor %}{{ '<|assistant|>' }}"}),
     );
     write(
         "special_tokens_map.json",
         json!({"eos_token":{"content":"<custom_eos>"}}),
     );
+    write("tokenizer.json", synthetic_checkpoint_vocab(16, &[(11, "<custom_eos>", false)]));
     let falcon = decode("Falcon3", 131_072, vec![], None);
     assert_eq!(falcon.stop_ids(true), vec![11]);
     for (text, leak) in [
@@ -152,11 +155,10 @@ fn cross_family_stop_token_resolution_guards_falcon3_phi4_qwen3_and_qwen35() {
         ("literal <|im_start|>", false),
         ("answer\n<|user|>\nfollowup", true),
     ] {
-        let obs = falcon.observe(
+        let obs = ModelObservation::from_generation(&falcon,
             text.into(),
             vec![2051, 2115, 5517],
-            QwenStopReason::OtherStopToken,
-            Some(11),
+            GenerationStopReason::StopToken { token_id: 11 },
             budget,
         );
         assert_eq!(obs.emitted_role_turn_leak(), leak);
@@ -193,8 +195,8 @@ fn effective_worker_tokenizer_excludes_unmatched_local_eos_and_role_ids() {
         r#"{"added_tokens":[{"id":23,"content":"<|im_start|>","special":true}]}"#,
     )
     .unwrap();
-    let actual = r#"{"model":{"vocab":{"ordinary":42}},"added_tokens":[{"id":7,"content":"<|im_start|>","special":true}]}"#;
-    let mut worker = tokenizer_worker(input, actual);
+    let actual = synthetic_checkpoint_vocab(43, &[(42,"ordinary",false),(7,"<|im_start|>",true)]).to_string();
+    let mut worker = tokenizer_worker(input, &actual);
     worker.provenance.measured_hello = Some(synth_hello("opaque", 100, vec![11]));
     worker.provenance.resolved_model_path = Some(input.to_string_lossy().into_owned());
     let (stops, _) = crate::wsm_cli::worker_tokenizer(
@@ -234,8 +236,8 @@ fn falcon_role_grades_require_bound_evidence_and_custody_requires_atomic_stops()
     };
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path();
-    let actual = r#"{"added_tokens":[{"id":11,"content":"<|endoftext|>","special":true}]}"#;
-    let mut worker = tokenizer_worker(input, actual);
+    let actual = synthetic_checkpoint_vocab(12, &[(11,"<|endoftext|>",true)]).to_string();
+    let mut worker = tokenizer_worker(input, &actual);
     let instruct = "tiiuae/Falcon3-3B-Instruct";
     let base = "tiiuae/Falcon3-3B-Base";
     let generic = "custom/llama";
@@ -254,7 +256,7 @@ fn falcon_role_grades_require_bound_evidence_and_custody_requires_atomic_stops()
         r#"{"model_type":"llama","eos_token_id":11}"#,
     )
     .unwrap();
-    fs::write(input.join("tokenizer.json"), actual).unwrap();
+    fs::write(input.join("tokenizer.json"), &actual).unwrap();
     fs::write(
         input.join("tokenizer_config.json"),
         r#"{"eos_token":"<|endoftext|>"}"#,
@@ -287,12 +289,11 @@ fn falcon_role_grades_require_bound_evidence_and_custody_requires_atomic_stops()
         unreachable!()
     };
     let reference = synthesize_reference_discourse_observation(world);
-    let grade = |tokens: &portia_worlds_extra::category::ChatMlStopTokens, appended: &str| {
-        let obs = tokens.observe(
+    let grade = |tokens: &ResolvedStopProfile, appended: &str| {
+        let obs = ModelObservation::from_generation(tokens,
             format!("{}{}", reference.response_text, appended),
             vec![2051, 2115, 5517, 100846],
-            QwenStopReason::OtherStopToken,
-            Some(11),
+            GenerationStopReason::StopToken { token_id: 11 },
             GenerationTokenBudget(96),
         );
         StandardCategoryGrader
@@ -333,7 +334,7 @@ fn decoder_cannot_reassign_an_ordinary_bpe_id_to_a_role() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("tokenizer.json"),
-        r#"{"model":{"vocab":{"ordinary":7}}}"#,
+        synthetic_checkpoint_vocab(8, &[(7,"ordinary",false)]).to_string(),
     )
     .unwrap();
     fs::write(
@@ -341,14 +342,14 @@ fn decoder_cannot_reassign_an_ordinary_bpe_id_to_a_role() {
         r#"{"added_tokens_decoder":{"7":{"content":"<|im_start|>","special":true}}}"#,
     )
     .unwrap();
-    let error = crate::wsm_cli::checkpoint_stop_tokens(
+    let error = ResolvedStopProfile::from_checkpoint(
         Some(dir.path()),
         None,
         None,
         RoleBoundaryRequirement::GradeDecoded,
     )
     .unwrap_err();
-    assert!(error.to_string().contains("conflicts with base vocabulary"));
+    assert!(error.to_string().contains("conflict"));
 }
 
 #[test]
@@ -445,7 +446,7 @@ for line in sys.stdin:
                 {
                     "emitted_token_ids": [100 + i, 101 + i],
                     "text": f"batch_ans_{i}",
-                    "stop_reason": "other_stop_token",
+                    "stop_reason": {"kind": "stop_delimiter"},
                     "seq_len_after": 5 + i,
                     "tensor_vm_any_active": True,
                 }
@@ -461,8 +462,7 @@ for line in sys.stdin:
             "status": "generated_raw_tokens",
             "emitted_token_ids": [tag],
             "text": f"single_{tag}",
-            "stop_reason": "endoftext_151643",
-            "raw_stop_token_id": 151643,
+            "stop_reason": {"kind": "stop_token", "token_id": 151643},
             "seq_len_after": 4,
         }), flush=True)
     else:

@@ -24,7 +24,6 @@ use portia_core::{ModelSourceSpec, SessionWritePolicy};
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 /// One stateful Portia SQL session owned by [`crate::server::SessionFleetServer`].
 pub struct ManagedSqlSession {
@@ -103,10 +102,8 @@ impl ManagedSqlSession {
                 spec
             }
             None => {
-                let fallback: Option<PathBuf> = defaults.default_cartridge.clone();
-                let spec = CartridgeRequestSpec::from_optional_cli_path(fallback.as_deref());
-                spec.require_wire_canonical()?;
-                spec
+                defaults.default_cartridge.require_wire_canonical()?;
+                defaults.default_cartridge.clone()
             }
         };
         let tables = driver.inspect_schema()?;
