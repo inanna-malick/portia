@@ -22,10 +22,15 @@ def read_deflation_bases(request):
         arm = history.get("intervention", None)
         if arm.value is None:
             continue
+        count = sum(len(span.get("token_ids").value) for span in history.get("spans").items())
+        if "reference_prompt_tokens" in arm.obj():
+            members(arm, {"reference_prompt_tokens"})
+            if not 0 < arm.get("reference_prompt_tokens").uint() <= count:
+                arm.fail("reference replay requires the complete measured prompt")
+            continue
         members(arm, {"basis_sha256", "site", "prompt_tokens", "preceding_siblings"})
         used.add(sha256(arm.get("basis_sha256")))
-        n = arm.get("prompt_tokens").uint()
-        if not 0 < n <= sum(len(span.get("token_ids").value) for span in history.get("spans").items()):
+        if not 0 < arm.get("prompt_tokens").uint() <= count:
             arm.fail("intervention requires the complete measured prompt")
         arm.get("preceding_siblings").uint()
         site = arm.get("site")
@@ -52,27 +57,8 @@ def replay_history(layers, history, bases, family):
     if arm is None:
         yield ((span, span["requested_bank"], span["token_ids"]) for span in spans)
         return
-    basis = bases[arm["basis_sha256"]]
-    n, k, site = arm["prompt_tokens"], arm["preceding_siblings"], arm["site"]
-    layer, lo, hi = site["layer"], site["stem_lo"], site["stem_hi"]
-    if layer >= len(layers) or not 0 <= k < len(basis.rank_valid_mask):
-        raise ValueError("intervention layer or preceding sibling count outside measured archive")
-    prompt = [tid for span in spans for tid in span["token_ids"]][:n]
-    prompt_sha = hashlib.sha256(struct.pack(f"<{len(prompt)}I", *prompt)).hexdigest()
-    expected = dict(schema_version="portia-deflation-basis-v2", arm="deflated", unit_deflation="true",
-                    site=str(layer), stem_lo=str(lo), stem_hi=str(hi), hook_point=site["hook_point"],
-                    prompt_tokens_sha256=prompt_sha, canonical_model_family=family)
-    if any(basis.metadata.get(key) != value for key, value in expected.items()):
-        raise ValueError("measured deflation basis metadata differs from registered history or site")
-    columns = basis.basis[:k][list(basis.rank_valid_mask[:k])].T.contiguous()
     position = 0
-
-    def transform(value):
-        if columns.shape[1] == 0 or not lo <= position - (n - 1) < hi:
-            return value
-        if value.shape[1] != 1:
-            raise ValueError("sibling projection requires a single decode cursor")
-        return project_whitened_deflation(value, None, columns, keep_mask=basis.retained_mask)
+    n = arm["reference_prompt_tokens"] if "reference_prompt_tokens" in arm else arm["prompt_tokens"]
 
     def pieces():
         nonlocal position
@@ -85,6 +71,30 @@ def replay_history(layers, history, bases, family):
                 yield span, span["requested_bank"], ids[start:start + size]
                 position += size
                 start += size
+
+    if "reference_prompt_tokens" in arm:
+        yield pieces()
+        return
+    basis = bases[arm["basis_sha256"]]
+    k, site = arm["preceding_siblings"], arm["site"]
+    layer, lo, hi = site["layer"], site["stem_lo"], site["stem_hi"]
+    if layer >= len(layers) or not 0 <= k < len(basis.rank_valid_mask):
+        raise ValueError("intervention layer or preceding sibling count outside measured archive")
+    prompt = [tid for span in spans for tid in span["token_ids"]][:n]
+    prompt_sha = hashlib.sha256(struct.pack(f"<{len(prompt)}I", *prompt)).hexdigest()
+    expected = dict(schema_version="portia-deflation-basis-v2", arm="deflated", unit_deflation="true",
+                    site=str(layer), stem_lo=str(lo), stem_hi=str(hi), hook_point=site["hook_point"],
+                    prompt_tokens_sha256=prompt_sha, canonical_model_family=family)
+    if any(basis.metadata.get(key) != value for key, value in expected.items()):
+        raise ValueError("measured deflation basis metadata differs from registered history or site")
+    columns = basis.basis[:k][list(basis.rank_valid_mask[:k])].T.contiguous()
+
+    def transform(value):
+        if columns.shape[1] == 0 or not lo <= position - (n - 1) < hi:
+            return value
+        if value.shape[1] != 1:
+            raise ValueError("sibling projection requires a single decode cursor")
+        return project_whitened_deflation(value, None, columns, keep_mask=basis.retained_mask)
 
     with _register_site_hook(layers[layer], site["hook_point"], transform):
         yield pieces()

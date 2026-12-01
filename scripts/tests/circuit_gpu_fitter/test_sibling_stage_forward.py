@@ -54,13 +54,21 @@ class SiblingInterventionReplay(unittest.TestCase):
                 for cursor in (0, 1, 3):
                     tokens = prompt + lane["emitted_token_ids"][:cursor]
                     h = history(f"lane-{i}-cursor-{cursor}", [("Base", tokens)])
-                    if not lane.get("is_unperturbed_reference"):
+                    if lane.get("is_unperturbed_reference"):
+                        h["intervention"] = {"reference_prompt_tokens": len(prompt)}
+                    else:
                         h["intervention"] = dict(prompt_tokens=len(prompt), preceding_siblings=i-1,
                                                  basis_sha256=digest, site=site)
                     op["histories"].append(h)
                     values = lanes.lane_prompt_end_layers[i] if cursor == 0 else lanes.lane_consumed_layers[i][cursor - 1]
                     expected.append(values)
             read_deflation_bases(Field(op))
+            ref_only = {"histories": [op["histories"][0]]}
+            read_deflation_bases(Field(ref_only))
+            for bad_ref in ({"reference_prompt_tokens": 0}, {"reference_prompt_tokens": len(prompt) + 1},
+                            {"reference_prompt_tokens": len(prompt), "preceding_siblings": 0}):
+                with self.assertRaises(ValueError):
+                    read_deflation_bases(Field({"histories": [{**op["histories"][0], "intervention": bad_ref}]}))
             bases = load_bases(op, cfg.hidden_size)
             fields = [receiver(f"{layer}.{kind}", layer, hook, list(range(len(expected))))
                       for layer in (0, 1) for kind, hook in
@@ -72,7 +80,7 @@ class SiblingInterventionReplay(unittest.TestCase):
                 layer, kind = name.split(".")
                 for i, physical in enumerate(expected):
                     actual = torch.tensor(physical[layer][kind], dtype=torch.float64)
-                    torch.testing.assert_close(value[i], actual, rtol=0, atol=0 if i >= 3 else 0.016,
+                    torch.testing.assert_close(value[i], actual, rtol=0, atol=0,
                                                msg=lambda msg: f"{name} row {i}: {msg}")
             # Reference and a projected sibling share the complete prompt at cursor zero.
             self.assertGreater((rows["0.pre_mlp"][0] - rows["0.pre_mlp"][6]).abs().max().item(), 0.25)

@@ -308,3 +308,25 @@ fn install(
         ..args.clone()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_outputs_cannot_enter_immutable_checkpoint_through_missing_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stock = dir.path().join("checkpoint");
+        fs::create_dir(&stock)?;
+        assert!(protect(&stock.join("absent/branch/output.json"), &stock).is_err());
+        let sibling = dir.path().join("checkpoint-other/output.json");
+        protect(&sibling, &stock)?;
+        #[cfg(unix)]
+        {
+            let through = dir.path().join("published");
+            std::os::unix::fs::symlink(&stock, &through)?;
+            assert!(protect(&through.join("new/fit.json"), &stock).is_err());
+        }
+        Ok(())
+    }
+}
