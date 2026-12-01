@@ -17,10 +17,8 @@ from .wire import FitRequest
 from ..activation_sidecar import read_fit_inputs
 
 
-def _load_model(checkpoint: Path | None, identity: dict, device: torch.device):
-    from transformers import AutoModelForCausalLM
+def _verify_checkpoint_identity(checkpoint: Path | None, identity: dict):
     from worker_common.checkpoint import (
-        _verify_pretrained_loading_info,
         compute_framed_tokenizer_sha256,
         compute_rust_parity_checkpoint_config_sha256,
     )
@@ -35,18 +33,30 @@ def _load_model(checkpoint: Path | None, identity: dict, device: torch.device):
         raise ValueError("local checkpoint tokenizer does not match the fit request")
     if checkpoint.parent.name == "snapshots" and checkpoint.name != identity["revision"]:
         raise ValueError("local snapshot revision does not match the fit request")
+
+
+def _load_model(checkpoint: Path | None, identity: dict, device: torch.device):
+    _verify_checkpoint_identity(checkpoint, identity)
+    model = _load_local_model(checkpoint, identity["compatibility"]["compute_dtype"], device)
+    revision = getattr(model.config, "_commit_hash", None)
+    if revision is not None and revision != identity["revision"]:
+        raise ValueError("loaded checkpoint revision does not match the fit request")
+    return model
+
+
+def _load_local_model(checkpoint: Path, compute_dtype: str, device: torch.device):
+    from transformers import AutoModelForCausalLM
+    from worker_common.checkpoint import _verify_pretrained_loading_info
+
     model, diagnostics = AutoModelForCausalLM.from_pretrained(
         checkpoint,
-        dtype=getattr(torch, compat["compute_dtype"]),
+        dtype=getattr(torch, compute_dtype),
         local_files_only=True,
         trust_remote_code=False,
         use_safetensors=True,
         output_loading_info=True,
     )
     _verify_pretrained_loading_info(model, diagnostics)
-    revision = getattr(model.config, "_commit_hash", None)
-    if revision is not None and revision != identity["revision"]:
-        raise ValueError("loaded checkpoint revision does not match the fit request")
     return model.eval().to(device)
 
 
