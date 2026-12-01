@@ -89,7 +89,7 @@ def verify_spans(report, root, channel):
             require(receipt["accepting"] and sha(grammar) == receipt["grammar_sha256"], "unsealed live matcher")
             require(receipt["effective_tokenizer_sha256"] == checkpoint.sha256 and
                     receipt["effective_vocab_size"] == checkpoint.width, "checkpoint identity mismatch")
-            require(ids and checkpoint.decode(ids) == span and
+            require(ids and ids == checkpoint.encode(span, literal=True) and checkpoint.decode(ids) == span and
                     receipt["token_masks_sha256"] != hashlib.sha256(b"").hexdigest(), "incomplete admitted token span")
             key = (receipt["grammar_sha256"], tuple(ids))
             if key not in mask_chains:
