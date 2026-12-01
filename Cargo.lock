@@ -4353,6 +4353,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "safetensors",
+ "safetensors-surgeon",
  "serde",
  "serde_json",
  "sha2",

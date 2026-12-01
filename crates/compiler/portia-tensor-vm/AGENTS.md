@@ -2,7 +2,7 @@
 
 This crate compiles tokenizer byte pieces and a `TensorVmConfig` into the fixed
 tables consumed by `ReferenceTensorVm` and the Python `TorchTensorVm`.
-Keep it independent of weight solvers, checkpoint surgery, and the lab CLI.
+The in-weight backend lowers native head payloads through safetensors-surgeon. The crate remains independent of weight solvers and the lab CLI.
 
 - `src/lib.rs`: public configuration, manifest types, and `TensorVmError`.
 - `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` decodes tokenizer
@@ -14,6 +14,7 @@ Keep it independent of weight solvers, checkpoint surgery, and the lab CLI.
   `mask_and_rescue.rs` evaluates state-exact `[vocab_size]` masks and EOS-rescue drains.
   `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
   and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
+- `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle in `tests/stock_qwen35.rs` measures recurrent state drift and disarmed logits after 1,000 hold tokens.
 - `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
 - `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
   decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`

@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Portia's tensor-register VM table compiler and reference evaluator"
 
 [dependencies]
+safetensors-surgeon.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
