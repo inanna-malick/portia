@@ -1,7 +1,8 @@
 use super::{compile_bpe_chunk_lexer, CompiledLexerTables, VocabTokenEntry, STANDARD_STOP_STRINGS};
 
 use crate::TensorVmError;
-use serde::Deserialize;
+use safetensors_surgeon::{read_checkpoint_tokenizer_value, validate_effective_tokenizer};
+use serde_json::Value;
 use std::path::Path;
 
 use std::collections::HashSet;
@@ -70,145 +71,117 @@ fn decode_hf_token_piece(
     raw.as_bytes().to_vec()
 }
 
-/// Parse a HuggingFace `tokenizer.json` file into [`VocabTokenEntry`] records in `< 0.2s`.
+/// Read both halves of a checkpoint tokenizer before compiling its lexical rows.
 pub fn parse_hf_tokenizer_json_entries(
-    tokenizer_json_path: &Path,
+    path: &Path,
     extra_stop_ids: &[u32],
 ) -> Result<Vec<VocabTokenEntry>, TensorVmError> {
-    let raw = std::fs::read_to_string(tokenizer_json_path).map_err(|source| TensorVmError::Io {
-        path: tokenizer_json_path.to_path_buf(),
-        source,
-    })?;
-    parse_hf_tokenizer_json_str(
-        &raw,
-        extra_stop_ids,
-        &tokenizer_json_path.display().to_string(),
-    )
+    entries_from_effective(&read_checkpoint_tokenizer_value(path)?, extra_stop_ids)
 }
 
-#[derive(Deserialize)]
-struct FastHfAddedToken {
-    id: u32,
-    content: String,
-    #[serde(default)]
-    special: bool,
-}
-
-struct StreamingHfVocab(Vec<(u32, String)>);
-
-impl<'de> Deserialize<'de> for StreamingHfVocab {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct VocabVisitor;
-        impl<'de> serde::de::Visitor<'de> for VocabVisitor {
-            type Value = StreamingHfVocab;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a BPE vocab map or Unigram vocab array")
-            }
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: serde::de::MapAccess<'de>,
-            {
-                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(1024));
-                while let Some((tok_str, tid)) = map.next_entry::<String, u32>()? {
-                    out.push((tid, tok_str));
-                }
-                Ok(StreamingHfVocab(out))
-            }
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(1024));
-                let mut idx = 0u32;
-                while let Some((tok_str, _)) =
-                    seq.next_element::<(String, serde::de::IgnoredAny)>()?
-                {
-                    out.push((idx, tok_str));
-                    idx += 1;
-                }
-                Ok(StreamingHfVocab(out))
-            }
-        }
-        deserializer.deserialize_any(VocabVisitor)
-    }
-}
-
-#[derive(Deserialize)]
-struct FastHfModel {
-    vocab: Option<StreamingHfVocab>,
-}
-
-#[derive(Deserialize)]
-struct FastHfTokenizerDoc {
-    model: Option<FastHfModel>,
-    #[serde(default)]
-    added_tokens: Vec<FastHfAddedToken>,
-}
-
-/// Parse an in-memory HuggingFace `tokenizer.json` string into [`VocabTokenEntry`] records.
+/// Read a standalone, effective backend supplied by a live worker.
 pub fn parse_hf_tokenizer_json_str(
     raw_json: &str,
     extra_stop_ids: &[u32],
     context_label: &str,
 ) -> Result<Vec<VocabTokenEntry>, TensorVmError> {
-    let uses_byte_level = raw_json.contains("\"ByteLevel\"")
-        || raw_json.contains("Ġ")
-        || raw_json.contains("\\u0120");
-    let uses_metaspace = raw_json.contains("\"Metaspace\"")
-        || raw_json.contains('▁')
-        || raw_json.contains("\\u2581");
-    let doc: FastHfTokenizerDoc =
-        serde_json::from_str(raw_json).map_err(|source| TensorVmError::Json {
-            context: context_label.to_string(),
-            source,
-        })?;
-    let gpt2_lut = build_gpt2_unicode_to_byte_lut();
-    let extra_stops: HashSet<u32> = extra_stop_ids.iter().copied().collect();
-
-    let mut max_id = 0usize;
-    let mut raw_pairs: Vec<(u32, String, bool, bool)> = Vec::new();
-    if let Some(model) = doc.model {
-        if let Some(StreamingHfVocab(pairs)) = model.vocab {
-            raw_pairs.reserve(pairs.len() + doc.added_tokens.len());
-            for (tid, tok_str) in pairs {
-                max_id = max_id.max(tid as usize);
-                let is_stop =
-                    extra_stops.contains(&tid) || STANDARD_STOP_STRINGS.contains(&tok_str.as_str());
-                raw_pairs.push((tid, tok_str, is_stop, is_stop));
-            }
-        }
-    }
-    for item in doc.added_tokens {
-        max_id = max_id.max(item.id as usize);
-        let is_stop = extra_stops.contains(&item.id)
-            || STANDARD_STOP_STRINGS.contains(&item.content.as_str());
-        let is_special = item.special || is_stop;
-        raw_pairs.push((item.id, item.content, is_special, is_stop));
-    }
-
-    if raw_pairs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut slots: Vec<Option<VocabTokenEntry>> = vec![None; max_id + 1];
-    for (tid, tok_str, is_special, is_stop) in raw_pairs {
-        let piece_bytes = if is_special {
-            tok_str.into_bytes()
-        } else {
-            decode_hf_token_piece(&tok_str, uses_byte_level, uses_metaspace, &gpt2_lut)
-        };
-        slots[tid as usize] = Some(VocabTokenEntry {
-            token_id: tid,
-            piece_bytes,
-            is_special,
-            is_stop,
-        });
-    }
-    Ok(slots.into_iter().flatten().collect())
+    let doc = serde_json::from_str(raw_json).map_err(|source| TensorVmError::Json {
+        context: context_label.into(),
+        source,
+    })?;
+    validate_effective_tokenizer(&doc)?;
+    entries_from_effective(&doc, extra_stop_ids)
 }
 
+fn component_has_type(node: &Value, kind: &str) -> bool {
+    node["type"].as_str() == Some(kind)
+        || node.as_object().is_some_and(|obj| {
+            obj.values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(|nested| component_has_type(nested, kind))
+        })
+}
+
+fn entries_from_effective(
+    doc: &Value,
+    extra_stop_ids: &[u32],
+) -> Result<Vec<VocabTokenEntry>, TensorVmError> {
+    let vocab = &doc["model"]["vocab"];
+    let invalid = || TensorVmError::InvalidVocabulary("invalid effective token binding".into());
+    let components = [&doc["decoder"], &doc["pre_tokenizer"]];
+    let is_component = |kind| components.iter().any(|node| component_has_type(node, kind));
+    let byte_level = is_component("ByteLevel");
+    // HF SentencePiece BPE models commonly implement metaspace decoding as explicit
+    // Replace(ByteFallback) steps instead of a named Metaspace component.
+    let metaspace = is_component("Metaspace")
+        || doc["decoder"]["decoders"].as_array().is_some_and(|steps| {
+            steps.iter().any(|s| {
+                s["type"] == "Replace" && s["pattern"]["String"] == "▁" && s["content"] == " "
+            })
+        });
+    let lut = build_gpt2_unicode_to_byte_lut();
+    let stops: HashSet<_> = extra_stop_ids.iter().copied().collect();
+    let added = doc["added_tokens"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let base_size = match vocab {
+        Value::Object(map) => map.len(),
+        Value::Array(rows) => rows.len(),
+        _ => return Err(invalid()),
+    };
+    let mut slots = vec![None; base_size];
+    let mut set = |id: u32, piece: &str, added: bool, special: bool| -> Result<(), TensorVmError> {
+        let is_stop = stops.contains(&id) || STANDARD_STOP_STRINGS.contains(&piece);
+        let entry = Some(VocabTokenEntry {
+            token_id: id,
+            piece_bytes: if added || is_stop {
+                piece.as_bytes().to_vec()
+            } else {
+                decode_hf_token_piece(piece, byte_level, metaspace, &lut)
+            },
+            is_stop,
+            is_special: special || is_stop,
+        });
+        if id as usize == slots.len() {
+            slots.push(entry);
+        } else {
+            *slots.get_mut(id as usize).ok_or_else(invalid)? = entry;
+        }
+        Ok(())
+    };
+    match vocab {
+        Value::Object(map) => {
+            for (piece, id) in map {
+                set(id.as_u64().ok_or_else(invalid)? as u32, piece, false, false)?;
+            }
+        }
+        Value::Array(rows) => {
+            for (id, row) in rows.iter().enumerate() {
+                set(
+                    id as u32,
+                    row[0].as_str().ok_or_else(invalid)?,
+                    false,
+                    false,
+                )?;
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    for token in added {
+        set(
+            token["id"].as_u64().ok_or_else(invalid)? as u32,
+            token["content"].as_str().ok_or_else(invalid)?,
+            true,
+            token["special"].as_bool().unwrap_or(false),
+        )?;
+    }
+    slots
+        .into_iter()
+        .map(|entry| entry.ok_or_else(invalid))
+        .collect()
+}
 /// Compile [`CompiledLexerTables`] directly from a HuggingFace `tokenizer.json` file.
 pub fn compile_bpe_chunk_lexer_from_tokenizer_json(
     tokenizer_json_path: &Path,
@@ -290,9 +263,9 @@ pub fn build_falcon_space_glued_vocab() -> Vec<VocabTokenEntry> {
     merges.extend(
         [
             " +", "+ ", " -", "- ", " *", "* ", " /", "/ ", " //", " %", "% ", " =", "= ", " (",
-            " )", ", ", ". ", ".50", ".00", ",000", "/car", "ft", "\n\n", "***", "P.", "S.",
-            " Tr", "Tr", "ue", " Fa", "Fa", "lse", " an", " not", " or", " valid", " invalid",
-            " Item", " Step", " Total:", " st", "raw", "ber", "ry",
+            " )", ", ", ". ", ".50", ".00", ",000", "/car", "ft", "\n\n", "***", "P.", "S.", " Tr",
+            "Tr", "ue", " Fa", "Fa", "lse", " an", " not", " or", " valid", " invalid", " Item",
+            " Step", " Total:", " st", "raw", "ber", "ry",
         ]
         .into_iter()
         .map(str::to_string),

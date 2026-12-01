@@ -168,3 +168,32 @@ fn export_universal_ifeval_bundle_when_env_set() {
         .save_to_dir(std::path::Path::new(&out_dir))
         .expect("save universal IFEval bundle");
 }
+
+#[test]
+fn lexer_uses_checkpoint_decoder_for_role_tokens_and_literal_added_pieces() {
+    use portia_tensor_vm::lexer::{parse_hf_tokenizer_json_entries, parse_hf_tokenizer_json_str};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(
+        &path,
+        r#"{"model":{"vocab":{"Ġ0":0}},"decoder":{"type":"ByteLevel"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"added_tokens_decoder":{
+        "1":{"content":"<|im_end|>","special":true},"2":{"content":"Ġ","special":false},
+        "3":{"content":"</think>","special":true}}}"#,
+    )
+    .unwrap();
+    let entries = parse_hf_tokenizer_json_entries(&path, &[]).unwrap();
+    assert_eq!(entries[0].piece_bytes, b" 0");
+    assert!(entries[1].is_stop && entries[1].is_special);
+    assert_eq!(entries[2].piece_bytes, "Ġ".as_bytes());
+    assert!(!entries[2].is_special);
+    assert!(entries[3].is_special && !entries[3].is_stop);
+    assert!(
+        parse_hf_tokenizer_json_str(r#"{"model":{"vocab":{"x":4294967295}}}"#, &[], "remote")
+            .is_err()
+    );
+}
