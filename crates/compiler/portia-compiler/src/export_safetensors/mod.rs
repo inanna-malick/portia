@@ -110,7 +110,8 @@ pub struct ExportSafetensorsOptions {
     pub placement: Option<QwenExportPlacement>,
     /// Optional right-orthogonal subspace-projected 2D dense edits (`Delta = Delta_raw - (Delta_raw Q) Q^T`).
     pub projected_dense_edits: Vec<ProjectedDenseEditSpec>,
-    /// Optional native-width (`tensor_byte_delta == 0`) SwiGLU slot replacements for `QwenExportPlacement::NativeSlotReplace`.
+    /// Native SwiGLU replacements for legacy manifests. When the manifest declares its own
+    /// replacements, an explicit list must match their coordinates and floating-point bits.
     pub native_slot_edits: Vec<LayerNativeMlpReplaceSpec>,
 }
 
