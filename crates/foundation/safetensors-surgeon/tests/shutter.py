@@ -85,9 +85,19 @@ def prepare(root):
                 scale * (1 if states[slot] != (-1, 0, -1) else -1)
                 + lexical_noise[token, 8 + slot]
             )
+        if calibrating:
+            row[10:12] = 0.1 * lexical_noise[token, 10:12]
         remaining = 0.115**2 - row[:12].square().sum()
         assert remaining > 0
-        row[12:] = remaining.sqrt() * noise[token]
+        if calibrating:
+            # Hold the ballast direction nearly fixed across semantic contrasts.
+            # Each token keeps its own ordinary residual components and prefix;
+            # the signed readout must continue to point the same way on new words.
+            ballast = 0.1 * noise[token]
+            ballast[0] += 1
+            row[12:] = remaining.sqrt() * torch.nn.functional.normalize(ballast, dim=0)
+        else:
+            row[12:] = remaining.sqrt() * noise[token]
 
     for t in range(len(rows)):
         names = (
@@ -167,10 +177,14 @@ def capture(root, installed, arm):
             tensors[f"{s}.frame"] = torch.eye(
                 model.config.hidden_size, dtype=torch.double
             )[[0, 1, 2 + 3 * s, 3 + 3 * s, 4 + 3 * s]]
-            fit = observed["residual"][:6]
-            operands[f"{s}.readout"] = torch.nn.functional.normalize(
-                fit[[0, 1, 2, 4]].mean(0) - fit[[3, 5]].mean(0), dim=0
-            )
+            def readout_contrast(residual):
+                return residual[[0, 1, 2, 4]].mean(0) - residual[[3, 5]].mean(0)
+
+            fit, held_out = observed["residual"].split(6)
+            direction = torch.nn.functional.normalize(readout_contrast(fit), dim=0)
+            guard_dot = readout_contrast(held_out).dot(direction).item()
+            assert guard_dot > 0, (s, guard_dot)
+            operands[f"{s}.readout"] = direction
             operands[f"{s}.twin_ids"] = torch.tensor([e["twin"] for e in rows])
     save_file(tensors, str(root / f"{arm}.safetensors"))
     if arm == "base":
