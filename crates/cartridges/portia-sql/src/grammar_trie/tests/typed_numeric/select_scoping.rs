@@ -1,5 +1,186 @@
 use super::*;
 
+fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = [
+        "shipments",
+        "dispatches",
+        "freight_bins",
+        "routes",
+        "drivers",
+        "depots",
+    ]
+    .into_iter()
+    .map(|name| {
+        TableSchema::new(
+            name,
+            vec![col_pk("id", "INTEGER"), col_nn("weight", "INTEGER")],
+        )
+    })
+    .collect();
+    for tier in [
+        ReadGrammarTier::StrictContextFree,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ] {
+        let grammar = specialize_portable_lark_for_schemas_with_tier(
+            &schemas,
+            "start: select_stmt \";\"",
+            Mode::Read,
+            SqlDialectKind::Sqlite,
+            &[],
+            None,
+            tier,
+        );
+        {
+            let lark = extract_lark(grammar);
+            eprintln!("{tier:?} six-relation grammar: {} bytes", lark.len());
+            let verifier =
+                GrammarVerifier::new(tokenizer.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+            for (sql, valid) in [
+                ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", true),
+                ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id;", false),
+                ("SELECT shipments.id FROM shipments JOIN dispatches ON shipments.id = dispatches.id WHERE freight_bins.weight = 2;", false),
+                ("SELECT shipments.id FROM shipments JOIN dispatches ON freight_bins.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", false),
+                ("SELECT freight_bins.weight FROM shipments;", false),
+                ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false),
+                ("SELECT s.id FROM shipments s JOIN dispatches d ON s.id = d.id WHERE \"FREIGHT_BINS\".weight = 2;", false),
+            ] {
+                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
+                let verdict = verifier.verify_str_with_item_ceiling(sql, 35_000).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
+                eprintln!("{tier:?} {sql}: {verdict:?}");
+                assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn physical_qualifiers_follow_the_visible_from_frame() {
+    check_physical_qualifiers(synthetic_sql_tokenizer());
+}
+
+#[test]
+fn physical_qualifiers_follow_the_visible_from_frame_under_qwen_masks() {
+    if let Some((path, tokenizer)) = cached_qwen35_tokenizer() {
+        eprintln!("Physical qualifier matcher tokenizer {}", path.display());
+        check_physical_qualifiers(tokenizer);
+    } else {
+        assert!(
+            std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER").is_none(),
+            "Qwen tokenizer fixture required"
+        );
+    }
+}
+
+#[test]
+fn wide_physical_scopes_remain_binder_checked() {
+    let schemas: Vec<_> = (0..7)
+        .map(|n| TableSchema::new(format!("relation_{n}"), vec![col_pk("id", "INTEGER")]))
+        .collect();
+    for (sql, valid) in [
+        (
+            "SELECT other.id FROM relation_0 a JOIN relation_1 other ON other.id = a.id;",
+            true,
+        ),
+        (
+            "SELECT relation_6.id FROM relation_0 a JOIN relation_1 b ON b.id = a.id;",
+            false,
+        ),
+        ("SELECT relation_0.id FROM relation_0 a;", false),
+        ("SELECT relation_6.id FROM relation_0 AS relation_6;", true),
+    ] {
+        assert_eq!(
+            crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+            valid,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn postgres_folded_physical_names_cannot_enter_as_fresh_aliases() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = ["shipments", "freight_bins"]
+        .into_iter()
+        .map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]))
+        .collect();
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Postgres,
+        &[],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (sql, valid) in [
+        ("SELECT FrEiGhT_BiNs.id FROM shipments s;", false),
+        ("SELECT \"freight_bins\".id FROM shipments s;", false),
+        ("SELECT cargo.id FROM freight_bins AS cargo;", true),
+        ("SELECT FREIGHT_BINS.id FROM freight_bins;", true),
+    ] {
+        assert_eq!(
+            crate::bind_sql_for_dialect(sql, SqlDialectKind::Postgres, Some(&schemas)).is_ok(),
+            valid,
+            "{sql}"
+        );
+        assert_eq!(
+            verifier
+                .verify_str_with_item_ceiling(sql, 35_000)
+                .unwrap()
+                .is_accepted(),
+            valid,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = ["shipments", "dispatches", "freight_bins"]
+        .into_iter()
+        .map(|name| {
+            TableSchema::new(
+                name,
+                vec![
+                    col_pk("id", "INTEGER"),
+                    col_nn(&format!("{name}_only"), "INTEGER"),
+                ],
+            )
+        })
+        .collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (sql, valid) in [
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = shipments.id);", true),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE ABS(dispatches.id) > 0 AND dispatches.id = shipments.id);", true),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = freight_bins.id);", false),
+        ("SELECT s.id FROM shipments s WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = shipments.id);", false),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE EXISTS (SELECT 1 FROM freight_bins WHERE freight_bins.id = shipments.id));", true),
+        ("SELECT (SELECT freight_bins.id FROM dispatches) FROM shipments;", false),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches JOIN freight_bins ON dispatches.id = freight_bins.id WHERE id = shipments.id);", false),
+        ("SELECT freight_bins.id FROM shipments a JOIN dispatches b ON a.id = b.id;", false),
+        ("SELECT freight_bins.id FROM shipments AS freight_bins;", true),
+        ("SELECT ABS(freight_bins.shipments_only) FROM shipments AS freight_bins;", true),
+        ("SELECT freight_bins.freight_bins_only FROM shipments AS freight_bins;", false),
+        ("WITH freight_bins AS (SELECT id FROM shipments) SELECT freight_bins.id FROM freight_bins;", true),
+        ("WITH readings AS (SELECT id FROM shipments) SELECT freight_bins.id FROM readings;", false),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
+        let verdict = verifier.verify_str_with_item_ceiling(sql, 35_000).unwrap();
+        assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
+    }
+}
+
 #[test]
 fn long_analytical_join_chains_complete_under_default_row_limit() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};

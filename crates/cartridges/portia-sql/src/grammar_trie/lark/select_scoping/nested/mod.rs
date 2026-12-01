@@ -1,0 +1,225 @@
+//! An inner SELECT may refer to a visible physical relation in its own FROM or
+//! a correlated outer SELECT. The source witness and expression symbols share
+//! a concrete identity until the inner FROM completes.
+use super::super::keywords_and_idents::compile_schema_ident_terminal;
+use super::{CompiledReadRelationSpec, SqlDialectKind};
+use crate::schema::TableSchema;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+pub(super) fn emit(
+    out: &mut String,
+    relations: &[CompiledReadRelationSpec],
+    dialect: SqlDialectKind,
+    schemas: &[&TableSchema],
+) {
+    let limit = 1u8 << relations.len();
+    let has_unread = relations.iter().any(|relation| relation.allowed_single);
+    let mut sources = Vec::new();
+    for mask in 1..limit {
+        emit_values(out, relations, mask, dialect, schemas);
+        if mask.count_ones() == 1 {
+            sources.push((
+                mask,
+                relations[mask.trailing_zeros() as usize]
+                    .tbl_term_name
+                    .clone(),
+            ));
+        } else if mask.count_ones() <= 4
+            && (!has_unread
+                || relations
+                    .iter()
+                    .enumerate()
+                    .any(|(i, rel)| mask & (1 << i) != 0 && rel.allowed_single))
+        {
+            sources.push((mask, format!("pn_from_{mask}")));
+        }
+    }
+    for outer in 0..limit {
+        let mut scalar = Vec::new();
+        let mut exists = Vec::new();
+        let mut cte = Vec::new();
+        let mut by_visibility = BTreeMap::<u8, Vec<&str>>::new();
+        for (inner, source) in &sources {
+            by_visibility.entry(inner | outer).or_default().push(source);
+        }
+        for (visible, frames) in by_visibility {
+            let tail = format!("nested_from_{outer}_{visible}");
+            let _ = writeln!(
+                out,
+                "{tail}: K_FROM ( {} ) nested_tail_{visible}",
+                frames.join(" | ")
+            );
+            scalar.push(format!("nested_scalar_item_{visible} col_alias_opt {tail}"));
+            exists.push(format!("nested_exists_items_{visible} {tail}"));
+            if outer == 0 {
+                cte.push(format!("( nested_field_{visible} | nested_scalar_item_{visible} OUTPUT_ALIAS ) {tail}"));
+            }
+        }
+        if !cte.is_empty() {
+            let _ = writeln!(out, "nested_cte: K_SELECT SELECT_MODIFIER? ( {} )", cte.join(" | "));
+        }
+        if !sources.is_empty() {
+            let _ = writeln!(
+                out,
+                "nested_scalar_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
+                scalar.join(" | ")
+            );
+            let _ = writeln!(
+                out,
+                "nested_exists_{outer}: K_SELECT SELECT_MODIFIER? ( {} )",
+                exists.join(" | ")
+            );
+        }
+    }
+}
+
+fn emit_values(
+    out: &mut String,
+    relations: &[CompiledReadRelationSpec],
+    mask: u8,
+    dialect: SqlDialectKind,
+    schemas: &[&TableSchema],
+) {
+    let mut numbers = Vec::new();
+    let mut texts = Vec::new();
+    let mut booleans = Vec::new();
+    let mut wildcards = Vec::new();
+    let mut owners = BTreeMap::<&str, usize>::new();
+    for (_, rel) in relations
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+    {
+        for key in &rel.col_keys {
+            *owners.entry(key.as_str()).or_default() += 1;
+        }
+    }
+    for (index, relation) in relations.iter().enumerate() {
+        if mask & (1 << index) == 0 {
+            continue;
+        }
+        let table = &relation.tbl_term_name;
+        wildcards.push(format!("{table} \".\" \"*\""));
+        let overlaps = relation
+            .col_keys
+            .iter()
+            .any(|key| owners.get(key.as_str()) != Some(&1));
+        let bare = format!("NESTED_BARE_{mask}_{index}");
+        let unique = if overlaps {
+            compile_schema_ident_terminal(
+                schemas[relation.schema_idx]
+                    .columns
+                    .iter()
+                    .filter_map(|col| {
+                        let name = col.name.trim();
+                        (owners.get(name.to_ascii_lowercase().as_str()) == Some(&1)).then_some(name)
+                    }),
+                &bare,
+                dialect,
+            )
+        } else {
+            None
+        };
+        if let Some(def) = &unique {
+            let _ = writeln!(out, "{def}");
+        }
+        for (name, alternatives) in [
+            (&relation.num_term_name, &mut numbers),
+            (&relation.non_num_term_name, &mut texts),
+            (&relation.bool_term_name, &mut booleans),
+        ] {
+            if let Some(column) = name {
+                if overlaps {
+                    alternatives.push(format!("{table} \".\" {column}"));
+                    if unique.is_some() {
+                        let term = format!("{bare}_{column}");
+                        let _ = writeln!(out, "{term}: {column} & {bare}");
+                        alternatives.push(term);
+                    }
+                } else {
+                    alternatives.push(format!("( {table} \".\" )? {column}"));
+                }
+            }
+        }
+        if relation.untyped_any {
+            if mask.count_ones() == 1 {
+                texts.push(format!("( {table} \".\" )? any_name"));
+            } else {
+                texts.push(format!("{table} \".\" any_name"));
+            }
+        }
+    }
+    let mut fields = Vec::new();
+    let mut measures = Vec::new();
+    let mut conditions = Vec::new();
+    for (class, choices, literal) in [
+        ("num", numbers, "NUMERIC_LITERAL"),
+        ("text", texts, "STRING_LITERAL"),
+        ("bool", booleans, "K_TRUE | K_FALSE"),
+    ] {
+        if choices.is_empty() {
+            continue;
+        }
+        let field = format!("nested_{class}_{mask}");
+        let value = format!("{field}_value");
+        let _ = writeln!(
+            out,
+            "{field}: {}\n{value}: {field} | {literal} | K_NULL",
+            choices.join(" | ")
+        );
+        let cmp = if class == "bool" && dialect == SqlDialectKind::Postgres {
+            r#"( "=" | "!=" | "<>" )"#
+        } else {
+            "cmp_op"
+        };
+        conditions.push(format!("{field} ( {cmp} {value} | IS_PRED )"));
+        if class == "num" {
+            conditions.push(format!("NUM_FUNC1_OPEN {field} \")\" {cmp} {value}"));
+        }
+        if class != "bool" || dialect != SqlDialectKind::Postgres {
+            measures.push(field.clone());
+        }
+        fields.push(field);
+    }
+    // Empty-column DESCRIBEs accept open column names through the untyped branch.
+    if fields.is_empty() {
+        fields.push("column_name".into());
+    }
+    let field = format!("nested_field_{mask}");
+    let predicate = format!("nested_pred_{mask}");
+    let _ = writeln!(out, "{field}: {}", fields.join(" | "));
+    let _ = write!(
+        out,
+        "nested_scalar_item_{mask}: {field} | count_open ( \"*\" | K_DISTINCT? {field} ) \")\""
+    );
+    if !measures.is_empty() {
+        let _ = write!(
+            out,
+            " | agg_open K_DISTINCT? ( {} ) \")\"",
+            measures.join(" | ")
+        );
+    }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "nested_exists_item_{mask}: {field} col_alias_opt | {} | \"*\"",
+        wildcards.join(" | ")
+    );
+    let _ = writeln!(out, "nested_exists_items_{mask}: \"1\" | nested_exists_item_{mask} ( \",\" nested_exists_item_{mask} ){{0,5}}");
+    conditions.push(format!("\"(\" {predicate} \")\""));
+    conditions.push(format!("EXISTS_OPEN nested_exists_{mask} \")\""));
+    conditions.push(format!("{field} IN_OP nested_scalar_{mask} \")\""));
+    // A single-relation expression has a concrete symbol, even before an
+    // outer FROM commits its frame. It retains the existing function, CAST
+    // and predicate language on each visible relation without crossing scope.
+    let any_allowed = relations.iter().any(|r| r.allowed_single);
+    for (index, relation) in relations.iter().enumerate() {
+        if mask == 1 << index && (!any_allowed || relation.allowed_single) {
+            conditions.push(format!("s{index}_sc_expr"));
+        }
+    }
+    let _ = writeln!(out, "nested_condition_{mask}: {}", conditions.join(" | "));
+    let _ = writeln!(out, "{predicate}: K_NOT? nested_condition_{mask} ( BOOL_LOGIC_OP K_NOT? nested_condition_{mask} ){{0,4}}");
+    let _ = writeln!(out, "nested_tail_{mask}: ( K_WHERE {predicate} )? ( K_ORDER K_BY {field} SORT_DIR? )? subq_limit_opt");
+}

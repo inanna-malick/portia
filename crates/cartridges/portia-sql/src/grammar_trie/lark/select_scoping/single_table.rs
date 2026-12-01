@@ -16,7 +16,7 @@ pub(super) fn emit_single_rel_core_and_ordered(out: &mut String, wildcard_seen: 
     emit_from_tails_ord_and_core(
         out,
         "sr_",
-        "table_name",
+        Some("table_name"),
         "sc_expr",
         "sc_proj_expr",
         "having_expr",
@@ -88,6 +88,7 @@ pub(super) fn emit_single_table_select_rules(
     rel_specs: &[CompiledReadRelationSpec],
     dialect: crate::SqlDialectKind,
     share_projection: bool,
+    scoped_read: bool,
 ) {
     let n_rels = rel_specs.len();
     let mut allowed_indices: Vec<usize> = (0..n_rels)
@@ -97,12 +98,12 @@ pub(super) fn emit_single_table_select_rules(
         allowed_indices.extend(0..n_rels);
     }
 
-    if n_rels == 1 {
+    if n_rels == 1 && !scoped_read {
         emit_single_rel_core_and_ordered(out, rel_specs[0].unscoped_wildcard_seen);
         return;
     }
 
-    if n_rels <= MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS {
+    if scoped_read || n_rels <= MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS {
         let branches: Vec<String> = allowed_indices
             .iter()
             .map(|i| format!("select_single_t{i}"))
@@ -117,13 +118,16 @@ pub(super) fn emit_single_table_select_rules(
             let rspec = &rel_specs[i];
             let p = format!("s{i}_");
             let p_sc = format!("s{i}_sc_");
-            let typing = rspec.scoped_typing(dialect);
+            let mut typing = rspec.scoped_typing(dialect);
+            if scoped_read {
+                typing.physical_scope = Some(super::PhysicalScope::Visible(1 << i));
+            }
             let tbl = &rspec.tbl_term_name;
             emit_full_scoped_select_exprs(out, &p, &p_sc, &typing, &format!("{tbl} \".\" \"*\""), false);
             emit_from_tails_ord_and_core(
                 out,
                 &p,
-                tbl,
+                Some(tbl),
                 &format!("{p_sc}expr"),
                 &format!("{p_sc}proj_expr"),
                 &format!("{p}having_expr"),
