@@ -795,6 +795,14 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         input.to_str().unwrap(),
         "--allow-synthetic-fixture-targets",
     ];
+    let set_circuit = |spec: &mut serde_json::Value, declared: Circuit| {
+        let mut plan: portia_compiler::ir::LoweredCircuitPlan = serde_json::from_value(spec.clone()).unwrap();
+        plan.capture_stages = declared.capture_plan().unwrap().stages;
+        plan.circuit = Some(declared);
+        let fields = serde_json::to_value(plan).unwrap();
+        spec["circuit"] = fields["circuit"].clone();
+        spec["capture_stages"] = fields["capture_stages"].clone();
+    };
     let mut writes = Vec::new();
     for theta in [0.03, -0.03, 0.015] {
         let first = Circuit::wire(
@@ -820,9 +828,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
             .with_name("pivot"),
         );
         let declared = first.then(last);
-        spec["capture_stages"] =
-            serde_json::to_value(declared.capture_plan().unwrap().stages).unwrap();
-        spec["circuit"] = serde_json::to_value(declared).unwrap();
+        set_circuit(&mut spec, declared);
         std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
         run_compile(&output, &flags).unwrap();
         let manifest =
@@ -896,11 +902,11 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
     }
     let mut mixed_pin = missing_precursor.clone();
     mixed_pin["model_family"] = json!("Qwen/Qwen3.5-0.8B-Base");
-    let port = |wire: usize| json!({"wire": wire, "tokens": {(format!("t{wire}")): wire}});
+    let port = |wire: usize| json!({"kind": "layer0_lexical", "tokens": {(format!("t{wire}")): wire}});
     let clipboard = serde_json::from_value(json!({
-        "layer": 0, "span_close": port(4), "slots": [
-            {"latch": port(0), "discharge": port(1), "read": port(5), "readout": axis(6,0.125)},
-            {"latch": port(2), "discharge": port(3), "read": port(5), "readout": axis(7,-0.25)}
+        "layer": 0, "rail_init": "direct_native", "span_close": port(4), "slots": [
+            {"id": "clipboard#local:1", "latch": port(0), "discharge": port(1), "read": port(5), "readout": {"kind": "physical_vector", "direction": axis(6,0.125)}},
+            {"id": "clipboard#local:2", "latch": port(2), "discharge": port(3), "read": port(5), "readout": {"kind": "physical_vector", "direction": axis(7,-0.25)}}
         ]
     }))
     .unwrap();
@@ -919,9 +925,7 @@ fn category_compile_preserves_signed_microturns_and_every_physical_leaf() {
         .with_name("reader"),
     );
     let declared = pin.and(rotation);
-    mixed_pin["capture_stages"] =
-        serde_json::to_value(declared.capture_plan().unwrap().stages).unwrap();
-    mixed_pin["circuit"] = serde_json::to_value(declared).unwrap();
+    set_circuit(&mut mixed_pin, declared);
     mixed_pin["slot_obligations"][1] = mixed_pin["slot_obligations"][0].clone();
     mixed_pin["slot_obligations"][1]["obligation_id"] = json!("pin");
     std::fs::write(&input, serde_json::to_vec(&mixed_pin).unwrap()).unwrap();

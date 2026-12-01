@@ -171,6 +171,7 @@ pub enum Organ {
     },
     /// Widen dedicated DeltaNet registers for clause obligations.
     PinIntent {
+        #[serde(deserialize_with = "read_clipboard_declaration")]
         clipboard: crate::wire::PinIntentSpec,
     },
     /// A 3–5 degree, one-token assist proportional to a calibrated native margin deficit.
@@ -223,6 +224,40 @@ pub enum Organ {
         top_k_neurons: usize,
         angle: ChordalAngleRad,
     },
+}
+
+// Historical circuit declarations identified clipboard cells only by their position
+// inside this declaration. Modern executable manifests require explicit semantic IDs.
+fn read_clipboard_declaration<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::wire::PinIntentSpec, D::Error> {
+    use serde::de::Error;
+    let mut raw = serde_json::Value::deserialize(d)?;
+    if let Some(slots) = raw
+        .get_mut("slots")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let without_id = slots.iter().filter(|slot| slot.get("id").is_none()).count();
+        if without_id != 0 {
+            if without_id != slots.len() {
+                return Err(D::Error::custom(
+                    "mixed positional and scoped clipboard IDs",
+                ));
+            }
+            for slot in slots {
+                let fields = slot
+                    .as_object_mut()
+                    .ok_or_else(|| D::Error::custom("expected a clipboard slot"))?;
+                fields.insert(
+                    "id".into(),
+                    serde_json::Value::String(
+                        portia_arch::ir_id::ClipboardSlotId::new_local().to_string(),
+                    ),
+                );
+            }
+        }
+    }
+    serde_json::from_value(raw).map_err(D::Error::custom)
 }
 
 impl Organ {
