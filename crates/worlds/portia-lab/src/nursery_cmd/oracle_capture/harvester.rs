@@ -171,6 +171,11 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
     prefix_wire: &str,
 ) -> Result<Vec<CalibrationHistoryEntry>> {
     validate_alternating_chatml_roles(prefix_wire)?;
+    let (mut socket, prefix_wire) =
+        match portia_core::SqlSessionSocket::strip_system_envelope(prefix_wire) {
+            Some((s, rest)) => (Some(s), rest),
+            None => (None, prefix_wire),
+        };
     let Some(without_final_end) = prefix_wire.strip_suffix("<|im_end|>\n") else {
         bail!("calibration prefix_wire must end with `<|im_end|>\\n`");
     };
@@ -184,6 +189,25 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
                 entries.push(CalibrationHistoryEntry::ToolObs(
                     portia_runtime::ObservationWireChunk::normalize(&full_obs, Mode::Read),
                 ));
+            } else if let Some(ref mut current) = socket {
+                let mut prompt = user_body;
+                for access in [
+                    portia_core::SessionAccessMode::ReadOnly,
+                    portia_core::SessionAccessMode::ReadWrite,
+                ] {
+                    if let Some(text) = prompt.strip_prefix(&format!(
+                        "env: access changed to {}.\n",
+                        access.wire_label()
+                    )) {
+                        current.access = access;
+                        prompt = text;
+                        break;
+                    }
+                }
+                entries.push(CalibrationHistoryEntry::SqlUserPrompt {
+                    prompt: prompt.to_owned(),
+                    socket: *current,
+                });
             } else {
                 entries.push(CalibrationHistoryEntry::UserPrompt(user_body.to_string()));
             }

@@ -34,6 +34,8 @@ impl From<&MockDomainEnv> for QwenCoalgebraEnv {
 impl QwenCoalgebraEnv {
     fn to_mock(&self) -> MockDomainEnv {
         MockDomainEnv {
+            socket: None,
+            last_access: None,
             version: self.version,
             catalog_probed: self.catalog_probed,
             row_read: self.row_read,

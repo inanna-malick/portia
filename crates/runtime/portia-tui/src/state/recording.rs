@@ -84,8 +84,15 @@ impl TwoPaneTuiState {
             user_text: user_prompt.to_string(),
         });
         for (bank, seg_text, token_ids) in segments {
+            let kind = if portia_core::SqlSessionSocket::strip_system_envelope(&seg_text)
+                .is_some_and(|(_, rest)| rest.is_empty())
+            {
+                ContextSpanKind::EnvironmentSocket { turn_index }
+            } else {
+                ContextSpanKind::UserPromptEnvelope { turn_index }
+            };
             self.push_context_span(
-                ContextSpanKind::UserPromptEnvelope { turn_index },
+                kind,
                 PenOwner::HarnessPen,
                 None,
                 bank,

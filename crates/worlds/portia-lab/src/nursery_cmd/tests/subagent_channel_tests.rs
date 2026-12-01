@@ -615,11 +615,25 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
             assert!(!driver.backend().is_read_only());
             Ok(())
         })?;
-        replay_lineage_checking_target_steps(tree, nid, |driver, _, _| {
+        let receipt = replay_lineage_checking_target_steps(tree, nid, |driver, _, _| {
             assert!(driver.backend().is_read_only());
             assert!(driver.backend().execute_raw_setup("CREATE TABLE denied_write(k INTEGER);").is_err());
             Ok(())
         })?;
+        let (_, wire, _) = receipt
+            .harvested_prefixes
+            .last()
+            .expect("ReadOnly exercise capture");
+        let (socket, _) =
+            portia_core::SqlSessionSocket::strip_system_envelope(wire).expect("opening socket");
+        assert_eq!(socket.caller, channel);
+        assert_eq!(socket.access, SessionAccessMode::ReadWrite);
+        assert_eq!(wire.matches("<|im_start|>system\n").count(), 1);
+        assert_eq!(
+            wire.matches("<|im_start|>user\nenv: access changed to read-only.\n")
+                .count(),
+            1
+        );
         let invalid = |tree: portia_nursery::ScenarioBranchTree| {
             assert!(bank.prepare_tree(tree.clone(), None, true, None, 1, None).is_err());
             let mut forged = bank.clone();

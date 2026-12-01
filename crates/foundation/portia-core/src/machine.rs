@@ -352,6 +352,14 @@ pub struct SpliceKvSlotReply {
 /// Pure zero-I/O environment-state coalgebra implemented by `ExoEpisodeState` (`portia-exo`) and
 /// deterministic test models without requiring `portia-runtime` (`ADR-05`, `ADR-11`).
 pub trait CoalgebraDomainEnv<P: WireProtocol>: Sized {
+    fn sql_session_socket(&self) -> Option<crate::SqlSessionSocket> {
+        None
+    }
+    fn last_disclosed_access(&self) -> Option<crate::SessionAccessMode> {
+        None
+    }
+    fn record_disclosed_access(&mut self, _access: crate::SessionAccessMode) {}
+
     type Observation: EpisodeObservation<P>;
 
     fn state_version(&self) -> u64;

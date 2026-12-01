@@ -550,12 +550,22 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
         )
         .expect("fast_forward_node_on_driver");
     }
-    ff_history.push(portia_runtime::CalibrationHistoryEntry::UserPrompt(deep_node.user_prompt.clone()));
+    ff_driver.set_read_only(deep_node.is_read_only()).unwrap();
+    ff_history.push(portia_runtime::CalibrationHistoryEntry::SqlUserPrompt {
+        prompt: deep_node.user_prompt.clone(),
+        socket: ff_driver.session_socket(),
+    });
 
     let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
     let expected_target_entry = format!(
         "{checkpoint_wire}{}",
-        portia_runtime::format_user_prompt_envelope(&deep_node.user_prompt)
+        portia_runtime::format_task_user_prompt_envelope(
+            &deep_node.user_prompt,
+            ancestors
+                .last()
+                .filter(|n| n.session.access_mode != deep_node.session.access_mode)
+                .map(|_| deep_node.session.access_mode)
+        )
     );
     assert_eq!(ff_history, super::harvester::parse_chatml_history_entries(&expected_target_entry).unwrap());
     assert!(

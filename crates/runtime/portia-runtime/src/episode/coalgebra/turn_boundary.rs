@@ -140,6 +140,7 @@ pub(super) fn lift_turn_step<
                     ledger,
                     pending_req: req,
                     span_kind,
+                    pending_task_segments: Default::default(),
                     turn_cont: Some(turn_cont),
                 },
             })

@@ -32,6 +32,10 @@ use std::future::Future;
 #[serde(tag = "effect", content = "reply", rename_all = "snake_case")]
 pub enum RecordedEffectReply<Obs, EnvState> {
     Prefill(PrefillReply),
+    SqlPrefill {
+        demand: portia_core::machine::PrefillDemand,
+        reply: PrefillReply,
+    },
     SampleToken(SampleTokenReply),
     ConsumeToken(ConsumeTokenReply),
     GenerateSpan(GenerateSpanReply),

@@ -322,6 +322,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         driver.configure_for_model(&cfg.model);
     }
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
+    driver.set_interaction_channel(tree.channel);
+    let previous_access = node
+        .parent_node_id()
+        .map(|id| tree.nodes[id].session.access_mode);
+    driver.set_previous_task_access(previous_access);
 
     let grading_mode = super::rubric::GradingMode::sweep(cfg.self_check, cfg.structural_only);
     let ask_context = review::AskReviewContext { official: matches!(grading_mode, super::rubric::GradingMode::Official),
@@ -473,6 +478,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         next_wire.extend(emit_completed_room_replay_spans(
             node.depth(),
             &node.user_prompt,
+            (driver.session_socket(), previous_access),
             disp,
             &events,
             &bank_policy,

@@ -5,7 +5,7 @@ use super::{recorded_prefill_ids, CalibrationHistoryEntry, CalibrationPrefixSlot
 use crate::error::{CalibrationError, Result};
 use crate::stdio_client::WorkerTransport;
 use crate::wire::{
-    emit_replay_spans_for_turn_with_style, partition_user_prompt_prefill_spans,
+    emit_replay_spans_for_turn_with_style, partition_task_prompt_prefill_spans,
     replay_wire_spans_into_worker, EpisodeSpanKind, EpisodeWireSpan,
 };
 use portia_core::relay::QwenTurnWireStyle;
@@ -46,12 +46,30 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
     } else {
         KvPrefillDisposition::AppendIntraTurnKv
     };
+    let mut previous_access = history[..restored]
+        .iter()
+        .rev()
+        .find_map(CalibrationHistoryEntry::sql_access);
     // History is validated to alternate closed user and assistant blocks.
     for (index, entry) in history.iter().enumerate().skip(restored) {
         let turn_index = index / 2;
         match entry {
-            CalibrationHistoryEntry::UserPrompt(prompt) => {
-                for segment in partition_user_prompt_prefill_spans(prompt, disposition, &policy) {
+            CalibrationHistoryEntry::UserPrompt(prompt)
+            | CalibrationHistoryEntry::SqlUserPrompt { prompt, .. } => {
+                let socket = match entry {
+                    CalibrationHistoryEntry::SqlUserPrompt { socket, .. } => Some(*socket),
+                    _ => None,
+                };
+                let parts = partition_task_prompt_prefill_spans(
+                    prompt,
+                    disposition,
+                    &policy,
+                    socket,
+                    previous_access,
+                );
+                previous_access = socket.map(|s| s.access);
+                for segment in parts {
+                    let kind = segment.kind(turn_index);
                     let outcome = worker.prefill_untraced(
                         segment.resolved_bank,
                         PenOwner::HarnessPen,
@@ -59,12 +77,9 @@ pub(super) fn prefill_history<W: WorkerTransport + ?Sized>(
                         segment.kv_disposition,
                     )?;
                     tape.push(EpisodeWireSpan {
-                        kind: EpisodeSpanKind::UserPromptSegment {
-                            turn_index,
-                            segment: segment.segment,
-                        },
+                        kind,
                         pen: PenOwner::HarnessPen,
-                        requested_bank: CartridgeBank::PrefillSegment(segment.segment),
+                        requested_bank: segment.requested_bank,
                         resolved_bank: segment.resolved_bank,
                         producer_bank: None,
                         inferred_mode: None,

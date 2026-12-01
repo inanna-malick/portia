@@ -14,7 +14,7 @@ Read this root index first, read [`docs/EXO_ARCHITECTURE_DECISIONS.md`](docs/EXO
    - **Flinch Escalation (`Subagent -> Root Agent -> User`):** If grafting onto the real trunk crosses your assigned crate/file scope, overlaps an existing module you discovered, or hits a larger blast radius than expected, **stop and message the coordinating root agent (who will check in with the user)**—never silently carve a parallel path inside your assigned box to avoid touching outside callers.
    - Delete superseded internal code and backcompat aliases in the same change.
 2. **Zero Prompt Stuffing on the Model Wire:**
-   - Base-model runs emit raw `<|im_start|>user\n{prompt}<|im_end|>\n` followed by `<|im_start|>assistant\n<think>\n[MODE:`. Never add `<|im_start|>system` blocks, upfront schema dumps, or behavioral coaching hints into runtime user envelopes or `<tool_response>` payloads.
+   - SQL sessions disclose physical dialect, access and caller once at KV start in the one-line `env:` ChatML system envelope. A change of access is disclosed at the beginning of the next warm user turn. Keep schema dumps, behavioral instructions and routing hints off the wire. Other domains retain their native envelopes.
 3. **Use Real Ecosystem Crates & Structural AST Checks:**
    - Conserve custom code for weight-space math and epistemic state machines. Use `sqlx`, `sea-schema`, `sqlparser`, `llguidance`, `toktrie`, `faer`, `clarabel`, `safetensors`, `memmap2`, `tokio`, `futures`, `reqwest`, `iocraft`, `tree-sitter-rust`, `syn`, `clap`, `csv`, and `proptest`.
    - Never write brittle English-word substring blacklists or regex heuristics where `sqlparser`, `llguidance`, `tree-sitter`, or `rustc` provides an exact structural check.

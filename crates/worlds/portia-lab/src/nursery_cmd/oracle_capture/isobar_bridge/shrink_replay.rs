@@ -66,7 +66,7 @@ fn span_matches(a: &EpisodeWireSpan, b: &EpisodeWireSpan) -> bool {
 
 fn prompts(tape: &[EpisodeWireSpan]) -> impl Iterator<Item = &EpisodeWireSpan> {
     tape.iter()
-        .filter(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. }))
+        .filter(|span| matches!(span.kind, EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::EnvironmentSocket { .. }))
 }
 
 /// Match the original workload at the original size before searching. At reduced
@@ -103,9 +103,10 @@ pub(super) fn retained(original: &ObservationArm, regenerated: &ObservationArm) 
     // turn indexes. Preserve every prompt segment, mount, token and byte in order.
     prompts(&original.history_spans).count() == prompts(&regenerated.history_spans).count()
         && prompts(&original.history_spans).zip(prompts(&regenerated.history_spans)).all(|(a, b)| {
-            matches!((&a.kind, &b.kind),
-                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before },
-                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after }) if left == right && after <= before)
+            (matches!((&a.kind, &b.kind),
+                (EpisodeSpanKind::UserPromptSegment { segment: left, turn_index: before, access_change: previous },
+                 EpisodeSpanKind::UserPromptSegment { segment: right, turn_index: after, access_change: next }) if left == right && previous == next && after <= before)
+                || matches!((&a.kind, &b.kind), (EpisodeSpanKind::EnvironmentSocket { .. }, EpisodeSpanKind::EnvironmentSocket { .. })) && a.kind == b.kind)
                 && same_pen_and_banks(a, b) && a.text == b.text && a.token_ids == b.token_ids
         })
 }

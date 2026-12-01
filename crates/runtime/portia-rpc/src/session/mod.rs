@@ -79,6 +79,7 @@ impl ManagedSqlSession {
 
         let mut driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
 
+        driver.set_interaction_channel(args.caller.unwrap_or_default());
         let model_source = match args
             .model
             .as_deref()

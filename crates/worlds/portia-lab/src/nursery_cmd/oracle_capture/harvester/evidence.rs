@@ -138,7 +138,18 @@ impl CaptureTrajectory {
             episode_index: tree.episode_index,
             tree_id: tree.tree_id.clone(),
             trajectory_id: identity(&physical)?,
-            entry_prompt_sha256: format!("{:x}", Sha256::digest(portia_runtime::format_user_prompt_envelope(&node.user_prompt))),
+            entry_prompt_sha256: format!(
+                "{:x}",
+                Sha256::digest(
+                    portia_runtime::format_task_user_prompt_envelope(
+                        &node.user_prompt,
+                        node.parent_node_id()
+                            .filter(|&id| tree.nodes[id].session.access_mode
+                                != node.session.access_mode)
+                            .map(|_| node.session.access_mode)
+                    )
+                )
+            ),
             entry_prompt_turn,
             node_id: node.node_id(),
             entry,

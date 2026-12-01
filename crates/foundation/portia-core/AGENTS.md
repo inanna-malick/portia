@@ -35,6 +35,8 @@ Result parsing passes the untrimmed relay payload to `ResultPayload::parse_wire_
 - **Persisted `CartridgeBank::wire_key` & `SiteMap` Keys:** Shipped `artifacts/*.json` index banks by string keys (`"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Write"`, `"ExoRole:coordinator"`, `"ExoPayload:edit"`) and layers/sites by `"22"` (`visit == 0`) or `"17@2"` (`visit >= 1`). Never alter shipped wire key formats.
 - **4-Site Phase -> Bank -> Pen Lockstep:** Any change to phase/bank/pen routing must update `active_pen`, `active_requested_cartridge_bank`, `PenSpanRecord`, and `WireProtocol::verify_pen_schedule` together.
 
+The shared SQL dialect, interaction channel, socket and access descriptor live in `src/domain/sql_session.rs`.
+
 ## Verification
 
 ```bash

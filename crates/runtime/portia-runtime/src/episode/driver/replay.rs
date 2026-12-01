@@ -34,7 +34,23 @@ where
         };
         idx += 1;
         cur = match (cur, recorded) {
+            (
+                EpisodeStep::Prefill { req, cont },
+                RecordedEffectReply::SqlPrefill { demand, reply },
+            ) => {
+                if &req != demand || cont.env_state.sql_session_socket().is_none() {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "SQL wire prefill demand mismatch at effect {idx}"
+                    )));
+                }
+                cont.resume(reply.clone())?
+            }
             (EpisodeStep::Prefill { cont, .. }, RecordedEffectReply::Prefill(r)) => {
+                if cont.env_state.sql_session_socket().is_some() {
+                    return Err(RuntimeError::invalid_transition(
+                        "legacy prefill lacks SQL socket wire witness",
+                    ));
+                }
                 cont.resume(r.clone())?
             }
             (EpisodeStep::SampleToken { cont, .. }, RecordedEffectReply::SampleToken(r)) => {
@@ -107,7 +123,9 @@ where
             }
             (_, other) => {
                 let kind = match other {
-                    RecordedEffectReply::Prefill(_) => "prefill",
+                    RecordedEffectReply::Prefill(_) | RecordedEffectReply::SqlPrefill { .. } => {
+                        "prefill"
+                    }
                     RecordedEffectReply::SampleToken(_) => "sample_token",
                     RecordedEffectReply::ConsumeToken(_) => "consume_token",
                     RecordedEffectReply::GenerateSpan(_) => "generate_span",

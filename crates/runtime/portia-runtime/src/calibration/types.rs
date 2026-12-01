@@ -88,6 +88,10 @@ impl<'de> Deserialize<'de> for CaptureBoundary {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CalibrationHistoryEntry {
     UserPrompt(String),
+    SqlUserPrompt {
+        prompt: String,
+        socket: portia_core::SqlSessionSocket,
+    },
     AssistantTurn {
         mode: Mode,
         plan: String,
@@ -101,9 +105,19 @@ pub enum CalibrationHistoryEntry {
 }
 
 impl CalibrationHistoryEntry {
+    pub(super) fn sql_access(&self) -> Option<portia_core::SessionAccessMode> {
+        match self {
+            Self::SqlUserPrompt { socket, .. } => Some(socket.access),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn is_user_role(&self) -> bool {
-        matches!(self, Self::UserPrompt(_) | Self::ToolObs(_))
+        matches!(
+            self,
+            Self::UserPrompt(_) | Self::SqlUserPrompt { .. } | Self::ToolObs(_)
+        )
     }
 }
 
@@ -157,7 +171,10 @@ pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Resu
     let Some(first) = history.first() else {
         return Err(CalibrationError::EmptyHistory.into());
     };
-    if !matches!(first, CalibrationHistoryEntry::UserPrompt(_)) {
+    if !matches!(
+        first,
+        CalibrationHistoryEntry::UserPrompt(_) | CalibrationHistoryEntry::SqlUserPrompt { .. }
+    ) {
         return Err(CalibrationError::MustOpenWithUserPrompt.into());
     }
     let mut prev_user = false;
@@ -189,7 +206,8 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
         )
         .into());
     }
-    let mut rest = prefix_wire;
+    let mut rest = portia_core::SqlSessionSocket::strip_system_envelope(prefix_wire)
+        .map_or(prefix_wire, |(_, rest)| rest);
     let mut prev_role: Option<&str> = None;
     let mut block_idx = 0usize;
     while !rest.is_empty() {

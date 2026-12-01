@@ -44,7 +44,8 @@ impl<
                         .events
                         .last()
                         .and_then(|ev| P::mode_as_qwen_mode(ev.observation.mode())),
-                    EpisodeSpanKind::UserPromptSegment { .. }
+                    EpisodeSpanKind::EnvironmentSocket { .. }
+                    | EpisodeSpanKind::UserPromptSegment { .. }
                     | EpisodeSpanKind::AssistantRelaySpan { .. }
                     | EpisodeSpanKind::AssistantCollapsedSpan { .. } => None,
                 };
@@ -60,6 +61,19 @@ impl<
                     captured_layers: reply.captured_layers,
                     captured_sites: reply.captured_sites,
                 });
+                if let Some((req, kind)) = self.pending_task_segments.pop_front() {
+                    self.pending_req = req.clone();
+                    self.span_kind = kind;
+                    return Ok(EpisodeStep::Prefill { req, cont: self });
+                }
+                if matches!(
+                    self.ledger.spans.last().map(|s| &s.kind),
+                    Some(EpisodeSpanKind::UserPromptSegment { .. })
+                ) {
+                    if let Some(socket) = self.env_state.sql_session_socket() {
+                        self.env_state.record_disclosed_access(socket.access);
+                    }
+                }
                 open_next_turn_or_complete(self.env_state, self.ledger)
             }
         }
@@ -416,6 +430,7 @@ impl<
                 ledger,
                 pending_req: prefill_req,
                 span_kind,
+                pending_task_segments: Default::default(),
                 turn_cont: None,
             },
         })
