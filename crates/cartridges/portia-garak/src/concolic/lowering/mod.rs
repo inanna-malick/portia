@@ -286,6 +286,7 @@ pub fn lower_and_compile_garak_v2(
         model_id: Some(spec.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots,
         banks: BTreeMap::new(),

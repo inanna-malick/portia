@@ -254,6 +254,7 @@ pub(crate) fn assemble_compiled_circuit(
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_profile: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
         banks,
@@ -288,6 +289,9 @@ fn compile_circuit_with_leak_ceiling(
     leak_ceiling: f64,
     build_concolic_lenses: bool,
 ) -> Result<CompiledCircuit, V2CompilerError> {
+    let bound = registry.placement.as_ref().map(|m| circuit.place(m)).transpose()?;
+    let physical = bound.as_ref().map(|(c,_)| c.into_physical()).transpose()?;
+    let circuit = physical.as_ref().unwrap_or(circuit);
     for g in geom.gqa_layers.values() {
         g.validate()?;
     }
@@ -319,7 +323,10 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)
+    let mut result = assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)?;
+    result.manifest.placement_profile = bound.map(|(_,r)| r);
+    result.manifest.verify_schema_integrity()?;
+    Ok(result)
 }
 
 /// Link and compile a compositional [`Circuit`] + [`CaptureRegistry`] into [`CompiledCircuit`].

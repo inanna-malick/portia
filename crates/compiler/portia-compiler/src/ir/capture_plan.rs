@@ -4,6 +4,8 @@
 //! cursor captures, `(KeySpanLocus, GqaWindow)` natural-key spans, `(Locus, LayerIndex)` benign
 //! contrasts, and `EpistemicBus` summaries—validating structural laws before touching GPU/Clarabel.
 
+pub mod placement;
+
 use crate::discovery::gqa_bus::EpistemicAxis;
 use crate::error::V2CompilerError;
 use crate::ir::bus::EpistemicBus;
@@ -41,6 +43,9 @@ pub struct EpistemicBusPlan {
 /// Complete static capture & staging plan extracted from `circuit.capture_plan()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturePlan {
+    /// Full primary capture sweep; concrete register counts become available after binding.
+    pub candidates: Vec<placement::CandidateCapture>,
+    pub requires_binding: bool,
     pub stages: Vec<CaptureStageSpec>,
     pub all_triggers: BTreeSet<(TriggerHandle, LayerIndex)>,
     pub key_spans: BTreeSet<(KeySpanLocus, GqaWindow)>,
@@ -61,12 +66,22 @@ struct StageLeafReq {
 }
 
 pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2CompilerError> {
+    let candidates = placement::capture(circuit, None)?;
+    let needs_binding = circuit.collapse_frames(|frame: CircuitFrame<bool>| match frame {
+        CircuitFrame::Wire(w) => w.host_mlp_layer().is_err(),
+        CircuitFrame::Parallel(a,b) | CircuitFrame::Seq(a,b) | CircuitFrame::Inhibit {high:a,low:b} => a || b,
+        CircuitFrame::Mounted{inner,..} | CircuitFrame::Scoped{inner,..} => inner,
+    });
+    if needs_binding {
+        let all_triggers = candidates.iter().flat_map(|c|c.sites.iter().filter(|s|s.visit.get()==0).map(|s|(c.trigger,s.layer))).collect();
+        return Ok(CapturePlan { candidates, requires_binding: true, stages: Vec::new(), all_triggers, key_spans: BTreeSet::new(), benign_contrasts: BTreeSet::new(), epistemic_buses: Vec::new(), coalesced_slot_groups: 0, max_widened_slots_used: 0 });
+    }
     let reg_plan = allocate_neural_registers(circuit, usize::MAX)?;
 
     let leaves_res: Result<Vec<StageLeafReq>, V2CompilerError> = circuit.collapse_frames(
         |frame: CircuitFrame<Result<Vec<StageLeafReq>, V2CompilerError>>| match frame {
             CircuitFrame::Wire(w) => {
-                let layer = w.host_mlp_layer();
+                let layer = w.host_mlp_layer()?;
                 let label = w
                     .leaf_name
                     .clone()
@@ -251,6 +266,8 @@ pub(crate) fn build_capture_plan(circuit: &Circuit) -> Result<CapturePlan, V2Com
     }
 
     Ok(CapturePlan {
+        candidates,
+        requires_binding: false,
         stages,
         all_triggers,
         key_spans,

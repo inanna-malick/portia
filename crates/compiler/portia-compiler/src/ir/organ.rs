@@ -215,6 +215,18 @@ impl Organ {
         }
     }
 
+    pub(crate) fn at_layer(&self, host: LayerIndex) -> Result<Self, V2CompilerError> {
+        let mut organ = self.clone();
+        match &mut organ {
+            Self::ResidualRotation { layer, .. } => *layer = host,
+            Self::SubmergedPointer { window, .. } => *window = super::GqaWindow::new(host, window.target_gqa())?,
+            Self::EpistemicStamp { bus, .. } | Self::EpistemicRead { bus, .. } => *bus = bus.with_upstream(host)?,
+            Self::DeltaNetControl { window, .. } => *window = DeltaNetWindow::new(host, window.target_deltanet())?,
+            Self::ReflexGateClamp { target, .. } => *target = DownstreamMlpTarget::new(host, target.target_mlp())?,
+        }
+        Ok(organ)
+    }
+
     /// Geodesic chordal rotation angle $\theta \in (0, 1.40]$ of this organ leaf.
     #[inline]
     #[must_use]

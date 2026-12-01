@@ -568,6 +568,7 @@ pub(super) fn emit_label_permuted_control_bundle(
     // intervention axis alongside label reversal).
     let active_m = params.active_manifest;
     let mut pm = WireCartridgeManifestJson {
+        placement_profile: active_m.placement_profile.clone(),
         header: active_m.header.clone(),
         model_id: active_m.model_id.clone(),
         checkpoint_compatibility: active_m.checkpoint_compatibility.clone(),

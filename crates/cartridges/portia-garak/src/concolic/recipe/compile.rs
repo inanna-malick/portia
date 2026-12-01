@@ -283,6 +283,7 @@ pub fn compile_garak_organ_recipe(
         model_id: Some(spec.input.model_id.clone()),
         checkpoint_compatibility: None,
         provenance_record: None,
+        placement_profile: None,
         base_intermediate_size: base_m,
         widened_slots,
         banks: BTreeMap::new(),

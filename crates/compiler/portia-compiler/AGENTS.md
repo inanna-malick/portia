@@ -14,6 +14,7 @@
 
 - `src/ir/` — Declarative circuit DSL:
   - `mod.rs`, `organ.rs`, `scope_types.rs` — `Circuit` (`then` / `>>`, `all` / `|`, `inhibits` / `&`, `subcone_union`, `mounted_on`), `HostSpan` (`HostSpan::to_span_cartridge`), 6-variant `Organ` (`ResidualRotation`, `SubmergedPointer`, `EpistemicStamp`, `EpistemicRead`, `DeltaNetControl`, `ReflexGateClamp`), `Locus`, `Axis`, `KeySpanLocus`.
+  - `capture_plan/placement.rs` expands candidate visits before allocation and binds `Circuit<StagePlacement>` to `Circuit<LoopSiteCoord>` by exact interval dynamic programming. The solver respects sequence, co-mounted inhibition and shared bus geometry.
   - `lowered_plan.rs` — Generic `LoweredCircuitPlan<D>` validates circuits, placements, and domain-supplied topology requirements. The SQL adapter and scale recipes live in `portia-sql/src/recipes/`.
   - `handles/`, `bus/`, `gqa/`, `regalloc/`, `capture_plan.rs` — Symbol tables, epistemic bus plans, and `so(d)` slot register allocation (`allocate_neural_registers`).
 - `src/numerics/` — Linear algebra & checkpoint geometry:

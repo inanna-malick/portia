@@ -23,6 +23,7 @@ use std::num::NonZeroU64;
 /// Linker table binding `(handle_id, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    pub placement: Option<crate::wire::placement::PlacementMeasurements>,
     fibers: BTreeMap<(NonZeroU64, LayerIndex), RuleCaptureData>,
     layers_by_id: BTreeMap<NonZeroU64, BTreeSet<usize>>,
     key_spans: BTreeMap<(NonZeroU64, LayerIndex), KeySpanCapture>,
