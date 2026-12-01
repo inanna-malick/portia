@@ -416,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "operator conformance across every published SQL bank"]
     fn published_banks_decode_with_their_authored_causal_turns() -> Result<()> {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../artifacts/nursery_bank");
         let mut count = 0;
