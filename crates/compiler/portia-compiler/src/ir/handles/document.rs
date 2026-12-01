@@ -160,12 +160,16 @@ impl IrDocument {
         &self,
         mut clipboard: crate::wire::PinIntentSpec,
     ) -> Result<crate::wire::PinIntentSpec, crate::error::V2CompilerError> {
+        let mut lookup = Lookup {
+            bindings: &self.published,
+            missing: None,
+        };
         for slot in &mut clipboard.slots {
-            slot.id = self.published_id(slot.id).ok_or_else(|| {
-                crate::error::V2CompilerError::WireIntegrity(
-                    "compiled clipboard absent from allocated document".into(),
-                )
-            })?;
+            slot.id = lookup.id(slot.id);
+        }
+        clipboard.map_driver_loci(|locus| lookup.id(locus));
+        if let Some(reason) = lookup.missing {
+            return Err(crate::error::V2CompilerError::WireIntegrity(reason));
         }
         Ok(clipboard)
     }
@@ -265,7 +269,7 @@ impl Remap for Lookup<'_> {
             return target.typed();
         }
         self.missing
-            .get_or_insert_with(|| format!("capture refers to undeclared {id}"));
+            .get_or_insert_with(|| format!("reference to undeclared {id}"));
         id
     }
 }
@@ -320,6 +324,7 @@ fn visit_circuit<P>(c: &mut Circuit<P>, map: &mut impl Remap) {
                     ..
                 } => *key_span = KeySpanLocus::from_id(map.id(key_span.id())),
                 Organ::PinIntent { clipboard } => {
+                    clipboard.map_driver_loci(|locus| map.id(locus));
                     for slot in &mut clipboard.slots {
                         slot.id = map.id(slot.id);
                     }

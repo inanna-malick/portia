@@ -302,7 +302,7 @@ fn validate_host_topology(
                     reason: "PinIntent requires a Gated-DeltaNet layer".into(),
                 });
             }
-            clipboard.validate(clipboard.slots.first().map_or(0, |s| s.readout.len()))
+            clipboard.validate(clipboard.physical_width().unwrap_or_default())
         }
         Organ::ReflexGateClamp { target, .. } => {
             let target_mlp = target.target_mlp().get();

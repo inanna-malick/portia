@@ -1,17 +1,43 @@
 //! Token-bound lexical controls and late readout vectors for the Qwen3.5 obligation clipboard.
 
-use crate::error::V2CompilerError;
-use crate::ir_id::ClipboardSlotId;
+use crate::{
+    error::V2CompilerError,
+    ir_id::{ClipboardSlotId, LocusId},
+};
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Effective checkpoint spellings for one logical clipboard event. The exporter
-/// derives and verifies the physical control direction from its consumer.
+/// A lexical source is fixed by the effective tokenizer. A semantic source is
+/// a circuit locus fitted on a matched observation pair.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PinIntentPort {
-    pub tokens: BTreeMap<String, u32>,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PulseDriver {
+    Layer0Lexical { tokens: BTreeMap<String, u32> },
+    SemanticTwinDiode { locus: LocusId },
+}
+
+impl PulseDriver {
+    pub fn token_rows(&self) -> Option<&BTreeMap<String, u32>> {
+        match self {
+            Self::Layer0Lexical { tokens } => Some(tokens),
+            Self::SemanticTwinDiode { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PinReadout {
+    CapturedLocus { locus: LocusId },
+    PhysicalVector { direction: Vec<f32> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RailInitPolicy {
+    DirectNative,
+    Token0SwiGlu,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -19,17 +45,18 @@ pub struct PinIntentPort {
 pub struct PinIntentSlot {
     /// Semantic obligation identity, independent of its eventual head and address.
     pub id: ClipboardSlotId,
-    pub latch: PinIntentPort,
-    pub discharge: PinIntentPort,
-    pub read: PinIntentPort,
-    pub readout: Vec<f32>,
+    pub latch: PulseDriver,
+    pub discharge: PulseDriver,
+    pub read: PulseDriver,
+    pub readout: PinReadout,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinIntentSpec {
     pub layer: LayerIndex,
-    pub span_close: PinIntentPort,
+    pub rail_init: RailInitPolicy,
+    pub span_close: PulseDriver,
     pub slots: Vec<PinIntentSlot>,
 }
 
@@ -53,7 +80,13 @@ impl PinIntentSpec {
         Ok(by_id)
     }
 
-    pub fn ports(&self) -> impl Iterator<Item = &PinIntentPort> {
+    pub fn physical_width(&self) -> Option<usize> {
+        self.slots.iter().find_map(|slot| match &slot.readout {
+            PinReadout::PhysicalVector { direction } => Some(direction.len()),
+            PinReadout::CapturedLocus { .. } => None,
+        })
+    }
+    pub fn ports(&self) -> impl Iterator<Item = &PulseDriver> {
         std::iter::once(&self.span_close).chain(
             self.slots
                 .iter()
@@ -61,6 +94,22 @@ impl PinIntentSpec {
         )
     }
 
+    pub fn map_driver_loci(&mut self, mut map: impl FnMut(LocusId) -> LocusId) {
+        for driver in std::iter::once(&mut self.span_close).chain(
+            self.slots
+                .iter_mut()
+                .flat_map(|s| [&mut s.latch, &mut s.discharge, &mut s.read]),
+        ) {
+            if let PulseDriver::SemanticTwinDiode { locus } = driver {
+                *locus = map(*locus);
+            }
+        }
+        for s in &mut self.slots {
+            if let PinReadout::CapturedLocus { locus } = &mut s.readout {
+                *locus = map(*locus);
+            }
+        }
+    }
     pub fn validate(&self, hidden_size: usize) -> Result<(), V2CompilerError> {
         let invalid = |message: &str| {
             V2CompilerError::WireIntegrity(format!("PinIntent layer {}: {message}", self.layer))
@@ -69,34 +118,39 @@ impl PinIntentSpec {
             return Err(invalid("expected 2 to 4 obligation slots"));
         }
         Self::slots_by_id(std::slice::from_ref(self))?;
-        for port in self.ports() {
-            if port.tokens.is_empty()
-                || port.tokens.keys().any(String::is_empty)
-                || port.tokens.values().collect::<BTreeSet<_>>().len() != port.tokens.len()
+        for tokens in self.ports().filter_map(PulseDriver::token_rows) {
+            if tokens.is_empty()
+                || tokens.keys().any(String::is_empty)
+                || tokens.values().collect::<BTreeSet<_>>().len() != tokens.len()
             {
                 return Err(invalid(
-                    "each event requires distinct checkpoint rows and spellings",
+                    "each lexical event requires distinct checkpoint rows and spellings",
                 ));
             }
         }
         for s in &self.slots {
-            let mut events = BTreeSet::new();
-            if [&self.span_close, &s.latch, &s.discharge, &s.read]
-                .into_iter()
-                .flat_map(|p| p.tokens.values())
-                .any(|id| !events.insert(id))
-            {
-                return Err(invalid(
-                    "a token cannot assert competing clipboard commands on the same head",
-                ));
+            let mut tokens = BTreeSet::new();
+            let mut sensors = BTreeSet::new();
+            for p in [&self.span_close, &s.latch, &s.discharge, &s.read] {
+                let collision = match p {
+                    PulseDriver::Layer0Lexical { tokens: rows } => {
+                        rows.values().any(|id| !tokens.insert(id))
+                    }
+                    PulseDriver::SemanticTwinDiode { locus } => !sensors.insert(locus),
+                };
+                if collision {
+                    return Err(invalid("competing clipboard commands on the same head"));
+                }
             }
-            if s.readout.len() != hidden_size
-                || !s.readout.iter().all(|x| x.is_finite())
-                || !s.readout.iter().any(|&x| x != 0.0)
-            {
-                return Err(invalid(
-                    "readout must be a finite nonzero hidden-width vector",
-                ));
+            if let PinReadout::PhysicalVector { direction } = &s.readout {
+                if direction.len() != hidden_size
+                    || direction.iter().any(|v| !v.is_finite())
+                    || !direction.iter().any(|&v| v != 0.)
+                {
+                    return Err(invalid(
+                        "readout must be a finite nonzero hidden-width vector",
+                    ));
+                }
             }
         }
         Ok(())
@@ -107,8 +161,8 @@ impl PinIntentSpec {
 mod tests {
     use super::*;
 
-    fn port(wire: usize) -> PinIntentPort {
-        PinIntentPort {
+    fn port(wire: usize) -> PulseDriver {
+        PulseDriver::Layer0Lexical {
             tokens: BTreeMap::from([(format!("token_{wire}"), wire as u32)]),
         }
     }
@@ -125,11 +179,14 @@ mod tests {
                     latch: port(i * 2),
                     discharge: port(i * 2 + 1),
                     read: port(11),
-                    readout: vec![0.1; 12],
+                    readout: PinReadout::PhysicalVector {
+                        direction: vec![0.1; 12],
+                    },
                 })
                 .collect();
             let mut p = PinIntentSpec {
                 layer: LayerIndex::new(0),
+                rail_init: RailInitPolicy::DirectNative,
                 span_close: port(10),
                 slots,
             };
@@ -141,9 +198,9 @@ mod tests {
                 assert_eq!(
                     slots
                         .values()
-                        .map(|(_, s)| s.latch.wire)
+                        .map(|(_, s)| s.latch.clone())
                         .collect::<Vec<_>>(),
-                    [0, 2]
+                    [port(0), port(2)]
                 );
                 // A repeated semantic ID on another layer is still a second definition.
                 reordered.layer = LayerIndex::new(1);
@@ -155,13 +212,17 @@ mod tests {
                 p.slots[1].read = p.slots[1].discharge.clone();
                 assert!(p.validate(12).is_err());
                 p.slots[1].read = port(11);
-                p.slots[1].latch.tokens.clear();
+                p.slots[1].latch = PulseDriver::Layer0Lexical {
+                    tokens: BTreeMap::new(),
+                };
                 assert!(p.validate(12).is_err());
                 p.slots[1].latch = port(2);
-                p.slots[1].latch.tokens = p.span_close.tokens.clone();
+                p.slots[1].latch = p.span_close.clone();
                 assert!(p.validate(12).is_err());
                 p.slots[1].latch = port(2);
-                p.slots[1].readout[0] = f32::NAN;
+                p.slots[1].readout = PinReadout::PhysicalVector {
+                    direction: vec![f32::NAN; 12],
+                };
                 assert!(p.validate(12).is_err());
             }
         }

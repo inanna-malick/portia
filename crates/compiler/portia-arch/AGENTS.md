@@ -11,8 +11,8 @@ This crate is shared by compiler and runtime consumers. Never depend on `portia-
 - `src/model_identity/chat_template.rs`: select and compile the default checkpoint Jinja template from standalone files or tokenizer metadata. The shared renderer probes actual role delimiter surfaces and formats checkpoint-native chat messages. Standalone Jinja templates participate in the framed tokenizer digest.
 - `src/model_identity/inspect.rs`: fail-closed manifest inspection and worker hello verification.
 - `src/qwen_config.rs`, `src/inkling/mod.rs`: typed architecture config parsing; Inkling also hydrates Visit-41 basis files.
-- `src/ir_id.rs` defines typed, scoped symbol IDs shared with the compiler.
-- `src/wire/`: runtime manifest and receipt serde, including validated `audit/` types. `wire/pin_intent.rs` binds the latch, discharge, read and span-close lexical events to named effective-tokenizer rows for native Qwen3.5 clipboards. Coordinate-keyed serde and cartridge headers belong to `portia-core`.
+- `src/wire/`: runtime manifest and receipt serde, including validated `audit/` types. `wire/pin_intent.rs` binds lexical events to effective-tokenizer rows and semantic pulses and readouts to scoped circuit loci for native Qwen3.5 clipboards. Coordinate-keyed serde and cartridge headers belong to `portia-core`.
+- `src/ir_id.rs` defines the solver-free scoped symbol IDs used in compiler documents and executable clipboard slot manifests.
 - `src/inkling/d1_bundle/`: `states_io/` (checked tensor views, owned tensors, optional rows, hydration, atomic writes and slab append), hydrated lab states, and the one reentrant lock table used by both append and compiler publication.
 - `src/error.rs`: shared typed failure contract, re-exported at the compiler's original path.
 - `src/report.rs`: atomic JSON report writer shared by WSM and Exo lab.
