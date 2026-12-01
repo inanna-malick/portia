@@ -130,7 +130,7 @@ pub(super) fn operands(
         if r.has_self_fk {
             let (a, b) = self_aliases(dialect);
             result.push(Operand {
-                bit: 1 << (idx + 6),
+                bit: 1 << (idx + super::MAX_SCOPED_QUALIFIER_RELATIONS),
                 qualifier: format!("( {a} | {b} )"),
                 columns: columns.clone(),
                 bare: Default::default(),
@@ -162,7 +162,7 @@ pub(super) fn operands(
         terminals.push(def);
         let in_set = |names: &[&str]| names.iter().any(matches).then(|| symbol.clone());
         result.push(Operand {
-            bit: u64::from(flag) << 12,
+            bit: flag << super::USING_OFFSET,
             qualifier: String::new(),
             columns: [
                 in_set(&partition.strictly_numeric),

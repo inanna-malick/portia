@@ -1197,3 +1197,64 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
             .unwrap();
     }
 }
+
+#[test]
+fn physical_using_keys_at_the_discovery_limit() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+
+    // Eight disjoint composite pair keys and two all-schema keys exercise all
+    // 18 distinct keys accepted by public discovery. Composite primary-key
+    // membership makes each pair prefer its own two keys to the shared ones.
+    let mut schemas: Vec<_> = (0..5)
+        .map(|i| {
+            TableSchema::new(
+                format!("rel{i}"),
+                vec![col_nn("global_a", "INTEGER"), col_nn("global_b", "INTEGER")],
+            )
+        })
+        .collect();
+    let pairs = (0..5).flat_map(|i| (i + 1..5).map(move |j| (i, j)));
+    for (group, (i, j)) in pairs.take(8).enumerate() {
+        for column in [format!("local_{group}_a"), format!("local_{group}_b")] {
+            for idx in [i, j] {
+                schemas[idx].columns.push(col_pk(&column, "INTEGER"));
+            }
+        }
+    }
+    // Root the physical FROM and predicate for rel2 JOIN rel3 directly. Its
+    // possible frames are ON, the eighth composite pair, or the shared pair.
+    // This keeps unrelated SELECT branches out of this native check.
+    let cases = [0, 3 << 14, 3 << 16].map(|merged| {
+        let frame = format!("12_{merged}_0");
+        format!("pn_src_{frame} K_WHERE pn_pred_{frame}")
+    });
+    let start = format!(
+        "start: K_SELECT \"*\" K_FROM ( {} ) \";\"",
+        cases.join(" | ")
+    );
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        &start,
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        ReadGrammarTier::StrictContextFree,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (condition, operand, accepted) in [
+        ("USING (local_7_a,local_7_b)", "local_7_b", true),
+        ("USING (local_7_a,local_7_b)", "global_b", false),
+        ("USING (global_a,global_b)", "global_b", true),
+        ("USING (global_a,global_b)", "local_7_b", false),
+        ("ON rel2.global_b=rel3.global_b", "global_b", false),
+        ("ON rel2.global_b=rel3.global_b", "rel2.global_b", true),
+    ] {
+        let sql = format!("SELECT * FROM rel2 JOIN rel3 {condition} WHERE {operand}=1;");
+        assert_eq!(
+            verifier.verify_string_greedy(&sql).unwrap().is_accepted(),
+            accepted,
+            "{sql}"
+        );
+    }
+}
