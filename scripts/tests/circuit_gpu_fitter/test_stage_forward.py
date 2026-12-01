@@ -441,6 +441,80 @@ def verify_worker_history(checkpoint, cartridge, history_path):
         engine.close()
 
 
+@torch.inference_mode()
+def verify_export(checkpoint, exported, history_path, cartridge):
+    """Compare the stock and static ThinkingStance HF exports on one registered positive pivot."""
+    from transformers import AutoModelForCausalLM
+    from mech_interp.sql_organs.operational_replay import replay_token_spans
+
+    fixture = json.loads((checkpoint / "stage_fixture.json").read_bytes())
+    layer, axis = fixture["stage_transport"]["write_layer"], fixture["stage_transport"]["write_axis"]
+    bank = "ThinkingStance"
+    history = json.loads(history_path.read_bytes())
+    spans = history["spans"]
+    if (history["role"] != "positive" or not spans or any(s["bank"] != "Base" for s in spans)
+            or spans[-1]["requested_bank"] != bank or not spans[-1]["token_ids"]
+            or spans[-1]["token_ids"][-1] != fixture["stage_transport"]["key_token"]):
+        raise ValueError("static HF probe requires the registered stock positive thinking pivot")
+
+    manifest_bytes = cartridge.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    receipt = json.loads((exported / "portia_export_receipt.json").read_bytes())
+    provenance = json.loads((exported / "portia_model_provenance.json").read_bytes())
+    if (receipt["emitted_banks"] != [bank] or provenance["included_banks"] != [bank]
+            or provenance["cartridge_sha256"] != hashlib.sha256(manifest_bytes).hexdigest()
+            or receipt["source_compatibility"] != manifest["checkpoint_compatibility"]
+            or compute_rust_parity_checkpoint_config_sha256(checkpoint) != receipt["source_compatibility"]["checkpoint_config_sha256"]
+            or compute_framed_tokenizer_sha256(checkpoint) != receipt["source_compatibility"]["tokenizer_sha256"]):
+        raise ValueError("static HF export provenance differs from the candidate or source")
+    entry, = manifest["banks"][bank][str(layer)]
+    base = manifest["base_intermediate_size"]
+    gate, up, down = [torch.tensor(entry[k], dtype=torch.bfloat16) for k in ("w_gate", "w_up", "w_down")]
+
+    def observe(path, installed):
+        model, loading = AutoModelForCausalLM.from_pretrained(
+            path, local_files_only=True, dtype=torch.bfloat16, output_loading_info=True,
+        )
+        if any(loading.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+            raise ValueError("HF checkpoint has unresolved model weights")
+        model.eval()
+        block = model.model.layers[layer]
+        if len(model.model.layers) != 3 or block.mlp.down_proj.weight.dtype != torch.bfloat16:
+            raise ValueError("expected the three-layer BF16 physical fixture")
+        width = base + (manifest["widened_slots"] if installed else 0)
+        if block.mlp.down_proj.in_features != width:
+            raise ValueError("static HF model width differs from the allocated candidate")
+        if installed:
+            rows = slice(entry["slot_lo"], entry["slot_hi"])
+            torch.testing.assert_close(block.mlp.gate_proj.weight[rows], gate, atol=0, rtol=0)
+            torch.testing.assert_close(block.mlp.up_proj.weight[rows], up, atol=0, rtol=0)
+            torch.testing.assert_close(block.mlp.down_proj.weight[:, rows], down, atol=0, rtol=0)
+
+        pivot = {}
+        def capture(_mlp, args, output):
+            pivot["input"] = args[0][0, -1].clone()
+            pivot["output"] = output[0, -1, axis].item()
+
+        with block.mlp.register_forward_hook(capture):
+            tape = ((i, bank if installed else "Base", span["token_ids"]) for i, span in enumerate(spans))
+            replay_token_spans(model, tape, lambda active: active, lambda *_: None)
+        return pivot
+
+    stock, installed = observe(checkpoint, False), observe(exported, True)
+    torch.testing.assert_close(installed["input"], stock["input"], atol=0, rtol=0)
+    x = stock["input"]
+    expected = (down @ (torch.nn.functional.silu(gate @ x) * (up @ x)))[axis].item()
+    observed = installed["output"] - stock["output"]
+    if not expected > 0 or not observed > 0:
+        raise ValueError(f"expected a positive L{layer} MLP increment on axis {axis}, got {observed}")
+    # The full exported projection rounds once after reducing all native and widened channels.
+    torch.testing.assert_close(observed, expected, rtol=2 * torch.finfo(torch.bfloat16).eps, atol=0)
+    return {"world_id": history["world_id"], "requested_bank": bank, "layer": layer, "axis": axis,
+            "final_token_id": spans[-1]["token_ids"][-1], "token_count": sum(len(s["token_ids"]) for s in spans),
+            "stock": stock["output"], "installed": installed["output"], "delta": observed,
+            "expected_slot_delta": expected, "normalized_input_equal": True}
+
+
 if __name__ == "__main__":
     if "--write-checkpoint" in sys.argv:
         from argparse import ArgumentParser
@@ -449,6 +523,13 @@ if __name__ == "__main__":
         parser.add_argument("--tokenizer-snapshot", type=Path)
         options = parser.parse_args()
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot), sort_keys=True))
+    elif "--verify-export" in sys.argv:
+        from argparse import ArgumentParser
+        parser = ArgumentParser()
+        for flag in ["--verify-export", "--checkpoint", "--history", "--cartridge"]:
+            parser.add_argument(flag, type=Path, required=True)
+        options = parser.parse_args()
+        print(json.dumps(verify_export(options.checkpoint, options.verify_export, options.history, options.cartridge)))
     elif "--verify-history" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()
