@@ -97,6 +97,7 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
     if want_record_sidecar and not target_layers:
         target_layers = list(range(num_layers))
 
+    residuals_bf16: dict[int, torch.Tensor] = {}
     observed_x1_bf16: dict[int, torch.Tensor] = {}
     used_x_bf16: dict[int, torch.Tensor] = {}
     handles: list[Any] = []
@@ -126,6 +127,16 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
                 return _pre
 
             handles.append(mlp_mod.register_forward_pre_hook(_make_mlp_pre(l_idx)))
+            if want_record_sidecar:
+                def record_residual(_module, args, kwargs, *, layer=l_idx):
+                    raw = args[0] if args else kwargs.get("hidden_states", kwargs.get("x"))
+                    if raw is None:
+                        raise ValueError(f"Missing physical pre-MLP residual at layer {layer}")
+                    residuals_bf16[layer] = raw[0].detach().to(device="cpu", dtype=torch.bfloat16)
+
+                handles.append(layers[l_idx].post_attention_layernorm.register_forward_pre_hook(
+                    record_residual, with_kwargs=True
+                ))
 
         with torch.no_grad():
             inp = torch.tensor([token_ids], dtype=torch.long, device=dev)
@@ -152,6 +163,7 @@ def inspect_bf16_forward_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any
             f"mlp_input.{lid}": observed_x1_bf16[lid].cpu().contiguous()
             for lid in sorted(observed_x1_bf16)
         }
+        st_out.update({f"residual.{lid}": rows.contiguous() for lid, rows in residuals_bf16.items()})
         st_out["logits"] = logits_seq.to(dtype=torch.bfloat16).cpu().contiguous()
         save_file(st_out, str(tmp_ei), metadata={"schema_version": "portia-bf16-inspect-sidecar-v1"})
         os.replace(tmp_ei, ei_p)

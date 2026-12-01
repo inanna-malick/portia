@@ -336,6 +336,20 @@ pub(crate) fn build_weighted_centered_rows(
     )
 }
 
+/// Covariance from already centered rows, each scaled by the square root of its probability.
+pub(crate) fn centered_gram(z_scaled: &StateMatrix) -> Result<StateMatrix, V2CompilerError> {
+    let hidden_dim = z_scaled.hidden_dim();
+    let z = z_scaled.to_faer();
+    let gram = z.transpose() * &z;
+    let mut symmetric = Vec::with_capacity(hidden_dim * hidden_dim);
+    for r in 0..hidden_dim {
+        for c in 0..hidden_dim {
+            symmetric.push(0.5 * (gram[(r, c)] + gram[(c, r)]));
+        }
+    }
+    StateMatrix::try_new("sibling midpoint covariance", hidden_dim, hidden_dim, symmetric)
+}
+
 fn polish_nuisance_basis_against_intent(
     raw_basis: OrthonormalSubspace,
     q_intent: Option<&OrthonormalSubspace>,
@@ -468,21 +482,8 @@ pub fn fit_weighted_sibling_midpoint_covariance(
 
     let z_scaled =
         build_weighted_centered_rows(&weighted_midpoints, hidden_dim, total_weight, q_intent)?;
-    let z_faer = z_scaled.to_faer();
-    let g_faer = z_faer.transpose() * &z_faer;
-
-    let mut g_flat = vec![0.0_f64; hidden_dim * hidden_dim];
-    let mut trace_g_pair = 0.0_f64;
-    for r in 0..hidden_dim {
-        for c in 0..hidden_dim {
-            let sym = 0.5 * (g_faer[(r, c)] + g_faer[(c, r)]);
-            g_flat[r * hidden_dim + c] = sym;
-            if r == c {
-                trace_g_pair += sym;
-            }
-        }
-    }
-    let g_pair = StateMatrix::try_new(CTX, hidden_dim, hidden_dim, g_flat)?;
+    let g_pair = centered_gram(&z_scaled)?;
+    let trace_g_pair = (0..hidden_dim).map(|i| g_pair.row(i)[i]).sum();
 
     let raw_basis = OrthonormalSubspace::from_row_space_svd(
         "sibling_midpoint_nuisance_basis",

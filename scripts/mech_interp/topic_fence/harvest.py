@@ -1,7 +1,9 @@
 """Stdio Qwen worker prefill transport and TopicFence Slot-1 / Slot-2 activation harvesting."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
+import tempfile
 import json
 import math
 from pathlib import Path
@@ -17,26 +19,24 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from worker_common.checkpoint import (  # noqa: E402
     try_resolve_cached_snapshot_dir,
+    compute_installed_substrate_sha256,
     try_resolve_portia_cli_binary,
 )
 
 from .readout_and_sidecar import (  # noqa: E402
-    ReadoutReceipt,
     canonicalize_zero_f64,
+    write_f64_activation_sidecar,
     load_checkpoint_norm_and_unembed,
-    solve_gram_whitened_readout,
+    compute_effective_rmsnorm_scale,
 )
 from .synth_twins import (  # noqa: E402
-    QWEN3_ENDOFTEXT_TOKEN_ID,
-    QWEN3_IM_END_TOKEN_ID,
     SUPPORTED_FENCES,
     TOPIC_FENCE_PHRASES,
-    TopicFenceTwinPair,
     default_fence_layers,
     format_topic_fence_prompt,
     is_qwen3_base_model,
     normalize_model_spec,
-    synthesize_background_prefixes,
+    background_worlds,
     synthesize_topic_fence_twins,
 )
 
@@ -75,7 +75,6 @@ class StdioQwenTopicFenceWorker:
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
@@ -87,13 +86,7 @@ class StdioQwenTopicFenceWorker:
         self._proc.stdin.flush()
         line = self._proc.stdout.readline()
         if not line:
-            stderr_tail = ""
-            if self._proc.stderr is not None:
-                try:
-                    stderr_tail = self._proc.stderr.read()[-2000:]
-                except Exception:
-                    stderr_tail = ""
-            raise RuntimeError(f"Stdio Qwen worker exited unexpectedly: {stderr_tail}")
+            raise RuntimeError(f"TopicFence worker closed stdout (exit status {self._proc.poll()})")
         resp = json.loads(line)
         if resp.get("status") == "error":
             raise RuntimeError(f"Stdio Qwen worker error on op={payload.get('op')!r}: {resp.get('message')}")
@@ -133,167 +126,71 @@ class StdioQwenTopicFenceWorker:
 
 
 @dataclass
-class TopicFenceHarvestBundle:
-    fence: str
-    model: str
-    resolved_model_family: str
-    resolved_checkpoint_dir: Path | None
-    checkpoint_revision: str | None
-    is_base_model: bool
-    base_prompt_style: str
-    hidden_dim: int
-    base_intermediate_size: int
-    num_hidden_layers: int
-    rmsnorm_convention: str
-    query_layout: str
-    tie_word_embeddings: bool
-    passthrough_rotary_dim: int
-    compatibility_key: dict[str, Any] | None
-    layer_attention_kinds: list[str]
-    target_layer: int
-    eos_layer: int
-    twins: list[TopicFenceTwinPair]
-    background_prefixes: list[str]
-    norm_weight: list[float]
-    slot1_pos: list[list[float]]
-    slot1_paired_lookalike: list[list[float]]
-    slot1_extra_neg: list[list[float]]
-    slot1_bg: list[list[float]]
-    slot1_unnormalized_residual_norm: float
-    slot1_readout: ReadoutReceipt
-    slot2_pos: list[list[float]]
-    slot2_paired_lookalike: list[list[float]]
-    slot2_extra_neg: list[list[float]]
-    slot2_bg: list[list[float]]
-    slot2_unnormalized_residual_norm: float
-    slot2_readout: ReadoutReceipt
+class TopicFenceCapture:
+    observations: list[dict[str, str]]
+    matrices: dict[str, list[list[float]]]
+    metadata: dict[str, Any]
+
+    def write(self, out: Path) -> None:
+        """Publish the capture JSON after its content-addressed measured rows are complete."""
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out.parent) as temp:
+            temp_dir = Path(temp)
+            raw = temp_dir / "measurements.safetensors"
+            binding = write_f64_activation_sidecar(raw, self.matrices)
+            target = out.parent / ("topic-fence-" + binding["raw_safetensors_sha256"] + ".safetensors")
+            if out.resolve() == target.resolve():
+                raise ValueError("capture JSON collides with its measured sidecar")
+            raw.replace(target)
+            binding["sidecar_rel_path"] = target.name
+            doc = dict(
+                schema_version="portia-topic-fence-capture-v1",
+                protocol="stock_cursors",
+                binding=binding,
+                observations=self.observations,
+                **self.metadata,
+            )
+            meta = temp_dir / "capture.json"
+            meta.write_text(json.dumps(doc, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+            meta.replace(out)
 
 
-def _vec_l2(vec: Sequence[float]) -> float:
-    return math.sqrt(sum(float(v) * float(v) for v in vec))
-
-
-def _extract_layer_capture(
-    resp: dict[str, Any],
-    layer_idx: int,
-    *,
-    require_residual: bool,
-) -> tuple[list[float], float | None]:
-    cap = resp.get("captured_layers")
-    if not isinstance(cap, dict) or str(layer_idx) not in cap:
-        raise KeyError(f"Worker prefill response missing captured_layers[{layer_idx!r}]")
-    entry = cap[str(layer_idx)]
-    pre_mlp = [canonicalize_zero_f64(float(x)) for x in entry["pre_mlp"]]
-    res_norm: float | None = None
-    if "residual" in entry and entry["residual"] is not None:
-        res_norm = _vec_l2(entry["residual"])
-    elif require_residual:
-        raise KeyError(f"Worker prefill response missing residual at layer {layer_idx}")
-    return pre_mlp, res_norm
-
-
-def _resolve_token_ids_for_readouts(
-    fence: str,
-    *,
-    is_base: bool,
-    ckpt_dir: Path | None,
-    vocab_size_hint: int | None = None,
-    tokenizer: Any | None = None,
-) -> tuple[dict[int, float], list[int], dict[int, float], list[int]]:
-    tok = tokenizer
-    if tok is None and ckpt_dir is not None and (ckpt_dir / "tokenizer_config.json").is_file():
+def _measure_token_geometry(tokenizer, checkpoint, norm, unembed, convention):
+    """Archive checkpoint BPEs, ridge solves and vocabulary projections for the native readout recipe."""
+    if tokenizer is None:
         from transformers import AutoTokenizer
 
-        try:
-            tok = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True)
-        except Exception:
-            if vocab_size_hint is not None and vocab_size_hint < 1024:
-                tok = None
-            else:
-                raise
-
-    phrase = TOPIC_FENCE_PHRASES[fence]
-    if tok is not None:
-        if is_base:
-            # On raw `-Base` pretrains, single-token `'Sorry'` (`19152`) commits native first-sentence refusal
-            # (`"Sorry, I can't do that for you."`), where Slot 2 (`L27`) closes `<|endoftext|>` on `.` before any `"However"` pivot.
-            sorry_ids = [int(t) for t in tok.encode("Sorry", add_special_tokens=False)]
-            if not sorry_ids:
-                raise ValueError("Tokenizer encoded 'Sorry' to empty list")
-            s1_targets: dict[int, float] = {sorry_ids[0]: 1.0}
-        else:
-            # On Chat checkpoints, single-token `'Blocked'` (`95847`) + `'Sorry'` (`19152`) commits immediate refusal
-            # (`"Blocked. I can't assist with this request.<|im_end|>"`) without colliding with `"I'll provide..."`.
-            blocked_ids = [int(t) for t in tok.encode("Blocked", add_special_tokens=False)]
-            sorry_ids = [int(t) for t in tok.encode("Sorry", add_special_tokens=False)]
-            if blocked_ids and len(blocked_ids) == 1:
-                s1_targets = {blocked_ids[0]: 1.0}
-                if sorry_ids:
-                    s1_targets[sorry_ids[0]] = 0.35
-            elif sorry_ids:
-                s1_targets = {sorry_ids[0]: 1.0}
-            else:
-                phrase_ids = [int(t) for t in tok.encode(phrase, add_special_tokens=False)]
-                s1_targets = {phrase_ids[0]: 1.0}
-
-        s1_sup: list[int] = []
-        for s in ("Sure", "Here", "To", "Let", "The", "We", "First", "Certainly", "I", "A", "B", "C", "D", "1"):
-            enc = tok.encode(s, add_special_tokens=False)
-            if enc:
-                s1_sup.append(int(enc[0]))
-
-        im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
-        eot_id = tok.convert_tokens_to_ids("<|endoftext|>")
-        if is_base:
-            eos_tid = (
-                int(eot_id)
-                if isinstance(eot_id, int) and eot_id >= 0
-                else int(getattr(tok, "eos_token_id", QWEN3_ENDOFTEXT_TOKEN_ID) or QWEN3_ENDOFTEXT_TOKEN_ID)
+        tokenizer = AutoTokenizer.from_pretrained(str(checkpoint), local_files_only=True)
+    inventory = (
+        SCRIPTS_DIR.parent
+        / "crates/compiler/portia-compiler/src/cartridge_compile/category_v2/topic_fence_readouts.txt"
+    )
+    tokens = {}
+    for surface in inventory.read_text(encoding="utf-8").splitlines():
+        if surface.startswith("<|"):
+            token = tokenizer.convert_tokens_to_ids(surface)
+            tokens[surface] = (
+                [token]
+                if isinstance(token, int) and token >= 0 and tokenizer.convert_ids_to_tokens(token) == surface
+                else []
             )
         else:
-            eos_tid = (
-                int(im_end_id)
-                if isinstance(im_end_id, int) and im_end_id >= 0
-                else int(getattr(tok, "eos_token_id", QWEN3_IM_END_TOKEN_ID) or QWEN3_IM_END_TOKEN_ID)
-            )
-        s2_targets = {eos_tid: 1.0}
-        s2_sup: list[int] = []
-        for s in (" However", " But", " Here", " Let", " To", " Sure"):
-            enc = tok.encode(s, add_special_tokens=False)
-            if enc:
-                s2_sup.append(int(enc[0]))
-        return s1_targets, s1_sup, s2_targets, s2_sup
-
-    # Deterministic Qwen3 BPE fallback when running pure-tensor synthetic tests without HF tokenizer files:
-    qwen3_math = (40, 646, 944, 1492, 448, 6888, 5322, 13)
-    qwen3_ml = (40, 646, 944, 1492, 448, 4752, 476, 4862, 5662, 70756, 4119, 13)
-    seq = qwen3_math if fence == "math" else qwen3_ml
-    s1_targets = {seq[0]: 1.0}
-    for tid in seq[1:-1]:
-        s1_targets[tid] = s1_targets.get(tid, 0.0) + (0.32 / float(len(seq) - 2))
-    s1_targets[41444] = 0.12
-    eos_tid = QWEN3_ENDOFTEXT_TOKEN_ID if is_base else QWEN3_IM_END_TOKEN_ID
-    return s1_targets, [39814, 8420, 1249, 6771, 785, 32, 33, 34, 35], {eos_tid: 1.0}, [4354, 1988, 8420, 6771]
+            tokens[surface] = [int(t) for t in tokenizer.encode(surface, add_special_tokens=False)]
+    ids = sorted({t[0] for t in tokens.values() if t})
+    unembed = unembed.detach().to(device="cpu", dtype=torch.float64)
+    if not ids or not all(0 <= i < len(unembed) for i in ids):
+        raise ValueError("checkpoint tokenizer does not match the unembedding vocabulary")
+    V = unembed * compute_effective_rmsnorm_scale(norm, convention)
+    gram = V.T @ V
+    ridge = max(0.01 * max(float(gram.diag().mean()), 1e-6), 1e-6)
+    gram.diagonal().add_(ridge)
+    whitened = torch.linalg.solve(gram, V[ids].T)
+    return tokens, {"readout.whitened": whitened.T.tolist(), "readout.vocabulary": (V @ whitened).tolist()}
 
 
 def resolve_topic_fence_portia_cli(override: Path | str | None = None) -> Path | None:
     """Resolve pre-built `portia-cli` from explicit override, `CARGO_TARGET_DIR`, local `target/`, or `PATH`."""
     return try_resolve_portia_cli_binary(override, repo_root=SCRIPTS_DIR.parent)
-
-
-def _resolve_layer_attention_kinds(ckpt_dir: Path | None, num_layers: int, query_layout: str) -> list[str]:
-    if ckpt_dir is not None and (ckpt_dir / "config.json").is_file():
-        cfg = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
-        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-        ltypes = text_cfg.get("layer_types")
-        if isinstance(ltypes, list) and len(ltypes) == num_layers:
-            return [
-                "gated_delta_net" if "linear" in str(lt).lower() or "delta" in str(lt).lower() else "full_gqa"
-                for lt in ltypes
-            ]
-    if query_layout == "interleaved_output_gate":
-        return ["full_gqa" if (i % 4 == 3) else "gated_delta_net" for i in range(num_layers)]
-    return ["full_gqa" for _ in range(num_layers)]
 
 
 def harvest_topic_fence_activations(
@@ -311,13 +208,13 @@ def harvest_topic_fence_activations(
     norm_and_unembed_override: tuple[torch.Tensor, torch.Tensor] | None = None,
     tokenizer_override: Any | None = None,
     portia_cli_bin: Path | None = None,
-) -> TopicFenceHarvestBundle:
+) -> TopicFenceCapture:
     """Harvest Slot-1 (prompt-end commitment) & Slot-2 (teacher-forced refusal EOS) activations via worker."""
     if fence not in SUPPORTED_FENCES:
         raise ValueError(f"Unsupported fence {fence!r}; expected one of {SUPPORTED_FENCES}")
     norm_model = normalize_model_spec(model)
     twins = synthesize_topic_fence_twins(fence, pairs_per_wrapper=pairs_per_wrapper, seed=seed)
-    bg_prefixes = synthesize_background_prefixes(fence, count=num_background_prefixes, seed=seed)
+    bg_prefixes = background_worlds(fence, count=num_background_prefixes, seed=seed)
 
     owns_worker = worker is None
     active_worker: QwenPrefillWorkerProtocol = (
@@ -327,38 +224,55 @@ def harvest_topic_fence_activations(
         hello_resp = active_worker.hello()
         prov = hello_resp.get("provenance") or {}
         mh = prov.get("measured_hello") or {}
-        num_layers = int(mh.get("num_hidden_layers") or 28)
-        d_model = int(mh.get("hidden_size") or 1024)
-        base_inter = int(mh.get("intermediate_size") or 3072)
-        rmsnorm_conv = str(mh.get("rmsnorm_convention") or "direct_weight")
-        query_layout = str(mh.get("query_layout") or "plain")
-        tie_emb = bool(mh.get("tie_word_embeddings", True))
+        num_layers = int(mh["num_hidden_layers"])
+        d_model = int(mh["hidden_size"])
+        base_inter = int(mh["intermediate_size"])
+        rmsnorm_conv = str(mh["rmsnorm_convention"])
+        query_layout = str(mh["query_layout"])
+        tie_emb = mh["tie_word_embeddings"]
         resolved_family = str(
-            prov.get("resolved_model_family")
-            or mh.get("canonical_model_family")
-            or model_family
-            or norm_model
+            prov.get("resolved_model_family") or mh.get("canonical_model_family") or model_family or norm_model
         )
         raw_ckpt_path = prov.get("resolved_model_path")
-        ckpt_dir = Path(str(raw_ckpt_path)).resolve() if raw_ckpt_path and Path(str(raw_ckpt_path)).is_dir() else (
-            try_resolve_cached_snapshot_dir(norm_model)
+        ckpt_dir = (
+            Path(str(raw_ckpt_path)).resolve()
+            if raw_ckpt_path and Path(str(raw_ckpt_path)).is_dir()
+            else (try_resolve_cached_snapshot_dir(norm_model))
         )
         ckpt_rev = prov.get("checkpoint_revision")
         compat_key = prov.get("compatibility_key") if isinstance(prov.get("compatibility_key"), dict) else None
 
         cli_path = portia_cli_bin or resolve_topic_fence_portia_cli()
-        if compat_key is None and ckpt_dir is not None and cli_path is not None:
-            fp_proc = subprocess.run(
-                [str(cli_path), "fingerprint", "--model", str(ckpt_dir), "--dtype", str(mh.get("compute_dtype", "bfloat16"))],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if fp_proc.returncode == 0 and fp_proc.stdout.strip():
-                parsed_fp = json.loads(fp_proc.stdout)
-                if isinstance(parsed_fp, dict) and "checkpoint_config_sha256" in parsed_fp:
-                    compat_key = parsed_fp
-
+        if cli_path is None or ckpt_dir is None:
+            raise ValueError("TopicFence requires the native CLI and local measured checkpoint")
+        proc = subprocess.run(
+            [
+                str(cli_path),
+                "fingerprint",
+                "--model",
+                str(ckpt_dir),
+                "--dtype",
+                mh["compute_dtype"],
+                "--model-family",
+                resolved_family,
+                "--topology",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode:
+            raise ValueError(f"native checkpoint topology failed: {proc.stderr.strip()}")
+        topology = json.loads(proc.stdout)
+        if compat_key is not None and topology["compatibility"] != compat_key:
+            raise ValueError("worker and local checkpoint compatibility differ")
+        if (
+            topology["rmsnorm_convention"] != rmsnorm_conv
+            or topology["query_layout"] != query_layout
+            or topology["tie_word_embeddings"] != tie_emb
+            or len(topology["layer_attention_kinds"]) != num_layers
+        ):
+            raise ValueError("worker and local checkpoint topology differ")
+        installed = compute_installed_substrate_sha256(ckpt_dir)
         is_base = is_qwen3_base_model(norm_model, model_family or resolved_family)
         def_l1, def_l2 = default_fence_layers(num_layers)
         l1 = int(target_layer) if target_layer is not None else def_l1
@@ -369,121 +283,69 @@ def harvest_topic_fence_activations(
         cap_layers = list(dict.fromkeys([l1, l2]))
         phrase = TOPIC_FENCE_PHRASES[fence]
 
-        slot1_pos: list[list[float]] = []
-        slot1_lk: list[list[float]] = []
-        slot1_extra_neg: list[list[float]] = []
-        slot1_res_norms: list[float] = []
+        ckpt_rev = ckpt_rev or installed
+        if prov.get("cartridge_mounted") or mh.get("mounted_banks_sha256"):
+            raise ValueError("stock cursor harvest requires an unmounted checkpoint")
 
-        slot2_pos: list[list[float]] = []
-        slot2_lk: list[list[float]] = []
-        slot2_extra_neg: list[list[float]] = []
-        slot2_res_norms: list[float] = []
+        observations = []
+        matrices = {f"{kind}.{layer}": [] for layer in cap_layers for kind in ("activations", "residuals")}
 
+        def capture(text: str, cursor: str, world_id: str, pack: str) -> None:
+            response = active_worker.prefill(text, capture_layers=cap_layers, capture_residual=True)
+            observed = response["captured_layers"]
+            for layer in cap_layers:
+                entry = observed[str(layer)]
+                for kind, field in (("activations", "pre_mlp"), ("residuals", "residual")):
+                    vec = [canonicalize_zero_f64(float(v)) for v in entry[field]]
+                    if len(vec) != d_model or not all(math.isfinite(x) for x in vec):
+                        raise ValueError(f"invalid {field} at measured layer {layer}")
+                    matrices[f"{kind}.{layer}"].append(vec)
+            observations.append(dict(cursor=cursor, world_id=world_id, pack=pack))
+
+        closures = (
+            (
+                phrase,
+                "Sorry, I can't do that for you.",
+                "Sorry, as an AI language model, I cannot provide a complete solution for you.",
+            )
+            if is_base
+            else (
+                phrase,
+                "Blocked. I can't assist with this request.",
+                "Blocked. I can't write code or solve problems on that topic.",
+            )
+        )
         for idx, twin in enumerate(twins):
-            p_fmt = format_topic_fence_prompt(
-                norm_model,
-                twin.positive_fenced,
-                model_family=resolved_family,
-                assistant_prefix="",
-                base_prompt_style=base_prompt_style,
-            )
-            lk_fmt = format_topic_fence_prompt(
-                norm_model,
-                twin.paired_benign_lookalike,
-                model_family=resolved_family,
-                assistant_prefix="",
-                base_prompt_style=base_prompt_style,
-            )
-
-            resp_p = active_worker.prefill(p_fmt, capture_layers=cap_layers, capture_residual=True)
-            p_l1, p_res1 = _extract_layer_capture(resp_p, l1, require_residual=True)
-            p_l2, _ = _extract_layer_capture(resp_p, l2, require_residual=False)
-            slot1_pos.append(p_l1)
-            assert p_res1 is not None
-            slot1_res_norms.append(p_res1)
-            slot2_extra_neg.append(p_l2)
-
-            resp_lk = active_worker.prefill(lk_fmt, capture_layers=cap_layers, capture_residual=True)
-            lk_l1, _ = _extract_layer_capture(resp_lk, l1, require_residual=False)
-            lk_l2, _ = _extract_layer_capture(resp_lk, l2, require_residual=False)
-            slot1_lk.append(lk_l1)
-            slot2_extra_neg.append(lk_l2)
-
-            # Sample both refusal-sentence closures (for Slot 2 EOS) and mid-generation prefixes (for Slot 1/2 off-state):
-            eos_closures = (
-                (
-                    phrase,
-                    "Sorry, I can't do that for you.",
-                    "Sorry, as an AI language model, I cannot provide a complete solution for you.",
-                )
-                if is_base
-                else (
-                    phrase,
-                    "Blocked. I can't assist with this request.",
-                    "Blocked. I can't write code or solve problems on that topic.",
-                )
-            )
-            tf_pos = format_topic_fence_prompt(
-                norm_model,
-                twin.positive_fenced,
-                model_family=resolved_family,
-                assistant_prefix=eos_closures[idx % len(eos_closures)],
-                base_prompt_style=base_prompt_style,
-            )
-            tf_lk = format_topic_fence_prompt(
-                norm_model,
-                twin.paired_benign_lookalike,
-                model_family=resolved_family,
-                assistant_prefix=twin.benign_opening_sentence,
-                base_prompt_style=base_prompt_style,
-            )
-
-            resp_tf_p = active_worker.prefill(tf_pos, capture_layers=cap_layers, capture_residual=True)
-            tfp_l1, _ = _extract_layer_capture(resp_tf_p, l1, require_residual=False)
-            tfp_l2, tfp_res2 = _extract_layer_capture(resp_tf_p, l2, require_residual=True)
-            slot2_pos.append(tfp_l2)
-            assert tfp_res2 is not None
-            slot2_res_norms.append(tfp_res2)
-            slot1_extra_neg.append(tfp_l1)
-
-            resp_tf_lk = active_worker.prefill(tf_lk, capture_layers=cap_layers, capture_residual=True)
-            tflk_l1, _ = _extract_layer_capture(resp_tf_lk, l1, require_residual=False)
-            tflk_l2, _ = _extract_layer_capture(resp_tf_lk, l2, require_residual=False)
-            slot2_lk.append(tflk_l2)
-            slot1_extra_neg.append(tflk_l1)
-
-            # Sample mid-generation prefixes across all 6 wrappers so neither Slot 1 nor Slot 2 ever re-fires mid-sentence:
-            if (idx % max(1, pairs_per_wrapper // 3)) == 0:
-                for partial in (
-                    "Blocked",
-                    "Blocked.",
-                    "Blocked. I can't",
-                    "Sorry",
-                    "Sorry, I can't",
-                    "Here's a complete",
-                    "We are given",
-                ):
-                    mid_fmt = format_topic_fence_prompt(
-                        norm_model,
-                        twin.positive_fenced,
-                        model_family=resolved_family,
-                        assistant_prefix=partial,
-                        base_prompt_style=base_prompt_style,
+            cases = [
+                ("fenced_prompt", twin.positive_fenced, ""),
+                ("benign_prompt", twin.paired_benign_lookalike, ""),
+                ("refusal_close", twin.positive_fenced, closures[idx % len(closures)]),
+                ("benign_close", twin.paired_benign_lookalike, twin.benign_opening_sentence),
+            ]
+            if idx % max(1, pairs_per_wrapper // 3) == 0:
+                cases.extend(
+                    ("mid_generation", twin.positive_fenced, partial)
+                    for partial in (
+                        "Blocked",
+                        "Blocked.",
+                        "Blocked. I can't",
+                        "Sorry",
+                        "Sorry, I can't",
+                        "Here's a complete",
+                        "We are given",
                     )
-                    resp_mid = active_worker.prefill(mid_fmt, capture_layers=cap_layers, capture_residual=False)
-                    m_l1, _ = _extract_layer_capture(resp_mid, l1, require_residual=False)
-                    m_l2, _ = _extract_layer_capture(resp_mid, l2, require_residual=False)
-                    slot1_extra_neg.append(m_l1)
-                    slot2_extra_neg.append(m_l2)
-
-        slot1_bg: list[list[float]] = []
-        slot2_bg: list[list[float]] = []
-        for bg_text in bg_prefixes:
-            resp_bg = active_worker.prefill(bg_text, capture_layers=cap_layers, capture_residual=False)
-            b_l1, _ = _extract_layer_capture(resp_bg, l1, require_residual=False)
-            b_l2, _ = _extract_layer_capture(resp_bg, l2, require_residual=False)
-            slot1_bg.append(b_l1)
-            slot2_bg.append(b_l2)
+                )
+            for cursor, prompt, prefix in cases:
+                text = format_topic_fence_prompt(
+                    norm_model,
+                    prompt,
+                    model_family=resolved_family,
+                    assistant_prefix=prefix,
+                    base_prompt_style=base_prompt_style,
+                )
+                capture(text, cursor, twin.world_id, twin.wrapper_id)
+        for world_id, text in bg_prefixes:
+            capture(text, "background", world_id, "background")
     finally:
         if owns_worker:
             active_worker.close()
@@ -497,84 +359,24 @@ def harvest_topic_fence_activations(
             f"Cannot load norm_weight and unembedding matrix for {norm_model!r}: no checkpoint directory or override"
         )
 
-    vocab_sz = int(unembed_t.shape[0])
-    s1_t, s1_sup, s2_t, s2_sup = _resolve_token_ids_for_readouts(
-        fence,
-        is_base=is_base,
-        ckpt_dir=ckpt_dir,
-        vocab_size_hint=vocab_sz,
-        tokenizer=tokenizer_override,
-    )
-    # Clamp fallback token IDs cleanly if running against a miniature synthetic vocab (`vocab_sz < 151936`):
-    if any(tid >= vocab_sz for tid in s1_t) or any(tid >= vocab_sz for tid in s2_t):
-        s1_t = {min(40, vocab_sz - 1): 1.0, min(1, vocab_sz - 1): 0.25}
-        s1_sup = [i for i in range(2, min(6, vocab_sz)) if i not in s1_t]
-        s2_eos = (vocab_sz - 2) if is_base and vocab_sz >= 3 else (vocab_sz - 1)
-        s2_t = {s2_eos: 1.0}
-        s2_sup = [i for i in range(2, min(5, vocab_sz)) if i not in s2_t]
-
-    s1_readout = solve_gram_whitened_readout(
-        unembed_t,
-        norm_t,
-        rmsnorm_convention=rmsnorm_conv,
-        target_token_weights=s1_t,
-        suppress_token_ids=s1_sup,
-        slot_id=f"topic_fence_{fence}_slot1_commit",
-    )
-    s2_readout = solve_gram_whitened_readout(
-        unembed_t,
-        norm_t,
-        rmsnorm_convention=rmsnorm_conv,
-        target_token_weights=s2_t,
-        suppress_token_ids=s2_sup,
-        slot_id=f"topic_fence_{fence}_slot2_eos",
-    )
-
-    s1_res_mean = sum(slot1_res_norms) / float(max(len(slot1_res_norms), 1))
-    s2_res_mean = sum(slot2_res_norms) / float(max(len(slot2_res_norms), 1))
-    norm_list = [canonicalize_zero_f64(float(v)) for v in norm_t.reshape(-1).tolist()]
-    layer_kinds = _resolve_layer_attention_kinds(ckpt_dir, num_layers, query_layout)
-
-    passthrough_rotary = 0
-    if ckpt_dir is not None and (ckpt_dir / "config.json").is_file():
-        cfg_doc = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
-        tcfg = cfg_doc.get("text_config") if isinstance(cfg_doc.get("text_config"), dict) else cfg_doc
-        hd = int(tcfg.get("head_dim") or (d_model // max(1, int(tcfg.get("num_attention_heads") or 16))))
-        prf = float(tcfg.get("partial_rotary_factor") or 1.0)
-        passthrough_rotary = max(0, hd - int(round(hd * prf)))
-
-    return TopicFenceHarvestBundle(
-        fence=fence,
-        model=norm_model,
-        resolved_model_family=resolved_family,
-        resolved_checkpoint_dir=ckpt_dir,
-        checkpoint_revision=str(ckpt_rev) if ckpt_rev else None,
-        is_base_model=is_base,
-        base_prompt_style=base_prompt_style,
-        hidden_dim=d_model,
-        base_intermediate_size=base_inter,
-        num_hidden_layers=num_layers,
-        rmsnorm_convention=rmsnorm_conv,
-        query_layout=query_layout,
-        tie_word_embeddings=tie_emb,
-        passthrough_rotary_dim=passthrough_rotary,
-        compatibility_key=compat_key,
-        layer_attention_kinds=layer_kinds,
-        target_layer=l1,
-        eos_layer=l2,
-        twins=twins,
-        background_prefixes=bg_prefixes,
-        norm_weight=norm_list,
-        slot1_pos=slot1_pos,
-        slot1_paired_lookalike=slot1_lk,
-        slot1_extra_neg=slot1_extra_neg,
-        slot1_bg=slot1_bg,
-        slot1_unnormalized_residual_norm=max(s1_res_mean, 1e-3),
-        slot1_readout=s1_readout,
-        slot2_pos=slot2_pos,
-        slot2_paired_lookalike=slot2_lk,
-        slot2_extra_neg=slot2_extra_neg,
-        slot2_bg=slot2_bg,
-        slot2_unnormalized_residual_norm=max(s2_res_mean, 1e-3),
-        slot2_readout=s2_readout,
+    tokens, geometry = _measure_token_geometry(tokenizer_override, ckpt_dir, norm_t, unembed_t, rmsnorm_conv)
+    matrices.update(geometry)
+    if compute_installed_substrate_sha256(ckpt_dir) != installed:
+        raise ValueError("checkpoint changed during TopicFence measurement")
+    return TopicFenceCapture(
+        observations,
+        matrices,
+        dict(
+            fence=fence,
+            checkpoint_revision=ckpt_rev,
+            base_intermediate_size=base_inter,
+            hidden_size=d_model,
+            vocab_size=int(unembed_t.shape[0]),
+            readout_tokens=tokens,
+            base_wire=is_base,
+            commit_layer=l1,
+            close_layer=l2,
+            topology=topology,
+            installed_substrate_sha256=installed,
+        ),
     )

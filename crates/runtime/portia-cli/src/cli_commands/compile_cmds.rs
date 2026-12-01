@@ -141,7 +141,7 @@ pub struct CompileArgs {
     pub read_only: bool,
     #[arg(long)]
     pub allow_synthetic_fixture_targets: bool,
-    /// Write the lowered SQL circuit plan instead of compiling a cartridge.
+    /// Emit the Rust recipe for the captured domain or requested SQL model.
     #[arg(long)]
     pub emit_circuit_plan: bool,
     /// Enumerate physical probe sites and causal predecessor allocations before fitting.
@@ -165,6 +165,12 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
         "--model requires --emit-circuit-plan and cannot be combined with --input-json"
     );
     if args.emit_circuit_plan {
+        if let Some(path) = input {
+            if let Some(capture) = portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)? {
+                anyhow::ensure!(args.tokenizer.is_none() && !args.refresh_sql_recipe,"TopicFence reads the capture-bound checkpoint geometry");
+                return capture.emit_plan(path,out_json);
+            }
+        }
         let source = model.map(compile_model_source).transpose()?;
         let tokenizer = match (
             &args.tokenizer,
@@ -495,7 +501,7 @@ fn fingerprint_with_evidence(
                     allow_cartridge_model_mismatch,
                     trace_jsonl: None,
                 };
-                inspect_cartridge(&m.to_string_lossy(), manifest, &launch_opts)?
+                portia_compiler::model_identity::inspect_cartridge_for_dtype(&m.to_string_lossy(), manifest, &launch_opts, compute_dtype)?
             }
             (None, Some(fam)) => {
                 let launch_opts = WorkerLaunchOptions {

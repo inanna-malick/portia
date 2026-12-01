@@ -1,14 +1,14 @@
 //! Replay the exact lowering and independently execute the emitted coefficients in BF16.
+mod native;
 use super::prepare::digest;
 use super::{FitKernel, FitResponse, PreparedFit};
-use crate::cartridge_compile::verify_wire_cartridge_bisimulation;
 use crate::wire::fitting::CompilationReceipt;
 use crate::wire::{WireCartridgeHeader, WireCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::{MountPolicy, WireBankKey};
 use safetensors::{Dtype, SafeTensors};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Component, Path},
 };
@@ -26,7 +26,12 @@ pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-fn rows(archive: &SafeTensors<'_>, key: &str, s: usize, h: usize) -> Result<Vec<Vec<f32>>> {
+pub(super) fn rows(
+    archive: &SafeTensors<'_>,
+    key: &str,
+    s: usize,
+    h: usize,
+) -> Result<Vec<Vec<f32>>> {
     let v = archive
         .tensor(key)
         .with_context(|| format!("missing fitted tensor {key}"))?;
@@ -58,8 +63,94 @@ fn rows(archive: &SafeTensors<'_>, key: &str, s: usize, h: usize) -> Result<Vec<
     Ok(flat.chunks_exact(h).map(<[_]>::to_vec).collect())
 }
 
+pub(super) fn slot_entry(
+    base: usize,
+    (lo, hi): (usize, usize),
+    gate: Vec<Vec<f32>>,
+    up: Vec<Vec<f32>>,
+    down: Vec<Vec<f32>>,
+) -> Result<WireSlotEntryJson> {
+    ensure!(
+        hi > lo
+            && down.len() == hi - lo
+            && !down[0].is_empty()
+            && down.iter().all(|r| r.len() == down[0].len()),
+        "physical fit row shape differs from allocation"
+    );
+    let entry = WireSlotEntryJson {
+        slot_lo: base.checked_add(lo).context("slot overflow")?,
+        slot_hi: base.checked_add(hi).context("slot overflow")?,
+        w_gate: gate,
+        w_up: up,
+        w_down: (0..down[0].len())
+            .map(|i| down.iter().map(|r| r[i]).collect())
+            .collect(),
+        router_weights: None,
+        router_biases: None,
+        post_conv_calibrated: false,
+        pass_scale: [1.; 3],
+    };
+    entry.verify_dimensions(down[0].len())?;
+    Ok(entry)
+}
+
+pub(super) fn mount_entry(
+    manifest: &mut WireCartridgeManifestJson,
+    mount: MountPolicy,
+    layer: portia_core::LayerIndex,
+    entry: WireSlotEntryJson,
+) {
+    let bank = match mount {
+        MountPolicy::PermanentStatic => &mut manifest.permanent_static,
+        MountPolicy::DynamicBank(b) => manifest.banks.entry(WireBankKey(b)).or_default(),
+    };
+    bank.entry(layer).or_default().push(entry);
+}
+
+impl PreparedFit {
+    /// A publication or exported request cannot replace any artifact consumed to produce it.
+    pub fn check_output(
+        &self,
+        output: &Path,
+        installed: Option<&Path>,
+        other: &[&Path],
+    ) -> Result<()> {
+        if !output.exists() {
+            return Ok(());
+        }
+        let target = output.canonicalize()?;
+        if let Some(directory) = installed {
+            ensure!(
+                !target.starts_with(directory.canonicalize()?),
+                "output overwrites the installed checkpoint"
+            );
+        }
+        let mut protected = vec![self.source_path.clone(), self.request.capture.path.clone()];
+        protected.extend(other.iter().map(|p| p.to_path_buf()));
+        for file in [&self.request.supplemental, &self.request.operands]
+            .into_iter()
+            .flatten()
+        {
+            protected.push(file.path.clone());
+        }
+        for stage in self.stage_replay.iter().flat_map(|archive| &archive.stages) {
+            for arm in std::iter::once(&stage.predecessor).chain(stage.deployed.as_ref()) {
+                protected.push(self.source_directory.join(&arm.sidecar.sidecar_rel_path));
+            }
+        }
+        for path in protected {
+            ensure!(
+                target != path.canonicalize()?,
+                "output overwrites measured input {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn publish_fit(
-    prepared: PreparedFit,
+    mut prepared: PreparedFit,
     request_file: &Path,
     response_file: &Path,
     installed: Option<&Path>,
@@ -91,6 +182,11 @@ pub fn publish_fit(
         .parent()
         .unwrap_or(Path::new("."))
         .join(&response.coefficients.path);
+    prepared.check_output(
+        output,
+        installed,
+        &[request_file, response_file, &coeff_path],
+    )?;
     let coeff = std::fs::read(&coeff_path)?;
     let coeff_sha = digest(&coeff);
     ensure!(
@@ -98,7 +194,8 @@ pub fn publish_fit(
         "coefficient archive digest mismatch"
     );
     let archive = SafeTensors::deserialize(&coeff)?;
-    let request = &prepared.request;
+    let frozen_request = prepared.request.clone();
+    let request = &frozen_request;
     let expected_keys: BTreeSet<_> = request
         .stages
         .iter()
@@ -127,57 +224,126 @@ pub fn publish_fit(
         checkpoint_compatibility: Some(identity.clone()),
         base_intermediate_size: prepared.base_intermediate_size,
         widened_slots: prepared.widened_slots,
-        placement_profile: prepared.placement_profile,
+        placement_profile: prepared.placement_profile.clone(),
         ..Default::default()
     };
-    for stage in &request.stages {
-        let (mount, lo, hi) = &prepared.allocated[&stage.key];
-        let FitKernel::FisherDiode { slots, .. } = stage.kernel else {
-            bail!(
-                "{}: physical consumer for {:?} requires its native organ realization",
-                stage.key,
-                stage.kernel
-            )
-        };
-        let h = prepared.obligations[&stage.key].v_target.len();
+    let mut measurements = BTreeMap::new();
+    let mut verified_companions = BTreeSet::new();
+    let wanted = prepared
+        .measured_kernels
+        .iter()
+        .flat_map(|k| k.inputs.values())
+        .collect::<BTreeSet<_>>();
+    let orig = if wanted.is_empty() {
+        BTreeMap::new()
+    } else {
+        super::operands::measured(request, &wanted)?
+    };
+    let physical = request.stages.iter().any(|s| {
+        matches!(
+            s.kernel,
+            FitKernel::LaminarTransport { .. } | FitKernel::NopeRelationalBridge { .. }
+        )
+    });
+    if physical {
+        let dir = installed
+            .context("checkpoint-dependent numerical fit requires the installed checkpoint")?;
+        let installed = portia_arch::wire::deployment::InstalledSubstrate::read(dir)?;
         ensure!(
-            slots == hi - lo,
-            "{}: physical slot span differs from requested rows",
-            stage.key
+            request.installed_substrate_sha256.as_deref() == Some(&installed.sha256),
+            "numerical fit checkpoint payload changed"
         );
-        let matrix = |name: &str| rows(&archive, &stage.outputs[name], slots, h);
-        let down = matrix("down")?;
-        let entry = WireSlotEntryJson {
-            slot_lo: manifest
-                .base_intermediate_size
-                .checked_add(*lo)
-                .context("slot address overflow")?,
-            slot_hi: manifest
-                .base_intermediate_size
-                .checked_add(*hi)
-                .context("slot address overflow")?,
-            w_gate: matrix("gate")?,
-            w_up: matrix("up")?,
-            w_down: (0..h)
-                .map(|i| down.iter().map(|r| r[i]).collect())
-                .collect(),
-            router_weights: None,
-            router_biases: None,
-            post_conv_calibrated: false,
-            pass_scale: [1.; 3],
-        };
-        let bank = match mount.policy() {
-            MountPolicy::PermanentStatic => &mut manifest.permanent_static,
-            MountPolicy::DynamicBank(b) => manifest.banks.entry(WireBankKey(b)).or_default(),
-        };
-        bank.entry(stage.layer).or_default().push(entry);
+        let key = portia_arch::model_identity::compute_snapshot_compatibility_key(
+            dir,
+            Some(identity.canonical_model_family()),
+            identity.compute_dtype(),
+            identity.git_tree_digest().map(str::to_owned),
+        )?;
+        ensure!(
+            &key == identity,
+            "physical numerical fit topology/checkpoint mismatch"
+        );
     }
-    let obligations = prepared.obligations.into_values().collect::<Vec<_>>();
-    manifest.bisimulation_receipt = Some(verify_wire_cartridge_bisimulation(
-        &manifest,
-        &prepared.capture,
-        &obligations,
-    )?);
+    for stage in &request.stages {
+        match &stage.kernel {
+            FitKernel::LaminarTransport { .. } => {
+                continue;
+            }
+            FitKernel::NopeRelationalBridge { .. } => {
+                let op = prepared
+                    .measured_kernels
+                    .iter()
+                    .find(|p| p.key == stage.key)
+                    .context("relational kernel outside plan")?;
+                super::relational::install(&prepared, op, stage, &archive, &mut manifest)?;
+                continue;
+            }
+            FitKernel::SemanticDarkControl { .. } => {
+                bail!("semantic controls require their physical compiled clipboard attachment")
+            }
+            FitKernel::FisherDiode { slots, .. } => {
+                let (mount, lo, hi) = &prepared.allocated[&stage.key];
+                let h = prepared.obligations[&stage.key].v_target.len();
+                ensure!(*slots == hi - lo, "physical slot width differs from fit");
+                let mat = |n: &str| rows(&archive, &stage.outputs[n], *slots, h);
+                mount_entry(
+                    &mut manifest,
+                    mount.policy(),
+                    stage.layer,
+                    slot_entry(
+                        prepared.base_intermediate_size,
+                        (*lo, *hi),
+                        mat("gate")?,
+                        mat("up")?,
+                        mat("down")?,
+                    )?,
+                );
+            }
+        }
+    }
+    for op in &prepared.measured_kernels {
+        let Some(stage) = request.stages.iter().find(|s| s.key == op.key) else {
+            continue;
+        };
+        if matches!(stage.kernel, FitKernel::LaminarTransport { .. }) {
+            measurements.insert(
+                op.key.clone(),
+                super::transport::verify(op, stage, &orig, &archive, &mut prepared.obligations)?,
+            );
+        }
+        if let FitKernel::NopeRelationalBridge { .. } = stage.kernel {
+            let audit = super::relational::verify(
+                &prepared,
+                op,
+                stage,
+                &orig,
+                &manifest,
+                installed.context("missing numerical checkpoint")?,
+            )?;
+            for r in &op.receivers {
+                let (mount, lo, hi) = &prepared.allocated[r.leaf()];
+                verified_companions.insert((
+                    mount.policy(),
+                    stage.layer,
+                    manifest.base_intermediate_size + lo,
+                    manifest.base_intermediate_size + hi,
+                ));
+            }
+            measurements.insert(op.key.clone(), audit);
+        }
+    }
+    let obligations = std::mem::take(&mut prepared.obligations)
+        .into_values()
+        .collect::<Vec<_>>();
+    if !obligations.is_empty() {
+        manifest.bisimulation_receipt =
+            Some(crate::lowering::bisimulation::verify_with_companions(
+                &manifest,
+                &prepared.capture,
+                &obligations,
+                &verified_companions,
+            )?);
+    }
     let executable_sha256 = manifest.physical_executable_sha256()?;
     let interference = prepared
         .stage_replay
@@ -219,11 +385,14 @@ pub fn publish_fit(
         mode: request.compilation_mode,
         plan_sha256: request.plan_sha256.clone(),
         capture_sha256: request.source_sha256.clone(),
-        request_sha256: response.request_sha256,
-        response_sha256: digest(&response_bytes),
-        coefficients_sha256: coeff_sha,
+        numerical: Some(crate::wire::fitting::NumericalFitTransaction {
+            request_sha256: response.request_sha256,
+            response_sha256: digest(&response_bytes),
+            coefficients_sha256: coeff_sha,
+        }),
         executable_sha256,
         interference,
+        measurements,
         required_packs: prepared.required_packs,
         packs: prepared.packs,
         stages: prepared.outcomes,
@@ -254,20 +423,6 @@ pub fn publish_fit(
         ),
     }
     manifest.verify_compiled_circuit_integrity()?;
-    if output.exists() {
-        let target = std::fs::canonicalize(output)?;
-        for p in [
-            request_file,
-            response_file,
-            coeff_path.as_path(),
-            request.capture.path.as_path(),
-        ] {
-            ensure!(
-                target != p.canonicalize()?,
-                "output overwrites measured input"
-            );
-        }
-    }
     write_json(output, &manifest)?;
     Ok(manifest)
 }

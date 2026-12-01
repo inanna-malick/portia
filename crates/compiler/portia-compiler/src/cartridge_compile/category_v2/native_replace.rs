@@ -3,7 +3,7 @@
 //! (`cartridge_compile::category_v2::native_replace`).
 
 use super::slot_fit::{merge_protection_subspaces, CompiledObligationRecord, NativeSlotDeltaNorm};
-use super::spec::{lookup_rows, write_json_atomic, CategoryCompileOptions};
+use super::spec::{lookup_rows, CategoryCompileOptions, NativeControlArtifact};
 use crate::concolic::sham_c1::{
     compile_native_slot_sham_replace_spec, compile_vocab_patches_sham_c1,
     verify_deployed_bf16_native_sham_spec,
@@ -29,7 +29,6 @@ use crate::wire::{
 use anyhow::{bail, Result};
 use portia_core::RmsNormWeightConvention;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 
 pub(super) struct HydratedNativeLayerBlock {
     pub block: DownstreamSwigluBlock,
@@ -285,14 +284,14 @@ pub(super) struct NativeEmitParams<'a> {
     pub dev_neg_summary: Option<(f64, f64, usize)>,
     pub blocks: &'a BTreeMap<usize, HydratedNativeLayerBlock>,
     pub compiled: &'a [CompiledObligationRecord],
-    pub out_json: &'a Path,
 }
 
 pub(super) struct NativeEmitOutcome {
     pub manifest: WireCartridgeManifestJson,
     pub native_replaced_slots: usize,
-    pub sham_c1_out_json: Option<PathBuf>,
-    pub slot_ablation_out_jsons: Vec<PathBuf>,
+    pub annotations: serde_json::Map<String, serde_json::Value>,
+    pub sham_c1: Option<NativeControlArtifact>,
+    pub slot_ablations: Vec<NativeControlArtifact>,
     pub layer_selected_slots: BTreeMap<usize, Vec<usize>>,
     pub obligation_native_slot_indices: Vec<Option<usize>>,
 }
@@ -487,16 +486,16 @@ pub(super) fn emit_native_slot_replacement_bundle(
         bisimulation_receipt: params.bisim_opt.clone(),
         ..Default::default()
     };
-    let mut doc = serde_json::to_value(&manifest)?;
-    doc["native_slot_ablation_certificates"] = serde_json::to_value(&certs)?;
+    let mut doc = serde_json::Map::new();
+    doc.insert("native_slot_ablation_certificates".into(), serde_json::to_value(&certs)?);
     if let Some((dn_mg, dn_zf, dn_rows)) = params.dev_neg_summary {
-        doc["dev_neg_max_gate_bf16"] = serde_json::json!(dn_mg);
-        doc["dev_neg_exact_zero_fraction"] = serde_json::json!(dn_zf);
-        doc["dev_neg_rows_checked"] = serde_json::json!(dn_rows);
+        doc.insert("dev_neg_max_gate_bf16".into(), serde_json::json!(dn_mg));
+        doc.insert("dev_neg_exact_zero_fraction".into(), serde_json::json!(dn_zf));
+        doc.insert("dev_neg_rows_checked".into(), serde_json::json!(dn_rows));
     }
-    write_json_atomic(params.out_json, &doc)?;
+    manifest.verify_schema_integrity_allowing_identity()?;
 
-    let sham_c1_out_json = if let Some(ref so) = spec.emit_sham_c1_out {
+    let sham_c1 = if let Some(ref so) = spec.emit_sham_c1_out {
         let all_ob_bases: Vec<Option<&OrthonormalSubspace>> = compiled
             .iter()
             .map(|rec| rec.solver_opts.q_protected_gate.as_ref())
@@ -521,13 +520,12 @@ pub(super) fn emit_native_slot_replacement_bundle(
         let mut sd = serde_json::to_value(&sham_m)?;
         sd["sham_c1_receipts"] = serde_json::to_value(&sham_rcpts)?;
         sd["deployed_bf16_sham_receipts"] = serde_json::to_value(&deployed_sham_audits)?;
-        write_json_atomic(so, &sd)?;
-        Some(so.clone())
+        Some(NativeControlArtifact::new(so, sd))
     } else {
         None
     };
 
-    let mut slot_ablation_out_jsons = Vec::new();
+    let mut slot_ablations = Vec::new();
     if let Some(ref abd) = spec.emit_slot_ablations_dir {
         for (ord, rec) in compiled.iter().enumerate() {
             let layer_idx = rec.obligation.layer_idx;
@@ -573,16 +571,16 @@ pub(super) fn emit_native_slot_replacement_bundle(
                 "layer_idx": layer_idx,
                 "physical_slot": sj,
             });
-            write_json_atomic(&p, &ad)?;
-            slot_ablation_out_jsons.push(p);
+            slot_ablations.push(NativeControlArtifact::new(p, ad));
         }
     }
 
     Ok(NativeEmitOutcome {
         manifest,
         native_replaced_slots: total_rep,
-        sham_c1_out_json,
-        slot_ablation_out_jsons,
+        annotations: doc,
+        sham_c1,
+        slot_ablations,
         layer_selected_slots,
         obligation_native_slot_indices,
     })

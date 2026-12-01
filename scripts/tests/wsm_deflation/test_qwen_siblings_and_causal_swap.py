@@ -411,12 +411,15 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
 
             x0_tensors = load_file(str(stock_st))
             x0_l1 = x0_tensors["mlp_input.1"].float()
+            residual = x0_tensors["residual.1"]
+            self.assertEqual(residual.shape, x0_l1.shape)
+            self.assertFalse(torch.equal(residual.float(), x0_l1))
             # Build a unit vector positive on all 4 positions using least-squares so all positions hit <= -100:
             ones = torch.ones((4,), dtype=torch.float32)
             u_dir = torch.linalg.pinv(x0_l1) @ (-140.0 * ones)
             wg_shut = u_dir.tolist()
             v0 = x0_l1[0]
-            eng.cartridges["ShutBank"] = {
+            eng.cartridges["ModePayload:Read"] = {
                 "0": [
                     {
                         "slot_lo": 64,
@@ -442,7 +445,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 eng,
                 {
                     "op": "inspect_bf16_forward",
-                    "bank": "ShutBank",
+                    "bank": "ModePayload:Read",
                     "token_ids": [3, 7, 11, 15],
                     "inspect_layers": [0, 1],
                 },
@@ -451,7 +454,7 @@ class TestQwenSiblingsRawTokensBf16AndCausalSwap(unittest.TestCase):
                 eng,
                 {
                     "op": "inspect_bf16_forward",
-                    "bank": "ShutBank",
+                    "bank": "ModePayload:Read",
                     "token_ids": [3, 7, 11, 15],
                     "inspect_layers": [1],
                     "slot_range": [64, 65],

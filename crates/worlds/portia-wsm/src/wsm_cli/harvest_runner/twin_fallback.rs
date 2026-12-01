@@ -181,7 +181,7 @@ impl HarvestCapture<'_> {
                 };
                 if ok {
                     rows.groups.entry(HarvestSupervisionMode::TargetLookalike).or_default()
-                        .push(tp, lp, &pair.root_id, HarvestFitWitness::LabelPermutation);
+                        .push(tp, lp, &pair.root_id, HarvestPack::of(&pair), HarvestFitWitness::LabelPermutation);
                 }
             }
         }

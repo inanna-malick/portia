@@ -50,6 +50,8 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
             "Qwen/Qwen3-0.6B-Base",
             "--roots",
             "4",
+            "--guard-roots",
+            "4",
             "--lanes",
             "4",
             "--inspect-layer",
@@ -132,6 +134,44 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let neg_acts = sc_mats
         .get("stochastic_rescue.negative_activations")
         .expect("expected non-empty negative_activations in sidecar");
+    use portia_compiler::cartridge_compile::gpu_fit::EvidenceFold;
+    let evidence = &parsed_spec.options.fit_evidence.stages["stochastic_rescue"];
+    for (fold, slug) in [(EvidenceFold::Fit, "calibration_fit/"), (EvidenceFold::Guard, "internal_dev/")] {
+        let rows: Vec<_> = evidence.iter().filter(|r| r.fold == fold).collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r.world_id.starts_with(slug)));
+    }
+    let pair_index = &parsed_spec.options.fit_evidence.paired_midpoints["stochastic_rescue"];
+    let pos_means = &sc_mats["stochastic_rescue.post_positive_means"];
+    let neg_means = &sc_mats["stochastic_rescue.post_negative_means"];
+    assert!(!pair_index.is_empty());
+    assert_eq!(pair_index.len(), pos_means.len());
+    assert_eq!(pair_index.len(), neg_means.len());
+    for ((p, pos), neg) in pair_index.iter().zip(pos_means).zip(neg_means) {
+        let matched = parsed_spec.options.sibling_pairs.iter().find(|s| s.pair_id == p.pair_id).unwrap();
+        assert_eq!(matched.pre_decision().unwrap().positive, pos_acts[p.gate_row]);
+        assert_eq!(matched.post_means.as_ref().unwrap().positive, *pos);
+        assert_eq!(matched.post_means.as_ref().unwrap().negative, *neg);
+        assert!(p.world_id.starts_with("calibration_fit/"));
+        assert!(evidence.iter().any(|r| r.row == p.gate_row && r.world_id == p.world_id && r.fold == EvidenceFold::Fit));
+    }
+    let options = &parsed_spec.options;
+    let fit_source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
+        plan: parsed_spec.plan.lowered(), input: &spec_path, checkpoint_revision: options.checkpoint_revision.as_deref().unwrap(),
+        evidence: &options.fit_evidence, base_intermediate_size: SYNTH_M, widened_slots: 2 * options.slot_obligations.len(),
+        placement: None, obligations: &[],
+        scoped_hosts: options.slot_obligations.iter().map(|o| (o.obligation_id.as_str(), o.layer_idx)).collect(),
+    };
+    let prepared = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
+        &fit_source, portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, tmp.path()
+    ).unwrap();
+    let stage = prepared.request.stages.iter().find(|s| s.key == "stochastic_rescue").unwrap();
+    let supplement = read_activation_sidecar(&prepared.request.supplemental.as_ref().unwrap().path).unwrap();
+    let gram = &supplement[&stage.inputs["pair_gram"]];
+    assert_eq!((gram.len(), gram[0].len()), (SYNTH_D, SYNTH_D));
+    for role in ["world_ids", "row_weights"] {
+        assert_eq!(supplement[&stage.inputs[role]].len(), evidence.len());
+    }
     let pair = parsed_spec.options.sibling_pairs.iter().find_map(|p| p.pre_decision().filter(|r| r.positive != r.negative)).unwrap();
     for (role, gate_rows) in [("positive", pos_acts), ("negative", neg_acts)] {
         let residuals = &sc_mats[&format!("stochastic_rescue.{role}_residuals")];
@@ -186,6 +226,25 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         .manifest
         .verify_schema_integrity()
         .expect("compiled cartridge schema integrity");
+
+    let exact_spec = work_mixed.join("exact.json");
+    let exact_sc = work_mixed.join("exact.safetensors");
+    let exact = Command::new(portia_lab_bin()).current_dir(&work_mixed)
+        .env("PORTIA_WORKER_SCRIPT", &mock_py).env("MOCK_RESOLVED_CKPT_DIR", &ckpt_dir)
+        .env("MOCK_TWIN_LOOKUP_JSON", &lookup_path).env("MOCK_HARVEST_MODE", "mixed_kdiv1_and_kdiv0")
+        .args(["harvest", "--model", "Qwen/Qwen3-0.6B-Base", "--roots", "4", "--lanes", "4",
+            "--inspect-layer", "0", "--exact-bf16-zero", "--seed", &seed.to_string(), "--out-spec-json"])
+        .arg(&exact_spec).arg("--out-sidecar-safetensors").arg(&exact_sc).output().unwrap();
+    assert!(exact.status.success(), "{}", String::from_utf8_lossy(&exact.stderr));
+    let exact_input: CategoryV2CompileInputSpec = serde_json::from_slice(&fs::read(exact_spec).unwrap()).unwrap();
+    let (_, exact_geometry) = portia_compiler::ir::lowered_plan::bind_and_verify_activation_sidecar(&exact_sc, None, None).unwrap();
+    let residuals = &exact_geometry["stochastic_rescue.background_residuals"];
+    let gates = &exact_geometry["stochastic_rescue.background_activations"];
+    assert!(!gates.is_empty());
+    assert_eq!(gates.len(), residuals.len());
+    let bg_rows = exact_input.options.fit_evidence.stages["stochastic_rescue"].iter()
+        .filter(|r| r.role == portia_compiler::cartridge_compile::gpu_fit::EvidenceRole::Background).count();
+    assert_eq!(bg_rows, gates.len());
 
     // A valid root-level matrix cannot authorize a missing leaf, nor can another
     // leaf's sibling samples be silently borrowed when its identity is wrong.

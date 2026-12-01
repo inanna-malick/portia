@@ -5,6 +5,16 @@ from . import Any, ThreadFuture, _QueuedSpanRequest
 
 
 class _RequestDispatch:
+    def _verify_bank_release(self, req):
+        if req.get("op") in ("runtime_metadata", "hello", "reload_cartridge_bundle"):
+            return
+        release = getattr(getattr(self.engine, "sidecar_bank", None), "verified_release", None)
+        expected = req.get("_expected_bank_release")
+        if release is not None and expected != release.replay_sha256:
+            raise ValueError("Worker bank release differs from the client handshake")
+        if release is None and expected not in (None, "unreleased"):
+            raise ValueError("Worker no longer has the requested bank release")
+
     def _can_schedule_continuously(self) -> bool:
         sb = getattr(self.engine, "step_batcher", None)
         return (
@@ -24,6 +34,7 @@ class _RequestDispatch:
                 raise _pkg.DaemonBusyError("Cannot execute worker RPC while an exclusive /lab/* GPU job is active")
             if self.lease_table.is_slot_blocked_locked(slot_id):
                 raise RuntimeError(f"Cancelled kv_slot {slot_id}")
+            self._verify_bank_release(req)
             self._pending_spans.append(_pkg._QueuedSpanRequest(req=dict(req), slot_id=slot_id, future=fut))
             self.lease_table.refresh_snapshots_locked()
             self._sched_cond.notify_all()
@@ -105,6 +116,7 @@ class _RequestDispatch:
                     effective_req["protected_kv_slots"] = protected_union
             try:
                 with self.lock:
+                    self._verify_bank_release(req)
                     return self._handler_fn(self.engine, effective_req)
             finally:
                 with self._sched_cond:
@@ -145,6 +157,7 @@ class _RequestDispatch:
                 for qi in q_items:
                     if self.lease_table.is_slot_blocked_locked(qi.slot_id):
                         raise RuntimeError(f"Cancelled kv_slot {qi.slot_id}")
+                self._verify_bank_release(req)
                 self._pending_spans.extend(q_items)
                 self.lease_table.refresh_snapshots_locked()
                 self._sched_cond.notify_all()
@@ -204,6 +217,7 @@ class _RequestDispatch:
                 self.lease_table.refresh_snapshots_locked()
             try:
                 with self.lock:
+                    self._verify_bank_release(req)
                     return self._handler_fn(self.engine, req)
             finally:
                 self._release_slots(sib_slots)
@@ -237,6 +251,7 @@ class _RequestDispatch:
 
         try:
             with self.lock:
+                self._verify_bank_release(req)
                 return self._handler_fn(self.engine, req)
         finally:
             if touched:
