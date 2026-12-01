@@ -29,7 +29,7 @@ fn non_colliding_lead_tables<'a>(
     j: usize,
     col_keys: &BTreeSet<String>,
     only_unread: bool,
-) -> Vec<&'a str> {
+) -> Vec<(usize, &'a str)> {
     rel_specs
         .iter()
         .enumerate()
@@ -40,7 +40,7 @@ fn non_colliding_lead_tables<'a>(
                 && !rk.has_self_fk
                 && !rk.has_any_col_key(col_keys)
         })
-        .map(|(_, rk)| rk.tbl_term_name.as_str())
+        .map(|(index, rk)| (index, rk.tbl_term_name.as_str()))
         .collect()
 }
 
@@ -65,23 +65,85 @@ fn collect_pair_extra_hop_branches(
     pair: &DiscoveredUsingPair,
     rel_specs: &[CompiledReadRelationSpec],
     on_rhs: &str,
-    only_unread: bool,
-) -> Vec<String> {
+) -> Vec<(usize, String)> {
     let mut hops = Vec::new();
     for (k, rk) in rel_specs.iter().enumerate() {
-        if k == pair.i || k == pair.j || rk.has_self_fk || (only_unread && !rk.allowed_single) {
+        if k == pair.i || k == pair.j || rk.has_self_fk {
             continue;
         }
         if !rk.has_any_col_key(&pair.col_keys) {
-            hops.push(format!("join_operator {} {on_rhs}", rk.tbl_term_name));
+            hops.push((k, format!("join_operator {} {on_rhs}", rk.tbl_term_name)));
         } else if pair.col_keys.len() == 1 && rk.has_all_col_keys(&pair.col_keys) {
-            hops.push(format!(
-                "join_operator {} {}",
-                rk.tbl_term_name, pair.using_clause
+            hops.push((
+                k,
+                format!("join_operator {} {}", rk.tbl_term_name, pair.using_clause),
             ));
         }
     }
     hops
+}
+
+/// The USING endpoints are distinct and each extra bare table differs from
+/// both. Keep the first extra's actual index through the optional fourth source.
+fn emit_pair_sources(
+    out: &mut String,
+    name: &str,
+    pair: &DiscoveredUsingPair,
+    relations: &[CompiledReadRelationSpec],
+    ends: [&str; 2],
+    constraint: &str,
+    need_unread: bool,
+) -> Vec<String> {
+    let [left, right] = ends;
+    let extra = collect_pair_extra_hop_branches(pair, relations, constraint);
+    let tail = format!("{name}_tail");
+    if extra.len() > 1 {
+        let alternatives: Vec<_> = extra
+            .iter()
+            .map(|(i, hop)| format!("( {hop} ) %if ne(_, {i})"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{tail}::_: {tail}_hop::_? %if le(_, 0xffffffffffffffff)\n{tail}_hop::_: {}",
+            alternatives.join(" | ")
+        );
+    }
+    let continuation = |index: usize| {
+        if extra.len() > 1 {
+            format!(" {tail}::{index}")
+        } else {
+            String::new()
+        }
+    };
+    let pair_clause = format!(
+        "( {left} join_operator {right} | {right} join_operator {left} ) {}",
+        pair.using_clause
+    );
+    let mut sources = Vec::new();
+    let hops: Vec<_> = extra
+        .iter()
+        .filter(|(i, _)| !need_unread || relations[*i].allowed_single)
+        .map(|(i, hop)| format!("{hop}{}", continuation(*i)))
+        .collect();
+    if !hops.is_empty() {
+        let tail = format!("{name}_extra");
+        let _ = writeln!(out, "{tail}: {}", hops.join(" | "));
+        let optional = if need_unread { "" } else { "?" };
+        sources.push(format!("{pair_clause} {tail}{optional}"));
+    } else if !need_unread {
+        sources.push(pair_clause);
+    }
+    let leads = non_colliding_lead_tables(relations, pair.i, pair.j, &pair.col_keys, need_unread);
+    if !leads.is_empty() {
+        let after = format!("{name}_after_lead");
+        let _ = writeln!(out, "{after}: join_operator ( {left} {constraint} join_operator {right} | {right} {constraint} join_operator {left} ) {}", pair.using_clause);
+        sources.extend(
+            leads
+                .into_iter()
+                .map(|(i, lead)| format!("{lead} {after}{}", continuation(i))),
+        );
+    }
+    sources
 }
 
 pub(super) fn emit_subquery_join_clause(
@@ -93,39 +155,49 @@ pub(super) fn emit_subquery_join_clause(
 ) {
     let sub = format!("{prefix}subq_");
     let constraint = format!("{prefix}join_constraint");
-    let _ = writeln!(out, "{sub}jhop: join_operator table_or_subquery {constraint}\n{sub}jhop_opt1: ( {sub}jhop )?\n{sub}jhop_opt2: ( {sub}jhop {sub}jhop_opt1 )?");
-    let mut branches = if (2..=u64::BITS as usize).contains(&rel_specs.len()) {
+    let mut branches = if rel_specs.len() >= 2 {
         use super::analytical::joins::{Chain, RequiredAlias, Sources};
-        let bare = Sources { bare: true, other: None };
+        let bare = Sources {
+            bare: true,
+            other: None,
+        };
         let named = format!("{sub}bare_joined");
-        Chain { first: bare, later: bare, alias: RequiredAlias::None, constraint: &constraint, cross: false, max: 3 }
-            .emit(out, &named, rel_specs);
+        Chain {
+            first: bare,
+            later: bare,
+            alias: RequiredAlias::None,
+            constraint: &constraint,
+            cross: false,
+            max: 3,
+        }
+        .emit(out, &named, rel_specs);
         vec!["table_or_subquery".to_owned(), named]
-    } else if rel_specs.len() == 1 {
-        vec!["table_or_subquery".to_owned()]
     } else {
-        vec![format!("table_or_subquery ( {sub}jhop {sub}jhop_opt2 )?")]
+        vec!["table_or_subquery".to_owned()]
     };
-    if let Some(shared) = typed_shared.filter(|_| (2..=u64::BITS as usize).contains(&rel_specs.len())) {
+    if let Some(shared) = typed_shared {
         use super::analytical::joins::{Chain, RequiredAlias, Sources};
-        let bare = Sources { bare: true, other: None };
-        let count = if shared.cols.len() == 1 { (rel_specs.len() - 1).min(3) } else { 1 };
+        let bare = Sources {
+            bare: true,
+            other: None,
+        };
+        let count = if shared.cols.len() == 1 {
+            (rel_specs.len() - 1).min(3)
+        } else {
+            1
+        };
         for prefix_len in 1..=count {
             let name = format!("{sub}shared_{prefix_len}");
-            Chain { first: bare, later: bare, alias: RequiredAlias::None, constraint: &constraint, cross: false, max: 3 }
-                .emit_with_prefix(out, &name, rel_specs, prefix_len, &shared.using_clause);
+            Chain {
+                first: bare,
+                later: bare,
+                alias: RequiredAlias::None,
+                constraint: &constraint,
+                cross: false,
+                max: 3,
+            }
+            .emit_with_prefix(out, &name, rel_specs, prefix_len, &shared.using_clause);
             branches.push(name);
-        }
-    } else if let Some(shared) = typed_shared {
-        let _ = writeln!(
-            out,
-            "{sub}all_uhop\t: join_operator table_or_subquery {}",
-            shared.using_clause
-        );
-        if shared.cols.len() == 1 {
-            branches.push(format!("table_or_subquery {sub}all_uhop ( {sub}jhop_opt2 | {sub}all_uhop ( {sub}jhop_opt1 | {sub}all_uhop ) )"));
-        } else {
-            branches.push(format!("table_or_subquery {sub}all_uhop {sub}jhop_opt2"));
         }
     }
     for (p_idx, pair) in pairs.iter().enumerate() {
@@ -133,26 +205,15 @@ pub(super) fn emit_subquery_join_clause(
             &rel_specs[pair.i].tbl_term_name,
             &rel_specs[pair.j].tbl_term_name,
         );
-        let hops = collect_pair_extra_hop_branches(pair, rel_specs, &constraint, false);
-        let opt1 = if !hops.is_empty() {
-            let _ = writeln!(out, "{sub}uhop_{p_idx}\t: {}\n{sub}uhop_{p_idx}_opt1\t: ( {sub}uhop_{p_idx} )?\n{sub}uhop_{p_idx}_opt2\t: ( {sub}uhop_{p_idx} {sub}uhop_{p_idx}_opt1 )?", hops.join(" | "));
-            branches.push(format!(
-                "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {} {sub}uhop_{p_idx}_opt2",
-                pair.using_clause
-            ));
-            format!(" {sub}uhop_{p_idx}_opt1")
-        } else {
-            branches.push(format!(
-                "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {}",
-                pair.using_clause
-            ));
-            String::new()
-        };
-        let leads = non_colliding_lead_tables(rel_specs, pair.i, pair.j, &pair.col_keys, false);
-        if !leads.is_empty() {
-            let _ = writeln!(out, "{sub}ulead_{p_idx}\t: {}", leads.join(" | "));
-            branches.push(format!("{sub}ulead_{p_idx} join_operator ( {ti} {constraint} join_operator {tj} | {tj} {constraint} join_operator {ti} ) {}{opt1}", pair.using_clause));
-        }
+        branches.extend(emit_pair_sources(
+            out,
+            &format!("{sub}using_{p_idx}"),
+            pair,
+            rel_specs,
+            [ti, tj],
+            &constraint,
+            false,
+        ));
     }
     let mut subq_chain_branches: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
     for idx_a in 0..pairs.len() {
@@ -312,7 +373,6 @@ pub(super) fn emit_shared_using_pair_rules(
     wildcard_qual: &str,
     pairs: &[DiscoveredUsingPair],
     all_shared: Option<&AllSharedUsingSpec>,
-    unread_join_terms: Option<(&str, Option<&str>)>,
     analytical_aliases: bool,
 ) -> UsingMealyGroups {
     // USING merges its named key even when either physical relation is aliased.
@@ -330,41 +390,9 @@ pub(super) fn emit_shared_using_pair_rules(
         let tj = format!("{}{suffix}", rj.tbl_term_name);
         let on_rhs = format!("K_ON uk{}_sc_expr", pair.group_idx);
         let hp = format!("up{}_{}_", pair.i, pair.j);
-        let all_hops = collect_pair_extra_hop_branches(pair, rel_specs, &on_rhs, false);
-        if !all_hops.is_empty() {
-            let _ = writeln!(out, "{hp}hop\t: {}\n{hp}hop_opt1\t: ( {hp}hop )?\n{hp}hop_opt2\t: ( {hp}hop {hp}hop_opt1 )?", all_hops.join(" | "));
-        }
-        let (opt1, opt2) = if all_hops.is_empty() {
-            (String::new(), String::new())
-        } else {
-            (format!(" {hp}hop_opt1"), format!(" {hp}hop_opt2"))
-        };
-        let mut c_branches = Vec::new();
-        if !require_unread || ri.allowed_single || rj.allowed_single {
-            c_branches.push(format!(
-                "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {}{opt2}",
-                pair.using_clause
-            ));
-            let leads = non_colliding_lead_tables(rel_specs, pair.i, pair.j, &pair.col_keys, false);
-            if !leads.is_empty() {
-                let _ = writeln!(out, "{hp}lead\t: {}", leads.join(" | "));
-                c_branches.push(format!("{hp}lead join_operator ( {ti} {on_rhs} join_operator {tj} | {tj} {on_rhs} join_operator {ti} ) {}{opt1}", pair.using_clause));
-            }
-        } else {
-            let uhops = collect_pair_extra_hop_branches(pair, rel_specs, &on_rhs, true);
-            if !uhops.is_empty() {
-                let _ = writeln!(out, "{hp}uhop\t: {}", uhops.join(" | "));
-                c_branches.push(format!(
-                    "( {ti} join_operator {tj} | {tj} join_operator {ti} ) {} {hp}uhop{opt1}",
-                    pair.using_clause
-                ));
-            }
-            let uleads = non_colliding_lead_tables(rel_specs, pair.i, pair.j, &pair.col_keys, true);
-            if !uleads.is_empty() {
-                let _ = writeln!(out, "{hp}ulead\t: {}", uleads.join(" | "));
-                c_branches.push(format!("{hp}ulead join_operator ( {ti} {on_rhs} join_operator {tj} | {tj} {on_rhs} join_operator {ti} ) {}{opt1}", pair.using_clause));
-            }
-        }
+        let need_unread = require_unread && !ri.allowed_single && !rj.allowed_single;
+        let c_branches =
+            emit_pair_sources(out, &hp, pair, rel_specs, [&ti, &tj], &on_rhs, need_unread);
         if !c_branches.is_empty() {
             let p_nt = format!("join_using_{}_{}_clause", pair.i, pair.j);
             let _ = writeln!(out, "{p_nt}\t: {}", c_branches.join(" | "));
@@ -480,47 +508,13 @@ pub(super) fn emit_shared_using_pair_rules(
     let mut head_prefixes = Vec::with_capacity(group_clauses.len() + usize::from(all_shared.is_some()));
     if let Some(shared) = all_shared.filter(|s| !s.cols.is_empty()) {
         let u_sh = &shared.using_clause;
-        if let Some((u_term, r_term_opt)) = unread_join_terms {
-            if shared.cols.len() == 1 {
-                let _ = writeln!(
-                    out,
-                    "u_all_hop\t: join_operator table_or_subquery {u_sh}\nu_all_hop_opt2\t: ( u_all_hop ( u_all_hop )? )?"
-                );
-                let mut all_b = vec![format!("{u_term} u_all_hop u_all_hop_opt2")];
-                if let Some(r_term) = r_term_opt {
-                    let _ = writeln!(
-                        out,
-                        "u_all_rhop_opt2\t: ( join_operator {r_term} {u_sh} ( join_operator {r_term} {u_sh} )? )?"
-                    );
-                    all_b.push(format!(
-                        "{r_term} u_all_rhop_opt2 join_operator {u_term} {u_sh} u_all_hop_opt2"
-                    ));
-                }
-                let _ = writeln!(out, "join_using_all_clause\t: {}", all_b.join(" | "));
-            } else {
-                let mut all_b = vec![format!("{u_term} join_operator table_or_subquery {u_sh}")];
-                if let Some(r_term) = r_term_opt {
-                    all_b.push(format!("{r_term} join_operator {u_term} {u_sh}"));
-                }
-                let _ = writeln!(out, "join_using_all_clause\t: {}", all_b.join(" | "));
-            }
-        } else if rel_specs.len() <= u64::BITS as usize {
-            use super::analytical::joins::{Chain, RequiredAlias, Sources};
-            let base = Sources { bare: true, other: analytical_aliases.then_some("anal_aliased_rel") };
-            let max = if shared.cols.len() == 1 { 3 } else { 1 };
-            Chain { first: base, later: base, alias: RequiredAlias::None, constraint: u_sh, cross: false, max }
-                .emit(out, "join_using_all_clause", rel_specs);
-        } else if shared.cols.len() == 1 {
-            let _ = writeln!(
-                out,
-                "u_all_hop\t: join_operator table_or_subquery{suffix} {u_sh}\njoin_using_all_clause\t: table_or_subquery{suffix} u_all_hop ( u_all_hop ( u_all_hop )? )?"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "join_using_all_clause\t: table_or_subquery{suffix} join_operator table_or_subquery{suffix} {u_sh}"
-            );
-        }
+        let shared_source = super::analytical::joins::CatalogHops::Shared {
+            using: u_sh,
+            composite: shared.cols.len() != 1,
+        };
+        let aliases = analytical_aliases && !require_unread;
+        let names = shared_source.emit(out, "u_all_source", rel_specs, aliases, None);
+        let _ = writeln!(out, "join_using_all_clause: {}", names.join(" | "));
         let col_refs: Vec<&DiscoveredUsingCol> = shared.cols.iter().collect();
         emit_lazy_using_scope(
             out,

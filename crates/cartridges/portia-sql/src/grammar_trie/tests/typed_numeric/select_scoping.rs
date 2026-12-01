@@ -423,7 +423,10 @@ fn analytical_join_hops_are_bounded_per_select_scope() {
             format!("WITH q(k) AS (SELECT x.record_id {from}) SELECT q.k FROM q;"),
             format!("SELECT x.record_id FROM t AS x WHERE EXISTS (SELECT j1.record_id {from});"),
         ] {
-            assert!(crate::bind_sql_for_dialect(&stmt, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), "{stmt}");
+            assert!(
+                crate::bind_sql_for_dialect(&stmt, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                "{stmt}"
+            );
             let verdict = verifier.verify_string_greedy(&stmt).unwrap();
             assert_eq!(verdict.is_accepted(), count <= 6, "{stmt}: {verdict:?}");
         }
@@ -437,7 +440,13 @@ fn material_join_sources_reject_repeated_physical_names() {
     let schemas = ["t", "u"].map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]));
     for tier in [StrictContextFree, AnalyticalWithCteAndAliases] {
         let spec = specialize_portable_lark_for_schemas_with_tier(
-            &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+            &schemas,
+            "start: select_stmt \";\"",
+            Mode::Read,
+            SqlDialectKind::Sqlite,
+            &[],
+            None,
+            tier,
         );
         let verifier = build_sql_verifier(spec);
         let mut cases = vec![
@@ -445,9 +454,18 @@ fn material_join_sources_reject_repeated_physical_names() {
             (r#"SELECT * FROM "T" JOIN t ON 1=1;"#, false),
             ("SELECT id FROM t JOIN t USING (id);", false),
             ("SELECT id FROM t JOIN u USING (id);", true),
-            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN t ON 1=1);", false),
-            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN t USING (id));", false),
-            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN u USING (id));", true),
+            (
+                "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN t ON 1=1);",
+                false,
+            ),
+            (
+                "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN t USING (id));",
+                false,
+            ),
+            (
+                "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t JOIN u USING (id));",
+                true,
+            ),
             ("SELECT COUNT(*) FROM t JOIN u ON 1=1 JOIN t ON 1=1;", false),
             ("SELECT * FROM t JOIN u ON 1=1;", true),
         ];
@@ -468,11 +486,141 @@ fn material_join_sources_reject_repeated_physical_names() {
             if valid {
                 assert!(bound.is_ok(), "{sql}: {bound:?}");
             } else {
-                assert!(bound.unwrap_err().to_string().contains("Duplicate correlation name"), "{sql}");
+                assert!(
+                    bound
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Duplicate correlation name"),
+                    "{sql}"
+                );
             }
-            let verdict = verifier.verify_string_greedy(sql).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
+            let verdict = verifier
+                .verify_string_greedy(sql)
+                .unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
             assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}: {verdict:?}");
         }
+    }
+}
+
+#[test]
+fn pair_specific_using_hops_declare_each_extra_relation_once() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+
+    let schemas = [("t", "k"), ("u", "k"), ("v", "v_id"), ("w", "w_id")]
+        .map(|(table, key)| TableSchema::new(table, vec![col_pk(key, "INTEGER")]));
+    let spec = specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        SqlDialectKind::Sqlite,
+        &[],
+        None,
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    );
+    let verifier = build_sql_verifier(spec);
+    for (source, valid) in [
+        ("t JOIN u USING (k) JOIN v ON 1=1 JOIN w ON 1=1", true),
+        ("t JOIN u USING (k) JOIN v ON 1=1 JOIN v ON 1=1", false),
+        ("v JOIN t ON 1=1 JOIN u USING (k) JOIN w ON 1=1", true),
+        ("v JOIN t ON 1=1 JOIN u USING (k) JOIN v ON 1=1", false),
+    ] {
+        for sql in [
+            format!("SELECT k FROM {source};"),
+            format!("SELECT v_id FROM v WHERE EXISTS (SELECT 1 FROM {source});"),
+        ] {
+            assert_eq!(
+                crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(),
+                valid,
+                "{sql}"
+            );
+            let verdict = verifier.verify_string_greedy(&sql).unwrap();
+            assert_eq!(verdict.is_accepted(), valid, "{sql}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
+fn unread_join_frames_keep_distinct_names_and_existing_long_paths() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let dialect = SqlDialectKind::Sqlite;
+    let schemas: Vec<_> = ["ra", "rb", "rc", "u", "v", "w"]
+        .map(|name| TableSchema::new(name, vec![col_pk("id", "INTEGER")]))
+        .into();
+    let unread = ["u", "v", "w"]
+        .map(|name| crate::TableName::for_dialect(name, dialect))
+        .into_iter()
+        .collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        dialect,
+        &[],
+        Some(&unread),
+        ReadGrammarTier::AnalyticalWithCteAndAliases,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (sql, valid) in [
+        ("SELECT * FROM u JOIN u ON 1=1;",false),
+        ("SELECT id FROM u JOIN u USING (id);",false),
+        ("SELECT * FROM ra JOIN rb ON 1=1;",false),
+        ("SELECT * FROM ra JOIN rb ON 1=1 JOIN rc ON 1=1 JOIN u ON 1=1 JOIN v ON 1=1 JOIN w ON 1=1;",true),
+        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN v USING (id) JOIN w USING (id);",true),
+        ("SELECT id FROM ra JOIN rb USING (id) JOIN rc USING (id) JOIN u USING (id) JOIN v USING (id) JOIN v USING (id);",false),
+    ] {
+        let verdict = verifier.verify_string_greedy(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(verdict.is_accepted(),valid,"{sql}: {verdict:?}");
+    }
+}
+
+#[test]
+fn closed_self_aliases_leave_the_bare_table_name_available_once() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    use crate::schema::{ForeignKeyDeleteRule, ForeignKeyEdge};
+    let dialect = SqlDialectKind::Sqlite;
+    let employee = TableSchema::new(
+        "emp",
+        vec![col_pk("id", "INTEGER"), col_nn("manager", "INTEGER")],
+    )
+    .with_foreign_keys(vec![ForeignKeyEdge {
+        constraint_id: None,
+        column_order: 0,
+        child_table: "emp".into(),
+        child_fk_column: "manager".into(),
+        parent_table: "emp".into(),
+        parent_pk_column: "id".into(),
+        on_delete: ForeignKeyDeleteRule::Restrict,
+    }]);
+    let schemas = [
+        employee,
+        TableSchema::new("unit", vec![col_pk("unit_id", "INTEGER")]),
+    ];
+    let spec = specialize_portable_lark_for_schemas_with_tier(
+        &schemas,
+        "start: select_stmt \";\"",
+        Mode::Read,
+        dialect,
+        &[],
+        None,
+        ReadGrammarTier::StrictContextFree,
+    );
+    let verifier = build_sql_verifier(spec);
+    let root = "SELECT * FROM emp AS self_a JOIN emp AS self_b ON 1=1 JOIN emp ON 1=1";
+    for (tail, valid) in [
+        (";", true),
+        (" JOIN emp ON 1=1;", false),
+        (" JOIN unit ON 1=1;", true),
+    ] {
+        let sql = format!("{root}{tail}");
+        assert_eq!(
+            crate::bind_sql_for_dialect(&sql, dialect, Some(&schemas)).is_ok(),
+            valid
+        );
+        assert_eq!(
+            verifier.verify_string_greedy(&sql).unwrap().is_accepted(),
+            valid,
+            "{sql}"
+        );
     }
 }
 

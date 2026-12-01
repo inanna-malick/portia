@@ -219,14 +219,6 @@ impl<'a> Sources<'a> {
         Self { frames, keys }
     }
 
-    pub(super) fn joined_sources(&self, relations: &[CompiledReadRelationSpec]) -> Vec<String> {
-        self.frames
-            .keys()
-            .filter(|frame| frame.count() >= 2 && frame.eligible(relations))
-            .map(|frame| format!("pn_src_{}", frame.suffix()))
-            .collect()
-    }
-
     pub fn emit(&self, out: &mut String, relations: &[CompiledReadRelationSpec]) {
         let mut by_mask = BTreeMap::<u8, Vec<String>>::new();
         for (frame, branches) in &self.frames {
