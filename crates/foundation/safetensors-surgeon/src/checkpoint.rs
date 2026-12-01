@@ -112,7 +112,7 @@ fn destination_with_policy(
     Ok((path, init))
 }
 
-fn update_u64_keys(
+pub(crate) fn update_u64_keys(
     root: &mut serde_json::Map<String, Value>,
     keys: &[&str],
     expected_old: usize,
@@ -150,7 +150,10 @@ fn update_u64_keys(
 }
 
 fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, SurgeonError> {
-    if plan.config_intermediate_size.is_none() && plan.config_num_experts.is_none() {
+    if plan.config_intermediate_size.is_none()
+        && plan.config_num_experts.is_none()
+        && plan.qwen35.is_none()
+    {
         return Ok(None);
     }
     let path = input.join("config.json");
@@ -158,6 +161,9 @@ fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, Sur
         return Err(SurgeonError::ConfigMismatch("missing config.json".into()));
     }
     let mut value = json(&path)?;
+    if let Some(layout) = &plan.qwen35 {
+        layout.update_config(&mut value)?;
+    }
     let root = value
         .as_object_mut()
         .ok_or_else(|| SurgeonError::ConfigMismatch("config.json root must be an object".into()))?;
@@ -185,6 +191,9 @@ fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, Sur
 }
 
 fn validate_plan(shards: &mut [Shard], plan: &CheckpointPatchPlan) -> Result<u64, SurgeonError> {
+    if let Some(layout) = &plan.qwen35 {
+        layout.validate_headers(shards.iter().flat_map(|s| s.tensors.iter()))?;
+    }
     let tensors: BTreeMap<_, _> = shards
         .iter()
         .flat_map(|s| s.tensors.iter().map(move |(n, t)| (n, (s, t))))

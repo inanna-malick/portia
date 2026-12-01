@@ -166,6 +166,30 @@ mod tests {
     }
 
     #[test]
+    fn band_splices_require_a_partition_and_preserve_source_bits() {
+        let info = info(Dtype::F32, 3, 1);
+        let input = [0x7fc0_beef_u32, 0x8000_0000, 0xff80_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let zero = RowFill::Zeros {
+            added_rows: NonZeroUsize::MIN,
+        };
+        let splice = |counts: &[usize]| TensorEdit::SpliceAxis0Bands {
+            bands: counts.iter().map(|n| (*n, zero.clone())).collect(),
+        };
+        for counts in [&[][..], &[2], &[4], &[usize::MAX, 1]] {
+            assert!(validate("qkv", &info, &splice(counts), Path::new("model")).is_err());
+        }
+        let (wide, bytes) = run(&info, &input, &splice(&[1, 1, 1])).unwrap();
+        assert_eq!(wide.shape, [6, 1]);
+        for (old, band) in input.chunks_exact(4).zip(bytes.chunks_exact(8)) {
+            assert_eq!(&band[..4], old);
+            assert_eq!(&band[4..], &[0; 4]);
+        }
+    }
+
+    #[test]
     fn zero_matrix_dimensions_with_positive_growth_are_checked() {
         let three = NonZeroUsize::new(3).unwrap();
         let zero_rows = info(Dtype::F32, 0, 2);

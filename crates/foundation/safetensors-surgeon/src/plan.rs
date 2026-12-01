@@ -1,3 +1,5 @@
+pub(crate) mod hybrid;
+
 use crate::{
     CheckpointPatchPlan, ColFill, ConfigIntermediateSizeUpdate, MlpWidenPlan, MlpWideningScope,
     NativeMlpSlotReplacePlan, RowFill, SurgeonError, TensorEdit,

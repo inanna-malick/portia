@@ -9,6 +9,7 @@
 - **Declarative Patch Plans & Streaming Tensor Edits:**
   - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
   - `TensorEdit` supports dense or projected updates (including low-rank factors), sparse row/column/vector/expert replacements, raw matrix replacement, and zero/deterministic widening. `tensor/validation.rs` checks shapes and dtypes before `tensor/stream.rs` applies bounded writes; `tensor.rs` owns shared scalar conversion.
+- **Qwen3.5 hybrid widening** uses `Qwen35HybridWidenPlan::into_patch_plan(checkpoint_dir)` in `src/plan/hybrid/`. Its zero identity and per-layer payloads use the checkpoint's original DeltaNet value/key and GQA query/KV group sizes. `SpliceAxis0Bands` preserves each original Q/K/V projection and depthwise convolution band. GQA appends complete per-head query/gate blocks. Per-layer SwiGLU payloads share a uniform physical width so stock Hugging Face can reload the result.
 - **2D SwiGLU MLP Widening & Native Slot Replacement (`MlpWidenPlan`, `NativeMlpSlotReplacePlan`):**
   - `MlpWidenPlan` (including `MlpWidenPlan::zero_widen_identity` for `+64` / `+128` uniform zero-padded controls), `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
   - `NativeMlpSlotReplacePlan` and `LayerNativeMlpReplaceSpec` (`tensor_byte_delta == 0` paired `gate_proj`/`up_proj` `ReplaceRows2D` + `down_proj` `ReplaceCols2D`), lowered via `NativeMlpSlotReplacePlan::into_patch_plan()` (`src/plan.rs`).
@@ -30,6 +31,7 @@
 ## Internal Module Map (`<= 8` `.rs` Files per Directory)
 
 - `src/plan.rs` — Lowers 2D `MlpWidenPlan` and `NativeMlpSlotReplacePlan` into a validated `CheckpointPatchPlan`.
+- `src/plan/hybrid/mod.rs` lowers DeltaNet, GQA, and SwiGLU together. `layout.rs` validates the text geometry, source headers, and mirrored head counts before publication.
 - `src/projection.rs` — Two-pass DGKS right-orthogonal input subspace projection (`project_dense_delta_right_orthogonal_f64`), low-rank right-factor pre-projection, and bounded-memory `compute_post_quant_input_subspace_leak_frob`.
 - `src/inkling/mod.rs` — Public surface for `Inkling-2-Mini` `MXFP8` quantization, 3D MoE lowering, zero-widening alcove surgery, Modula hypersphere projection, and tokenizer surgery (`6 <= 8` `.rs` files):
   - `src/inkling/coords.rs` — Standalone validated `LayerIndex`, `ExpertIndex` (`< 255`), and `ExoPatchableTokenId` (`< 200_058` and `!= 200_054`).
@@ -52,6 +54,8 @@
 - **Zero-Allocation Dead-Expert Streaming:** Untouched `NVFP4` (`layers.0..19`) and `MXFP8` (`layers.20..23`) padding uses `RawSliceFill::Zeros` and `RawSliceFill::RepeatedByte { byte: 127 }` rather than heap-allocated `Vec<u8>` buffers so `CheckpointPatchPlan` stays small regardless of layer count.
 - **Raw `TmlRaw` `w13_weight` Interleaving vs. `gate_up_proj` Concatenation:** `transformers` applies `Interleave(dim=1)` when loading raw `TmlRaw` `w13_weight` tensors (`[gate_0, up_0, gate_1, up_1, ...]`), whereas `gate_up_proj*` stores concatenated halves (`[gate_0..gate_{I-1}, up_0..up_{I-1}]`). `GateUpPacking::AutoFromCheckpoint` selects the matching row layout automatically from the checkpoint tensor key.
 - **Memory Bound Scope:** Streaming `apply_checkpoint_patch` stays within an `8 MiB` mmap input window + `1 MiB` `BufWriter` (`tests/memory.rs` enforces `< 64 MiB` RSS even across `926 MiB` `201,024 x 2,304` `BF16` embedding tables), whereas `read_checkpoint_tensor_f64` intentionally materializes the full requested tensor in RAM for offline inspection.
+
+`tests/hybrid.rs` checks raw bytes, both layer prefixes, both shard layouts, dtype conversion, and rollback. `tests/memory.rs` measures Linux child-process RSS across all three floating dtypes. `tests/hf_qwen35.rs` drives the offline PyTorch `Qwen3_5ForCausalLM` reload, prefill, and cached decode oracle in `tests/hf_qwen35.py`. The exact-logit fixture uses 128 → 256 MLP width and checks every logit on CPU. Changing a contracted width can also change the backend’s FP32 accumulation order. The 256 → 384 MLP fixture on PyTorch 2.15.0 CPU exhibited a maximum FP32 prefill difference of 2.98e-7.
 
 ## Verification
 

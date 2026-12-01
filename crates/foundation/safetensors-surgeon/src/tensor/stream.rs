@@ -292,6 +292,21 @@ pub(crate) fn write(
                 )?;
             }
         }
+        TensorEdit::SpliceAxis0Bands { bands } => {
+            let row_bytes = info.shape[1..].iter().product::<usize>() * size;
+            let mut offset = start;
+            for (original, fill) in bands {
+                let bytes = original * row_bytes;
+                reader.copy_range(offset, bytes, writer)?;
+                offset += bytes as u64;
+                match fill {
+                    RowFill::Zeros { added_rows } => {
+                        zeros(added_rows.get() * row_bytes, writer, path)?
+                    }
+                    RowFill::Values { data, .. } => values(info.dtype, data, buffer, writer, path)?,
+                }
+            }
+        }
         TensorEdit::AppendRows2D { fill } => {
             let cols = info.shape[1];
             reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
