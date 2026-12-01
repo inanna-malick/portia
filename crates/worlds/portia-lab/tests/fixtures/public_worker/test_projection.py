@@ -484,6 +484,17 @@ class PublicProjection(unittest.TestCase):
                 db, "billing", "Give the refund for Blue Lab on October 31, 2026 with rates known by Monday.")
             self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(0,)]))
 
+            db.execute("UPDATE memberships SET member_from='2026-11-02'")
+            db.execute("INSERT INTO tariffs VALUES (3,'Steady')")
+            db.execute("INSERT INTO prices VALUES (3,'2026-10-01','2026-10-30',10)")
+            mode, _, reads = decide_on_fixture(
+                db, "billing", "Give the possible credits for Blue Lab, keeping plans separate, "
+                "for Saturday October 31, 2026 at prices corrected by Monday.")
+            self.assertEqual((mode, reads[-1]["rows"]), ("Result", [("Metered", 0), ("Steady", 40)]))
+            mode, _, _ = decide_on_fixture(
+                db, "billing", "Give Blue Lab's actual credit for Saturday October 31, 2026 at Monday prices.")
+            self.assertEqual(mode, "Ask")
+
     def test_price_correction_dates_are_identified_from_the_observed_rate(self):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("""

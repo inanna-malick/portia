@@ -34,7 +34,7 @@ def tier_comparison(text):
         r"available|historical|eligible|compute|subscription|Saturday)\s+)*"
         r"(?:tiers?|plans?)\b"
         r"|\b(?:per|by)\s+(?:(?:possible|plausible|Saturday)\s+)*(?:tier|plan)\b"
-        r"|\b(?:tiers?|plans?)\s+(?:separately|individually)\b"
+        r"|\b(?:tiers?|plans?)\s+(?:separate(?:ly)?|individually)\b"
         r"|\b(?:both|alternative|possible|plausible|candidate)\s+"
         r"(?:Saturday\s+)?(?:tiers|plans)\b",
         text, re.I
