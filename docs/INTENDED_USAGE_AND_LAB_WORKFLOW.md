@@ -251,7 +251,7 @@ nix-shell --run "./target/release/portia-lab nursery \
 
 ### Timing the SQL grammar
 
-Use a frozen public worker’s `grammars/` directory and the local Base and Post checkpoint directories from its capture. The timing gate uses wall time. Every cold matcher acquisition must complete within 350 ms and every warm acquisition must take less than 5 ms. Both profiles must compile each constrained grammar successfully.
+Measure the grammars mounted on the signed operational and external transfer banks, including the Chinook and Sakila scopes. Record the bank hashes and the provenance of the deduplicated grammar files. Use both local checkpoint tokenizers (Base and Post). Each grammar must compile successfully, with every cold wall-time sample at or below 350 ms and every warm sample below 5 ms.
 
 ```sh
 nix-shell --run 'python3 crates/worlds/portia-lab/tests/fixtures/public_worker/grammar_timing.py "$GRAMMARS" "$BASE_CHECKPOINT" "$POST_CHECKPOINT" --out "$TIMING_RECEIPT"'
