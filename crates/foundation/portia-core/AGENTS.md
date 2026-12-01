@@ -4,6 +4,8 @@
 
 ---
 
+`RelayMachine::payload_token_schedule` plans checkpoint-tokenized teacher payloads through the live route-close and bank transitions.
+
 Result parsing passes the untrimmed relay payload to `ResultPayload::parse_wire_commit`: an empty `Summary: ` line is invalid for both cursor kinds.
 
 ## Module Map (`<= 8` `.rs` Files per Directory)

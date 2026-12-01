@@ -181,7 +181,6 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
     use portia_core::bpe::{QWEN3_THINK_CLOSE, TOKEN_THINK_CLOSE};
     use portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
     use portia_sql_types::{InteractionChannel, SessionAccessMode, SqlDialectKind, SqlSessionSocket};
-    use portia_runtime::canonical_mode_header_tokens_with_pieces;
 
     let policy = BankResolutionPolicy::AllRequestedMounted;
     let prompt = "Inspect accounts.";
@@ -207,7 +206,12 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
                 worker.provenance.resolved_model_family = Some(family.clone());
                 for (mode, payload) in [(Mode::Probe, "SHOW TABLES;"), (Mode::Read, "SELECT id FROM accounts;")] {
                     worker.samples.push_back((close_id, "</think>".into(), vec![]));
-                    for (id, piece) in canonical_mode_header_tokens_with_pieces(mode, Some(&family)) {
+                    let header = match (family.is_qwen3(), mode) {
+                        (true, Mode::Probe) => vec![(5308, " PRO"), (11594, "BE"), (60, "]")],
+                        (true, Mode::Read) => vec![(18666, " READ"), (60, "]")],
+                        _ => super::common::mode_tokens(mode),
+                    };
+                    for (id, piece) in header {
                         worker.samples.push_back((id, piece.to_owned(), vec![]));
                     }
                     worker.samples.push_back((700, format!("{payload}\n</sql>"), vec![]));

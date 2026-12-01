@@ -33,7 +33,7 @@ pub use grammar_trie::{
     specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier,
     sealed_mode_empty_payload_spec, validate_completed_sql_against_schemas,
     validate_completed_sql_against_schemas_for_dialect, CatalogDiscovery, DiscoveryPhase,
-    EpistemicPhaseState, EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability, SqlDecisionEvidence,
+    EpistemicPhaseState, EpistemicSqlGrammarCartridge, PendingWriteObligation, SessionMutability, SqlDecisionEvidence, WriteRejection,
     PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR, PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence, SessionPolicyError, SessionWritePolicy, WriteConfirmReply, WriteConfirmState};

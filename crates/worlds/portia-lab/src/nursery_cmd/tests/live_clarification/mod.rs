@@ -786,7 +786,9 @@ fn deferred_receiving_ask_preserves_the_real_answer_and_conditional_child_on_reg
         assert_eq!(frame.grading_decision(), SpecDefectDecision::NeedsReview);
         assert_eq!(pending.episodes[0].nodes[1].verdict, NodeEvalVerdict::NeedsReview);
         assert_eq!(pending.episodes[0].nodes[1].turns, parent.turns);
-        assert_eq!(pending.episodes[0].nodes[2], *child);
+        let mut conditional_child = child.clone();
+        conditional_child.lineage = LineageContinuity::ConditionalAfterAncestorVerdict;
+        assert_eq!(pending.episodes[0].nodes[2], conditional_child);
 
         // A recorded decision with a missing judge receipt cannot replace the operator's delivery.
         let mut missing_receipt = pending.clone();

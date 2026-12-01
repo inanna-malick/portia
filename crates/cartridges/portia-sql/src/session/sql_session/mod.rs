@@ -5,6 +5,7 @@
 
 mod ask_exec;
 mod epoch_state;
+mod grammar_cache;
 mod probe_exec;
 mod read_exec;
 mod types;
@@ -120,6 +121,7 @@ pub struct LiveSqlSessionDriver {
     pub(super) disclosed_schemas: BTreeMap<TableName, crate::schema::TableSchema>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
+    grammar_cache: Mutex<grammar_cache::SessionGrammarCache>,
     pub(super) write_policy: SessionWritePolicy,
     pub(super) configured_writable_policy: Option<SessionWritePolicy>,
     pub(super) execution_budget: SqlExecutionBudget,
@@ -313,6 +315,7 @@ impl LiveSqlSessionDriver {
             disclosed_schemas: BTreeMap::new(),
             session_last_read: None,
             catalog_metadata_cache: Mutex::new(Some(initial_cache)),
+            grammar_cache: Mutex::default(),
             write_policy: policy,
             configured_writable_policy,
             execution_budget: SqlExecutionBudget::default(),
