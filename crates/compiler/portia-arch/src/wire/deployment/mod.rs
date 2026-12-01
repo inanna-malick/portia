@@ -145,7 +145,7 @@ pub struct DynamicBankRelease {
     pub installed_substrate: InstalledSubstrate,
     pub widened_slots: usize,
     pub bank_payloads_sha256: String,
-    /// Physical target, source and deployed controls of every conditional duty in this release.
+    /// Binds the physical brakes to the fit, folds and measured co-mounted writers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headwind_audits_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,10 +445,14 @@ fn verify_shutter_drivers<K: ManifestCoordKey>(
 
 impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
     fn headwind_audits_sha256(&self) -> Result<Option<String>, V2CompilerError> {
-        self.bisimulation_receipt.as_ref()
-            .filter(|r| !r.headwind_audits.is_empty())
-            .map(|r| hash_record(b"portia.headwind.audits.v1", &r.headwind_audits))
-            .transpose()
+        let Some(observed) = self.bisimulation_receipt.as_ref().filter(|r| !r.headwind_audits.is_empty()) else {
+            return Ok(None);
+        };
+        let compilation = self.compilation.as_ref()
+            .ok_or_else(|| invalid("dynamic headwind release requires its measured compilation"))?;
+        // The same staged executable can have different numerical transactions, held-out
+        // worlds and measured Fisher effects. Bind the evidence for every sibling.
+        hash_record(b"portia.headwind.audits.v2", &(&observed.headwind_audits, compilation)).map(Some)
     }
 
     pub fn verify_dynamic_bank_release(&self) -> Result<(), V2CompilerError> {

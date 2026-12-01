@@ -568,6 +568,13 @@ fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs
     });
     let signed = cart.compilation.as_mut().unwrap();
     signed.executable_sha256 = exe.clone();
+    signed.measurements.insert(
+        "phase".into(),
+        BTreeMap::from([
+            ("guard_owned_lower_signed_write".into(), 0.026177325581395346),
+            ("guard_lower_signed_write".into(), 0.3125787590123457),
+        ]),
+    );
     signed.interference = Some(StageInterferenceReport {
         executable_sha256: exe,
         allocation_sha256: hash.clone(),
@@ -599,6 +606,44 @@ fn conditional_headwind_release_binds_each_physical_pair_and_its_deployed_inputs
     )
     .unwrap();
     cart.verify_compiled_circuit_integrity().unwrap();
+
+    let raw = cart.to_json_compact().unwrap();
+    let read = WireCartridgeManifestJson::from_json_str(&raw).unwrap();
+    assert_eq!(read.compilation, cart.compilation);
+    let edited_sha = serde_json::Value::from("9".repeat(64));
+    for (pointer, replacement) in [
+        (
+            "/compilation/measurements/phase/guard_owned_lower_signed_write",
+            serde_json::Value::from(0.375),
+        ),
+        (
+            "/compilation/measurements/phase/guard_lower_signed_write",
+            0.3125.into(),
+        ),
+        ("/compilation/numerical/request_sha256", edited_sha.clone()),
+        ("/compilation/numerical/response_sha256", edited_sha.clone()),
+        (
+            "/compilation/numerical/coefficients_sha256",
+            edited_sha.clone(),
+        ),
+        (
+            "/compilation/interference/stages/0/predecessor_inputs_sha256",
+            edited_sha,
+        ),
+    ] {
+        let mut edited: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        *edited.pointer_mut(pointer).unwrap() = replacement;
+        let shaped: WireCartridgeManifestJson = serde_json::from_value(edited.clone()).unwrap();
+        shaped.compilation.as_ref().unwrap().validate().unwrap();
+        assert_ne!(
+            shaped.headwind_audits_sha256().unwrap(),
+            cart.headwind_audits_sha256().unwrap()
+        );
+        assert!(
+            WireCartridgeManifestJson::from_json_str(&edited.to_string()).is_err(),
+            "{pointer}"
+        );
+    }
 
     let mut malformed = cart.bank_release.clone().unwrap();
     malformed.headwind_audits_sha256 = Some("invalid".into());
