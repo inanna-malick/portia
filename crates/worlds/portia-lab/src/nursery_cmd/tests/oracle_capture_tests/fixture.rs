@@ -262,7 +262,7 @@ fn write_worker_command(
     let map_path = dir.join("procedural_route_map.json");
     let py_path = dir.join("procedural_oracle_mock_worker.py");
     let header_pieces: BTreeMap<_, _> = Mode::ALL.into_iter()
-        .flat_map(portia_runtime::canonical_mode_header_tokens_with_pieces).collect();
+        .flat_map(|mode| portia_runtime::canonical_mode_header_tokens_with_pieces(mode, None)).collect();
     std::fs::write(&map_path, serde_json::to_vec(&(route_map, payloads, header_pieces, tokenizer)).unwrap()).unwrap();
     std::fs::write(&py_path, PROCEDURAL_MOCK_WORKER_PY).unwrap();
     format!("python3 {:?} {:?}", py_path, map_path)

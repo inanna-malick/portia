@@ -232,7 +232,6 @@ impl WorkerTransport for ScriptedWorker {
         let text = chunk.into_inner();
         let tids: Vec<u32> = match text.as_str() {
             portia_core::relay::POST_THINK_TURN_OPEN_PREFILL => vec![100, TOKEN_NEWLINE],
-            portia_core::relay::POST_THINK_COLD_EMPTY_OPEN_PREFILL => vec![100, TOKEN_DOUBLE_NEWLINE, portia_core::bpe::TOKEN_THINK_CLOSE],
             _ => text.bytes().take(8).map(u32::from).collect(),
         };
         self.ops.push(RecordedOp::Prefill {

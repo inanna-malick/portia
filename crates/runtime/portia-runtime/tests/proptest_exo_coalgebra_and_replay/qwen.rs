@@ -164,22 +164,20 @@ fn build_initial_qwen_prefill(
 #[test]
 fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
     use portia_core::bpe::TOKEN_THINK_CLOSE;
-    use portia_core::relay::{POST_THINK_COLD_EMPTY_OPEN_PREFILL, POST_THINK_TURN_OPEN_PREFILL};
+    use portia_core::relay::POST_THINK_TURN_OPEN_PREFILL;
     let policy = BankResolutionPolicy::AllRequestedMounted;
     let prompt = "Inspect accounts.";
-    for (reset_policy, prior_kv_has_tool_obs, warm) in [
-        (SessionResetPolicy::ResetModelAndEnvSession, true, false),
-        (SessionResetPolicy::PreserveWarmSessionKv, false, false),
-        (SessionResetPolicy::PreserveWarmSessionKv, true, true),
+    for (reset_policy, prior_kv_has_tool_obs) in [
+        (SessionResetPolicy::ResetModelAndEnvSession, true),
+        (SessionResetPolicy::PreserveWarmSessionKv, false),
+        (SessionResetPolicy::PreserveWarmSessionKv, true),
     ] {
         let config = EpisodeConfig { reset_policy, prior_kv_has_tool_obs, max_turns: 2, ..Default::default() };
         let worker = || {
             let mut worker = ScriptedWorker::new(policy.clone());
             worker.provenance.resolved_model_family = Some("Qwen/Qwen3.5-4B".parse().unwrap());
-            for (thinking, mode, payload) in [(warm, Mode::Probe, "SHOW TABLES;"), (true, Mode::Read, "SELECT id FROM accounts;")] {
-                if thinking {
-                    worker.samples.push_back((TOKEN_THINK_CLOSE, "</think>".into(), vec![]));
-                }
+            for (mode, payload) in [(Mode::Probe, "SHOW TABLES;"), (Mode::Read, "SELECT id FROM accounts;")] {
+                worker.samples.push_back((TOKEN_THINK_CLOSE, "</think>".into(), vec![]));
                 worker.samples.extend([(mode.qwen35_first_token_id(), format!(" {}]", mode.as_str()), vec![]),
                     (700, format!("{payload}\n</sql>"), vec![])]);
             }
@@ -192,7 +190,7 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
         let (_, _, live) = drive_episode_with_worker(&mut live_env, &mut worker(), prompt, config, None, |_, _| unreachable!(), |_| {}).unwrap();
         let openings: Vec<_> = live.iter().filter(|span| matches!(span.kind, EpisodeSpanKind::AssistantRelaySpan { phase: RelayPhase::TurnOpenPrefill, .. }))
             .map(|span| span.text.as_str()).collect();
-        assert_eq!(openings, [if warm { POST_THINK_TURN_OPEN_PREFILL } else { POST_THINK_COLD_EMPTY_OPEN_PREFILL }, POST_THINK_TURN_OPEN_PREFILL]);
+        assert_eq!(openings, [POST_THINK_TURN_OPEN_PREFILL; 2]);
         let mut tape = EpisodeReplayTape::default();
         let (_, _, sync) = drive_episode_sync(initial.clone(), &mut worker(), |env, req| env.exec_step(req), |_, _| unreachable!(), Some(&mut tape)).unwrap();
         let (_, _, asynchronous) = block_on_ready(drive_episode_async(initial.clone(), &mut worker(),
@@ -244,6 +242,7 @@ proptest! {
         };
 
         let cfg = EpisodeConfig {
+            model_family: None,
             prior_kv_has_tool_obs: false,
             max_turns: 10,
             max_tokens_per_turn: 128,

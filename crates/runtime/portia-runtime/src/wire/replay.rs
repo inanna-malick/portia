@@ -47,7 +47,7 @@ pub fn emit_replay_spans_for_turn(
 ///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
 /// - `PostThinkDirect`:
 ///   0. `Base` (`PayloadPen`, producer `Some(Base)`): `<|im_start|>assistant\n<think>\n{think_body}</think>`
-///   1. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `\n[MODE: <M>]`
+///   1. `OrientTrunk` (`HarnessPen`, producer `Some(OrientTrunk)`): `\n\n[MODE: <M>]`
 ///   2. `ModePayload(mode)` (`PayloadPen`, producer `Some(ModePayload(mode))`): `\n<{sql|to_user|result}>\n<payload>\n`
 ///   3. `Base` (`HarnessPen`, producer `None`): `<close_tag><|im_end|>\n`
 #[must_use]
@@ -218,7 +218,8 @@ pub(crate) fn fold_recorded_turn(
         }
         let index = match phase {
             RelayPhase::TurnOpenPrefill | RelayPhase::ThinkingBody => 0,
-            RelayPhase::ModeLabel => usize::from(style.is_post_think()),
+            RelayPhase::ModeLabel => usize::from(style.is_post_think())
+                + usize::from(record.text.split_once(']').is_some_and(|(_, tail)| !tail.is_empty())),
             RelayPhase::PostThinkingPrefill | RelayPhase::PostModePrefill | RelayPhase::PlanBody => 1,
             RelayPhase::PostPlanPrefill => 2,
             RelayPhase::PayloadBody if records.get(record_index + 1).is_some_and(|next| next.phase == RelayPhase::PayloadBody) => 2,

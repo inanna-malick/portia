@@ -108,6 +108,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
 
     let mut stream_event_count = 0usize;
     let cfg = EpisodeConfig {
+        model_family: None,
         prior_kv_has_tool_obs: false,
         max_turns: 6,
         max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,

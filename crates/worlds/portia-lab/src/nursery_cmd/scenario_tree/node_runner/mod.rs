@@ -91,6 +91,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN
     };
     let ep_cfg = EpisodeConfig {
+        model_family: worker.provenance().protocol_family(),
         prior_kv_has_tool_obs: !reset_model_session
             && effective_wire_history.iter().any(|span| {
                 matches!(

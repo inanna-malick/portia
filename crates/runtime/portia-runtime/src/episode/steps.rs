@@ -4,7 +4,7 @@ use super::cycle::{
     summarize_session_outcome, RunCompletionState, SessionEvent, SessionRunError,
     SessionSummaryReceipt,
 };
-use super::relay_driver::drive_single_relay_turn_with_options;
+use super::relay_driver::drive_single_relay_turn_with_style;
 use super::types::{EpisodeStreamEvent, EpisodeYield, SessionResetPolicy};
 use super::{EpisodeMachine, EpisodePhase};
 use crate::env::{
@@ -116,13 +116,11 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         });
         let grammar = CachedTurnGrammar::new(env)?;
         let wire_style = worker.provenance().qwen_turn_wire_style();
-        let enable_thinking = !wire_style.is_post_think() || self.kv_has_tool_obs;
-        let (completed, relay_spans) = match drive_single_relay_turn_with_options(
+        let (completed, relay_spans) = match drive_single_relay_turn_with_style(
             worker,
             ui_turn_idx,
             self.config.max_tokens_per_turn,
             wire_style,
-            enable_thinking,
             &grammar,
             &self.config.capture,
             cancel_requested,

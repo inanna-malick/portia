@@ -127,11 +127,20 @@ fn validate_recorded_turn(index: usize, style: QwenTurnWireStyle, spans: &[Episo
             return Err(CalibrationError::MissingPrefillIds.into());
         }
     }
-    let valid_open = match style {
-        QwenTurnWireStyle::PreThinkWithPlan => spans[0].text == template[0].text && spans[1].text.starts_with(POST_MODE_FRAMING),
-        QwenTurnWireStyle::PostThinkDirect => spans[0].text.strip_prefix(POST_THINK_TURN_OPEN_PREFILL)
-            .is_some_and(|thinking| matches!(portia_core::bpe::exact_thinking_body(thinking), Ok(Some(_)))) && spans[1].text == template[1].text,
-    };
+    // The final router token may include the newline after ']'. Its complete bytes
+    // and token ID then belong to the following bank, including the bracket.
+    let header_index = usize::from(style.is_post_think());
+    let expected_header = &template[header_index].text;
+    let header = &spans[header_index].text;
+    let next = &spans[header_index + 1].text;
+    let joined_header_ok = expected_header.strip_prefix(header).is_some_and(|remainder| {
+        let framing = if style.is_post_think() { "\n" } else { POST_MODE_FRAMING };
+        next.strip_prefix(remainder).is_some_and(|tail| tail.starts_with(framing))
+            && (remainder.is_empty() || remainder.ends_with(']') && !remainder.contains('['))
+    });
+    let valid_open = joined_header_ok && (!style.is_post_think()
+        || spans[0].text.strip_prefix(POST_THINK_TURN_OPEN_PREFILL)
+            .is_some_and(|thinking| matches!(portia_core::bpe::exact_thinking_body(thinking), Ok(Some(_)))));
     let wire: String = spans.iter().map(|span| span.text.as_str()).collect();
     let body = wire.strip_prefix("<|im_start|>assistant\n").and_then(|rest| rest.strip_suffix(TURN_CLOSE_SUFFIX));
     if !valid_open || !spans[3].text.ends_with(TURN_CLOSE_SUFFIX) || !body.is_some_and(|body| {
@@ -233,11 +242,20 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
     Ok(())
 }
 
-/// Exact Qwen3.5 `(token_id, piece)` pairs for `" <MODE>]"` (including closing `]` `tid = 60`!)
+/// Exact checkpoint-family `(token_id, piece)` pairs for `" <MODE>]"` (including closing `]` `tid = 60`!)
 /// consumed under [`portia_core::CartridgeBank::OrientTrunk`].
 #[must_use]
-pub fn canonical_mode_header_tokens_with_pieces(mode: Mode) -> Vec<(u32, &'static str)> {
-    let mut out = match mode {
+pub fn canonical_mode_header_tokens_with_pieces(mode: Mode, family: Option<&portia_core::ModelFamily>) -> Vec<(u32, &'static str)> {
+    let mut out = if family.is_some_and(portia_core::ModelFamily::is_qwen3) {
+        match mode {
+            Mode::Probe => vec![(5308, " PRO"), (11594, "BE")],
+            Mode::Read => vec![(18666, " READ")],
+            Mode::Ask => vec![(5752, " AS"), (42, "K")],
+            Mode::Write => vec![(38552, " WRITE")],
+            Mode::Result => vec![(28536, " RESULT")],
+            Mode::Abstain => vec![(14137, " AB"), (784, "ST"), (6836, "AIN")],
+        }
+    } else { match mode {
         Mode::Probe => vec![(TOKEN_SPACE_PRO, " PRO"), (TOKEN_CONT_BE, "BE")],
         Mode::Read => vec![(TOKEN_SPACE_READ, " READ")],
         Mode::Ask => vec![(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K")],
@@ -248,7 +266,7 @@ pub fn canonical_mode_header_tokens_with_pieces(mode: Mode) -> Vec<(u32, &'stati
             (TOKEN_CONT_ST, "ST"),
             (TOKEN_CONT_AIN, "AIN"),
         ],
-    };
+    }};
     out.push((TOKEN_CLOSE_BRACKET, "]"));
     out
 }

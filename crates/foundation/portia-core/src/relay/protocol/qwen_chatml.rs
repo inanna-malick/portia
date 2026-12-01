@@ -176,18 +176,19 @@ pub struct QwenRelayState {
 impl QwenRelayState {
     #[must_use]
     pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy) -> Self {
-        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PreThinkWithPlan)
+        Self::with_wire_style(bank_resolution, QwenTurnWireStyle::PreThinkWithPlan, crate::bpe::QwenThinkingTokens::QWEN35)
     }
 
     #[must_use]
     pub fn with_wire_style(
         bank_resolution: BankResolutionPolicy,
         wire_style: QwenTurnWireStyle,
+        thinking_tokens: crate::bpe::QwenThinkingTokens,
     ) -> Self {
         Self {
             wire_style,
             phase: RelayPhase::TurnOpenPrefill,
-            thinking_tokens: crate::bpe::QwenThinkingTokens::for_family(None),
+            thinking_tokens,
             selected_mode: None,
             grammar_mounted_for_phase: None,
             mode_buf: String::new(),
@@ -310,10 +311,10 @@ impl WireProtocol for QwenChatMlProtocol {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
-        has_prior_tool_obs: bool,
+        family: Option<&crate::ModelFamily>,
     ) -> TurnCoalgebraStep<Self> {
         let mut relay = RelayMachine::for_qwen_turn(
-            bank_resolution, spec.wire_style, crate::bpe::QwenThinkingTokens::for_family(None), has_prior_tool_obs,
+            bank_resolution, spec.wire_style, crate::bpe::QwenThinkingTokens::for_family(family),
         );
         relay.state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
         build_harness_prefill_step(relay, spec.clone())
@@ -405,7 +406,9 @@ impl WireProtocol for QwenChatMlProtocol {
         }
         match last.phase {
             RelayPhase::ThinkingBody => Some(CartridgeBank::Base),
-            RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
+            RelayPhase::ModeLabel => Some(state.selected_mode.map_or(CartridgeBank::OrientTrunk, |mode| {
+                state.wire_style.mode_label_consumer(mode, &last.text)
+            })),
             RelayPhase::PlanBody => state.selected_mode.map(CartridgeBank::ModePlan),
             RelayPhase::PayloadBody => state.selected_mode.map(CartridgeBank::ModePayload),
             RelayPhase::TurnOpenPrefill

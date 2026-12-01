@@ -57,6 +57,13 @@ pub struct QwenThinkingTokens {
 }
 
 impl QwenThinkingTokens {
+    pub const QWEN35: Self = Self {
+        think_close: TOKEN_THINK_CLOSE,
+        im_end: TOKEN_IM_END,
+        endoftext: QWEN35_EOS_ENDOFTEXT,
+        im_start: TOKEN_IM_START,
+    };
+
     pub fn for_family(family: Option<&crate::ModelFamily>) -> Self {
         if family.is_some_and(crate::ModelFamily::is_qwen3) {
             Self {
@@ -66,12 +73,7 @@ impl QwenThinkingTokens {
                 im_start: QWEN3_IM_START,
             }
         } else {
-            Self {
-                think_close: TOKEN_THINK_CLOSE,
-                im_end: TOKEN_IM_END,
-                endoftext: QWEN35_EOS_ENDOFTEXT,
-                im_start: TOKEN_IM_START,
-            }
+            Self::QWEN35
         }
     }
 

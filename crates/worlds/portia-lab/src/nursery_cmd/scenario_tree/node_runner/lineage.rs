@@ -316,15 +316,8 @@ pub(in crate::nursery_cmd) fn synthesize_checkpoint_lineage_with_style(
             &frontier.inherited_history, Default::default(),
         )?;
         if wire_style.is_post_think() {
-            let mut has_obs = frontier
-                .wire_history
-                .iter()
-                .any(|s| matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. }));
             for ev in &mut anc_events {
-                ev.plan = wire_style.synthetic_plan(&ev.plan, has_obs).into_owned();
-                if ev.continues_with_tool_observation() {
-                    has_obs = true;
-                }
+                ev.plan = wire_style.synthetic_plan(&ev.plan).into_owned();
             }
         }
         for ev in &anc_events {

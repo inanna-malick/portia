@@ -191,7 +191,7 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
             raw_block.strip_prefix("<|im_start|>assistant\n<think>\n")
         {
             let (mode_str, plan, after_think) = if let Some((thinking, mode_and_payload)) =
-                think_and_rest.split_once("</think>\n[MODE: ")
+                think_and_rest.split_once("</think>\n\n[MODE: ")
             {
                 let (mode_str, after_mode) = mode_and_payload.split_once("]\n").ok_or_else(|| {
                     anyhow::anyhow!("malformed PostThinkDirect mode header in calibration history")
@@ -448,23 +448,12 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             None => vec![self.target_layer],
         };
         let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
-        let has_prior_tool_obs = history
-            .iter()
-            .any(|e| matches!(e, CalibrationHistoryEntry::ToolObs(_)));
-        let classic_cold = !has_prior_tool_obs && !source.is_some_and(|source| source.trajectory.operational);
-        let plan_mode = if self.wire_style.is_post_think() && classic_cold {
-            CalibrationPlanMode::TeacherForced {
-                plan_line: "\n".to_string(),
-                plan_tokens: Vec::new(),
-            }
-        } else {
-            CalibrationPlanMode::OnPolicy {
-                max_plan_tokens: if self.wire_style.is_post_think() {
-                    self.max_plan_tokens.max(512)
-                } else {
-                    self.max_plan_tokens
-                },
-            }
+        let plan_mode = CalibrationPlanMode::OnPolicy {
+            max_plan_tokens: if self.wire_style.is_post_think() {
+                self.max_plan_tokens.max(512)
+            } else {
+                self.max_plan_tokens
+            },
         };
         let worker_ref = self
             .worker

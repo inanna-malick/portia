@@ -166,9 +166,8 @@ fn synthetic_turn(
 ) -> Result<CalibrationHistoryEntry> {
     validate_calibration_history(history)?;
     validate_calibration_payload(mode, payload)?;
-    let has_obs = history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::ToolObs(_)));
     Ok(CalibrationHistoryEntry::AssistantTurn {
-        mode, plan: wire_style.synthetic_plan(plan_line, has_obs).into_owned(), payload: payload.to_owned(),
+        mode, plan: wire_style.synthetic_plan(plan_line).into_owned(), payload: payload.to_owned(),
     })
 }
 

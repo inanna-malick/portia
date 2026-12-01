@@ -37,8 +37,9 @@ fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
     assert_eq!(post_mode.consumer_bank, CartridgeBank::Base);
     assert_eq!(post_mode.text, "\nPlan:");
 
+    relay.step_trunk_token(100, " Read the candidate rows.").unwrap();
     relay
-        .step_trunk_token(TOKEN_DOUBLE_NEWLINE, " Read the candidate rows.\n\n")
+        .step_trunk_token(TOKEN_DOUBLE_NEWLINE, "\n\n")
         .unwrap();
     assert_eq!(relay.phase(), RelayPhase::PostPlanPrefill);
 
