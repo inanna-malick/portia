@@ -249,7 +249,7 @@ pub fn realize_fitted_coefficients(
     super::operations::phase::install(prepared,installed,&mut manifest)?;
     let Some((request_file,response_file))=files else {
         ensure!(request.stages.is_empty() && (native.is_some() || !prepared.phase_carriers.is_empty()),"missing numerical fit artifacts");
-        let interference = headwind::certify(prepared, native, installed, &mut manifest)?;
+        let interference = headwind::certify(prepared, native, installed, &mut manifest, &obligations, &mut BTreeMap::new())?;
         manifest.seal_physical_executable()?;
         return Ok(FittedCandidate{interference,verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None});
     };
@@ -424,13 +424,14 @@ pub fn realize_fitted_coefficients(
             measurements.insert(op.key.clone(), audit);
         }
     }
+    let interference = headwind::certify(prepared, native, installed, &mut manifest, &obligations, &mut measurements)?;
     for stage in &request.stages {
+        if measurements.contains_key(&stage.key) { continue; }
         if let Some(ob)=obligations.get(&stage.key) {
             let results=super::operations::guard::fisher(prepared,stage,ob,&manifest)?;
             if !results.is_empty(){measurements.insert(stage.key.clone(),results);}
         }
     }
-    let interference = headwind::certify(prepared, native, installed, &mut manifest)?;
     if !obligations.is_empty() {
         let obligations = obligations.into_values().collect::<Vec<_>>();
         let fitted = crate::lowering::bisimulation::verify_with_companions(
