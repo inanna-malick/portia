@@ -421,3 +421,72 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     cart.bank_release.as_mut().unwrap().recurrent_shutters = None;
     assert!(cart.verify_dynamic_bank_release().is_err());
 }
+
+#[test]
+fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
+    use crate::wire::fitting::FitOmission;
+    use crate::wire::stage_replay::{StageInterferenceReceipt, StageInterferenceReport};
+
+    let tmp = tempdir().unwrap();
+    native_checkpoint(tmp.path());
+    let mut cart = candidate(tmp.path(), true);
+    let original = cart.bank_release.take().unwrap();
+    let missing = CartridgeBank::ModePayload(Mode::Ask);
+    let mut declared = original.routing.clone();
+    assert!(declared.declared_base_passthrough_banks.remove(&missing));
+    declared.steered_banks.insert(missing);
+
+    let receipt = cart.compilation.as_mut().unwrap();
+    let stage = "sql.ask".to_owned();
+    let reason = FitOmission::NoFitNegative;
+    receipt.stages.insert(stage.clone(), FitDisposition::Omitted { reason });
+    let allocation = "3".repeat(64);
+    let history = "4".repeat(64);
+    receipt.interference = Some(StageInterferenceReport {
+        allocated_groups: 2, omitted_groups: BTreeSet::from([1]), executable_sha256: receipt.executable_sha256.clone(),
+        allocation_sha256: allocation.clone(), stages: vec![StageInterferenceReceipt {
+            stage_index: 0, receiver_groups: BTreeSet::from([0]), predecessor_groups: BTreeSet::new(),
+            deployed_groups: BTreeSet::from([0]), allocation_sha256: allocation.clone(),
+            predecessor_executable_sha256: None, deployed_executable_sha256: Some(receipt.executable_sha256.clone()),
+            predecessor_history_sha256: history.clone(), deployed_history_sha256: history.clone(),
+            predecessor_inputs_sha256: history.clone(), deployed_inputs_sha256: history,
+            min_signed_bf16_input_delta: 0., max_signed_bf16_input_delta: 0., max_bf16_input_delta: 0., receiver_bound: 0.,
+        }],
+    });
+    let projection = RapidBankProjection {
+        plan_sha256: receipt.plan_sha256.clone(), allocation_sha256: allocation, declared: declared.clone(),
+        omitted_banks: BTreeMap::from([(missing, BTreeMap::from([(1, BTreeMap::from([(stage.clone(), reason)]))]))]),
+    };
+    let effective = projection.effective_routing().unwrap();
+    assert_eq!(effective, original.routing);
+    assert!(cart.bind_dynamic_bank_release(&declared, original.installed_substrate.clone()).is_err());
+    assert!(cart.bind_dynamic_bank_release(&effective, original.installed_substrate.clone()).is_err());
+    for change in ["retained", "reason", "allocation", "plan", "sealed", "effective"] {
+        let mut bad = cart.clone();
+        let mut claimed = projection.clone();
+        let mut routed = effective.clone();
+        match change {
+            "retained" => {
+                let stages = claimed.omitted_banks.get_mut(&missing).unwrap().remove(&1).unwrap();
+                claimed.omitted_banks.get_mut(&missing).unwrap().insert(0, stages);
+            }
+            "reason" => {
+                claimed.omitted_banks.get_mut(&missing).unwrap().get_mut(&1).unwrap()
+                    .insert(stage.clone(), FitOmission::MissingMeasurements);
+            }
+            "allocation" => claimed.allocation_sha256 = "8".repeat(64),
+            "plan" => claimed.plan_sha256 = "9".repeat(64),
+            "sealed" => bad.compilation.as_mut().unwrap().mode = CompilationMode::ReleaseSealed,
+            "effective" => routed = declared.clone(),
+            _ => unreachable!(),
+        }
+        assert!(bad.bind_projected_bank_release(&routed, original.installed_substrate.clone(), None, Some(claimed)).is_err(), "{change}");
+        assert!(bad.bank_release.is_none());
+    }
+    cart.bind_projected_bank_release(&effective, original.installed_substrate, None, Some(projection.clone())).unwrap();
+    let release = cart.bank_release.as_ref().unwrap();
+    assert_ne!(release.replay_sha256, original.replay_sha256);
+    assert_eq!(release.resolve(missing).unwrap(), CartridgeBank::Base);
+    let decoded = WireCartridgeManifestJson::from_json_str(&cart.to_json_compact().unwrap()).unwrap();
+    assert_eq!(decoded.bank_release.unwrap().rapid_projection, Some(projection));
+}

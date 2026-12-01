@@ -276,6 +276,10 @@ impl DynamicBankRelease {
             .compilation
             .as_ref()
             .ok_or_else(|| invalid("a dynamic bank release requires its compilation receipt"))?;
+        let sparse = receipt.interference.as_ref().is_some_and(|proof| !proof.omitted_groups.is_empty());
+        if sparse != self.rapid_projection.is_some() {
+            return Err(invalid("sparse bank replay must retain its declared source policy"));
+        }
         if let Some(projection) = &self.rapid_projection {
             projection.verify_compilation(receipt)?;
         }

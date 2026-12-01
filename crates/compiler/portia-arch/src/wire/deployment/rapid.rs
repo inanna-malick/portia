@@ -21,9 +21,7 @@ pub struct RapidBankProjection {
 impl RapidBankProjection {
     pub fn effective_routing(&self) -> Result<BankRoutingPlan, V2CompilerError> {
         self.declared.validate()?;
-        if self.omitted_banks.is_empty()
-            || !is_valid_sha256_hex(&self.plan_sha256)
-            || !is_valid_sha256_hex(&self.allocation_sha256)
+        if !is_valid_sha256_hex(&self.plan_sha256) || !is_valid_sha256_hex(&self.allocation_sha256)
         {
             return Err(invalid("invalid Rapid bank projection source"));
         }
@@ -32,10 +30,13 @@ impl RapidBankProjection {
         let mut stages = BTreeSet::new();
         for (&bank, census) in &self.omitted_banks {
             if !routing.steered_banks.remove(&bank) || census.is_empty() {
-                return Err(invalid("Rapid bank projection requires authored steered groups"));
+                return Err(invalid(
+                    "Rapid bank projection requires authored steered groups",
+                ));
             }
             for (&group, keys) in census {
-                if !groups.insert(group) || keys.is_empty()
+                if !groups.insert(group)
+                    || keys.is_empty()
                     || keys.keys().any(|key| key.is_empty() || !stages.insert(key))
                 {
                     return Err(invalid("ambiguous or empty Rapid group omission"));
@@ -47,17 +48,32 @@ impl RapidBankProjection {
         Ok(routing)
     }
 
-    pub(super) fn verify_compilation(&self, receipt: &CompilationReceipt) -> Result<(), V2CompilerError> {
-        let physical = receipt.interference.as_ref().ok_or_else(|| invalid("Rapid bank projection needs physical stage replay"))?;
-        if receipt.mode != CompilationMode::WindTunnelRapid || self.plan_sha256 != receipt.plan_sha256 ||
-            self.allocation_sha256 != physical.allocation_sha256 {
-            return Err(invalid("Rapid bank projection differs from the authored plan or replay allocation"));
+    pub(super) fn verify_compilation(
+        &self,
+        receipt: &CompilationReceipt,
+    ) -> Result<(), V2CompilerError> {
+        let physical = receipt
+            .interference
+            .as_ref()
+            .ok_or_else(|| invalid("Rapid bank projection needs physical stage replay"))?;
+        if receipt.mode != CompilationMode::WindTunnelRapid
+            || self.plan_sha256 != receipt.plan_sha256
+            || self.allocation_sha256 != physical.allocation_sha256
+        {
+            return Err(invalid(
+                "Rapid bank projection differs from the authored plan or replay allocation",
+            ));
         }
-        physical.verify(&receipt.executable_sha256, &self.allocation_sha256).map_err(invalid)?;
+        physical
+            .verify(&receipt.executable_sha256, &self.allocation_sha256)
+            .map_err(invalid)?;
         for groups in self.omitted_banks.values() {
             for (group, keys) in groups {
-                if !physical.omitted_groups.contains(group) || keys.iter().any(|(key, &reason)|
-                    receipt.stages.get(key) != Some(&FitDisposition::Omitted { reason })) {
+                if !physical.omitted_groups.contains(group)
+                    || keys.iter().any(|(key, &reason)| {
+                        receipt.stages.get(key) != Some(&FitDisposition::Omitted { reason })
+                    })
+                {
                     return Err(invalid("Rapid bank projection contains a retained group or a different stage disposition"));
                 }
             }

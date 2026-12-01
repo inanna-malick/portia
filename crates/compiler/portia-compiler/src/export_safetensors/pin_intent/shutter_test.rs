@@ -30,15 +30,6 @@ pub(in crate::export_safetensors) fn physical(
         wires: vec![],
     };
     let driver = phase_carrier_entry(&source, 96..160, &phase, 32, 1e-5).unwrap();
-    let mut manifest = WireCartridgeManifestJson {
-        model_id: Some("custom/qwen3.5".into()),
-        base_intermediate_size: 96,
-        widened_slots: 64,
-        ..Default::default()
-    };
-    manifest
-        .permanent_static
-        .insert(layer, vec![driver.clone()]);
     let manifest_file = dir.join("shutter-cart.json");
     let install = |m: &WireCartridgeManifestJson, name: &str| {
         std::fs::write(&manifest_file, serde_json::to_vec(m).unwrap()).unwrap();
@@ -52,7 +43,12 @@ pub(in crate::export_safetensors) fn physical(
         )
         .unwrap()
     };
-    install(&manifest, "active");
+    let preview = dir.join("active");
+    let materialize =
+        || materialize_phase_carrier_preview(&source, &preview, 96..160, &phase, 32, 1e-5, 64);
+    let expected = materialize().unwrap();
+    assert!(materialize().is_err());
+    assert_eq!(InstalledSubstrate::read(&preview).unwrap(), expected);
     let req = prepare_rail_capture(
         &RailCapturePlan {
             baseline_checkpoint: "producer".into(),
@@ -158,7 +154,12 @@ pub(in crate::export_safetensors) fn physical(
         fitted.physical_executable_sha256().unwrap();
     install(&fitted, "shutter-host");
     let actual = dir.join("shutter-host");
-    manifest.permanent_static.clear();
+    let mut manifest = WireCartridgeManifestJson {
+        model_id: Some("custom/qwen3.5".into()),
+        base_intermediate_size: 96,
+        widened_slots: 64,
+        ..Default::default()
+    };
     manifest.banks.insert(
         WireBankKey(active),
         BTreeMap::from([(layer, vec![driver.clone()])]),
