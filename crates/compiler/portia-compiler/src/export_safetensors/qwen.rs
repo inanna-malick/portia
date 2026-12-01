@@ -34,7 +34,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         }
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            (!is_unpatched_base_cartridge_sentinel(cartridge_json)).then_some(cartridge_json),
+            Some(cartridge_json),
             &options.launch_options,
         )
         .context(
@@ -42,7 +42,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         )?;
         let (prov, site_cart) = match inspected {
             InspectedCartridge::UnpatchedBase { .. } => {
-                bail!("cannot export unpatched base sentinel `none` to safetensors")
+                bail!("export requires a cartridge manifest")
             }
             InspectedCartridge::Site {
                 provenance,
@@ -70,7 +70,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     } else {
         let inspected = inspect_cartridge(
             &checkpoint_dir.to_string_lossy(),
-            (!is_unpatched_base_cartridge_sentinel(cartridge_json)).then_some(cartridge_json),
+            Some(cartridge_json),
             &options.launch_options,
         )
         .context(
@@ -78,7 +78,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         )?;
         match inspected {
             InspectedCartridge::UnpatchedBase { .. } => {
-                bail!("cannot export unpatched base sentinel `none` to safetensors")
+                bail!("export requires a cartridge manifest")
             }
             InspectedCartridge::Site { .. } => {
                 bail!(

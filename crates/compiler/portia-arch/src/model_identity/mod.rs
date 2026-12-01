@@ -23,14 +23,6 @@ pub use provenance::{
 /// Canonical HuggingFace model family identifier for `Inkling-2-Mini` (`Inkling2Loop`).
 pub const INKLING_2_MINI_MODEL_ID: &str = "thinkingmachines/Inkling-2-Mini";
 
-/// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"` or `"stock"`).
-#[must_use]
-pub fn is_unpatched_base_cartridge_sentinel(cartridge: &Path) -> bool {
-    cartridge
-        .to_str()
-        .is_some_and(portia_core::CartridgeRequestSpec::is_unpatched_sentinel)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelIdentityError {
     #[error("MissingCartridge: {detail}")]

@@ -203,7 +203,7 @@ pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: &Cartri
     if let Ok(env_cart) = std::env::var("PORTIA_CARTRIDGE_JSON") {
         let trimmed = env_cart.trim();
         if !trimmed.is_empty() {
-            if is_unpatched_base_cartridge_sentinel(Path::new(trimmed)) {
+            if CartridgeRequestSpec::is_unpatched_sentinel(trimmed) {
                 return "none (Base W_0, env)".to_string();
             }
             return format!("{trimmed} (env)");

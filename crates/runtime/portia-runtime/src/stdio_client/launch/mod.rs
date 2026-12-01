@@ -3,7 +3,7 @@
 
 use super::http_client::{ConfiguredWorkerClient, HttpInklingWorkerClient};
 use super::mount_state::{
-    is_unpatched_base_cartridge_sentinel, resolve_effective_cartridge_request_spec,
+    resolve_effective_cartridge_request_spec,
     MountedCartridgeState,
 };
 use super::pipes::apply_runtime_ld_library_path;

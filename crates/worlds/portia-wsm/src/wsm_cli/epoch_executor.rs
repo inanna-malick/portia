@@ -15,7 +15,7 @@ use portia_core::relay::protocol::sibling_deflation::{
 use portia_core::relay::GenerationStopReason;
 use portia_core::{CartridgeBank, CartridgeRequestSpec, NormalizedWireChunk, PenOwner};
 use portia_runtime::{
-    is_unpatched_base_cartridge_sentinel, StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
+    StdioQwenWorkerClient, WorkerRequest, WorkerResponse,
 };
 use portia_worlds_extra::category::{
     CategoryGrader, CategoryPartition, GenerationTokenBudget, ModelObservation,
@@ -178,19 +178,19 @@ impl LiveQwenEpochExecutor {
             .unwrap_or_else(|| model.trim().to_string());
         let has_mux = register_mux.is_some();
 
-        let (cartridge, mounted_sha, active_bank) = match initial_cartridge {
-            Some(p) if !is_unpatched_base_cartridge_sentinel(p) => {
+        let (cartridge, mounted_sha, active_bank) = match CartridgeRequestSpec::from_optional_cli_path(initial_cartridge) {
+            CartridgeRequestSpec::ExplicitFile(p) => {
                 ensure!(
                     p.is_file(),
                     "initial cartridge path does not exist or is not a regular file: {}",
                     p.display()
                 );
-                let (sha256, manifest) = read_and_parse_manifest(p)?;
+                let (sha256, manifest) = read_and_parse_manifest(&p)?;
                 let bank =
                     select_active_bank_from_manifest(Some(&manifest), explicit_bank, has_mux)?;
-                (CartridgeRequestSpec::ExplicitFile(p.to_owned()), Some(sha256), bank)
+                (CartridgeRequestSpec::ExplicitFile(p), Some(sha256), bank)
             }
-            Some(_) | None => {
+            CartridgeRequestSpec::AutoDefaultForModel | CartridgeRequestSpec::UnpatchedBase => {
                 let bank = select_active_bank_from_manifest(None, explicit_bank, has_mux)?;
                 (CartridgeRequestSpec::UnpatchedBase, None, bank)
             }
