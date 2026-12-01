@@ -70,19 +70,10 @@ fn build_sql_spec_fixture() -> CompileCartridgeInputSpec {
             ..QkLayerVectorsSpec::default()
         },
     )]);
-    let mut named_token_unembeddings = BTreeMap::new();
-    for (idx, tid_key) in [
-        "5140", "18104", "5574", "37272", "27604", "13732", "29211", "3563", "2152", "58498",
-        "44807", "31942", "4913",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut v = vec![0.0; d];
-        v[10 + idx] = 1.0;
-        v[11 + idx] = -0.35;
-        named_token_unembeddings.insert(tid_key.to_string(), v);
-    }
+    let named_token_unembeddings = BTreeMap::from([
+        (Mode::Read.as_str().to_owned(), unit_vec(d, 10)),
+        (Mode::Ask.as_str().to_owned(), unit_vec(d, 11)),
+    ]);
 
     let mk_ob = |id: &str, bank: &str, mode: Option<Mode>, layer: usize, pos: Vec<usize>, neg: Vec<usize>, organ: Option<ExplicitObligationOrgan>| {
         PipeSlotObligationSpec {
