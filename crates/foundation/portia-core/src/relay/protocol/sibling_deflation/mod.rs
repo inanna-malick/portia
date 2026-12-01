@@ -544,16 +544,96 @@ impl QwenDeflatedSiblingsReply {
                 }
             }
         }
-        for rec in &self.pairwise_cursors {
-            for span in [&rec.post_divergence_span, &rec.post_divergence_span_b]
-                .into_iter()
-                .flatten()
-            {
-                if span.token_ids.is_empty() && !span.mean_feature_by_layer.is_empty() {
-                    return Err(CoreProtocolError::BoundaryViolation(
-                        "empty post_divergence_span cannot supply mean_feature_by_layer".to_string(),
-                    ));
+        if self.qwen_siblings.iter().enumerate().any(|(i, lane)| lane.lane_index != i) {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "sibling lane_index must identify its physical output lane".into(),
+            ));
+        }
+        if self.pairwise_cursors.is_empty() {
+            return Ok(());
+        }
+        // The sidecar packs pre-decision rows in this order, skipping identical
+        // lanes. Dropping or swapping a pair would donate another pair's states.
+        let mut records = self.pairwise_cursors.iter();
+        let mut next_mean_row = 0;
+        for (i, lane_a) in self.qwen_siblings.iter().enumerate() {
+            for lane_b in &self.qwen_siblings[i + 1..] {
+                let record = records.next().ok_or_else(|| CoreProtocolError::BoundaryViolation(
+                    "incomplete pairwise cursor inventory".into(),
+                ))?;
+                if (record.lane_a, record.lane_b) != (i, lane_b.lane_index) {
+                    return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "expected pairwise cursor for lanes ({i}, {}), found ({}, {})",
+                        lane_b.lane_index, record.lane_a, record.lane_b
+                    )));
                 }
+                record.validate_partition(
+                    partition_qwen_sibling_tokens(req.qwen_turn.prompt_token_ids.len(), lane_a, lane_b),
+                    &mut next_mean_row,
+                )?;
+            }
+        }
+        if records.next().is_some() {
+            return Err(CoreProtocolError::BoundaryViolation("extra pairwise cursor records".into()));
+        }
+        Ok(())
+    }
+}
+
+impl QwenPairwiseCursorRecord {
+    fn validate_partition(
+        &self,
+        partition: SiblingDivergenceVerdict,
+        next_mean_row: &mut usize,
+    ) -> Result<(), CoreProtocolError> {
+        let invalid = |detail| CoreProtocolError::BoundaryViolation(format!(
+            "pairwise cursor ({}, {}): {detail}", self.lane_a, self.lane_b
+        ));
+        let (verdict, cursor, branch_a, branch_b) = match partition {
+            SiblingDivergenceVerdict::Diverged { cursor, branch_a, branch_b } =>
+                (SiblingPairVerdictKind::Diverged, cursor, branch_a, branch_b),
+            SiblingDivergenceVerdict::StrictPrefix { cursor, branch_a, branch_b, .. } =>
+                (SiblingPairVerdictKind::StrictPrefix, cursor, branch_a, branch_b),
+            SiblingDivergenceVerdict::IdenticalNoDivergence { .. } => {
+                if self.verdict != SiblingPairVerdictKind::IdenticalNoDivergence
+                    || self.k_div.is_some() || self.pre_divergence_cursor.is_some()
+                    || self.post_divergence_span.is_some() || self.post_divergence_span_b.is_some()
+                {
+                    return Err(invalid("identical emitted lanes cannot carry divergence evidence"));
+                }
+                return Ok(());
+            }
+        };
+        if self.verdict != verdict || self.k_div != Some(cursor.k_div) {
+            return Err(invalid("verdict or divergence offset contradicts emitted tokens"));
+        }
+        if let Some(pre) = &self.pre_divergence_cursor {
+            if pre.k_div != cursor.k_div || pre.cursor_source != cursor.cursor_source
+                || (!pre.shared_emitted_prefix_tokens.is_empty()
+                    && pre.shared_emitted_prefix_tokens != cursor.shared_emitted_prefix_tokens)
+            {
+                return Err(invalid("pre-decision cursor contradicts emitted prefix"));
+            }
+        }
+        for (span, expected) in [
+            (self.post_divergence_span.as_ref(), branch_a),
+            (self.post_divergence_span_b.as_ref(), branch_b),
+        ] {
+            let Some(span) = span else { continue };
+            if span.lane_index != expected.lane_index || span.start_emitted_offset != cursor.k_div
+                || span.token_ids != expected.token_ids || span.stop_reason != expected.stop_reason
+                || (!span.absolute_positions.is_empty() && span.absolute_positions != expected.absolute_positions)
+            {
+                return Err(invalid("post-divergence span contradicts emitted lane or positions"));
+            }
+            if span.token_ids.is_empty() && (!span.mean_feature_by_layer.is_empty() || span.sidecar_row_range.is_some()) {
+                return Err(invalid("empty suffix cannot donate a post-divergence mean"));
+            }
+            if let Some(range) = span.sidecar_row_range {
+                if range != (*next_mean_row, *next_mean_row + 1) {
+                    return Err(invalid("post-divergence sidecar row is outside native pair/lane order"));
+                }
+                *next_mean_row += 1;
             }
         }
         Ok(())
