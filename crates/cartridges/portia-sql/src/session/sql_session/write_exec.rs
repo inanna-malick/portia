@@ -273,11 +273,8 @@ impl LiveSqlSessionDriver {
                     GuardedWriteError::QueryCancelled => {
                         format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
                     }
-                    GuardedWriteError::Database(db_err)
-                        if matches!(
-                            db_err,
-                            sqlx::Error::Database(d) if d.code().as_deref() == Some("9")
-                        ) =>
+                    GuardedWriteError::Database(sqlx::Error::Database(error))
+                        if error.code().as_deref() == Some("9") =>
                     {
                         format!("SQL write interrupted ({interrupt_code}, rolled back): {e}")
                     }
