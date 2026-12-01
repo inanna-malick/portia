@@ -37,8 +37,8 @@ impl BoundaryRows {
         if distinct {
             let Some(mode) = HarvestSupervisionMode::from_boundary(edge) else { continue };
             groups.entry(mode).or_default().push(
-                GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone() },
-                GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone() },
+                GateActivation { pre_mlp:on.clone(), residual: self.fail_residuals[i].clone(), stock_prefix:Some(edge.fail.evidence.prompt_token_ids.clone()) },
+                GateActivation { pre_mlp:off.clone(), residual: self.pass_residuals[i].clone(), stock_prefix:Some(edge.pass.evidence.prompt_token_ids.clone()) },
                 &edge.fail.seed.root, HarvestPack::Quantitative(edge.flipped_axis), HarvestFitWitness::Quantitative { boundary_row: i });
         }
     }
@@ -459,13 +459,13 @@ for line in sys.stdin:
         // One stochastic split must not consume the independent greedy label.
         let stochastic = HarvestSupervisionMode::StochasticRescue;
         let mut groups = BTreeMap::<_, GateRows>::new();
-        groups.entry(stochastic).or_default().push(GateActivation {pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
+        groups.entry(stochastic).or_default().push(GateActivation {stock_prefix:None, pre_mlp:vec![-4.0], residual:vec![-5.0]}, GateActivation {stock_prefix:None, pre_mlp:vec![2.0], residual:vec![3.0]}, &pair.root_id, HarvestPack::of(&pair),
             HarvestFitWitness::Sibling { pair_id: "stochastic".into() });
         let mut held_out = pair.root_id.clone();
         held_out.partition = CategoryPartition::InternalDev;
         groups.get_mut(&stochastic).unwrap().push(
-            GateActivation { pre_mlp: vec![100.0], residual: vec![100.0] },
-            GateActivation { pre_mlp: vec![-100.0], residual: vec![-100.0] },
+            GateActivation { stock_prefix: None, pre_mlp: vec![100.0], residual: vec![100.0] },
+            GateActivation { stock_prefix: None, pre_mlp: vec![-100.0], residual: vec![-100.0] },
             &held_out, HarvestPack::of(&pair), HarvestFitWitness::Sibling { pair_id: "guard".into() },
         );
         measurements.add_gate_rows(&mut groups, false);
@@ -492,7 +492,7 @@ for line in sys.stdin:
         let plan = LoweredCircuitPlan {
             schema_version: CIRCUIT_PLAN_V2_SCHEMA_VERSION.into(),
             topology: Some(portia_compiler::ir::PlanTopologyWitness {
-                compatibility: portia_core::CheckpointCompatibilityKey::new("fixture", &"a".repeat(64), &"b".repeat(64), ComputeDtype::Bfloat16, None).unwrap(),
+                compatibility: portia_core::CheckpointCompatibilityKey::new("fixture", &"a".repeat(64), &"b".repeat(64), portia_core::ComputeDtype::Bfloat16, None).unwrap(),
                 rmsnorm_convention: portia_core::RmsNormWeightConvention::DirectWeight,
                 query_layout: portia_core::QueryLayout::Plain,
                 layer_attention_kinds: vec![portia_core::LayerAttentionKind::FullGqa; 2],
@@ -504,7 +504,13 @@ for line in sys.stdin:
             bank_routing: None, sidecar_bindings: vec![binding], capture_stages: stages,
             circuit: Some(circuit), domain_spec: CircuitDomainSpec::CategoryReduction { stratum_filter: None, require_exact_bf16_zero: false },
         };
-        let evidence = supervision::fit_evidence(&groups);
+        let mut evidence = supervision::fit_evidence(&groups);
+        supervision::attach_histories(&mut evidence, &groups, &Default::default(), supervision::HarvestHosts {inspect:1,sequence:None}).unwrap();
+        let replay = &evidence.physical_histories;
+        let seen: Vec<_> = replay.rows["isolate_distractors"].iter().map(|r| &replay.tapes[r.unwrap()]).collect();
+        assert_eq!(seen[0].spans[0].token_ids, [202]);
+        assert_eq!(seen[1].spans[0].token_ids, [101]);
+        assert!(replay.rows["stochastic_rescue"].iter().all(Option::is_none));
         let capture_path = dir.path().join("harvest.json");
         fs::write(&capture_path, serde_json::to_vec(&plan).unwrap()).unwrap();
         let source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
@@ -526,6 +532,14 @@ for line in sys.stdin:
             let (declared, observed) = supervision::declare_subcones(&groups, hosts, 1, false, false).unwrap();
             let topo = hosts.sequence.unwrap().0.topology;
             let req = declared.placement_measurement_requests(topo, 2 * groups.len(), None).unwrap();
+            let mut logical = supervision::fit_evidence(&groups);
+            supervision::attach_histories(&mut logical, &groups, &Default::default(), hosts).unwrap();
+            for i in 2..=count {
+                let downstream = format!("isolate_distractors_turn_{i}");
+                assert_eq!(logical.physical_histories.rows[&downstream], logical.physical_histories.rows["isolate_distractors"]);
+                assert_eq!(logical.stages[&downstream], logical.stages["isolate_distractors"]);
+                assert!(!mats.contains_key(&format!("{downstream}.positive_activations")));
+            }
             assert_eq!(req.feasible.len(), 1);
             assert_eq!(req.probes.len(), usize::from(count) * groups.len());
             for p in req.probes {

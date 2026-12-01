@@ -141,6 +141,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|r| r.world_id.starts_with(slug)));
     }
+    assert!(parsed_spec.options.fit_evidence.physical_histories.rows["stochastic_rescue"].iter().all(Option::is_none));
     let pair_index = &parsed_spec.options.fit_evidence.paired_midpoints["stochastic_rescue"];
     let pos_means = &sc_mats["stochastic_rescue.post_positive_means"];
     let neg_means = &sc_mats["stochastic_rescue.post_negative_means"];
@@ -212,13 +213,8 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         "post_divergence_*_mean must remain preserved on SiblingPairObservation for covariance"
     );
 
-    // 4. Cross-subdirectory `compile_category_v2_bundle(&spec_path, false, ...)` from the parent
-    //    process CWD (`!= work_mixed`, and `sub_a != sub_b`) with `allow_synthetic_fixture_targets = false`
-    //    must resolve `activations_safetensors` cleanly without prepending `sub_a/` onto `sub_b/sc.safetensors`!
-    let compiled_mixed = work_mixed.join("sub_c/compiled_cartridge.json");
-    let bundle_mixed = compile_category_v2_bundle(&spec_path, false, &compiled_mixed)
-        .expect("compile_category_v2_bundle must resolve cross-subdir sidecar cleanly");
-    assert!(compiled_mixed.is_file());
+    // Reopen the cross-directory archive with the installed checkpoint and realize it in memory.
+    let bundle_mixed = realize_native_category(&spec_path, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap();
     assert_eq!(
         bundle_mixed.manifest.checkpoint_compatibility.as_ref(),
         Some(&expected_compat)
@@ -246,6 +242,13 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     let bg_rows = exact_input.options.fit_evidence.stages["stochastic_rescue"].iter()
         .filter(|r| r.role == portia_compiler::cartridge_compile::gpu_fit::EvidenceRole::Background).count();
     assert_eq!(bg_rows, gates.len());
+    let histories = &exact_input.options.fit_evidence.physical_histories;
+    let neutral: Vec<_> = histories.rows["stochastic_rescue"].iter().flatten().map(|i| &histories.tapes[*i]).collect();
+    assert_eq!(neutral.len(), gates.len());
+    assert!(neutral.iter().all(|t| t.spans.len() == 1 && t.spans[0].bank == portia_core::CartridgeBank::Base && !t.spans[0].token_ids.is_empty()));
+    for group in neutral.chunk_by(|a,b| a.world_id == b.world_id) {
+        assert!(group.windows(2).all(|w| w[1].spans[0].token_ids.starts_with(&w[0].spans[0].token_ids) && w[1].spans[0].token_ids.len()==w[0].spans[0].token_ids.len()+1));
+    }
 
     // A valid root-level matrix cannot authorize a missing leaf, nor can another
     // leaf's sibling samples be silently borrowed when its identity is wrong.
@@ -256,7 +259,7 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
     ids.insert("other-root/incorrect-cursor".into(), row);
     let bad_spec = spec_path.with_file_name("wrong_scoped_id.json");
     fs::write(&bad_spec, serde_json::to_vec(&tampered).unwrap()).unwrap();
-    let err = compile_category_v2_bundle(&bad_spec, false, &compiled_mixed).unwrap_err();
+    let err = realize_native_category(&bad_spec, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap_err();
     assert!(format!("{err:#}").contains("invalid scoped sibling IDs"));
     let mut switched = parsed_spec.clone();
     switched.options.sibling_pairs.iter_mut().find(|s| s.pair_id == pair_index[0].pair_id).unwrap()
@@ -329,9 +332,12 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         spec_k0.options.slot_obligations[0].target_readout_vector, fallback_e0,
         "k_div==0 harvest must derive readout from counterfactual twin prompt_end contrast, never e_0 fallback"
     );
-    let compiled_k0 = work_k0.join("sub_c/compiled_k0.json");
-    compile_category_v2_bundle(&spec_k0_path, false, &compiled_k0)
-        .expect("compile_category_v2_bundle must succeed on k_div==0 twin prompt_end harvest");
+    let histories = &spec_k0.options.fit_evidence.physical_histories;
+    let paired = &histories.rows["target_lookalike"];
+    assert!(paired.chunks_exact(2).all(|p| p[0].is_some() && p[1].is_some()
+        && histories.tapes[p[0].unwrap()].spans != histories.tapes[p[1].unwrap()].spans));
+    let realized = realize_native_category(&spec_k0_path, TargetReadoutPolicy::ProductionCheckpointOnly, Some(&ckpt_dir)).unwrap();
+    assert!(realized.widened_slots > 0);
 
     // `[witness 3]` Corrupt sidecar bytes and tampered `sidecar_sha256` MUST fail closed (never `.ok()`).
     for bad_mode in ["corrupt_sidecar_bytes", "tampered_sidecar_sha"] {

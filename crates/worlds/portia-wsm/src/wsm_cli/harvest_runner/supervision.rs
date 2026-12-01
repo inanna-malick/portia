@@ -134,12 +134,14 @@ pub struct HarvestSupervision {
 pub(super) struct GateActivation {
     pub pre_mlp: Vec<f64>,
     pub residual: Vec<f64>,
+    pub stock_prefix: Option<Vec<u32>>,
 }
 impl GateActivation {
     pub fn captured(state: &portia_core::CapturedLayerState) -> Option<Self> {
         Some(Self {
             pre_mlp: state.pre_mlp.clone(),
             residual: state.residual.clone()?,
+            stock_prefix: None,
         })
     }
     pub fn read(
@@ -154,9 +156,17 @@ impl GateActivation {
                 .get(&format!("{prefix}_residual.{layer}"))?
                 .get(row)?
                 .clone(),
+            stock_prefix: None,
         })
     }
 }
+
+#[derive(Default)]
+pub(super) struct GateHistoryPair {
+    pub on: Option<Vec<u32>>,
+    pub off: Option<Vec<u32>>,
+}
+
 #[derive(Default)]
 pub(super) struct GateRows {
     pub on: Vec<Vec<f64>>,
@@ -164,6 +174,7 @@ pub(super) struct GateRows {
     pub on_residuals: Vec<Vec<f64>>,
     pub off_residuals: Vec<Vec<f64>>,
     pub provenance: Vec<HarvestFitRow>,
+    pub histories: Vec<GateHistoryPair>,
 }
 
 impl GateRows {
@@ -173,6 +184,7 @@ impl GateRows {
         self.on_residuals.append(&mut other.on_residuals);
         self.off_residuals.append(&mut other.off_residuals);
         self.provenance.append(&mut other.provenance);
+        self.histories.append(&mut other.histories);
     }
 
     pub fn push(
@@ -183,6 +195,10 @@ impl GateRows {
         pack: HarvestPack,
         witness: HarvestFitWitness,
     ) {
+        self.histories.push(GateHistoryPair {
+            on: on.stock_prefix,
+            off: off.stock_prefix,
+        });
         self.on.push(on.pre_mlp);
         self.off.push(off.pre_mlp);
         self.on_residuals.push(on.residual);
@@ -328,6 +344,56 @@ pub(super) fn paired_post_means(
     Ok(output)
 }
 
+pub(super) fn attach_histories(
+    evidence: &mut portia_compiler::cartridge_compile::gpu_fit::FitEvidence,
+    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
+    background: &super::super::harvest_support::CapturedBf16Background,
+    hosts: HarvestHosts,
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceRole, PhysicalFitHistories};
+    use portia_compiler::lowering::{CaptureBankSpan, CaptureHistory};
+    let mut stages = BTreeMap::new();
+    for (mode, group) in groups {
+        let rows = evidence
+            .stages
+            .get(mode.obligation())
+            .context("missing root stage evidence")?;
+        let histories = rows
+            .iter()
+            .map(|r| {
+                let ids = match r.role {
+                    EvidenceRole::Positive => group.histories[r.row].on.as_ref(),
+                    EvidenceRole::Negative => group.histories[r.row].off.as_ref(),
+                    EvidenceRole::Background => background.cursor_tokens.get(r.row),
+                };
+                ids.map(|ids| CaptureHistory {
+                    world_id: r.world_id.clone(),
+                    pack: r.pack.clone(),
+                    fold: r.fold,
+                    role: r.role,
+                    spans: vec![CaptureBankSpan {
+                        bank: CartridgeBank::Base,
+                        token_ids: ids.clone(),
+                    }],
+                })
+            })
+            .collect::<Vec<_>>();
+        stages.insert(mode.stage_name(0), histories.clone());
+        if let Some((_, n)) = hosts.sequence {
+            let logical_rows = rows.clone();
+            for i in 1..n {
+                let name = mode.stage_name(i);
+                // Later entries describe *what to replay*. Their gate rows are measured
+                // only after mounting the specified predecessors at the selected site.
+                evidence.stages.insert(name.clone(), logical_rows.clone());
+                stages.insert(name, histories.clone());
+            }
+        }
+    }
+    evidence.physical_histories = PhysicalFitHistories::from_stages(stages);
+    Ok(())
+}
+
 pub(super) fn fit_evidence(
     groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
 ) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
@@ -468,8 +534,13 @@ pub(super) fn declare_subcones(
         let name = mode.obligation();
         let direction = group.readout(mode, d)?;
         let angle = ChordalAngleRad::try_new(MOTOR_ANGLE)?;
-        let group_id = portia_arch::ir_id::ConsecutiveGroupId::new_local();
-        let locus = Locus::new();
+        let scope = portia_arch::ir_id::IrScope::recipe(&format!(
+            "portia.wsm.harvest.{}",
+            mode.obligation()
+        ));
+        let symbol = std::num::NonZeroU64::MIN;
+        let group_id = portia_arch::ir_id::ConsecutiveGroupId::recipe(scope, symbol);
+        let locus = Locus::in_scope(scope, symbol);
         let count = hosts.sequence.map_or(1, |(_, n)| n);
         let mut turns = Vec::with_capacity(usize::from(count));
         for offset in 0..count {

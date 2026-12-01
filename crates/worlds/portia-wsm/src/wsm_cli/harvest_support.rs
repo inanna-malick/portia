@@ -84,6 +84,7 @@ pub struct WsmHarvestMetadata {
 pub(super) struct CapturedBf16Background {
     pub residuals: Vec<Vec<f64>>,
     pub prefix_ids: Vec<String>,
+    pub cursor_tokens: Vec<Vec<u32>>,
     pub prefixes_captured: usize,
     pub rows: Vec<Vec<f64>>,
 }
@@ -272,6 +273,7 @@ pub(super) fn capture_harvest_bf16_background_rows(
         for token in batch { hasher.update(token.to_le_bytes()); }
         let id = format!("neutral-bpe/{:x}", hasher.finalize());
         captured.prefix_ids.extend(std::iter::repeat_n(id, batch_rows.len()));
+        captured.cursor_tokens.extend((1..=batch.len()).map(|end| batch[..end].to_vec()));
         captured.rows.extend(batch_rows);
         captured.residuals.extend(residuals);
     }

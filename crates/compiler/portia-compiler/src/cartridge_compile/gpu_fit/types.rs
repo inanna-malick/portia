@@ -201,6 +201,8 @@ pub struct FitSiblingPair {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
+    pub physical_histories: PhysicalFitHistories,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,

@@ -21,11 +21,15 @@
 //!    empty `ActiveWiden { widened_slots: 0 }` rejection, and `"projected_dense_edits"` manifest
 //!    deserialization when `options.projected_dense_edits.is_empty()`.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+use native_fixture::{realize_fixture, realize_fixture_at};
+use portia_compiler::cartridge_compile as native_api;
 #[path = "checkpoint/qwen3_tokenizer.rs"]
 mod qwen3_tokenizer;
 
 use half::bf16;
-use portia_compiler::cartridge_compile::compile_category_v2_bundle;
+
 use portia_compiler::concolic::label_permuted::TwinFamilyFitGroup;
 use portia_compiler::discovery::sibling_cov::{SiblingObservationSplit, SiblingPairObservation};
 use portia_compiler::export_safetensors::{
@@ -181,9 +185,8 @@ fn build_base_fixture(d: usize) -> BaseFixture {
     }
 }
 
-fn v2_spec_json(
+fn fixture_header(
     plan: &LoweredCircuitPlan,
-    d: usize,
     base_inter: Option<usize>,
     widened_slots: Option<usize>,
     fx: &BaseFixture,
@@ -191,14 +194,8 @@ fn v2_spec_json(
     let mut obj = json!({
         "lowered_circuit_plan_v2": plan,
         "model_family": "Qwen/Qwen3-4B-Base",
-        "pos0_activations": fx.pos0,
         "pos0_is_off_state": true,
-        "positive_activations": fx.pos,
-        "negative_activations": fx.neg,
-        "background_activations": fx.bg,
-        "guard_activations": fx.guard,
         "protected_subspace_rows": fx.protected_rows,
-        "norm_weight": vec![1.0_f64; d],
         "rmsnorm_convention": RmsNormWeightConvention::DirectWeight,
         "write_scale": 0.25,
         "control_seed": 20261126_u64,
@@ -210,6 +207,63 @@ fn v2_spec_json(
         obj["widened_slots"] = json!(ws);
     }
     obj
+}
+
+fn v2_spec_json(
+    plan: &LoweredCircuitPlan,
+    d: usize,
+    base_inter: Option<usize>,
+    widened_slots: Option<usize>,
+    fx: &BaseFixture,
+) -> Value {
+    let mut spec = fixture_header(plan, base_inter, widened_slots, fx);
+    spec["pos0_activations"] = json!(fx.pos0);
+    spec["positive_activations"] = json!(fx.pos);
+    spec["negative_activations"] = json!(fx.neg);
+    spec["background_activations"] = json!(fx.bg);
+    spec["guard_activations"] = json!(fx.guard);
+    spec["norm_weight"] = json!(vec![1.0_f64; d]);
+    spec
+}
+
+// Both fixture hosts observe the same synthetic examples. Each positive holdout
+// is observed at the selected layer and remains outside the fitting population.
+fn two_layer_spec(
+    plan: &LoweredCircuitPlan,
+    d: usize,
+    base_inter: usize,
+    widened_slots: usize,
+    fx: &BaseFixture,
+    mut obligations: Value,
+) -> Value {
+    let mut spec = fixture_header(plan, Some(base_inter), Some(widened_slots), fx);
+    for obligation in obligations.as_array_mut().unwrap() {
+        obligation["positive_activations"] = json!(fx.pos);
+        obligation["negative_activations"] = json!(fx.neg);
+        obligation["pos0_activations"] = json!(fx.pos0);
+        obligation["background_activations"] = json!(fx.bg);
+    }
+    spec["slot_obligations"] = obligations;
+    if widened_slots > 0 {
+        spec["norm_weight_by_layer"] = json!({"0": vec![1.0_f64; d], "1": vec![1.0_f64; d]});
+    }
+    let mut guards = Vec::new();
+    for layer in [0, 1] {
+        for (index, row) in fx.guard.iter().enumerate() {
+            guards.push(json!({
+                "pair_id": format!("holdout_l{layer}_{index}"),
+                "layer_idx": layer,
+                "hook_point": LayerHookPoint::PreMlpNormalized,
+                "split": SiblingObservationSplit::DevGuard,
+                "world_weight": 1.0,
+                "pre_divergence_pos_row": row,
+            }));
+        }
+    }
+    spec["sibling_pairs"] = json!(guards);
+    // The control fixtures have no paired post-divergence covariance samples.
+    spec["sibling_cov_gamma"] = json!(0.0);
+    spec
 }
 
 fn eval_bf16_margins(
@@ -603,17 +657,7 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
         p
     };
 
-    let mut scoped_spec = v2_spec_json(&plan, d, Some(8), Some(1), &fx);
-    scoped_spec["sibling_cov_gamma"] = json!(16.0);
-    scoped_spec["sibling_max_nuisance_rank"] = json!(2);
-    scoped_spec["sibling_pairs"] = json!([
-        mk_pair("l0_a", Some(0), 5, 24.0),
-        mk_pair("l0_b", Some(0), 5, -24.0),
-        mk_pair("l0_c", Some(0), 5, 12.0),
-        mk_pair("l1_a", Some(1), 7, 6.0),
-        mk_pair("l1_b", Some(1), 7, -6.0),
-    ]);
-    scoped_spec["slot_obligations"] = json!([
+    let obligations = json!([
         {
             "obligation_id": "ob_l0",
             "layer_idx": 0,
@@ -631,13 +675,23 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
             "require_exact_bf16_zero": true,
         }
     ]);
+    let mut scoped_spec = two_layer_spec(&plan, d, 8, 1, &fx, obligations);
+    scoped_spec["sibling_cov_gamma"] = json!(16.0);
+    scoped_spec["sibling_max_nuisance_rank"] = json!(2);
+    scoped_spec["sibling_pairs"].as_array_mut().unwrap().extend([
+        mk_pair("l0_a", Some(0), 5, 24.0),
+        mk_pair("l0_b", Some(0), 5, -24.0),
+        mk_pair("l0_c", Some(0), 5, 12.0),
+        mk_pair("l1_a", Some(1), 7, 6.0),
+        mk_pair("l1_b", Some(1), 7, -6.0),
+    ]);
     let scoped_spec_path = tmp.path().join("scoped_sib_spec.json");
     std::fs::write(
         &scoped_spec_path,
         serde_json::to_vec_pretty(&scoped_spec).unwrap(),
     )
     .unwrap();
-    let scoped_out = compile_category_v2_bundle(
+    let scoped_out = realize_fixture(
         &scoped_spec_path,
         false,
         &tmp.path().join("scoped_sib_out.json"),
@@ -661,7 +715,7 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
         "Layer 1 obligation must NOT consume Layer 0 sibling_pairs (expected ~2.0, got {r_l1})"
     );
 
-    // Unscoped (`layer_idx == None`) pairs apply to all layers (`p.layer_idx.is_none_or(|l| l == ob.layer_idx)`).
+    // A multi-layer fit cannot assign untagged covariance rows to a measured host.
     let mut global_spec = scoped_spec.clone();
     global_spec["sibling_pairs"] = json!([
         mk_pair("glob_a", None, 5, 24.0),
@@ -673,17 +727,19 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
         serde_json::to_vec_pretty(&global_spec).unwrap(),
     )
     .unwrap();
-    let global_out = compile_category_v2_bundle(
+    let global_error = realize_fixture(
         &global_spec_path,
         false,
         &tmp.path().join("global_sib_out.json"),
     )
-    .expect("compile with unscoped sibling_pairs");
-    assert!(ratio_5_4(&global_out.manifest, 0) < 0.35);
-    assert!(ratio_5_4(&global_out.manifest, 1) < 0.35);
+    .unwrap_err();
+    assert!(
+        format!("{global_error:#}").contains("requires layer-tagged twin families and sibling captures"),
+        "unexpected error for unscoped sibling captures: {global_error:#}"
+    );
 
     // 3. [witness]: When `sibling_pairs` are supplied for Layer 0 ONLY and `0` match `ob_l1` (`layer_idx == 1`),
-    // `compile_category_v2_bundle` MUST fail closed.
+    // `realize_fixture` MUST fail closed.
     let mut mismatch_spec = scoped_spec;
     mismatch_spec["sibling_pairs"] = json!([
         mk_pair("only_l0_a", Some(0), 5, 24.0),
@@ -696,7 +752,7 @@ fn sibling_obs_serde_and_layer_filter_fails_closed() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &mismatch_path,
             false,
             &tmp.path().join("mismatch_sib_out.json")
@@ -762,14 +818,13 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     // 1. [control]: Feasible 2-obligation `label_permuted` permutes ALL obligations across BOTH layers.
     let feas_lp_out = tmp.path().join("feas_lp.json");
     let feas_act_out = tmp.path().join("feas_act.json");
-    let mut feas_spec = v2_spec_json(&widened_plan, d, Some(m), Some(1), &fx);
-    feas_spec["slot_obligations"] = two_obs.clone();
-    feas_spec["twin_family_groups"] = json!(fx.twin_groups);
+    let mut feas_spec = two_layer_spec(&widened_plan, d, m, 1, &fx, two_obs.clone());
+    feas_spec["twin_family_groups_by_layer"] = json!({"0": fx.twin_groups[..2], "1": fx.twin_groups[2..]});
     feas_spec["emit_label_permuted_out"] = json!(feas_lp_out);
     let feas_spec_path = tmp.path().join("feas_lp_spec.json");
     std::fs::write(&feas_spec_path, serde_json::to_vec_pretty(&feas_spec).unwrap()).unwrap();
 
-    let feas_bundle = compile_category_v2_bundle(&feas_spec_path, false, &feas_act_out)
+    let feas_bundle = realize_fixture(&feas_spec_path, false, &feas_act_out)
         .expect("compile feasible 2-obligation label_permuted");
     assert_eq!(
         feas_bundle.label_permuted_out_json.as_deref(),
@@ -818,7 +873,7 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     let infeas_rcpt_expected = tmp.path().join("widened_ctrl_lp.infeasible_receipt.json");
     let infeas_act_out = tmp.path().join("widened_infeas_act.json");
     let mut infeas_spec = feas_spec;
-    infeas_spec["twin_family_groups"] = json!(infeas_groups);
+    infeas_spec["twin_family_groups_by_layer"] = json!({"0": infeas_groups[..2], "1": infeas_groups[2..]});
     infeas_spec["emit_label_permuted_out"] = json!(infeas_lp_out);
     let infeas_spec_path = tmp.path().join("infeas_lp_spec.json");
     std::fs::write(
@@ -827,7 +882,7 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     )
     .unwrap();
 
-    match compile_category_v2_bundle(&infeas_spec_path, false, &infeas_act_out) {
+    match realize_fixture(&infeas_spec_path, false, &infeas_act_out) {
         Ok(bundle) => {
             assert!(
                 bundle.label_permuted_out_json.is_none(),
@@ -894,10 +949,9 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     };
     let native_lp_out = tmp.path().join("native_ctrl_lp.json");
     let native_infeas_rcpt = tmp.path().join("native_ctrl_lp.infeasible_receipt.json");
-    let mut native_infeas_spec = v2_spec_json(&native_plan, d, Some(m), Some(0), &fx);
-    native_infeas_spec["slot_obligations"] = two_obs;
+    let mut native_infeas_spec = two_layer_spec(&native_plan, d, m, 0, &fx, two_obs);
     native_infeas_spec["native_mlp_blocks"] = json!(block_jsons);
-    native_infeas_spec["twin_family_groups"] = infeas_spec["twin_family_groups"].clone();
+    native_infeas_spec["twin_family_groups_by_layer"] = infeas_spec["twin_family_groups_by_layer"].clone();
     native_infeas_spec["emit_label_permuted_out"] = json!(native_lp_out);
     let native_infeas_path = tmp.path().join("native_infeas_lp_spec.json");
     std::fs::write(
@@ -906,7 +960,7 @@ fn label_permuted_multi_ob_infeasible_never_writes_active() {
     )
     .unwrap();
 
-    match compile_category_v2_bundle(
+    match realize_fixture(
         &native_infeas_path,
         false,
         &tmp.path().join("native_infeas_act.json"),
@@ -991,10 +1045,7 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
 
     let abl_dir = tmp.path().join("native_2x2_ablations");
     let active_out = tmp.path().join("native_2x2_active.json");
-    let mut spec = v2_spec_json(&plan, d, Some(m), Some(0), &fx);
-    spec["native_mlp_blocks"] = json!(block_jsons);
-    spec["emit_slot_ablations_dir"] = json!(abl_dir);
-    spec["slot_obligations"] = json!([
+    let obligations = json!([
         {
             "obligation_id": "l0_s0",
             "layer_idx": 0,
@@ -1024,10 +1075,13 @@ fn slot_ablation_multi_layer_multi_slot_preserves_all_others() {
             "require_exact_bf16_zero": true,
         }
     ]);
+    let mut spec = two_layer_spec(&plan, d, m, 0, &fx, obligations);
+    spec["native_mlp_blocks"] = json!(block_jsons);
+    spec["emit_slot_ablations_dir"] = json!(abl_dir);
     let spec_path = tmp.path().join("native_2x2_spec.json");
     std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
 
-    let bundle = compile_category_v2_bundle(&spec_path, false, &active_out)
+    let bundle = realize_fixture_at(&spec_path, false, &active_out, Some(&ckpt_dir))
         .expect("compile 2-layer x 2-slot NativeSlotReplace");
     assert_eq!(bundle.native_replaced_slots, 4);
     assert_eq!(
@@ -1234,7 +1288,7 @@ fn sham_c1_vocab_requires_base_and_emits_w0_plus_orth_delta() {
         )
         .unwrap();
         assert!(
-            compile_category_v2_bundle(
+            realize_fixture(
                 &no_base_path,
                 false,
                 &tmp.path().join(format!("{mode_tag}_no_base_act.json")),
@@ -1257,7 +1311,7 @@ fn sham_c1_vocab_requires_base_and_emits_w0_plus_orth_delta() {
         )
         .unwrap();
         assert!(
-            compile_category_v2_bundle(
+            realize_fixture(
                 &wrong_tid_path,
                 false,
                 &tmp.path().join(format!("{mode_tag}_wrong_tid_act.json")),
@@ -1275,7 +1329,7 @@ fn sham_c1_vocab_requires_base_and_emits_w0_plus_orth_delta() {
         let ok_spec_path = tmp.path().join(format!("{mode_tag}_ok_spec.json"));
         std::fs::write(&ok_spec_path, serde_json::to_vec_pretty(&ok_spec).unwrap()).unwrap();
 
-        let bundle = compile_category_v2_bundle(&ok_spec_path, false, &ok_act_out)
+        let bundle = realize_fixture(&ok_spec_path, false, &ok_act_out)
             .unwrap_or_else(|e| panic!("{mode_tag}: compile with base_vocab_rows failed: {e:#}"));
         assert_eq!(bundle.sham_c1_out_json.as_deref(), Some(ok_sham_out.as_path()));
 
@@ -1366,7 +1420,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     let soft_spec_path = tmp.path().join("soft_receipt_spec.json");
     std::fs::write(&soft_spec_path, serde_json::to_vec_pretty(&soft_spec).unwrap()).unwrap();
 
-    let soft_bundle = compile_category_v2_bundle(
+    let soft_bundle = realize_fixture(
         &soft_spec_path,
         false,
         &tmp.path().join("soft_receipt_out.json"),
@@ -1440,7 +1494,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &bad_guard_path,
             false,
             &tmp.path().join("bad_guard_out.json"),
@@ -1462,7 +1516,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &bad_pos0_path,
             false,
             &tmp.path().join("bad_pos0_out.json"),
@@ -1496,7 +1550,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     let ok_gp_path = tmp.path().join("ok_gp_spec.json");
     std::fs::write(&ok_gp_path, serde_json::to_vec_pretty(&ok_gp_spec).unwrap()).unwrap();
     let ok_gp_bundle =
-        compile_category_v2_bundle(&ok_gp_path, false, &tmp.path().join("ok_gp_out.json"))
+        realize_fixture(&ok_gp_path, false, &tmp.path().join("ok_gp_out.json"))
             .expect("compile guarded exact-zero slot");
     let gp_entry = &ok_gp_bundle.manifest.permanent_static[&LayerIndex::new(1)][0];
     for gr in &split_guard {
@@ -1561,7 +1615,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &active_slot0_path,
             false,
             &tmp.path().join("force_hot_slot0_out.json"),
@@ -1580,7 +1634,7 @@ fn real_post_bf16_receipts_guard_pos0_and_exact_s_idxs_cert() {
         serde_json::to_vec_pretty(&dormant_slot7_spec).unwrap(),
     )
     .unwrap();
-    compile_category_v2_bundle(&dormant_slot7_path, false, &dormant_slot7_out)
+    realize_fixture(&dormant_slot7_path, false, &dormant_slot7_out)
         .expect("explicit_native_slot_index=7 on dormant slot must succeed");
     let s7_val: Value =
         serde_json::from_str(&std::fs::read_to_string(&dormant_slot7_out).unwrap()).unwrap();
@@ -1628,7 +1682,7 @@ fn missing_base_inter_and_export_placement_guards() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &no_inter_path,
             true,
             &tmp.path().join("no_base_inter_out.json")
@@ -1656,7 +1710,7 @@ fn missing_base_inter_and_export_placement_guards() {
     )
     .unwrap();
     assert!(
-        compile_category_v2_bundle(
+        realize_fixture(
             &zw_no_inter_path,
             true,
             &tmp.path().join("zw_no_base_inter_out.json"),
@@ -1682,7 +1736,7 @@ fn missing_base_inter_and_export_placement_guards() {
     .unwrap();
     let zw_out_json = atomic_dir.join("zw_manifest.json");
     let zw_bundle =
-        compile_category_v2_bundle(&zw_ok_path, true, &zw_out_json).expect("ZeroWidenIdentity ok");
+        realize_fixture(&zw_ok_path, true, &zw_out_json).expect("ZeroWidenIdentity ok");
     assert_eq!(zw_bundle.placement_kind, "zero_widen_identity");
     let entries_in_atomic: Vec<PathBuf> = std::fs::read_dir(&atomic_dir)
         .unwrap()
@@ -2019,17 +2073,16 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     let nat_sham_out = tmp.path().join("b11_nat_sham.json");
     let nat_lp_out = tmp.path().join("b11_nat_lp.json");
     let nat_act_out = tmp.path().join("b11_nat_act.json");
-    let mut nat_spec = v2_spec_json(&native_plan, d, Some(m), Some(0), &fx);
+    let mut nat_spec = two_layer_spec(&native_plan, d, m, 0, &fx, rev_obs.clone());
     nat_spec["native_mlp_blocks"] = json!(block_jsons);
-    nat_spec["slot_obligations"] = rev_obs.clone();
-    nat_spec["twin_family_groups"] = json!(fx.twin_groups);
+    nat_spec["twin_family_groups_by_layer"] = json!({"0": fx.twin_groups[2..], "1": fx.twin_groups[..2]});
     nat_spec["emit_slot_ablations_dir"] = json!(nat_abl_dir);
     nat_spec["emit_sham_c1_out"] = json!(nat_sham_out);
     nat_spec["emit_label_permuted_out"] = json!(nat_lp_out);
     let nat_spec_path = tmp.path().join("b11_nat_spec.json");
     std::fs::write(&nat_spec_path, serde_json::to_vec_pretty(&nat_spec).unwrap()).unwrap();
 
-    let nat_bundle = compile_category_v2_bundle(&nat_spec_path, false, &nat_act_out)
+    let nat_bundle = realize_fixture_at(&nat_spec_path, false, &nat_act_out, Some(&ckpt_dir))
         .expect("compile reverse-layer NativeSlotReplace");
     assert_eq!(nat_bundle.slot_ablation_out_jsons.len(), 2);
 
@@ -2139,10 +2192,11 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
         serde_json::to_vec_pretty(&witness_spec).unwrap(),
     )
     .unwrap();
-    let witness_bundle = compile_category_v2_bundle(
+    let witness_bundle = realize_fixture_at(
         &witness_spec_path,
         false,
         &tmp.path().join("b11_witness_act.json"),
+        Some(&ckpt_dir),
     )
     .expect("compile B11 zero-down-col witness");
 
@@ -2185,13 +2239,12 @@ fn b11_reverse_layer_slot_ablation_order_and_base_triplet_witness() {
     };
     let wid_abl_dir = tmp.path().join("b11_wid_abl");
     let wid_act_out = tmp.path().join("b11_wid_act.json");
-    let mut wid_spec = v2_spec_json(&wid_plan, d, Some(m), Some(1), &fx);
-    wid_spec["slot_obligations"] = rev_obs;
+    let mut wid_spec = two_layer_spec(&wid_plan, d, m, 1, &fx, rev_obs);
     wid_spec["emit_slot_ablations_dir"] = json!(wid_abl_dir);
     let wid_spec_path = tmp.path().join("b11_wid_spec.json");
     std::fs::write(&wid_spec_path, serde_json::to_vec_pretty(&wid_spec).unwrap()).unwrap();
 
-    let wid_bundle = compile_category_v2_bundle(&wid_spec_path, false, &wid_act_out)
+    let wid_bundle = realize_fixture(&wid_spec_path, false, &wid_act_out)
         .expect("compile reverse-layer WidenedMlp");
     assert_eq!(wid_bundle.slot_ablation_out_jsons.len(), 2);
     let wid_ab0_val: Value = serde_json::from_str(

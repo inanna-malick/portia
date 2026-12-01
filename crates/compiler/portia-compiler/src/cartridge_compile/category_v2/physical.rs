@@ -74,24 +74,100 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
 /// Domain-independent physical realization, using the exact allocation computed
 /// by the numerical frontend and the archive bound by the same signed plan.
 #[allow(clippy::too_many_arguments)]
-pub fn realize_bound_native_groups<D:Clone>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
+pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomain>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
     ensure!(format!("{:x}",Sha256::digest(source.as_bytes()))==prepared.request.source_sha256,"native source differs from the fitting request");
     let mut plan=plan.clone();
-    super::verify_installed_category(options, &plan, installed)?;
+    ensure!(super::verify_installed_category(options, &plan, installed)? == prepared.base_intermediate_size, "mixed native checkpoint width differs from allocated bank geometry");
     let topology = plan.topology.as_ref().context("missing checkpoint topology")?;
     ensure!(topology.compatibility == prepared.request.checkpoint.compatibility
         && options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
         "mixed numerical and native checkpoint identities differ");
     let model_family = Some(topology.compatibility.canonical_model_family().to_owned());
-    let capture = super::bind_sidecar_if_present(input, options, &plan)?.context("missing native physical sidecar")?;
+    let mut capture = super::bind_sidecar_if_present(input, options, &plan)?.context("missing native physical sidecar")?;
     ensure!(capture.receipt.logical_capture_sha256 == prepared.request.capture.logical_sha256
         && capture.receipt.raw_safetensors_sha256 == prepared.request.capture.sha256,
         "native and numerical sidecar bindings differ");
+    // The authenticated preparation already resolved and checked this schedule. Reopening its
+    // JSON legitimately mints new locus handles; keep both the physical tree and its schedule.
+    plan.capture_stages = prepared.circuit.capture_plan()?.stages;
     plan.circuit = Some(prepared.circuit.clone());
-    let mut candidate = emit(&source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, group_ids,installed)))?;
+    ensure!(!group_ids.is_empty(), "empty native category group selection");
+    ensure!(options.emit_sham_c1_out.is_none() && options.emit_slot_ablations_dir.is_none()
+        && options.emit_label_permuted_out.is_none() && options.vocab_patches.is_empty(),
+        "mixed groups require organ-specific controls and cannot absorb auxiliary vocabulary edits");
+    let physical_rules = prepared.circuit.capture_plan()?.candidates;
+    let mut stance = BTreeSet::new();
+    let mut physical = BTreeSet::new();
+    for &id in group_ids {
+        let group = prepared.allocation.coalesced_groups.get(id).filter(|g| g.group_id==id).context("unknown allocated native group")?;
+        let [index] = group.member_wire_indices.as_slice() else {bail!("native realization requires a single declared leaf per group")};
+        let name = &physical_rules.get(*index).context("missing allocated circuit leaf")?.rule;
+        let ob = options.slot_obligations.iter().find(|ob| &ob.obligation_id==name).context("missing native stage obligation")?;
+        match (&ob.contrastive_stance,&ob.physical_capture) {
+            (Some(_), None) => { stance.insert(id); }
+            (None, Some(_)) => { physical.insert(id); }
+            _ => bail!("native stage {name} requires exactly one physical or stance capture"),
+        }
+    }
+    let mut direct = if physical.is_empty() { None } else {
+        Some(emit(source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, &physical,installed)))?)
+    };
+    let mut candidate = if stance.is_empty() {
+        direct.take().context("missing physical realization")?
+    } else {
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance)?;
+        if let Some(direct) = direct {
+            join_physical_stance(&mut projected, direct)?;
+        }
+        projected
+    };
+    ensure!(&candidate.realized_groups == group_ids && candidate.manifest.base_intermediate_size == prepared.base_intermediate_size
+        && candidate.manifest.widened_slots == prepared.widened_slots, "native realization differs from the global allocation");
     candidate.source_sha256.clone_from(&prepared.request.source_sha256);
     candidate.installed = true;
     Ok(candidate)
+}
+
+/// Combine the measured DC gates with the additional native organ audits. The
+/// caller still verifies cross-stage interference on the final fitted executable.
+fn join_physical_stance(stance: &mut NativeRealization, physical: NativeRealization) -> Result<()> {
+    ensure!(stance.realized_groups.is_disjoint(&physical.realized_groups)
+        && stance.manifest.base_intermediate_size == physical.manifest.base_intermediate_size
+        && stance.manifest.widened_slots == physical.manifest.widened_slots,
+        "native stage selections or their checkpoint geometry conflict");
+    let joined = &mut stance.manifest;
+    let native = physical.manifest;
+    ensure!(native.vocab_patches.is_empty() && native.banks.is_empty(), "permanent stance requires static physical siblings");
+    for (layer, slots) in native.permanent_static {
+        let entries = joined.permanent_static.entry(layer).or_default();
+        entries.extend(slots);
+        entries.sort_by_key(|entry|entry.slot_lo);
+        ensure!(entries.windows(2).all(|w|w[0].slot_hi <= w[1].slot_lo), "overlapping native and stance slot ranges");
+    }
+    joined.native_slot_replacements.extend(native.native_slot_replacements);
+    joined.pin_intents.extend(native.pin_intents);
+    for (mode, grammar) in native.mode_grammars {
+        ensure!(joined.mode_grammars.get(&mode).is_none_or(|g|g==&grammar), "conflicting native grammars");
+        joined.mode_grammars.insert(mode,grammar);
+    }
+    if let Some(physical_audit)=native.bisimulation_receipt {
+        ensure!(!physical_audit.headwind_audits.is_empty() || !physical_audit.margin_assists.is_empty(), "unrecognized physical group evidence");
+        let audit = joined.bisimulation_receipt.as_mut().context("missing scoped stance gate audit")?;
+        audit.total_leaves_verified += physical_audit.total_leaves_verified;
+        audit.positive_rows_checked += physical_audit.positive_rows_checked;
+        audit.negative_rows_checked += physical_audit.negative_rows_checked;
+        audit.max_negative_swiglu_leak_l2 = audit.max_negative_swiglu_leak_l2.max(physical_audit.max_negative_swiglu_leak_l2);
+        audit.leak_ceiling = audit.leak_ceiling.min(physical_audit.leak_ceiling);
+        audit.headwind_audits.extend(physical_audit.headwind_audits);
+        audit.margin_assists.extend(physical_audit.margin_assists);
+    }
+    joined.seal_physical_executable()?;
+    joined.verify_compiled_circuit_integrity()?;
+    stance.realized_groups.extend(physical.realized_groups);
+    stance.native_replaced_slots += physical.native_replaced_slots;
+    stance.bisimulation_holds = joined.pin_intents.is_empty() && joined.bisimulation_receipt.as_ref().is_some_and(|r|r.bisimulation_holds());
+    stance.exact_bf16_zero_verified = false;
+    Ok(())
 }
 
 pub(super) fn emit<D>(
@@ -106,7 +182,7 @@ pub(super) fn emit<D>(
     ensure!(options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none(),
         "physical circuit requires organ-specific controls; category single-slot control generation is unavailable");
     ensure!(
-        options.write_scale == super::spec::default_write_scale()
+        selected.is_some() || options.write_scale == super::spec::default_write_scale()
             && options.sibling_pairs.is_empty()
             && options.twin_family_groups.is_empty()
             && !options.use_strict_pre_divergence_cursors
@@ -432,3 +508,6 @@ pub(super) fn emit<D>(
         manifest,
     })
 }
+
+#[cfg(test)]
+mod tests;
