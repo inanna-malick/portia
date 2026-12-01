@@ -421,7 +421,51 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             }
         }
         if let Some(receipt) = &self.bisimulation_receipt {
+            let entries = self
+                .permanent_static
+                .iter()
+                .map(|(coord, rows)| (None, coord, rows))
+                .chain(self.banks.iter().flat_map(|(&bank, coords)| {
+                    coords
+                        .iter()
+                        .map(move |(coord, rows)| (Some(bank), coord, rows))
+                }));
+            let physical_pairs: BTreeSet<_> = entries
+                .flat_map(|(bank, coord, rows)| {
+                    rows.iter()
+                        .filter(|e| e.slot_hi - e.slot_lo == 2)
+                        .filter_map(move |e| {
+                            coord
+                                .as_layer_index()
+                                .map(|layer| (bank, layer.get(), e.slot_lo))
+                        })
+                })
+                .collect();
+            let mut audited = BTreeSet::new();
+            for audit in &receipt.margin_assists {
+                let key = (audit.bank, audit.layer, audit.slot_lo);
+                if !physical_pairs.contains(&key) || !audited.insert(key) {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "margin assist needs its own mounted two-slot entry".into(),
+                    ));
+                }
+            }
+            if receipt.residual_source == super::ResidualSource::PhysicalStanceAudit
+                && (audited.len() != total_slot_entries
+                    || receipt.headwind_audits.iter().any(|a| !a.native_projection)
+                    || receipt.headwind_audits.len() != self.native_slot_replacements.len())
+            {
+                return Err(V2CompilerError::WireIntegrity(
+                    "physical stance receipt leaves executable edits unverified".into(),
+                ));
+            }
+            let mut seen_headwind = BTreeSet::new();
             for audit in &receipt.headwind_audits {
+                if !seen_headwind.insert(audit.layer) {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "duplicate headwind collateral audit on one physical layer".into(),
+                    ));
+                }
                 if audit.native_projection
                     && !self.native_slot_replacements.iter().any(|native| {
                         native.layer_index == audit.layer

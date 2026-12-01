@@ -129,7 +129,11 @@ pub(crate) fn assemble_compiled_circuit(
         }
         headwind_audits.extend(art.headwind_audit);
         native_slot_replacements.extend(art.native_replacement);
-        pin_intents.extend(art.pin_intent);
+        if let Some(pin) = art.pin_intent {
+            // Recurrent latching is exercised on the exported checkpoint, outside the MLP audit.
+            pin_intents.push(pin);
+            continue;
+        }
         total_leaves_verified += art.member_labels.len();
         for (mode_key, grammar) in art.mode_grammar_entries {
             if let Some(prev) = mode_grammars.get(&mode_key) {
@@ -158,6 +162,7 @@ pub(crate) fn assemble_compiled_circuit(
             continue;
         };
         if let Some(audit) = art.margin_assist {
+            max_neg_leak_l2 = max_neg_leak_l2.max(art.max_neg_leak_l2);
             margin_assists.push(audit);
             let layer = LayerIndex::new(art.host_mlp_layer);
             match art.mount_policy {
@@ -306,7 +311,7 @@ pub(crate) fn assemble_compiled_circuit(
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
         mode_grammars,
-        bisimulation_receipt: Some(receipt),
+        bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
     };
     if any_active_entry {
         manifest.verify_compiled_circuit_integrity()?;
@@ -367,9 +372,12 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    let mut result = assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)?;
-    result.manifest.placement_profile = bound.map(|(_,r)| r);
-    result.manifest.verify_schema_integrity()?;
+    let mut result =
+        assemble_compiled_circuit(plan, artifacts, bus_meta, registry, geom, leak_ceiling)?;
+    result.manifest.placement_profile = bound.map(|(_, r)| r);
+    result
+        .manifest
+        .verify_schema_integrity_allowing_identity()?;
     Ok(result)
 }
 

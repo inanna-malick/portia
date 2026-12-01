@@ -163,6 +163,8 @@ pub(crate) fn compile_coalesced_group(
     let mut pin_intent = None;
     let mut margin_assist = None;
     let mut margin_entry = None;
+    let mut margin_controls = None;
+    let mut margin_release_l2 = 0.;
     let mut counter = None;
     let mut slot_lo = group.rel_slot_lo;
     let first = &all_wires[group.member_wire_indices[0]];
@@ -179,14 +181,23 @@ pub(crate) fn compile_coalesced_group(
                             .into(),
                     )
                 })?;
-            let (entry, mut audit) = evidence.compile(
+            let controls =
+                StateMatrix::vstack("margin_assist_off_cursor", &neg_blocks)?.quantize_bf16();
+            let (entry, mut audit, release_l2) = evidence.compile(
                 cap,
+                &controls,
                 target_dir,
                 angle.radians(),
                 geom.base_intermediate_size,
                 slot_lo,
             )?;
+            audit.bank = match group.mount_policy {
+                portia_core::MountPolicy::PermanentStatic => None,
+                portia_core::MountPolicy::DynamicBank(bank) => Some(portia_core::WireBankKey(bank)),
+            };
             audit.layer = group.host_mlp_layer;
+            margin_controls = Some(controls);
+            margin_release_l2 = release_l2;
             margin_entry = Some(entry);
             margin_assist = Some(audit);
         }
@@ -209,6 +220,11 @@ pub(crate) fn compile_coalesced_group(
             use crate::solvers::mlp::headwind::{fit_damping, DampingFit};
             let passed =
                 registry.resolve(crate::ir::TriggerHandle::Locus(*passed_twin), host_layer)?;
+            if cap.stage_provenance != passed.stage_provenance {
+                return Err(V2CompilerError::WireIntegrity(
+                    "failed and passing headwind twins must observe the same mounted precursor stages".into(),
+                ));
+            }
             let native = geom
                 .downstream_mlps
                 .get(&group.host_mlp_layer)
@@ -287,7 +303,10 @@ pub(crate) fn compile_coalesced_group(
         }
         _ => {}
     }
-    let merged_off = StateMatrix::vstack("coalesced_off_cursor", &neg_blocks)?.quantize_bf16();
+    let merged_off = match margin_controls {
+        Some(rows) => rows,
+        None => StateMatrix::vstack("coalesced_off_cursor", &neg_blocks)?.quantize_bf16(),
+    };
 
     let mut member_labels = Vec::with_capacity(group.member_wire_indices.len());
     let mut mode_grammar_entries = Vec::new();
@@ -398,7 +417,7 @@ pub(crate) fn compile_coalesced_group(
             neg_checked: merged_off.nrows(),
             min_pos_gate: f64::INFINITY,
             max_neg_gate: f64::NEG_INFINITY,
-            max_neg_leak_l2: 0.0,
+            max_neg_leak_l2: margin_release_l2,
             post_bf16_forbidden_leak_rad: 0.0,
             post_bf16_forbidden_leak_tan: 0.0,
             target_hat: vec![0.0; d],
