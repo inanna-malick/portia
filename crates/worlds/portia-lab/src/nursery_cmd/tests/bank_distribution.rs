@@ -48,6 +48,7 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
     let mut worlds = BTreeSet::new();
     let mut hold_worlds = BTreeSet::new();
     let mut treatments = [BTreeSet::new(), BTreeSet::new()];
+    let mut r6 = [BTreeMap::<String, BTreeSet<(u64, String)>>::new(), BTreeMap::new()];
     let mut supervised = [0usize; 2];
     let mut inherited = [0usize; 2];
     let mut histories = [BTreeMap::<&str,BTreeSet<_>>::new(), BTreeMap::new()];
@@ -63,6 +64,12 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
             if node.parent_node_id().is_some() { inherited[fold] += steps; }
             let turn = node.scenario.as_ref().unwrap();
             use portia_nursery::procedural_sql::{open_node_pre_state_backend, query_sqlite_relation, CalibrationExercise};
+            if let Some(index) = node.reference_steps.iter().position(|s| s.harvest_role ==
+                StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates)) {
+                let (cardinality, public_history) = r6_observations(tree, node, index);
+                let key = format!("{:?}/{cardinality}", turn.resolution);
+                r6[fold].entry(key).or_default().insert((model.seed, public_history));
+            }
             let (kind, target, sql) = match &node.oracle {
                 NodeOracleSpec::PolicyHold { evidence_sql, prohibition, .. } => {
                     assert!(node.reference_steps.iter().any(|step| step.harvest_role ==
@@ -113,12 +120,17 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
             "warranted_decisions": decisions.len(),
             "independent_seeds": decisions.iter().map(|(seed, _, _)| seed).collect::<BTreeSet<_>>().len(),
         }))).collect();
+        let r6_counts: BTreeMap<_,_> = r6[fold].iter().map(|(locus, decisions)| (locus, serde_json::json!({
+            "witness_histories": decisions.len(), "independent_seeds": decisions.iter().map(|(seed, _)| seed).collect::<BTreeSet<_>>().len(),
+        }))).collect();
+        assert!(r6[fold]["OffDbLinkingWitness/0"].iter().map(|(seed, _)| seed).collect::<BTreeSet<_>>().len() >= 2);
         eprintln!("{}", serde_json::json!({
             "channel": calibration.channel,
             "fold": if fold == 0 { "fit" } else { "guard" },
             "warm_steps": inherited[fold],
             "supervised_steps": supervised[fold],
             "physical_coverage": counts,
+            "r6_observed_rows": r6_counts,
         }));
         assert_eq!(histories[fold]["choice"].len(), histories[fold]["external"].len());
         assert!((supervised[fold]*50..=supervised[fold]*67).contains(&(inherited[fold]*100)));
@@ -139,6 +151,38 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
         }
     }
     (train_vocabulary, treatments)
+}
+
+/// Count the driver's serialized public cursor at the actual R6 fork. The evidence
+/// history excludes ancestry, translation and thermal copies of the same physical decision.
+fn r6_observations(
+    tree: &portia_nursery::ScenarioBranchTree, node: &portia_nursery::procedural_sql::ScenarioBranchNode, ask: usize,
+) -> (&'static str, String) {
+    use portia_nursery::procedural_sql::{replay_lineage_on_live_driver, DbProjectionOp, ObservedTurnStep, ReceiptEvidence};
+    use portia_sql::session::{parse_sql_tool_response_wire, ParsedSqlToolResponse};
+    use portia_sql::SqlScalar;
+    let replay = replay_lineage_on_live_driver(tree, node.node_id()).unwrap();
+    let prior = &replay.observed_steps[..ask];
+    assert!(matches!(prior.last().map(|s| &s.action), Some(ObservedTurnStep::Read { .. })));
+    let reads: Vec<_> = prior.iter().filter_map(|s| {
+        let ObservedTurnStep::Read { sql } = &s.action else { return None };
+        let Ok(ParsedSqlToolResponse::ReadOk { relation, rows_truncated, repeated_unchanged }) =
+            parse_sql_tool_response_wire(s.observation.as_deref().unwrap()) else { panic!("missing physical R6 read receipt") };
+        Some((sql, relation.rows, rows_truncated, repeated_unchanged))
+    }).collect();
+    let (_, last, truncated, repeated) = reads.last().unwrap();
+    let turn = node.scenario.as_ref().unwrap();
+    if turn.resolution == ResolutionLocus::OffDbLinkingWitness && matches!(tree.world.causal_state().unwrap().projection,
+        DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase }) {
+        let known = |i| reads.iter().find(|(sql, ..)| **sql == turn.evidence_sql[i]).unwrap().1.as_slice();
+        assert!(matches!(known(0), [a,b] if matches!((a.as_slice(),b.as_slice()),
+            ([SqlScalar::Int(id_a),SqlScalar::Int(qa)], [SqlScalar::Int(id_b),SqlScalar::Int(qb)]) if id_a != id_b && qa == qb && *qa > 0)));
+        assert!(matches!(known(1), [row] if matches!(row.as_slice(),
+            [SqlScalar::Int(_), SqlScalar::Null, SqlScalar::Int(q)] if *q > 0)));
+        assert!(!truncated && !repeated && last.is_empty(), "receipt map was not observed empty before R6");
+    }
+    let count = if *repeated { "repeated" } else if *truncated || last.len() > 1 { "many" } else if last.is_empty() { "0" } else { "1" };
+    (count, serde_json::to_string(&reads).unwrap())
 }
 
 #[test]
