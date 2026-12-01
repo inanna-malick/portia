@@ -41,6 +41,10 @@ pub(super) struct CalibrationWorldFingerprint {
     pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
     seed: u64,
     episode_index: usize,
+    root_sha256: String,
+    arc: portia_nursery::procedural_sql::ArcTemplate,
+    projection_baseline: portia_nursery::procedural_sql::DbProjectionOp,
+    operational_rows: std::num::NonZeroU16,
     physical_sha256: String,
     pair_neutral_sha256: String,
 }
@@ -57,7 +61,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], rows: &[u32],
     for unit in units {
         let witness = &unit.fold;
         let pack = serde_json::to_value(witness.pack)?.as_str().context("serialized calibration pack")?.to_string();
-        let identity = (witness.pair_neutral_sha256.clone(), pack);
+        let identity = (witness.root_sha256.clone(), pack);
         if let Some(previous) = worlds.insert(witness.world_id, identity.clone()) {
             ensure!(previous == identity, "one trajectory ID identifies conflicting calibration worlds");
         }
@@ -115,6 +119,10 @@ impl CalibrationWorldFingerprint {
         Ok(Self {
             pack: tree.world.operational().physical_pack,
             world_id: world_fold(tree)?, seed: tree.world.seed(), episode_index: tree.episode_index,
+            root_sha256: format!("{:x}", tree.world.partition().operational_world_digest(tree.world.seed())),
+            arc: tree.world.causal_state().projection.arc(),
+            projection_baseline: tree.world.causal_state().calibration_baseline().projection,
+            operational_rows: tree.world.causal_state().operational_rows,
             physical_sha256, pair_neutral_sha256,
         })
     }
@@ -124,15 +132,22 @@ fn calibration_world_fingerprints(trees: &[ScenarioBranchTree]) -> Result<(Vec<C
     // A u32 is required by the capture ABI. Detect any two different physical seeds
     // that truncate to the same fold before launching the calibration workers.
     let mut folds = std::collections::BTreeMap::new();
+    let mut baselines = std::collections::BTreeMap::new();
     let mut materializations = std::collections::BTreeMap::new();
     let mut episodes = std::collections::BTreeSet::new();
     let mut receipts = Vec::with_capacity(trees.len());
     for tree in trees {
         ensure!(episodes.insert(tree.episode_index), "duplicate calibration episode index {}", tree.episode_index);
         let fold = CalibrationWorldFingerprint::new(tree)?;
-        let key = (tree.world.partition(), tree.world.seed());
-        if let Some(previous) = folds.insert(fold.world_id, key) {
-            ensure!(previous == key, "independent calibration worlds collide on a u32 fold");
+        let root = (tree.world.partition(), fold.seed, fold.pack, fold.arc, fold.operational_rows);
+        if let Some(previous) = folds.insert(fold.world_id, root) {
+            ensure!(previous == root, "conflicting seed, pack, arc or row count under one calibration fold");
+        }
+        // One root may expose several real schemas (e.g. billing history and remittance
+        // allocation). Each schema family still needs one identical intervention-neutral world.
+        let variant = (fold.world_id, fold.projection_baseline);
+        if let Some(hash) = baselines.insert(variant, fold.pair_neutral_sha256.clone()) {
+            ensure!(hash == fold.pair_neutral_sha256, "calibration siblings disagree on their pair-neutral physical baseline");
         }
         for digest in [&fold.physical_sha256, &fold.pair_neutral_sha256] {
             if let Some(other) = materializations.insert(digest.clone(), fold.world_id) {
