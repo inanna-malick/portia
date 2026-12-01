@@ -205,7 +205,7 @@ fn assert_clean(output: &Path) {
 fn sharded_receipts_auxiliaries_and_untouched_strategies() {
     for strategy in [
         OutputStrategy::CopyUnmodifiedShards,
-        OutputStrategy::HardlinkUnmodifiedShards,
+        OutputStrategy::ShareUnmodifiedShards,
     ] {
         let (_root, input, output) = dirs();
         shard(&input, "a.safetensors", &[matrix("a", 1.)], None);
@@ -278,7 +278,7 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
         assert!(!untouched.disposition.is_modified());
         assert_eq!(
             untouched.disposition.is_hardlinked(),
-            strategy == OutputStrategy::HardlinkUnmodifiedShards
+            strategy == OutputStrategy::ShareUnmodifiedShards
         );
         assert_eq!(
             fs::read(input.join("b.safetensors")).unwrap(),
@@ -441,7 +441,7 @@ fn cache_symlink_shards_work_for_copy_and_hardlink() {
     use std::os::unix::fs::{symlink, MetadataExt};
     for strategy in [
         OutputStrategy::CopyUnmodifiedShards,
-        OutputStrategy::HardlinkUnmodifiedShards,
+        OutputStrategy::ShareUnmodifiedShards,
     ] {
         let (root, input, output) = dirs();
         let blobs = root.path().join("blobs");
@@ -464,7 +464,7 @@ fn cache_symlink_shards_work_for_copy_and_hardlink() {
         );
         assert_eq!(
             receipt.shards[0].disposition.is_hardlinked(),
-            strategy == OutputStrategy::HardlinkUnmodifiedShards
+            strategy == OutputStrategy::ShareUnmodifiedShards
         );
     }
 }

@@ -291,7 +291,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let mut model_emission = None;
     let generated_plan_line = step_post_think_untraced_thinking(
         worker,
-        base_res,
+        policy.resolve(CartridgeBank::ThinkingStance),
         plan_mode,
         &mut span0_tids,
         &mut model_emission,
@@ -439,7 +439,7 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
 
 fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     worker: &mut W,
-    base_res: CartridgeBank,
+    thinking_bank: CartridgeBank,
     plan_mode: CalibrationPlanMode,
     span0_tids: &mut Vec<u32>,
     model_emission: &mut Option<CalibrationThoughtEmission>,
@@ -448,7 +448,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
     let thinking_tokens = QwenThinkingTokens::for_family(worker.provenance().protocol_family().as_ref());
     let prefill = |worker: &mut W, text: &str| {
         let out = worker.prefill_untraced(
-            base_res, PenOwner::HarnessPen,
+            thinking_bank, PenOwner::HarnessPen,
             NormalizedWireChunk::from_user_prompt_envelope(text),
             KvPrefillDisposition::AppendIntraTurnKv,
         )?;
@@ -477,7 +477,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
             }
             span0_tids.extend(prefill(worker, POST_THINK_TURN_OPEN_PREFILL)?);
             for tid in ids {
-                let _ = worker.consume_token(base_res, PenOwner::PayloadPen, tid, &untraced)?;
+                let _ = worker.consume_token(thinking_bank, PenOwner::PayloadPen, tid, &untraced)?;
                 span0_tids.push(tid);
             }
             if let Some(body) = body {
@@ -503,7 +503,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                 min_p: 0.0,
                 seed: None,
                 stop_token_ids: thinking_tokens.stop_ids(),
-                bank: base_res,
+                bank: thinking_bank,
                 register_mux: None,
                 tensor_vm_bundle_dir: None,
             };
@@ -525,7 +525,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         .filter(|id| *id == thinking_tokens.think_close)
                     {
                         let _ = worker.consume_token(
-                            base_res,
+                            thinking_bank,
                             PenOwner::PayloadPen,
                             stop_tid,
                             &untraced,
@@ -547,7 +547,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                     let mut text = String::new();
                     for step in 0..max_plan_tokens {
                         let sampled = worker.sample_token(
-                            base_res, PenOwner::PayloadPen, RelayPhase::ThinkingBody, None,
+                            thinking_bank, PenOwner::PayloadPen, RelayPhase::ThinkingBody, None,
                             (step == 0).then_some(GrammarCartridgeSpec::Unconstrained),
                         )?;
                         if sampled.token_id == thinking_tokens.im_end || sampled.token_id == thinking_tokens.endoftext {
@@ -559,7 +559,7 @@ fn step_post_think_untraced_thinking<W: WorkerTransport + ?Sized>(
                         text.push_str(&sampled.token_piece);
                         let body = thinking_tokens.checked_body(&text, &[sampled.token_id])?;
                         worker.consume_token(
-                            base_res,
+                            thinking_bank,
                             PenOwner::PayloadPen,
                             sampled.token_id,
                             &untraced,

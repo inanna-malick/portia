@@ -282,17 +282,17 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
         "8,192 per-turn budget must pass through without 3,072 clamping"
     );
     assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
-    assert_eq!(raw_req.bank, CartridgeBank::Base);
+    assert_eq!(raw_req.bank, CartridgeBank::ThinkingStance);
     assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));
     assert!(raw_req.stop_token_ids.contains(&TOKEN_THINK_CLOSE));
     assert_eq!(
         raw_req.stop_token_ids,
         [TOKEN_THINK_CLOSE, TOKEN_IM_END, 248_044]
     );
-    // Closing </think> token must be consumed under Base before \n[MODE: is prefilled!
+    // Closing </think> token must be consumed under ThinkingStance before \n[MODE: is prefilled!
     assert_eq!(
         fast_worker.consumes[0],
-        (CartridgeBank::Base, PenOwner::PayloadPen, TOKEN_THINK_CLOSE, false)
+        (CartridgeBank::ThinkingStance, PenOwner::PayloadPen, TOKEN_THINK_CLOSE, false)
     );
     assert_eq!(fast_turn.spans.len(), fast_wire_spans.len());
     verify_single_pen_schedule(&fast_turn.spans, portia_sql_types::lexer::sql_has_unclosed_quote).unwrap();
@@ -348,7 +348,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     let replay = emit_replay_spans_for_completed_turn(0, &fast_turn, &BankResolutionPolicy::AllRequestedMounted).unwrap();
     let replay_concat: String = replay.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_concat, fast_turn.full_wire_text);
-    assert_eq!(replay[0].requested_bank, CartridgeBank::Base);
+    assert_eq!(replay[0].requested_bank, CartridgeBank::ThinkingStance);
     assert_eq!(replay[1].requested_bank, CartridgeBank::OrientTrunk);
     assert_eq!(
         replay[2].requested_bank,
@@ -471,14 +471,14 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     assert!(worker
         .prefills
         .iter()
-        .any(|(b, _, t, traced)| *b == CartridgeBank::Base
+        .any(|(b, _, t, traced)| *b == CartridgeBank::ThinkingStance
             && t == POST_THINK_TURN_OPEN_PREFILL
             && !*traced));
     assert!(!worker.prefills.iter().any(|(_, _, t, _)| t.contains("Plan:")));
     assert!(worker
         .consumes
         .iter()
-        .any(|(b, _, tid, traced)| *b == CartridgeBank::Base
+        .any(|(b, _, tid, traced)| *b == CartridgeBank::ThinkingStance
             && *tid == TOKEN_THINK_CLOSE
             && !*traced));
 
@@ -532,7 +532,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     assert!(worker
         .prefills
         .iter()
-        .any(|(b, _, t, traced)| *b == CartridgeBank::Base && t == "\n</think>" && !*traced));
+        .any(|(b, _, t, traced)| *b == CartridgeBank::ThinkingStance && t == "\n</think>" && !*traced));
 
     let expected_prefix_t1 = format!("{}{}", cap0.full_turn_wire, obs0.as_str());
     assert!(cap1.full_turn_wire.starts_with(&expected_prefix_t1));
@@ -641,7 +641,7 @@ fn first_relay_turn_always_thinks_across_kv_policies() {
         assert!(machine.turn_replay_spans_with_style(&policy, QwenTurnWireStyle::PreThinkWithPlan).is_err());
         {
             let open = (
-                CartridgeBank::Base,
+                CartridgeBank::ThinkingStance,
                 PenOwner::HarnessPen,
                 POST_THINK_TURN_OPEN_PREFILL.to_owned(),
                 false,
@@ -685,7 +685,7 @@ fn cold_framing_leaves_first_token_for_thinking() {
     assert_eq!(
         worker.consumes,
         [(
-            CartridgeBank::Base,
+            CartridgeBank::ThinkingStance,
             PenOwner::PayloadPen,
             808,
             false
@@ -737,7 +737,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
     assert_eq!(
         worker.prefills[1],
         (
-            CartridgeBank::Base,
+            CartridgeBank::ThinkingStance,
             PenOwner::HarnessPen,
             capture.spans[0].text.clone(),
             false
@@ -849,7 +849,7 @@ fn literal_close_requires_exact_end_of_raw_batch_for_both_drivers() {
             let replay = emit_replay_spans_for_completed_turn(0, &turn, &worker.policy).unwrap();
             let mut target = common::ScriptedWorker::new(worker.policy.clone());
             portia_runtime::replay_wire_spans_into_worker(&mut target, &replay, KvPrefillDisposition::ResetSessionKv).unwrap();
-            assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::Base, batches, .. }
+            assert!(matches!(&target.ops[0], common::RecordedOp::ReplayBatches { bank: CartridgeBank::ThinkingStance, batches, .. }
                 if batches == &[vec![100, TOKEN_NEWLINE, 151_668, 101]]));
             let err = drive_single_relay_turn(&mut worker, 0, 3, &UnconstrainedGrammarCartridge,
                 &CaptureRequest::none(), None, |_| {}).unwrap_err();

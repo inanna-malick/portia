@@ -236,7 +236,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         match self.state.phase {
             RelayPhase::TurnOpenPrefill => {
                 if self.state.wire_style.is_post_think() {
-                    CartridgeBank::Base
+                    CartridgeBank::ThinkingStance
                 } else {
                     CartridgeBank::OrientTrunk
                 }
@@ -244,7 +244,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
             RelayPhase::ThinkingBody => {
                 if self.state.wire_style.is_post_think() {
-                    CartridgeBank::Base
+                    CartridgeBank::ThinkingStance
                 } else {
                     let mode = self
                         .state
@@ -335,7 +335,7 @@ impl RelayMachine<QwenChatMlProtocol> {
     ) -> Result<PlannedTrunkStep, CoreProtocolError> {
         let (requested_producer_bank, span) = match self.state.phase {
             RelayPhase::ThinkingBody => (
-                CartridgeBank::Base,
+                CartridgeBank::ThinkingStance,
                 self.step_thinking_body_token(token_id, token_piece)?,
             ),
             RelayPhase::ModeLabel => (
