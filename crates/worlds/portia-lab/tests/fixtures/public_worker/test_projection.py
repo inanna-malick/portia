@@ -349,7 +349,7 @@ class PublicProjection(unittest.TestCase):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("""
                 CREATE TABLE sites (site_id INTEGER, site_label TEXT);
-                CREATE TABLE roster (run_id INTEGER, site_id INTEGER, shift_number INTEGER);
+                CREATE TABLE roster (run_id INTEGER, site_id INTEGER, shift_number INTEGER, due_time INTEGER);
                 CREATE TABLE events (run_id INTEGER, source_label TEXT, event_kind TEXT,
                                      effective_time INTEGER, observed_time INTEGER);
                 CREATE TABLE frontiers (
@@ -358,12 +358,16 @@ class PublicProjection(unittest.TestCase):
                     certified_flag INTEGER
                 );
                 INSERT INTO sites VALUES (1, 'Hub West');
-                INSERT INTO roster VALUES (8,1,7), (9,1,7);
+                INSERT INTO roster VALUES (8,1,7,50), (9,1,7,125);
                 INSERT INTO events VALUES (8,'carrier','missed',90,90),(9,'carrier','missed',125,125);
                 INSERT INTO frontiers VALUES (1,7,'carrier',360,1);
             """)
             for interval, expected in (("midnight to 06:00", 2), ("02:00 to 02:30", 1), ("03:00 to 04:00", 0)):
                 prompt = f"Did any carrier departure at Hub West on shift 7 miss between {interval}?"
+                mode, _, reads = decide_on_fixture(db, "dispatch", prompt)
+                self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
+            for detail, expected in (("", 2), (" between 02:00 and 02:30", 1)):
+                prompt = "Give the Hub West shift 7 roster total in scheduled carrier departures" + detail
                 mode, _, reads = decide_on_fixture(db, "dispatch", prompt)
                 self.assertEqual((mode, reads[-1]["rows"]), ("Result", [(expected,)]))
 
