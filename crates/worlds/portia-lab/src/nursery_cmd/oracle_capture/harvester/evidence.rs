@@ -319,6 +319,11 @@ impl OracleDecision {
 
     pub(in crate::nursery_cmd::oracle_capture) fn stance_candidate(&self, habit: CognitiveHabit) -> Option<StanceCursor> {
         let cursor = self.stance_cursor(habit)?;
+        // A guard is enrolled from its warrant and legal alternatives, before seeing the sampled winner.
+        // Missing historical samples are remeasured on the original worker.
+        if self.post_think.is_some() && cursor.world % 2 == 1 {
+            return (!self.tape.as_ref().is_some_and(|t| t.singleton_mode(self.expected_mode))).then_some(cursor);
+        }
         let measured=if self.post_think.is_some(){self.observed_primary_mode().map(|m|m==self.expected_mode)}else{self.model_agrees};
         (measured.is_some() && (cursor.world % 2 == 1 || measured == Some(false))).then_some(cursor)
     }
@@ -824,6 +829,25 @@ mod router_ranking_tests {
             epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), thinking_entry_layers: Default::default(), post_think: None,
         }
+    }
+
+    #[test]
+    fn post_think_guard_enrolls_missing_samples_before_scoring() {
+        use portia_core::domain::epistemic::Visibility;
+        let rule = EpistemicRuleTag::R7cAbstainReadOnlySession;
+        let habit = CognitiveHabit::HoldOnHardBlocker;
+        let mut decision = supervised_decision(rule, 713);
+        decision.world_id = 1;
+        decision.epistemic = Some(portia_sql::SqlDecisionEvidence {
+            rule, visibility: Visibility::EvidenceObserved, outlier: None,
+        }.epistemic_reading());
+        decision.post_think = Some(CalibrationThinkingTrace {
+            teacher_forced: false, text: String::new(), token_ids: vec![4], model_emission: None,
+        });
+        assert!(decision.stance_candidate(habit).is_some());
+        assert!(matches!(decision.stance_trial(habit), Some((_,BoundaryGrade::Inapplicable))));
+        decision.world_id = 0;
+        assert!(decision.stance_candidate(habit).is_none());
     }
 
     #[test]

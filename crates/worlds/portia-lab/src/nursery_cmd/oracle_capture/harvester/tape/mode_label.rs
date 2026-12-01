@@ -22,6 +22,14 @@ pub(super) struct ModeLabelGrammar {
     grammar_sha256: String,
 }
 
+impl super::DecisionTape {
+    pub(in crate::nursery_cmd::oracle_capture::harvester) fn singleton_mode(&self, mode: Mode) -> bool {
+        self.mode_label_grammar.as_ref().is_some_and(|g| {
+            g.allowed_modes.as_slice() == [WireModeLabel(mode)]
+        })
+    }
+}
+
 impl ModeLabelGrammar {
     pub(super) fn measure<'a>(
         legal: &LegalModeSet,
