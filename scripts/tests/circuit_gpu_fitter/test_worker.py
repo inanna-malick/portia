@@ -121,6 +121,53 @@ class WorkerTest(unittest.TestCase):
             self.fit()
         self.assertEqual(self.outfile.read_bytes(), committed)
 
+    def test_middle_shard_bytes_are_bound_before_load_and_after_measurement(self):
+        from worker_common.checkpoint import (
+            compute_installed_substrate_sha256,
+            compute_rust_parity_checkpoint_config_sha256,
+        )
+
+        root = self.root / "checkpoint"
+        root.mkdir()
+        (root / "config.json").write_text('{"intermediate_size":8}')
+        (root / "tokenizer.json").write_text("{}")
+        shard = root / "model.safetensors"
+        save_file({"large": torch.zeros(65536, dtype=torch.float32)}, shard)
+        full = compute_installed_substrate_sha256(root)
+        sampled = compute_rust_parity_checkpoint_config_sha256(root)
+        stage = self.fisher.copy()
+        stage["kernel"] = {"kind": "laminar_transport"}
+        self.base["stages"] = [stage]
+        self.base["installed_substrate_sha256"] = full
+        self.write()
+
+        def flip():
+            with shard.open("r+b") as f:
+                i = shard.stat().st_size // 2
+                f.seek(i)
+                byte = f.read(1)
+                f.seek(i)
+                f.write(bytes([byte[0] ^ 1]))
+
+        flip()
+        self.assertEqual(compute_rust_parity_checkpoint_config_sha256(root), sampled)
+        self.assertNotEqual(compute_installed_substrate_sha256(root), full)
+        with patch("mech_interp.circuit_gpu_fitter.worker._load_model") as load:
+            with self.assertRaisesRegex(ValueError, "complete installed checkpoint"):
+                fit_request(self.infile, self.outfile, checkpoint_path=root, device="cpu")
+            load.assert_not_called()
+            flip()
+
+            def mutate(stage, inputs, model):
+                flip()
+                return {k: torch.ones(1) for k in stage.outputs}, {"fit_stat": 1.0}
+
+            with patch("mech_interp.circuit_gpu_fitter.worker.fit_stage", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "changed during physical fitting"):
+                    fit_request(self.infile, self.outfile, checkpoint_path=root, device="cpu")
+        self.assertFalse(self.outfile.exists())
+        self.assertFalse(list(self.root.glob("coefficients-*.safetensors")))
+
     def test_dark_control_measures_all_four_bf16_ports_and_rejects_pair_leakage(self):
         outcomes = torch.tensor([[1, 1, -1, 1], [-1, 0, 1, 1], [1, -1, 1, 1], [-1, 0, -1, 1.0]]).repeat(2, 1)
         frame = torch.eye(4)
