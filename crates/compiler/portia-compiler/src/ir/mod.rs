@@ -123,7 +123,6 @@ impl WireLeaf {
     }
 
     #[inline]
-    #[must_use]
     pub fn host_mlp_layer(&self) -> Result<LayerIndex, V2CompilerError> {
         match self.requested_placement() {
             StagePlacement::Fixed { site } if site.visit.get() == 0 && site.layer == self.organ.host_mlp_layer() => Ok(site.layer),
