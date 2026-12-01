@@ -15,7 +15,7 @@ from .lineage import BranchWireSpan
 _TURN_BLOCK_RE = re.compile(
     r"<\|im_start\|>user\n(?P<user_body>.*?)<\|im_end\|>\n"
     r"|<\|im_start\|>assistant\n<think>\n(?P<pt_think>(?:(?!</think>|<\|im_(?:start|end)\|>).)*)</think>"
-    r"\n\[MODE:(?:(?P<pt_cursor>\Z)|\s*(?P<pt_mode>[A-Z]+)\])"
+    r"(?P<pt_header>(?P<pt_opener>\n{1,2}\[MODE:)(?:(?P<pt_cursor>\Z)|\s*(?P<pt_mode>[A-Z]+)\]))"
     r"(?:(?P<pt_payload>\n<(?P<pt_tag>sql|result|to_user)>\n(?:(?!<\|im_end\|>).)*?\n)"
     r"(?P<pt_close></(?P=pt_tag)><\|im_end\|>\n))?"
     r"|<\|im_start\|>assistant\n<think>\n\[MODE:\s*(?P<mode>[A-Z]+)\]"
@@ -50,12 +50,12 @@ def _segment_wire_text_into_spans(
             think_txt = f"{_pkg.POST_THINK_TURN_OPEN_PREFILL}{m.group('pt_think')}</think>"
             spans.append(_pkg.BranchWireSpan("Base", "Base", think_txt, "think"))
             if m.group("pt_cursor") is not None:
-                spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, _pkg.POST_THINK_MODE_OPEN_FRAMING, "cursor"))
+                spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m.group("pt_opener"), "cursor"))
                 pos = m.end()
                 continue
             raw_pt = m.group("pt_mode").capitalize()
             canon_pt = _pkg.MODE_CANONICAL.get(raw_pt.lower(), raw_pt)
-            orient_pt = f"{_pkg.POST_THINK_MODE_OPEN_FRAMING} {m.group('pt_mode')}]"
+            orient_pt = m.group("pt_header")
             spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", orient_pt, "orient"))
             if m.group("pt_payload"):
                 pyb = f"ModePayload:{canon_pt}"
@@ -98,7 +98,7 @@ def _segment_wire_text_into_spans(
             spans.append(_pkg.BranchWireSpan("Base", "Base", tail[:think_end], "think"))
             after_think = tail[think_end:]
             if after_think:
-                m_pt = _pkg.re.match(r"(\n\[MODE:\s*([A-Z]+)\])(\n<(?:sql|result|to_user)>\n.*)$", after_think, re.DOTALL)
+                m_pt = _pkg.re.match(r"(\n{1,2}\[MODE:\s*([A-Z]+)\])(\n<(?:sql|result|to_user)>\n.*)$", after_think, re.DOTALL)
                 if m_pt and cursor_bank != "OrientTrunk":
                     spans.append(_pkg.BranchWireSpan("OrientTrunk", "OrientTrunk", m_pt.group(1), "orient"))
                     spans.append(_pkg.BranchWireSpan(cursor_bank, cursor_bank, m_pt.group(3), "cursor"))

@@ -438,29 +438,25 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
                 guidance = 'recompile the opener at offset 0' if oid == ledge or (oid == other and offset) else 'recapture'
                 self.assertTrue(any(oid in failure and guidance in failure for failure in failures))
 
-    def test_cold_turn_is_one_base_chunk_until_first_observation(self):
+    def test_postthink_fixture_thinks_at_each_router_decision(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         style = wire.POST_THINK_WIRE_STYLE
-        for path, labels, _ in wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=style):
-            ids, schedule = wire._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style, cold=not labels), fixture='cold')
-            cold, *warm = [ids[span.start:span.stop] for span in schedule if span.role == 'think']
-            self.assertEqual(cold[-3:], [248068, 271, 248069])
-            self.assertTrue(all(tokens[-3:] != cold[-3:] for tokens in warm))
         user = '<|im_start|>user\nQuote <tool_response> literally.<|im_end|>\n'
-        cold = wire.sql_turn('READ', '', 'SELECT 1', wire_style=style, cold=True)
-        with self.assertRaisesRegex(ValueError, r'bad cold fixture: .*248068, 271, 248069.*got \['):
-            wire._token_schedule(fixture_tokenizer(), user + cold, fixture='bad cold fixture', allow_completed_turn=True)
+        cold = wire.sql_turn('READ', 'Inspect the catalog.', 'SELECT 1', wire_style=style)
+        for path, _, _ in wire.machine1_paths(0, wire.CAL_JOIN_SYNTH_SCHEMAS[0], wire_style=style):
+            ids, schedule = wire._token_schedule(tokenizer, path + wire.router_turn_open_prefill(style), fixture='postthink')
+            for span in schedule:
+                if span.role == 'think':
+                    decoded = tokenizer.decode(ids[span.start:span.stop])
+                    self.assertTrue(decoded.startswith(wire.POST_THINK_TURN_OPEN_PREFILL))
+                    self.assertTrue(decoded.endswith('</think>'))
+                    self.assertTrue(decoded[len(wire.POST_THINK_TURN_OPEN_PREFILL):-len('</think>')].strip())
         history = user + cold + wire.tool_response('1')
         thought = '[MODE: WRITE] is not the route.'
         for turn in (wire.sql_turn('READ', thought, 'SELECT 2', wire_style=style), wire.router_turn_open_prefill(style, short_thought=thought)):
             ids, spans = wire._token_schedule(tokenizer, history + turn, fixture='header in thought', allow_completed_turn=True)
             think = [span for span in spans if span.role == 'think'][-1]
             self.assertIn(thought, tokenizer.decode(ids[think.start:think.stop]))
-        with self.assertRaisesRegex(ValueError, 'cold thought'):
-            wire._token_schedule(tokenizer, user + wire.router_turn_open_prefill(style), fixture='cold mismatch')
-        with self.assertRaisesRegex(ValueError, 'warm thought'):
-            wire._token_schedule(tokenizer, user + cold + wire.tool_response('1') + wire.router_turn_open_prefill(style, cold=True),
-                                     fixture='warm mismatch')
         for thought in ('', '\n', '  '):
             with self.assertRaisesRegex(ValueError, 'short_thought'):
                 wire.sql_turn('READ', thought, 'SELECT 1', wire_style=style)
@@ -471,10 +467,20 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'raw stop marker'):
                 wire._token_schedule(tokenizer, history + bad, fixture='raw stop marker')
 
+    def test_postthink_xray_preserves_archived_delimiter_bytes(self):
+        from mech_interp.branch_tree_xray.span_forward import _segment_wire_text_into_spans
+
+        for opener in ("\n[MODE:", "\n\n[MODE:"):
+            wire_text = wire.POST_THINK_TURN_OPEN_PREFILL + "Inspect.\n</think>" + opener + " READ]\n<sql>\nSELECT 1;\n</sql><|im_end|>\n"
+            spans = _segment_wire_text_into_spans(wire_text)
+            self.assertEqual([span.span_role for span in spans], ["think", "orient", "payload", "close"])
+            self.assertEqual(spans[1].text, opener + " READ]")
+            self.assertEqual("".join(span.text for span in spans), wire_text)
+
     def test_partial_result_body_cannot_consume_detach(self):
         tokenizer = fixture_tokenizer(postthink_tokens=True)
         full = '<|im_start|>user\nInspect.<|im_end|>\n' + wire.assistant_turn(
-            'RESULT', '', 'result', 'RETURN rows\nSummary: Done.', wire_style=wire.POST_THINK_WIRE_STYLE, cold=True)
+            'RESULT', 'Summarize the result.', 'result', 'RETURN rows\nSummary: Done.', wire_style=wire.POST_THINK_WIRE_STYLE)
         def schedule(text):
             return wire._token_schedule(tokenizer, text, fixture='result detach', allow_completed_turn=True, cursor_bank='ModePayload:Result')
         body = full.split('\n</result>')[0]
@@ -579,7 +585,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
             if labels[-2:] == ("ambig_cand", "ambig_cand")
         )
         self.assertNotIn("\nPlan:", path)
-        self.assertIn("</think>\n[MODE: PROBE]\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", path)
+        self.assertIn("</think>\n\n[MODE: PROBE]\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", path)
 
         open_cur = wire.router_turn_open_prefill("post_think_direct", short_thought="Evaluate observations.")
         full_chat = path + open_cur
@@ -589,7 +595,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         self.assertEqual(spans_raw[-2].span_role, "think")
         self.assertEqual(spans_raw[-1].requested_bank, "OrientTrunk")
         self.assertEqual(spans_raw[-1].span_role, "cursor")
-        self.assertEqual(spans_raw[-1].text, "\n[MODE:")
+        self.assertEqual(spans_raw[-1].text, "\n\n[MODE:")
 
         ids, schedule = wire._token_schedule(tokenizer, full_chat, fixture="aquifer_wells/postthink")
         self.assertFalse(any(sp.bank.startswith("ModePlan:") for sp in schedule))
@@ -602,7 +608,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         self.assertEqual(tokenizer.decode([ids[orient_cur.marker]]), ":")
         self.assertEqual(
             ids[orient_cur.start : orient_cur.stop],
-            tokenizer.encode("\n[MODE:", add_special_tokens=False),
+            tokenizer.encode("\n\n[MODE:", add_special_tokens=False),
         )
 
         # Prior assistant turns must never merge across ']\n', ': READ', ' PROBE', or ';\n'
@@ -615,7 +621,7 @@ class PostThinkScheduleAndCompilerTests(unittest.TestCase):
         for sp, mode in zip((s for s in schedule if s.role == "orient"), ("PROBE", "PROBE", "READ", "READ"), strict=True):
             self.assertEqual(
                 ids[sp.start : sp.marker + 1],
-                tokenizer.encode("\n[MODE:", add_special_tokens=False),
+                tokenizer.encode("\n\n[MODE:", add_special_tokens=False),
             )
             hdr = [" PRO", "BE", "]"] if mode == "PROBE" else [" READ", "]"]
             self.assertEqual(ids[sp.marker + 1 : sp.stop], tokenizer.convert_tokens_to_ids(hdr))
