@@ -184,7 +184,6 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
     let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
         worker,
         oracle_mode,
-        payload_res,
         forced_payload,
         capture,
         &mut prev_layers,
@@ -342,7 +341,6 @@ fn drive_post_think_calibration_turn_after_history<W: WorkerTransport + ?Sized>(
     let (body_tokens, close_tag_tokens) = resolve_forced_payload_tokens(
         worker,
         oracle_mode,
-        payload_res,
         forced_payload,
         capture,
         &mut prev_layers,

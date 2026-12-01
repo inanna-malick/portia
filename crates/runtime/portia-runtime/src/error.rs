@@ -140,17 +140,12 @@ pub enum CalibrationError {
     EmptyForcedPayload(&'static str),
     #[error("pre-tokenized close span does not match {mode} route")]
     CloseTagRouteMismatch { mode: Mode },
-    #[error("LiteralSet teacher-forcing stalled with >3 consecutive empty UTF-8 token pieces at {tail:?}")]
-    TeacherForcingStalled { tail: String },
-    #[error("LiteralSet teacher-forcing drifted at {expected_tail:?}: got {got_piece:?}")]
-    TeacherForcingDrifted {
-        expected_tail: String,
-        got_piece: String,
-    },
     #[error("on-policy Plan generation produced empty plan text")]
     EmptyGeneratedPlan,
     #[error("tokenized calibration header {wire:?} does not encode {mode}")]
     ModeHeaderMismatch { mode: Mode, wire: String },
+    #[error("a payload token step must contain one physical token ID")]
+    InvalidPayloadStep,
     #[error("empty forced route suffix")]
     EmptyForcedRouteSuffix,
     #[error("worker returned no token IDs for a nonempty calibration prefill; cannot record exact replay")]

@@ -449,7 +449,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         &hist_t0,
         common::calibration_header(Mode::Probe),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 48 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(701, "SHOW TABLES;".to_string())],
             close_tag_tokens: vec![
                 (TOKEN_NEWLINE, "\n".to_string()),
@@ -512,7 +512,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         &hist_t1,
         common::calibration_header(Mode::Result),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 48 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![(801, r#"{"rows":[],"summary":"Zero."}"#.to_string())],
             close_tag_tokens: vec![
                 (TOKEN_NEWLINE, "\n".to_string()),
@@ -568,7 +568,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         &hist_t0,
         common::calibration_header(Mode::Read),
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
-        ForcedPayloadSpec::PreTokenized {
+        ForcedPayloadSpec {
             body_tokens: vec![
                 (910, "SELECT".into()),
                 (912, " country".into()),
@@ -752,7 +752,7 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
 }
 
 fn probe_payload() -> ForcedPayloadSpec {
-    ForcedPayloadSpec::PreTokenized {
+    ForcedPayloadSpec {
         body_tokens: vec![(601, "SHOW TABLES;".into())],
         close_tag_tokens: vec![(602, "\n</sql>".into())],
     }

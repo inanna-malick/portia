@@ -284,17 +284,11 @@ pub enum CalibrationPlanMode {
     },
 }
 
-/// Teacher-forced payload specification (`PreTokenized` token stream or `WireText` resolved via
-/// two separate `LiteralSet` spans so `payload_body` and `\n</close_tag>` never BPE-merge across `\n`).
+/// Physically distinct checkpoint encodings for payload bytes and the relay-owned close span.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ForcedPayloadSpec {
-    PreTokenized {
-        body_tokens: Vec<(u32, String)>,
-        close_tag_tokens: Vec<(u32, String)>,
-    },
-    WireText {
-        payload_body: String,
-    },
+pub struct ForcedPayloadSpec {
+    pub body_tokens: Vec<(u32, String)>,
+    pub close_tag_tokens: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
