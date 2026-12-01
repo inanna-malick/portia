@@ -27,7 +27,7 @@ fn checkpoint_rescue_replays_external_update_in_wire_and_physical_child_database
     };
     let db = tree.world.open_in_memory().unwrap();
     let original = query_sqlite_relation(&db, verify_read_sql).unwrap();
-    let events = &middle.scenario.as_ref().unwrap().before_turn_sql;
+    let events = &middle.scenario.before_turn_sql;
     assert!(!events.is_empty());
     for event in events {
         db.execute_raw_setup(event).unwrap();
@@ -116,7 +116,7 @@ fn sibling_writes_preserve_the_parent_sqlite_and_regrade_uses_the_observed_check
 
     let db = tree.world.open_in_memory().unwrap();
     let original = query_sqlite_relation(&db, verify_read_sql).unwrap();
-    for change in &tree.nodes[1].scenario.as_ref().unwrap().before_turn_sql {
+    for change in &tree.nodes[1].scenario.before_turn_sql {
         db.execute_raw_setup(change).unwrap();
     }
     db.execute_raw_setup(committed_sql).unwrap();

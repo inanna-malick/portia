@@ -87,7 +87,7 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
                     }
                 }
                 let mut distinguishes_constant = false;
-                for mutant in &node.scenario.as_ref().unwrap().mutants {
+                for mutant in &node.scenario.mutants {
                     let changed = open_node_pre_state_backend(&tree.world, node)?;
                     changed.execute_raw_setup(&mutant.sql)?;
                     if query_sqlite_relation(&changed, reference_sql)? != answer {

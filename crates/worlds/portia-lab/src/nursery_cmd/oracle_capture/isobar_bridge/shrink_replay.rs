@@ -284,9 +284,7 @@ impl ReplayWorker<'_> {
         let Some(node) = tree.nodes.get(original.node_id) else {
             return Ok(None);
         };
-        let Some(story) = node.scenario.as_ref() else {
-            return Ok(None);
-        };
+        let story = &node.scenario;
         let Some(fork) = story.observation_fork else { return Ok(None) };
         if story.arc != state.projection.arc()
             || fork.family != original.family

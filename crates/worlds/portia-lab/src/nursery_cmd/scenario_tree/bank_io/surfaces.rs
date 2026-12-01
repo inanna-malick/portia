@@ -149,9 +149,7 @@ pub(super) fn public_treatment(tree: &ScenarioBranchTree) -> Option<usize> {
     use portia_nursery::procedural_sql::{ArcTemplate, OperationalWorldPurpose};
     let world = tree.world.operational();
     if tree.nodes.iter().any(|n| {
-        n.scenario
-            .as_ref()
-            .is_some_and(|s| s.observation_fork.is_some())
+        n.scenario.observation_fork.is_some()
     }) {
         return None;
     }
@@ -232,7 +230,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn author_personas(
             let card = compatible[rank % compatible.len()];
             use portia_nursery::procedural_sql::{DbProjectionOp, ScenarioLanguage::*};
             let address_form = (!tree.channel.is_subagent()
-                && node.scenario.as_ref().is_some_and(|t| t.calibration_exercise.is_none())
+                && node.scenario.calibration_exercise.is_none()
                 && matches!(tree.world.causal_state().projection, DbProjectionOp::Rollup { .. })
                 && matches!(lang, Spanish | Russian | German | French)).then(|| card.address_form());
             let variants =

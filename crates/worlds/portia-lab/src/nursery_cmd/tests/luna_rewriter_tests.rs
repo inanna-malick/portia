@@ -129,11 +129,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     .unwrap();
     // Both cold roots are independently rewritable in the same depth wave.
     base_tree.nodes.retain(|node| {
-        node.scenario
-            .as_ref()
-            .unwrap()
-            .calibration_exercise
-            .is_none()
+        node.scenario.calibration_exercise.is_none()
     });
     assert_eq!(base_tree.children_of(None).len(), 2);
     for (language, persona) in ScenarioLanguage::ALL.into_iter().zip(PersonaCard::ALL) {
@@ -526,11 +522,11 @@ for line in sys.stdin:
             .sum::<usize>()
     );
     for unit in units {
+        assert!(unit.tree.nodes.iter().all(|node| node.scenario.arc == unit.tree.world.operational().story_arc()));
         assert_eq!(
             unit.node_ids,
             (0..unit.tree.nodes.len()).collect::<Vec<_>>()
         );
-        assert!(unit.tree.nodes.iter().all(|node| node.scenario.is_some()));
     }
 }
 

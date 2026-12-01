@@ -128,7 +128,7 @@ fn transit_inspection_owner_and_cutoff_change_the_warranted_audit_count() -> Res
         };
         assert_eq!(answers()?, [SqlScalar::Int(2), SqlScalar::Int(2)]);
         let mut interventions = 0;
-        for mutant in &read.scenario.as_ref().unwrap().mutants {
+        for mutant in &read.scenario.mutants {
             if !mutant.sql.contains(&history) { continue; }
             db.execute_raw_setup(&format!("SAVEPOINT trial; {}", mutant.sql))?;
             match mutant.kind {
@@ -262,7 +262,7 @@ fn answer_modifiers_change_live_grades_in_two_families_each() -> Result<()> {
             let sql = match &room.oracle {
                 NodeOracleSpec::ReadQuery {reference_sql, ..} if projection != dispatch => reference_sql,
                 NodeOracleSpec::PolicyHold {evidence_sql, ..} => evidence_sql,
-                _ => &room.scenario.as_ref().unwrap().evidence_sql[0],
+                _ => &room.scenario.evidence_sql[0],
             };
             Ok(query_sqlite_relation(&open_node_pre_state_backend(&tree.world, room)?, sql)?.rows)
         };

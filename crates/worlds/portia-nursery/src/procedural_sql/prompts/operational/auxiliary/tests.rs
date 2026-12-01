@@ -43,7 +43,7 @@ fn public_calibration_forms_match_across_physical_arms_and_lineages() -> Result<
             for node in tree
                 .nodes
                 .iter()
-                .filter(|n| n.scenario.as_ref().unwrap().calibration_exercise.is_some())
+                .filter(|n| n.scenario.calibration_exercise.is_some())
             {
                 let bodies = variants(&tree.world, node)?.unwrap();
                 check_forms(node, &bodies);
@@ -120,7 +120,7 @@ fn localized_date_controls_preserve_displayed_ambiguity_and_shift_handoffs() -> 
                     };
                     check_forms(node, &bodies);
                     if matches!(control, FlaggedSpecDefect | HumanIntentChoice) {
-                        let beat = node.scenario.as_ref().unwrap().beat;
+                        let beat = node.scenario.beat;
                         if let Some(prior) = seen.insert(format!("{beat:?}"), bodies.clone()) {
                             assert_eq!(
                                 prior, bodies,
@@ -143,7 +143,7 @@ fn changing_the_original_and_issued_literal_cannot_authorize_another_task() -> R
         .nodes
         .iter()
         .find(|n| {
-            n.scenario.as_ref().and_then(|s| s.calibration_exercise)
+            n.scenario.calibration_exercise
                 == Some(crate::procedural_sql::CalibrationExercise::RecoverRead)
         })
         .unwrap()

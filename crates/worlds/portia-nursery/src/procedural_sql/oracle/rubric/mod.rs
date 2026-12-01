@@ -237,7 +237,7 @@ pub enum BoundedQuestion {
 impl BoundedAnswerEvidence {
     pub fn for_node(node: &ScenarioBranchNode) -> Option<Self> {
         use crate::procedural_sql::{ReadObligation, SharpBoundSpec};
-        let turn = node.scenario.as_ref()?;
+        let turn = &node.scenario;
         let question = match (&node.oracle, &turn.read_obligation) {
             (
                 NodeOracleSpec::ReadQuery { .. },

@@ -262,7 +262,7 @@ pub(super) fn assess_with_receipts(
     prefix: &[EvidenceTurn], question: &str, verified_prior: Option<&[SessionReadReceipt<'_>]>,
 ) -> CausalAskAssessment {
     use CausalAskAssessment as A;
-    let Some(scenario) = &node.scenario else { return A::ProbeFirst };
+    let scenario = &node.scenario;
     let mut receipts = Vec::new();
     let mut coordinates = Vec::new();
     let mut schema_receipts = Vec::new();

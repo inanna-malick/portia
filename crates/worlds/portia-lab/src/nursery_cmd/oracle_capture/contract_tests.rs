@@ -760,7 +760,7 @@ fn operational_ask_supervision_requires_the_disclosed_cell_and_relevant_question
         InteractionChannel::HumanColleague, 77, 0, std::num::NonZeroU16::new(10).unwrap(),
     ).unwrap();
     let node = tree.nodes.iter().find(|n| n.parent_node_id().is_none()
-        && n.scenario.as_ref().is_some_and(|s| s.observation_fork.is_some())).unwrap();
+        && n.scenario.observation_fork.is_some()).unwrap();
     let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
     let mut prior = Vec::new();
     for step in &node.reference_steps {

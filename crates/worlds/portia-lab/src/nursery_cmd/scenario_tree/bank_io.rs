@@ -101,7 +101,7 @@ fn validate_session_lineage(tree: &ScenarioBranchTree, node: &ScenarioBranchNode
     use portia_nursery::procedural_sql::{
         AbstainTrapKind, CalibrationExercise, NodeOracleSpec, OperationalWorldPurpose,
     };
-    let read_only_exercise = node.scenario.as_ref().and_then(|turn| turn.calibration_exercise)
+    let read_only_exercise = node.scenario.calibration_exercise
         == Some(CalibrationExercise::ReadOnly);
     if read_only_exercise {
         ensure!(

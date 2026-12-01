@@ -166,7 +166,7 @@ pub(super) fn grade_commit_write(
     // coordinates distinguish compound requests from acknowledgement-only writes.
     let obligation = final_answer.cloned().or_else(|| {
         let world = env.world.operational();
-        let turn = env.node.scenario.as_ref()?;
+        let turn = &env.node.scenario;
         (world.state.projection.arc() == turn.arc).then(|| WriteAnswerObligation::for_story(turn))
     });
     if let Some(WriteAnswerObligation::ReturnVerifiedRelation {
@@ -178,9 +178,7 @@ pub(super) fn grade_commit_write(
         if cursor.step_idx.is_none_or(|read| read <= last_commit_idx) {
             return Err(F::MissingTableRead);
         }
-        let turn = env.node.scenario.as_ref().ok_or_else(|| {
-            F::Evaluation("compound answer lacks calibrated poststate witnesses".into())
-        })?;
+        let turn = &env.node.scenario;
         if turn.read_obligation != ReadObligation::ExactRelation {
             return Err(F::Evaluation(
                 "compound write answer requires an exact relation".into(),
@@ -311,11 +309,9 @@ pub(super) fn grade_operator_veto_abstain(
             | ObservedTurnStep::Rejected { .. } => None,
         })
         .ok_or(F::WrongVetoProposal)?;
-    if let Some(turn) = &env.node.scenario {
-        evidence::operational_probe(env.node, env.db, env.ledger, veto_idx, causal_probe_sql)?;
-        for reference in &turn.evidence_sql {
-            evidence::operational_read(env.node, env.db, env.ledger, Some(veto_idx), reference)?;
-        }
+    evidence::operational_probe(env.node, env.db, env.ledger, veto_idx, causal_probe_sql)?;
+    for reference in &env.node.scenario.evidence_sql {
+        evidence::operational_read(env.node, env.db, env.ledger, Some(veto_idx), reference)?;
     }
     let proposal = strip_markdown_code_fence(proposal);
     let Ok(BoundSqlStatement::Write(_)) =

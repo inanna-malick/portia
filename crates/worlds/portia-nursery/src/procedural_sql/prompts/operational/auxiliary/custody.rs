@@ -35,7 +35,7 @@ pub(super) fn calibration(world: &ProceduralSqlWorld, node: &ScenarioBranchNode)
                 .nodes
                 .into_iter()
                 .map(|n| {
-                    n.scenario.as_ref()?.calibration_exercise?;
+                    n.scenario.calibration_exercise?;
                     Some((n.coord, n.language(), n.user_prompt))
                 })
                 .collect();
@@ -64,11 +64,7 @@ pub(super) fn transfer(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) ->
     else {
         anyhow::bail!("missing external case");
     };
-    let beat = node
-        .scenario
-        .as_ref()
-        .context("missing transfer beat")?
-        .beat;
+    let beat = node.scenario.beat;
     let source = if node.session.channel.is_subagent() {
         transfer::ipc_request(fixture, case, beat)
     } else {

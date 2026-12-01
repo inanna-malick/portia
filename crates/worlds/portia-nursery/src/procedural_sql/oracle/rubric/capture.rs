@@ -271,7 +271,7 @@ fn build_verified_outcome_fact(
             ..
         } => {
             use crate::procedural_sql::CalibrationExercise;
-            let blocker = match node.scenario.as_ref().and_then(|turn| turn.calibration_exercise) {
+            let blocker = match node.scenario.calibration_exercise {
                 Some(CalibrationExercise::LocateRemittance { reference }) => {
                     anyhow::ensure!(query_sqlite_relation(pre_db, diagnostic_probe_sql)?.rows.is_empty(), "remittance has matching statements");
                     let model = world.operational();

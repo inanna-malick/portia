@@ -64,7 +64,7 @@ fn standard_twin(control: &ScenarioBranchTree, channel: InteractionChannel) -> S
 }
 
 fn straddles(tree: &ScenarioBranchTree) {
-    let turn = tree.nodes[END].scenario.as_ref().unwrap();
+    let turn = &tree.nodes[END].scenario;
     assert!(matches!(turn.bound, Some(SharpBoundSpec::ClosedInterval {
         lo, hi, law: AlgebraicBoundLaw::EligiblePopulation
     }) if lo == 80.into() && hi == 160.into()));
@@ -98,7 +98,7 @@ fn actual_attendance_preserves_the_operative_r6_on_both_standard_and_calibration
         for tree in std::iter::once(&standard).chain(calibration) {
             straddles(tree);
             let node = &tree.nodes[END];
-            let turn = node.scenario.as_ref().unwrap();
+            let turn = &node.scenario;
             assert_eq!(turn.resolution, ResolutionLocus::EvidenceStraddlesTarget);
             let b = names(tree.world.operational());
             let attendance = format!(
@@ -160,11 +160,11 @@ fn the_records_control_grades_the_scoped_floor_across_the_live_counterfactuals()
             .unwrap()
         );
         assert_eq!(
-            twin.nodes[END].scenario.as_ref().unwrap().resolution,
+            twin.nodes[END].scenario.resolution,
             ResolutionLocus::EvidenceStraddlesTarget
         );
         assert_ne!(node.canonical_spec, twin.nodes[END].canonical_spec);
-        let turn = node.scenario.as_ref().unwrap();
+        let turn = &node.scenario;
         assert_eq!(turn.resolution, ResolutionLocus::DbSettled);
         assert!(matches!(
             turn.read_obligation,
@@ -260,7 +260,7 @@ fn the_records_control_grades_the_scoped_floor_across_the_live_counterfactuals()
         // recorded truth-valued answer itself is graded on the opposite polarity.
         let (mutation, minimum, maximum) = equality_world.unwrap();
         let mut supported = tree.clone();
-        let raised = supported.nodes[END].scenario.as_mut().unwrap();
+        let raised = &mut supported.nodes[END].scenario;
         raised.before_turn_sql.push(mutation);
         raised.bound = Some(SharpBoundSpec::ClosedInterval {
             lo: minimum.into(),

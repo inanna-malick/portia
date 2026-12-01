@@ -604,7 +604,7 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
         for tree in &bank.trees { bank.prepare_tree(tree.clone(), None, true, None, 1, None)?; }
         let tree = &bank.trees[0];
         let node = tree.nodes.iter().find(|n| n.parent_node_id().is_some() &&
-            n.scenario.as_ref().and_then(|t| t.calibration_exercise) == Some(CalibrationExercise::ReadOnly)).unwrap();
+            n.scenario.calibration_exercise == Some(CalibrationExercise::ReadOnly)).unwrap();
         let nid = node.node_id();
         let parent = node.parent_node_id().unwrap();
         assert!(!tree.nodes[parent].is_read_only());
@@ -645,7 +645,7 @@ fn warm_read_only_calibration_preserves_session_identity_and_refuses_sqlite_writ
         altered.nodes[nid].session.channel = if channel.is_subagent() { InteractionChannel::HumanColleague } else { InteractionChannel::SubagentIpc };
         invalid(altered);
         let mut altered = tree.clone();
-        altered.nodes[nid].scenario.as_mut().unwrap().calibration_exercise = Some(CalibrationExercise::Veto);
+        altered.nodes[nid].scenario.calibration_exercise = Some(CalibrationExercise::Veto);
         invalid(altered);
         let mut altered = tree.clone();
         altered.nodes[nid].session.access_mode = SessionAccessMode::ReadWrite;

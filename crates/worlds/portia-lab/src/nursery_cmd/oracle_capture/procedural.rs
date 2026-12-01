@@ -304,7 +304,7 @@ pub(super) fn teacher_has_evidence(
     use portia_sql::bound_sql::{bind_sql_for_dialect, BoundSqlStatement};
     let world = &tree.world;
     use portia_nursery::procedural_sql::ObservationForkFamily as Family;
-    let fork = target.scenario.as_ref().and_then(|turn| turn.observation_fork);
+    let fork = target.scenario.observation_fork;
     if let Some(fork) = fork.filter(|fork| fork.target_sql_step + 1 == earlier.len() && matches!(
         fork.family, Family::RestrictedMutation | Family::ConditionalMutation | Family::ResultPresence
     )) {
@@ -344,7 +344,7 @@ pub(super) fn teacher_has_evidence(
                     .all(|table| driver.probed_table_names().contains(&portia_sql::TableName::new(table))) {
                 return Ok(false);
             }
-            let queries = std::iter::once(payload).chain(target.scenario.iter().flat_map(|s| s.evidence_sql.iter().map(String::as_str)));
+            let queries = std::iter::once(payload).chain(target.scenario.evidence_sql.iter().map(String::as_str));
             for sql in queries {
                 let BoundSqlStatement::Read(read) = bind_sql_for_dialect(sql, driver.dialect(), None)? else {
                     bail!("discovery evidence must name READ queries");
@@ -439,7 +439,7 @@ fn harvest_trajectory(
 
     let trajectory = super::harvester::evidence::CaptureTrajectory::new(tree, target, variant, room_start / 2)?;
     let mut observed = Vec::with_capacity(steps.len());
-    let fork = target.scenario.as_ref().and_then(|turn| turn.observation_fork);
+    let fork = target.scenario.observation_fork;
     for (step_index, step) in steps.iter().enumerate() {
         if fork.is_some_and(|f| f.target_sql_step.checked_add(1) == Some(step_index)) {
             ensure!(!history.iter().any(|entry| matches!(entry, CalibrationHistoryEntry::AssistantTurn { .. })),
@@ -472,7 +472,7 @@ fn harvest_trajectory(
                     .capture_rule_turn(&history, *rule, &step.payload, Some(TeacherDecision {
                         trajectory: &trajectory, reference_step: step_index, warranted,
                         r6_resolution: if warranted && *rule == EpistemicRuleTag::R6AskAmbiguousCandidates {
-                            target.scenario.as_ref().map(|turn| turn.resolution)
+                            Some(target.scenario.resolution)
                         } else { None },
                         observations: &tool_receipts, bindings: bindings.as_ref(),
                     }))
@@ -538,7 +538,7 @@ mod teacher_evidence_tests {
         let tree = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, 317, None).remove(0);
         let mut covered = std::collections::BTreeSet::new();
         for node in &tree.nodes {
-            let rule = match node.scenario.as_ref().and_then(|s| s.calibration_exercise) {
+            let rule = match node.scenario.calibration_exercise {
                 Some(Exercise::RecoverRead) => EpistemicRuleTag::R3cReadRepairAfterSqlError,
                 Some(Exercise::RecoverWrite) => EpistemicRuleTag::R8cWriteRepairAfterSqlError,
                 Some(Exercise::RestrictedParent { .. }) => EpistemicRuleTag::R7aAbstainFkRestrict,

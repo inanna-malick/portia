@@ -228,7 +228,7 @@ mod tests {
         }
         .materialize();
         let node = &tree.nodes[2];
-        let turn = node.scenario.as_ref().unwrap();
+        let turn = &node.scenario;
         let db = open_node_pre_state_backend(&tree.world, node).unwrap();
         let [hooks, debts] = turn.evidence_sql.as_slice() else {
             panic!("expected two retirement checks")

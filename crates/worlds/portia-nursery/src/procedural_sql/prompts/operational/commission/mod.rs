@@ -41,11 +41,7 @@ pub fn operational_commission_variants(
     }
     let model = world
         .operational();
-    let beat = node
-        .scenario
-        .as_ref()
-        .context("missing operational commission turn")?
-        .beat;
+    let beat = node.scenario.beat;
     let l = node.language();
     let channel = node.session.channel;
     let ipc = channel.is_subagent();

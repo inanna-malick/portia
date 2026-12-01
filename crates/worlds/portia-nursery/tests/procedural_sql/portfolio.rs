@@ -13,7 +13,7 @@ fn twinned_held_out_portfolios_preserve_every_task_tier_and_sql_oracle() {
             assert_eq!(a.coord,b.coord);
             assert_eq!(a.oracle,b.oracle);
             assert_eq!(a.transition,b.transition);
-            assert_eq!(a.scenario.as_ref().unwrap().evidence_sql,b.scenario.as_ref().unwrap().evidence_sql);
+            assert_eq!(a.scenario.evidence_sql,b.scenario.evidence_sql);
             assert!(b.session.actor.actor_traits.is_empty());
             assert_eq!(b.session.channel,InteractionChannel::SubagentIpc);
             assert_eq!(b.language(),ScenarioLanguage::English);

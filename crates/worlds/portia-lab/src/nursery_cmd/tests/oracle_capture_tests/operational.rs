@@ -301,7 +301,7 @@ fn operational_capture_verifies_warm_and_cold_dispatch_forks_through_checkpoint_
             state.disturbances = OperationalDisturbances { nullable_facet: true, linked_history: true, ..Default::default() };
             let world = ProceduralSqlWorld::try_from_causal(tree.world.partition(), seed, state).unwrap();
             *tree = try_operational_tree(world, channel, tree.episode_index).unwrap();
-            tree.nodes.retain(|node| node.scenario.as_ref().is_some_and(|s| s.calibration_exercise.is_none()));
+            tree.nodes.retain(|node| node.scenario.calibration_exercise.is_none());
             tree.validate_topology().unwrap();
             for node in &mut tree.nodes {
                 let preface = match node.node_id() {
@@ -758,7 +758,7 @@ fn receipt_capture_certifies_physical_forks_and_result_selector_rows() -> anyhow
         for (j, arm) in arms.as_array().unwrap().iter().enumerate() {
             let tree = &trees[arm["episode_index"].as_u64().unwrap() as usize];
             let node = &tree.nodes[arm["node_id"].as_u64().unwrap() as usize];
-            let story = node.scenario.as_ref().unwrap();
+            let story = &node.scenario;
             let cursor = story.observation_fork.unwrap().target_sql_step;
             let next = &node.reference_steps[cursor + 1];
             assert_eq!(arm["target_sql_step"], cursor);

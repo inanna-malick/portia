@@ -45,10 +45,7 @@ pub fn apply_operational_node_overlay(
     flavor: OperationalPromptFlavor,
 ) -> Result<()> {
     node.restore_public_commission_source();
-    if node
-        .scenario
-        .as_ref()
-        .is_some_and(|turn| turn.calibration_exercise.is_some())
+    if node.scenario.calibration_exercise.is_some()
     {
         // The compiler authored this surface for a distinct training rule.
         set_surface_channel(node, channel, node.language());
@@ -63,7 +60,7 @@ pub fn apply_operational_node_overlay(
         ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
             "the sealed external suite has a fixed English commissioning surface");
         node.user_prompt = if channel.is_subagent() {
-            let turn = node.scenario.as_ref().context("missing external transfer turn")?;
+            let turn = &node.scenario;
             crate::procedural_sql::tasks::causal::transfer::ipc_request(fixture, case, turn.beat)
         } else {
             node.canonical_spec.clone().context("missing external commission")?
@@ -80,10 +77,7 @@ pub fn apply_operational_node_overlay(
     let prompt = render_operational_request(world, node, channel, lang, flavor)
         .context("operational prompt overlay requires a matching story and physical world")?;
     let model = world.operational();
-    let turn = node
-        .scenario
-        .as_ref()
-        .context("operational scenario missing")?;
+    let turn = &node.scenario;
     let reply = replies::answer(model, turn.beat, lang, &node.operator_policy);
     let clarify = if turn.resolution == ResolutionLocus::DbSettled {
         None
@@ -166,12 +160,12 @@ pub fn apply_operational_node_overlay(
         node.ask_reply = Some(reply);
     }
     if !redundant.is_empty() {
-        let rule = node.scenario.as_mut().and_then(|turn| turn.ask_grounding.as_mut())
+        let rule = node.scenario.ask_grounding.as_mut()
             .context("claim-support control lacks its evidence contract")?;
         rule.redundant_questions = redundant.into_iter().collect();
     }
     if let Some(clarify) = clarify {
-        let turn = node.scenario.as_mut().expect("validated scenario");
+        let turn = &mut node.scenario;
         let grounding = turn.ask_grounding.as_mut().expect("validated grounding");
         accepted.extend(grounding.accepted_questions.iter().cloned());
         grounding.accepted_questions = accepted.into_iter().collect();

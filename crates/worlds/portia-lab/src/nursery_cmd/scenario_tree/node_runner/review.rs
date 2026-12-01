@@ -28,7 +28,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn prepare_ask(
         canonical_spec: node.authored_task_spec().or(context.canonical_intent)
             .unwrap_or(&node.user_prompt).to_owned(),
         user_prompt: node.user_prompt.clone(),
-        authored_rule: node.scenario.as_ref().and_then(|s| s.ask_grounding.as_ref()).map(serde_json::to_value).transpose()?,
+        authored_rule: node.scenario.ask_grounding.as_ref().map(serde_json::to_value).transpose()?,
         ask_turn_index: prefix.len(), prior_rooms: inherited.to_owned(), prefix: prefix.to_owned(),
         question: portia_sql::format_ask_payload_for_display(question), operator_reply: operator_reply.to_owned(),
     }, basis)
@@ -43,10 +43,7 @@ pub(in crate::nursery_cmd::scenario_tree) fn review_asks(
     // A live resume can abort before delivering the reply. Only persisted suspension
     // receipts claim that the worker actually received it.
     let recorded_suspensions = offline_regrade.then(|| archived.iter().filter(|review| review.basis.before_reply()).count());
-    let Some(scenario) = &node.scenario else {
-        ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching scenario");
-        return Ok(Vec::new());
-    };
+    let scenario = &node.scenario;
     if !turns.iter().any(|t| matches!(t.action, ObservedTurnStep::Ask { .. })) {
         ensure!(recorded_suspensions.is_none_or(|count| count == 0), "recorded Ask suspension has no matching turn");
         return Ok(Vec::new());

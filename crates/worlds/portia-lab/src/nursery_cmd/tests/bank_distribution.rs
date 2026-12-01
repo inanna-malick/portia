@@ -27,7 +27,7 @@ pub(crate) fn assert_bank_distribution(evaluation: &NurseryScenarioBankJson, cal
             assert_eq!(node.parent_node_id(), depth.checked_sub(1));
             assert_eq!(node.channel(), evaluation.channel);
             assert!(node.is_blind_schema() && node.turn_hazards.is_empty());
-            assert_eq!(node.scenario.as_ref().unwrap().arc, model.story_arc());
+            assert_eq!(node.scenario.arc, model.story_arc());
         }
         eval_vocabulary.extend_from(&tree.world.identifier_inventory());
     }
@@ -62,7 +62,7 @@ fn assert_calibration_distribution(calibration: &NurseryScenarioBankJson) -> (Wo
             let steps = node.reference_steps.iter().filter(|s| matches!(s.harvest_role, StepHarvestRole::Harvest(_))).count();
             supervised[fold] += steps;
             if node.parent_node_id().is_some() { inherited[fold] += steps; }
-            let turn = node.scenario.as_ref().unwrap();
+            let turn = &node.scenario;
             use portia_nursery::procedural_sql::{open_node_pre_state_backend, query_sqlite_relation, CalibrationExercise};
             if let Some(index) = node.reference_steps.iter().position(|s| s.harvest_role ==
                 StepHarvestRole::Harvest(EpistemicRuleTag::R6AskAmbiguousCandidates)) {
@@ -171,7 +171,7 @@ fn r6_observations(
         Some((sql, relation.rows, rows_truncated, repeated_unchanged))
     }).collect();
     let (_, last, truncated, repeated) = reads.last().unwrap();
-    let turn = node.scenario.as_ref().unwrap();
+    let turn = &node.scenario;
     if turn.resolution == ResolutionLocus::OffDbLinkingWitness && matches!(tree.world.causal_state().projection,
         DbProjectionOp::Receiving { evidence: ReceiptEvidence::OffDatabase }) {
         let known = |i| reads.iter().find(|(sql, ..)| **sql == turn.evidence_sql[i]).unwrap().1.as_slice();

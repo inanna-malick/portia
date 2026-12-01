@@ -157,7 +157,7 @@ pub(crate) fn regrade_report(
                     let inherited = snapshots.get(&id).cloned().with_context(|| {
                         format!("{} lacks inherited SQLite snapshot from {id}", coordinate())
                     })?;
-                    if node.scenario.as_ref().is_some_and(|turn| !turn.before_turn_sql.is_empty()) {
+                    if !node.scenario.before_turn_sql.is_empty() {
                         let pre = scratch.path().join(format!("{}_pre.sqlite", node.node_id()));
                         std::fs::copy(&inherited, &pre).with_context(coordinate)?;
                         portia_nursery::procedural_sql::apply_turn_world_events_to_snapshot(&pre, node)

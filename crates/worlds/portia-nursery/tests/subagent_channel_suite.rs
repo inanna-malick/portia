@@ -28,7 +28,7 @@ fn subagent_standard_worlds_preserve_all_216_physical_turns() {
         );
         assert_eq!(tree.nodes.len(), 3);
         for (beat, node) in StoryBeat::ALL.into_iter().zip(&tree.nodes) {
-            assert_eq!(node.scenario.as_ref().unwrap().beat, beat);
+            assert_eq!(node.scenario.beat, beat);
             assert_eq!(node.session.channel, InteractionChannel::SubagentIpc);
             assert_eq!(node.language(), ScenarioLanguage::English);
             assert!(node.session.actor.actor_traits.is_empty());
@@ -175,7 +175,7 @@ proptest! {
             prop_assert!(!matches!(node.oracle, portia_nursery::NodeOracleSpec::ChitchatAsk));
             prop_assert!(node.session.actor.actor_traits.is_empty());
             prop_assert!(node.turn_hazards.is_empty());
-            prop_assert!(node.scenario.is_some());
+            prop_assert_eq!(node.scenario.arc, tree.world.operational().story_arc());
             prop_assert!(
                 SqlPromptLexemeScanner::verify_prompt_contract(
                     &node.prompt_contract,

@@ -41,7 +41,7 @@ fn ensure_shared_portfolio_audited() {
             *families.entry(physical.state.projection.arc()).or_insert(0) += 1;
             *acts.entry(tree.act.slug()).or_insert(0) += tree.nodes.len();
             for (depth, (node, beat)) in tree.nodes.iter().zip(StoryBeat::ALL).enumerate() {
-                let turn = node.scenario.as_ref().unwrap();
+                let turn = &node.scenario;
                 assert_eq!(turn.arc, physical.state.projection.arc());
                 assert_eq!(turn.beat, beat);
                 assert_eq!(node.parent_node_id(), depth.checked_sub(1));

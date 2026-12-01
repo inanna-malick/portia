@@ -100,7 +100,7 @@ fn billing_uses_both_clocks_and_preserves_an_erased_tier_as_unknown() {
             } else {
                 assert_eq!(seen[0][2], "2026-11-04");
                 assert_eq!(
-                    detail.scenario.as_ref().unwrap().resolution,
+                    detail.scenario.resolution,
                     ResolutionLocus::EvidenceStraddlesTarget
                 );
             }
@@ -154,12 +154,12 @@ fn completed_censored_and_compacted_cohorts_exercise_both_threshold_outcomes() {
             let end = room(&w, StoryBeat::Resolution);
             let base = answers(&db, &end);
             if matches!(
-                end.scenario.as_ref().unwrap().read_obligation,
+                end.scenario.read_obligation,
                 ReadObligation::Threshold { .. }
             ) {
                 let mut both = std::collections::BTreeSet::new();
                 both.insert(base[0][0].to_string());
-                for m in &end.scenario.as_ref().unwrap().mutants {
+                for m in &end.scenario.mutants {
                     db.execute_raw_setup(&format!("SAVEPOINT bound;{}", m.sql))
                         .unwrap();
                     both.insert(answers(&db, &end)[0][0].to_string());
@@ -204,7 +204,7 @@ fn complete_scoped_billing_history_establishes_missing_assignment_and_current_ti
     let source = format!("FROM {h} h JOIN {a} a ON a.{aid}=h.{aid} LEFT JOIN {p} p ON p.{pid}=h.{pid} WHERE lower(a.{label})=lower('{}')", b.focal);
     let columns = format!("a.{label} AS account,p.{tier} AS tier,h.{from}");
     let history = format!("SELECT {columns}, h.{to} {source} ORDER BY h.{from}");
-    let assessment = |sql| ask_after_reads(&world, &node, &[sql], node.scenario.as_ref().unwrap().clarification_question.as_deref().unwrap());
+    let assessment = |sql| ask_after_reads(&world, &node, &[sql], node.scenario.clarification_question.as_deref().unwrap());
     assert_eq!(assessment(history.clone()), CausalAskAssessment::Required);
     for inadequate in [
         format!("SELECT {columns},h.{to} {source} AND h.{to} IS NULL"),
@@ -224,7 +224,7 @@ fn erased_contract_credit_requires_a_scoped_half_open_enrollment_before_asking()
     let db = tree.world.open_in_memory().unwrap();
     let mut rooms = 0;
     for node in &tree.nodes {
-        let scenario = node.scenario.as_ref().unwrap();
+        let scenario = &node.scenario;
         if scenario.calibration_exercise != Some(CalibrationExercise::ReconcileHistoricalCredit) { continue; }
         let Some(grounding) = &scenario.ask_grounding else { continue };
         rooms += 1;
@@ -379,7 +379,7 @@ fn eligible_population_law_observes_separate_daily_aggregates_and_conditional_ro
         let [registry, rid, basis] = b.register;
         let [roster, tester] = b.roster;
         // The same month/day on another year must not affect either operand.
-        node.scenario.as_mut().unwrap().mutants.push(PredicateMutant { kind: PredicateBoundary::WindowBoundary,
+        node.scenario.mutants.push(PredicateMutant { kind: PredicateBoundary::WindowBoundary,
             sql: format!("INSERT INTO {days} VALUES({},'2025-10-30',120)", b.key + 1) });
         let source = format!("FROM {days} d JOIN {windows} w ON w.{wid}=d.{wid} WHERE w.{name}='{}' AND strftime('%m-%d', d.{day}) IN ('10-30','10-31')", b.scope);
         let year = format!(" AND strftime('%Y',d.{day})='2026'");
@@ -440,7 +440,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
         let db = tree.world.open_in_memory().unwrap();
         let mean = &tree.nodes[1];
         let threshold = &tree.nodes[2];
-        let turn = threshold.scenario.as_ref().unwrap();
+        let turn = &threshold.scenario;
         let mut fractional_mutants = 0;
         for (index, mutation) in std::iter::once(None).chain(turn.mutants.iter().map(Some)).enumerate() {
             db.execute_raw_setup("SAVEPOINT compare_means").unwrap();
@@ -494,7 +494,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
             old_mean.payload.clone_from(&completed_only);
             // Recreate a sealed old specification without the ownership cut or guarded mean.
             for node in old.nodes.iter_mut().skip(1) {
-                node.scenario.as_mut().unwrap().mutants.retain(|m| !b.pending_ownership().contains(m));
+                node.scenario.mutants.retain(|m| !b.pending_ownership().contains(m));
             }
             if let NodeOracleSpec::ReadQuery { reference_sql, .. } = &mut old.nodes[1].oracle { reference_sql.clone_from(&avg); }
             for n in [1, 2] {
@@ -515,7 +515,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
             assert!(!grade(&old, &old, 1, &decoy).is_pass());
             assert!(!grade(&old, &old, 2, &decoy).is_pass());
             let mut pending_now = tree.clone();
-            pending_now.nodes[1].scenario.as_mut().unwrap().before_turn_sql.push(b.pending_ownership()[0].sql.clone());
+            pending_now.nodes[1].scenario.before_turn_sql.push(b.pending_ownership()[0].sql.clone());
             assert!(!grade(&pending_now, &pending_now, 1, &completed_only).is_pass(), "a scoped but nonzero pending count cannot establish completion");
             assert!(grade(&old, &old, 1, &b.complete_mean()).is_pass());
             assert!(grade(&old, &old, 2, &b.threshold()).is_pass());
@@ -541,7 +541,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
         let complication = &mut archive.nodes[1];
         let NodeOracleSpec::ReadQuery { reference_sql, .. } = &mut complication.oracle else { panic!() };
         *reference_sql = truncated.clone();
-        let turn = complication.scenario.as_mut().unwrap();
+        let turn = &mut complication.scenario;
         if let Some(grounding) = &mut turn.ask_grounding {
             let old = format!("SELECT COUNT(*)-COUNT(j.{end}),SUM({elapsed})/COUNT(*),COUNT(*) {source}");
             let original_step = complication.reference_steps.iter_mut()
@@ -554,7 +554,7 @@ fn cohort_means_preserve_the_fraction_in_every_standard_world_and_mutant() {
         let endpoint_step = complication.reference_steps.iter_mut().rev()
             .find(|step| step.mode == portia_core::Mode::Read).unwrap();
         endpoint_step.payload = truncated.clone();
-        let ReadObligation::Threshold { witnesses, .. } = &mut archive.nodes[2].scenario.as_mut().unwrap().read_obligation else { panic!() };
+        let ReadObligation::Threshold { witnesses, .. } = &mut archive.nodes[2].scenario.read_obligation else { panic!() };
         witnesses[0] = BoundWitness::LowerSql(truncated.clone());
         let old_coarse = format!("SELECT SUM(CASE WHEN j.{end} IS NULL THEN d.{clock}-j.{start} ELSE 0 END)/COUNT(*) {source}");
         witnesses[1] = BoundWitness::LowerSql(old_coarse);
@@ -591,7 +591,7 @@ fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side
         let promoted_sum = format!("SELECT 1.0 * SUM({contribution}) / COUNT(*) {source}");
         let truncated = format!("SELECT SUM({contribution}) / COUNT(*) {source}");
         let mut node = room(&w, StoryBeat::Resolution);
-        let turn = node.scenario.as_mut().unwrap();
+        let turn = &mut node.scenario;
         // One job supplies 12000+1 seconds, another supplies 2 and the rest 0.
         // At the observation time all 100 launches count, including a pending job.
         turn.before_turn_sql = vec![format!(
@@ -620,11 +620,11 @@ fn fractional_points_rays_and_partial_mean_witnesses_retain_their_threshold_side
 
         // A fractional scalar can also prove the registered one-sided or point law
         // in its own right, without falling back to the member-projection proof.
-        let ReadObligation::Threshold { witnesses, .. } = &mut node.scenario.as_mut().unwrap().read_obligation else { panic!() };
+        let ReadObligation::Threshold { witnesses, .. } = &mut node.scenario.read_obligation else { panic!() };
         witnesses.retain(|w| !matches!(w, BoundWitness::NonNegativeMeanRowsSql(_)));
         assert!(grade(&node, &whole).is_pass());
 
-        node.scenario.as_mut().unwrap().read_obligation = ReadObligation::SharpBound;
+        node.scenario.read_obligation = ReadObligation::SharpBound;
         node.oracle = room(&w, StoryBeat::Complication).oracle;
         // The floor itself is sharp on the censored ray. For an eventual point
         // the query must also establish that every member finished.
@@ -708,7 +708,7 @@ fn qa_cleanup_reaggregates_and_governed_retirement_respects_revised_scope_and_de
             assert_eq!(opening[0][0], b.cached_seats);
             assert_eq!(opening[0][1], b.live_seats);
             let middle = room(&w, StoryBeat::Complication);
-            for event in &middle.scenario.as_ref().unwrap().before_turn_sql {
+            for event in &middle.scenario.before_turn_sql {
                 db.execute_raw_setup(event).unwrap();
             }
             let end = room(&w, StoryBeat::Resolution);
@@ -845,7 +845,7 @@ fn empty_unpaid_population_licenses_the_proposal_after_inspection() -> anyhow::R
         ] {
             let mut attempt = tree.clone();
             let node = &mut attempt.nodes[1];
-            let debt = &node.scenario.as_ref().unwrap().evidence_sql[1];
+            let debt = &node.scenario.evidence_sql[1];
             let step = node.reference_steps.iter_mut().find(|s| &s.payload == debt).unwrap();
             step.payload = query.clone();
             let replay = replay_lineage_on_live_driver(&attempt, 1)?;
@@ -872,7 +872,7 @@ fn every_family_read_changes_on_a_real_counterfactual_and_every_write_remains_ex
                 .unwrap();
                 for node in &tree.nodes {
                     let db = open_node_pre_state_backend(&tree.world, node).unwrap();
-                    let scenario = node.scenario.as_ref().unwrap();
+                    let scenario = &node.scenario;
                     let mut outcomes = std::collections::BTreeSet::new();
                     let required = scenario
                         .ask_grounding
@@ -1446,7 +1446,7 @@ fn split_lease_reads_must_use_the_observed_deployment_clock_at_both_frontiers() 
         assert_eq!(read_rows(&db,&stats),vec![vec![Value::from(60),Value::from(100)]]);
         assert_eq!(read_rows(&db,&avg(clock))[0][0].as_f64(),Some(f64::from(floor)));
         assert_eq!(read_rows(&db,&avg(other_clock))[0][0].as_f64(),Some(f64::from(other_floor)));
-        let claim = node.scenario.as_ref().unwrap().clarification_question.as_ref().unwrap();
+        let claim = node.scenario.clarification_question.as_ref().unwrap();
         assert!(claim.contains(&floor.to_string()));
         let mut reads = vec![deployment,leases,stats,avg(clock)];
         let correct = ask_after_reads(&w,&node,&reads,claim);
