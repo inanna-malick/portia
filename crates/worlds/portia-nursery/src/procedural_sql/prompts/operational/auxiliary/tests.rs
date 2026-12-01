@@ -11,7 +11,11 @@ fn check_forms(node: &ScenarioBranchNode, bodies: &[String]) {
     assert_eq!(bodies.first().map(String::as_str), Some(source));
     assert_eq!(
         bodies.iter().collect::<BTreeSet<_>>().len(),
-        6,
+        if node.session.channel.is_subagent() {
+            7
+        } else {
+            6
+        },
         "{source}: {bodies:?}"
     );
     let numbers = |text: &str| {
@@ -58,7 +62,11 @@ fn public_calibration_forms_match_across_physical_arms_and_lineages() -> Result<
     for ((ipc, source), directives) in &seen {
         if *ipc {
             if let Some(colleague) = seen.get(&(false, source.clone())) {
-                assert_ne!(colleague[1..], directives[1..], "IPC reused the colleague alternative set: {source}");
+                assert_ne!(
+                    colleague[1..],
+                    directives[1..],
+                    "IPC reused the colleague alternative set: {source}"
+                );
                 shared_originals += 1;
             }
         }

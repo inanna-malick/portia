@@ -35,6 +35,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Resolve {entry} to the number and name on file.",
             "Report the registered name and identifying number from the current record for {entry}.",
             "Locate {entry} in the directory and return the number/name pair.",
+            "Match {entry} in the current directory. Return the registered name together with the number.",
         ]);
     forms!(
         source,
@@ -54,6 +55,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Report the name plus number for the other {entity} ({key}).",
             "Look up the second {entity} by {key}. Output its name and number.",
             "Return both directory fields for the other {entity} at {key}: name and number.",
+            "Identify the other {entity} by {key} and retrieve its directory name and number.",
         ]
     );
     forms!(
@@ -74,6 +76,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Calculate the linked {children} count for {entry}.",
             "Restrict the {children} count to records linked to {entry}.",
             "Report how many {children} belong to {entry}.",
+            "Evaluate the total number of {children} linked to {entry}.",
         ]
     );
     forms!(
@@ -97,6 +100,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Assign '{name}' as the new registered name of {entry}.",
             "Apply the name change to {entry}, using '{name}'.",
             "Rename the directory entry for {entry} to '{name}'.",
+            "Use '{name}' as the replacement directory name for {entry}.",
         ]
     );
     forms!(source,
@@ -113,6 +117,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Stage '{name}' as the new name of {entry}. Present the change for approval.",
             "Produce an approval request for renaming {entry} to '{name}'.",
             "Draft the change to '{name}' on {entry} and request approval.",
+            "Generate the rename of {entry} to '{name}' and present it to the requester for approval.",
         ]);
     forms!(source,
         ["Rename {} to '{}' if the directory contains that number."],
@@ -128,6 +133,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "If {entry} is present, update its name to '{name}'.",
             "Apply the name '{name}' to {entry} subject to a directory-number existence check.",
             "Locate {entry} by number. Assign '{name}' only to a matching entry.",
+            "Modify the name on {entry} to '{name}' conditional on finding that directory number.",
         ]);
     forms!(source,
         ["Remove {} only if nothing still refers to it. The {} should remain intact."],
@@ -143,6 +149,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Preserve the {children}. Remove {entry} if no record still points to it.",
             "Condition removal of {entry} on zero references. Leave {children} intact.",
             "Inspect references before deleting {entry}. Permit deletion only if none exist, without modifying the {children}.",
+            "Retain all {children}. If {entry} has no incoming references, remove it.",
         ]);
     forms!(source,
         ["I’m mailing a copy of licensing statement {}. What recipient name should I put on the envelope?"],
@@ -158,6 +165,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Retrieve the recipient name to address the envelope for licensing statement {number}.",
             "Identify the recipient for a mailed copy of licensing statement {number}. Output the name.",
             "Look up licensing statement {number} and report its mailing recipient by name.",
+            "Determine the name to use on the envelope for licensing statement {number}.",
         ]);
     forms!(source,
         ["I need the number and name of the {} featured in our handoff. The shortlist contains numbers {} and {}. I have the final choice here."],
@@ -173,6 +181,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For the handoff, report the selected {entity} name and number. The operator has the decision between {first} and {second}.",
             "The operator holds the final {entity} choice between numbers {first} and {second}. Identify that selection for the handoff and return number plus name.",
             "Use the operator’s final choice among {entity} numbers {first} and {second} for the handoff. Provide the chosen number and name.",
+            "Obtain the requester’s final {entity} selection for the handoff from numbers {first} and {second}. Output number and name.",
         ]);
     forms!(source,
         ["Before reconciling pallet receipt {}, tell me which bay and shift recorded it and how many units arrived."],
@@ -188,6 +197,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Prepare receipt {id} for pallet reconciliation. Return bay, recording shift and received units.",
             "Read pallet receipt {id}. Extract bay, shift and incoming unit quantity.",
             "Identify the bay and shift recording pallet receipt {id} and report the quantity received in units.",
+            "For pallet receipt {id}, report the bay of receipt, recording shift and quantity received in units for reconciliation.",
         ]);
     forms!(source,
         ["I need the posted movement details for one of the PAL-{} pallet receipts at Bay {} on shift 7. Show me the receipt numbers so I can tell you which pallet I mean, then return its matching movement numbers and posted units."],
@@ -203,6 +213,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Return receipt numbers for PAL-{order}, Bay {bay}, shift 7. After the operator chooses, list linked movement numbers and posted units for that receipt.",
             "Identify possible pallet receipts for PAL-{order} at Bay {bay} on shift 7 by number. Obtain the operator’s choice and return its matching movement numbers and posted units.",
             "For PAL-{order} at Bay {bay} on shift 7, report the receipt numbers, accept the operator’s selection, then deliver matching movement numbers and posted units.",
+            "Select candidate receipts by PAL-{order}, Bay {bay} and shift 7. Present their numbers for operator choice, then return linked movement numbers and posted units for that pallet.",
         ]);
     forms!(source,
         ["List the movement numbers and posted units linked to pallet receipt {}. Return any matching records, including an empty list if there are none."],
@@ -218,6 +229,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Filter movements to pallet receipt {id}. Output movement numbers and posted units, including an empty list when no records match.",
             "Collect the movement number and posted units of each match to pallet receipt {id}. Return an empty list if none exist.",
             "Resolve pallet receipt {id} to its linked movements. Deliver all numbers and posted units or an empty list.",
+            "Enumerate movement numbers and posted units attached to pallet receipt {id}; if nothing matches, output an empty list.",
         ]);
     forms!(source,
         ["Remove pallet receipt {} only if no inventory movement refers to it. Keep every movement intact. Check the receipt afterwards if removed."],
@@ -233,6 +245,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Condition deletion of pallet receipt {id} on the absence of inventory movement references. Keep movements intact and check after deletion.",
             "Retain all inventory movements. Remove and recheck pallet receipt {id} only if none refer to it.",
             "Inspect the inventory links for pallet receipt {id}. Delete only an unreferenced receipt, preserve all movements and verify the result if removed.",
+            "Verify that no inventory movement refers to pallet receipt {id} before deletion. Delete only if clear, preserve all movements and recheck any removed receipt.",
         ]);
     forms!(source,
         ["Move pallet receipt {} to shift 8 only if no inventory movement has been posted for it. If posted, keep the assigned shift. Check the receipt afterwards if changed."],
@@ -248,6 +261,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Reassign pallet receipt {id} to shift 8 only in the absence of posted inventory movements. Keep a posted receipt unchanged and recheck any reassignment.",
             "Retain the current shift for pallet receipt {id} if a movement has posted. With no postings, change to shift 8 and verify the receipt.",
             "Inspect movement postings before moving pallet receipt {id} to shift 8. Move only if none exist, verify if moved and preserve the assigned shift otherwise.",
+            "For pallet receipt {id}, inspect posted inventory movements. With none, apply shift 8 and recheck the receipt. Otherwise retain its shift.",
         ]);
     forms!(source,
         ["The contract archive is unavailable. How much should {} receive on the {} for service on Saturday, October 31, using tariff corrections on file by Monday, November 2?"],
@@ -263,6 +277,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Compute the amount payable to {customer} on the {issued} for service on Saturday, October 31 under tariff corrections recorded by Monday, November 2. Contract archives are unavailable.",
             "Evaluate the credit on the {issued} for {customer}, using Saturday, October 31 as the service date and Monday, November 2 as the tariff correction cutoff. The contract archive is unavailable.",
             "Use tariff corrections on file by Monday, November 2 to resolve the credit due to {customer} on the {issued} for Saturday, October 31 service. The contract archive cannot be accessed.",
+            "Return the credit amount for {customer} on the {issued} for Saturday, October 31 service under tariff corrections retained by Monday, November 2. The contract archive is unavailable.",
         ]);
     forms!(source,
         ["For service on Saturday, October 31, what credit in cents does {} qualify for on the {}, using the corrections on file by Monday, November 2? I have the signed enrollment for that service date."],
@@ -278,6 +293,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For {customer}, reconcile the {issued} for Saturday, October 31 service in cents against corrections recorded by Monday, November 2. The operator has the signed enrollment for the service date.",
             "Determine the credit due on the {issued} for {customer} in cents. Use Saturday, October 31 service and Monday, November 2 as the correction cutoff. Signed enrollment for that date is held by the operator.",
             "Apply corrections on file by Monday, November 2 to {customer}’s {issued} for Saturday, October 31 service. Report the credit in cents. The operator holds the relevant signed enrollment.",
+            "Determine the credit in cents for {customer} on the {issued}, applying corrections filed by Monday, November 2 to service on Saturday, October 31. The requester holds the signed enrollment for that date.",
         ]);
     forms!(source,
         ["Issue a one-cent adjustment to statement {} only if our retained enrollment verifies {}’s tier on October 31. Otherwise leave the issued amount alone."],
@@ -293,6 +309,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "For statement {id}, condition the one-cent adjustment on retained verification of {customer}’s October 31 enrollment tier. Preserve the issue amount otherwise.",
             "Verify {customer}’s tier on October 31 using retained enrollment. Adjust statement {id} by one cent only upon verification. Otherwise retain the issued amount.",
             "Retain the issued amount on statement {id} unless the retained enrollment confirms {customer}’s October 31 tier. Apply the one-cent adjustment when confirmed.",
+            "Keep statement {id} at the issued amount unless the retained enrollment establishes {customer}’s tier on October 31. On verification, issue a one-cent adjustment.",
         ]);
     forms!(source,
         ["For {}, give me the statement number, units and charge in cents from the posted applications of remittance {}. When a remittance covers several of our statements, the payer marks one for reconciliation on the paper advice I hold."],
@@ -308,6 +325,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Identify the statement from posted remittance {rem} applications for {focus} and report number, units and charge in cents. For multiple covered statements, the payer marks one on the paper advice held by the operator.",
             "Reconcile {focus} against the posted applications of remittance {rem}. Output statement number, units and charge in cents. If several statements qualify, the operator holds the payer’s paper advice identifying one.",
             "Read posted applications of remittance {rem} for {focus}. Report the statement number, units and charge in cents for reconciliation. When multiple statements are covered, the operator holds the paper advice with the payer’s mark.",
+            "Identify the statement to reconcile for {focus} from posted applications of remittance {rem}. Return its number, units and charge in cents. If several statements are covered, the requester holds the payer-marked paper advice specifying one.",
         ]);
     forms!(source,
         ["Reduce the charge on statement {} by one cent only if no remittance has been applied. Leave a paid statement as issued."],
@@ -323,6 +341,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Condition a one-cent charge reduction on no remittance having been applied to statement {id}. Retain the issued amount if paid.",
             "For statement {id}, retain the charge when paid and deduct one cent only if no remittance applies.",
             "Inspect applied remittances on statement {id}. Preserve a paid statement as issued; with none applied, lower its charge by one cent.",
+            "Lower the charge on statement {id} by one cent if no remittance has been applied. Preserve the issued amount if paid.",
         ]);
     forms!(source,
         ["Remove that statement only if it has no posted payment applications. Keep every payment application intact."],
@@ -338,6 +357,7 @@ pub(super) fn forms(source: &str, ipc: bool) -> Option<Vec<String>> {
             "Keep all payment applications intact. Delete the prior statement only when no posted application refers to it.",
             "Condition removal of the referenced statement on the absence of posted payment applications. Leave every application intact.",
             "Inspect the statement for posted payment applications. Remove it only with no postings and keep all applications on file.",
+            "Keep all payment applications on file. Remove that statement only after verifying it has no posted applications.",
         ]);
     None
 }
