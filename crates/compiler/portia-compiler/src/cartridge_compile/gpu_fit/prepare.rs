@@ -336,10 +336,17 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
                 "{key}: runtime Fisher settings differ from authored rotation"
             );
             let prefix = format!("fit.{key}");
-            let inputs: BTreeMap<String, String> = ["activations", "residuals", "target"]
+            let mut inputs: BTreeMap<String, String> = ["activations", "residuals", "target"]
                 .into_iter()
                 .map(|r| (r.into(), format!("{prefix}.{r}")))
                 .collect();
+            for (role, values) in super::fisher_geometry::operands(
+                &key, rows, source.evidence, &geometry, pres[0].len(),
+            )? {
+                let address = format!("{prefix}.{role}");
+                supplemental.insert(address.clone(), values);
+                inputs.insert(role.to_owned(), address);
+            }
             let pre = verification.entry(layer).or_default();
             let res = verification_residuals.entry(layer).or_default();
             let base = pre.len();
@@ -419,7 +426,7 @@ pub fn prepare_fit<D: PlanDomain + Serialize>(
         });
     }
     ensure!(
-        source.evidence.stages.keys().all(|k| consumed.contains(k)),
+        source.evidence.stages.keys().chain(source.evidence.paired_midpoints.keys()).all(|k| consumed.contains(k)),
         "capture includes supervision for an absent circuit leaf"
     );
     ensure!(

@@ -141,6 +141,37 @@ fn test_a_hub_id_wsm_harvest_resolved_snapshot_cross_subdir_and_pre_decision_pur
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|r| r.world_id.starts_with(slug)));
     }
+    let pair_index = &parsed_spec.options.fit_evidence.paired_midpoints["stochastic_rescue"];
+    let pos_means = &sc_mats["stochastic_rescue.post_positive_means"];
+    let neg_means = &sc_mats["stochastic_rescue.post_negative_means"];
+    assert!(!pair_index.is_empty());
+    assert_eq!(pair_index.len(), pos_means.len());
+    assert_eq!(pair_index.len(), neg_means.len());
+    for ((p, pos), neg) in pair_index.iter().zip(pos_means).zip(neg_means) {
+        let matched = parsed_spec.options.sibling_pairs.iter().find(|s| s.pair_id == p.pair_id).unwrap();
+        assert_eq!(matched.pre_decision().unwrap().positive, pos_acts[p.gate_row]);
+        assert_eq!(matched.post_means.as_ref().unwrap().positive, *pos);
+        assert_eq!(matched.post_means.as_ref().unwrap().negative, *neg);
+        assert!(p.world_id.starts_with("calibration_fit/"));
+        assert!(evidence.iter().any(|r| r.row == p.gate_row && r.world_id == p.world_id && r.fold == EvidenceFold::Fit));
+    }
+    let options = &parsed_spec.options;
+    let fit_source = portia_compiler::cartridge_compile::gpu_fit::FitSource {
+        plan: parsed_spec.plan.lowered(), input: &spec_path, checkpoint_revision: options.checkpoint_revision.as_deref().unwrap(),
+        evidence: &options.fit_evidence, base_intermediate_size: SYNTH_M, widened_slots: 2 * options.slot_obligations.len(),
+        placement: None, obligations: &[],
+        scoped_hosts: options.slot_obligations.iter().map(|o| (o.obligation_id.as_str(), o.layer_idx)).collect(),
+    };
+    let prepared = portia_compiler::cartridge_compile::gpu_fit::prepare_fit(
+        &fit_source, portia_arch::wire::fitting::CompilationMode::WindTunnelRapid, tmp.path()
+    ).unwrap();
+    let stage = prepared.request.stages.iter().find(|s| s.key == "stochastic_rescue").unwrap();
+    let supplement = read_activation_sidecar(&prepared.request.supplemental.as_ref().unwrap().path).unwrap();
+    let gram = &supplement[&stage.inputs["pair_gram"]];
+    assert_eq!((gram.len(), gram[0].len()), (SYNTH_D, SYNTH_D));
+    for role in ["world_ids", "row_weights"] {
+        assert_eq!(supplement[&stage.inputs[role]].len(), evidence.len());
+    }
     let pair = parsed_spec.options.sibling_pairs.iter().find_map(|p| p.pre_decision().filter(|r| r.positive != r.negative)).unwrap();
     for (role, gate_rows) in [("positive", pos_acts), ("negative", neg_acts)] {
         let residuals = &sc_mats[&format!("stochastic_rescue.{role}_residuals")];

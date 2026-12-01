@@ -109,6 +109,16 @@ pub struct HarvestFitRow {
     pub witness: HarvestFitWitness,
 }
 
+impl HarvestFitRow {
+    fn world_id(&self) -> String {
+        let r = &self.root;
+        format!(
+            "{}/{}/{}/{}",
+            r.partition, r.domain, r.root_seed, r.root_index
+        )
+    }
+}
+
 /// Index i addresses row i of both obligation-scoped safetensors matrices. Repeated
 /// stochastic continuations of the same root remain a single independent world.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +267,67 @@ impl GateRows {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PairedPostMeans {
+    pub positive: Vec<Vec<f64>>,
+    pub negative: Vec<Vec<f64>>,
+    pub pairs: Vec<portia_compiler::cartridge_compile::gpu_fit::FitSiblingPair>,
+}
+
+/// Bind the post-decision observations to the exact pre-decision pair selected for this gate.
+pub(super) fn paired_post_means(
+    groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
+    siblings: &[SiblingPairObservation],
+    layer: usize,
+) -> Result<BTreeMap<HarvestSupervisionMode, PairedPostMeans>> {
+    use portia_compiler::cartridge_compile::gpu_fit::FitSiblingPair;
+    use portia_core::relay::protocol::LayerHookPoint;
+    let by_id: BTreeMap<_, _> = siblings.iter().map(|p| (&p.pair_id, p)).collect();
+    ensure!(
+        by_id.len() == siblings.len(),
+        "duplicate physical sibling IDs"
+    );
+    let mut output = BTreeMap::new();
+    for (&mode, group) in groups {
+        let mut measured = PairedPostMeans::default();
+        for (gate_row, row) in group.provenance.iter().enumerate() {
+            if !row.root.partition.is_allowed_for_fit() {
+                continue;
+            }
+            let HarvestFitWitness::Sibling { pair_id } = &row.witness else {
+                continue;
+            };
+            let sibling = by_id
+                .get(pair_id)
+                .context("gate row references missing physical sibling")?;
+            let Some(means) = &sibling.post_means else {
+                continue;
+            };
+            let gate = sibling
+                .pre_decision()
+                .context("paired suffix means have no fit cursor")?;
+            ensure!(
+                sibling.layer_idx == Some(layer)
+                    && sibling.hook_point == Some(LayerHookPoint::PreMlpNormalized)
+                    && gate.positive == group.on[gate_row]
+                    && gate.negative == group.off[gate_row],
+                "paired suffixes disagree with measured gate cursor"
+            );
+            measured.pairs.push(FitSiblingPair {
+                pair_id: pair_id.clone(),
+                world_id: row.world_id(),
+                gate_row,
+            });
+            measured.positive.push(means.positive.clone());
+            measured.negative.push(means.negative.clone());
+        }
+        if !measured.pairs.is_empty() {
+            output.insert(mode, measured);
+        }
+    }
+    Ok(output)
+}
+
 pub(super) fn fit_evidence(
     groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
 ) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
@@ -272,12 +343,8 @@ pub(super) fn fit_evidence(
                 .enumerate()
                 .flat_map(|(row, provenance)| {
                     let pack = provenance.pack.slug();
-                    let r = &provenance.root;
-                    let world_id = format!(
-                        "{}/{}/{}/{}",
-                        r.partition, r.domain, r.root_seed, r.root_index
-                    );
-                    let fold = if r.partition.is_allowed_for_fit() {
+                    let world_id = provenance.world_id();
+                    let fold = if provenance.root.partition.is_allowed_for_fit() {
                         EvidenceFold::Fit
                     } else {
                         EvidenceFold::Guard

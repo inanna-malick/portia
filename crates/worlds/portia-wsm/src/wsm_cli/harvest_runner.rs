@@ -285,6 +285,13 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
     let mut sidecar_map: BTreeMap<String, &[Vec<f64>]> = BTreeMap::new();
     sidecar_map.insert("geometry.norm_weight".to_string(), norm_mat.as_slice());
     let mut fit_evidence = supervision::fit_evidence(&groups);
+    let paired_means = supervision::paired_post_means(&groups, &sibling_pairs, inspect_layer)?;
+    for (&mode, measured) in &paired_means {
+        let key = mode.obligation();
+        sidecar_map.insert(format!("{key}.post_positive_means"), &measured.positive);
+        sidecar_map.insert(format!("{key}.post_negative_means"), &measured.negative);
+        fit_evidence.paired_midpoints.insert(key.to_owned(), measured.pairs.clone());
+    }
     for (&mode, group) in &groups {
         if !bg_rows.is_empty() {
             use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, EvidenceRow};
