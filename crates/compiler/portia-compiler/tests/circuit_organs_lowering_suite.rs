@@ -1269,79 +1269,21 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         // Reopen a serialized fitter result with one hash-bound sidecar per pass. The producer
         // gets array positions from the allocation; the archive contains no process-local handles.
         use portia_compiler::lowering::{
-            ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, ReceiverInput,
+            ArchivedStage, ArchivedStagePass, ReceiverInput,
             StageEvidenceArchive,
         };
-        use portia_compiler::numerics::activation_sidecar::write_f64_row_matrices_sidecar;
         let tmp = tempfile::tempdir().unwrap();
         let schedule = circuit.capture_plan().unwrap();
         let mut tapes = Vec::new();
-        let mut encode = |stage: &portia_compiler::ir::CaptureStageSpec,
-                          p: bool,
-                          r: &CaptureRegistry,
-                          t: &StageReplay| {
-            let mut tensors = BTreeMap::new();
-            let mut inputs = Vec::new();
-            for (idx, key) in stage.receiver_inputs(&alloc).into_iter().enumerate() {
-                let mat = match key {
-                    ReceiverInput::On(t, l) => &r.resolve(t, l).unwrap().on_cursor_pre_mlp,
-                    ReceiverInput::Residual(t, l) => &r.resolve(t, l).unwrap().pos_residuals,
-                    ReceiverInput::Off(t, l) => &r.resolve(t, l).unwrap().off_cursor_pre_mlp,
-                    ReceiverInput::OffResidual(t, l) => r.off_residuals(t, l).unwrap(),
-                    _ => unreachable!(),
-                };
-                let name = format!("receiver.{idx}");
-                tensors.insert(
-                    name.clone(),
-                    (0..mat.nrows())
-                        .map(|n| mat.row(n).to_vec())
-                        .collect::<Vec<_>>(),
-                );
-                let history = t.histories.iter().find(|h| h.input == key).unwrap();
-                let rows = history
-                    .rows
-                    .iter()
-                    .map(|h| {
-                        if let Some(i) = tapes.iter().position(|t| t == h) {
-                            i
-                        } else {
-                            let id = tapes.len();
-                            tapes.push(h.clone());
-                            id
-                        }
-                    })
-                    .collect();
-                inputs.push(ArchivedReceiverRows {
-                    tensor: name,
-                    history_indices: rows,
-                    polarities: Vec::new(),
-                });
-            }
-            let file = tmp
-                .path()
-                .join(format!("stage-{}-{p}.safetensors", stage.stage_index));
-            write_f64_row_matrices_sidecar(
-                &file,
-                &tensors
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.as_slice()))
-                    .collect(),
-            )
-            .unwrap();
-            let (binding, _) =
-                portia_compiler::ir::bind_and_verify_activation_sidecar(&file, None, None).unwrap();
-            ArchivedStagePass {
-                executable_sha256: t.executable_sha256.clone(),
-                sidecar: binding,
-                inputs,
-            }
+        let mut encode = |stage: &portia_compiler::ir::CaptureStageSpec, r: &CaptureRegistry, t: &StageReplay| {
+            ArchivedStagePass::record(stage, &alloc, r, t, &mut tapes, tmp.path()).unwrap()
         };
         let mut archive_stages = Vec::new();
         for (stage, obs) in schedule.stages.iter().zip(&evidence) {
             archive_stages.push(ArchivedStage {
                 receiver_groups: stage.receiver_groups.clone(),
-                predecessor: encode(stage, false, obs.predecessor.0, obs.predecessor.1),
-                deployed: obs.deployed.map(|(r, t)| encode(stage, true, r, t)),
+                predecessor: encode(stage, obs.predecessor.0, obs.predecessor.1),
+                deployed: obs.deployed.map(|(r, t)| encode(stage, r, t)),
             });
         }
         let plan_sha = "a".repeat(64);

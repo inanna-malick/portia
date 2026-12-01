@@ -56,6 +56,103 @@ fn invalid(detail: impl Into<String>) -> V2CompilerError {
 }
 
 impl ArchivedStagePass {
+    /// Record the callback's measured receiver tensors, using the same order and token histories
+    /// as the physical verifier. Content-addressed sidecars can be reused across resumed captures.
+    pub fn record(
+        stage: &CaptureStageSpec,
+        allocation: &RegisterAllocationPlan,
+        registry: &CaptureRegistry,
+        replay: &StageReplay,
+        histories: &mut Vec<CaptureHistory>,
+        directory: &Path,
+    ) -> Result<Self, V2CompilerError> {
+        use crate::numerics::activation_sidecar::{
+            activation_sidecar_digests, write_f64_sidecar_views, SidecarRows,
+        };
+        let matrices = stage.matrices(registry)?;
+        let order = stage.receiver_inputs(allocation);
+        let origins: BTreeMap<_, _> = replay
+            .histories
+            .iter()
+            .map(|r| (r.input, &r.rows))
+            .collect();
+        if order.len() != matrices.len()
+            || order.len() != origins.len()
+            || origins.len() != replay.histories.len()
+        {
+            return Err(invalid(
+                "capture histories do not cover exactly the allocated receiver inputs",
+            ));
+        }
+        let mut interned: BTreeMap<_, _> =
+            histories.iter().enumerate().map(|(i, h)| (h, i)).collect();
+        let mut added = Vec::new();
+        let mut views = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for (index, key) in order.into_iter().enumerate() {
+            let rows = origins
+                .get(&key)
+                .ok_or_else(|| invalid("missing receiver history for capture"))?;
+            let matrix = matrices
+                .get(&key)
+                .ok_or_else(|| invalid("missing allocated receiver tensor"))?;
+            if rows.len() != matrix.nrows() {
+                return Err(invalid("wrong number of capture histories"));
+            }
+            let mut history_indices = Vec::with_capacity(rows.len());
+            for h in *rows {
+                let i = *interned.entry(h).or_insert_with(|| {
+                    let i = histories.len() + added.len();
+                    added.push(h);
+                    i
+                });
+                history_indices.push(i);
+            }
+            let tensor = format!("receiver.{index}");
+            views.insert(tensor.clone(), SidecarRows::Matrix(matrix));
+            let polarities = match key {
+                ReceiverInput::On(TriggerHandle::Axis(a), layer) => {
+                    registry.resolve(a.into(), layer)?.polarities.clone()
+                }
+                _ => Vec::new(),
+            };
+            inputs.push(ArchivedReceiverRows {
+                tensor,
+                history_indices,
+                polarities,
+            });
+        }
+        let temporary =
+            tempfile::NamedTempFile::new_in(directory).map_err(|e| invalid(e.to_string()))?;
+        let logical = write_f64_sidecar_views(temporary.path(), &views)?;
+        let digests = activation_sidecar_digests(temporary.path())?;
+        if digests.logical_sha256 != logical {
+            return Err(invalid("stage writer produced inconsistent logical digest"));
+        }
+        let name = format!("stage-{}.safetensors", digests.bytes_sha256);
+        let target = directory.join(&name);
+        if let Err(e) = temporary.persist_noclobber(&target) {
+            if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(invalid(e.error.to_string()));
+            }
+            if activation_sidecar_digests(&target)?.bytes_sha256 != digests.bytes_sha256 {
+                return Err(invalid(
+                    "existing stage capture differs from its content address",
+                ));
+            }
+        }
+        histories.extend(added.into_iter().cloned());
+        Ok(Self {
+            executable_sha256: replay.executable_sha256.clone(),
+            sidecar: SidecarBindingReceipt {
+                sidecar_rel_path: name,
+                raw_safetensors_sha256: digests.bytes_sha256,
+                logical_capture_sha256: logical,
+            },
+            inputs,
+        })
+    }
+
     fn hydrate(
         &self,
         stage: &CaptureStageSpec,

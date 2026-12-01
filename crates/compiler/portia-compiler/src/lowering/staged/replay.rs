@@ -30,7 +30,7 @@ pub struct StageCaptureRequest<'a> {
 }
 
 /// Contiguous tokens actually consumed under one bank, including the receiver cursor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CaptureBankSpan {
     pub bank: CartridgeBank,
     pub token_ids: Vec<u32>,
@@ -47,7 +47,7 @@ pub enum ReceiverInput {
     BackgroundKey(KeySpanLocus, LayerIndex),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CaptureHistory {
     pub world_id: String,
     pub pack: String,
@@ -128,7 +128,7 @@ impl CaptureStageSpec {
         }
         out
     }
-    fn matrices<'a>(
+    pub(super) fn matrices<'a>(
         &self,
         registry: &'a CaptureRegistry,
     ) -> Result<BTreeMap<ReceiverInput, &'a StateMatrix>, V2CompilerError> {
