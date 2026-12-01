@@ -47,7 +47,6 @@ Paired stance captures use the category-v2 `slot_obligations[].contrastive_stanc
 - `tensor_vm` — Compatibility re-export of [`portia-tensor-vm`](../portia-tensor-vm/AGENTS.md); make VM, table, and parity changes in that crate.
 - `wire`, `error`, `model_identity` — Compatibility re-exports from [`portia-arch`](../portia-arch/AGENTS.md) (`WireCartridgeManifest<K>`, `WireSlotEntryJson`, `V2CompilerError`, `inspect_cartridge`, and `shard_hash`).
 
----
 
 ## Trunk-Grafting Guidance & Invariants
 
@@ -76,14 +75,14 @@ Physical stage capture in `lowering/staged/` mounts allocated predecessor groups
 `export_safetensors/pin_intent/transport.rs` binds the complete precursor checkpoint and cold/warm consumer evidence, verifies the physical layer-0 SwiGLU producer, and checks full-vocabulary disarmed stock logits before lowering a later recurrent reader.
 Category gate inputs can select obligation-scoped positive/negative sidecar matrices and a checked subset of sibling IDs. Missing halves, duplicate IDs and mismatched layers fail before solving.
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
-Physical stage capture in `lowering/staged/` mounts allocated predecessor groups, including their slots and inhibitors. The deployed arm reuses the same token/bank histories. Rust compares the signed BF16 receiver differences to the declared leaf bounds. For stored fitter results, `StageEvidenceArchive::measure` reopens the checksummed sidecars, reconstructs the actual mounted subsets of the published executable and verifies every receiver group.
-- `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+
+`lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
 
 `cartridge_compile/gpu_fit/grammar.rs` compiles an explicit native grammar program against its installed substrate. The ordinary sealed compile path authenticates the protocol and every Base passthrough route, checks mode overrides with the installed BPE and emits a zero-parameter manifest.
 
+`lowering/staged/calibration.rs` streams deferred target directions and margin readout vectors with the capture, and verifies identical readout coefficients, installed rail evidence and scalar thresholds between paired interventions.
 Native category realization returns typed coefficients, diagnostics and control documents in memory. Mixed builds use the global physical group IDs and allocated slots. Verified publication in `cartridge_compile/gpu_fit/publish/native.rs` stages every diagnostic control before exposing the positive manifest.
 
-`lowering/staged/native.rs` defines learned clipboard port captures at the recurrent input layernorm and at the post-attention residual readout. Held-out headwind gate matrices are matched to their declared physical worlds in the same stage replay.
 
 Category gate inputs can select obligation-scoped positive/negative sidecar matrices and a checked subset of sibling IDs. Missing halves, duplicate IDs and mismatched layers fail before solving.
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Category `scoped.rs` authenticates each gate and suffix against its signed sibling observation and physical row. Its Fisher inputs carry per-world row mass and a centered covariance from matched fit-only sibling suffixes when available. Python returns keyed tensors and measurements. Rust owns the executable.

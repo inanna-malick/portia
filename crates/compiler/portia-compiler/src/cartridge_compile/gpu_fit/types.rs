@@ -167,6 +167,29 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+/// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalFitHistories {
+    pub tapes: Vec<crate::lowering::CaptureHistory>,
+    pub rows: BTreeMap<String,Vec<Option<usize>>>,
+}
+
+impl PhysicalFitHistories {
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() }
+
+    pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
+        let mut interned=BTreeMap::new();
+        let mut out=Self::default();
+        for (key,rows) in stages {
+            out.rows.insert(key, rows.into_iter().map(|maybe| maybe.map(|row| {
+                *interned.entry(row.clone()).or_insert_with(|| { let i=out.tapes.len(); out.tapes.push(row); i })
+            })).collect());
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitSiblingPair {
@@ -181,6 +204,8 @@ pub struct FitEvidence {
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
+    #[serde(default,skip_serializing_if="PhysicalFitHistories::is_empty")]
+    pub physical_histories: PhysicalFitHistories,
     /// In capture-matrix order, each post-divergence pair names its positive and negative gate row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paired_midpoints: BTreeMap<String, Vec<FitSiblingPair>>,

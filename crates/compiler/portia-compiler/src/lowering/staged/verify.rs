@@ -20,16 +20,20 @@ fn invalid(reason: impl Into<String>) -> V2CompilerError {
     V2CompilerError::WireIntegrity(reason.into())
 }
 
-fn projected_executable(
+/// Materialize exactly the specified allocated groups, preserving their absolute slots and
+/// document-canonical IDs. An empty mount uses the unmodified checkpoint.
+pub fn project_stage_manifest(
     manifest: &WireCartridgeManifestJson,
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
-) -> Result<Option<String>, V2CompilerError> {
+) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
     if groups.is_empty() {
         return Ok(None);
     }
     let symbols = crate::ir::IrDocument::from_allocation(allocation);
     let mut projection = WireCartridgeManifestJson {
+        header: manifest.header.clone(),
+        checkpoint_compatibility: manifest.checkpoint_compatibility.clone(),
         base_intermediate_size: manifest.base_intermediate_size,
         widened_slots: manifest.widened_slots,
         ..Default::default()
@@ -53,25 +57,36 @@ fn projected_executable(
         match first.organ() {
             Organ::PinIntent { clipboard } => {
                 let canonical = symbols.published_clipboard(clipboard.clone())?;
-                let mut candidates = manifest.pin_intents.iter().filter(|spec| {
-                    if **spec == canonical {
-                        return true;
-                    }
-                    let crate::wire::RailInitPolicy::FittedSemantic(fit) = &spec.rail_init else {
-                        return false;
-                    };
-                    let rail_matches = matches!((&canonical.rail_init, canonical.layer.get(), fit.rail.is_some()),
-                        (crate::wire::RailInitPolicy::DirectNative, 0, false) |
-                        (crate::wire::RailInitPolicy::Token0SwiGlu, 1.., true));
-                    g.mount_policy == MountPolicy::PermanentStatic && rail_matches
-                        && spec.layer == canonical.layer && spec.span_close == canonical.span_close
-                        && spec.slots == canonical.slots
+                use crate::wire::RailInitPolicy as Rail;
+                let mut realized = manifest.pin_intents.iter().filter(|p| {
+                    p.layer == canonical.layer
+                        && p.slots == canonical.slots
+                        && p.span_close == canonical.span_close
+                        && (p.rail_init == canonical.rail_init
+                            || match (&canonical.rail_init, &p.rail_init) {
+                                (Rail::Token0SwiGlu, Rail::CapturedToken0SwiGlu(_)) => true,
+                                (Rail::DirectNative, Rail::FittedSemantic(real)) => {
+                                    real.rail.is_none()
+                                }
+                                (Rail::Token0SwiGlu, Rail::FittedSemantic(real)) => {
+                                    real.rail.is_some()
+                                }
+                                (
+                                    Rail::CapturedToken0SwiGlu(original),
+                                    Rail::FittedSemantic(real),
+                                ) => real.rail.as_ref() == Some(original),
+                                _ => false,
+                            })
                 });
-                let receiver = candidates.next().ok_or_else(|| invalid("allocated clipboard is absent from the executable"))?;
-                if candidates.next().is_some() {
-                    return Err(invalid("multiple fitted clipboard receivers claim the same allocation"));
+                let pin = realized
+                    .next()
+                    .ok_or_else(|| invalid("allocated clipboard is absent from the executable"))?;
+                if realized.next().is_some() {
+                    return Err(invalid(
+                        "ambiguous physical realization of an allocated clipboard",
+                    ));
                 }
-                projection.pin_intents.push(receiver.clone());
+                projection.pin_intents.push(pin.clone());
             }
             Organ::DampHeadwind { .. } => {
                 let native = manifest
@@ -134,7 +149,17 @@ fn projected_executable(
             }
         }
     }
-    Ok(Some(projection.physical_executable_sha256()?))
+    Ok(Some(projection))
+}
+
+fn projected_executable(
+    manifest: &WireCartridgeManifestJson,
+    allocation: &RegisterAllocationPlan,
+    groups: &BTreeSet<usize>,
+) -> Result<Option<String>, V2CompilerError> {
+    project_stage_manifest(manifest, allocation, groups)?
+        .map(|p| p.physical_executable_sha256())
+        .transpose()
 }
 
 /// Re-derive the schedule and projected group bytes, then replay both measured arms against the
@@ -227,7 +252,7 @@ pub(super) fn measure_stage(
         (physical, replay),
         bound,
         groups,
-        allocation_sha256,
+        (allocation, allocation_sha256),
     )
 }
 
