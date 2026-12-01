@@ -406,18 +406,6 @@ fn exact_linear_null(word: impl Iterator<Item = f32>, gamma: &[f64], axis: &[f32
     Ok(carry == 0)
 }
 
-#[cfg(test)]
-mod exact_tests {
-    use super::exact_linear_null;
-    #[test]
-    fn tied_table_checks_unequal_exponents_before_cancellation() {
-        let e = [2f32.powi(120), 1., -2f32.powi(120)];
-        assert!(!exact_linear_null(e.into_iter(), &[0.; 3], &[1.; 3]).unwrap());
-        assert!(exact_linear_null(e.into_iter(), &[0., -1., 0.], &[1.; 3]).unwrap());
-        assert!(exact_linear_null([1., 1.].into_iter(), &[0.25, 0.25], &[0.5, -0.5]).unwrap());
-    }
-}
-
 fn check_readout(
     source: &Path,
     capture: &Path,
@@ -618,4 +606,16 @@ pub(super) fn receiver(
         .rail_reader(&gamma.into_iter().map(|x| x as f32).collect::<Vec<_>>())?;
     LexicalReceiver::from_consumer_capture(&capture, "consumer", vocab, tagged.len(), rail)
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::exact_linear_null;
+    #[test]
+    fn tied_table_checks_unequal_exponents_before_cancellation() {
+        let e = [2f32.powi(120), 1., -2f32.powi(120)];
+        assert!(!exact_linear_null(e.into_iter(), &[0.; 3], &[1.; 3]).unwrap());
+        assert!(exact_linear_null(e.into_iter(), &[0., -1., 0.], &[1.; 3]).unwrap());
+        assert!(exact_linear_null([1., 1.].into_iter(), &[0.25, 0.25], &[0.5, -0.5]).unwrap());
+    }
 }
