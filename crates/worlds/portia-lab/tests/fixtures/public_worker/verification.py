@@ -99,13 +99,19 @@ def publish_review_queue(root):
                 items = []
                 for review in room.get("spec_reviews", []):
                     if review["decision"] == "needs_review" and review["basis"].get("before_reply"):
-                        items.append(("ask", review["evidence_digest"], {"evidence": review["evidence"], "basis": review["basis"]}))
+                        # The native suspension digest clears the operator reply.
+                        # Supply that exact pre-reply input to the reviewer.
+                        prefix = {**review["evidence"], "operator_reply": ""}
+                        items.append(("ask", review["evidence_digest"], [prefix, review["basis"]]))
                 rubric = room.get("prose_rubric") or {}
                 if rubric.get("pending_bounded_evidence") is not None:
                     items.append(("bounded_answer", rubric["evidence_digest"], rubric["pending_bounded_evidence"]))
                 require(items, f"unresolved {room['tree_id']}/{room['node_id']} has no native evidence packet")
                 for kind, digest, evidence in items:
                     filename = f"{channel}-e{episode['episode_index']:02d}-n{room['node_id']}-{kind}.json"
+                    preimage = json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode()
+                    require(hashlib.sha256(preimage).hexdigest() == digest,
+                            f"review preimage does not match native digest for {filename}")
                     item = {"kind": kind, "bank_content_sha256": bank, "tree_id": room["tree_id"],
                             "node_id": room["node_id"], "evidence_digest": digest,
                             "channel": channel, "native_review_input": evidence}
