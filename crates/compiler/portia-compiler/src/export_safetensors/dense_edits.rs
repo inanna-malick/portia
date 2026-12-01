@@ -218,25 +218,35 @@ pub(super) fn inspect_native_slot_manifest_pre_widen_guard(
     let compat_res = checkpoint_dir.is_dir().then(|| {
         compute_snapshot_compatibility_key(
             checkpoint_dir,
-            family.as_ref().map(portia_core::ModelFamily::canonical_id).as_deref(),
+            family
+                .as_ref()
+                .map(portia_core::ModelFamily::canonical_id)
+                .as_deref(),
             ComputeDtype::Bfloat16,
             None,
         )
     });
 
-    let manifest: WireCartridgeManifestJson = serde_json::from_str(raw_str)
+    let mut manifest: WireCartridgeManifestJson = serde_json::from_str(raw_str)
         .with_context(|| format!("invalid cartridge JSON at {}", cartridge_json.display()))?;
-    // Validate full schema integrity while relaxing `widened_slots == 0 && vocab_patches.is_empty()`
-    // because native-slot replacements carry zero widened slots (`tensor_byte_delta == 0`).
-    let mut schema_probe = manifest.clone();
-    if schema_probe.widened_slots == 0 {
-        schema_probe.widened_slots = 1;
+    // Legacy options-only and projected-dense payloads have no corresponding MLP slots.
+    let declared_slots = manifest.widened_slots;
+    if declared_slots == 0
+        && manifest.banks.is_empty()
+        && manifest.permanent_static.is_empty()
+        && manifest.native_slot_replacements.is_empty()
+        && manifest.pin_intents.is_empty()
+        && manifest.vocab_patches.is_empty()
+    {
+        manifest.widened_slots = 1;
     }
-    schema_probe
+    manifest
         .verify_schema_integrity_allowing_identity()
         .with_context(|| format!("invalid cartridge manifest at {}", cartridge_json.display()))?;
+    manifest.widened_slots = declared_slots;
 
-    let artifact_family = crate::model_identity::parse_recorded_model_family(manifest.model_family()?)?;
+    let artifact_family =
+        crate::model_identity::parse_recorded_model_family(manifest.model_family()?)?;
     let cart_compat = manifest.checkpoint_compatibility.clone();
     let cart_prov_rec = manifest.provenance_record.clone();
     let cart_rev_opt = manifest
@@ -337,111 +347,67 @@ pub(super) fn inspect_native_slot_manifest_pre_widen_guard(
 }
 
 pub(super) struct ManifestEdits {
-    pub(super) manifest_wire_native_edits: Vec<WireNativeMlpReplaceSpecJson>,
-    pub(super) manifest_native_slot_edits: Vec<LayerNativeMlpReplaceSpec>,
     pub(super) manifest_projected_dense_edits: Vec<ProjectedDenseEditSpec>,
     pub(super) manifest_declares_zero_widen_identity: bool,
     pub(super) pre_inspected_native: Option<(RuntimeProvenance, WireCartridgeManifestJson)>,
 }
+
 pub(super) fn inspect_manifest_edits(
     checkpoint_dir: &Path,
     cartridge_json: &Path,
     options: &ExportSafetensorsOptions,
     is_inkling_ckpt: bool,
 ) -> Result<ManifestEdits> {
-    let mut manifest_wire_native_edits: Vec<WireNativeMlpReplaceSpecJson> = Vec::new();
-    let mut manifest_native_slot_edits: Vec<LayerNativeMlpReplaceSpec> = Vec::new();
-    let mut manifest_projected_dense_edits: Vec<ProjectedDenseEditSpec> = Vec::new();
-    let mut manifest_declares_zero_widen_identity = false;
-    let mut pre_inspected_native: Option<(RuntimeProvenance, WireCartridgeManifestJson)> = None;
-
-    if let Ok(raw_bytes) = std::fs::read(cartridge_json) {
-        if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
-            if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(raw_str) {
-                if raw_val
-                    .get("placement_kind")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("zero_widen_identity")
-                {
-                    manifest_declares_zero_widen_identity = true;
-                }
-                if let Some(pd_val) = raw_val
-                    .get("projected_dense_edits")
-                    .filter(|v| !v.is_null())
-                {
-                    let parsed_pd: Vec<WireProjectedDenseEditJson> =
-                        serde_json::from_value(pd_val.clone()).with_context(|| {
-                            format!(
-                                "invalid `projected_dense_edits` in {}",
-                                cartridge_json.display()
-                            )
-                        })?;
-                    manifest_projected_dense_edits = parsed_pd
-                        .into_iter()
-                        .map(WireProjectedDenseEditJson::into_spec)
-                        .collect::<Result<Vec<_>>>()
-                        .with_context(|| {
-                            format!(
-                                "invalid `projected_dense_edits` entry in {}",
-                                cartridge_json.display()
-                            )
-                        })?;
-                }
-                if !is_inkling_ckpt {
-                    if let Some(ns_val) = raw_val
-                        .get("native_slot_replacements")
-                        .filter(|v| !v.is_null())
-                    {
-                        let parsed_wire: Vec<WireNativeMlpReplaceSpecJson> =
-                            serde_json::from_value(ns_val.clone()).with_context(|| {
-                                format!(
-                                    "invalid `native_slot_replacements` in {}",
-                                    cartridge_json.display()
-                                )
-                            })?;
-                        manifest_wire_native_edits = parsed_wire.clone();
-                        manifest_native_slot_edits = parsed_wire
-                            .into_iter()
-                            .map(LayerNativeMlpReplaceSpec::from)
-                            .collect();
-                    }
-                }
-            }
-            if !is_inkling_ckpt {
-                let has_native_edits = !manifest_native_slot_edits.is_empty()
-                    || !options.native_slot_edits.is_empty();
-                let has_proj_edits = !options.projected_dense_edits.is_empty()
-                    || !manifest_projected_dense_edits.is_empty();
-                let is_native_placement = matches!(
-                    options.placement,
-                    Some(QwenExportPlacement::NativeSlotReplace)
-                ) || (options.placement.is_none()
-                    && has_native_edits);
-                let is_zero_slot_aux_export = !matches!(
-                    options.placement,
-                    Some(QwenExportPlacement::ZeroWidenIdentity { .. })
-                ) && has_proj_edits;
-                if (is_native_placement && (has_native_edits || has_proj_edits))
-                    || is_zero_slot_aux_export
-                {
-                    let (prov, cart) = inspect_native_slot_manifest_pre_widen_guard(
-                        checkpoint_dir,
-                        cartridge_json,
-                        &raw_bytes,
-                        raw_str,
-                        &options.launch_options,
+    let bytes = std::fs::read(cartridge_json)
+        .with_context(|| format!("reading {}", cartridge_json.display()))?;
+    let text = std::str::from_utf8(&bytes)?;
+    let doc: serde_json::Value = serde_json::from_str(text)
+        .with_context(|| format!("invalid cartridge JSON in {}", cartridge_json.display()))?;
+    let manifest_declares_zero_widen_identity = doc["placement_kind"] == "zero_widen_identity";
+    let manifest_projected_dense_edits =
+        match doc.get("projected_dense_edits").filter(|v| !v.is_null()) {
+            Some(value) => serde_json::from_value::<Vec<WireProjectedDenseEditJson>>(value.clone())
+                .with_context(|| {
+                    format!(
+                        "invalid projected_dense_edits in {}",
+                        cartridge_json.display()
                     )
-                    .context(
-                        "checkpoint <-> zero-widen-delta cartridge provenance verification failed before safetensors export",
-                    )?;
-                    pre_inspected_native = Some((prov, cart));
-                }
-            }
-        }
-    }
+                })?
+                .into_iter()
+                .map(WireProjectedDenseEditJson::into_spec)
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+    // Projected and options-only native payloads predate the typed manifest. Authenticate
+    // the same bytes while allowing those payloads to carry zero widened slots.
+    let declares_native = doc["native_slot_replacements"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty());
+    let has_external_edits =
+        !options.native_slot_edits.is_empty() || !options.projected_dense_edits.is_empty();
+    let pre_inspected_native = if !is_inkling_ckpt
+        && !matches!(
+            options.placement,
+            Some(QwenExportPlacement::ZeroWidenIdentity { .. })
+        )
+        && (has_external_edits || !manifest_projected_dense_edits.is_empty() || declares_native)
+    {
+        Some(
+            inspect_native_slot_manifest_pre_widen_guard(
+                checkpoint_dir,
+                cartridge_json,
+                &bytes,
+                text,
+                &options.launch_options,
+            )
+            .context(
+                "checkpoint and physical cartridge provenance verification failed before export",
+            )?,
+        )
+    } else {
+        None
+    };
     Ok(ManifestEdits {
-        manifest_wire_native_edits,
-        manifest_native_slot_edits,
         manifest_projected_dense_edits,
         manifest_declares_zero_widen_identity,
         pre_inspected_native,

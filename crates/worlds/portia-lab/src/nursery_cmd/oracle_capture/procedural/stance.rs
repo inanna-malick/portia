@@ -70,6 +70,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
                 "scaffold changed physical SQL world"
             );
             let mut replay = OnPolicyOracleHarvester::new_with_aux_layer(
+                &setup.tokenizer.harness,
                 worker,
                 setup.aux_layer,
                 setup.resolved_layer,
@@ -104,8 +105,8 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
             Ok((
                 grade,
                 CapturedLayerState {
-                    pre_mlp: replay.pre_rows.row(row).to_vec(),
-                    residual: Some(replay.res_rows.row(row).to_vec()),
+                    pre_mlp: replay.pre_rows.row(row)?.to_vec(),
+                    residual: Some(replay.res_rows.row(row)?.to_vec()),
                 },
             ))
         })?;

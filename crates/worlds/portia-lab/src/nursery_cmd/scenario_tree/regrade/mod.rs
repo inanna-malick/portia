@@ -181,7 +181,7 @@ pub(crate) fn regrade_report(
                         let canonical = super::node_runner::synthesize_checkpoint_lineage_with_style(
                             rescue_tree.as_ref().context("missing checkpoint source")?, node.node_id(),
                             &portia_core::relay::BankResolutionPolicy::default(),
-                            portia_core::QwenTurnWireStyle::PreThinkWithPlan, Some(&path))
+                            rec.wire_style.unwrap_or_default(), Some(&path))
                             .with_context(coordinate)?;
                         ensure!(!operational || rec.inherited_history == canonical.inherited_history,
                             "{} inherited evidence differs from its registered rescue checkpoint", coordinate());

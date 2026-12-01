@@ -378,7 +378,7 @@ proptest! {
         .unwrap();
 
         let mut plan = CheckpointPatchPlan::default();
-        plan.insert_edit("embed", TensorEdit::ReplaceRows2D { rows_by_index: rows_by_index.clone() }).unwrap();
+        plan.insert_edit("embed", TensorEdit::ReplaceRows2D { rows_by_index: rows_by_index.clone(), append: None }).unwrap();
         plan.insert_edit(
             "bias",
             TensorEdit::AppendVec1D {
