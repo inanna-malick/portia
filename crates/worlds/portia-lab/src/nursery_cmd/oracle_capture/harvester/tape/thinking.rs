@@ -140,12 +140,15 @@ impl OperationalTape {
             return Ok(None);
         };
         for &decision in lineage.0.get(&(prefix.span, parent)).into_iter().flatten() {
+            if !current.decision.same_physical_tree(decision) { continue; }
             let Some(sampled) = self.thought_entry(decision, close)? else {
                 continue;
             };
             if let Some(known) = &previous {
                 ensure!(
-                    known.body == sampled.body && known.opening_len == sampled.opening_len,
+                    known.body == sampled.body && known.opening_len == sampled.opening_len
+                        && known.decision.expected_mode == decision.expected_mode
+                        && known.decision.observed_primary_mode() == decision.observed_primary_mode(),
                     "ancestral thought has ambiguous model ownership"
                 );
             } else {

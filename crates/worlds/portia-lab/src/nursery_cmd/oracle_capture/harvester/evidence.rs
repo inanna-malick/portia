@@ -276,6 +276,9 @@ impl OracleDecision {
     pub(super) fn measurement_turn(&self) -> Option<&DecisionTape> {
         self.warranted.then_some(self.tape.as_ref()).flatten()
     }
+    pub(super) fn same_physical_tree(&self, other:&Self)->bool {
+        self.world_id==other.world_id && self.episode_index==other.episode_index && self.tree_id==other.tree_id
+    }
     pub(super) fn primary_warranted(&self)->bool {self.warranted && self.variant == CalibrationTrajectoryVariant::CanonicalPrimary}
     pub(super) fn observed_primary_mode(&self) -> Option<Mode> {
         self.primary_warranted()
@@ -871,6 +874,10 @@ mod router_ranking_tests {
         let side_branch=decision(true,3,ObservedRouterChoice::Mode(Mode::Probe))?;
         let foreign=ThoughtLineage::new(std::slice::from_ref(&side_branch));
         assert!(tape.entry_observations(&warm,&foreign,open)?.is_empty());
+        let mut same_public_tokens=decision(true,0,ObservedRouterChoice::Mode(Mode::Probe))?;
+        same_public_tokens.world_id=warm.world_id.wrapping_add(1);
+        let foreign_world=ThoughtLineage::new(std::slice::from_ref(&same_public_tokens));
+        assert!(tape.entry_observations(&warm,&foreign_world,open)?.is_empty());
         let unknown=decision(false,2,ObservedRouterChoice::MissingRanking)?;
         assert!(tape.entry_observations(&unknown,&lineage,open)?.is_empty());
         Ok(())
