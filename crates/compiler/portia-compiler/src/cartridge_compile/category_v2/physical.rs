@@ -99,6 +99,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         "mixed groups require organ-specific controls and cannot absorb auxiliary vocabulary edits");
     let physical_rules = prepared.circuit.capture_plan()?.candidates;
     let mut stance = BTreeSet::new();
+    let mut staged_stance_axes = BTreeMap::new();
     let mut physical = BTreeSet::new();
     for &id in group_ids {
         let group = prepared.allocation.coalesced_groups.get(id).filter(|g| g.group_id==id).context("unknown allocated native group")?;
@@ -106,7 +107,23 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
         let name = &physical_rules.get(*index).context("missing allocated circuit leaf")?.rule;
         if let Some(ob)=options.slot_obligations.iter().find(|ob|&ob.obligation_id==name) {
             match (&ob.contrastive_stance,&ob.physical_capture) {
-                (Some(_),None)=>{stance.insert(id);}
+                (Some(input_source), None) => {
+                    if group.mount_policy == portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance) {
+                        let super::stance_capture::StanceCaptureInput::CalibrationFiles(files) = input_source else {
+                            bail!("banked thought-entry stance requires independent registered calibration fragments");
+                        };
+                        options.fit_evidence.verify_semantic_binding(capture.matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
+                        let archive = prepared.stage_replay.as_ref().context("thought-entry stance requires observed predecessor rows")?;
+                        let rows = archive.predecessor_fit_rows(&prepared.circuit, &prepared.allocation, id, &prepared.stage_directory,
+                            &prepared.request.plan_sha256, topology.compatibility.checkpoint_config_sha256())?;
+                        if let Some(axis) = rows.measured_targets.get(name) {
+                            staged_stance_axes.insert(name.clone(), axis.clone());
+                        }
+                        super::stance_capture::precommitment::verify_source(files, options.fit_evidence.physical_histories.precommitment.get(name),
+                            input.parent().unwrap_or(Path::new(".")), installed, &archive.histories, &rows)?;
+                    }
+                    stance.insert(id);
+                }
                 (None,Some(_))=>{physical.insert(id);}
                 _=>bail!("native stage {name} requires one registered source"),
             }
@@ -125,7 +142,7 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
     } else {
-        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance)?;
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes)?;
         if let Some(direct) = direct {
             join_physical_stance(&mut projected, direct)?;
         }

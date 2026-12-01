@@ -22,6 +22,14 @@ impl StanceFiles {
     }
 }
 
+pub(in super::super) fn entry_habit(label: &str) -> Result<CognitiveHabit> {
+    let short = label.rsplit('/').next();
+    CognitiveHabit::PRECOMMITMENT.iter()
+        .find(|(_, key)| Some(*key) == short)
+        .map(|(habit, _)| *habit)
+        .context("unregistered ThinkingStance whitening duty")
+}
+
 /// Registration keys are CognitiveHabit names. File paths are relative to the registration.
 pub fn attach(
     registration_path:&Path, circuit:&Circuit, revision:&str, evidence:&mut FitEvidence,
@@ -81,16 +89,40 @@ pub fn attach(
 /// Recheck the signed source and the actual checkpoint's effective opening-token partition at realization.
 pub fn verify_source(
     files:&StanceFiles,registered:Option<&BTreeMap<StanceDomain,String>>,root:&Path,installed:&Path,
+    histories:&[CaptureHistory],precursors:&crate::lowering::StagedFitRows,
 )->Result<()> {
     ensure!(registered == Some(&files.fragment_sha256),"stance inputs differ from the physically registered fragment identities");
     let tokenizer=portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&installed.join("tokenizer.json"))?;
     let opening=tokenizer.encode_checkpoint_wire(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL)?;
     ensure!(!opening.is_empty(),"installed tokenizer has an empty native thinking opening");
+    let mut observed = BTreeMap::new();
+    for row in precursors.on.iter().chain(&precursors.off) {
+        let cursor = histories.get(row.history_index).context("stance precursor is outside the archive")?;
+        ensure!(observed.insert(cursor, row).is_none(), "ambiguous stance precursor observation");
+    }
+    let identical = |a:&[f64], b:&[f64]| a.len()==b.len() && a.iter().zip(b).all(|(x,y)|x.to_bits()==y.to_bits());
     for (domain,path) in [(StanceDomain::Math,Some(&files.math)),(StanceDomain::Sql,Some(&files.sql)),(StanceDomain::Coding,files.coding_guard.as_ref())] {
         let Some(path)=path else {continue};
-        let f=files.open_fragment(&root.join(path),domain,true)?;
-        for p in &f.capture.pairs {
-            for arm in [&p.raw,&p.scaffolded] {
+        let fragment_path = root.join(path);
+        let f=files.open_fragment(&fragment_path,domain,true)?;
+        let (_, tensors) = crate::ir::bind_and_verify_activation_sidecar(
+            &fragment_path.parent().unwrap_or(root).join(&f.sidecar.sidecar_rel_path),
+            Some(&f.sidecar.raw_safetensors_sha256), Some(&f.sidecar.logical_capture_sha256))?;
+        let [gate,raw,scaffolded] = f.capture.tensor_keys();
+        for (i,p) in f.capture.pairs.iter().enumerate() {
+            let fold = match p.split {
+                SiblingObservationSplit::CalibrationFit => EvidenceFold::Fit,
+                SiblingObservationSplit::DevGuard => EvidenceFold::Guard,
+            };
+            for (is_raw,arm) in [(true,&p.raw),(false,&p.scaffolded)] {
+                let StanceCursor::ThinkingEntry{spans}=&arm.cursor else {anyhow::bail!("precommitment requires the native thought opening")};
+                let cursor = CaptureHistory {world_id:p.world_id.clone(), fold,
+                    role: if arm.verdict == StanceVerdict::Fail { EvidenceRole::Positive } else { EvidenceRole::Negative },
+                    pack:arm.physical_pack.clone().context("unregistered stance pack")?, spans:spans.clone(), intervention:None};
+                let row=observed.get(&cursor).context("stance source lacks its exact observed stock precursor")?;
+                let matrix = |key:&str| tensors.get(key).and_then(|rows| rows.get(i)).context("missing measured stance source tensor row");
+                ensure!(identical(&row.residual,matrix(if is_raw {&raw} else {&scaffolded})?)
+                    && (!is_raw || identical(&row.pre_mlp,matrix(&gate)?)), "stance source tensors differ from the observed precursor");
                 for cursor in std::iter::once(&arm.cursor).chain(arm.control.as_ref().map(|c|&c.cursor)) {
                     let StanceCursor::ThinkingEntry {spans} = cursor else { anyhow::bail!("precommitment does not target a native thought opening") };
                     ensure!(spans.last().is_some_and(|s|s.token_ids==opening),

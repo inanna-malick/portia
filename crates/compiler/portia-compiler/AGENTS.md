@@ -117,4 +117,4 @@ Staged native group restoration in `cartridge_compile/category_v2/physical/stage
 
 `export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
 
-`category_v2/stance_capture/precommitment.rs` binds independently pinned SQL and mathematical SHW fragments to their common native Post thinking-opening layer, actual histories and fit/guard world packs.
+`category_v2/stance_capture/precommitment.rs` binds independently pinned SQL and mathematical SHW fragments to their common native Post thinking-opening layer, actual histories and fit/guard world packs. The live stage calibrator derives the routed SHW readout from these fragments. Before filling the allocated bank slot, the compiler verifies the direction, opening token IDs, and bitwise agreement of the staged precursor measurements with both domain fragments. The mixed fixed-row regression lives in `stance_capture/allocated/tests/`.

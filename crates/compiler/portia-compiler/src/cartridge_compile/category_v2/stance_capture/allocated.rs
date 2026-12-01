@@ -104,11 +104,15 @@ fn selected_obligations<D>(
             && ob.layer_idx == layer.get() && ob.mount.as_ref().map_or(MountPolicy::PermanentStatic, |m| m.policy()) == group.mount_policy
             && ob.explicit_native_slot_index.is_none(),
             "stance obligation {} is duplicated or disagrees with its allocated organ, layer or mount", ob.obligation_id);
+        // A routed SHW direction is computed from both pinned source domains at
+        // realization. An explicit author-supplied direction must still agree.
+        let fitted_direction = group.mount_policy == MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance)
+            && matches!(ob.contrastive_stance, Some(super::StanceCaptureInput::CalibrationFiles(_)));
         ensure!(
-            !target_dir.is_empty()
-                && target_dir.iter().all(|v| v.is_finite())
-                && target_dir.iter().any(|&v| v != 0.),
-            "stance {} requires an explicit declared direction",
+            target_dir.is_empty() && fitted_direction
+                || target_dir.iter().all(|v| v.is_finite()) && target_dir.iter().any(|&v| v != 0.),
+
+            "stance {} requires a finite declared direction or a registered thought-entry fit",
             ob.obligation_id
         );
         ob.declared_target_dir.clone_from(target_dir);
@@ -149,6 +153,7 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
     capture: &mut BoundCapture,
     prepared: &PreparedFit,
     groups: &BTreeSet<usize>,
+    staged_axes: &std::collections::BTreeMap<String,Vec<f64>>,
 ) -> Result<NativeRealization> {
     let widened_slots = match plan.placement {
         CircuitPlacementKind::StaticHfSafetensors {static_mode: StaticPlacementMode::WidenedMlp {widened_slots}} => widened_slots,
@@ -176,6 +181,11 @@ pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::Pl
         "allocated stance outside requested category stratum"
     );
     let guards = resolve_stance_obligations(input, options, Some(capture), &mut obligations)?;
+    for ob in &obligations {
+        if let Some(axis) = staged_axes.get(&ob.obligation_id) {
+            ensure!(axis == &ob.target_readout_vector, "stage direction differs from registered stance calibration");
+        }
+    }
     fold_obligation_inline_fit_vectors_into_sidecar_receipt(
         Some(&mut capture.receipt),
         &obligations,

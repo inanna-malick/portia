@@ -378,9 +378,7 @@ fn resolve_stance_obligations(input_json: &Path, spec: &CategoryCompileOptions, 
             let entry_habit = match ob.mount.as_ref().map_or(MountPolicy::PermanentStatic, MountTarget::policy) {
                 MountPolicy::PermanentStatic => None,
                 MountPolicy::DynamicBank(portia_core::CartridgeBank::ThinkingStance) => {
-                    let name = ob.obligation_id.rsplit('/').next();
-                    Some(portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT.iter()
-                        .find(|(_, key)| Some(*key) == name).context("unregistered ThinkingStance whitening duty")?.0)
+                    Some(stance_capture::precommitment::entry_habit(&ob.obligation_id)?)
                 }
                 _ => anyhow::bail!("contrastive stance is outside its declared phase"),
             };
