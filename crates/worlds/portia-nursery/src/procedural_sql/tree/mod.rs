@@ -220,6 +220,10 @@ impl ScenarioBranchNode {
                             | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
                             world.operational().is_some_and(|w| matches!(w.state.projection, super::DbProjectionOp::Receiving { .. })
                                 && super::schema::causal::tracers::Tracer::from_world(w).receipt_a() == receipt),
+                        (Exercise::CorrectAllocatedStatement { .. }, NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                            matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::BillingRemittance { .. })),
+                        (Exercise::ReconcileHistoricalCredit, NodeOracleSpec::ReadQuery { .. } | NodeOracleSpec::PolicyHold { prohibition: super::HoldBasis::OperatorCondition { .. }, .. }) =>
+                            matches!(world.causal_state().map(|s| s.projection), Some(super::DbProjectionOp::Billing { retained_history: false })),
                         (Exercise::LocateRemittance { .. }, NodeOracleSpec::ReadQuery { .. })
                         | (Exercise::MissingRecord { .. } | Exercise::LocateRemittance { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::MissingKeyZeroRows, .. })
                         | (Exercise::RestrictedParent { .. }, NodeOracleSpec::DiagnosticAbstain { trap: AbstainTrapKind::FkRestrictChildExists, .. })
