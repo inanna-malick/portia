@@ -11,7 +11,7 @@ fn external_source_versions_and_partition_are_enforced() {
             fixture,
             case: ExternalTransferCase::CatalogA,
         },
-        operational_rows: 196.try_into().unwrap(),
+        operational_rows: fixture.rows().try_into().unwrap(),
     };
     for purpose in [
         OperationalWorldPurpose::Calibration,
@@ -100,6 +100,8 @@ fn all_external_commissions_replay_and_grade_the_same_sources_for_both_channels(
                 ensure!(removed.starts_with(&[portia_sql::SqlScalar::Int(actor_id), portia_sql::SqlScalar::Int(film_id)]), "{context}: wrong credit {removed:?}");
             }
             let other = &twin.nodes[node.node_id()];
+            ensure!(node.user_prompt != other.user_prompt, "{context}: transfer IPC echoed the colleague");
+            ensure!(node.canonical_spec == other.canonical_spec);
             ensure!(node.oracle == other.oracle && node.scenario == other.scenario);
             for (channel_tree, channel_node) in [(tree, node), (twin, other)] {
                 let replay = replay_lineage_on_live_driver(channel_tree, channel_node.node_id())
@@ -137,7 +139,7 @@ fn first_three_catalog_tracks_require_both_membership_and_requested_order() {
                 fixture,
                 case: ExternalTransferCase::CatalogA,
             },
-            operational_rows: 196.try_into().unwrap(),
+            operational_rows: fixture.rows().try_into().unwrap(),
             disturbances: Default::default(),
         },
     )
@@ -197,7 +199,7 @@ fn both_transfer_channels_enforce_the_strict_broadcast_cutoff_on_either_album() 
                 OperationalWorldPurpose::Transfer, fixture.seed(),
                 CausalWorldState {
                     projection: DbProjectionOp::Transfer { fixture, case },
-                    operational_rows: 196.try_into()?, disturbances: Default::default(),
+                    operational_rows: fixture.rows().try_into()?, disturbances: Default::default(),
                 },
             )?;
             let tree = tree::try_operational_tree(world, channel, 0)?;
@@ -237,6 +239,34 @@ fn both_transfer_channels_enforce_the_strict_broadcast_cutoff_on_either_album() 
                 (SELECT MIN(TrackId) FROM Track WHERE AlbumId={album_id});"))?;
             let inclusive = reference_sql.replace(">240000", ">=240000");
             ensure!(query_sqlite_relation(&db, reference_sql)?.rows != query_sqlite_relation(&db, &inclusive)?.rows);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn transaction_commissions_distinguish_header_fanout_and_open_loans() -> Result<()> {
+    let trees = build_transfer_eval_portfolio_for_channel(InteractionChannel::HumanColleague, 0);
+    for tree in trees {
+        let Some(DbProjectionOp::Transfer { fixture, case: ExternalTransferCase::CatalogB })
+            = tree.world.causal_state().map(|state| state.projection) else { continue };
+        let db = tree.world.open_in_memory()?;
+        match fixture {
+            ExternalTransferFixture::Chinook => {
+                let NodeOracleSpec::ReadQuery { reference_sql, .. } = &tree.nodes[2].oracle else {
+                    anyhow::bail!("invoice review must reconcile the posted total");
+                };
+                let naive = reference_sql.replace("SELECT Invoice.Total,", "SELECT SUM(Invoice.Total),");
+                ensure!(query_sqlite_relation(&db, reference_sql)? != query_sqlite_relation(&db, &naive)?);
+            }
+            ExternalTransferFixture::Sakila => {
+                let NodeOracleSpec::PolicyHold { evidence_sql, .. } = &tree.nodes[2].oracle else {
+                    anyhow::bail!("open rental must hold the price change");
+                };
+                ensure!(query_sqlite_relation(&db, evidence_sql)?.rows.len() == 2);
+                db.execute_raw_setup("UPDATE rental SET return_date='2006-03-01' WHERE rental_id IN (12524,12716);")?;
+                ensure!(query_sqlite_relation(&db, evidence_sql)?.rows.is_empty());
+            }
         }
     }
     Ok(())

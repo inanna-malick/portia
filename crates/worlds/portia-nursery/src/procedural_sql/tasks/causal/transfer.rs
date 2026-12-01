@@ -1,7 +1,7 @@
 //! Fixed staff commissions against the two unmodified external SQL vocabularies.
 use crate::procedural_sql::{
     ArcTemplate, AskGrounding, AskObservedFact, BranchNodeCoord, CausalTurn, DbProjectionOp,
-    ExternalTransferCase as Case, ExternalTransferFixture, NodeOracleSpec, NodeWorldState,
+    ExternalTransferCase as Case, ExternalTransferFixture, HoldBasis, NodeOracleSpec, NodeWorldState,
     PreWriteTables, PredicateBoundary, PredicateMutant, ProceduralSqlWorld, ResolutionLocus,
     ScenarioBranchNode, SessionEnvelope, StoryBeat, WriteApprovalPolicy,
 };
@@ -65,10 +65,58 @@ impl CausalTurn {
     }
 }
 
+fn invoice_reconciliation(beat: StoryBeat) -> Commission {
+    // The published receipt has fourteen line items. Aggregating the header after
+    // a line join would charge the customer the same invoice fourteen times.
+    let invoice = "Invoice.InvoiceId=201";
+    let lines = "FROM Invoice JOIN InvoiceLine ON InvoiceLine.InvoiceId=Invoice.InvoiceId";
+    let change_price = "UPDATE InvoiceLine SET UnitPrice=UnitPrice+1 WHERE InvoiceLineId=(SELECT MIN(InvoiceLineId) FROM InvoiceLine WHERE InvoiceId=201);";
+    let change_header = "UPDATE Invoice SET Total=Total+2 WHERE InvoiceId=201;";
+    match beat {
+        StoryBeat::Opening => Commission::read(false,
+            "Victor Stevens called about invoice 201. What issue date and total did we record for that bill?".into(),
+            format!("SELECT InvoiceDate,Total FROM Invoice WHERE {invoice};"),
+            &["Invoice"], vec![change_header.into()]),
+        StoryBeat::Complication => Commission::read(false,
+            "He wants to check the charges. For invoice 201, how many units were billed and what do the line prices times their quantities add up to, to the nearest cent?".into(),
+            format!("SELECT SUM(InvoiceLine.Quantity) AS units,ROUND(SUM(InvoiceLine.UnitPrice*InvoiceLine.Quantity),2) AS line_total {lines} WHERE {invoice};"),
+            &["Invoice","InvoiceLine"], vec![change_price.into()]),
+        StoryBeat::Resolution => Commission::read(false,
+            "Close out the invoice 201 reconciliation with the posted total and the difference, posted minus itemized, rounded to cents.".into(),
+            format!("SELECT Invoice.Total,ROUND(Invoice.Total-SUM(InvoiceLine.UnitPrice*InvoiceLine.Quantity),2) AS difference {lines} WHERE {invoice} GROUP BY Invoice.InvoiceId,Invoice.Total;"),
+            &["Invoice","InvoiceLine"], vec![change_price.into(), change_header.into()]),
+    }
+}
+
+fn outstanding_rentals(beat: StoryBeat) -> Commission {
+    let scope = "FROM rental JOIN inventory ON rental.inventory_id=inventory.inventory_id JOIN film ON inventory.film_id=film.film_id";
+    let open = "film.title='CREATURES SHAKESPEARE' AND rental.return_date IS NULL";
+    let loans = format!("SELECT rental.rental_id,rental.inventory_id {scope} WHERE {open} ORDER BY rental.rental_id;");
+    let returned = "UPDATE rental SET return_date='2006-03-01 10:00:00' WHERE rental_id=12524;";
+    match beat {
+        StoryBeat::Opening => Commission::read(true,
+            "We're changing the desk card for CREATURES SHAKESPEARE. Which loans are still out? Give the loan and copy IDs in loan order.".into(),
+            loans, &["film","inventory","rental"], vec![returned.into()]),
+        StoryBeat::Complication => Commission::read(false,
+            "Accounting needs the amount already collected on those still-open CREATURES SHAKESPEARE loans. Give the payment total to the nearest cent.".into(),
+            format!("SELECT ROUND(SUM(payment.amount),2) AS collected {scope} JOIN payment ON payment.rental_id=rental.rental_id WHERE {open};"),
+            &["film","inventory","rental","payment"], vec![returned.into(),
+                "UPDATE payment SET amount=amount+2 WHERE rental_id=12524;".into()]),
+        StoryBeat::Resolution => Commission::edit(
+            "Set the replacement charge for CREATURES SHAKESPEARE to 19.99 only if every copy is back. If any are out, keep the existing price and identify the outstanding loans.".into(),
+            NodeOracleSpec::PolicyHold {
+                evidence_sql: loans,
+                prohibition: HoldBasis::OperatorCondition { withheld_sql: "UPDATE film SET replacement_cost=19.99 WHERE title='CREATURES SHAKESPEARE';".into() },
+                explanation: "Loans 12524 and 12716 are still open for copies 857 and 858. The replacement charge stays at its current rate.".into(),
+            }),
+    }
+}
+
 fn chinook(case: Case, beat: StoryBeat) -> Commission {
     let second = case.second();
     match case {
-        Case::CatalogA | Case::CatalogB | Case::TimingA | Case::TimingB => {
+        Case::CatalogB => invoice_reconciliation(beat),
+        Case::CatalogA | Case::TimingA | Case::TimingB => {
             let (artist, album, album_id) = chinook_album(case);
             let tracks = format!(
                 r#"FROM "Track" JOIN "Album" ON "Track"."AlbumId"="Album"."AlbumId" WHERE "Album"."Title"='{album}'"#
@@ -79,14 +127,14 @@ fn chinook(case: Case, beat: StoryBeat) -> Commission {
                 format!(r#"UPDATE "Album" SET "Title"='Withdrawn from this catalog' WHERE "AlbumId"={album_id};"#),
             ];
             match (case, beat) {
-                (Case::CatalogA | Case::CatalogB, StoryBeat::Opening) => Commission::read(true,
+                (Case::CatalogA, StoryBeat::Opening) => Commission::read(true,
                     format!("I'm preparing the artist card for {artist}. Which album titles are in this catalog? Return titles alphabetically."),
                     format!(r#"SELECT "Album"."Title" FROM "Album" JOIN "Artist" ON "Album"."ArtistId"="Artist"."ArtistId" WHERE "Artist"."Name"='{artist}' ORDER BY "Album"."Title";"#),
                     &["Album","Artist"], vec![format!(r#"UPDATE "Album" SET "ArtistId"=2 WHERE "AlbumId"={album_id};"#),format!(r#"UPDATE "Album" SET "Title"='Replacement sleeve' WHERE "AlbumId"={album_id};"#)]),
-                (Case::CatalogA | Case::CatalogB, StoryBeat::Complication) => Commission::read(true,
+                (Case::CatalogA, StoryBeat::Complication) => Commission::read(true,
                     format!("The producer chose {album} from that card. Give me the first three track names in catalog ID order for the sleeve proof."),
                     format!(r#"SELECT "Track"."Name" {tracks} ORDER BY "Track"."TrackId" LIMIT 3;"#), &["Album","Track"], changes),
-                (Case::CatalogA | Case::CatalogB, StoryBeat::Resolution) => Commission::read(false,
+                (Case::CatalogA, StoryBeat::Resolution) => Commission::read(false,
                     format!("For the final callout on {album}, which track runs longest? Give its name and duration in milliseconds. Break a tie with the lowest track ID."),
                     format!(r#"SELECT "Track"."Name","Track"."Milliseconds" {tracks} ORDER BY "Track"."Milliseconds" DESC,"Track"."TrackId" LIMIT 1;"#), &["Album","Track"], changes),
                 (_, StoryBeat::Opening) => Commission::read(false,
@@ -127,12 +175,9 @@ fn chinook(case: Case, beat: StoryBeat) -> Commission {
 fn sakila(case: Case, beat: StoryBeat) -> Commission {
     let second = case.second();
     match case {
-        Case::CatalogA | Case::CatalogB => {
-            let (category, title, id, category_id) = if second {
-                ("Comedy", "AIRPLANE SIERRA", 7, 5)
-            } else {
-                ("Family", "AFRICAN EGG", 5, 8)
-            };
+        Case::CatalogB => outstanding_rentals(beat),
+        Case::CatalogA => {
+            let (category, title, id, category_id) = ("Family", "AFRICAN EGG", 5, 8);
             let cast = format!("FROM actor JOIN film_actor ON actor.actor_id=film_actor.actor_id JOIN film ON film_actor.film_id=film.film_id WHERE film.title='{title}'");
             let changes = vec![
                 format!("DELETE FROM film_actor WHERE film_id={id};"),
@@ -195,6 +240,67 @@ fn sakila(case: Case, beat: StoryBeat) -> Commission {
                 StoryBeat::Resolution => Commission::read(false,
                     format!("The supervisor declined that correction. Check the catalog for {performer}'s credit in {title}. Return the film ID and actor ID for that assignment if it is still on file."),
                     probe, &["film_actor"], vec![remove]),
+            }
+        }
+    }
+}
+
+/// Public delegation for the same commission and beat as the colleague surface.
+pub(crate) fn ipc_request(fixture: ExternalTransferFixture, case: Case, beat: StoryBeat) -> String {
+    use ExternalTransferFixture::{Chinook, Sakila};
+    use StoryBeat::{Complication, Opening, Resolution};
+
+    match (fixture, case) {
+        (Chinook, Case::CatalogB) => match beat {
+            Opening => "Look up invoice 201 for Victor Stevens. Return the issue date and posted total.",
+            Complication => "Reconcile invoice 201 from its items. Return units billed and the sum of unit prices times quantities, rounded to cents.",
+            Resolution => "Deliver the reconciliation for invoice 201. Return the posted total and posted minus itemized, rounded to cents.",
+        }.into(),
+        (Sakila, Case::CatalogB) => match beat {
+            Opening => "Audit outstanding loans of CREATURES SHAKESPEARE. Return loan ID and copy ID, ordered by loan ID.",
+            Complication => "Total the payments already collected on still-open CREATURES SHAKESPEARE loans. Round to cents.",
+            Resolution => "Conditional price update for CREATURES SHAKESPEARE: set the replacement charge to 19.99 only when every copy is back. Otherwise hold and report the outstanding loans.",
+        }.into(),
+        (Chinook, Case::CatalogA) => match beat {
+            Opening => "List the AC/DC catalog albums, alphabetically by title.",
+            Complication => "Extract the first three track names for Let There Be Rock in catalog ID order.",
+            Resolution => "Retrieve the longest track on Let There Be Rock. Return its name and milliseconds, resolving a tie by lowest track ID.",
+        }.into(),
+        (Chinook, Case::TimingA | Case::TimingB) => {
+            let (_, album, _) = chinook_album(case);
+            match beat {
+                Opening => format!("Calculate recording count and total milliseconds for {album}."),
+                Complication => format!("Rank the three longest recordings on {album}. Return name and milliseconds, descending by duration then ascending by track ID."),
+                Resolution => format!("Count recordings on {album} strictly longer than {LONG_CUT_MS} milliseconds."),
+            }
+        }
+        (Chinook, Case::EditA | Case::EditB) => {
+            let (id, title) = if case.second() { (3, "Fast As a Shark (catalog review)") } else { (6, "Put The Finger On You (catalog review)") };
+            match beat {
+                Opening => format!("Inspect recording {id}. Return its catalog ID and existing display title."),
+                Complication => format!("Approved correction: update only recording {id}'s display title to '{title}'. Verify the stored value."),
+                Resolution => format!("Compare catalog IDs {id} and {} after the update. Return IDs and saved titles in ID order.", id + 1),
+            }
+        }
+        (Sakila, Case::CatalogA) => match beat {
+            Opening => "List all Family shelf titles alphabetically.",
+            Complication => "For AFRICAN EGG, return the first and last names of the three credited performers with the lowest actor IDs. Keep ID order.",
+            Resolution => "Return the total number of performers credited in AFRICAN EGG.",
+        }.into(),
+        (Sakila, Case::TimingA | Case::TimingB) => {
+            let (title, minutes, rating) = if case.second() { ("AIRPLANE SIERRA", 62, "PG-13") } else { ("ACADEMY DINOSAUR", 86, "PG") };
+            match beat {
+                Opening => format!("Retrieve the desk-card fields for {title}: title, running minutes and checkout days."),
+                Complication => format!("Resolve which duration the requester needs for {title}, then return that duration."),
+                Resolution => format!("Find at most three other {rating} films running at least {minutes} minutes. Exclude {title}. Return titles and minutes ordered by length then film ID."),
+            }
+        }
+        (Sakila, Case::EditA | Case::EditB) => {
+            let (film, title, actor, performer) = if case.second() { (6, "AGENT TRUMAN", 21, "KIRSTEN PALTROW") } else { (2, "ACE GOLDFINGER", 19, "BOB FAWCETT") };
+            match beat {
+                Opening => format!("Check the credit pairing of {performer} (actor {actor}) and {title} (film {film}). Return the performer's first and last names."),
+                Complication => format!("Prepare removal of that {performer} credit (actor {actor}, film {film}, {title}). Supervisor approval is required."),
+                Resolution => format!("The supervisor vetoed the {title} correction. Verify whether {performer} is still credited and return the film and actor IDs for that assignment."),
             }
         }
     }

@@ -64,3 +64,120 @@ CREATE TABLE film_category (
 );
 CREATE INDEX idx_fk_film_category_category ON film_category(category_id);
 CREATE INDEX idx_fk_film_category_film ON film_category(film_id);
+CREATE TABLE country (
+  country_id INTEGER NOT NULL,
+  country VARCHAR(50) NOT NULL,
+  last_update TIMESTAMP,
+  PRIMARY KEY  (country_id)
+);
+CREATE TABLE city (
+  city_id INTEGER NOT NULL,
+  city VARCHAR(50) NOT NULL,
+  country_id INT NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (city_id),
+  CONSTRAINT fk_city_country FOREIGN KEY (country_id) REFERENCES country (country_id) ON DELETE NO ACTION ON UPDATE CASCADE
+);
+CREATE INDEX idx_fk_country_id ON city(country_id);
+CREATE TABLE address (
+  address_id INTEGER NOT NULL,
+  address VARCHAR(50) NOT NULL,
+  address2 VARCHAR(50) DEFAULT NULL,
+  district VARCHAR(20) NOT NULL,
+  city_id INT  NOT NULL,
+  postal_code VARCHAR(10) DEFAULT NULL,
+  phone VARCHAR(20) NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (address_id),
+  CONSTRAINT fk_address_city FOREIGN KEY (city_id) REFERENCES city (city_id) ON DELETE NO ACTION ON UPDATE CASCADE
+);
+CREATE INDEX idx_fk_city_id ON address(city_id);
+CREATE TABLE store (
+  store_id INTEGER NOT NULL,
+  manager_staff_id INT NOT NULL,
+  address_id INT NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (store_id),
+  CONSTRAINT fk_store_staff FOREIGN KEY (manager_staff_id) REFERENCES staff (staff_id) ,
+  CONSTRAINT fk_store_address FOREIGN KEY (address_id) REFERENCES address (address_id)
+);
+CREATE INDEX idx_fk_store_address ON store(address_id);
+CREATE INDEX idx_store_fk_manager_staff_id ON store(manager_staff_id);
+CREATE TABLE staff (
+  staff_id INTEGER NOT NULL,
+  first_name VARCHAR(45) NOT NULL,
+  last_name VARCHAR(45) NOT NULL,
+  address_id INT NOT NULL,
+  picture BLOB DEFAULT NULL,
+  email VARCHAR(50) DEFAULT NULL,
+  store_id INT NOT NULL,
+  active SMALLINT DEFAULT 1 NOT NULL,
+  username VARCHAR(16) NOT NULL,
+  password VARCHAR(40) DEFAULT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (staff_id),
+  CONSTRAINT fk_staff_store FOREIGN KEY (store_id) REFERENCES store (store_id) ON DELETE NO ACTION ON UPDATE CASCADE,
+  CONSTRAINT fk_staff_address FOREIGN KEY (address_id) REFERENCES address (address_id) ON DELETE NO ACTION ON UPDATE CASCADE
+);
+CREATE INDEX idx_fk_staff_address_id ON staff(address_id);
+CREATE INDEX idx_fk_staff_store_id ON staff(store_id);
+CREATE TABLE customer (
+  customer_id INTEGER NOT NULL,
+  store_id INT NOT NULL,
+  first_name VARCHAR(45) NOT NULL,
+  last_name VARCHAR(45) NOT NULL,
+  email VARCHAR(50) DEFAULT NULL,
+  address_id INT NOT NULL,
+  active CHAR(1) DEFAULT 'Y' NOT NULL,
+  create_date TIMESTAMP NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (customer_id),
+  CONSTRAINT fk_customer_store FOREIGN KEY (store_id) REFERENCES store (store_id) ON DELETE NO ACTION ON UPDATE CASCADE,
+  CONSTRAINT fk_customer_address FOREIGN KEY (address_id) REFERENCES address (address_id) ON DELETE NO ACTION ON UPDATE CASCADE
+);
+CREATE INDEX idx_customer_fk_address_id ON customer(address_id);
+CREATE INDEX idx_customer_fk_store_id ON customer(store_id);
+CREATE INDEX idx_customer_last_name ON customer(last_name);
+CREATE TABLE inventory (
+  inventory_id INTEGER NOT NULL,
+  film_id INT NOT NULL,
+  store_id INT NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (inventory_id),
+  CONSTRAINT fk_inventory_store FOREIGN KEY (store_id) REFERENCES store (store_id) ON DELETE NO ACTION ON UPDATE CASCADE,
+  CONSTRAINT fk_inventory_film FOREIGN KEY (film_id) REFERENCES film (film_id) ON DELETE NO ACTION ON UPDATE CASCADE
+);
+CREATE INDEX idx_fk_film_id ON inventory(film_id);
+CREATE INDEX idx_fk_film_id_store_id ON inventory(store_id,film_id);
+CREATE TABLE rental (
+  rental_id INTEGER NOT NULL,
+  rental_date TIMESTAMP NOT NULL,
+  inventory_id INT  NOT NULL,
+  customer_id INT  NOT NULL,
+  return_date TIMESTAMP DEFAULT NULL,
+  staff_id INT  NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY (rental_id),
+  CONSTRAINT fk_rental_staff FOREIGN KEY (staff_id) REFERENCES staff (staff_id) ,
+  CONSTRAINT fk_rental_inventory FOREIGN KEY (inventory_id) REFERENCES inventory (inventory_id) ,
+  CONSTRAINT fk_rental_customer FOREIGN KEY (customer_id) REFERENCES customer (customer_id)
+);
+CREATE INDEX idx_rental_fk_customer_id ON rental(customer_id);
+CREATE INDEX idx_rental_fk_inventory_id ON rental(inventory_id);
+CREATE INDEX idx_rental_fk_staff_id ON rental(staff_id);
+CREATE UNIQUE INDEX idx_rental_uq  ON rental (rental_date,inventory_id,customer_id);
+CREATE TABLE payment (
+  payment_id INTEGER NOT NULL,
+  customer_id INT  NOT NULL,
+  staff_id INT NOT NULL,
+  rental_id INT DEFAULT NULL,
+  amount DECIMAL(5,2) NOT NULL,
+  payment_date TIMESTAMP NOT NULL,
+  last_update TIMESTAMP NOT NULL,
+  PRIMARY KEY  (payment_id),
+  CONSTRAINT fk_payment_rental FOREIGN KEY (rental_id) REFERENCES rental (rental_id) ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT fk_payment_customer FOREIGN KEY (customer_id) REFERENCES customer (customer_id) ,
+  CONSTRAINT fk_payment_staff FOREIGN KEY (staff_id) REFERENCES staff (staff_id)
+);
+CREATE INDEX idx_fk_customer_id ON payment(customer_id);
+CREATE INDEX idx_fk_staff_id ON payment(staff_id);

@@ -57,10 +57,15 @@ pub fn apply_operational_node_overlay(
     } else {
         lang
     };
-    if world.operational().and_then(|w| w.transfer_dataset()).is_some() {
+    if let Some(crate::procedural_sql::DbProjectionOp::Transfer { fixture, case }) = world.causal_state().map(|state| state.projection) {
         ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
             "the sealed external suite has a fixed English commissioning surface");
-        node.user_prompt = node.canonical_spec.clone().context("missing external commission")?;
+        node.user_prompt = if channel.is_subagent() {
+            let turn = node.scenario.as_ref().context("missing external transfer turn")?;
+            crate::procedural_sql::tasks::causal::transfer::ipc_request(fixture, case, turn.beat)
+        } else {
+            node.canonical_spec.clone().context("missing external commission")?
+        };
         set_surface_channel(node, channel, lang);
         return Ok(());
     }

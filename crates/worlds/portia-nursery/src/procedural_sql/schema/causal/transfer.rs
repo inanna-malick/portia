@@ -61,10 +61,10 @@ impl ExternalTransferFixture {
             Self::Sakila => 0xb1db76b3a5192f98,
         }
     }
-    pub(crate) const fn rows(self) -> u16 {
+    pub const fn rows(self) -> u16 {
         match self {
-            Self::Chinook => 196,
-            Self::Sakila => 48,
+            Self::Chinook => 1238,
+            Self::Sakila => 200,
         } // Track / film
     }
     pub(crate) fn setup(self) -> (&'static str, &'static str) {
