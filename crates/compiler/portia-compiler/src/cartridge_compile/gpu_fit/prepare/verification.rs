@@ -1,8 +1,43 @@
 //! Map per-fit selectors back to the actual source row observed by co-mounted writers.
-use super::{EvidenceFold, EvidenceRow, LayerIndex};
+use super::{EvidenceFold, EvidenceRole, EvidenceRow, LayerIndex};
 use crate::lowering::CaptureHistory;
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
+
+/// Local row numbers can repeat between independently registered role matrices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum EvidenceAddress {
+    Global(usize),
+    RoleLocal(EvidenceRole, usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum VerificationOrigin<'a> {
+    RoleLocal,
+    Captured {
+        row: &'a EvidenceRow,
+        history: Option<&'a CaptureHistory>,
+    },
+    /// The globally registered sidecar address, remeasured on the authenticated predecessor.
+    Replayed {
+        row: &'a EvidenceRow,
+        measured: &'a CaptureHistory,
+        executable: Option<&'a str>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Projection<'a> {
+    Capture,
+    Predecessor(Option<&'a str>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct GlobalAddress<'a> {
+    layer: LayerIndex,
+    projection: Projection<'a>,
+    row: usize,
+}
 
 struct GlobalRow<'a> {
     index: usize,
@@ -17,7 +52,7 @@ pub(super) struct VerificationRows<'a> {
     pub(super) activations: BTreeMap<LayerIndex, Vec<Vec<f64>>>,
     pub(super) residuals: BTreeMap<LayerIndex, Vec<Vec<f64>>>,
     // A single FitSource authenticates exactly one sidecar; row addresses are local to its layer.
-    global: BTreeMap<(LayerIndex, usize), GlobalRow<'a>>,
+    global: BTreeMap<GlobalAddress<'a>, GlobalRow<'a>>,
 }
 
 impl<'a> VerificationRows<'a> {
@@ -26,9 +61,34 @@ impl<'a> VerificationRows<'a> {
         layer: LayerIndex,
         pre: &[f64],
         residual: &[f64],
-        source: Option<(&'a EvidenceRow, Option<&'a CaptureHistory>)>,
+        origin: VerificationOrigin<'a>,
     ) -> Result<usize> {
-        if let Some((row, history)) = source {
+        let source = match origin {
+            VerificationOrigin::RoleLocal => None,
+            VerificationOrigin::Captured { row, history } => Some((
+                GlobalAddress {
+                    layer,
+                    projection: Projection::Capture,
+                    row: row.row,
+                },
+                row,
+                history,
+            )),
+            VerificationOrigin::Replayed {
+                row,
+                measured,
+                executable,
+            } => Some((
+                GlobalAddress {
+                    layer,
+                    projection: Projection::Predecessor(executable),
+                    row: row.row,
+                },
+                row,
+                Some(measured),
+            )),
+        };
+        if let Some((address, row, history)) = source {
             if let Some(h) = history {
                 ensure!(
                     h.world_id == row.world_id
@@ -39,7 +99,7 @@ impl<'a> VerificationRows<'a> {
                     row.row
                 );
             }
-            if let Some(prior) = self.global.get_mut(&(layer, row.row)) {
+            if let Some(prior) = self.global.get_mut(&address) {
                 ensure!(
                     prior.world == row.world_id && prior.pack == row.pack && prior.fold == row.fold,
                     "source row {} at layer {layer} has conflicting world, pack or fold",
@@ -52,11 +112,13 @@ impl<'a> VerificationRows<'a> {
                         row.row
                     );
                 }
+                ensure!(self.activations[&layer][prior.index] == pre && self.residuals[&layer][prior.index] == residual,
+                    "source row {} at layer {layer} has conflicting physical operands under the same projection", row.row);
                 prior.history = prior.history.or(history);
                 return Ok(prior.index);
             }
         }
-        // Scoped matrices and predecessor replays use their own coordinate systems.
+        // Scoped matrices without a global source address use their own coordinate systems.
         // Equal numerical vectors or matching role-local ordinals cannot identify their source.
         let act = self.activations.entry(layer).or_default();
         let index = act.len();
@@ -65,9 +127,9 @@ impl<'a> VerificationRows<'a> {
             .entry(layer)
             .or_default()
             .push(residual.to_vec());
-        if let Some((row, history)) = source {
+        if let Some((address, row, history)) = source {
             self.global.insert(
-                (layer, row.row),
+                address,
                 GlobalRow {
                     index,
                     world: &row.world_id,
@@ -102,17 +164,35 @@ mod tests {
         let mislabelled = source(2, "world-B", EvidenceRole::Negative);
         let mut rows = VerificationRows::default();
         let mut insert = |r| rows.insert(layer, &[4., 3.], &[2., 1.], r);
-        let first = insert(Some((&a, None))).unwrap();
-        assert_eq!(insert(Some((&opposed, None))).unwrap(), first);
-        let other = insert(Some((&independent, None))).unwrap();
+        let first = insert(VerificationOrigin::Captured {
+            row: &a,
+            history: None,
+        })
+        .unwrap();
+        assert_eq!(
+            insert(VerificationOrigin::Captured {
+                row: &opposed,
+                history: None
+            })
+            .unwrap(),
+            first
+        );
+        let other = insert(VerificationOrigin::Captured {
+            row: &independent,
+            history: None,
+        })
+        .unwrap();
         assert_ne!(other, first);
-        let scoped = insert(None).unwrap();
+        let scoped = insert(VerificationOrigin::RoleLocal).unwrap();
         assert_ne!(scoped, other);
-        assert_ne!(insert(None).unwrap(), scoped);
-        assert!(insert(Some((&mislabelled, None)))
-            .unwrap_err()
-            .to_string()
-            .contains("conflicting world"));
+        assert_ne!(insert(VerificationOrigin::RoleLocal).unwrap(), scoped);
+        assert!(insert(VerificationOrigin::Captured {
+            row: &mislabelled,
+            history: None
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("conflicting world"));
         assert_eq!(rows.activations[&layer].len(), 4);
     }
     #[test]
@@ -145,8 +225,17 @@ mod tests {
         let mut different_tokens = opposing.clone();
         different_tokens.spans[0].token_ids = vec![5];
         let mut rows = VerificationRows::default();
-        let mut visit =
-            |source, history| rows.insert(layer, &[2.], &[1.], Some((source, Some(history))));
+        let mut visit = |source, history| {
+            rows.insert(
+                layer,
+                &[2.],
+                &[1.],
+                VerificationOrigin::Captured {
+                    row: source,
+                    history: Some(history),
+                },
+            )
+        };
         assert_eq!(
             visit(&positive, &history).unwrap(),
             visit(&negative, &opposing).unwrap()
@@ -157,5 +246,65 @@ mod tests {
                 .to_string()
                 .contains("conflicting physical history"));
         }
+    }
+    #[test]
+    fn measured_predecessor_rejects_forged_input_and_keeps_different_executables_distinct() {
+        let layer = LayerIndex::new(1);
+        let row = EvidenceRow {
+            row: 12,
+            world_id: "a".into(),
+            pack: "original".into(),
+            fold: EvidenceFold::Guard,
+            role: EvidenceRole::Positive,
+        };
+        let history: CaptureHistory = serde_json::from_value(serde_json::json!({
+            "world_id":"a","pack":"original","fold":"guard","role":"positive",
+            "spans":[{"requested_bank":"OrientTrunk","bank":"Base","token_ids":[8]}]
+        }))
+        .unwrap();
+        let mut forged = history.clone();
+        forged.spans[0].token_ids[0] = 9;
+        let mut table = VerificationRows::default();
+        let mut apply = |history, executable, pre, residual| {
+            table.insert(
+                layer,
+                &[pre],
+                &[residual],
+                VerificationOrigin::Replayed {
+                    row: &row,
+                    measured: history,
+                    executable,
+                },
+            )
+        };
+        let original = apply(&history, None, 1., 2.).unwrap();
+        assert_eq!(apply(&history, None, 1., 2.).unwrap(), original);
+        assert_ne!(apply(&history, Some("mounted"), 1., 2.).unwrap(), original);
+        assert!(apply(&history, None, 3., 2.)
+            .unwrap_err()
+            .to_string()
+            .contains("physical operands"));
+        assert!(apply(&history, None, 1., 3.)
+            .unwrap_err()
+            .to_string()
+            .contains("physical operands"));
+        assert!(apply(&forged, None, 1., 2.)
+            .unwrap_err()
+            .to_string()
+            .contains("physical history"));
+        assert_ne!(
+            table
+                .insert(
+                    layer,
+                    &[1.],
+                    &[2.],
+                    VerificationOrigin::Captured {
+                        row: &row,
+                        history: Some(&history)
+                    }
+                )
+                .unwrap(),
+            original
+        );
     }
 }
