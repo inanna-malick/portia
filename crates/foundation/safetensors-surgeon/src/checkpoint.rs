@@ -162,7 +162,10 @@ fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, Sur
     }
     let mut value = json(&path)?;
     if let Some(layout) = &plan.qwen35 {
-        layout.update_config(&mut value)?;
+        // Publication reopens the source independently of lowering. Bind this read to
+        // the geometry that produced the edits before applying its head-count changes.
+        let source = crate::Qwen35GeometryWitness::from_config(&value)?;
+        layout.update_config(source, &mut value)?;
     }
     let root = value
         .as_object_mut()
