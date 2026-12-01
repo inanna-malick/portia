@@ -170,7 +170,7 @@ pub fn compile_grammar(
             },
         )]),
     });
-    manifest.bind_dynamic_bank_release(routes, substrate)?;
+    manifest.bind_dynamic_bank_release(routes, substrate, None, None)?;
     manifest.verify_compiled_circuit_integrity()?;
     Ok(manifest)
 }
