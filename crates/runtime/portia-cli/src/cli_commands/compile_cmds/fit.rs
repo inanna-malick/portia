@@ -48,6 +48,26 @@ pub struct FitArgs {
 
 fn prepare(path: &Path, mode: CompilationMode, dir: &Path) -> Result<PreparedFit> {
     use portia_compiler::cartridge_compile::is_category_v2_compile_input;
+    if let Some(raw) =
+        portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
+    {
+        let (plan, evidence) = raw.author(path)?;
+        return prepare_fit(
+            &FitSource {
+                input: path,
+                plan: &plan,
+                evidence: &evidence,
+                checkpoint_revision: &raw.checkpoint_revision,
+                base_intermediate_size: raw.base_intermediate_size,
+                widened_slots: raw.widened_slots(),
+                placement: None,
+                obligations: &[],
+                scoped_hosts: Default::default(),
+            },
+            mode,
+            dir,
+        );
+    }
     if is_category_v2_compile_input(path)? {
         let spec: CategoryV2CompileInputSpec = serde_json::from_slice(&std::fs::read(path)?)?;
         let plan = spec.plan.lowered();
