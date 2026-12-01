@@ -218,6 +218,7 @@ pub(super) fn finalize_register_plan(
         let predecessor_groups: BTreeSet<_> = w.upstream_uids.iter().map(|u| group_by_uid[u]).collect();
         let host_mlp_layer = w.host_layer.get();
         if matches!(w.wire.organ(), crate::ir::Organ::DampHeadwind { .. })
+            && span.mount == MountPolicy::PermanentStatic
             && !damping_layers.insert(host_mlp_layer)
         {
             return Err(V2CompilerError::NativeHeadwindHostOccupied { layer: host_mlp_layer });
@@ -296,12 +297,18 @@ pub(super) fn finalize_register_plan(
             crate::ir::Organ::PhaseCarrier { installed_slot, .. } => Some(*installed_slot),
             _ => None,
         };
+        // Banked native damping must be a switched SwiGLU pair. Reserve it with
+        // every other actuator so independent duties can share a measured host.
+        let span = match (wire.organ(), g.mount_policy) {
+            (crate::ir::Organ::DampHeadwind { .. }, MountPolicy::DynamicBank(_)) => 2,
+            _ => wire.required_slot_span(),
+        };
         let (rel_lo, rel_hi) = books.entry(g.host_mlp_layer).or_default().alloc(
             g.mount_policy,
             driver,
             &driver_banks,
             g.host_mlp_layer,
-            wire.required_slot_span(),
+            span,
             widened_slot_capacity,
         )?;
         g.rel_slot_lo = rel_lo;
