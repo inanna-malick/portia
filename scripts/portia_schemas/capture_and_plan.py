@@ -192,8 +192,12 @@ class PayloadDiode(TokenContrast):
         if row.value is None:
             return None
         contrast = TokenContrast._read(row)
-        return cls(**vars(contrast), fork_token_offset=row.get("fork_token_offset", 2).uint(),
-                   min_span_tokens=row.get("min_span_tokens", 7).uint())
+        offset = row.get("fork_token_offset").uint()
+        minimum = row.get("min_span_tokens")
+        span = minimum.uint()
+        if offset >= span:
+            minimum.fail("must include the declared fork token")
+        return cls(**vars(contrast), fork_token_offset=offset, min_span_tokens=span)
 
 
 @dataclass(frozen=True)

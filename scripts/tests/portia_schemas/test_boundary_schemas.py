@@ -194,7 +194,8 @@ class CompilerBoundaryTests(unittest.TestCase):
                 CaptureMetadata.from_json_path(path)
 
     def test_plan_requires_finite_floats_and_u32_tokens(self):
-        diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0, "base_amp": 2}
+        diode = {"promote_token_id": 0, "suppress_token_ids": [0xFFFF_FFFF], "suppress_weight": 1.0,
+                 "base_amp": 2, "fork_token_offset": 0, "min_span_tokens": 2}
         plan = {"schema_version": "portia-sql-circuit-plan-v1", "target_layer": 22,
                 "turn_framing": {"kind": "post_think_direct"},
                 "payload_diodes": {"close_token_id": 7, "include_closers": True, "base_payload_beta": 0.5, "result_array_open_diode": diode}}
