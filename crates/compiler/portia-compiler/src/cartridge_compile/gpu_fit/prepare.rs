@@ -195,6 +195,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    let required_inventory=program.required_inventory(&allocation);
     let mut registered_native=native_leaves.clone();
     registered_native.extend(allocation.allocated_wires.iter().filter(|w|
         crate::cartridge_compile::category_v2::registered_leaf(source.evidence,w)).map(|w|w.label.clone()));
@@ -248,7 +249,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         .kernels
         .iter()
         .filter(|kernel| !kernel.receivers.is_empty())
-        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&program.required_stages))
+        .map(|kernel| super::operations::resolve_receivers(kernel, &allocation,source.evidence,&required_inventory))
         .collect::<Result<Vec<_>>>()?;
     for k in &measured_kernels {
         ensure!(
@@ -312,7 +313,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             .as_deref()
             .unwrap_or(&wire.label)
             .to_string();
-        let key=if program.required_stages.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
+        let key=if required_inventory.contains(&wire.label) || native_leaves.contains(&wire.label) || source.evidence.phase_carriers.contains_key(&wire.label) || source.evidence.stages.contains_key(&wire.label) {wire.label.clone()} else {short_key.clone()};
         wire_stage_keys.push(key.clone());
         ensure!(
             !outcomes.contains_key(&key),
@@ -796,7 +797,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         program.kernels.iter().all(|k| used_kernel.contains(&k.key)),
         "plan includes numerical kernels outside its circuit"
     );
-    for duty in &program.required_stages {
+    for duty in &required_inventory {
         ensure!(!duty.trim().is_empty(), "empty required stage identity");
         let disposition = outcomes.entry(duty.clone()).or_insert(FitDisposition::Omitted {
             reason: FitOmission::MissingMeasurements,

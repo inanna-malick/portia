@@ -134,6 +134,9 @@ impl FitReceiver {
 /// Domain authoring metadata belongs to the serialized lowered circuit.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitProgram {
+    /// Require every scoped leaf in the resolved allocation and every declared numerical kernel.
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub require_all_leaves: bool,
     /// Predeclared semantic duties remain visible even when a capture finds no target direction.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub required_stages: BTreeSet<String>,
@@ -143,6 +146,17 @@ pub struct FitProgram {
     pub kernels: Vec<PlannedKernel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar_only: Option<super::NativeGrammarProgram>,
+}
+
+impl FitProgram {
+    pub fn required_inventory(&self, allocation: &crate::ir::regalloc::RegisterAllocationPlan) -> BTreeSet<String> {
+        let mut duties=self.required_stages.clone();
+        if self.require_all_leaves {
+            duties.extend(allocation.allocated_wires.iter().map(|wire|wire.label.clone()));
+            duties.extend(self.kernels.iter().map(|kernel|kernel.key.clone()));
+        }
+        duties
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

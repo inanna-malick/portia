@@ -10,6 +10,7 @@ impl FitEvidence {
         allocation: &RegisterAllocationPlan,
         mode: CompilationMode,
     ) -> Result<BTreeMap<usize, FitOmission>> {
+        let required_inventory=program.required_inventory(allocation);
         let mut unavailable = BTreeMap::new();
         let mut links = Vec::new();
         let mut measured = BTreeSet::new();
@@ -44,7 +45,7 @@ impl FitEvidence {
                 kernel,
                 allocation,
                 self,
-                &program.required_stages,
+                &required_inventory,
             )?;
             let (disposition, _) = super::super::operations::stage(&op, allocation, self, mode)?;
             let mut groups = BTreeSet::new();

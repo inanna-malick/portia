@@ -159,7 +159,6 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
             PinCapturePort::Latch(i) | PinCapturePort::Discharge(i) | PinCapturePort::Read(i)
                 if i == slot_id =>
             {
-                ()
             }
             _ => continue,
         }
