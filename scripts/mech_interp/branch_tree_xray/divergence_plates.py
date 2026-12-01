@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
+from .harvest import comparison_labels
 
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
@@ -35,13 +36,14 @@ def render_sibling_deltanet_erasure_card(
     """
     layers = _pkg._get_layers(model)
     tgt_l = max(0, len(layers) - 2)
-    has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
+    reference_label, target_label, _ = comparison_labels(pair_meta)
+    has_reference = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
     fail_tok_spans = _pkg._resolve_token_spans(
         tokenizer, fail_wire_text, fail_spans, max_tokens=1280, cursor_bank=active_bank
     )
     if not _pkg.has_gated_deltanet_layers(model):
         f_spans_obj = [_pkg.BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in fail_tok_spans]
-        if has_pass_sibling and pass_wire_text is not None:
+        if has_reference and pass_wire_text is not None:
             p_tok_s = _pkg._resolve_token_spans(tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank)
             p_spans_obj = [_pkg.BranchWireSpan(b, b, "", r, tuple(ids)) for b, r, ids in p_tok_s]
             pass_res = _pkg._compute_branch_forward_and_span_atp(model, tokenizer, p_spans_obj, pos_tok_id, neg_tok_id, manifest)
@@ -97,7 +99,7 @@ def render_sibling_deltanet_erasure_card(
     from ..scopes.deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
     fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
     fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _pkg._truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1280)
-    if has_pass_sibling and pass_wire_text is not None:
+    if has_reference and pass_wire_text is not None:
         pass_tok_spans = _pkg._resolve_token_spans(
             tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank
         )
@@ -108,7 +110,7 @@ def render_sibling_deltanet_erasure_card(
         pass_txt = fail_txt
 
     with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, manifest) as mounter:
-        if has_pass_sibling:
+        if has_reference:
             proxy_pass = _pkg._IncrementalSpanScheduledModelProxy(model, mounter, manifest, pass_tok_spans)
             scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
         else:
@@ -134,13 +136,13 @@ def render_sibling_deltanet_erasure_card(
         )
 
     r3c_lbl = (
-        f"Sibling PASS n={pair_meta['pass_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
-        if has_pass_sibling
+        f"{reference_label} n={pair_meta['pass_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
+        if has_reference
         else f"FAIL Base W_0 n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
     )
     r8a_lbl = (
-        f"Sibling FAIL n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
-        if has_pass_sibling
+        f"{target_label} n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
+        if has_reference
         else f"FAIL Cartridge n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
     )
     render_deltanet_householder_erasure_vs_gqa_card(

@@ -43,7 +43,7 @@ def _make_diode_entry(lo: int, d: int, dir_idx: int, amp: float = 0.25) -> dict:
     }
 
 
-def read_tape(world, join, entry="warm"):
+def read_tape(world, join, entry="warm", *, with_rows=False):
     """A UTF-8 READ with independently recorded token boundaries on a real column name."""
     spans, ids = [], []
     def span(bank, role, text, marker=None):
@@ -68,6 +68,9 @@ def read_tape(world, join, entry="warm"):
     span('Prefill:User', 'user_prompt', f'Read world {world} records.')
     ddl = span('Prefill:ToolObs', 'tool_obs', '<tool_response>CREATE TABLE fees ("金額" INT, id INT);</tool_response>')
     paid = span('Prefill:ToolObs', 'tool_obs', '<tool_response>CREATE TABLE paid (id INT);</tool_response>')
+    if with_rows:
+        span('Prefill:ToolObs', 'tool_obs', '<tool_response>fee | $12\n(1 row)</tool_response>')
+    history_size = len(spans)
     span('Base', 'think', '<think>確認</think>')
     orient = span('OrientTrunk', 'orient', '[MODE: READ]', 5)
     sql = 'SELECT f."金額" FROM fees AS f' + (' JOIN paid AS p ON p.id=f.id' if join else '') + ';'
@@ -96,7 +99,9 @@ def read_tape(world, join, entry="warm"):
     ref['tape'].update(sql=sql_ref, payload=locate(payload, sql))
     observed = {1: {'ddl': [dict(table='fees', **locate(ddl, 'fees'), columns=[named(ddl, 'id'), named(ddl, '金額')])]},
                 2: {'ddl': [dict(table='paid', **locate(paid, 'paid'), columns=[named(paid, 'id')])]}}
-    return OperationalTape(ref, tuple(ids), tuple(spans), 3, observed)
+    if with_rows:
+        observed[3] = dict(kind='read', visible_rows=1)
+    return OperationalTape(ref, tuple(ids), tuple(spans), history_size, observed)
 
 
 class TestCompileV6CartridgeOrchestration(unittest.TestCase):
@@ -317,7 +322,7 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'byte range disagrees'):
             machine2._read_cursors(tape)
 
-    def test_build_orient_ablation_slices_isolates_aux_machine1_and_eyelid_without_touching_core_router(self) -> None:
+    def test_ablation_slices_own_only_auxiliary_router_wires_and_tagged_toolobs_scrub(self) -> None:
         d = 8
         manifest = {
             "base_intermediate_size": 32,
@@ -329,10 +334,14 @@ class TestCompileV6CartridgeOrchestration(unittest.TestCase):
                 }
             },
         }
+        manifest["banks"]["Prefill:ToolObs"] = {"15": [
+            dict(_make_diode_entry(32, d, 1), guard_organ="another_organ"),
+            dict(_make_diode_entry(34, d, 1), guard_organ="toolobs_decay_scrub"),
+        ]}
         slices = build_orient_ablation_slices(manifest, aux_layer=15, target_layer=22, core_target_entry_count=2)
         names = [s.organ_name for s in slices]
-        self.assertEqual(names, ["aux_L15_wire_00", "aux_L15_wire_01"])
-        self.assertEqual(slices[-1].spans, (("OrientTrunk", "15", 34, 36),))
+        self.assertEqual(names, ["aux_L15_wire_00", "aux_L15_wire_01", "toolobs_decay_scrub"])
+        self.assertEqual(slices[-1].spans, (("Prefill:ToolObs", "15", 34, 36),))
 
     def test_fuse_v6_manifest_two_tier_checks_capture_and_supplemental_permanent_layers(self) -> None:
         d = 8

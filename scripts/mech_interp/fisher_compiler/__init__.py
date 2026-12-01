@@ -564,6 +564,7 @@ def compile_fisher_cartridge_from_captures(
     prefer_fresh_rust_plan: bool = False,
     preloaded_bundle: Optional[Tuple[Dict[str, Any], Dict[str, torch.Tensor]]] = None,
     extra_widened_slots: int = 0,
+    max_target_orient_slots: int | None = None,
     model: Optional[nn.Module] = None,
     tokenizer: Optional[Any] = None,
     enable_coaxial_l15_bridge: bool = True,
@@ -600,6 +601,9 @@ def compile_fisher_cartridge_from_captures(
     fit.preloaded_bundle = preloaded_bundle
     if type(extra_widened_slots) is not int or extra_widened_slots < 0:
         raise ValueError("extra_widened_slots must be a nonnegative integer")
+    if max_target_orient_slots is not None and (type(max_target_orient_slots) is not int or max_target_orient_slots < 2):
+        raise ValueError("max_target_orient_slots must allow at least one slot pair")
+    fit.max_target_orient_slots = max_target_orient_slots
     fit.extra_widened_slots = extra_widened_slots
     fit.model = model
     fit.tokenizer = tokenizer

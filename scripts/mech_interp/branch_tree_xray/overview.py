@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
+from .harvest import comparison_labels
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -273,13 +274,14 @@ def render_sibling_branch_xray_card(
     """Render 3-col (`Sibling PASS` vs `FAIL Base` vs `FAIL Cartridge`) or 2-col (`FAIL Base` vs `FAIL Cartridge`) X-ray card."""
     pos_m = pair_meta["pos_mode"]
     neg_m = pair_meta["neg_mode"]
-    has_pass_sibling = pass_cart is not None and pair_meta.get("pass_node_id") is not None
-    if has_pass_sibling:
+    reference_label, target_label, comparison_title = comparison_labels(pair_meta)
+    has_reference = pass_cart is not None and pair_meta.get("pass_node_id") is not None
+    if has_reference:
         assert pass_cart is not None
         arms = [
-            (f"Sibling PASS n={pair_meta['pass_node_id']} (Cartridge)", pass_cart),
-            (f"Sibling FAIL n={pair_meta['fail_node_id']} (Base W_0)", fail_base),
-            (f"Sibling FAIL n={pair_meta['fail_node_id']} (Cartridge)", fail_cart),
+            (f"{reference_label} n={pair_meta['pass_node_id']} (Cartridge)", pass_cart),
+            (f"{target_label} n={pair_meta['fail_node_id']} (Base W_0)", fail_base),
+            (f"{target_label} n={pair_meta['fail_node_id']} (Cartridge)", fail_cart),
         ]
     else:
         arms = [
@@ -342,9 +344,9 @@ def render_sibling_branch_xray_card(
         ax_sp.grid(axis="x", alpha=0.25)
 
     card_hdr = (
-        f"ΔPrefix=0 Adjacent-Branch X-Ray: {pair_meta['tree_id']}"
-        if has_pass_sibling
-        else f"2-Arm FAIL Base vs FAIL Cartridge X-Ray (0 Passing Nodes in Episode): {pair_meta['tree_id']}"
+        f"{comparison_title}: {pair_meta['tree_id']}"
+        if has_reference
+        else f"2-Arm FAIL Base vs FAIL Cartridge X-Ray: {pair_meta['tree_id']}"
     )
     fig.suptitle(
         f"{card_hdr} (d={pair_meta['depth']}, parent={pair_meta['parent_node_id']}, "

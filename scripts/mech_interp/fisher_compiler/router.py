@@ -415,6 +415,14 @@ class _SolveRouter:
         pure_post_select_rules = set(self.router_plan.get("pure_post_select_ribbon_rules") or [])
 
         self.orient_obs = [ob for ob in self.meta["obligations"] if ob.get("bank_name") == "OrientTrunk"]
+        # Payload banks start at the router cursor. External target-layer organs share only OrientTrunk.
+        reserved_payload = 0
+        if not self.router_only:
+            reserved_payload = 18 if self.widened_cap >= 96 else (12 if self.widened_cap >= 56 else 0)
+        target_cap = min(self.widened_cap, self.max_target_orient_slots or self.widened_cap)
+        hard_hi = self.base_m + target_cap
+        orient_hi = self.base_m + min(target_cap, self.widened_cap - reserved_payload)
+        reserved_clutch = 4 if self.enable_unblending_clutches and self.model is not None and self.widened_cap >= 64 else 0
         raw_slots_by_rule: Dict[str, List[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
         slots_by_mode: Dict[str, List[Tuple[str, int, torch.Tensor, torch.Tensor]]] = {}
 
@@ -516,14 +524,7 @@ class _SolveRouter:
             my_subcones = [s for s in subcones_by_rule[rid] if s.shape[0] > 0]
             # Reserve >= 18 slots on 128-slot bundles (>= 12 on 64-slot bundles) for ModePlan/ModePayload
             # multi-subcone diodes while guaranteeing >= 1 slot-pair for each remaining OrientTrunk rule:
-            reserved_payload = (
-                18 if (not self.router_only and self.widened_cap >= 96)
-                else (12 if (not self.router_only and self.widened_cap >= 56) else 0)
-            )
-            reserved_clutch = (
-                4 if (self.enable_unblending_clutches and self.model is not None and self.widened_cap >= 64) else 0
-            )
-            orient_budget_hi = self.base_m + self.widened_cap - reserved_payload - reserved_clutch
+            orient_budget_hi = orient_hi - reserved_clutch
             rem_orient_obs = sum(1 for rem_ob in self.orient_obs if rem_ob["obligation_id"] not in raw_slots_by_rule and rem_ob["obligation_id"] != rid)
             max_here = max(1, (orient_budget_hi - self.orient_slot_cursor - 2 * rem_orient_obs) // 2)
             if len(my_subcones) > max_here:
@@ -532,8 +533,8 @@ class _SolveRouter:
             boost_exit_speaker = rid in exit_speaker_boost_rules
             raw_slots_by_rule[rid] = []
             for c_i, Xp_sub in enumerate(my_subcones):
-                if self.orient_slot_cursor + 2 > self.base_m + self.widened_cap:
-                    raise RuntimeError(f"OrientTrunk sub-cones exceeded widened_slots={self.widened_cap}")
+                if self.orient_slot_cursor + 2 > hard_hi:
+                    raise RuntimeError(f"OrientTrunk sub-cones exceeded target-layer budget of {target_cap} slots")
                 wg, wu = _pkg.solve_fisher_reverse_bias_slot_pair(
                     Xp_sub,
                     neg_blocks,
@@ -649,10 +650,6 @@ class _SolveRouter:
             self.rule_diagnostics[rid] = diag_rec
 
         if self.enable_unblending_clutches and self.model is not None:
-            max_clutch_hi = self.base_m + self.widened_cap - (
-                18 if (not self.router_only and self.widened_cap >= 96)
-                else (12 if (not self.router_only and self.widened_cap >= 56) else 0)
-            )
             clutch_entries, clutch_metrics = _pkg.compile_orient_unblending_clutches(
                 self.meta,
                 self.X_all_eff,
@@ -665,7 +662,7 @@ class _SolveRouter:
                 layer=self.layer,
                 base_m=self.base_m,
                 slot_lo=self.orient_slot_cursor,
-                max_slot_hi=max_clutch_hi,
+                max_slot_hi=orient_hi,
                 eff_scale=self.eff_scale,
                 rms_norm_eps=self.rms_norm_eps,
                 coupled_eyelid_vec=self.coupled_eyelid_vec,

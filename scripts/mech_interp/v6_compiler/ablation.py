@@ -15,7 +15,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .. import workbench as _workbench_pkg
+from .. import CartridgeBankMounter, workbench as _workbench_pkg
+from ..branch_tree_xray.lineage import MODE_ROUTE_TAGS, resolve_qwen35_header
+from ..sql_organs.operational_replay import replay_tape
 from ..workbench import ribbon as _ribbon_mod
 from ..workbench.ribbon import compute_ribbon_crossfire_and_tail_margins
 from .types import AblationVerdict, OrganAblationReport, OrganAblationRow, OrganSliceSpec
@@ -171,7 +173,40 @@ def _extract_orient_rule_witnesses(
     return tgt_key, idx_to_rid, rule_wd_unit
 
 
-def _score_manifest(cand_manifest: dict[str, Any], env: _EvalEnv) -> _ManifestScore:
+def _scrub_replay_panel(tapes, worlds):
+    """Retain a physical router cursor per fit world, rule, entry and latest observation class."""
+    selected = {}
+    for tape in sorted(tapes, key=lambda t: (t.cursor('router'), t.fixture)):
+        if tape.world_id not in worlds or tape.decision['positive_router_row'] is None:
+            continue
+        latest = tape.observations[max(tape.observations)] if tape.observations else {}
+        kind = latest.get('kind')
+        cardinality = min(2, latest['visible_rows']) if kind == 'read' else None
+        key = (tape.world_id, tape.decision['rule'], tape.decision['entry'], kind, cardinality)
+        selected.setdefault(key, tape)
+    if not any(key[3] == 'read' for key in selected):
+        raise ValueError('S3 ToolObs decay scrub requires a recorded read before a fit-world router cursor')
+    return tuple(selected.values())
+
+
+def _native_router_tails(model, manifest, tapes, mode_ids):
+    """Measure the unmasked mode margin after the candidate's complete bank-switched KV history."""
+    values = {}
+    with CartridgeBankMounter(model, manifest) as mounter:
+        for tape in tapes:
+            out = replay_tape(model, mounter, manifest, tape, stop=tape.cursor('router') + 1)
+            logits = out.logits[0, -1]
+            expected = tape.decision['expected_mode']
+            other = [tid for mode, tid in mode_ids.items() if mode != expected]
+            margin = (logits[mode_ids[expected]].float() - logits[other].float().max()).item()
+            if not math.isfinite(margin):
+                raise ValueError(f'{tape.fixture}: nonfinite native router margin during S3')
+            values.setdefault(tape.decision['rule'], []).append(margin)
+    return {rule: {'q05': torch.quantile(torch.tensor(margins), .05).item(), 'min': min(margins)}
+            for rule, margins in values.items()}
+
+
+def _score_manifest(cand_manifest: dict[str, Any], env: _EvalEnv, replay_panel=(), mode_ids=None) -> _ManifestScore:
     scorer = _resolve_ribbon_scorer()
     cf = scorer(cand_manifest, env.meta, env.tensors, list(env.traj_ids), set(env.guard_trajs), model=env.model)
     raw_tails = cf.get("rule_margin_tails") if isinstance(cf, dict) else None
@@ -199,6 +234,8 @@ def _score_manifest(cand_manifest: dict[str, Any], env: _EvalEnv) -> _ManifestSc
         if isinstance(cf_aug, dict) and cf_aug.get("rule_margin_tails"):
             tails = dict(cf_aug["rule_margin_tails"])
 
+    if replay_panel:
+        tails = _native_router_tails(env.model, cand_manifest, replay_panel, mode_ids)
     if not tails:
         raise ValueError("compute_ribbon_crossfire_and_tail_margins returned empty rule_margin_tails")
 
@@ -263,6 +300,8 @@ def evaluate_and_prune_organ_slices(
     organ_slices: Sequence[OrganSliceSpec],
     *,
     model: nn.Module | None = None,
+    replay_tapes=(),
+    tokenizer=None,
     margin_eps: float = 0.15,
     bleed_improvement_eps: float = 0.50,
 ) -> OrganAblationReport:
@@ -275,7 +314,15 @@ def evaluate_and_prune_organ_slices(
     indexed_organs, baseline_columns = _validate_and_index_slices(manifest_work, organ_slices)
 
     base_env = _EvalEnv(meta, tensors, list(traj_ids), set(guard_trajs), model, (), None, None)
-    baseline_score = _score_manifest(manifest_work, base_env)
+    replay_panel = ()
+    mode_ids = None
+    if any(spec.organ_name == "toolobs_decay_scrub" for spec in organ_slices):
+        if model is None or tokenizer is None:
+            raise ValueError("S3 ToolObs decay scrub requires the checkpoint and tokenizer for causal replay")
+        replay_panel = _scrub_replay_panel(replay_tapes, base_env.guard_trajs)
+        mode_ids = {mode: resolve_qwen35_header(tokenizer, mode)[0] for mode in MODE_ROUTE_TAGS}
+
+    baseline_score = _score_manifest(manifest_work, base_env, replay_panel, mode_ids)
     tgt_key, idx_to_rid, rule_wd_unit = _extract_orient_rule_witnesses(manifest_work, meta)
     eval_env = _EvalEnv(meta, tensors, base_env.traj_ids, base_env.guard_trajs, model, tuple(baseline_score.tails.keys()), tgt_key, rule_wd_unit)
     stamp_spec = (tgt_key, idx_to_rid) if _resolve_ribbon_scorer() is _ORIG_RIBBON_SCORER else (None, {})
@@ -284,6 +331,9 @@ def evaluate_and_prune_organ_slices(
     q05_floor, min_floor, bleed_ceil = baseline_score.min_q05 - m_eps, baseline_score.worst_min - m_eps, baseline_score.max_bleed + b_eps
 
     def _safe(sc: _ManifestScore) -> bool:
+        if replay_panel and any(sc.tails[rule][metric] < values[metric] - m_eps
+                                for rule, values in baseline_score.tails.items() for metric in ('q05', 'min')):
+            return False
         return sc.min_q05 >= q05_floor and sc.worst_min >= min_floor and sc.max_bleed <= bleed_ceil
 
     rows: list[OrganAblationRow] = []
@@ -292,7 +342,7 @@ def evaluate_and_prune_organ_slices(
 
     for item in indexed_organs:
         cand_manifest, _ = _filter_manifest(manifest_work, item.owned_keys, compact=False, stamp_orient_rids=stamp_spec)
-        ablated_score = _score_manifest(cand_manifest, eval_env)
+        ablated_score = _score_manifest(cand_manifest, eval_env, replay_panel, mode_ids)
         delta_q05 = ablated_score.min_q05 - baseline_score.min_q05
         bleed_reduction = baseline_score.max_bleed - ablated_score.max_bleed
         if not _safe(ablated_score):
@@ -327,7 +377,7 @@ def evaluate_and_prune_organ_slices(
     for item, _row in harmful_cands + barnacle_cands:
         trial_dropped = accepted_dropped | item.owned_keys
         trial_manifest, _ = _filter_manifest(manifest_work, trial_dropped, compact=False, stamp_orient_rids=stamp_spec)
-        trial_score = _score_manifest(trial_manifest, eval_env)
+        trial_score = _score_manifest(trial_manifest, eval_env, replay_panel, mode_ids)
         if _safe(trial_score):
             accepted_dropped, pruned_score = trial_dropped, trial_score
 
@@ -336,5 +386,5 @@ def evaluate_and_prune_organ_slices(
         baseline_columns, pruned_columns,
         baseline_score.min_q05, pruned_score.min_q05,
         baseline_score.max_bleed, pruned_score.max_bleed,
-        tuple(rows), pruned_manifest,
+        tuple(rows), pruned_manifest, tuple(t.fixture for t in replay_panel),
     )

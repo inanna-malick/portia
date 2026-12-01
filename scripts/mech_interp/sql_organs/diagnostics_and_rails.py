@@ -240,6 +240,9 @@ def _count_grazing(gates: torch.Tensor, lo: float = -3.0, hi: float = 0.5) -> in
     return int(((gates >= lo) & (gates <= hi)).sum().item())
 
 
+DYNAMIC_SLOT_CAP = 128
+
+
 def _sync_manifest_guard_header(
     manifest: dict[str, Any],
     tensors: dict[str, torch.Tensor],
@@ -248,16 +251,16 @@ def _sync_manifest_guard_header(
     guard_inputs: dict[str, Any],
 ) -> dict[str, Any]:
     base_m = int(manifest["base_intermediate_size"])
-    manifest["widened_slots"] = 128
+    manifest["widened_slots"] = DYNAMIC_SLOT_CAP
     for bname, lmap in (manifest.get("banks") or {}).items():
         for lyr, ents in (lmap or {}).items():
             ents_sorted = sorted(ents, key=lambda e: int(e["slot_lo"]))
             tot_w = sum(int(e["slot_hi"]) - int(e["slot_lo"]) for e in ents_sorted)
-            if tot_w > 128:
-                raise RuntimeError(f"{bname} L{lyr} slot width {tot_w} > 128")
+            if tot_w > DYNAMIC_SLOT_CAP:
+                raise RuntimeError(f"{bname} L{lyr} slot width {tot_w} > {DYNAMIC_SLOT_CAP}")
             max_rel = max((int(e["slot_hi"]) - base_m for e in ents_sorted), default=0)
-            if max_rel > 128:
-                cur = base_m + min(int(ents_sorted[0]["slot_lo"]) - base_m, 128 - tot_w)
+            if max_rel > DYNAMIC_SLOT_CAP:
+                cur = base_m + min(int(ents_sorted[0]["slot_lo"]) - base_m, DYNAMIC_SLOT_CAP - tot_w)
                 for e in ents_sorted:
                     w = int(e["slot_hi"]) - int(e["slot_lo"])
                     e["slot_lo"] = cur
