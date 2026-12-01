@@ -8,7 +8,10 @@ use crate::ir::regalloc::{
     allocate_neural_registers_with_kv_groups, AllocatedCoalescedGroup, RegisterAllocationPlan,
 };
 use crate::ir::{Circuit, EpistemicBus, Organ};
+mod archive;
+pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StageEvidenceArchive};
 mod replay;
+mod verify;
 use crate::lowering::extract::rule_worker::{CompiledGroupArtifact, PrebuiltBusCodebook};
 use crate::lowering::tables::{CaptureRegistry, CompiledCircuit, ModelGeometryTables};
 use crate::lowering::{
@@ -23,6 +26,7 @@ pub use replay::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+pub use verify::{verify_stage_interference, CapturedStageInputs};
 
 pub(crate) type PrebuiltBusMap = BTreeMap<
     NonZeroU64,
@@ -339,10 +343,8 @@ where
         let check = if groups == stage.predecessor_groups {
             replay::compare(
                 stage,
-                isolated,
-                isolated,
-                reference,
-                reference,
+                (isolated, reference),
+                (isolated, reference),
                 bound,
                 groups,
                 &allocation_sha256,
@@ -374,10 +376,8 @@ where
             )?;
             replay::compare(
                 stage,
-                isolated,
-                &physical,
-                reference,
-                &observed,
+                (isolated, reference),
+                (&physical, &observed),
                 bound,
                 groups,
                 &allocation_sha256,

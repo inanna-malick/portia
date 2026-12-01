@@ -1,0 +1,263 @@
+"""Fit the single operation selected for each physical stage by Rust."""
+
+from __future__ import annotations
+
+import math
+from typing import Mapping
+
+import torch
+import torch.nn.functional as F
+
+from .wire import Stage, members
+
+
+def _roles(inputs, required, optional=()):
+    missing = set(required) - inputs.keys()
+    unknown = inputs.keys() - set(required) - set(optional)
+    if missing or unknown:
+        raise ValueError(f"stage inputs missing {sorted(missing)}, unknown {sorted(unknown)}")
+
+
+def _indices(x, indices):
+    if any(i >= x.shape[0] for i in indices):
+        raise ValueError("physical selector exceeds the captured row matrix")
+    return x[list(indices)]
+
+
+def _matrix(x, name, width=None):
+    if not x.is_floating_point() or x.ndim != 2 or (width is not None and x.shape[1] != width):
+        raise ValueError(f"{name}: expected a floating-point row matrix of width {width}")
+    return x.float()
+
+
+def _csr(data, offsets):
+    if offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64):
+        raise ValueError("CSR offsets require a one-dimensional integer tensor")
+    bounds = offsets.tolist()
+    if (
+        len(bounds) < 2
+        or bounds[0] != 0
+        or bounds[-1] != data.shape[0]
+        or any(a >= b for a, b in zip(bounds, bounds[1:]))
+    ):
+        raise ValueError("invalid or empty CSR row")
+    return [data[a:b] for a, b in zip(bounds, bounds[1:])]
+
+
+def _fisher(stage, data):
+    from .fisher.subcones import solve_fisher_reverse_bias_slot_pair, split_into_spherical_subcones
+
+    _roles(data, {"activations", "residuals", "target"}, {"world_ids", "pair_gram"})
+    tunables = {
+        "pos_weight",
+        "neg_weight",
+        "bg_weight",
+        "within_weight",
+        "pair_weight",
+        "lam",
+        "g_pos",
+        "g_neg",
+        "u_pos",
+        "irls_steps",
+    }
+    k = stage.kernel
+    members(k, {"kind", "slots"}, {"write_scale", "angle_rad"} | tunables)
+    sizes = k.obj().keys() & {"write_scale", "angle_rad"}
+    if len(sizes) != 1:
+        k.fail("fisher_diode requires exactly one of write_scale or angle_rad")
+    slots = k.get("slots").uint()
+    if slots == 0:
+        k.get("slots").fail("expected positive slot count")
+    cfg = {
+        name: (k.get(name).uint() if name == "irls_steps" else k.get(name).number())
+        for name in tunables & k.obj().keys()
+    }
+    for name in {"lam", "pos_weight", "u_pos"} & cfg.keys():
+        if cfg[name] <= 0:
+            k.get(name).fail("expected a positive weight")
+    for name in {"neg_weight", "within_weight", "pair_weight", "bg_weight"} & cfg.keys():
+        if cfg[name] < 0:
+            k.get(name).fail("expected a nonnegative weight")
+    x = _matrix(data["activations"], "activations")
+    residual = _matrix(data["residuals"], "residuals", x.shape[1])
+    target = data["target"].flatten().float()
+    if residual.shape != x.shape or target.numel() != x.shape[1] or target.norm() == 0:
+        raise ValueError("misaligned residuals or empty physical target direction")
+    selected = stage.selectors
+    pos = _indices(x, selected.fit_positive)
+    neg = _indices(x, selected.fit_negative)
+    bg = _indices(x, selected.fit_background)
+    if not len(pos):
+        raise ValueError("fisher_diode lacks a positive fit row")
+    within = [pos]
+    if "world_ids" in data:
+        world = data["world_ids"].flatten()
+        if world.numel() != x.shape[0] or world.dtype not in (torch.int64, torch.int32):
+            raise ValueError("world_ids must be integer physical row labels")
+        fit = selected.fit_positive + selected.fit_negative + selected.fit_background
+        fit = tuple(dict.fromkeys(fit))
+        fit_world = _indices(world, fit)
+        fit_rows = _indices(x, fit)
+        within = [fit_rows[fit_world == w] for w in fit_world.unique()]
+    gram = data.get("pair_gram")
+    if gram is not None and (gram.shape != (x.shape[1], x.shape[1]) or not torch.allclose(gram, gram.T)):
+        raise ValueError("pair_gram must be a symmetric hidden-width matrix")
+    scale = k.get(next(iter(sizes))).number()
+    if scale <= 0:
+        k.fail("expected positive fitted write scale or angle")
+    if "angle_rad" in sizes:
+        if scale >= math.pi / 2:
+            k.fail("angle_rad must be below pi/2")
+        scale = math.tan(scale) * _indices(residual, selected.fit_positive).norm(dim=1).median().item()
+    direction = F.normalize(target, dim=0) * scale
+    cones = split_into_spherical_subcones(pos, max_subcones=slots) if slots > 1 else [pos]
+    gates, carriers, writes = [], [], []
+    for i, cone in enumerate(cones):
+        siblings = [other for j, other in enumerate(cones) if i != j]
+        g, u = solve_fisher_reverse_bias_slot_pair(cone, [neg, *siblings], bg, within, gram, **cfg)
+        # Use exactly the Rust-declared channel count. Repeated channels divide
+        # their write, preserving the fit when a cone is already unimodal.
+        copies = slots // len(cones) + int(i < slots % len(cones))
+        gates += [g] * copies
+        carriers += [u] * copies
+        writes += [direction / copies] * copies
+    out = dict(gate=torch.stack(gates), up=torch.stack(carriers), down=torch.stack(writes))
+    metrics = {}
+    for key, indices in vars(selected).items():
+        if not indices:
+            continue
+        rows = _indices(x, indices)
+        for dtype, prefix in ((torch.float32, "fp32"), (torch.bfloat16, "bf16")):
+            activation = F.linear(rows.to(dtype), out["gate"].to(dtype))
+            carrier = F.linear(rows.to(dtype), out["up"].to(dtype))
+            delta = (F.silu(activation) * carrier) @ out["down"].to(dtype)
+            metrics[f"{key}_{prefix}_min_gate"] = activation.float().amax(1).amin().item()
+            metrics[f"{key}_{prefix}_max_write_l2"] = delta.float().norm(dim=1).amax().item()
+    return out, metrics
+
+
+def fit_stage(stage: Stage, data: Mapping[str, torch.Tensor], model):
+    kind = stage.kernel.get("kind").text()
+    if kind == "fisher_diode":
+        return _fisher(stage, data)
+    if kind == "laminar_transport":
+        from .transport.propagator import fit_laminar_transport_basis
+
+        _roles(data, {"probe_ids", "probe_offsets", "forbidden"})
+        members(stage.kernel, {"kind", "dst_layer", "channels"}, {"probe_rank", "fd_eps"})
+        ids = data["probe_ids"]
+        if ids.ndim != 1 or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("probe_ids must be a physical vector of integer token IDs")
+        probes = _csr(ids, data["probe_offsets"])
+        fit = _indices_by_sequence(probes, stage.selectors.fit_positive)
+        dst = stage.kernel.get("dst_layer").uint()
+        options = dict(
+            num_carriers=stage.kernel.get("channels").uint(),
+            probe_subspace_rank=stage.kernel.get("probe_rank", 48).uint(),
+            fd_eps=stage.kernel.get("fd_eps", 0.05).number(),
+        )
+        result = fit_laminar_transport_basis(
+            model, stage.layer, dst, [p.tolist() for p in fit], data["forbidden"], **options
+        )
+        metrics = {"max_forb_leak": result.max_forb_leak}
+        if stage.selectors.guard_positive:
+            guard = _indices_by_sequence(probes, stage.selectors.guard_positive)
+            check = fit_laminar_transport_basis(
+                model,
+                stage.layer,
+                dst,
+                [p.tolist() for p in guard],
+                data["forbidden"],
+                fixed_basis=result.b_dark,
+                **options,
+            )
+            metrics["guard_min_gain"] = min(check.singular_gains)
+            metrics["guard_max_prediction_error_l2"] = (
+                (check.transported_b_dark - result.transported_b_dark).norm(dim=0).max().item()
+            )
+        return {
+            "basis": result.b_dark,
+            "transported": result.transported_b_dark,
+            "singular_gains": torch.tensor(result.singular_gains),
+        }, metrics
+    if kind == "nope_relational_bridge":
+        from .transport.relational_bridge import fit_relational_bridge
+        from .transport.types import RelationalMatchPair
+
+        _roles(
+            data,
+            {
+                "ddl_positive",
+                "query_positive",
+                "decoys",
+                "decoy_offsets",
+                "ddl_off",
+                "query_off",
+                "background",
+                "forbidden",
+            },
+        )
+        members(stage.kernel, {"kind", "rank"})
+        ddl, query = data["ddl_positive"], data["query_positive"]
+        decoys = _csr(data["decoys"], data["decoy_offsets"])
+        if ddl.ndim != 2 or ddl.shape != query.shape or len(decoys) != ddl.shape[0]:
+            raise ValueError("misaligned physical relational positives and decoy groups")
+        pairs = [RelationalMatchPair(d, q, de) for d, q, de in zip(ddl, query, decoys)]
+        positive = _indices_by_sequence(pairs, stage.selectors.fit_positive)
+        held = (
+            _indices_by_sequence(pairs, stage.selectors.guard_positive)
+            if stage.selectors.guard_positive
+            else []
+        )
+        ddl_off, query_off, bg = (data[k] for k in ("ddl_off", "query_off", "background"))
+        sel = stage.selectors
+        result = fit_relational_bridge(
+            model,
+            stage.layer,
+            positive,
+            _indices(ddl_off, sel.fit_negative),
+            _indices(query_off, sel.fit_negative),
+            _indices(bg, sel.fit_background),
+            v_forb_basis=data["forbidden"],
+            rank_r=stage.kernel.get("rank").uint(),
+            guard_pairs=held,
+        )
+        out = {
+            f"{side}_{role}": getattr(getattr(result, side), role)
+            for side in ("key", "query")
+            for role in ("gate", "up", "down")
+        }
+        metrics = {
+            key: getattr(result, key)
+            for key in (
+                "q_gate_leak_max",
+                "wv_leak_max",
+                "forb_leak_max",
+                "off_cursor_act_max",
+                "mean_matched_vs_decoy_margin_before",
+                "mean_matched_vs_decoy_margin_after",
+            )
+        }
+        if result.guard_margins is not None:
+            metrics["guard_margin_before"], metrics["guard_margin_after"] = result.guard_margins
+        for label, rows, coef in (("key", ddl_off, result.key), ("query", query_off, result.query)):
+            controls = torch.cat((_indices(rows, sel.guard_negative), _indices(bg, sel.guard_background))).to(
+                torch.bfloat16
+            )
+            if len(controls):
+                act = F.silu(controls @ coef.gate.bfloat16().T) * (controls @ coef.up.bfloat16().T)
+                metrics[f"guard_{label}_off_max_bf16_write_l2"] = (
+                    (act @ coef.down.bfloat16()).float().norm(dim=1).max().item()
+                )
+        return out, metrics
+    if kind == "semantic_dark_control":
+        from .dark_control import fit_dark_control
+
+        return fit_dark_control(stage, data)
+    raise ValueError(f"unknown physical fit kernel {kind!r}")
+
+
+def _indices_by_sequence(rows, selected):
+    if not selected or any(i >= len(rows) for i in selected):
+        raise ValueError("missing or invalid physical fit selector")
+    return [rows[i] for i in selected]

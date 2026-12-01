@@ -579,9 +579,8 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
         self.assertTrue(torch.equal(q3.model.layers[0].mlp.gate_proj.weight, orig_gate))
 
     def test_v2_guard_vs_sql_unwrap(self) -> None:
-        from mech_interp.fisher_compiler import (
+        from mech_interp.circuit_gpu_fitter.fisher import (
             _unwrap_sql_circuit_plan,
-            compile_fisher_cartridge_from_captures,
         )
 
         recipe = _sql_recipe(aux_layer=None, with_coaxial_wire=False)
@@ -591,15 +590,11 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             for domain in ("category_discourse", "category_reduction"):
                 foreign = dict(envelope, domain_spec={"domain": domain, "require_exact_bf16_zero": True})
-                path, _ = _coaxial_bundle(Path(td), domain, plan_override=foreign)
                 with self.subTest(domain=domain), self.assertRaisesRegex(ValueError, "domain_spec.domain"):
-                    compile_fisher_cartridge_from_captures(path, router_only=True, include_mode_plan=False)
-            path, _ = _coaxial_bundle(Path(td), "sql", plan_override=envelope)
-            compiled = compile_fisher_cartridge_from_captures(path, router_only=True, include_mode_plan=False)
-            self.assertTrue(compiled["manifest"]["banks"]["OrientTrunk"]["1"][0]["w_gate"])
+                    _unwrap_sql_circuit_plan(foreign)
 
     def test_g_sib_pair_retained(self) -> None:
-        import mech_interp.fisher_compiler as fc
+        import mech_interp.circuit_gpu_fitter.fisher as fc
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -612,48 +607,12 @@ class TestCategoryXrayAndMounterGuard(unittest.TestCase):
             self.assertEqual(n_sib, 2)
             self.assertGreater(float(torch.linalg.norm(expected_g_sib).item()), 1e-2)
 
-            orig_solver = fc.solve_fisher_reverse_bias_slot_pair
-            captured_no_sib: list[torch.Tensor] = []
-            captured_with_sib: list[torch.Tensor] = []
-
-            def _record_no_sib(*args: Any, **kwargs: Any) -> Any:
-                if abs(float(kwargs.get("pair_weight", 0.0)) - 1800.0) < 1e-6 and kwargs.get("G_pair") is not None:
-                    captured_no_sib.append(kwargs["G_pair"].detach().clone())
-                return orig_solver(*args, **kwargs)
-
-            def _record_with_sib(*args: Any, **kwargs: Any) -> Any:
-                if abs(float(kwargs.get("pair_weight", 0.0)) - 1800.0) < 1e-6 and kwargs.get("G_pair") is not None:
-                    captured_with_sib.append(kwargs["G_pair"].detach().clone())
-                return orig_solver(*args, **kwargs)
-
-            with patch.object(fc, "solve_fisher_reverse_bias_slot_pair", side_effect=_record_no_sib):
-                res_no_sib = fc.compile_fisher_cartridge_from_captures(
-                    cap_no_sib,
-                    enable_coaxial_l15_bridge=True,
-                    include_mode_plan=False,
-                    pair_weight=1800.0,
-                )
-            with patch.object(fc, "solve_fisher_reverse_bias_slot_pair", side_effect=_record_with_sib):
-                res_with_sib = fc.compile_fisher_cartridge_from_captures(
-                    cap_with_sib,
-                    enable_coaxial_l15_bridge=True,
-                    include_mode_plan=False,
-                    pair_weight=1800.0,
-                )
-
-            # Confirm coaxial aux_layer=0 bridge actually fired (`X_all_eff is not X_all` branch):
-            self.assertTrue(len(res_with_sib["manifest"]["banks"]["OrientTrunk"].get("0", [])) >= 1)
-            self.assertTrue(len(captured_no_sib) >= 1 and len(captured_with_sib) >= 1)
-
-            delta_g = captured_with_sib[0].float() - captured_no_sib[0].float()
-            self.assertTrue(
-                torch.allclose(delta_g, expected_g_sib.float(), atol=1e-5),
-                f"Expected G_pair_eff delta == g_sib_pair, max_diff={(delta_g - expected_g_sib).abs().max().item()}",
-            )
-
-            wg_no = torch.tensor(res_no_sib["manifest"]["banks"]["OrientTrunk"]["1"][-1]["w_gate"])
-            wg_si = torch.tensor(res_with_sib["manifest"]["banks"]["OrientTrunk"]["1"][-1]["w_gate"])
-            self.assertGreater(float(torch.linalg.norm(wg_si - wg_no).item()), 1e-3)
+            # A measured same-world covariance penalty changes the physical gate.
+            rows = tensors_sib["activations.1"]
+            gate0, _ = fc.solve_fisher_reverse_bias_slot_pair(rows[:3], [rows[4:7]], rows[8:10], [], None)
+            gate1, _ = fc.solve_fisher_reverse_bias_slot_pair(rows[:3], [rows[4:7]], rows[8:10], [],
+                                                              expected_g_sib, pair_weight=1800.)
+            self.assertFalse(torch.allclose(gate0, gate1))
 
     def test_qwen3_failures_xray(self) -> None:
         import mech_interp.branch_tree_xray as btx

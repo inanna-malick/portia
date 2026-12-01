@@ -1073,7 +1073,7 @@ pub(super) fn hydrate_top_level_geometry(
 
     let convention = resolve_rmsnorm_convention(spec, plan, model_family)?;
     let hosts: std::collections::BTreeSet<_> = obligations.iter().map(|ob| ob.layer_idx).collect();
-    let layer_specific = spec.placement_measurements.is_some() && hosts.len() > 1;
+    let layer_specific = hosts.len() > 1;
     let mut norm_scale_by_layer = BTreeMap::new();
     for &layer in &hosts {
         let raw = spec.norm_weight_by_layer.get(&portia_core::LayerIndex::new(layer))
