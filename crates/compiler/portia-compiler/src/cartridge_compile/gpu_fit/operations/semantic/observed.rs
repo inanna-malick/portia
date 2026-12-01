@@ -71,6 +71,16 @@ fn readout(
     Ok(delta.into_iter().map(|v| v / norm).collect())
 }
 
+/// The ridge solve acts only on the row space of the scoped fit activations.
+fn fit_reader_span<'a>(rows: impl Iterator<Item = (EvidenceFold, &'a [f64])>) -> Result<Vec<Vec<f64>>> {
+    let fit = rows.filter(|(fold, _)| *fold == EvidenceFold::Fit).map(|(_, r)| r.to_vec()).collect::<Vec<_>>();
+    let inputs = crate::numerics::StateMatrix::from_rows("semantic reader fit inputs", &fit)?;
+    let subspace = crate::numerics::OrthonormalSubspace::from_row_space_svd(
+        "semantic reader fit inputs", &inputs, f64::EPSILON, inputs.hidden_dim())?;
+    ensure!(subspace.rank() > 0, "zero-rank semantic reader at its physical receiver");
+    Ok((0..subspace.rank()).map(|i| subspace.basis_col(i).to_vec()).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cartridge_compile::gpu_fit) fn operands(
     k: &PlannedKernel,
@@ -262,17 +272,9 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
     } else if capture.contains_key(name) {
         anyhow::bail!("slot-local reader frame {name} lacks its semantic registration");
     } else {
-        // All right-singular directions of fit inputs suffice for the paired ridge problem.
-        // The guard rows and external carrier direction never select the reader's subspace.
-        let fit_rows = x.iter().zip(&matched_histories)
-            .filter(|(_, i)| archive.histories[**i].fold == EvidenceFold::Fit)
-            .map(|(row, _)| row.clone())
-            .collect::<Vec<_>>();
-        let inputs = crate::numerics::StateMatrix::from_rows("semantic reader fit inputs", &fit_rows)?;
-        let subspace = crate::numerics::OrthonormalSubspace::from_row_space_svd(
-            "semantic reader fit inputs", &inputs, f64::EPSILON, width)?;
-        ensure!(subspace.rank() > 0, "zero-rank semantic reader at its physical receiver");
-        matrices.insert(name.clone(), (0..subspace.rank()).map(|i| subspace.basis_col(i).to_vec()).collect());
+        let span = fit_reader_span(x.iter().zip(&matched_histories)
+            .map(|(row, &i)| (archive.histories[i].fold, row.as_slice())))?;
+        matrices.insert(name.clone(), span);
     }
     let r = readout(
         residual.context("missing signed residual-after-attention measurement")?,
@@ -283,4 +285,24 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
         matrices.insert(k.inputs[port].clone(), rows);
     }
     Ok((matrices, matched_histories))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{fit_reader_span, EvidenceFold};
+
+    #[test]
+    fn local_reader_span_keeps_independent_fit_features_and_excludes_guard_only_direction() {
+        let span = fit_reader_span([
+            (EvidenceFold::Fit, [1., 0., 0.].as_slice()),
+            (EvidenceFold::Guard, [0., 0., 12.].as_slice()),
+            (EvidenceFold::Fit, [0., 1., 0.].as_slice()),
+        ].into_iter()).unwrap();
+        assert_eq!(span.len(), 2);
+        for axis in 0..3 {
+            let energy: f64 = span.iter().map(|v| v[axis] * v[axis]).sum();
+            assert!((energy - f64::from(axis < 2)).abs() < 1e-12);
+        }
+    }
 }
