@@ -32,6 +32,14 @@ impl HarvestSupervisionMode {
         }
     }
 
+    fn pack(self) -> &'static str {
+        match self {
+            Self::MagnitudeFlinch | Self::SignedIntermediate => "trust_verified_outliers",
+            Self::StochasticRescue | Self::TargetLookalike => "category_rescue",
+            _ => self.obligation(),
+        }
+    }
+
     fn correction_towards_gate_on(self) -> bool {
         matches!(self, Self::EquationStyle | Self::TargetLookalike)
     }
@@ -186,11 +194,7 @@ impl GateRows {
 pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) -> portia_compiler::cartridge_compile::gpu_fit::FitEvidence {
     use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, EvidenceFold, EvidenceRole, EvidenceRow};
     let stages = groups.iter().map(|(&mode, group)| {
-        let pack = mode.habit().map_or(mode.obligation(), |h| match h {
-            CognitiveHabit::TrustVerifiedOutliers => "trust_verified_outliers",
-            CognitiveHabit::IsolateDistractors => "isolate_distractors",
-            _ => unreachable!("quantitative warrants"),
-        });
+        let pack = mode.pack();
         let rows = group.provenance.iter().enumerate().flat_map(|(row, provenance)| {
             let r = &provenance.root;
             let world_id = format!("{}/{}/{}/{}", r.partition, r.domain, r.root_seed, r.root_index);
@@ -203,9 +207,49 @@ pub(super) fn fit_evidence(groups: &BTreeMap<HarvestSupervisionMode, GateRows>) 
     FitEvidence { stages }
 }
 
+/// A one-site category diagnostic or the consecutive actuators of a quantitative assist.
+/// The first host is the layer that actually supplied the first-step rows.
+#[derive(Clone, Copy)]
+pub(super) struct HarvestHosts {
+    pub inspect: usize,
+    pub sequence: Option<(portia_compiler::ir::StageBand, u8)>,
+}
+pub(super) const MOTOR_ANGLE: f64 = 4.0_f64.to_radians();
+
+impl HarvestHosts {
+    pub fn new(source: WsmWorldSource, layers: usize, inspect: usize, turns: Option<u8>) -> Result<Self> {
+        use portia_core::{RecurrentLoopTopology, VisitStepIndex};
+        use portia_compiler::ir::StageBand;
+        ensure!(inspect < layers, "inspect layer {inspect} exceeds {layers}-layer checkpoint");
+        let count = turns.or((source == WsmWorldSource::Quantitative).then_some(2));
+        let sequence = count.map(|n| -> Result<_> {
+            ensure!((2..=4).contains(&n), "WSM motor sequence requires 2..=4 turns");
+            let last = inspect.checked_add(usize::from(n) - 1).context("motor band overflow")?;
+            let t = RecurrentLoopTopology::feed_forward(layers);
+            let band = StageBand::new(t, VisitStepIndex::new(inspect), VisitStepIndex::new(last))
+                .map_err(anyhow::Error::msg)?;
+            Ok((band, n))
+        }).transpose()?;
+        Ok(Self { inspect, sequence })
+    }
+}
+
+pub(super) fn fit_program(source: WsmWorldSource, equation: bool) -> portia_compiler::cartridge_compile::gpu_fit::FitProgram {
+    use HarvestSupervisionMode::*;
+    let mut modes = vec![StochasticRescue];
+    if source == WsmWorldSource::Quantitative {
+        modes.extend([MagnitudeFlinch, SignedIntermediate, ClauseOrder, IsolateDistractor, UnitScale]);
+    }
+    if equation { modes.push(EquationStyle); }
+    portia_compiler::cartridge_compile::gpu_fit::FitProgram {
+        required_packs: modes.into_iter().map(|mode| mode.pack().to_string()).collect(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn declare_subcones(
     groups: &BTreeMap<HarvestSupervisionMode, GateRows>,
-    inspect_layer: usize,
+    hosts: HarvestHosts,
     d: usize,
     exact_bf16_zero: bool,
     protect_stems: bool,
@@ -221,17 +265,29 @@ pub(super) fn declare_subcones(
     for (&mode, group) in groups {
         let name = mode.obligation();
         let direction = group.readout(mode, d)?;
-        let angle = ChordalAngleRad::try_new(0.25)?;
-        let locus =
-            Locus::deterministic_wire(std::num::NonZeroU64::new(1 + leaves.len() as u64).unwrap());
-        leaves.push(Circuit::try_named_subcone_union(
-            [(locus, name)],
-            Organ::ResidualRotation {
-                layer: LayerIndex::new(inspect_layer),
+        let angle = ChordalAngleRad::try_new(MOTOR_ANGLE)?;
+        let group_id = std::num::NonZeroU64::new(1 + leaves.len() as u64).unwrap();
+        let locus = Locus::deterministic_wire(group_id);
+        let count = hosts.sequence.map_or(1, |(_, n)| n);
+        let mut turns = Vec::with_capacity(usize::from(count));
+        for offset in 0..count {
+            let stage_name = if offset == 0 { name.into() } else { format!("{name}_turn_{}", offset + 1) };
+            let mut wire = portia_compiler::ir::WireLeaf::new(locus.into(), Organ::ResidualRotation {
+                layer: LayerIndex::new(hosts.inspect + usize::from(offset)),
                 target_dir: direction.clone(),
                 angle,
-            },
-        )?);
+            }).with_name(stage_name);
+            if let Some((band, length)) = hosts.sequence {
+                let constraint = band.in_sequence(portia_arch::wire::placement::ConsecutiveStep {
+                    group: group_id, offset, length,
+                }).map_err(anyhow::Error::msg)?;
+                wire = wire.with_placement(portia_compiler::ir::StagePlacement::ProfileGuided {
+                    role: portia_compiler::ir::OrganRole::ActuatorTransmission, constraint,
+                });
+            }
+            turns.push(Circuit::wire(wire));
+        }
+        leaves.push(turns.into_iter().reduce(Circuit::then).context("empty motor sequence")?);
         let sibling_pair_ids = group
             .provenance
             .iter()
@@ -242,7 +298,7 @@ pub(super) fn declare_subcones(
             .collect();
         slot_obligations.push(CategorySlotObligationSpec {
             obligation_id: name.into(),
-            layer_idx: inspect_layer,
+            layer_idx: hosts.inspect,
             mount: Some(MountTarget::resolved(MountPolicy::PermanentStatic)),
             stratum: Some(name.into()),
             gate_rows: GateRowSource::ScopedSidecar { sibling_pair_ids },
