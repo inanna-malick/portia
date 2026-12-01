@@ -47,6 +47,17 @@ impl ReceiptLookup {
         let mut turn = CausalTurn::new(ArcTemplate::PalletReconciliation, beat, resolution);
         turn.calibration_exercise = Some(CalibrationExercise::ReconcileReceipt { receipt: id });
         if parent.is_none() { turn.before_turn_sql = prior_shift_arrivals(t); }
+        // This receipt and its sibling belong to the same delivery. Retain normal
+        // cold scopes, and compare a verified bulk delivery through the warm fork.
+        if family.is_none() && parent.is_none() {
+            let units = 480 + t.tag % 241;
+            let other = t.receipt_b();
+            turn.before_turn_sql.extend([
+                t.sql(&format!("UPDATE $receipts SET $units={units} WHERE $receipt IN ({id},{other});")),
+                t.sql(&format!("UPDATE $movements SET $units={units} WHERE $movement={};", t.movement())),
+                t.sql(&format!("UPDATE $orders SET $expected_units={} WHERE $order_id={};", 2 * units, t.tag)),
+            ]);
+        }
         let mut reply = None;
         let (request, oracle, nominated) = match family {
             None => (
