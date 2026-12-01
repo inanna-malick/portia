@@ -359,7 +359,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let TurnCoalgebraStep::Prefill { req: r0, cont: c0 } = step0 else {
         panic!("expected TurnOpenPrefill");
     };
-    assert_eq!(r0.requested_bank, CartridgeBank::Base);
+    assert_eq!(r0.requested_bank, CartridgeBank::ThinkingStance);
     assert_eq!(r0.chunk.as_str(), POST_THINK_TURN_OPEN_PREFILL);
 
     let step1 = c0
@@ -374,7 +374,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
         panic!("expected ThinkingBody SampleToken");
     };
     assert_eq!(r1.phase, RelayPhase::ThinkingBody);
-    assert_eq!(r1.requested_bank, CartridgeBank::Base);
+    assert_eq!(r1.requested_bank, CartridgeBank::ThinkingStance);
     assert_eq!(r1.grammar_spec, Some(GrammarCartridgeSpec::Unconstrained));
 
     let step2 = c1
@@ -387,7 +387,7 @@ fn qwen_turn_grammar_spec_and_coalgebra_support_post_think_and_verbatim_scanners
     let TurnCoalgebraStep::ConsumeToken { req: r2, cont: c2 } = step2 else {
         panic!("expected ThinkingBody ConsumeToken");
     };
-    assert_eq!(r2.requested_bank, CartridgeBank::Base);
+    assert_eq!(r2.requested_bank, CartridgeBank::ThinkingStance);
     let step3 = c2
         .resume(ConsumeTokenReply {
             token_ids: vec![TOKEN_THINK_CLOSE],

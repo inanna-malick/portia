@@ -307,7 +307,7 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
     compiled.plan.output_strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
 
     let patch_plan = compiled

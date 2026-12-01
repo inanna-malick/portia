@@ -332,8 +332,8 @@ pub enum OutputStrategy {
     /// Copy unmodified shards byte-for-byte.
     #[default]
     CopyUnmodifiedShards,
-    /// Attempt `std::fs::hard_link` for unmodified shards, falling back to byte copy across filesystems.
-    HardlinkUnmodifiedShards,
+    /// Share immutable shards by hardlink, or reference a SHA-256-addressed source across filesystems.
+    ShareUnmodifiedShards,
 }
 
 /// Optional `config.json` `intermediate_size` update applied alongside 2D MLP edits.
@@ -564,6 +564,7 @@ pub enum ShardDisposition {
     Rewritten,
     UnmodifiedCopied,
     UnmodifiedHardlinked,
+    UnmodifiedReferenced,
 }
 
 impl ShardDisposition {

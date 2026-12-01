@@ -335,7 +335,7 @@ impl RelayMachine<QwenChatMlProtocol> {
     ) -> Result<PlannedTrunkStep, CoreProtocolError> {
         let (requested_producer_bank, span) = match self.state.phase {
             RelayPhase::ThinkingBody => (
-                CartridgeBank::Base,
+                CartridgeBank::ThinkingStance,
                 self.step_thinking_body_token(token_id, token_piece)?,
             ),
             RelayPhase::ModeLabel => (
