@@ -203,7 +203,7 @@ pub(crate) fn elaborate_circuit_and_geometry(
         let organ = match organ_kind {
             ExplicitObligationOrgan::ProfiledMarginAssist{..} => bail!("margin-assist profile was not placed"),
             ExplicitObligationOrgan::MarginAssist {envelope,..} => {
-                registry.bind_margin_assist(locus.into(),host_layer,*envelope);
+                registry.bind_model_margin_assist(locus.into(),host_layer,*envelope,Some(&prep.model_family))?;
                 Organ::MarginAssist{layer:host_layer,target_dir:eff_ob.v_target.clone(),angle}
             }
             ExplicitObligationOrgan::DeltaNetControl {

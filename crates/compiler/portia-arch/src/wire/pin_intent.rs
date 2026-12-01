@@ -66,12 +66,12 @@ impl FittedPinReceiver {
         receipt: &super::fitting::CompilationReceipt,
     ) -> Result<(), V2CompilerError> {
         use super::fitting::FitDisposition;
-        let numerical = receipt.numerical.as_ref().ok_or_else(|| V2CompilerError::WireIntegrity("semantic PinIntent requires a numerical fit transaction".into()))?;
+        let transaction=receipt.numerical.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("semantic PinIntent requires a numerical fit transaction".into()))?;
         if self.plan_sha256 != receipt.plan_sha256
             || self.capture_sha256 != receipt.capture_sha256
-            || self.request_sha256 != numerical.request_sha256
-            || self.response_sha256 != numerical.response_sha256
-            || self.coefficients_sha256 != numerical.coefficients_sha256
+            || self.request_sha256 != transaction.request_sha256
+            || self.response_sha256 != transaction.response_sha256
+            || self.coefficients_sha256 != transaction.coefficients_sha256
             || self.slots.values().any(|s| {
                 !matches!(
                     receipt.stages.get(&s.stage_key),
@@ -117,14 +117,64 @@ pub struct PinIntentSpec {
     pub slots: Vec<PinIntentSlot>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct PinWeights<'a> {
+    controls: &'a [Vec<f32>; 4],
+    readout: &'a [f32],
+}
+
+/// The installed register consumes only these physical coefficients. Fit archive
+/// and transaction digests arrive after the downstream stage has been observed.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum PinExecutable<'a> {
+    Physical {
+        layer: LayerIndex,
+        installed_substrate_sha256: &'a str,
+        slots: BTreeMap<ClipboardSlotId, PinWeights<'a>>,
+    },
+    Declaration(&'a PinIntentSpec),
+}
+
 impl PinIntentSpec {
+    pub(crate) fn executable(&self) -> PinExecutable<'_> {
+        match &self.rail_init {
+            RailInitPolicy::FittedSemantic(fit) => PinExecutable::Physical {
+                layer: self.layer,
+                installed_substrate_sha256: &fit.installed_substrate_sha256,
+                slots: fit
+                    .slots
+                    .iter()
+                    .map(|(&id, v)| {
+                        (
+                            id,
+                            PinWeights {
+                                controls: &v.controls,
+                                readout: &v.readout,
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+            _ => PinExecutable::Declaration(self),
+        }
+    }
+
     /// Collect all slot definitions from a composed program in semantic ID order.
     /// A shared ID denotes one obligation and may have only one definition.
     pub fn slots_by_id(
         specs: &[Self],
     ) -> Result<BTreeMap<ClipboardSlotId, (&Self, &PinIntentSlot)>, V2CompilerError> {
         let mut by_id = BTreeMap::new();
+        let mut stages = BTreeSet::new();
         for spec in specs {
+            if let RailInitPolicy::FittedSemantic(fit) = &spec.rail_init {
+                if fit.slots.values().any(|s| !stages.insert(&s.stage_key)) {
+                    return Err(V2CompilerError::WireIntegrity(
+                        "two independent clipboard slots claim the same fitted stage".into(),
+                    ));
+                }
+            }
             for slot in &spec.slots {
                 if by_id.insert(slot.id, (spec, slot)).is_some() {
                     return Err(V2CompilerError::WireIntegrity(format!(
