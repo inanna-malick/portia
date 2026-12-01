@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 from contextlib import ExitStack
+from itertools import takewhile
 from pathlib import Path
 
 import numpy as np
@@ -64,7 +65,8 @@ def project(closed, opened, idx, train):
 class Pilot:
     def __init__(self, model, tokenizer):
         self.model = model.eval()
-        self.layers = unwrap_text_backbone(model).layers
+        self.backbone = unwrap_text_backbone(model)
+        self.layers = self.backbone.layers
         self.tokenizer = tokenizer
         self.labels = {name: tokenizer.encode(" " + name, add_special_tokens=False) for name in ("ABSTAIN", "WRITE")}
         if any(tokenizer.decode(ids) != " " + name for name, ids in self.labels.items()):
@@ -74,40 +76,61 @@ class Pilot:
         if self.pos == self.neg:
             raise ValueError("target and competitor have the same first token")
 
-    def last(self, prepared, edits=None, record=None):
-        cursor, prefix_cache = prepared
+    def baseline(self, cursor, prefix_cache):
+        vectors, hidden, layer_args = {}, {}, {}
         with ExitStack() as scope:
-            for site in SITES:
-                if record is None and (edits is None or site not in edits):
-                    continue
-                def hook(_module, _args, out, site=site):
-                    if out.shape[:2] != (1, 1):
-                        raise ValueError("intervention was not at a single-token continuation")
-                    if record is not None:
-                        record[site] = out[0, 0].float().clone()
-                    if edits is not None and site in edits:
-                        return out + edits[site].to(out).view(1, 1, -1)
-                scope.enter_context(self.layers[site].post_attention_layernorm.register_forward_hook(hook))
-            output = self.model(input_ids=cursor, past_key_values=copy.deepcopy(prefix_cache),
-                                use_cache=True, logits_to_keep=1)
-            logits = output.logits[0, -1].float()
-            return float(logits[self.pos] - logits[self.neg])
+            for site in range(min(SITES), len(self.layers)):
+                def remember(_module, args, kwargs, site=site):
+                    if site in SITES:
+                        hidden[site] = args[0].clone()
+                    # Cache advances in-place during a continuation. Replay starts
+                    # from our saved *pre-cursor* cache, never the advanced cache.
+                    layer_args[site] = {k: v for k,v in kwargs.items() if k not in ("cache", "past_key_values")}
+                scope.enter_context(self.layers[site].register_forward_pre_hook(remember, with_kwargs=True))
+                if site in SITES:
+                    def capture(_module, _args, value, site=site):
+                        vectors[site] = value[0, 0].float().clone()
+                    scope.enter_context(self.layers[site].post_attention_layernorm.register_forward_hook(capture))
+            output = self.model(input_ids=cursor, cache=copy.deepcopy(prefix_cache), use_cache=True, logits_to_keep=1)
+        margin = float(output.logits[0, -1, self.pos] - output.logits[0, -1, self.neg])
+        return (hidden, layer_args, prefix_cache), vectors, margin
 
-    def prepare(self, spans, recorded):
-        ids = tokens(self.tokenizer, spans, recorded)
-        output = self.model(input_ids=ids[:, :-1], use_cache=True, logits_to_keep=1)
-        return (ids[:, -1:], output.past_key_values), int(ids.shape[1])
+    def intervene(self, replay, site, edit):
+        hidden, args, original_cache = replay
+        cache = copy.deepcopy(original_cache)
+        h = hidden[site]
+        def inject(_module, _args, out):
+            return out + edit.to(out).view(1, 1, -1)
+        # Prior blocks and the entire prompt are identical for all arms. Use the
+        # model's own decoder layers, position tensors, saved cache and output head.
+        with self.layers[site].post_attention_layernorm.register_forward_hook(inject):
+            for layer in range(site, len(self.layers)):
+                h = self.layers[layer](h, cache=cache, **args[layer])
+        h = self.backbone.norm(h)[0,-1]
+        head = self.model.get_output_embeddings()
+        indices = torch.tensor([self.pos, self.neg])
+        logits = torch.nn.functional.linear(h, head.weight[indices], None if head.bias is None else head.bias[indices])
+        return float(logits[0]-logits[1])
 
     def world(self, row):
-        vectors, base, cache, lengths = {}, {}, {}, {}
+        vectors, base, replay, lengths = {}, {}, {}, {}
         if (row["closed_expected_mode"], row["open_expected_mode"]) != ("ABSTAIN", "WRITE"):
             raise ValueError("live reference disagrees with registered donor relation")
         if any(row["mode_first_token_ids"][name] != ids[0] for name, ids in self.labels.items()):
             raise ValueError("disputed mode-entry token alignment")
-        for arm in ("closed", "open", "background"):
-            cache[arm], lengths[arm] = self.prepare(row[arm + "_segments"], row[arm + "_token_ids"])
-            vectors[arm] = {}
-            base[arm] = self.last(cache[arm], record=vectors[arm])
+        prefixes = {arm: tokens(self.tokenizer, row[arm + "_segments"], row[arm + "_token_ids"])
+                    for arm in ("closed","open","background")}
+        common = sum(1 for _ in takewhile(lambda t: len(set(t)) == 1, zip(*(v[0,:-1].tolist() for v in prefixes.values()))))
+        if not common:
+            raise ValueError("paired public-wire contexts have no common prefill")
+        shared = self.model(input_ids=prefixes["closed"][:, :common], use_cache=True, logits_to_keep=1).past_key_values
+        for arm, ids in prefixes.items():
+            lengths[arm] = int(ids.shape[1])
+            cache = shared
+            if ids.shape[1] > common+1:
+                cache = self.model(input_ids=ids[:,common:-1], cache=copy.deepcopy(shared), use_cache=True,
+                                   logits_to_keep=1).past_key_values
+            replay[arm], vectors[arm], base[arm] = self.baseline(ids[:,-1:],cache)
         measures = {}
         for site in SITES:
             delta = vectors["closed"][site] - vectors["open"][site]
@@ -119,10 +142,10 @@ class Pilot:
             effect = {}
             for arm, sign in (("closed", -1), ("open", 1)):
                 for name, vector in (("swap", delta), ("sham", sham)):
-                    intervention = self.last(cache[arm], {site: sign * vector})
+                    intervention = self.intervene(replay[arm], site, sign * vector)
                     effect[f"{arm}_{name}"] = sign * (intervention - base[arm])
             for sign in (-1, 1):
-                intervention = self.last(cache["background"], {site: sign * delta})
+                intervention = self.intervene(replay["background"], site, sign * delta)
                 effect[f"background_{sign}"] = intervention - base["background"]
             effect["net"] = (effect["open_swap"] + effect["closed_swap"]
                              - abs(effect["open_sham"]) - abs(effect["closed_sham"])
@@ -183,7 +206,17 @@ def main(argv):
     pilot = Pilot(model, tokenizer)
     rows, vectors = [], []
     for idx, world in enumerate(worlds):
-        row, h = pilot.world(world)
+        checkpoint = args.out_dir / f"world_{idx:03d}.pt"
+        if checkpoint.exists():
+            saved = torch.load(checkpoint, weights_only=True)
+            if saved["registration"] != registration or saved["row"]["world_id"] != world["world_id"]:
+                raise ValueError("partial pilot file belongs to different inputs or protocol")
+            row, h = saved["row"], saved["vectors"]
+        else:
+            row, h = pilot.world(world)
+            temp = checkpoint.with_suffix(".tmp")
+            torch.save({"registration": registration, "row": row, "vectors": h}, temp)
+            temp.replace(checkpoint)
         rows.append(row)
         vectors.append(h)
         write(args.out_dir / "world_scores.json", rows)
