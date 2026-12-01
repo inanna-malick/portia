@@ -92,3 +92,5 @@ The same installed-rail verifier checks entire checkpoint custody and reads the 
 `cartridge_compile/gpu_fit/operations/` binds transported directions, relational attention rows and scoped DeltaNet clipboard controls to their allocated circuit receivers. `prepare_fit_at` reads registered worlds from the actual staged predecessor history. The shared publisher checks the final executable and can return an in-memory partial candidate for the next capture.
 
 A dynamic fit targeting an installed recurrent register pins its stock replay request in `FitEvidence.recurrent_shutter_request`. The common publisher replays the measured active and off-phase interventions before sealing banks.
+
+The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its signed native input histories and residual readout. Its `precursor.rs` verifies the source transactions and complete allocated projection before the ordinary Qwen exporter installs a private checkpoint for staged capture.

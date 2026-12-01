@@ -42,8 +42,13 @@ impl CheckedPinProjection {
     pub fn evidence_dir(&self) -> &Path {
         self.evidence_dir.path()
     }
-    pub fn export(&self, output:&Path)->Result<()> {
-        crate::export_safetensors::export_checked_pin_rows(self.source(),self.manifest(),self.evidence_dir(),output)
+    pub fn export(&self, output: &Path) -> Result<()> {
+        crate::export_safetensors::export_checked_pin_rows(
+            self.source(),
+            self.manifest(),
+            self.evidence_dir(),
+            output,
+        )
     }
     pub fn record(&self) -> &PinProjectionRecord {
         &self.record
@@ -100,7 +105,6 @@ pub fn check_pin_projection(
     ensure!(
         projection.compilation.is_none()
             && projection.bank_release.is_none()
-
             && projection.softcapped_swiglu.is_none()
             && projection.vocab_patches.is_empty(),
         "unexpected executable or release metadata in a stage projection"
@@ -108,11 +112,16 @@ pub fn check_pin_projection(
     // Reissue the projection against the authentic allocation. A bag of individually
     // genuine rows can still repeat a slot or omit part of a physical receiver group.
     let groups = (0..first.allocation.coalesced_groups.len())
-        .filter(|id|project_stage_manifest(projection,&first.allocation,&BTreeSet::from([*id])).is_ok())
+        .filter(|id| {
+            project_stage_manifest(projection, &first.allocation, &BTreeSet::from([*id])).is_ok()
+        })
         .collect();
-    let exact = project_stage_manifest(projection,&first.allocation,&groups)?
+    let exact = project_stage_manifest(projection, &first.allocation, &groups)?
         .context("empty physical PIN projection")?;
-    ensure!(serde_json::to_value(exact)?==serde_json::to_value(projection)?,"stage rows or metadata do not equal a projection of allocated physical groups");
+    ensure!(
+        serde_json::to_value(exact)? == serde_json::to_value(projection)?,
+        "stage rows or metadata do not equal a projection of allocated physical groups"
+    );
     for (layer, rows) in &projection.permanent_static {
         ensure!(
             rows.iter().all(|row| sources.iter().any(|(_, c)| c
@@ -172,18 +181,23 @@ pub fn check_pin_projection(
     })
 }
 
-
 /// Install exactly this checked native precursor under operator-owned temporary storage.
 /// The callback retains its immutable source transactions until all counterfactual forwards finish.
 pub fn materialize_pin_precursor(
-    projection:&WireCartridgeManifestJson, sources:&[(&PreparedFit,&FittedCandidate)],
-    installed:&Path, staging:&Path,
-)->Result<PathBuf> {
-    let checked=check_pin_projection(projection,sources,installed,staging)?;
-    let work=tempfile::Builder::new().prefix("pin-forward-").tempdir_in(staging)?;
-    let checkpoint=work.path().join("checkpoint");
+    projection: &WireCartridgeManifestJson,
+    sources: &[(&PreparedFit, &FittedCandidate)],
+    installed: &Path,
+    staging: &Path,
+) -> Result<PathBuf> {
+    let checked = check_pin_projection(projection, sources, installed, staging)?;
+    let work = tempfile::Builder::new()
+        .prefix("pin-forward-")
+        .tempdir_in(staging)?;
+    let checkpoint = work.path().join("checkpoint");
     checked.export(&checkpoint)?;
-    let record=std::fs::File::create_new(work.path().join(PIN_PROJECTION_RECORD))?;
-    serde_json::to_writer(std::io::BufWriter::new(record),checked.record())?;
+    let record = std::fs::File::create_new(work.path().join(PIN_PROJECTION_RECORD))?;
+    let mut writer = std::io::BufWriter::new(record);
+    serde_json::to_writer(&mut writer, checked.record())?;
+    std::io::Write::flush(&mut writer)?;
     Ok(work.keep().join("checkpoint"))
 }

@@ -211,6 +211,7 @@ impl Publication<'_> {
                     FittedPinSlot {
                         stage_key: op.key.clone(),
                         controls: [c.write, c.latch, c.read, c.rail],
+                        phase_roles: Default::default(),
                         control_sha256: check.control_sha256,
                         frame_sha256: super::super::prepare::digest(
                             &f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),

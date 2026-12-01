@@ -1,4 +1,5 @@
 //! Rust owns both ends of the numerical request. Offline and synchronous callers use the same verifier.
+pub(super) mod pin_projection;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
