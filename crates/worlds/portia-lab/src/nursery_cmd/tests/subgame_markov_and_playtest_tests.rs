@@ -119,7 +119,11 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
     let journal = super::live_clarification::assert_parent_kv_replay(scratch.path(), &answer);
     let offline =
         crate::nursery_cmd::scenario_tree::regrade_report_with_bank(run.clone(), &bank).unwrap();
-    for report in [&run, &offline] {
+    use crate::nursery_cmd::scenario_tree::LineageContinuity;
+    for (report, child_lineage) in [
+        (&run, LineageContinuity::Unbroken),
+        (&offline, LineageContinuity::ConditionalAfterAncestorVerdict),
+    ] {
         let pending = &report.episodes[0].nodes[1];
         assert_eq!(
             pending.verdict,
@@ -133,7 +137,7 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
         assert_eq!(pending.spec_reviews[0].evidence.operator_reply, answer);
         let child = &report.episodes[0].nodes[2];
         assert!(
-            child.verdict.is_pass() && child.lineage.unbroken(),
+            child.verdict.is_pass() && child.lineage == child_lineage,
             "{:?}",
             child.verdict
         );
@@ -187,7 +191,9 @@ fn pending_spec_objection_preserves_real_sqlite_and_answer_for_child_and_offline
             },
             "{verdict:?}"
         );
-        assert_eq!(judged.episodes[0].nodes[2], offline.episodes[0].nodes[2]);
+        // Both rulings pass this optional Ask room. Regrade restores its child's
+        // unbroken credit without replacing its recorded turns, SQLite or KV.
+        assert_eq!(judged.episodes[0].nodes[2], run.episodes[0].nodes[2]);
         assert_eq!(
             std::fs::read_to_string(scratch.path().join("replay.jsonl")).unwrap(),
             journal

@@ -431,46 +431,50 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
     let dir = tempfile::tempdir().unwrap();
     let pre = dir.path().join("pre.sqlite");
     write_node_pre_state_sqlite_file(&tree.world, node, &pre).unwrap();
-    let table = tree
+    assert!(node.is_blind_schema());
+    let (relation, table, field, key) = tree
         .world
         .operational_schemas()
         .iter()
-        .find(|table| table.table_name.contains('_'))
-        .expect("physical table with a distinctive name");
-    let primary_tbl = table.table_name.clone();
-    let handle_col = table
-        .columns
-        .iter()
-        .find(|column| column.name.contains('_'))
-        .expect("physical column with a distinctive name")
-        .name
-        .clone();
-
-    // Silent `<sql>` Read observation with `41002` NOT cited in prose -> `mentioned_observed_rows` == `[]`!
-    let silent_turns = vec![
-        EvidenceTurn {
-            action: ObservedTurnStep::Read {
-                sql: format!("SELECT \"{handle_col}\" FROM \"{primary_tbl}\";"),
-            },
-            observation: Some(
-                portia_runtime::ObservationWireChunk::from_tool_response_json(
-                    portia_core::Mode::Read,
-                    &format!("{{\"status\":\"OK\",\"rows\":[{{\"{handle_col}\":41002}}]}}"),
-                )
-                .into_string(),
-            ),
+        .enumerate()
+        .filter(|(_, table)| table.table_name.contains('_'))
+        .find_map(|(relation, table)| {
+            table.columns.iter().enumerate().find(|(_, column)| {
+                column.name.contains('_')
+                    && column.is_primary_key()
+                    && column.col_type == portia_sql::CanonicalSqlType::Integer
+            }).map(|(field, key)| (relation + 1, table, field + 1, key))
+        })
+        .expect("distinctive physical table and integer primary key");
+    let primary_tbl = &table.table_name;
+    let handle_col = &key.name;
+    let column = portia_nursery::procedural_sql::qi(handle_col);
+    let sql = format!(
+        "SELECT {column} FROM {} ORDER BY {column} LIMIT 1;",
+        portia_nursery::procedural_sql::qi(primary_tbl)
+    );
+    let mut driver = portia_sql::LiveSqlSessionDriver::open(
+        portia_sql::DbTarget::SqliteFile(pre.clone()),
+        portia_core::SessionWritePolicy::ReadOnly,
+    ).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    let read = driver.execute_turn(portia_core::Mode::Read, &sql, |_| unreachable!());
+    assert!(read.ok, "{read:?}");
+    let id = read.rows[0][0].as_i64().expect("observed integer primary key");
+    let read_turn = EvidenceTurn::from_recorded(
+        ObservedTurnStep::Read { sql },
+        &portia_sql::session::format_observation_wire_chunk(&read).unwrap().into_string(),
+    );
+    let result = |summary: String| EvidenceTurn {
+        action: ObservedTurnStep::Result {
+            row_source: portia_sql::ResultRowSource::ExplicitRows,
+            payload: portia_sql::ResultPayload::parse_wire(&serde_json::json!({
+                "rows": [{"count": read.rows.len()}], "summary": summary
+            }).to_string()).unwrap(),
         },
-        EvidenceTurn {
-            action: ObservedTurnStep::Result {
-                row_source: portia_sql::ResultRowSource::ExplicitRows,
-                payload: portia_sql::ResultPayload::parse_wire(
-                    r#"{"rows":[{"count":2}],"summary":"2 matching records found."}"#,
-                )
-                .unwrap(),
-            },
-            observation: None,
-        },
-    ];
+        observation: None,
+    };
+    let silent_turns = [read_turn.clone(), result("I found the matching record.".into())];
     let silent_session = ClientVisibleSession::capture(
         &tree.world,
         node,
@@ -490,23 +494,10 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
     let silent_json = serde_json::to_string(&silent_session).unwrap();
     assert!(!silent_json.contains("<tool_response>"));
     assert!(!silent_json.contains("<sql>"));
-    assert!(!silent_json.contains(&primary_tbl));
-    assert!(!silent_json.contains(&handle_col));
+    assert!(!silent_json.contains(primary_tbl));
+    assert!(!silent_json.contains(handle_col));
 
-    // Cited literal `41002` in prose -> attached in `mentioned_observed_rows` with semantic blind label!
-    let cited_turns = vec![
-        silent_turns[0].clone(),
-        EvidenceTurn {
-            action: ObservedTurnStep::Result {
-                row_source: portia_sql::ResultRowSource::ExplicitRows,
-                payload: portia_sql::ResultPayload::parse_wire(
-                    r#"{"rows":[{"count":2}],"summary":"2 matching records found for parent 41002."}"#,
-                )
-                .unwrap(),
-            },
-            observation: None,
-        },
-    ];
+    let cited_turns = [read_turn, result(format!("The displayed identifier was {id}."))];
     let cited_session = ClientVisibleSession::capture(
         &tree.world,
         node,
@@ -527,10 +518,17 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
         }],
     )
     .unwrap();
-    assert_eq!(cited_session.mentioned_observed_rows.len(), 1);
+    let [cited] = cited_session.mentioned_observed_rows.as_slice() else {
+        panic!("expected one cited row: {:?}", cited_session.mentioned_observed_rows);
+    };
+    assert_eq!(cited.relation_label, format!("relation {relation}"));
+    assert_eq!(
+        cited.fields[&format!("relation_{relation}_field_{field}")],
+        portia_sql::SqlScalar::Int(id)
+    );
     let cited_json = serde_json::to_string(&cited_session).unwrap();
-    assert!(!cited_json.contains(&primary_tbl));
-    assert!(!cited_json.contains(&handle_col));
+    assert!(!cited_json.contains(primary_tbl));
+    assert!(!cited_json.contains(handle_col));
 }
 
 #[test]
