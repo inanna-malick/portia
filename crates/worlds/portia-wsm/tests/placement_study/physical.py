@@ -1,14 +1,10 @@
-"""Bounded test helpers for native compilation, Hugging Face reload and archived SQL controls."""
+"""Bounded helpers for archive custody and SQL controls."""
 
 import hashlib
 import json
 import subprocess
 from pathlib import Path
 
-import torch
-from safetensors.torch import save_file
-from transformers import AutoModelForCausalLM
-from worker_common.checkpoint.loading import _load_causal_lm_checked
 
 ARMS = ("closed", "open", "background")
 MODES = ("ABSTAIN", "ASK", "PROBE", "READ", "RESULT", "WRITE")
@@ -26,16 +22,6 @@ def write(path, value):
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(value, indent=2, allow_nan=False))
     temp.replace(path)
-
-
-def model_at(path):
-    return _load_causal_lm_checked(
-        AutoModelForCausalLM,
-        path,
-        dtype=torch.float32,
-        local_files_only=True,
-        low_cpu_mem_usage=True,
-    ).eval()
 
 
 def count_control(canonical, transfer):
@@ -77,96 +63,6 @@ def native(cli, arguments, log):
             f"Rust {' '.join(command[1:2])} failed: {result.stderr[-2000:]}"
         )
     return json.loads(result.stdout)
-
-
-def compile_slots(args, name, rules, norms, topology, sham=False):
-    dest = args.out_dir / name
-    dest.mkdir(parents=True, exist_ok=True)
-    spec_path = dest / "capture.json"
-    hosts = sorted({r["layer_idx"] for r in rules})
-    sidecar = dest / "geometry.safetensors"
-    save_file(
-        {f"geometry.norm_weight.{s}": norms[s][None].contiguous() for s in hosts},
-        str(sidecar),
-    )
-    cfg = json.loads((args.checkpoint / "config.json").read_text())
-    model_family = topology["compatibility"]["canonical_model_family"]
-    spec = {
-        "schema_version": "portia-circuit-plan-v2",
-        "placement": {
-            "placement_kind": "static_hf_safetensors",
-            "static_mode": {"static_mode": "widened_mlp", "widened_slots": 4},
-        },
-        "topology": topology,
-        "domain_spec": {
-            "domain":"domain_independent"
-        },
-        "placement_study": "static_writer",
-        "model_family": model_family,
-        "checkpoint_revision": args.checkpoint.name,
-        "base_intermediate_size": cfg.get("text_config", cfg)["intermediate_size"],
-        "activations_safetensors": sidecar.name,
-        "activations_safetensors_sha256": digest(sidecar),
-        "slot_obligations": rules,
-    }
-    if sham:
-        spec.update(emit_sham_c1_out=str(dest / "sham.json"), control_seed=20261201)
-    write(spec_path, spec)
-    manifest = dest / "manifest.json"
-    receipt = native(
-        args.portia_cli,
-        ["compile", "--input-json", spec_path, "--out-json", manifest],
-        dest / "compile.log",
-    )
-    if (
-        receipt.get("bisimulation_holds") is not True
-        or receipt.get("exact_bf16_zero_verified") is not True
-    ):
-        raise ValueError(f"native gate or bisimulation verification absent: {receipt}")
-    return manifest
-
-
-def export(args, manifest):
-    path = manifest.parent / (manifest.stem + "_checkpoint")
-    receipt_path = manifest.parent / (manifest.stem + "_export.json")
-    if receipt_path.is_file():
-        old = json.loads(receipt_path.read_text())
-        if old["manifest_sha256"] != digest(manifest):
-            raise ValueError(f"changed emitted physical manifest at {path}")
-        if all(
-            (path / file).is_file() and digest(path / file) == sha
-            for file, sha in old["files"].items()
-        ):
-            return path
-        raise ValueError(f"physical checkpoint differs from its export receipt: {path}")
-    receipt = native(
-        args.portia_cli,
-        [
-            "export-safetensors",
-            "--checkpoint-dir",
-            args.checkpoint,
-            "--cartridge-json",
-            manifest,
-            "--out-dir",
-            path,
-            "--static-only",
-            "--copy-unmodified-shards",
-            "--placement-diagnostic",
-        ],
-        manifest.parent / (manifest.stem + "_export.log"),
-    )
-    files = [*path.glob("*.safetensors"), path / "config.json"]
-    if len(files) < 2:
-        raise ValueError(f"no physically exported safetensors in {path}")
-    write(
-        receipt_path,
-        {
-            "manifest_sha256": digest(manifest),
-            "native_export": receipt,
-            "files": {f.name: digest(f) for f in files},
-        },
-    )
-    return path
 
 
 def freeze(out, value):
