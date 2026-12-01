@@ -132,7 +132,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
     mut plan: RegisterAllocationPlan,
     artifacts: BTreeMap<usize, CompiledGroupArtifact>,
     bus_meta: PrebuiltBusMap,
-    resolve: impl Fn(usize,TriggerHandle,LayerIndex)->Result<&'a RuleCaptureData,V2CompilerError>,
+    sources: impl Fn(usize) -> (&'a CaptureRegistry, &'a CaptureRegistry),
     geom: &ModelGeometryTables,
     leak_ceiling: f64,
     placement_profile: Option<crate::ir::PlacementProfileReceipt>,
@@ -188,7 +188,23 @@ pub(crate) fn assemble_compiled_circuit<'a>(
                 plan.allocated_wires[i].rel_slot_hi = group.rel_slot_hi;
             }
         }
-        headwind_audits.extend(art.headwind_audit);
+        if let Some(mut audit) = art.headwind_audit {
+            if matches!(audit.target, crate::wire::HeadwindTarget::Conditional { .. }) {
+                let group = &plan.coalesced_groups[gid];
+                let leaf = &plan.allocated_wires[group.member_wire_indices[0]];
+                let Organ::DampHeadwind { wrong_minus_right, .. } = leaf.wire.organ() else {
+                    return Err(V2CompilerError::WireIntegrity("conditional headwind audit belongs to a different organ".into()));
+                };
+                let layer = LayerIndex::new(group.host_mlp_layer);
+                let guard_source = sources(gid).1;
+                let guard = guard_source.headwind.get(&(group.trigger, layer)).ok_or_else(||
+                    V2CompilerError::WireIntegrity("missing native headwind controls at the deployed receiver".into()))?;
+                let native = &geom.downstream_mlps[&group.host_mlp_layer];
+                let axis = guard_source.target_direction(&leaf.label, layer, wrong_minus_right, native.hidden_dim)?;
+                crate::solvers::mlp::headwind::verify_mounted_conditional(guard, native, axis, &mut audit, &manifest)?;
+            }
+            headwind_audits.push(audit);
+        }
         if art.pin_intent.is_some() {
             // Recurrent latching is exercised on the exported checkpoint, outside the MLP audit.
             continue;
@@ -218,7 +234,7 @@ pub(crate) fn assemble_compiled_circuit<'a>(
         max_post_bf16_forb_rad = max_post_bf16_forb_rad.max(art.post_bf16_forbidden_leak_rad);
         max_post_bf16_forb_tan = max_post_bf16_forb_tan.max(art.post_bf16_forbidden_leak_tan);
         let layer_key = LayerIndex::new(art.host_mlp_layer);
-        let cap = resolve(gid,art.trigger, layer_key)?;
+        let cap = sources(gid).0.resolve(art.trigger, layer_key)?;
         let mut rule_cos = min_positive_chordal_push_cosine(
             &entry,
             &cap.polarities,
@@ -380,7 +396,7 @@ fn compile_circuit_with_leak_ceiling(
         &codebooks_only,
         build_concolic_lenses,
     )?;
-    assemble_compiled_circuit(plan, artifacts.into_iter().enumerate().collect(), bus_meta, |_,t,l|registry.resolve(t,l), geom, leak_ceiling, receipt, None)
+    assemble_compiled_circuit(plan, artifacts.into_iter().enumerate().collect(), bus_meta, |_| (registry, registry), geom, leak_ceiling, receipt, None)
 }
 
 /// Evaluate named native physical groups against the full circuit's allocation.
@@ -429,7 +445,7 @@ pub fn realize_native_stage_groups(
         let artifacts=compile_groups_parallel(&groups,&plan.allocated_wires,registry,geom,&codebooks,false)?;
         compiled.extend(group_ids.iter().copied().zip(artifacts));
     }
-    assemble_compiled_circuit(plan.clone(),compiled,bus_meta,|id,t,l|sources[&id].resolve(t,l),
+    assemble_compiled_circuit(plan.clone(),compiled,bus_meta,|id| (sources[&id], sources[&id]),
         geom,DEFAULT_SWIGLU_LEAK_CEILING,None,None)
 
 }
