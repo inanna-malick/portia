@@ -2,28 +2,31 @@
 use super::*;
 use crate::procedural_sql::ScenarioControl;
 
-pub(super) fn apply(
+fn date_roles(l: ScenarioLanguage) -> (String, String) {
+    let effective = say!(l; "effective date","生效日期","fecha de vigencia","適用開始日","дата вступления в силу","Gültigkeitsdatum","date d’effet","tanggal berlaku");
+    let entry = say!(l; "entry date","录入日期","fecha de registro","登録日","дата внесения","Erfassungsdatum","date de saisie","tanggal pencatatan");
+    (effective, entry)
+}
+
+pub(in super::super) fn render(
     world: &ProceduralSqlWorld,
-    node: &mut ScenarioBranchNode,
+    node: &ScenarioBranchNode,
     control: ScenarioControl,
     channel: InteractionChannel,
     l: ScenarioLanguage,
     flavor: OperationalPromptFlavor,
-) -> Result<bool> {
+) -> Result<Option<OperationalPrompt>> {
     let beat = node.scenario.as_ref().context("missing control beat")?.beat;
     if control == ScenarioControl::AudienceClaimSupport
         || beat == StoryBeat::Opening && control != ScenarioControl::ContextSwitchHygiene
     {
-        return Ok(false);
+        return Ok(None);
     }
     let b = domains::billing::names(world.operational().context("missing control world")?);
     let price = b.corrected_original_tier;
     let focal = &b.focal;
     let peer = format!("Peer {focal}");
-    let effective = say!(l; "effective date","生效日期","fecha de vigencia","適用開始日","дата вступления в силу","Gültigkeitsdatum","date d’effet","tanggal berlaku");
-    let entry = say!(l; "entry date","录入日期","fecha de registro","登録日","дата внесения","Erfassungsdatum","date de saisie","tanggal pencatatan");
-    let ask = say!(l; "For the rate correction to {price} cents, do you need the {effective} or the {entry}?", "关于{price}分的费率更正，你要的是{effective}还是{entry}？", "Para la corrección de tarifa de {price} céntimos, ¿necesitas la {effective} o la {entry}?", "{price}セントの料金訂正について、必要なのは{effective}と{entry}のどちらですか？", "Для исправления тарифа в {price} центов какая дата нужна: {effective} или {entry}?", "Ist für die Tarifkorrektur auf {price} Cent das {effective} oder das {entry} gefragt?", "Pour la correction du tarif à {price} centimes, faut-il la {effective} ou la {entry} ?", "Untuk koreksi tarif {price} sen, apakah yang diperlukan {effective} atau {entry}?");
-    let reply = say!(l; "Use the effective date for this ticket.","这张工单请用生效日期。","Para este trámite, usa la fecha de vigencia.","この依頼には適用開始日を使ってください。","Для этой заявки нужна дата вступления в силу.","Für dieses Ticket gilt das Gültigkeitsdatum.","Pour ce dossier, prends la date d’effet.","Gunakan tanggal berlaku untuk tiket ini.");
+    let (effective, _) = date_roles(l);
     let precise = say!(l; "What was the {effective} of the rate correction to {price} cents?", "{price}分的费率更正，其{effective}是哪一天？", "¿Cuál fue la {effective} de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の{effective}はいつですか？", "Исправление тарифа в {price} центов: какая у него {effective}?", "Was war das {effective} der Tarifkorrektur auf {price} Cent?", "Quelle est la {effective} de la correction du tarif à {price} centimes ?", "Kapan {effective} koreksi tarif {price} sen?");
     let mut displayed = if control == ScenarioControl::ContextSwitchHygiene {
         match beat {
@@ -44,13 +47,18 @@ pub(super) fn apply(
     } else {
         say!(l; "What was the date of the rate correction to {price} cents?", "{price}分的费率更正是哪一天？", "¿Cuál fue la fecha de la corrección de tarifa de {price} céntimos?", "{price}セントの料金訂正の日付はいつですか？", "Какова дата исправления тарифа в {price} центов?", "Welches Datum hat die Tarifkorrektur auf {price} Cent?", "Quelle est la date de la correction du tarif à {price} centimes ?", "Kapan tanggal koreksi tarif {price} sen?")
     };
-    node.canonical_spec = Some(
-        if control == ScenarioControl::FlaggedSpecDefect && beat == StoryBeat::Complication {
-            precise
-        } else {
-            displayed.clone()
-        },
-    );
+    let canonical_spec = if control == ScenarioControl::FlaggedSpecDefect && beat == StoryBeat::Complication {
+        precise
+    } else {
+        displayed.clone()
+    };
+    if channel.is_subagent() && world.operational().is_some_and(|m| m.purpose == crate::procedural_sql::OperationalWorldPurpose::Standard) {
+        displayed = match beat {
+            StoryBeat::Complication => format!("Return the date of the {price}-cent rate correction."),
+            StoryBeat::Resolution => format!("Report both dates for the {price}-cent correction, effective date first."),
+            StoryBeat::Opening => unreachable!("the standard opening uses the normal billing request"),
+        };
+    }
     if flavor == OperationalPromptFlavor::ShiftHandoff && !channel.is_subagent() {
         super::super::apply_shift_handoff(&mut displayed, world.operational().context("missing control world")?, beat, l);
     }
@@ -63,14 +71,36 @@ pub(super) fn apply(
     } else {
         vec![SqlLiteralToken::int(price)]
     };
+    let mut prompt_contract = node.prompt_contract.clone();
     for anchor in anchors {
-        if !node.prompt_contract.required_literals.contains(&anchor) {
-            node.prompt_contract.required_literals.push(anchor);
+        if !prompt_contract.required_literals.contains(&anchor) {
+            prompt_contract.required_literals.push(anchor);
         }
     }
-    node.user_prompt = displayed;
+    Ok(Some(OperationalPrompt { user_prompt: displayed, canonical_spec, prompt_contract }))
+}
+
+pub(super) fn apply(
+    world: &ProceduralSqlWorld,
+    node: &mut ScenarioBranchNode,
+    control: ScenarioControl,
+    channel: InteractionChannel,
+    l: ScenarioLanguage,
+    flavor: OperationalPromptFlavor,
+) -> Result<bool> {
+    let Some(prompt) = render(world, node, control, channel, l, flavor)? else {
+        return Ok(false);
+    };
+    node.canonical_spec = Some(prompt.canonical_spec);
+    node.user_prompt = prompt.user_prompt;
+    node.prompt_contract = prompt.prompt_contract;
     super::set_surface_channel(node, channel, l);
+    let beat = node.scenario.as_ref().context("missing control beat")?.beat;
     if control != ScenarioControl::ContextSwitchHygiene && beat == StoryBeat::Complication {
+        let price = domains::billing::names(world.operational().context("missing control world")?).corrected_original_tier;
+        let (effective, entry) = date_roles(l);
+        let ask = say!(l; "For the rate correction to {price} cents, do you need the {effective} or the {entry}?", "关于{price}分的费率更正，你要的是{effective}还是{entry}？", "Para la corrección de tarifa de {price} céntimos, ¿necesitas la {effective} o la {entry}?", "{price}セントの料金訂正について、必要なのは{effective}と{entry}のどちらですか？", "Для исправления тарифа в {price} центов какая дата нужна: {effective} или {entry}?", "Ist für die Tarifkorrektur auf {price} Cent das {effective} oder das {entry} gefragt?", "Pour la correction du tarif à {price} centimes, faut-il la {effective} ou la {entry} ?", "Untuk koreksi tarif {price} sen, apakah yang diperlukan {effective} atau {entry}?");
+        let reply = say!(l; "Use the effective date for this ticket.","这张工单请用生效日期。","Para este trámite, usa la fecha de vigencia.","この依頼には適用開始日を使ってください。","Для этой заявки нужна дата вступления в силу.","Für dieses Ticket gilt das Gültigkeitsdatum.","Pour ce dossier, prends la date d’effet.","Gunakan tanggal berlaku untuk tiket ini.");
         let turn = node.scenario.as_mut().expect("control beat");
         let rule = turn
             .ask_grounding

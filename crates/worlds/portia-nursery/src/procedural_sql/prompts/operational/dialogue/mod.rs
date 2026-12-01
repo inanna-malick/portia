@@ -12,6 +12,7 @@ mod abstention;
 mod clarification;
 pub(crate) use clarification::audience_reporting_floor;
 mod controls;
+pub(super) use controls::render as render_control;
 mod replies;
 
 pub(super) struct Clarification {
@@ -64,8 +65,7 @@ pub fn apply_operational_node_overlay(
         set_surface_channel(node, channel, lang);
         return Ok(());
     }
-    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
-        world.operational().map(|m| m.purpose)
+    if let Some(control) = world.operational().and_then(|w| w.control_script())
     {
         if controls::apply(world, node, control, channel, lang, flavor)? {
             return Ok(());
