@@ -131,7 +131,7 @@ pub fn compile_epistemic_span_grammar(
                 }
             };
             let (epoch_reads, required_unread) = if mode == Mode::Read {
-                let unread = if cart.pending_write_targets.is_empty() && !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
+                let unread = if !cart.has_probed_pending_write_target() && !cart.phase.write_confirm.is_vetoed() && (cart.phase.unchanged_repeat_read_exhausted
                     || cart.phase.epoch_relations_saturated)
                 {
                     let set = cart.unread_probed_tables_after_epoch_reads();
@@ -184,7 +184,7 @@ pub fn compile_epistemic_span_grammar(
                     if cart.phase.has_committed_write && !cart.probed_schemas().is_empty() {
                         "a write has already committed in the current task (report outcome via Mode::Result)"
                     } else if cart.has_unprobed_fk_insert_rollback_seal() {
-                        "an INSERT rolled back while an outgoing or incoming FK neighbor table remains unprobed; DESCRIBE the related table first"
+                        "an INSERT rolled back while an outgoing FK references an unprobed table; DESCRIBE the related table first"
                     } else {
                         "no data or rolled-back write has been observed on this writable session"
                     }
