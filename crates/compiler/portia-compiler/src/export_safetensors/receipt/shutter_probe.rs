@@ -53,7 +53,16 @@ fn sibling(t:&Transition,n:usize)->Result<f32>{
 fn metric(x:f32)->Result<ShutterMetric>{ShutterMetric::try_from(x).map_err(anyhow::Error::msg)}
 fn reduce(case:&Case,r:Raw,phys_vocab:usize,hosts:usize)->Result<ShutterPhaseProof>{
     ensure!(r.slot==case.slot && r.bank==case.bank,"stock shutter case identity mismatch");
-    let write=delta(&r.latch.before,&r.latch.after)?.max(delta(&r.clear.before,&r.clear.after)?);
+    let role=case.driver.as_ref().map(|d|d.role);
+    let mut write_gain:Option<f32>=None;
+    let mut forbidden=0f32;
+    for (t,allow,sign) in [(&r.latch,role.is_some_and(|r|r.latch()),1.),(&r.clear,role.is_some_and(|r|r.clear()),-1.)] {
+        let change=delta(&t.before,&t.after)?;
+        if allow {
+            let gain=sign*(t.after[0]-t.after[1]);
+            write_gain=Some(write_gain.map_or(gain,|v|v.min(gain)));
+        }else{forbidden=forbidden.max(change);}
+    }
     for v in [&r.read_open_effect,&r.read_clear_effect,&r.cold_effect]{ensure!(v.len()==phys_vocab,"incomplete physical logit evidence");}
     let off_read=maximum(r.read_open_effect.iter().chain(&r.read_clear_effect).copied())?;
     let sibling_max=sibling(&r.latch,hosts-1)?.max(sibling(&r.clear,hosts-1)?);
@@ -63,9 +72,9 @@ fn reduce(case:&Case,r:Raw,phys_vocab:usize,hosts:usize)->Result<ShutterPhasePro
     let code=|v:&[f32]| v[0]-v[1];
     ensure!(code(&r.latch.before)< -1. && code(&r.clear.before)>1.,"paired probes lack opposite armed baselines");
     Ok(ShutterPhaseProof{slot:r.slot,bank:r.bank,driver:case.driver.clone(),
-        write_gain:metric(code(&r.latch.after).min(-code(&r.clear.after)).max(0.))?,
+        write_gain:metric(write_gain.unwrap_or(0.).max(0.))?,
         read_gain:metric((r.read_open_effect[p]-r.read_open_effect[n]).min(r.read_clear_effect[n]-r.read_clear_effect[p]).max(0.))?,
-        off_write_max_abs:metric(write)?,off_read_max_abs:metric(off_read)?,sibling_max_abs:metric(sibling_max)?,disarmed_logits_max_abs:metric(maximum(r.cold_effect)?)?})
+        off_write_max_abs:metric(forbidden)?,off_read_max_abs:metric(off_read)?,sibling_max_abs:metric(sibling_max)?,disarmed_logits_max_abs:metric(maximum(r.cold_effect)?)?})
 }
 
 /// The caller supplies an immutable operator registration; raw logits and state

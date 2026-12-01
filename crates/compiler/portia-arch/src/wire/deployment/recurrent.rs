@@ -7,9 +7,11 @@ use std::collections::{BTreeMap,BTreeSet};
 
 #[derive(Copy,Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ShutterRole { WriteOnly,ReadOnly,WriteRead }
+pub enum ShutterRole { LatchOnly,ClearOnly,WriteOnly,ReadOnly,WriteRead }
 impl ShutterRole {
-    pub fn write(self)->bool {matches!(self,Self::WriteOnly|Self::WriteRead)}
+    pub fn latch(self)->bool {matches!(self,Self::LatchOnly|Self::WriteOnly|Self::WriteRead)}
+    pub fn clear(self)->bool {matches!(self,Self::ClearOnly|Self::WriteOnly|Self::WriteRead)}
+    pub fn write(self)->bool {self.latch() || self.clear()}
     pub fn read(self)->bool {matches!(self,Self::ReadOnly|Self::WriteRead)}
 }
 
@@ -40,7 +42,7 @@ impl RecurrentHost {
         for s in &self.slots {
             if !ids.insert(s.slot) || !keys.insert((s.layer,s.key_head)) || !values.insert((s.layer,s.value_head)) || s.address!=0 || s.layer.get()==0
                 || s.phase_roles.contains_key(&CartridgeBank::Base)
-                || !s.phase_roles.values().any(|r|r.write()) || !s.phase_roles.values().any(|r|r.read()) {
+                || !s.phase_roles.values().any(|r|r.latch()) || !s.phase_roles.values().any(|r|r.clear()) || !s.phase_roles.values().any(|r|r.read()) {
                 return Err(invalid("invalid, unreachable or overlapping native shutter control"));
             }
         }
@@ -123,7 +125,7 @@ impl VerifiedShutterReplay{
             }
             let write=role.is_some_and(|r|r.write());
             let read=role.is_some_and(|r|r.read());
-            if (write && p.write_gain.get()<1.) || (!write && p.off_write_max_abs.get()>1e-6)
+            if (write && p.write_gain.get()<1.) || (!role.is_some_and(|r|r.latch() && r.clear()) && p.off_write_max_abs.get()>1e-6)
                 || (read && p.read_gain.get()<0.25) || (!read && p.off_read_max_abs.get()>1e-3)
                 || p.sibling_max_abs.get()>1e-6 || p.disarmed_logits_max_abs.get()>1e-3 {
                 return Err(invalid("stock recurrent shutter fails its activity or containment margin"));
