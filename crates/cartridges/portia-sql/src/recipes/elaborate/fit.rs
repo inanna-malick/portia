@@ -108,6 +108,22 @@ pub(in crate::recipes) fn sql_fit_program(
             ));
         }
     }
+    if let Some(clipboard) = recipe.stance.as_ref().and_then(|stance| stance.clipboard.as_ref()) {
+        let mut document = portia_compiler::ir::IrDocument::new();
+        document.serialize_circuit_json(&recipe.circuit)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        for slot in &clipboard.slots {
+            let published = document.published_id(slot.id).ok_or_else(|| {
+                V2CompilerError::WireIntegrity("SQL clipboard declaration is outside its circuit".into())
+            })?;
+            kernels.push(operation(
+                format!("sql_clipboard_{}", published.symbol()),
+                clipboard.layer,
+                FitKernel::SemanticDarkControl { ridge: 1e-6, margin: 2. },
+                vec![FitReceiver::Clipboard { leaf: "obligation_clipboard".into(), slot: published }],
+            ));
+        }
+    }
     let authored = recipe.native_measurement_duties();
     for kernel in &mut kernels {
         for receiver in &mut kernel.receivers {
