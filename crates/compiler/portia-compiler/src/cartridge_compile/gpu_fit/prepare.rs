@@ -284,7 +284,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         if let Some(result) = super::operations::semantic::clipboard_outcome(
             wire, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
         )? {
-            ensure!(matches!(plan.placement, crate::ir::CircuitPlacementKind::StaticHfSafetensors { .. }), "fitted semantic controls require a permanent static deployment");
+            super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
             if !matches!(result, FitDisposition::Fitted { .. }) {
                 for k in &measured_kernels {
                     if k.receivers.iter().any(|r| matches!(r,FitReceiver::Clipboard {leaf,..} if leaf==&key)) {
