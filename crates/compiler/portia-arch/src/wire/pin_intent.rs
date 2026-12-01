@@ -103,6 +103,8 @@ pub enum RailInitPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinIntentSlot {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub phase_roles:BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     /// Semantic obligation identity, independent of its eventual head and address.
     pub id: ClipboardSlotId,
     pub latch: PulseDriver,
@@ -253,6 +255,9 @@ impl PinIntentSpec {
                     "fitted native slot source, destination or producer custody is incomplete",
                 ));
             }
+            if self.slots.iter().any(|s|f.slots[&s.id].phase_roles!=s.phase_roles) {
+                return Err(invalid("fitted PIN phases differ from authored physical slot scope"));
+            }
             for s in f.slots.values() {
                 if hidden_size == 0
                     || s.stage_key.is_empty()
@@ -337,6 +342,7 @@ mod tests {
         for count in 0..=5 {
             let slots = (0..count)
                 .map(|i| PinIntentSlot {
+                    phase_roles:Default::default(),
                     id: ClipboardSlotId::recipe(
                         crate::ir_id::IrScope::recipe("portia.test.clipboard"),
                         std::num::NonZeroU64::new(i as u64 + 1).unwrap(),

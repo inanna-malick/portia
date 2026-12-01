@@ -60,6 +60,7 @@ const ROUTER: u64 = 10_200;
 fn clipboard_slot(id: u64) -> PinIntentSlot {
     let sensor = |i| PulseDriver::SemanticTwinDiode { locus: locus_id(i) };
     PinIntentSlot {
+        phase_roles:Default::default(),
         id: portia_arch::ir_id::ClipboardSlotId::sql_recipe(NonZeroU64::new(id).unwrap()),
         latch: sensor(id),
         discharge: sensor(id + 1),

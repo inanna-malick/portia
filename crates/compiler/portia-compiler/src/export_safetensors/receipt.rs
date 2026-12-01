@@ -5,6 +5,7 @@
 use crate::numerics::OrthonormalSubspace;
 mod placement;
 pub mod stage_forward;
+pub mod shutter_probe;
 pub use placement::{verify_dynamic_placement, PlacementCustody, PlacementExportUse};
 pub(super) use placement::checked_placement_custody;
 use portia_core::CheckpointCompatibilityKey;
