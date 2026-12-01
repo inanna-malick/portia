@@ -94,12 +94,17 @@ pub fn coalesce_cartridge_epochs(spans: &[AnnotatedContextSpan]) -> Vec<Cartridg
 pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCartridgeBankCard> {
     let scale = state.model_scale_spec();
     let (mut b_m, mut b_t, mut o_m, mut o_t, mut p_m, mut p_t) = (0, 0, 0, 0, 0, 0);
+    let (mut thinking_mounts, mut thinking_tokens) = (0, 0);
     for ep in coalesce_span_epochs(&state.context_spans, scale) {
         let n_tok = ep.token_end.saturating_sub(ep.token_start);
         match ep.bank {
             CartridgeBank::Base | CartridgeBank::PrefillSegment(_) => {
                 b_m += 1;
                 b_t += n_tok;
+            }
+            CartridgeBank::ThinkingStance => {
+                thinking_mounts += 1;
+                thinking_tokens += n_tok;
             }
             CartridgeBank::OrientTrunk => {
                 o_m += 1;
@@ -116,7 +121,7 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
         }
     }
     let last = state.last_mounted_bank;
-    vec![
+    let mut cards = vec![
         LoadedCartridgeBankCard {
             bank_name: format!("BANK 0 · Base W_0 ({} Un-Steered Trunk)", scale.scale_badge),
             physical_slots: format!("Slots: none ({})", scale.format_base_trunk_descriptor(true)),
@@ -179,5 +184,16 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
             mount_count: p_m,
             tokens_processed: p_t,
         },
-    ]
+    ];
+    if thinking_mounts > 0 || last == Some(CartridgeBank::ThinkingStance) {
+        cards.push(LoadedCartridgeBankCard {
+            bank_name: "ThinkingStance".into(),
+            physical_slots: "Phase-switched MLP bank".into(),
+            mechanism: "Assistant opening and free thinking through </think>".into(),
+            is_currently_mounted: last == Some(CartridgeBank::ThinkingStance),
+            mount_count: thinking_mounts,
+            tokens_processed: thinking_tokens,
+        });
+    }
+    cards
 }

@@ -62,6 +62,7 @@ where
                     req.phase,
                     req.allowed_token_ids,
                     grammar_spec,
+                    cont.ledger.config.decode_policy.sampling(req.phase),
                 )?;
                 let reply = SampleTokenReply {
                     token_id: out.token_id,
@@ -243,6 +244,7 @@ where
                     req.phase,
                     req.allowed_token_ids,
                     grammar_spec,
+                    cont.ledger.config.decode_policy.sampling(req.phase),
                 )?;
                 let reply = SampleTokenReply {
                     token_id: out.token_id,

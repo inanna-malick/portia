@@ -192,7 +192,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
 
     let mut emitted_banks: Vec<String> = Vec::new();
@@ -586,7 +586,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         .context("safetensors-surgeon stage_checkpoint_patch_no_clobber failed")?;
 
     certified::read_back(staged.stage_dir(), &hf, &cart, exported_widened_slots)?;
-    pin_intent::verify_signals(staged.stage_dir(), &cart.pin_intents)
+    pin_intent::verify_signals(checkpoint_dir, staged.stage_dir(), &cart.pin_intents)
         .context("verifying staged PinIntent control signals")?;
     if is_tied_ckpt {
         verify_tied_vocab_tensors_equal(staged.stage_dir())

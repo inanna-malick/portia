@@ -38,7 +38,7 @@ pub fn export_zero_widen_checkpoint_with_family(
     let strategy = if copy_unmodified_shards {
         OutputStrategy::CopyUnmodifiedShards
     } else {
-        OutputStrategy::HardlinkUnmodifiedShards
+        OutputStrategy::ShareUnmodifiedShards
     };
     let plan = MlpWidenPlan::zero_widen_identity(
         hf.layer_prefix,

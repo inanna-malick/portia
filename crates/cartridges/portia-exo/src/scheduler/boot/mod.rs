@@ -302,6 +302,7 @@ pub fn build_cross_role_reprefill_spans(
     let remap_bank = |bank: CartridgeBank| match bank {
         CartridgeBank::ExoRole(_) => target_role_bank,
         other @ (CartridgeBank::Base
+        | CartridgeBank::ThinkingStance
         | CartridgeBank::OrientTrunk
         | CartridgeBank::ModePlan(_)
         | CartridgeBank::ModePayload(_)

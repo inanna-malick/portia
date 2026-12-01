@@ -72,3 +72,4 @@ Static placement candidates use `export_safetensors/receipt/placement/` to verif
 Category gate inputs can select obligation-scoped positive/negative sidecar matrices and a checked subset of sibling IDs. Missing halves, duplicate IDs and mismatched layers fail before solving.
 
 - `cartridge_compile/gpu_fit/` binds numerical stage requests and physical evidence rows to the native circuit allocation. Python returns keyed tensors and measurements. Rust owns the executable.
+`export_safetensors/pin_intent.rs` lowers checked lexical events into grouped DeltaNet heads and verifies source/staged checkpoint vocabulary and norm operands. Its stock oracle is `pin_intent_stock_hf_export_latches_independently_until_discharge_or_close`.

@@ -311,7 +311,7 @@ proptest! {
             model_family: None,
             prior_kv_has_tool_obs: false,
             max_turns: 10,
-            max_tokens_per_turn: 128,
+            decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(128),
             base_ui_turn_index: 0,
             reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
             ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,

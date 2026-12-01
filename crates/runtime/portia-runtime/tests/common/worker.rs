@@ -274,6 +274,7 @@ impl WorkerTransport for ScriptedWorker {
         phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         grammar_spec: Option<GrammarCartridgeSpec>,
+        _sampling: Option<portia_runtime::ThinkingSampling>,
     ) -> Result<SampledTokenOutcome> {
         let grammar_mounted = grammar_spec.is_some();
         if let Some(GrammarCartridgeSpec::LiteralSet(lits)) = grammar_spec {
