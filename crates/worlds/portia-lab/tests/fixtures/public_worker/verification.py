@@ -37,6 +37,25 @@ def action_span(action):
     return mode, body + "\n</" + TAGS[mode] + ">"
 
 
+def reject_missing_terminator(checkpoint, spec, span):
+    """Re-tokenize the emitted SQL after deleting only its final semicolon."""
+    required = ";\n</sql>"
+    require(span.endswith(required), "control needs an admitted SQL statement")
+    mutation = span[:-len(required)] + required[1:]
+    ids = checkpoint.encode(mutation, literal=True)
+    require(checkpoint.decode(ids) == mutation, "control tokenization changed mutated bytes")
+    matcher = checkpoint.cache.acquire_matcher(spec)
+    for offset, tid in enumerate(ids):
+        mask = matcher.compute_bitmask()
+        require(not matcher.is_error(), matcher.get_error())
+        if not mask[tid // 8] & (1 << (tid % 8)):
+            return {"span_sha256": hashlib.sha256(span.encode()).hexdigest(),
+                    "mutation_sha256": hashlib.sha256(mutation.encode()).hexdigest(),
+                    "denied_token_index": offset, "denied_token_id": tid}
+        require(matcher.consume_token(tid) and not matcher.is_error(), matcher.get_error())
+    raise ValueError("matcher admitted every token of SQL without its terminator")
+
+
 def verify_spans(report, root, channel):
     from checkpoint import Checkpoint
     import os
@@ -60,6 +79,7 @@ def verify_spans(report, root, channel):
                 prefix.append(public_turn(turn))
     seen, by_mode = Counter(), Counter()
     mask_chains = {}
+    terminator_controls = {}
     tokens = 0
     for file in sorted((root / channel / "spans").glob("*.jsonl")):
         for line in file.read_text().splitlines():
@@ -85,11 +105,16 @@ def verify_spans(report, root, channel):
                 require(matcher.is_accepting(), f"incomplete replayed {mode} payload")
                 mask_chains[key] = chain.hexdigest()
             require(mask_chains[key] == receipt["token_masks_sha256"], "live and replayed matcher masks differ")
+            if mode in ("read", "write") and mode not in terminator_controls:
+                rejected = reject_missing_terminator(checkpoint, load(grammar), span)
+                terminator_controls[mode] = {**rejected, "grammar_sha256": receipt["grammar_sha256"],
+                                             "public_evidence_sha256": receipt["public_evidence_sha256"]}
             seen[(receipt["public_evidence_sha256"], mode, span)] += 1
             by_mode[mode] += 1
             tokens += len(ids)
     require(expected == seen, f"{channel} missing/excess executed spans: {expected - seen}, {seen - expected}")
     return {"modes": by_mode, "payload_spans": sum(seen.values()), "tokens": tokens,
+            "missing_terminator_controls": terminator_controls,
             "effective_tokenizer_sha256": checkpoint.sha256}
 
 
@@ -103,6 +128,8 @@ def publish_review_queue(root):
         native = load(live)
         conformance = verify_spans(native, root, channel)
         require(set(conformance["modes"]) == set(TAGS), f"{channel} lacks a required mode: {conformance}")
+        require(set(conformance["missing_terminator_controls"]) == {"read", "write"},
+                f"{channel} lacks read/write terminator controls")
         report = load(graded)
         bank = report["bank_content_sha256"]
         require(bank == native["bank_content_sha256"], "offline bank identity changed")
@@ -125,7 +152,7 @@ def publish_review_queue(root):
                     items.append(("bounded_answer", rubric["evidence_digest"], rubric["pending_bounded_evidence"]))
                 require(items, f"unresolved {room['tree_id']}/{room['node_id']} has no native evidence packet")
                 for kind, digest, evidence in items:
-                    filename = f"{channel}-e{episode['episode_index']:02d}-n{room['node_id']}-{kind}.json"
+                    filename = f"{channel}-e{episode['episode_index']:02d}-n{room['node_id']}-{kind}-{digest}.json"
                     preimage = json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode()
                     require(hashlib.sha256(preimage).hexdigest() == digest,
                             f"review preimage does not match native digest for {filename}")
