@@ -258,7 +258,7 @@ fn target_room_grades_recorded_reads_instead_of_reexecuting_unseen_rows() {
         steps: TraceSteps::Recorded(turns), inherited_history: &[], pre_sqlite_path: None, post_sqlite_path: None,
     });
     assert!(grade(&turns).is_pass());
-    for body in [Some("-- ABORTED_BEFORE_FIRST_ROW"), Some(" id \n----\n 99999 \n(1 rows)"), None] {
+    for body in [Some("-- ABORTED_BEFORE_FIRST_ROW"), Some(" id \n----\n 99999 \n(1 row)"), None] {
         for turn in turns.iter_mut().filter(|turn| turn.action.read().is_some()) {
             turn.observation = body.map(|body| portia_runtime::ObservationWireChunk::from_tool_response_json(Mode::Read, body).into_string());
         }

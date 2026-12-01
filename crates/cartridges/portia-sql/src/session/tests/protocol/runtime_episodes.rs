@@ -136,6 +136,7 @@ fn driver_observation_deserialize_enforces_ok_iff_error_is_none() {
         vec!["table_name".to_string()],
         vec![],
         WriteConfirmState::Ready,
+        "-- (0 tables)".into(),
     );
     let ok_json = serde_json::to_string(&valid_ok).unwrap();
     let round_trip_ok: DriverObservation = serde_json::from_str(&ok_json).unwrap();

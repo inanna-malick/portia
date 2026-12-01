@@ -3,7 +3,7 @@
 
 use super::envelope::{DriverObservation, ObservationOperation};
 use super::psql_wire::{format_psql_read_body, format_psql_row_line, psql_header, psql_footer};
-use super::sketch_ddl::{format_ddl_ident, synthesize_fallback_probe_sql};
+use super::sketch_ddl::format_ddl_ident;
 use crate::session::ask_protocol::AskUserReply;
 use crate::session::sql_session::LiveSqlSessionDriver;
 use anyhow::Result;
@@ -151,12 +151,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
     } else {
         match obs.mode {
             Mode::Probe => {
-                let mut body = match obs.probe_wire_sql() {
-                    Some(sql) => sql.to_string(),
-                    None => synthesize_fallback_probe_sql(
-                        &obs.columns, &obs.rows, obs.probe_constraints.as_deref(),
-                    ),
-                };
+                let mut body = obs.probe_wire_sql().ok_or_else(|| anyhow::anyhow!("successful SQL probe lacks its delivered catalog or DDL"))?.to_owned();
                 if probe_ends_with_reserved_line(&body) { body.push('\\'); }
                 if obs.session_read_only { append_if_fits(&mut body, READ_ONLY_TRAILER, MAX_WIRE_PROBE_BYTES); }
                 body

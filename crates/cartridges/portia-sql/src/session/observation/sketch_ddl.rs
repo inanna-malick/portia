@@ -5,7 +5,7 @@ use super::column_sketch::summarize_column_sketch;
 use crate::backend::{SqlDialectKind, SqlQueryBudget, SqlxMultiDbBackend};
 use crate::grammar_trie::is_portable_sql_reserved_keyword;
 use crate::schema::{
-    CanonicalSqlType, ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, ForeignKeyDeleteRule,
+    ColumnGenerationPolicy, ForeignKeyDeleteRule,
     ForeignKeyEdge, RelationKind, TableRowCount, TableSchema,
 };
 use crate::SqlWriteOp;
@@ -130,7 +130,7 @@ pub fn render_show_tables_catalog_sql_paged(
             footers.iter().find(|suffix| size + wire_len(suffix) <= super::MAX_WIRE_PROBE_BYTES)
                 .map(|suffix| (row, size, suffix.clone()))
         };
-        let mut options = catalog_row_options(schema, schema.row_count, CatalogPreview::Stable);
+        let mut options = catalog_row_options(schema, schema.row_count);
         let (metadata, _) = options.pop().expect("catalog always includes a metadata-only row");
         let (row, size, hint) = match fit(metadata) {
             Some(entry) => entry,
@@ -174,27 +174,15 @@ fn compact_base_row(schema: &TableSchema, count: TableRowCount) -> String {
 
 /// Match only exact renderings, using the row count on the recorded wire, not today's count.
 pub fn witnessed_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema]) -> Vec<WitnessedCatalogEntry<'a>> {
-    catalog_entries(body, schemas, &[CatalogPreview::Stable])
-}
-
-fn catalog_entries<'a>(body: &str, schemas: &'a [TableSchema], layouts: &[CatalogPreview]) -> Vec<WitnessedCatalogEntry<'a>> {
     let entries: BTreeSet<_> = body.lines().collect();
     schemas.iter().filter_map(|schema| {
         let prefix = format!("-- {} (", catalog_table_ident(&schema.table_name));
         let line = *entries.range(prefix.as_str()..).next()?;
-        witnessed_catalog_row(line, schema, schemas, layouts)
+        witnessed_catalog_row(line, schema)
     }).collect()
 }
 
-pub fn legacy_catalog_entries<'a>(body: &str, schemas: &'a [TableSchema], dialect: SqlDialectKind) -> Vec<WitnessedCatalogEntry<'a>> {
-    let mut entries = catalog_entries(body, schemas, &recorded_previews(dialect));
-    let lines: BTreeSet<_> = body.lines().collect();
-    entries.extend(schemas.iter().filter(|schema| lines.contains(format!("-- {}", catalog_table_ident(&schema.table_name)).as_str()))
-        .map(|schema| WitnessedCatalogEntry { schema, key_identifiers: vec![], preview_columns: vec![] }));
-    entries
-}
-
-fn witnessed_catalog_row<'a>(line: &str, schema: &'a TableSchema, schemas: &[TableSchema], layouts: &[CatalogPreview]) -> Option<WitnessedCatalogEntry<'a>> {
+fn witnessed_catalog_row<'a>(line: &str, schema: &'a TableSchema) -> Option<WitnessedCatalogEntry<'a>> {
     let details = line.strip_prefix(&format!("-- {} (", catalog_table_ident(&schema.table_name)))?;
     let base = schema.relation_kind == RelationKind::BaseTable;
     let count = if base {
@@ -205,37 +193,18 @@ fn witnessed_catalog_row<'a>(line: &str, schema: &'a TableSchema, schemas: &[Tab
     if base && line == compact_base_row(schema, count) {
         return Some(WitnessedCatalogEntry { schema, key_identifiers: vec![], preview_columns: vec![] });
     }
-    let (layout, preview_columns) = layouts.iter().find_map(|&layout| {
-        if base && layout != CatalogPreview::Stable && !matches!(count, TableRowCount::Exact(_)) {
-            return None; // Historical layouts emitted bare decimal counts only.
-        }
-        catalog_row_options(schema, count, layout).into_iter().find(|(row, _)| row == line)
-            .map(|(_, columns)| (layout, columns))
-    })?;
-    let unambiguous = |owner: Option<&TableSchema>, name: &str| {
-        if !matches!(layout, CatalogPreview::OriginalV53(_)) || !(name.contains(['\r', '\n']) || name.contains(r"\r") || name.contains(r"\n")) {
-            return true;
-        }
-        let token = legacy_key_ident(name);
-        !owner.is_some_and(|table| table.columns.iter().any(|col| col.name != name && legacy_key_ident(&col.name) == token))
-    };
+    let (_, preview_columns) = catalog_row_options(schema, count).into_iter().find(|(row, _)| row == line)?;
     let mut key_identifiers = Vec::new();
     if base {
-        key_identifiers.extend(schema.columns.iter().filter(|col| col.is_primary_key() && unambiguous(Some(schema), &col.name)).map(|col| col.name.as_str()));
+        key_identifiers.extend(schema.columns.iter().filter(|col| col.is_primary_key()).map(|col| col.name.as_str()));
         for fk in &schema.foreign_keys {
-            if unambiguous(Some(schema), &fk.child_fk_column) { key_identifiers.push(&fk.child_fk_column); }
-            key_identifiers.push(&fk.parent_table);
-            let parent = if let CatalogPreview::OriginalV53(dialect) = layout {
-                let target = crate::TableName::for_dialect(&fk.parent_table, dialect);
-                schemas.iter().find(|table| crate::TableName::for_dialect(&table.table_name, dialect) == target)
-            } else { None };
-            if unambiguous(parent, &fk.parent_pk_column) { key_identifiers.push(&fk.parent_pk_column); }
+            key_identifiers.extend([fk.child_fk_column.as_str(), fk.parent_table.as_str(), fk.parent_pk_column.as_str()]);
         }
     }
     Some(WitnessedCatalogEntry { schema, key_identifiers, preview_columns })
 }
 
-pub fn witnessed_catalog_page<'a>(body: &str, schemas: &'a [TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>, dialect: SqlDialectKind) -> Option<Vec<WitnessedCatalogEntry<'a>>> {
+pub fn witnessed_catalog_page<'a>(body: &str, schemas: &'a [TableSchema], like_pattern: Option<&str>, limit: Option<usize>, offset: Option<usize>) -> Option<Vec<WitnessedCatalogEntry<'a>>> {
     if super::wire::framed_size(body) > super::MAX_WIRE_PROBE_BYTES { return None; }
     let matching = matching_catalog(schemas, like_pattern);
     let start = offset.unwrap_or(0).min(matching.len());
@@ -248,7 +217,7 @@ pub fn witnessed_catalog_page<'a>(body: &str, schemas: &'a [TableSchema], like_p
     let mut rest = body;
     for schema in matching[start..].iter().take(limit.unwrap_or(MAX_SHOW_TABLES_PAGE_ROWS).clamp(1, MAX_SHOW_TABLES_PAGE_ROWS)) {
         let (line, suffix) = rest.split_at(rest.find('\n').unwrap_or(rest.len()));
-        entries.push(witnessed_catalog_row(line, schema, schemas, &recorded_previews(dialect))?);
+        entries.push(witnessed_catalog_row(line, schema)?);
         let footers = catalog_footers(&command, like_pattern.is_some(), start, start + entries.len(), matching.len());
         if footers.iter().any(|footer| footer == suffix) { return Some(entries); }
         rest = suffix.strip_prefix('\n')?;
@@ -259,26 +228,14 @@ pub fn witnessed_catalog_page<'a>(body: &str, schemas: &'a [TableSchema], like_p
 fn render_catalog_rows(sorted: &[&TableSchema]) -> String {
     if sorted.is_empty() { return "-- (0 tables)".into(); }
 
-    sorted.iter().filter_map(|sc| catalog_row_options(sc, sc.row_count, CatalogPreview::Stable).into_iter().next())
+    sorted.iter().filter_map(|sc| catalog_row_options(sc, sc.row_count).into_iter().next())
         .map(|(row, _)| row).collect::<Vec<_>>().join("\n")
 }
 
 const CATALOG_LINE_BUDGET: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CatalogPreview { Stable, DecimalCounts, OriginalV53(SqlDialectKind), FirstReservedWidth, BeforeEscapedKeys }
-
-fn recorded_previews(dialect: SqlDialectKind) -> [CatalogPreview; 5] {
-    [CatalogPreview::OriginalV53(dialect), CatalogPreview::Stable, CatalogPreview::DecimalCounts,
-        CatalogPreview::BeforeEscapedKeys, CatalogPreview::FirstReservedWidth]
-}
-
 fn catalog_key_ident(name: &str) -> String {
     if name.contains(r"\r") || name.contains(r"\n") { crate::TableName::escape_wire_ident(name) } else { catalog_table_ident(name) }
-}
-
-fn legacy_key_ident(name: &str) -> String {
-    format_ddl_ident(name).replace('\r', r"\r").replace('\n', r"\n")
 }
 
 fn preview_spelling_survives_framing(name: &str) -> bool {
@@ -287,15 +244,11 @@ fn preview_spelling_survives_framing(name: &str) -> bool {
 }
 
 /// Most informative first. Both replay and pagination use the same finite set of row shapes.
-fn catalog_row_options(sc: &TableSchema, count: TableRowCount, layout: CatalogPreview) -> Vec<(String, Vec<&str>)> {
+fn catalog_row_options(sc: &TableSchema, count: TableRowCount) -> Vec<(String, Vec<&str>)> {
     let tname = catalog_table_ident(&sc.table_name);
     let view = sc.relation_kind == RelationKind::View;
     let prefix = if view { format!("-- {tname} (view") } else {
-        let key_ident = match layout {
-            CatalogPreview::Stable | CatalogPreview::DecimalCounts => catalog_key_ident,
-            CatalogPreview::OriginalV53(_) => legacy_key_ident,
-            CatalogPreview::FirstReservedWidth | CatalogPreview::BeforeEscapedKeys => catalog_table_ident,
-        };
+        let key_ident = catalog_key_ident;
         let pk_cols = primary_key_names(sc, key_ident);
         let pk_part = match pk_cols.as_slice() {
             [] => String::new(),
@@ -322,22 +275,13 @@ fn catalog_row_options(sc: &TableSchema, count: TableRowCount, layout: CatalogPr
         format!("-- {tname} ({count} rows{pk_part}{fk_part}")
     };
     let mut options = Vec::with_capacity(2);
-    let original = matches!(layout, CatalogPreview::OriginalV53(_));
-    let reserve = if view || original { 0 } else if layout == CatalogPreview::Stable {
-        count_width_reserve(count)
-    } else {
-        20 - count.to_string().len()
-    };
+    let reserve = if view { 0 } else { count_width_reserve(count) };
     if prefix.len() + reserve < CATALOG_LINE_BUDGET {
         let fk_columns: BTreeSet<_> = sc.foreign_keys.iter().map(|fk| fk.child_fk_column.as_str()).collect();
         let mut columns: Vec<_> = sc.columns.iter().filter(|col| view || (!col.is_primary_key() && !fk_columns.contains(col.name.as_str())))
             .map(|col| col.name.as_str()).collect();
         let total = columns.len();
-        if !original {
-            columns.retain(|name| !name.contains(['\r', '\n']) && !name.trim().is_empty() &&
-                (layout == CatalogPreview::FirstReservedWidth || preview_spelling_survives_framing(name)));
-        }
-        let total = if layout == CatalogPreview::FirstReservedWidth { columns.len() } else { total };
+        columns.retain(|name| !name.contains(['\r', '\n']) && !name.trim().is_empty() && preview_spelling_survives_framing(name));
         let mut preview = format!("{prefix}, cols: ");
         let mut best = None;
         for (index, col) in columns.iter().enumerate() {
@@ -455,7 +399,7 @@ pub fn render_describe_table_ddl_sketch(
         Some(db) => sample_table_for_sketch(db, schema),
         None => (schema.row_count, None),
     };
-    let items = describe_items(schema, sample_rows.as_deref().unwrap_or_default(), true);
+    let items = describe_items(schema, sample_rows.as_deref().unwrap_or_default());
     let sample = sample_rows.as_ref().filter(|rows| total_rows != TableRowCount::Exact(rows.len() as u64))
         .map_or_else(String::new, |rows| format!(" (sampled {} rows)", rows.len()));
     let mut out = format!("-- table: {tname} ({total_rows} rows){sample}\nCREATE TABLE {tname} (\n");
@@ -469,7 +413,7 @@ pub fn render_describe_table_ddl_sketch(
     out
 }
 
-fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>], include_defaults: bool) -> Vec<(String, Option<String>)> {
+fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>]) -> Vec<(String, Option<String>)> {
     let pk_cols = primary_key_names(schema, format_ddl_ident);
     let composite_pk = pk_cols.len() > 1;
 
@@ -492,7 +436,7 @@ fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>], 
         if matches!(col.generation, ColumnGenerationPolicy::GeneratedAlwaysIdentity) {
             decl.push_str(" GENERATED ALWAYS AS IDENTITY");
         }
-        if include_defaults && col.generation == ColumnGenerationPolicy::DefaultExpr {
+        if col.generation == ColumnGenerationPolicy::DefaultExpr {
             if let Some(expr) = &col.default_expression {
                 decl.push_str(&format!(" DEFAULT ({expr})"));
             }
@@ -598,16 +542,16 @@ fn format_incoming_fk_ref(fk: &ForeignKeyEdge) -> String {
 pub const DESCRIBE_BODY_BYTES: usize = super::MAX_WIRE_PROBE_BYTES - 512;
 
 /// Recover the requested prefix whose DDL headers were actually present in a recorded batch.
-/// Only single-statement legacy batches can lack the omission notice for a partial prefix.
+/// A partial prefix must end with the exact omission notice.
 #[must_use]
-pub fn witnessed_describe_prefix(body: &str, targets: &[&TableSchema], bound_sql: &str, dialect: SqlDialectKind) -> usize {
+pub fn witnessed_describe_prefix(body: &str, targets: &[&TableSchema]) -> usize {
     if portia_core::sanitize_tool_response_text_for_wire(body).len() > DESCRIBE_BODY_BYTES { return 0; }
     let mut rest = body;
     for (index, schema) in targets.iter().enumerate() {
         let Some(after) = consume_describe_block(rest, schema) else { return 0; };
         let emitted = index + 1;
         if after.is_empty() {
-            return if emitted == targets.len() || crate::bound_sql::is_single_probe_statement(bound_sql, dialect) { emitted } else { 0 };
+            return if emitted == targets.len() { emitted } else { 0 };
         }
         let Some(next) = after.strip_prefix("\n\n") else { return 0; };
         let omitted = targets.len() - emitted;
@@ -635,14 +579,8 @@ fn consume_describe_block<'a>(body: &'a str, schema: &TableSchema) -> Option<&'a
         }
     }
     let rest = ddl.strip_prefix(&format!("CREATE TABLE {name} (\n"))?;
-    consume_describe_items(rest, schema, true).or_else(|| {
-        // Historical DDL lacks DEFAULT clauses even when today's catalog knows the expression.
-        consume_describe_items(rest, schema, false)
-    })
-}
-
-fn consume_describe_items<'a>(mut rest: &'a str, schema: &TableSchema, include_defaults: bool) -> Option<&'a str> {
-    let items = describe_items(schema, &[], include_defaults);
+    let mut rest = rest;
+    let items = describe_items(schema, &[]);
     if items.is_empty() { rest = rest.strip_prefix('\n')?; }
     for (index, (declaration, _)) in items.into_iter().enumerate() {
         rest = rest.strip_prefix(&declaration)?;
@@ -686,68 +624,6 @@ pub fn render_describe_tables_ddl_sketch(
         used -= portia_core::sanitize_tool_response_text_for_wire(&last).len() + usize::from(!blocks.is_empty()) * 2;
     }
     (blocks.join("\n\n"), blocks.len())
-}
-
-/// Reconstruct a fallback `TableSchema` from synthetic `DriverObservation::ok_probe` rows when
-/// no live backend rendered `probe_wire_sql`.
-#[must_use]
-pub(super) fn synthesize_fallback_probe_sql(
-    columns: &[String],
-    rows: &[Vec<serde_json::Value>],
-    constraints: Option<&super::envelope::ProbeTableConstraints>,
-) -> String {
-    if columns.len() == 1 && columns[0] == "table_name" {
-        if rows.is_empty() {
-            return "-- (0 tables)".to_string();
-        }
-        return rows
-            .iter()
-            .filter_map(|r| r.first()?.as_str())
-            .map(|name| format!("-- {}", catalog_table_ident(name)))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    let mut parsed_cols = Vec::with_capacity(rows.len());
-    for row in rows {
-        if row.len() >= 5 {
-            let cid = row[0].as_i64().unwrap_or(0);
-            let name = row[1].as_str().unwrap_or("col").to_string();
-            let col_type = CanonicalSqlType::from(row[2].as_str().unwrap_or("TEXT"));
-            let notnull = row[3].as_i64().unwrap_or(0) != 0;
-            let pk = row[4].as_i64().unwrap_or(0) != 0;
-            let has_default = row.get(5).and_then(|v| v.as_i64()).unwrap_or(0) != 0;
-            let mut col = ColumnSchema::with_cid(
-                cid,
-                name,
-                col_type,
-                ColumnConstraint::from_pk_and_notnull(pk, notnull),
-            );
-            if has_default {
-                col = col.with_generation(ColumnGenerationPolicy::DefaultExpr);
-            }
-            parsed_cols.push(col);
-        }
-    }
-    let table_name = constraints
-        .and_then(|c| {
-            c.foreign_keys
-                .first()
-                .map(|fk| fk.child_table.as_str())
-                .or_else(|| c.referenced_by.first().map(|fk| fk.parent_table.as_str()))
-        })
-        .unwrap_or("probed_table");
-    let mut sc = TableSchema::new(table_name, parsed_cols);
-    if let Some(c) = constraints {
-        sc = sc
-            .with_relation_kind(c.relation_kind)
-            .with_foreign_keys(c.foreign_keys.clone())
-            .with_referenced_by(c.referenced_by.clone())
-            .with_check_constraints(c.check_constraints.clone())
-            .with_unique_constraints(c.unique_constraints.clone())
-            .with_triggers(c.triggers.clone())
-            .with_view_definition(c.view_definition.clone());
-    }
-    render_describe_table_ddl_sketch(None, &sc)
 }
 
 /// Build sympathetic foreign-key constraint diagnostics from cached [`TableSchema`] edges when a

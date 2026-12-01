@@ -411,10 +411,15 @@ impl DriverObservation {
         columns: Vec<String>,
         rows: Vec<Vec<serde_json::Value>>,
         write_confirm: WriteConfirmState,
+        wire_sql: String,
     ) -> Self {
         let rows_affected = rows.len();
-        Self::base_ok(event_id, Mode::Probe, db_version, table_versions, write_confirm)
-            .with_columns_and_rows(columns, rows)
+        let mut observation = Self::base_ok(event_id, Mode::Probe, db_version, table_versions, write_confirm);
+        observation.probe_constraints = Some(Box::new(ProbeTableConstraints {
+            probe_wire_sql: Some(wire_sql.into_boxed_str()),
+            ..Default::default()
+        }));
+        observation.with_columns_and_rows(columns, rows)
             .with_rows_affected(rows_affected)
     }
 
@@ -665,20 +670,6 @@ impl DriverObservation {
             view_definition: schema.view_definition.clone(),
             probe_wire_sql: prev_wire,
         }));
-        self.checked()
-    }
-
-    #[must_use]
-    pub fn with_probe_wire_sql(mut self, sql: Option<String>) -> Self {
-        let boxed = sql.map(String::into_boxed_str);
-        if let Some(pc) = self.probe_constraints.as_mut() {
-            pc.probe_wire_sql = boxed;
-        } else if boxed.is_some() {
-            self.probe_constraints = Some(Box::new(ProbeTableConstraints {
-                probe_wire_sql: boxed,
-                ..ProbeTableConstraints::default()
-            }));
-        }
         self.checked()
     }
 

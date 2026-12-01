@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn one_row_wire_rejects_zero_visible_rows_and_an_invented_driver_total() {
-        let wire = "<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 rows)\n</tool_response><|im_end|>\n";
+        let wire = "<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n";
         let mut receipt = ToolOutcome {
             kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
             read_completeness: Some(ReadCompleteness::CompleteRows { count: NonZeroUsize::new(1).unwrap() }),

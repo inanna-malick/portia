@@ -123,7 +123,7 @@ impl<'a> SessionEpistemicLedger<'a> {
                             && !ddl_or_catalog.starts_with("-- view:")
                         {
                             synthesize_catalog = false;
-                            disclose_catalog_names(portia_sql::session::legacy_catalog_entries(&ddl_or_catalog, &schemas, db.dialect()), &mut ledger.disclosed_identifiers_lower);
+                            disclose_catalog_names(portia_sql::session::witnessed_catalog_entries(&ddl_or_catalog, &schemas), &mut ledger.disclosed_identifiers_lower);
                             continue;
                         }
                     }
@@ -325,7 +325,7 @@ impl<'a> SessionEpistemicLedger<'a> {
         match bind_sql_for_dialect(clean, db.dialect(), None) {
             Ok(BoundSqlStatement::Probe(NormalizedProbeCommand::ShowTables { like_pattern, limit, offset })) => {
                 if let Some(recorded) = recorded_body {
-                    if let Some(entries) = portia_sql::session::witnessed_catalog_page(recorded, schemas, like_pattern.as_deref(), limit, offset, db.dialect()) {
+                    if let Some(entries) = portia_sql::session::witnessed_catalog_page(recorded, schemas, like_pattern.as_deref(), limit, offset) {
                         disclose_catalog_names(entries, &mut self.disclosed_identifiers_lower);
                     }
                     return;
@@ -342,7 +342,7 @@ impl<'a> SessionEpistemicLedger<'a> {
                     if seen.insert(&schema.table_name) { targets.push(schema); }
                 }
                 let emitted = if let Some(recorded) = recorded_body {
-                    portia_sql::session::witnessed_describe_prefix(recorded, &targets, clean, db.dialect())
+                    portia_sql::session::witnessed_describe_prefix(recorded, &targets)
                 } else {
                     portia_sql::session::render_describe_tables_ddl_sketch(Some(db), &targets, portia_sql::session::DESCRIBE_BODY_BYTES).1
                 };

@@ -252,8 +252,8 @@ impl LiveSqlSessionDriver {
                     columns,
                     rows,
                     self.task.write_confirm,
+                    catalog_sql,
                 )
-                .with_probe_wire_sql(Some(catalog_sql))
             }
             Ok(Some(NormalizedProbeCommand::DescribeTables(tbls))) => {
                 let schemas = match self.inspect_schema_metadata() {
@@ -320,9 +320,9 @@ impl LiveSqlSessionDriver {
                         columns,
                         rows,
                         self.task.write_confirm,
+                        ddl_sql,
                     )
                     .with_probed_schema_metadata(schema)
-                    .with_probe_wire_sql(Some(ddl_sql))
                 } else {
                     let mut all_rows = Vec::new();
                     let mut merged = crate::schema::TableSchema::new(
@@ -360,9 +360,9 @@ impl LiveSqlSessionDriver {
                         cols,
                         all_rows,
                         self.task.write_confirm,
+                        ddl_sql,
                     )
                     .with_probed_schema_metadata(&merged)
-                    .with_probe_wire_sql(Some(ddl_sql))
                 }
             }
         };
