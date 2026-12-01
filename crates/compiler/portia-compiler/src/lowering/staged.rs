@@ -68,7 +68,7 @@ pub(crate) fn prebuild_bus_codebooks(
             | Organ::DeltaNetControl { .. }
             | Organ::DampHeadwind { .. }
             | Organ::PinIntent { .. }
-            | Organ::MarginAssist { .. }
+            | Organ::PhaseCarrier { .. } | Organ::MarginAssist { .. }
             | Organ::ReflexGateClamp { .. } => {}
         }
     }

@@ -154,6 +154,7 @@ impl TryFrom<RawDownstreamMlpTarget> for DownstreamMlpTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotFootprint {
     WidenedPair,
+    PhaseCarrier { probes: usize },
     InPlaceNative,
     RecurrentClipboard,
 }
@@ -173,6 +174,15 @@ pub enum Organ {
     PinIntent {
         #[serde(deserialize_with = "read_clipboard_declaration")]
         clipboard: crate::wire::PinIntentSpec,
+    },
+    /// Emit the declared homogeneous rail on every token in the mounted bank.
+    /// The installed slot belongs to the source checkpoint and keeps its published identity.
+    PhaseCarrier {
+        installed_slot: portia_arch::ir_id::ClipboardSlotId,
+        role: portia_arch::wire::deployment::recurrent::ShutterRole,
+        frame: portia_arch::wire::OmegaDarkFrame,
+        probe_count: usize,
+        amplitude: f32,
     },
     /// A 3–5 degree, one-token assist proportional to a calibrated native margin deficit.
     MarginAssist {
@@ -270,6 +280,7 @@ impl Organ {
             | Self::ResidualRotation { layer, .. }
             | Self::DampHeadwind { layer, .. } => *layer,
             Self::PinIntent { clipboard } => clipboard.layer,
+            Self::PhaseCarrier { .. } => LayerIndex::new(0),
             Self::SubmergedPointer { window, .. } => window.upstream_mlp(),
             Self::EpistemicStamp { bus, .. } | Self::EpistemicRead { bus, .. } => {
                 bus.host_mlp_layer()
@@ -281,7 +292,7 @@ impl Organ {
 
     pub(crate) fn upstream_of(&self) -> Option<LayerIndex> {
         match self {
-            Self::DampHeadwind{..} | Self::PinIntent{..} | Self::MarginAssist{..} | Self::ResidualRotation { .. } => None,
+            Self::DampHeadwind{..} | Self::PinIntent{..} | Self::PhaseCarrier { .. } | Self::MarginAssist{..} | Self::ResidualRotation { .. } => None,
             Self::SubmergedPointer { window, .. } => Some(window.target_gqa()),
             Self::EpistemicStamp {bus,..} | Self::EpistemicRead {bus,..} => Some(bus.window().target_gqa()),
             Self::DeltaNetControl {window,..} => Some(window.target_deltanet()),
@@ -293,6 +304,10 @@ impl Organ {
         let mut organ = self.clone();
         match &mut organ {
             Self::DampHeadwind{layer,..} | Self::MarginAssist{layer,..} | Self::ResidualRotation { layer, .. } => *layer = host,
+            Self::PhaseCarrier { .. } if host != LayerIndex::new(0) => {
+                return Err(V2CompilerError::WireIntegrity("a phase carrier is an L0 MLP producer".into()));
+            }
+            Self::PhaseCarrier { .. } => {}
             Self::PinIntent { clipboard } => {
                 if host != clipboard.layer {
                     return Err(V2CompilerError::WireIntegrity("PinIntent calibration names its physical DeltaNet host".into()));
@@ -318,16 +333,17 @@ impl Organ {
             | Self::EpistemicRead { angle, .. }
             | Self::DeltaNetControl { angle, .. }
             | Self::ReflexGateClamp { angle, .. } => Some(*angle),
-            Self::DampHeadwind { .. } | Self::PinIntent { .. } => None,
+            Self::DampHeadwind { .. } | Self::PinIntent { .. } | Self::PhaseCarrier { .. } => None,
         }
     }
 
-    /// Every `Organ` lowers to a 2-slot isometric `SO(d)` Stiefel pair (`required_slot_span == 2`).
+    /// Number of widened MLP channels required by this declaration.
     #[inline]
     #[must_use]
     pub const fn required_slot_span(&self) -> usize {
         match self.footprint() {
             SlotFootprint::WidenedPair => 2,
+            SlotFootprint::PhaseCarrier { probes } => probes.saturating_mul(2),
             SlotFootprint::InPlaceNative | SlotFootprint::RecurrentClipboard => 0,
         }
     }
@@ -336,6 +352,7 @@ impl Organ {
         match self {
             Self::DampHeadwind { .. } => SlotFootprint::InPlaceNative,
             Self::PinIntent { .. } => SlotFootprint::RecurrentClipboard,
+            Self::PhaseCarrier { probe_count, .. } => SlotFootprint::PhaseCarrier { probes: *probe_count },
             _ => SlotFootprint::WidenedPair,
         }
     }
