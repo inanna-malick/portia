@@ -237,6 +237,24 @@ pub struct PhysicalFitHistories {
     pub rows: BTreeMap<String,Vec<Option<usize>>>,
 }
 
+impl FitEvidence {
+    /// Seal source lineage, row roles, operand file and per-scope rails before making the SQL capture visible.
+    pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
+        use sha2::{Digest, Sha256};
+        if self.physical_histories.semantic_twins.is_empty() { return Ok(None); }
+        let mut hash=Sha256::new();
+        hash.update(b"portia-semantic-twin-source-v1");
+        serde_json::to_writer(&mut hash,&(&self.physical_histories,&self.stages,&self.receiver_rails,&self.operands))?;
+        Ok(Some(hash.finalize().iter().copied().map(f64::from).collect()))
+    }
+    pub fn verify_semantic_binding(&self, observed:Option<&[Vec<f64>]>) -> anyhow::Result<()> {
+        let binding=self.semantic_binding()?;
+        anyhow::ensure!(binding.as_ref().map(std::slice::from_ref)==observed,
+            "semantic twins, cursor roles, rail or source operand digest differ from the measured activation sidecar");
+        Ok(())
+    }
+}
+
 impl PhysicalFitHistories {
     /// Bind the complete observed row-to-tape assignment, including every
     /// per-lane projection, into the same immutable sidecar as the measured gates.
@@ -429,6 +447,7 @@ pub struct PreparedFit {
     pub(super) active_groups: Option<BTreeSet<usize>>,
     pub(super) receiver_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
     pub(super) operation_rows: BTreeMap<String, Vec<EvidenceRow>>,
+    pub(super) semantic_history_indices: BTreeMap<String, Vec<usize>>,
     pub native_groups:BTreeSet<usize>,
     pub(crate) partial:bool,
     pub circuit: crate::ir::Circuit,

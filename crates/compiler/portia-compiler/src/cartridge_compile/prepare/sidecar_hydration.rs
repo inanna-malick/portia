@@ -81,6 +81,7 @@ pub fn hydrate_and_verify_sql_sidecar(
         if let Some(pairs) = &spec.sibling_pairs {
             pairs.validate(spec, &spec.activations, &Default::default())?;
         }
+        spec.fit_evidence.verify_semantic_binding(None)?;
         canonicalize_capture_matrices_in_place(spec)?;
         return Ok(None);
     };
@@ -130,7 +131,7 @@ pub fn hydrate_and_verify_sql_sidecar(
         .or(spec.activations_safetensors_sha256.as_deref());
     let exp_logical = expected_binding.map(|b| b.logical_capture_sha256.as_str());
 
-    let (mut receipt, tensors) =
+    let (mut receipt, mut tensors) =
         match bind_and_verify_activation_sidecar(&sidecar_path, exp_raw, exp_logical) {
             Ok(pair) => pair,
             Err(e @ V2CompilerError::SidecarBindingMismatch { .. }) => {
@@ -146,6 +147,8 @@ pub fn hydrate_and_verify_sql_sidecar(
                 });
             }
         };
+    let semantic_source=tensors.remove("semantic_history_sha256");
+    spec.fit_evidence.verify_semantic_binding(semantic_source.as_deref())?;
     receipt.sidecar_rel_path = rel_or_abs.to_string_lossy().into_owned();
 
     let mut lanes: [LayerMap<Vec<Vec<f64>>>; 2] = Default::default();

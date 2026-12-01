@@ -206,6 +206,7 @@ impl Publication<'_> {
                     archive,
                     staged: &staged,
                     rows: &prepared.operation_rows[&op.key],
+                    history_indices: prepared.semantic_history_indices.get(&op.key).map(Vec::as_slice),
                 };
                 let (fit, guard) = source.verify(&a, &y, &twins, &readout.values)?;
                 let candidate = Array::read(self.coefficients.tensor(&stage.outputs["controls"])?)?;

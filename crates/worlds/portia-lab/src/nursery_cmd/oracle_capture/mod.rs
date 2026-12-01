@@ -419,6 +419,12 @@ fn finalize_oracle_capture_harvest(
     let scope = capture_scope(&harvester, setup, config, &assembled.obligations, &sibling_pairs, &support);
     let diagnostic = !scope.reasons.is_empty();
 
+    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &setup.plan, &sibling_pairs)?;
+    if let Some(path)=&config.receiver_rails {
+        procedural::rails::attach(path,&setup.checkpoint_dir,&setup.plan,&mut fit_evidence,output_path)?;
+    }
+    procedural::operands::bind(&setup.plan, &mut fit_evidence, &geom_matrices, output_path)?;
+    let semantic_digest = fit_evidence.semantic_binding()?.map(|sha|vec![sha]);
     let sidecar_path = checkpoints.pending_sidecar();
     let mut sidecar_tensors: BTreeMap<String, SidecarRows<'_>> = BTreeMap::from([
         (
@@ -455,6 +461,9 @@ fn finalize_oracle_capture_harvest(
             }
         }
     }
+    if let Some(binding)=&semantic_digest {
+        sidecar_tensors.insert("semantic_history_sha256".into(),SidecarRows::Geometry(binding));
+    }
     for (key, mat) in boundary_matrices.iter().chain(&geom_matrices) {
         sidecar_tensors.insert(key.clone(), SidecarRows::Geometry(mat.as_slice()));
     }
@@ -476,11 +485,6 @@ fn finalize_oracle_capture_harvest(
         logical_capture_sha256,
     })?;
     let tokenizer = setup.tokenizer.publish(output_path)?;
-    let mut fit_evidence=procedural::fit_evidence(units, &harvester.row_trajectory_ids, &assembled.obligations, &harvester.evidence, &plan, &sibling_pairs)?;
-    if let Some(path)=&config.receiver_rails {
-        procedural::rails::attach(path,&setup.checkpoint_dir,&plan,&mut fit_evidence,output_path)?;
-    }
-    procedural::operands::bind(&plan, &mut fit_evidence, &geom_matrices, output_path)?;
     if plan.lowered().bank_routing.is_some(){
         fit_evidence.installed_substrate_sha256=Some(portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?.sha256);
     }

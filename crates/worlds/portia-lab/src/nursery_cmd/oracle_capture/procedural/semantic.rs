@@ -240,7 +240,22 @@ pub(super) fn register(
         for pair in &verified.records {
             let rows = match duty {
                 SqlObligation::ForeignKeyRestrict => pair.restricted_mutation_rows(),
-                SqlObligation::ReadOnly => None,
+                SqlObligation::ReadOnly => match pair.session_access_rows() {
+                    Some(arm) => {
+                        if let Some(writable) = events.get(&arm.read_write) {
+                            let cleared = ordinal(
+                                writable,
+                                src.discharge,
+                                physical,
+                                Some(EvidenceRole::Positive),
+                            )?
+                            .is_some();
+                            ensure!(!cleared || arm.prior.is_read_only(), "writable control discharged without a verified prior read-only state");
+                        }
+                        Some((arm.parent_task_sha256, [arm.read_only, arm.read_write]))
+                    }
+                    None => None,
+                },
             };
             if let Some((id, [a, b])) = rows {
                 if let (Some(a), Some(b)) = (events.get(&a), events.get(&b)) {

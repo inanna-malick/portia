@@ -157,6 +157,7 @@ impl Source {
                 cfg.channel,
                 cfg.seed,
                 (cfg.blind_schema, cfg.shrink_failures, cfg.scale_band),
+                cfg.receiver_rails.as_ref().map(|path| hash_local_file_sha256(path).map(|hash|hash.0)).transpose()?,
             ))?,
             units,
         })

@@ -81,7 +81,8 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
     source_dir: &Path,
     plan_hash: &str,
     checkpoint_sha: &str,
-) -> Result<SidecarRowMatrices> {
+    capture: &SidecarRowMatrices,
+) -> Result<(SidecarRowMatrices, Vec<usize>)> {
     let [FitReceiver::Clipboard { leaf, slot }] = k.receivers.as_slice() else {
         anyhow::bail!("semantic history names a non-clipboard receiver")
     };
@@ -112,20 +113,31 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
         plan_hash,
         checkpoint_sha,
     )?;
-    let rail = evidence
-        .receiver_rails
-        .get(leaf)
-        .context("measured dark control requires its distributed physical frame")?;
-    ensure!(
-        crate::export_safetensors::receiver_rail_capture_layer(source_dir, rail)?
-            == clipboard.layer,
-        "semantic rail was measured at a different receiver"
-    );
-    rail.frame.validate(rail.frame.rail.len())?;
-    let frame = std::iter::once(&rail.frame.rail)
-        .chain(&rail.frame.wires)
-        .map(|row| row.iter().copied().map(f64::from).collect::<Vec<_>>())
-        .collect();
+    let mut matrices = SidecarRowMatrices::new();
+    let width = if let Some(rail) = evidence.receiver_rails.get(leaf) {
+        ensure!(
+            crate::export_safetensors::receiver_rail_capture_layer(source_dir, rail)?
+                == clipboard.layer,
+            "semantic rail was measured at a different receiver"
+        );
+        rail.frame.validate(rail.frame.rail.len())?;
+        let frame = std::iter::once(&rail.frame.rail)
+            .chain(&rail.frame.wires)
+            .map(|row| row.iter().copied().map(f64::from).collect::<Vec<_>>())
+            .collect();
+        matrices.insert(k.inputs["frame"].clone(), frame);
+        rail.frame.rail.len()
+    } else {
+        ensure!(
+            clipboard.layer.get() == 0 && clipboard.rail_init == RailInitPolicy::DirectNative,
+            "measured transported clipboard requires the installed rail frame"
+        );
+        capture
+            .get(&k.inputs["frame"])
+            .and_then(|rows| rows.first())
+            .map(Vec::len)
+            .context("direct native clipboard lacks a capture-bound frame")?
+    };
     let mut captures = BTreeMap::<usize, (&[f64], BTreeSet<PinCapturePort>)>::new();
     let mut residual = None;
     for (key, rows) in &staged.native {
@@ -176,6 +188,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
         "semantic stage row count changed"
     );
     let mut expected_ids = Vec::new();
+    let mut matched_histories = Vec::new();
     let mut x = Vec::new();
     let mut y = Vec::new();
     let mut seen = BTreeSet::new();
@@ -226,6 +239,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
                     matches.next().is_none() && seen.insert(n),
                     "ambiguous or reused semantic twin history"
                 );
+                matched_histories.push(n);
                 x.push(value.to_vec());
                 y.push(target(ports, slot_id, origin.role)?);
                 expected_ids.push(i64::try_from(i)?);
@@ -253,15 +267,10 @@ pub(in crate::cartridge_compile::gpu_fit) fn operands(
     let r = readout(
         residual.context("missing signed residual-after-attention measurement")?,
         &archive.histories,
-        rail.frame.rail.len(),
+        width,
     )?;
-    Ok([
-        ("activations", x),
-        ("targets", y),
-        ("readout", vec![r]),
-        ("frame", frame),
-    ]
-    .into_iter()
-    .map(|(port, v)| (k.inputs[port].clone(), v))
-    .collect())
+    for (port, rows) in [("activations", x), ("targets", y), ("readout", vec![r])] {
+        matrices.insert(k.inputs[port].clone(), rows);
+    }
+    Ok((matrices, matched_histories))
 }

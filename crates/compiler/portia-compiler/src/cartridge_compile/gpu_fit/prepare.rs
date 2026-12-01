@@ -180,6 +180,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         Some(&binding.raw_safetensors_sha256),
         Some(&binding.logical_capture_sha256),
     )?;
+    source.evidence.verify_semantic_binding(geometry.get("semantic_history_sha256").map(Vec::as_slice))?;
     let circuit = plan
         .circuit
         .as_ref()
@@ -217,6 +218,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     let mut verification_residuals = BTreeMap::<LayerIndex, Vec<Vec<f64>>>::new();
     let mut obligations = BTreeMap::new();
     let mut operation_rows=BTreeMap::new();
+    let mut semantic_history_indices=BTreeMap::new();
     let mut consumed = BTreeSet::new();
     let mut used_kernel = BTreeSet::new();
     let mut native_groups = BTreeSet::new();
@@ -277,8 +279,9 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         }
         if let Some(s) = stage {
             if source.evidence.physical_histories.semantic_twins.contains_key(&k.key) {
-                let matrices = super::operations::semantic::observed::operands(k,source.evidence,&allocation,&physical,
-                    &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256())?;
+                let (matrices, histories) = super::operations::semantic::observed::operands(k,source.evidence,&allocation,&physical,
+                    &stage_dir,&source_dir,&plan_sha256,topo.compatibility.checkpoint_config_sha256(),&geometry)?;
+                semantic_history_indices.insert(k.key.clone(),histories);
                 for (name,rows) in matrices { ensure!(supplemental.insert(name,rows).is_none(),"duplicate physical semantic operand"); }
             }
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
@@ -884,6 +887,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         active_groups: active_groups.cloned(),
         receiver_rails: source.evidence.receiver_rails.clone(),
         operation_rows,
+        semantic_history_indices,
         measured_kernels,
         native_groups,
         partial:active_groups.is_some(),
