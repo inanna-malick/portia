@@ -571,6 +571,11 @@ fn slice_section_paragraphs_rec(
 }
 
 impl MarkdownDoc {
+    /// The document language mounted on every live Inkling orient and plan span.
+    pub const GENERATION_LARK: &'static str = include_str!(
+        "../../../../../scripts/inkling_worker/markdown_doc.lark"
+    );
+
     /// Parse raw `<|content_thinking|>` Markdown into preamble paragraphs, nested `# / ## / ###`
     /// sections with normalized slugs, and optional trailing `Next: <opcode>` footer while
     /// preserving fenced code blocks and lossless untouched round-trip fidelity.

@@ -55,6 +55,71 @@ from worker_common.grammar import GrammarCache  # noqa: E402
 
 
 class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
+    def test_markdown_mask_in_scalar_and_batched_orient_and_plan(self) -> None:
+        from inkling_worker.batching.step_batcher.lookahead import MARKDOWN_DOC_LARK
+
+        _, _, engine = fresh_mini_engine()
+        encode = engine.plain_codec.encode_plain
+        for text in ["", "free prose", "# a\n## [key] section", "```rs\n# inside code\n```", "a\nNext: read"]:
+            matcher = engine.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
+            self.assertTrue(matcher.consume_tokens(encode(text)), text)
+            self.assertTrue(matcher.is_accepting(), text)
+        for text in ["## ", "####### bad", "```rs\nopen", "a\x00b"]:
+            matcher = engine.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
+            self.assertFalse(matcher.consume_tokens(encode(text)) and matcher.is_accepting(), text)
+
+        header = "\n\n## Read Plan\n"
+        branch = {"channel": "read", "payload_bank": "Base",
+                  "payload_grammar": {"LarkGrammar": 'start: "ok"'}, "max_payload_tokens": 4,
+                  "plan_gear_shift": {"plan_bank": "Base", "section_header_markdown": header,
+                                      "arm_visit41_deflator": False, "max_plan_tokens": 6}}
+        # The raw model scores are immaterial. Assert against the *masked* logits
+        # the worker hands to its sampler, then choose a legal requested token.
+        plan = "## B"
+        control = encode("\x00")[0]
+        for batched in [False, True]:
+            lane_text = {31: "# A", 47: "x", 61: "#"} if batched else {31: "# A"}
+            specs, samples = [], {}
+            for seed, orient in lane_text.items():
+                slot = f"md_{batched}_{seed}"
+                handle_inkling_worker_request(engine, {"op": "prefill", "bank": "Base", "kv_slot": slot,
+                    "token_batches": [[TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, TOK_END_MESSAGE]], "reset_kv": True})
+                specs.append({"kv_slot": slot, "max_orient_thinking_tokens": 1 if orient == "#" else 6, "branches": [branch],
+                              "open_thinking_envelope": True, "sampling": {"temperature": 0.0, "seed": seed}})
+                samples[seed] = []
+                for body in ([orient] if orient == "#" else [orient, plan]):
+                    for pos, token in enumerate(encode(body)):
+                        prefix = body[:pos]
+                        complete = not prefix.startswith("#") or bool(prefix.strip("# "))
+                        samples[seed].append((token, complete))
+                    if orient != "#":
+                        samples[seed].append((TOK_END_MESSAGE, True))
+
+            def choose(logits, *, generator, **kwargs):
+                queue = samples[generator.initial_seed()]
+                if not queue:  # payload's literal was fast-forwarded
+                    self.assertTrue(torch.isfinite(logits[TOK_END_MESSAGE]))
+                    return TOK_END_MESSAGE
+                token, end_allowed = queue.pop(0)
+                self.assertEqual(bool(torch.isfinite(logits[TOK_END_MESSAGE])), end_allowed)
+                self.assertFalse(torch.isfinite(logits[control]))
+                self.assertFalse(torch.isfinite(logits[EXO_CHANNEL_TOKEN_IDS["read"]]))
+                self.assertTrue(torch.isfinite(logits[token]))
+                return token
+
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=choose):
+                if batched:
+                    outputs = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": specs})["outputs"]
+                else:
+                    outputs = [handle_inkling_worker_request(engine, {"op": "generate_span", **specs[0]})]
+            self.assertTrue(all(not q for q in samples.values()))
+            for out, orient in zip(outputs, lane_text.values(), strict=True):
+                self.assertEqual(out["orient_thinking_md"], orient)
+                self.assertEqual(out.get("plan_section_md"), None if orient == "#" else header + plan)
+                self.assertEqual(out["raw_payload"], "ok")
+                self.assertEqual(out["thinking_truncated"], orient == "#")
+                verify_option_c_pen_schedule(out["spans"])
+
     def test_isa_sampler_single_sync_empty_guard_crop_tip_and_ff_endoftext_strip(self) -> None:
         self.assertEqual(len(EXO_CHANNEL_TOKEN_STRINGS), 13)
         self.assertEqual(set(EXO_13_CHANNELS), set(EXO_CHANNEL_TOKEN_IDS.keys()))
@@ -153,8 +218,9 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, 44, TOK_END_MESSAGE]
         long_lark = r'start: "{\"alpha\":\"abcdefghij\",\"beta\":\"klmnopqrst\"}"'
 
+        text_token, = engine.plain_codec.encode_plain("A")
         orig_end_row = model.lm_head.weight[TOK_END_MESSAGE].detach().clone()
-        orig_tok_row = model.lm_head.weight[65].detach().clone()
+        orig_tok_row = model.lm_head.weight[text_token].detach().clone()
         try:
             for force_think_trunc in (False, True):
                 for force_pay_trunc in (False, True):
@@ -176,10 +242,10 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                         with torch.no_grad():
                             if force_think_trunc:
                                 model.lm_head.weight[TOK_END_MESSAGE].fill_(-100.0)
-                                model.lm_head.weight[65].fill_(50.0)
+                                model.lm_head.weight[text_token].fill_(50.0)
                             else:
                                 model.lm_head.weight[TOK_END_MESSAGE].fill_(50.0)
-                                model.lm_head.weight[65].copy_(orig_tok_row)
+                                model.lm_head.weight[text_token].copy_(orig_tok_row)
 
                         out = handle_inkling_worker_request(
                             engine,
@@ -235,7 +301,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 call_idx += 1
                 # Calls 1..2: Beat-1 orient tokens != TOK_END_MESSAGE -> orient_truncated = True
                 if call_idx in (1, 2):
-                    return 65
+                    return text_token
                 # Call 3: Beat-3 plan token == TOK_END_MESSAGE -> saw_end_plan = True
                 if call_idx == 3:
                     return TOK_END_MESSAGE
@@ -243,7 +309,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
 
             with torch.no_grad():
                 model.lm_head.weight[TOK_END_MESSAGE].copy_(orig_end_row)
-                model.lm_head.weight[65].copy_(orig_tok_row)
+                model.lm_head.weight[text_token].copy_(orig_tok_row)
             with mock.patch.object(engine, "_sample_from_logits", side_effect=_scripted_sample):
                 out_a3 = handle_inkling_worker_request(
                     engine,
@@ -272,12 +338,12 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
             self.assertTrue(out_a3["thinking_truncated"])
             self.assertEqual(
                 [sp["token_ids"] for sp in out_a3["spans"] if sp["phase"] == "ThinkingBody"],
-                [[65, 65]],
+                [[text_token, text_token]],
             )
         finally:
             with torch.no_grad():
                 model.lm_head.weight[TOK_END_MESSAGE].copy_(orig_end_row)
-                model.lm_head.weight[65].copy_(orig_tok_row)
+                model.lm_head.weight[text_token].copy_(orig_tok_row)
 
     def test_root_cause_2_post_plan_opcode_resample_pivot_and_pre_plan_channel(self) -> None:
         """Root Cause 2: When Beat-2 tentatively picks `edit` (`plan_gear_shift != None`) and Beat-3

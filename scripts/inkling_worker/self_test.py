@@ -91,7 +91,9 @@ def build_miniature_inkling_components(
             if "static_weight" in name or name.endswith(".query"):
                 torch.nn.init.normal_(p, mean=0.0, std=0.03)
 
-    byte_alphabet = pre_tokenizers.ByteLevel.alphabet()
+    # The tokenizer exposes its alphabet in hash-set iteration order. The seeded
+    # miniature model needs reproducible byte-to-row identity across test processes.
+    byte_alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
     tok_dict = {ch: i for i, ch in enumerate(byte_alphabet)}
     natural_limit = 199_998 if vocab_full else 440
     for idx in range(len(byte_alphabet), natural_limit):
