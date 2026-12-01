@@ -294,7 +294,16 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             ],
             closings: ["Danke.", "Vielen Dank.", "Danke fürs Nachsehen."],
             equivalents: &[
-                &["wie viele Sekunden", "wie viele Sekunden insgesamt"],
+                &["je möglicher Tarifstufe", "für jede mögliche Tarifstufe"],
+                &[
+                    "ohne jemanden doppelt zu zählen",
+                    "ohne eine Person doppelt zu zählen",
+                ],
+                &[
+                    "wegen einer verpassten Abfahrt",
+                    "aufgrund einer verpassten Abfahrt",
+                ],
+                &["bitte nichts ändern", "bitte nichts verändern"],
                 &[
                     "die Migration ist fertig",
                     "die Migration ist abgeschlossen",
@@ -309,7 +318,7 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 &["zeig mir", "nenne mir"],
                 &["einschließlich", "inklusive"],
                 &["ausklammern", "ausschließen"],
-                &["im mittel", "im durchschnitt"],
+                &["im Mittel", "im Durchschnitt"],
                 &["erneut", "noch einmal"],
                 &["während der schicht", "im laufe der schicht"],
                 &["gesamten", "kompletten"],
@@ -329,6 +338,9 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
             closings: ["Merci.", "Merci beaucoup.", "Merci pour ton aide."],
             equivalents: &[
                 &["durée moyenne", "durée en moyenne"],
+                &["tu peux me donner", "tu pourrais me donner"],
+                &["une seule fois par trajet", "une fois seulement par trajet"],
+                &["je veux vérifier", "je souhaite vérifier"],
                 &["je voudrais savoir", "j’aimerais savoir"],
                 &["peux-tu", "pourrais-tu"],
                 &["vérifie", "vérifiez"],
@@ -562,6 +574,21 @@ mod tests {
             "Can you give me its effective date?",
             "Could you give me its effective date?",
             English
+        ));
+        assert!(same_commission(
+            "Wie viele Cent wären es je möglicher Tarifstufe?",
+            "Wie viele Cent wären es für jede mögliche Tarifstufe?",
+            German,
+        ));
+        assert!(!same_commission(
+            "Wie viele Sekunden dauerten die abgeschlossenen Jobs im Mittel?",
+            "Wie viele Sekunden insgesamt dauerten die abgeschlossenen Jobs?",
+            German,
+        ));
+        assert!(same_commission(
+            "Compte les rappels, une seule fois par trajet.",
+            "Compte les rappels, une fois seulement par trajet.",
+            French,
         ));
         for invalid in [
             "Keep only A if B was reported.",
