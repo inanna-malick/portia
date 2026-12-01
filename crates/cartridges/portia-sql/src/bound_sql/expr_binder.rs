@@ -12,7 +12,7 @@ pub(super) use super::scope_cols::{
     ast_object_name_leaf_ident, ensure_ident_not_unquoted_reserved,
     ensure_object_name_not_unquoted_reserved, find_table_schema, is_ignored_sqlite_system_table,
     is_reserved_unquoted_for_dialect, normalize_column_ident, normalize_schema_column_name,
-    resolve_column, schema_has_column_ident, BoundRelationCols, ColScopeCheck, ScopeEnv,
+    schema_has_column_ident, BoundRelationCols, ColScopeCheck, ScopeEnv,
 };
 use super::{QualifiedTableRef, SqlBindError};
 
@@ -52,10 +52,9 @@ impl SinglePassExprBinder<'_, '_, '_> {
                 let qualifier = prefix
                     .last()
                     .map(|id| TableName::from_ast_ident(id, dialect));
-                resolve_column(
+                self.binder.resolve_column(
                     qualifier.as_ref(),
                     column,
-                    dialect,
                     scope,
                     self.clause_label,
                 )
@@ -333,7 +332,7 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 if select_aliases.is_some_and(|al| al.contains(&norm)) {
                     return ControlFlow::Continue(());
                 }
-                match resolve_column(None, ident, dialect, scope, self.clause_label) {
+                match self.binder.resolve_column(None, ident, scope, self.clause_label) {
                     Ok(output) => self.acc.column_refs.extend(output.origins),
                     Err(err) => return ControlFlow::Break(err),
                 }
@@ -349,10 +348,9 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
                 if let Some(col_ident) = idents.last() {
                     let qual = (idents.len() >= 2)
                         .then(|| TableName::from_ast_ident(&idents[idents.len() - 2], dialect));
-                    match resolve_column(
+                    match self.binder.resolve_column(
                         qual.as_ref(),
                         col_ident,
-                        dialect,
                         scope,
                         self.clause_label,
                     ) {

@@ -33,6 +33,36 @@ fn sample_schemas() -> Vec<TableSchema> {
 }
 
 #[test]
+fn qualifier_diagnostic_uses_visible_aliases_and_only_disclosed_owners() {
+    let ddl = "CREATE TABLE orders(id INTEGER, qty INTEGER);                CREATE TABLE receipts(order_id INTEGER);                CREATE TABLE stock(qty INTEGER);                CREATE TABLE private_inventory(qty INTEGER);";
+    let mut driver = crate::session::LiveSqlSessionDriver::from_setup_sql(
+        ddl, portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    for sql in ["SHOW TABLES;", "DESCRIBE orders, receipts, stock;"] {
+        let reply = driver.execute_probe("probe".into(), sql);
+        assert!(reply.ok, "{reply:?}");
+    }
+    // The name of the catalog-only table is public; ownership of its qty column is not.
+    let rejected = driver.execute_read("join".into(),
+        "SELECT o.id FROM orders AS o JOIN receipts AS r ON typo.qty = r.order_id;");
+    let message = rejected.error.unwrap();
+    assert!(message.contains(r#"FROM/JOIN scope: "orders" AS "o", "receipts" AS "r""#), "{message}");
+    assert!(message.contains(r#"probed owners of "qty": "orders", "stock""#), "{message}");
+    assert!(message.contains("in JOIN ON"), "{message}");
+    assert!(!message.contains("private_inventory"), "{message}");
+
+    let pg = SqlDialectKind::Postgres;
+    let schemas = sample_schemas();
+    let sql = r#"SELECT o."QTY" FROM orders o"#;
+    let message = bind_sql_for_dialect(sql, pg, Some(&schemas)).unwrap_err().to_string();
+    assert!(message.contains(r#"probed owners of "QTY": (none)"#), "{message}");
+    let shadow = "SELECT id FROM orders k WHERE EXISTS (SELECT 1 FROM items k WHERE k.zzz = 1)";
+    let message = bind_sql_for_dialect(shadow, pg, Some(&schemas)).unwrap_err().to_string();
+    assert!(message.contains(r#"FROM/JOIN scope: "items" AS "k";"#), "{message}");
+    assert!(!message.contains(r#""orders" AS "k""#), "{message}");
+}
+
+#[test]
 fn binds_known_derived_names_and_enforces_alias_scope_and_arity() {
     let schemas = sample_schemas();
     for dialect in SqlDialectKind::ALL {

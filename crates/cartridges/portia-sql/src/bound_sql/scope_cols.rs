@@ -476,24 +476,53 @@ impl BoundRelationCols<'_> {
     }
 }
 
-pub(super) fn resolve_column(
-    qualifier: Option<&TableName>,
-    column: &Ident,
-    dialect: SqlDialectKind,
-    scope: &[ColumnFrame<'_>],
-    clause: &str,
-) -> Result<ColumnOutput, SqlBindError> {
-    for frame in scope {
-        if let Some((_, output)) =
-            frame.lookup(0..frame.relations.len(), qualifier, column, dialect, clause)?
-        {
-            return Ok(output);
+impl super::query_binder::QueryBinder<'_> {
+    pub(super) fn resolve_column(
+        &self,
+        qualifier: Option<&TableName>,
+        column: &Ident,
+        scope: &[ColumnFrame<'_>],
+        clause: &str,
+    ) -> Result<ColumnOutput, SqlBindError> {
+        let failure = |reason: String| {
+            // An inner correlation name shadows the same name in every outer frame.
+            let mut visible = BTreeSet::new();
+            let mut relations = Vec::new();
+            for (alias, relation) in scope.iter().flat_map(|frame| &frame.relations) {
+                if alias.as_str().is_empty() || !visible.insert(alias) {
+                    continue;
+                }
+                let name = self.dialect.quote_ident(alias.as_str());
+                relations.push(match relation.physical_schema() {
+                    Some(schema) if TableName::for_dialect(&schema.table_name, self.dialect) != *alias => {
+                        format!("{} AS {name}", self.dialect.quote_ident(&schema.table_name))
+                    }
+                    _ => name,
+                });
+            }
+            // The session supplies only its disclosed schemas, including probed tables
+            // outside this SELECT. A physical owner does not make its qualifier legal.
+            let owners = self.schemas.unwrap_or_default().iter()
+                .filter(|schema| schema_has_column_ident(schema, column, self.dialect))
+                .map(|schema| self.dialect.quote_ident(&schema.table_name))
+                .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+            let list = |names: &[String]| if names.is_empty() { "(none)".into() } else { names.join(", ") };
+            SqlBindError::Schema(format!(
+                "FROM/JOIN scope: {}; probed owners of {}: {}. {reason}",
+                list(&relations), self.dialect.quote_ident(&column.value), list(&owners),
+            ))
+        };
+        for frame in scope {
+            match frame.lookup(0..frame.relations.len(), qualifier, column, self.dialect, clause) {
+                Ok(Some((_, output))) => return Ok(output),
+                Ok(None) => {}
+                Err(SqlBindError::Schema(reason)) => return Err(failure(reason)),
+                Err(other) => return Err(other),
+            }
         }
+        Err(failure(match qualifier {
+            Some(qual) => format!("Unknown table or alias qualifier `{qual}` for column `{column}` in {clause}"),
+            None => format!("Unknown column `{column}` in {clause} clause"),
+        }))
     }
-    Err(SqlBindError::Schema(match qualifier {
-        Some(qual) => {
-            format!("Unknown table or alias qualifier `{qual}` for column `{column}` in {clause}")
-        }
-        None => format!("Unknown column `{column}` in {clause} clause"),
-    }))
 }
