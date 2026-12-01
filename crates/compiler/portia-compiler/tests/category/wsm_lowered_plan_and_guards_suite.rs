@@ -7,14 +7,14 @@
 //!   against an independent reference guard model).
 //! - `RmsNormWeightConvention::{DirectWeight, OnePlusOffset}` readout/QK geometry hydration
 //!   (`extract_from_checkpoint`, JSON `"rmsnorm_convention"`, `.safetensors` `geometry.*` sidecar,
-//!   and end-to-end `compile_cartridge`).
+//!   and in-memory native leaf realization).
 //! - `R2-23` single-FD cryptographic sidecar binding (`bind_and_verify_activation_sidecar`,
 //!   `-0.0 -> +0.0` logical SHA canonicalization, `"activations_safetensors_sha256"`, tampered
 //!   `.safetensors` byte-flip -> `SidecarBindingMismatch`, and mixed inline+sidecar JSON rejection).
 
 use half::bf16;
 use portia_compiler::cartridge_compile::{
-    compile_cartridge, BackgroundActivationsSpec, CaptureStatus, CompileCartridgeInputSpec,
+    realize_native_leaves, BackgroundActivationsSpec, CaptureStatus, CompileCartridgeInputSpec,
     CompileSessionMutability, CompilerWeightGeometrySpec, MountTarget, PipeSlotObligationSpec,
     QkLayerVectorsSpec, SlotRange, TargetReadoutPolicy, TokenReadoutContrastSpec,
 };
@@ -335,6 +335,7 @@ fn sidecar_fixture(norm_weight: Vec<f64>, ln_gamma: Vec<f64>) -> CompileCartridg
     CompileCartridgeInputSpec {
         status: CaptureStatus::Activations,
         fit_evidence: Default::default(),
+        slot_obligations: Vec::new(),
         capture_scope: None,
         placement_measurements: None,
         sibling_pairs: None,
@@ -968,7 +969,7 @@ fn direct_weight_vs_one_plus_offset_geometry_hydration_and_checkpoint_extraction
     assert!((v_q35[0] - exp_q35_0).abs() < 1e-3, "OnePlusOffset v_q35[0]={}", v_q35[0]);
     assert!((v_q35[1] - exp_q35_1).abs() < 1e-3, "OnePlusOffset v_q35[1]={}", v_q35[1]);
 
-    // Verify JSON `"rmsnorm_convention": "direct_weight"` + `.safetensors` sidecar end-to-end compile_cartridge:
+    // Verify JSON `"rmsnorm_convention": "direct_weight"` + `.safetensors` sidecar through native realization:
     let d_full = 32usize;
     let mut full_norm = vec![1.0; d_full];
     full_norm[4] = 2.0;
@@ -986,15 +987,18 @@ fn direct_weight_vs_one_plus_offset_geometry_hydration_and_checkpoint_extraction
         spec_json["compiler_weight_geometry"]["qk_layer_vectors"]["18"]["rmsnorm_convention"] =
             serde_json::Value::String(conv_str.to_string());
         let in_path = sub.join("input.json");
-        let out_path = sub.join("manifest.json");
+
         std::fs::write(&in_path, serde_json::to_string(&spec_json).unwrap()).unwrap();
-        let (manifest, _) = compile_cartridge(
-            &in_path,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-            &out_path,
-        )
-        .unwrap_or_else(|e| panic!("compile_cartridge({conv_str}) failed: {e:#}"));
+        let (manifest, _) = CompileCartridgeInputSpec::read(&in_path)
+            .and_then(|capture| {
+                realize_native_leaves(
+                    capture,
+                    &in_path,
+                    CompileSessionMutability::ReadWrite,
+                    TargetReadoutPolicy::ProductionCheckpointOnly,
+                )
+            })
+            .unwrap_or_else(|e| panic!("native {conv_str} realization failed: {e:#}"));
         manifest
     };
 
@@ -1113,27 +1117,33 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
     let sc_file = tamper_dir.join("sidecar.safetensors");
     let (spec_json, _orig_sha) = export_spec_to_pure_sidecar(base_spec.clone(), &sc_file);
     let in_json = tamper_dir.join("input.json");
-    let out_json = tamper_dir.join("out.json");
+
     std::fs::write(&in_json, serde_json::to_string(&spec_json).unwrap()).unwrap();
 
     // Intact sidecar compiles cleanly:
-    compile_cartridge(
-        &in_json,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &out_json,
-    )
-    .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
+    CompileCartridgeInputSpec::read(&in_json)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_json,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect("intact sidecar with matching activations_safetensors_sha256 must compile");
 
-    // Flip 1 mantissa byte in sidecar.safetensors -> compile_cartridge must reject with SidecarBindingMismatch!
+    // Flip 1 mantissa byte in sidecar.safetensors -> native realization must reject with SidecarBindingMismatch!
     flip_st_byte(&sc_file);
-    let tamper_err = compile_cartridge(
-        &in_json,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &out_json,
-    )
-    .expect_err("tampered sidecar must fail compile_cartridge");
+    let tamper_err = CompileCartridgeInputSpec::read(&in_json)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_json,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect_err("tampered sidecar must fail native realization");
     let matched_sidecar_err = tamper_err.chain().any(|c| {
         matches!(
             c.downcast_ref::<V2CompilerError>(),
@@ -1171,16 +1181,19 @@ fn r2_23_sidecar_binding_verifies_neg_zero_sha_tamper_byte_flip_and_rejects_mixe
         ("inline_geometry_2d", mixed_geom),
     ] {
         let bad_in = mixed_dir.join(format!("{label}.json"));
-        let bad_out = mixed_dir.join(format!("{label}_out.json"));
+
         std::fs::write(&bad_in, serde_json::to_string(&bad_json).unwrap()).unwrap();
         assert!(
-            compile_cartridge(
-                &bad_in,
-                CompileSessionMutability::ReadWrite,
-                TargetReadoutPolicy::ProductionCheckpointOnly,
-                &bad_out,
-            )
-            .is_err(),
+            CompileCartridgeInputSpec::read(&bad_in)
+                .and_then(|capture| {
+                    realize_native_leaves(
+                        capture,
+                        &bad_in,
+                        CompileSessionMutability::ReadWrite,
+                        TargetReadoutPolicy::ProductionCheckpointOnly,
+                    )
+                })
+                .is_err(),
             "mixed {label} + activations_safetensors JSON must fail closed"
         );
     }

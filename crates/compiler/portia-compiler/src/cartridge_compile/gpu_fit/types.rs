@@ -167,10 +167,31 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+/// Catalog-witnessed matching identifier and same-declaration controls. Indices
+/// refer to complete token histories, never to synthetic hidden-state rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelationalCursors {
+    pub table: String,
+    pub column: String,
+    pub key: usize,
+    pub query: usize,
+    pub decoys: Vec<usize>,
+    pub key_off: usize,
+    pub query_off: usize,
+    pub background: usize,
+}
+
 /// Token/bank prefixes at observed receiver cursors, interned across leaves and counterfactual arms.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalFitHistories {
+    /// Complete physical prefixes for registered semantic duties, before the
+    /// allocator chooses the layers at which to measure their actual rows.
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub native_cursors: BTreeMap<String, Vec<usize>>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
+    pub relational: BTreeMap<String, Vec<RelationalCursors>>,
     /// Explicit native port or source-key cursor histories, indexed by physical stage and receiver operand ordinal.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
     pub receiver_rows: BTreeMap<usize,BTreeMap<usize,Vec<usize>>>,
@@ -189,7 +210,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() }
+    pub fn is_empty(&self) -> bool { self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();
@@ -211,9 +232,38 @@ pub struct FitSiblingPair {
     /// Both normalized gate matrices have one row for this comparison at this index.
     pub gate_row: usize,
 }
+/// Original measurements and installed W0, authenticated independently from a later overlay capture.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFitSource {
+    pub capture: TensorFile,
+    pub checkpoint: PathBuf,
+    pub source_substrate_sha256: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub numerical:Option<NativeNumericalFiles>,
+    /// Independent static placement confirmation when the source has fitted placement.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub placement_evidence: Option<TensorFile>,
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeNumericalFiles {pub request:TensorFile,pub response:TensorFile}
+
+/// Stock preview of one registered phase's token-zero emitter, relative to the capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseCarrierMeasurement {
+    pub preview_checkpoint: PathBuf,
+    pub rail: portia_arch::wire::RailConsumerWitness,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_carriers: BTreeMap<String, PhaseCarrierMeasurement>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_source:Option<NativeFitSource>,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_rails: BTreeMap<String, portia_arch::wire::RailConsumerWitness>,
@@ -292,6 +342,8 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(super) native_source:Option<NativeFitSource>,
+    pub(super) native_origin:Option<Box<crate::wire::fitting::NativeOrigin>>,
     pub request: FitRequest,
     pub required_packs: BTreeSet<String>,
     pub packs: BTreeMap<String, WorldFolds>,

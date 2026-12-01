@@ -1,9 +1,11 @@
 use super::spawn_test_stdio_worker_for_turns;
-use crate::compile::{MountTarget, PipeSlotObligationSpec, SlotRange};
 use crate::*;
+use portia_compiler::cartridge_compile::{
+    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, MountTarget,
+    PipeSlotObligationSpec, SlotRange, TargetReadoutPolicy,
+};
 use portia_compiler::wire::canonical_mode_readout_vector;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy};
-use portia_sql::SessionMutability;
 
 #[test]
 fn error_ordering_preserves_committed_write_on_prefill_failure_and_halts_ask_before_write() {
@@ -124,7 +126,7 @@ for line in sys.stdin:
     assert_eq!(receipt.writes_attempted, 1);
     assert_eq!(receipt.writes_committed, 1);
 
-    // 3. `compile_cartridge_for_target` with `--read-only` must reject an explicit `ModePayload:Write` obligation:
+    // 3. read-only native realization must reject an explicit `ModePayload:Write` obligation:
     let bad_input = serde_json::json!({
         "activations": {
             "22": [
@@ -152,20 +154,22 @@ for line in sys.stdin:
         ]
     });
     let tmp_in = tempfile::NamedTempFile::new().unwrap();
-    let tmp_out = tempfile::NamedTempFile::new().unwrap();
+
     std::fs::write(
         tmp_in.path(),
         serde_json::to_string_pretty(&bad_input).unwrap(),
     )
     .unwrap();
-    let compile_err = compile_cartridge_for_target(
-        tmp_in.path(),
-        None,
-        SessionMutability::ReadOnly,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        tmp_out.path(),
-    )
-    .unwrap_err();
+    let compile_err = CompileCartridgeInputSpec::read(tmp_in.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                tmp_in.path(),
+                CompileSessionMutability::ReadOnly,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .unwrap_err();
     assert!(compile_err
         .to_string()
         .contains("no active obligations remain after active_modes="));
@@ -228,8 +232,7 @@ for line in sys.stdin:
 
     let in_a = tempfile::NamedTempFile::new().unwrap();
     let in_b = tempfile::NamedTempFile::new().unwrap();
-    let out_a = tempfile::NamedTempFile::new().unwrap();
-    let out_b = tempfile::NamedTempFile::new().unwrap();
+
     std::fs::write(
         in_a.path(),
         serde_json::to_string_pretty(&make_partition_spec(vec![0, 1], vec![2, 3])).unwrap(),
@@ -241,22 +244,26 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let (cart_a, prov_a) = compile_cartridge_for_target(
-        in_a.path(),
-        None,
-        SessionMutability::ReadOnly,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        out_a.path(),
-    )
-    .unwrap();
-    let (cart_b, prov_b) = compile_cartridge_for_target(
-        in_b.path(),
-        None,
-        SessionMutability::ReadOnly,
-        TargetReadoutPolicy::AllowSyntheticFixtures,
-        out_b.path(),
-    )
-    .unwrap();
+    let (cart_a, prov_a) = CompileCartridgeInputSpec::read(in_a.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                in_a.path(),
+                CompileSessionMutability::ReadOnly,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .unwrap();
+    let (cart_b, prov_b) = CompileCartridgeInputSpec::read(in_b.path())
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                in_b.path(),
+                CompileSessionMutability::ReadOnly,
+                TargetReadoutPolicy::AllowSyntheticFixtures,
+            )
+        })
+        .unwrap();
     assert!(prov_a.bisim.bisimulation_holds());
     assert!(prov_b.bisim.bisimulation_holds());
 

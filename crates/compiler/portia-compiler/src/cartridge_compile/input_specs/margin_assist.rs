@@ -182,7 +182,8 @@ pub(crate) fn expand(
 mod tests {
     use super::*;
     use crate::cartridge_compile::{
-        compile_cartridge, CompileSessionMutability, TargetReadoutPolicy,
+        realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability,
+        TargetReadoutPolicy,
     };
     use portia_core::{RecurrentLoopTopology, VisitStepIndex};
     use serde_json::json;
@@ -191,7 +192,6 @@ mod tests {
     fn profiled_file_compiler_requires_physical_envelopes_and_writes_selected_steps() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("capture.json");
-        let dest = dir.path().join("manifest.json");
         let t = RecurrentLoopTopology::feed_forward(4);
         let plan = MarginAssistPlan {
             band: crate::ir::StageBand::new(t, VisitStepIndex::new(0), VisitStepIndex::new(3))
@@ -283,13 +283,16 @@ mod tests {
         doc["obligations"][0]["organ"]["profile"]["physical"]["2"]["upstream_executable_sha256"] =
             json!(signed);
         std::fs::write(&src, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let (manifest, _) = compile_cartridge(
-            &src,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-            &dest,
-        )
-        .unwrap();
+        let (manifest, _) = CompileCartridgeInputSpec::read(&src)
+            .and_then(|capture| {
+                realize_native_leaves(
+                    capture,
+                    &src,
+                    CompileSessionMutability::ReadWrite,
+                    TargetReadoutPolicy::ProductionCheckpointOnly,
+                )
+            })
+            .unwrap();
         let executable_sha256 = manifest.physical_executable_sha256().unwrap();
         let verified = manifest.bisimulation_receipt.as_ref().unwrap();
         assert_eq!(verified.margin_assists.len(), 2);
@@ -307,7 +310,7 @@ mod tests {
         assert_eq!(selected, [1, 2]);
         assert_eq!(receipt.total_score, 7.);
         let published: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&dest).unwrap()).unwrap();
+            serde_json::from_str(&manifest.to_json_compact().unwrap()).unwrap();
         assert_eq!(
             published["placement_profile"],
             serde_json::to_value(&receipt).unwrap()
@@ -316,16 +319,18 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("2");
-        let bad = dir.path().join("missing.json");
+
         std::fs::write(&src, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let err = compile_cartridge(
-            &src,
-            CompileSessionMutability::ReadWrite,
-            TargetReadoutPolicy::ProductionCheckpointOnly,
-            &bad,
-        )
-        .unwrap_err();
+        let err = CompileCartridgeInputSpec::read(&src)
+            .and_then(|capture| {
+                realize_native_leaves(
+                    capture,
+                    &src,
+                    CompileSessionMutability::ReadWrite,
+                    TargetReadoutPolicy::ProductionCheckpointOnly,
+                )
+            })
+            .unwrap_err();
         assert!(format!("{err:#}").contains("capture at 2"));
-        assert!(!bad.exists());
     }
 }

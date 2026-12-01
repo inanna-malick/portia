@@ -11,8 +11,7 @@ import torch
 from safetensors.torch import save
 
 from portia_schemas._json import Field, parse_json
-from worker_common.banks import canonical_manifest_bank, resolve_fallback_bank_key
-from worker_common.checkpoint.verified_banks import VerifiedBankRelease
+from worker_common.banks import canonical_manifest_bank, resolve_declared_bank, resolve_fallback_bank_key
 from worker_common.checkpoint.cli_binary import resolve_portia_cli_binary
 
 from ..wire import identifier, members, sha256
@@ -113,9 +112,8 @@ def _projected_resolver(manifest, plan):
         raise ValueError("stage rows and declared bank routing partition disagree")
     # The Rust planner authorizes a subset of the final groups for each intervention.
     # A bank whose groups are all absent in this arm physically resolves to stock.
-    active = frozenset(available)
-    projection = VerifiedBankRelease(manifest or {}, active, passthrough | (steered - active), "")
-    return lambda requested: resolve_fallback_bank_key(requested, available, projection)
+    projected_passthrough = passthrough | (steered - available)
+    return lambda requested: resolve_declared_bank(requested, available, steered, projected_passthrough)
 
 
 def _fingerprint(checkpoint, manifest, native_path):

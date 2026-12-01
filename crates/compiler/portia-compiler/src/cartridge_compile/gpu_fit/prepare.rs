@@ -223,6 +223,16 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
     }
 
     let packs = source.evidence.packed()?;
+    let archive_scope = source.evidence.stage_replay.as_ref().and_then(|archive| archive.retained_groups.as_ref());
+    let unavailable = if let Some(retained) = archive_scope {
+        ensure!(mode == CompilationMode::WindTunnelRapid, "a sparse Rapid stage archive cannot seal a release");
+        ensure!(!source.evidence.physical_histories.is_empty(), "sparse staged capture lacks the original physical registration");
+        let unavailable = source.evidence.uninhabited_groups(program, &physical, &allocation, mode)?;
+        let admitted: BTreeSet<_> = (0..allocation.coalesced_groups.len()).filter(|id| !unavailable.contains_key(id)).collect();
+        ensure!(&admitted == retained, "archived Rapid receiver subset differs from the physically inhabited allocation");
+        ensure!(active_groups.is_none_or(|active| active.is_subset(retained)), "partial stage selected an unavailable physical receiver");
+        unavailable
+    } else {BTreeMap::new()};
     let mut receivers = BTreeMap::new();
     let measured_kernels = program
         .kernels
@@ -243,7 +253,9 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                 _ => k.receivers.iter().all(owns),
             }
         });
-        let (outcome, stage) = if active {
+        let available = archive_scope.is_none_or(|retained| k.receivers.iter().all(|r| allocation.allocated_wires.iter().any(|w|
+            (w.label == r.leaf() || w.wire.leaf_name.as_deref() == Some(r.leaf())) && retained.contains(&w.coalesce_group_id))));
+        let (outcome, stage) = if active && available {
             super::operations::stage(k, &allocation, source.evidence, mode)?
         } else {
             (FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable},None)
@@ -287,17 +299,19 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let native_key = native_leaves.get(&wire.label).or_else(|| native_leaves.get(&short_key));
         let by_native = native_key.is_some();
         if let Some(declared) = native_key { native_seen.insert(declared.clone()); }
-        if active_groups.is_some_and(|active|!active.contains(&wire.coalesce_group_id)) {
+        let physically_missing = unavailable.get(&wire.coalesce_group_id).copied();
+        if physically_missing.is_some() || active_groups.is_some_and(|active|!active.contains(&wire.coalesce_group_id)) {
             consumed.insert(key.clone());
-            outcomes.insert(key.clone(),FitDisposition::Omitted{reason:FitOmission::UpstreamUnavailable});
+            outcomes.insert(key.clone(),FitDisposition::Omitted{reason:physically_missing.unwrap_or(FitOmission::UpstreamUnavailable)});
             if let Some(kernel)=program.kernels.iter().find(|k|k.key==key) {used_kernel.insert(&kernel.key);}
             continue;
         }
         if let Some(result) = super::operations::semantic::clipboard_outcome(
-            wire, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
+            wire, &key, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
         )? {
-            super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
-            if !matches!(result, FitDisposition::Fitted { .. }) {
+            if matches!(result, FitDisposition::Fitted { .. }) {
+                super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
+            } else {
                 for k in &measured_kernels {
                     if k.receivers.iter().any(|r| matches!(r,FitReceiver::Clipboard {leaf,..} if leaf==&key)) {
                         stages.retain(|s| s.key!=k.key);
@@ -422,7 +436,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
         if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
-                source.scoped_gates.matches(&evidence_key, wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
+                source.scoped_gates.matches(evidence_key.as_str(), wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }
@@ -448,7 +462,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
-            let physical_sibling = scoped && source.scoped_gates.observed_sibling(&key, r)?;
+            let physical_sibling = scoped && source.scoped_gates.observed_sibling(evidence_key, r)?;
             ensure!(!physical_sibling || registered.is_some(), "{key}: missing replay classification for a measured sibling");
             if registered == Some(None) {
                 ensure!(mode == CompilationMode::WindTunnelRapid,
@@ -727,6 +741,16 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         ensure!(mode == CompilationMode::WindTunnelRapid || matches!(disposition, FitDisposition::Fitted { .. }),
             "required release stage {duty:?} was never fitted");
     }
+    if let (Some(retained), None) = (archive_scope, active_groups) {
+        let mut fitted = BTreeSet::new();
+        for wire in &allocation.allocated_wires {
+            let local_name = wire.wire.leaf_name.as_deref().unwrap_or(&wire.label);
+            if matches!(outcomes.get(&wire.label).or_else(||outcomes.get(local_name)),Some(FitDisposition::Fitted{..})) {
+                fitted.insert(wire.coalesce_group_id);
+            }
+        }
+        ensure!(&fitted == retained, "realized Rapid groups differ from the verified physical stage selection");
+    }
     ensure!(&native_seen==native_leaves,"native declaration is absent from the physical circuit");
     ensure!(!stages.is_empty() || !native_groups.is_empty(), "no inhabited numerical or native stages");
     let represented:BTreeSet<_>=outcomes.values().filter_map(|o|if let FitDisposition::Fitted{worlds}=o{Some(worlds)}else{None})
@@ -786,7 +810,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         stages,
     };
     operation_rows.extend(measured_kernels.iter().filter_map(|op| source.evidence.stages.get(&op.key).map(|rows|(op.key.clone(),rows.clone()))));
+    ensure!(source.evidence.native_source.is_none() || (plan.bank_routing.is_some() && source.evidence.installed_substrate_sha256.is_some() && source.evidence.recurrent_shutter_request.is_some()),
+        "native source requires a new independently captured routed overlay with a registered shutter replay");
     Ok(PreparedFit {
+        native_source:source.evidence.native_source.clone(),native_origin:None,
         request,
         required_packs: program.required_packs.clone(),
         packs,

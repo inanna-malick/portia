@@ -94,6 +94,62 @@ struct Captured {
 }
 
 impl Run<'_> {
+    fn invoke(
+        &self,
+        request: &mut StageForwardRequest<'_>,
+        directory: &Path,
+        completed: &[FittedGroup],
+    ) -> Result<(StageForwardResponse, String)> {
+        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(
+            self.input, &request.histories,
+        )?;
+        let _native_tmp;
+        if let Some(projected) = request.manifest.filter(|m| !m.pin_intents.is_empty()) {
+            _native_tmp = tempfile::tempdir_in(directory)?;
+            let sources = completed.iter().map(|(p, c)| (p, c)).collect::<Vec<_>>();
+            let path = portia_compiler::cartridge_compile::gpu_fit::materialize_pin_precursor(
+                projected,
+                &sources,
+                self.installed,
+                _native_tmp.path(),
+            )?;
+            let identity = portia_compiler::wire::deployment::InstalledSubstrate::read(&path)?;
+            request.installed_native_checkpoint = Some(InstalledNativeStage {
+                path,
+                installed_substrate_sha256: identity.sha256,
+                executable_sha256: projected.physical_executable_sha256()?,
+            });
+        }
+        let req = directory.join("request.json");
+        let rsp = directory.join("response.json");
+        write_json(&req, request)?;
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&req)?));
+        let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
+        let mut cmd = Command::new(python);
+        let mut paths = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts")];
+        if let Some(p) = std::env::var_os("PYTHONPATH") {
+            paths.extend(std::env::split_paths(&p));
+        }
+        cmd.env("PYTHONPATH", std::env::join_paths(paths)?)
+            .env("PORTIA_CLI_BIN", std::env::current_exe()?)
+            .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
+            .arg(&req)
+            .arg("--response")
+            .arg(&rsp)
+            .arg("--checkpoint")
+            .arg(self.installed);
+        if let Some(device) = self.args.fit_device {
+            cmd.arg("--device").arg(device.worker_name());
+        }
+        ensure!(
+            cmd.status()?.success(),
+            "physical stage forward failed for {}",
+            req.display()
+        );
+        let response: StageForwardResponse = serde_json::from_slice(&std::fs::read(rsp)?)?;
+        Ok((response, digest))
+    }
+
     fn forward(
         &self,
         stage: &CaptureStageSpec,
@@ -123,53 +179,7 @@ impl Run<'_> {
             &self.layout.evidence,
             self.layout.bank_routing.as_ref(),
         )?;
-        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(
-            self.input, &request.histories,
-        )?;
-        let _native_tmp;
-        if let Some(projected) = manifest.filter(|m| !m.pin_intents.is_empty()) {
-            _native_tmp = tempfile::tempdir_in(&directory)?;
-            let sources = completed.iter().map(|(p, c)| (p, c)).collect::<Vec<_>>();
-            let path = portia_compiler::cartridge_compile::gpu_fit::materialize_pin_precursor(
-                projected,
-                &sources,
-                self.installed,
-                _native_tmp.path(),
-            )?;
-            let identity = portia_compiler::wire::deployment::InstalledSubstrate::read(&path)?;
-            request.installed_native_checkpoint = Some(InstalledNativeStage {
-                path,
-                installed_substrate_sha256: identity.sha256,
-                executable_sha256: projected.physical_executable_sha256()?,
-            });
-        }
-        let req = directory.join("request.json");
-        let rsp = directory.join("response.json");
-        write_json(&req, &request)?;
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(&req)?));
-        let python = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-        let mut cmd = Command::new(python);
-        let mut paths = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts")];
-        if let Some(p) = std::env::var_os("PYTHONPATH") {
-            paths.extend(std::env::split_paths(&p));
-        }
-        cmd.env("PYTHONPATH", std::env::join_paths(paths)?)
-            .env("PORTIA_CLI_BIN", std::env::current_exe()?)
-            .args(["-m", "mech_interp.circuit_gpu_fitter", "--stage-forward"])
-            .arg(&req)
-            .arg("--response")
-            .arg(&rsp)
-            .arg("--checkpoint")
-            .arg(self.installed);
-        if let Some(device) = self.args.fit_device {
-            cmd.arg("--device").arg(device.worker_name());
-        }
-        ensure!(
-            cmd.status()?.success(),
-            "physical stage forward failed for {}",
-            req.display()
-        );
-        let response: StageForwardResponse = serde_json::from_slice(&std::fs::read(rsp)?)?;
+        let (response, digest) = self.invoke(&mut request, &directory, completed)?;
         let (registry, replay) = request.accept(
             response,
             &digest,
@@ -434,12 +444,11 @@ pub(super) fn run(
         "final fit coefficients differ from the actual frozen interventions"
     );
     let manifest = publish_fit(
-        prepared,
+        args.bind_origin(prepared)?,
         files(&numerical),
         Some(&installed),
         native.as_ref(),
         out,
     )?;
-    println!("{}", serde_json::to_string(&manifest.compilation)?);
-    Ok(())
+    args.report(&manifest)
 }

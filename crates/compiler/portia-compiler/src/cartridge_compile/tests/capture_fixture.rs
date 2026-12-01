@@ -71,14 +71,17 @@ fn compile_compiles_real_captured_qwen35_08b_astra_verification_payload() {
     } else {
         real_path.to_path_buf()
     };
-    let out_path = tmp.path().join("v2_real_08b_cartridge.json");
-    let (cartridge, prov) = compile_cartridge(
-        &in_path,
-        CompileSessionMutability::ReadWrite,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &out_path,
-    )
-    .expect("v2 compile on real Qwen3.5-0.8B captured activations must succeed");
+
+    let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_path,
+                CompileSessionMutability::ReadWrite,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect("v2 compile on real Qwen3.5-0.8B captured activations must succeed");
 
     assert!(prov.bisim.bisimulation_holds());
     assert_eq!(prov.hidden_dim, 1024);
@@ -218,15 +221,18 @@ fn read_only_compile_prunes_write_mode_from_explicit_six_mode_oracle_capture_bun
     };
     let tmp = tempfile::tempdir().unwrap();
     let in_path = tmp.path().join("explicit_6mode.json");
-    let out_path = tmp.path().join("readonly_cart.json");
+
     std::fs::write(&in_path, serde_json::to_string(&spec).unwrap()).unwrap();
-    let (cartridge, prov) = compile_cartridge(
-        &in_path,
-        CompileSessionMutability::ReadOnly,
-        TargetReadoutPolicy::ProductionCheckpointOnly,
-        &out_path,
-    )
-    .expect("--read-only compile on Explicit 6-mode bundle must prune Mode::Write cleanly");
+    let (cartridge, prov) = CompileCartridgeInputSpec::read(&in_path)
+        .and_then(|capture| {
+            realize_native_leaves(
+                capture,
+                &in_path,
+                CompileSessionMutability::ReadOnly,
+                TargetReadoutPolicy::ProductionCheckpointOnly,
+            )
+        })
+        .expect("--read-only compile on Explicit 6-mode bundle must prune Mode::Write cleanly");
     assert_eq!(prov.obligation_source, ObligationSource::Explicit);
     assert!(prov.read_only && !prov.active_modes.contains(&Mode::Write));
     assert!(prov.bisim.bisimulation_holds());

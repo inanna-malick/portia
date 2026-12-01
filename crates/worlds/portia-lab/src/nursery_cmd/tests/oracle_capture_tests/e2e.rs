@@ -5,9 +5,10 @@ use super::fixture::{
 };
 use crate::nursery_cmd::tests::*;
 use portia_compiler::cartridge_compile::{
-    compile_cartridge_with_plan_validator, CompileSessionMutability, TargetReadoutPolicy,
+    realize_native_leaves, CompileCartridgeInputSpec, CompileSessionMutability, TargetReadoutPolicy,
 };
 use portia_runtime::{resolve_default_worker_argv, validate_cartridge_request};
+use portia_sql_types::EpistemicRuleTag;
 
 #[test]
 fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersized_compile() {
@@ -37,7 +38,6 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock stdio worker");
 
     let capture_json_path = temp_dir.path().join("on_policy_captures.json");
-    let compiled_cartridge_path = temp_dir.path().join("compiled_unified_cartridge.json");
 
     let bad_cfg = OracleCaptureHarvestConfig {
         episodes: 27,
@@ -113,7 +113,7 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
                        (&row.world_id, &row.pack, row.fold, row.role));
             assert!(!measured.spans.is_empty());
             assert!(measured.spans.iter().all(|s| !s.token_ids.is_empty()));
-            assert!(measured.spans.windows(2).all(|spans| spans[0].bank != spans[1].bank));
+            assert!(measured.spans.windows(2).all(|spans| (spans[0].requested_bank, spans[0].bank) != (spans[1].requested_bank, spans[1].bank)));
         }
     }
     assert!(raw_cap.get("activations").is_none());
@@ -358,11 +358,25 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         }
     }
 
-    let err = compile_cartridge_with_plan_validator(
-        &capture_json_path, CompileSessionMutability::ReadWrite, TargetReadoutPolicy::ProductionCheckpointOnly,
-        &compiled_cartridge_path, portia_sql::recipes::validate_sql_plan,
-    ).expect_err("two independent 0.8B worlds are diagnostic");
-    assert!(err.to_string().contains("targeted diagnostic capture"), "{err}");
-    assert!(err.to_string().contains("requires 24 independent worlds"), "{err}");
-    assert!(!compiled_cartridge_path.exists());
+    let err = CompileCartridgeInputSpec::read_with_plan_validator(
+        &capture_json_path,
+        portia_sql::recipes::validate_sql_plan,
+    )
+    .and_then(|capture| {
+        realize_native_leaves(
+            capture,
+            &capture_json_path,
+            CompileSessionMutability::ReadWrite,
+            TargetReadoutPolicy::ProductionCheckpointOnly,
+        )
+    })
+    .expect_err("two independent 0.8B worlds are diagnostic");
+    assert!(
+        err.to_string().contains("targeted diagnostic capture"),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains("requires 24 independent worlds"),
+        "{err}"
+    );
 }

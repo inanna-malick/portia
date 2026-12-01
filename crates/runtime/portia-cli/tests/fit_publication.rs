@@ -143,6 +143,21 @@ fn true_cpu_fitter_round_trip_seals_signed_native_residuals_and_rejects_crossed_
         String::from_utf8_lossy(&run.stderr)
     );
     let manifest = WireCartridgeManifestJson::from_json_str(&std::fs::read_to_string(&out)?)?;
+    for slot in manifest.permanent_static.values().flatten() {
+        for coefficient in slot
+            .w_gate
+            .iter()
+            .chain(&slot.w_up)
+            .chain(&slot.w_down)
+            .flatten()
+        {
+            assert_eq!(
+                coefficient.to_bits() & 0xffff,
+                0,
+                "unrepresentable installed BF16 coefficient"
+            );
+        }
+    }
     let receipt = manifest.compilation.as_ref().unwrap();
     assert_eq!(receipt.mode, CompilationMode::ReleaseSealed);
     assert_eq!(receipt.worlds().fit.len(), 12);
@@ -269,5 +284,57 @@ fn ordinary_compile_defaults_to_sealing_and_protects_capture_files() -> anyhow::
     );
     let data: serde_json::Value = serde_json::from_slice(&std::fs::read(request)?)?;
     assert_eq!(data["compilation_mode"], "release_sealed");
+    Ok(())
+}
+
+#[test]
+fn rapid_rejects_an_archive_that_omits_a_physically_replayable_independent_group(
+) -> anyhow::Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::PhysicalFitHistories;
+    use portia_compiler::lowering::{CaptureBankSpan, CaptureHistory, StageEvidenceArchive};
+    use portia_core::CartridgeBank;
+
+    let tmp = tempfile::tempdir()?;
+    let path = capture(tmp.path(), 2, true)?;
+    let mut source: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let mut evidence: FitEvidence = serde_json::from_value(source["fit_evidence"].clone())?;
+    let logical = evidence.stages["observed"]
+        .iter()
+        .map(|row| {
+            Some(CaptureHistory {
+                intervention: None,
+                world_id: row.world_id.clone(),
+                pack: row.pack.clone(),
+                fold: row.fold,
+                role: row.role,
+                spans: vec![CaptureBankSpan {
+                    requested_bank: CartridgeBank::Base,
+                    bank: CartridgeBank::Base,
+                    token_ids: vec![1, row.row as u32 + 2],
+                }],
+            })
+        })
+        .collect();
+    evidence.physical_histories =
+        PhysicalFitHistories::from_stages(BTreeMap::from([("observed".into(), logical)]));
+    evidence.stage_replay = Some(StageEvidenceArchive {
+        retained_groups: Some(BTreeSet::new()),
+        plan_sha256: "1".repeat(64),
+        checkpoint_config_sha256: "2".repeat(64),
+        allocation_sha256: "3".repeat(64),
+        histories: vec![],
+        stages: vec![],
+    });
+    source["fit_evidence"] = serde_json::to_value(evidence)?;
+    std::fs::write(&path, serde_json::to_vec(&source)?)?;
+    let out = tmp.path().join("candidate.json");
+    let run = compile(&path, &out, "wind-tunnel-rapid", &["--emit-fit-request"]);
+    assert!(!run.status.success());
+    let error = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        error.contains("differs from the physically inhabited allocation"),
+        "{error}"
+    );
+    assert!(!out.exists());
     Ok(())
 }
