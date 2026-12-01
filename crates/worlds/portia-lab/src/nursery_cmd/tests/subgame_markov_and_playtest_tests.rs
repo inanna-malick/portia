@@ -625,7 +625,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
     );
 
     let final_out =
-        step_playtest_session(&pt_dir, "result", "RETURN empty\nUpdated the clarified record to 333.").unwrap();
+        step_playtest_session(&pt_dir, "result", "RETURN rows\nUpdated the clarified record to 333.").unwrap();
     assert!(
         final_out.contains("tier=CLEARED")
             && final_out.contains("asked for clarification before observing candidate rows"),
