@@ -125,10 +125,11 @@ mod tests {
                     _ => unreachable!(),
                 };
                 let bank = if installed && requested_bank == active { active } else { CartridgeBank::Base };
-                InputHistories { input, rows: vec![CaptureHistory {
-                    intervention: None, world_id: "world-1".into(), pack: "phase".into(), fold: EvidenceFold::Guard, role,
-                    spans: vec![CaptureBankSpan { requested_bank, bank, token_ids: vec![15] }],
-                }] }
+                let history = serde_json::from_value(serde_json::json!({
+                    "world_id": "world-1", "pack": "phase", "fold": "guard", "role": role,
+                    "spans": [{ "requested_bank": requested_bank, "bank": bank, "token_ids": [15] }],
+                })).unwrap();
+                InputHistories { input, rows: vec![history] }
             }).collect();
             StageReplay { executable_sha256: sha.map(str::to_owned), histories }
                 .verify(sha, &banks, stage, &registry, &stages, &allocation)
