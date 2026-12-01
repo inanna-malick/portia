@@ -17,6 +17,10 @@ impl FitEvidence {
         let mut group_by_key = BTreeMap::new();
         for wire in &allocation.allocated_wires {
             group_by_key.insert(wire.label.as_str(), wire.coalesce_group_id);
+            if self.measured_sql_readout(wire)?.is_some_and(|r| r.direction.is_none())
+            {
+                unavailable.insert(wire.coalesce_group_id, FitOmission::DegenerateReadout);
+            }
             requirements
                 .entry(wire.label.clone())
                 .or_default()

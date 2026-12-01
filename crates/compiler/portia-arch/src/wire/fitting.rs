@@ -28,6 +28,7 @@ pub enum FitOmission {
     NoGuardPositive,
     NoGuardNegative,
     MissingMeasurements,
+    DegenerateReadout,
     UpstreamUnavailable,
 }
 

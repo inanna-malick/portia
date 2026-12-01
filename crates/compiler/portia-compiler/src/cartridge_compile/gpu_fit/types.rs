@@ -260,6 +260,13 @@ pub struct PhaseCarrierMeasurement {
     pub rail: portia_arch::wire::RailConsumerWitness,
 }
 
+/// A direction measured against the output head and the token identities that define it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredSqlReadout {
+    pub direction: Option<Vec<f64>>,
+    pub contrast: Option<crate::cartridge_compile::TokenReadoutContrastSpec>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
@@ -267,6 +274,9 @@ pub struct FitEvidence {
     pub post_think_readouts: BTreeMap<String,PostThinkReadout>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub phase_carriers: BTreeMap<String, PhaseCarrierMeasurement>,
+    /// Derived from verified W_U rows, never accepted as a submitted omission.
+    #[serde(skip)]
+    pub measured_readouts: BTreeMap<String, MeasuredSqlReadout>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_source:Option<NativeFitSource>,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
