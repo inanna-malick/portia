@@ -229,7 +229,7 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     pub(super) result_selector: Option<ResultSelector>,
     model_agrees: Option<bool>,
     generated_plan_line: String,
-    pub(super) post_think: Option<CalibrationThinkingTrace>,
+    pub(in crate::nursery_cmd::oracle_capture) post_think: Option<CalibrationThinkingTrace>,
 }
 
 /// Identifies exactly one warranted router action on a fixed physical task and lineage.
