@@ -153,6 +153,18 @@ pub fn inspect_cartridge(
                 }
             },
         };
+    let release = match &parsed_kind {
+        ParsedManifestKind::Layer(cart) => cart.bank_release.as_ref(),
+        ParsedManifestKind::Site(cart) => cart.bank_release.as_ref(),
+    };
+    if let Some(release) = release {
+        if options.allow_cartridge_model_mismatch {
+            bail!("dynamic release cannot override its installed checkpoint identity");
+        }
+        if model_path.is_dir() {
+            release.installed_substrate.verify_at(model_path)?;
+        }
+    }
     let has_compat_attestation = cart_prov_rec.is_some() || cart_compat.is_some();
     result.compatibility_key = match compat_res {
         Some(Ok(key)) => Some(Box::new(key)),

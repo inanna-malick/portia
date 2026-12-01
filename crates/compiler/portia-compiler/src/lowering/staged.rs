@@ -158,6 +158,7 @@ fn build_partial_stage_manifest(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
     }

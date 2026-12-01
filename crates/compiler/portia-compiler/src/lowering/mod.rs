@@ -312,6 +312,7 @@ pub(crate) fn assemble_compiled_circuit(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars,
         bisimulation_receipt: (total_leaves_verified != 0).then_some(receipt),
     };

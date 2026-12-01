@@ -272,6 +272,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         permanent_static: [(l0, vec![mk_leak_entry(16, 0, 2)])].into_iter().collect(),
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
+        bank_release: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: Some(WireBisimulationReceipt {
             total_leaves_verified: 2,
