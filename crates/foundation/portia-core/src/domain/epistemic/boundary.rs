@@ -25,6 +25,10 @@ pub struct MinimalBoundaryTwin<S, A, E> {
     pub flipped_axis: A,
 }
 
+/// A measured edge whose seed and edit axis belong to the supplied world.
+pub type BoundaryTwinFor<S, E> =
+    MinimalBoundaryTwin<<S as BoundaryShrinkSource>::Seed, <S as BoundaryShrinkSource>::Axis, E>;
+
 /// Enumerate immediate lower covers in stable order, preserving the task and all other choices.
 /// The source owns the replayable world/tape; the evaluator can run a worker or a pure oracle.
 pub trait BoundaryShrinkSource {
@@ -39,7 +43,7 @@ pub trait BoundaryShrinkSource {
         &self,
         seed: Self::Seed,
         mut eval: impl FnMut(&Self::Seed) -> Result<BoundaryGrade<E>, Err>,
-    ) -> Result<Option<MinimalBoundaryTwin<Self::Seed, Self::Axis, E>>, Err> {
+    ) -> Result<Option<BoundaryTwinFor<Self, E>>, Err> {
         let BoundaryGrade::Fail(evidence) = eval(&seed)? else {
             return Ok(None);
         };
@@ -51,12 +55,16 @@ pub trait BoundaryShrinkSource {
                     continue;
                 }
                 match eval(&seed)? {
-                    BoundaryGrade::Pass(evidence) => return Ok(Some(MinimalBoundaryTwin {
-                        pass: BoundaryEndpoint { seed, evidence },
-                        fail,
-                        flipped_axis: axis,
-                    })),
-                    BoundaryGrade::Fail(evidence) => pending.push_back(BoundaryEndpoint { seed, evidence }),
+                    BoundaryGrade::Pass(evidence) => {
+                        return Ok(Some(MinimalBoundaryTwin {
+                            pass: BoundaryEndpoint { seed, evidence },
+                            fail,
+                            flipped_axis: axis,
+                        }))
+                    }
+                    BoundaryGrade::Fail(evidence) => {
+                        pending.push_back(BoundaryEndpoint { seed, evidence })
+                    }
                     BoundaryGrade::Inapplicable => {}
                 }
             }
@@ -88,14 +96,17 @@ mod tests {
     #[test]
     fn closest_observed_flip_wins_and_a_shared_seed_is_measured_once() {
         let mut seen = Vec::new();
-        let found = Diamond.mine_boundary(8, |&seed| {
-            seen.push(seed);
-            Ok::<_, ()>(match seed {
-                2 | 3 => BoundaryGrade::Pass(seed * 10),
-                4 => BoundaryGrade::Inapplicable,
-                _ => BoundaryGrade::Fail(seed * 10),
+        let found = Diamond
+            .mine_boundary(8, |&seed| {
+                seen.push(seed);
+                Ok::<_, ()>(match seed {
+                    2 | 3 => BoundaryGrade::Pass(seed * 10),
+                    4 => BoundaryGrade::Inapplicable,
+                    _ => BoundaryGrade::Fail(seed * 10),
+                })
             })
-        }).unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         assert_eq!(seen, [8, 7, 6, 5, 4, 3]);
         assert_eq!((found.fail.seed, found.fail.evidence), (6, 60));
         assert_eq!((found.pass.seed, found.pass.evidence), (3, 30));

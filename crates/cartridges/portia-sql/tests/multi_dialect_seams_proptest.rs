@@ -591,7 +591,8 @@ proptest! {
     ) {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
             "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
-             INSERT INTO items VALUES (1, printf('%0128d', 1)), (2, printf('%0128d', 2));"
+             INSERT INTO items VALUES (1, printf('%0128d', 1)), (2, printf('%0128d', 2));",
+            SessionWritePolicy::ConfirmWrites,
         )
         .unwrap();
         driver.mark_all_tables_probed().unwrap();

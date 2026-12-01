@@ -160,7 +160,7 @@ impl LiveSqlSessionDriver {
         }
     }
 
-    /// Open an existing typed target. A missing file is never created implicitly.
+    /// Open a typed database target. Bare SQLite paths must name an existing regular file.
     pub fn open(target: DbTarget, policy: SessionWritePolicy) -> Result<Self> {
         if let DbTarget::SqliteFile(ref p) = target {
             if !p.exists() {
