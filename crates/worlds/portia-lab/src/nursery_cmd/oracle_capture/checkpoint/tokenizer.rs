@@ -42,29 +42,30 @@ pub(in crate::nursery_cmd) fn mode_first_tokens(
         .collect()
 }
 
-/// Use the checkpoint's byte vocabulary to partition one physical span. Incomplete UTF-8
-/// pieces remain empty until the worker could emit the whole scalar at its last token.
+/// Mirror the worker's incremental UTF-8 decoder at each physical token boundary.
 pub(in crate::nursery_cmd) fn encode_span(
-    harness: &TokenizerHarness, text: &str,
+    harness: &TokenizerHarness,
+    text: &str,
 ) -> Result<Vec<(u32, String)>> {
     let ids = harness.tokenize_str(text);
     let trie = harness.tok_env().tok_trie();
-    ensure!(!ids.is_empty() && trie.decode(&ids) == text.as_bytes(), "tokenizer cannot reproduce capture span {text:?}");
+    ensure!(
+        !ids.is_empty() && trie.decode(&ids) == text.as_bytes(),
+        "tokenizer cannot reproduce capture span {text:?}"
+    );
     let mut consumed = 0;
     let mut emitted = 0;
     let mut tokens = Vec::with_capacity(ids.len());
     for id in ids {
         consumed += trie.decode(&[id]).len();
-        let piece = if text.is_char_boundary(consumed) {
-            let piece = text.get(emitted..consumed).context("invalid decoded token extent")?;
-            emitted = consumed;
-            piece
-        } else {
-            ""
-        };
-        tokens.push((id, piece.to_owned()));
+        let visible = text.floor_char_boundary(consumed);
+        tokens.push((id, text[emitted..visible].to_owned()));
+        emitted = visible;
     }
-    ensure!(emitted == text.len(), "capture token partition ended within a UTF-8 scalar");
+    ensure!(
+        emitted == text.len(),
+        "capture token partition ended within a UTF-8 scalar"
+    );
     Ok(tokens)
 }
 
@@ -175,6 +176,16 @@ pub fn open_capture_tokenizer(capture: &Path) -> Result<TokenizerHarness> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_utf8_emits_completed_scalars_at_their_observed_token() -> Result<()> {
+        let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[vec![b'A', 0xc3]], b"<eos>")?;
+        assert_eq!(
+            encode_span(&tokenizer, "Aé")?,
+            [(257, "A".to_owned()), (0xa9, "é".to_owned())]
+        );
+        Ok(())
+    }
 
     fn backend(token: &str) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&serde_json::json!({
