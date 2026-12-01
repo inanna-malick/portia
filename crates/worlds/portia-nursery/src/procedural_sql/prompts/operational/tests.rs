@@ -106,11 +106,12 @@ fn observed_dispatch_handoff_commissions_only_the_callback_count() {
 
 #[test]
 fn operational_commission_variants_preserve_public_scope_and_forks() {
-    use InteractionChannel::HumanColleague;
+    use InteractionChannel::{HumanColleague, SubagentIpc};
     use OperationalPromptFlavor::{Plain, ShiftHandoff};
 
     for partition in WorldPartition::ALL {
         let mut public_twins = std::collections::HashMap::new();
+        let mut value_errors = BTreeSet::new();
         for projection in projections() {
             let world = ProceduralSqlWorld::from_causal(partition, 841, CausalWorldState {
                 projection, disturbances: Default::default(), operational_rows: 25.try_into().unwrap(),
@@ -118,26 +119,35 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
             let inventory = world.identifier_inventory().all_identifiers_lower();
             for beat in StoryBeat::ALL {
                 let base = operational_node(&world, beat);
-                for lang in ScenarioLanguage::ALL {
+                let channels = ScenarioLanguage::ALL.map(|l| (HumanColleague, l));
+                for (channel, lang) in channels.into_iter().chain([(SubagentIpc, ScenarioLanguage::English)]) {
                     let mut node = base.clone();
                     node.session.actor.language = lang;
-                    node.session.channel = HumanColleague;
+                    node.session.channel = channel;
                     for flavor in [Plain, ShiftHandoff] {
-                        let p = render_operational_request(&world, &base, HumanColleague, lang, flavor).unwrap();
+                        if channel.is_subagent() && flavor == ShiftHandoff { continue; }
+                        let p = render_operational_request(&world, &base, channel, lang, flavor).unwrap();
                         node.user_prompt = p.user_prompt;
                         node.prompt_contract = p.prompt_contract;
                         let forms = operational_commission_variants(&world, &node).unwrap();
                         assert_eq!(forms[0], node.user_prompt);
                         assert!((6..=8).contains(&forms.len()));
                         assert_eq!(forms.iter().collect::<BTreeSet<_>>().len(), forms.len());
+                        if channel.is_subagent() {
+                            assert_eq!(forms.len(), 7);
+                            assert!(forms[1..].iter().all(|body| !body.ends_with('?')));
+                        }
                         for form in &forms {
+                            if let Err(e) = SqlPromptLexemeScanner::verify_authored_surface_values(&node.user_prompt, form) {
+                                value_errors.insert(format!("{lang:?} {projection:?} {beat:?}: {e}"));
+                            }
                             SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, form)
                                 .unwrap_or_else(|e| panic!("{lang:?} {projection:?} {beat:?} {form}: {e}"));
                             let leaked = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
                                 form, &inventory, &BTreeSet::new());
                             assert!(leaked.is_empty(), "{lang:?} {projection:?} {beat:?} {form} leaked {leaked:?}");
                         }
-                        let key = (beat, lang, node.user_prompt.clone());
+                        let key = (channel, beat, lang, node.user_prompt.clone());
                         if let Some(peer) = public_twins.insert(key, forms.clone()) {
                             assert_eq!(forms, peer, "same public request across different physical worlds");
                         }
@@ -148,6 +158,7 @@ fn operational_commission_variants_preserve_public_scope_and_forks() {
                 }
             }
         }
+        assert!(value_errors.is_empty(), "{partition:?} {value_errors:#?}");
     }
 }
 

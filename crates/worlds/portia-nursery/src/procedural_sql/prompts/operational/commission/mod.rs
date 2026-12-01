@@ -12,6 +12,12 @@ mod logistics;
 mod receiving;
 mod workspace;
 
+// Each format string is an entire delegation, binding its public domain operands.
+macro_rules! directives {
+    ($($body:literal),+ $(,)?) => { vec![$(format!($body)),+] };
+}
+pub(super) use directives;
+
 fn bodies(scopes: [String; 2], questions: [String; 3]) -> Vec<String> {
     scopes
         .into_iter()
@@ -29,9 +35,6 @@ pub fn operational_commission_variants(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
 ) -> Result<Vec<String>> {
-    if node.session.channel.is_subagent() {
-        return Ok(vec![node.user_prompt.clone()]);
-    }
     if let Some(variants) = super::auxiliary::variants(world, node)? {
         return Ok(variants);
     }
@@ -45,6 +48,11 @@ pub fn operational_commission_variants(
         .beat;
     let l = node.language();
     let channel = node.session.channel;
+    let ipc = channel.is_subagent();
+    ensure!(
+        !ipc || l == ScenarioLanguage::English,
+        "IPC commissions require English"
+    );
     // Derive the baseline from the same domain node as the evaluation tree.
     // Persisted source and canonical_spec can otherwise corroborate the same wrong date.
     let authority = crate::procedural_sql::tree::operational::domain_node(
@@ -65,7 +73,7 @@ pub fn operational_commission_variants(
     .user_prompt;
     let mut shifted = plain.clone();
     super::apply_shift_handoff(&mut shifted, model, beat, l);
-    let include_handoff = shifted != plain && shifted == node.user_prompt;
+    let include_handoff = !ipc && shifted != plain && shifted == node.user_prompt;
     ensure!(
         node.user_prompt == plain
             || include_handoff
@@ -75,17 +83,19 @@ pub fn operational_commission_variants(
     let mut result = vec![node.user_prompt.clone()];
     let alternatives = match model.state.projection {
         DbProjectionOp::Dispatch { .. } | DbProjectionOp::Receiving { .. } => {
-            logistics::variants(model, beat, l)
+            logistics::variants(model, beat, l, channel)
         }
         DbProjectionOp::Billing { .. } | DbProjectionOp::BillingRemittance { .. } => {
-            billing::variants(model, beat, l)
+            billing::variants(model, beat, l, channel)
         }
         DbProjectionOp::Cohort { .. } | DbProjectionOp::CohortRollup { .. } => {
-            cohorts::variants(model, beat, l)
+            cohorts::variants(model, beat, l, channel)
         }
         DbProjectionOp::Rollup { .. }
         | DbProjectionOp::Workspace { .. }
-        | DbProjectionOp::WorkspaceDirectory { .. } => governance::variants(model, beat, l),
+        | DbProjectionOp::WorkspaceDirectory { .. } => {
+            governance::variants(model, beat, l, channel)
+        }
         DbProjectionOp::Transfer { .. } => anyhow::bail!("missing external commission"),
     };
     for mut body in alternatives {

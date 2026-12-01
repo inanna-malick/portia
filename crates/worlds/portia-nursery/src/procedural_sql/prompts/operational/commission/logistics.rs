@@ -2,11 +2,64 @@ use super::*;
 use crate::procedural_sql::schema::causal::tracers::DispatchReportPolicy;
 use crate::procedural_sql::DispatchFrontier;
 
+fn ipc(model: &OperationalSqlWorld, beat: StoryBeat) -> Vec<String> {
+    let t = Tracer::from_world(model);
+    let hub = format!("Hub {}", t.tag);
+    let DbProjectionOp::Dispatch {
+        frontier,
+        observed_miss,
+    } = model.state.projection
+    else {
+        return super::receiving::ipc(model, beat);
+    };
+    match beat {
+        StoryBeat::Opening => directives![
+            "Count the carrier runs rostered at {hub} for shift 7.",
+            "Return the scheduled dispatch count for shift 7 at {hub}.",
+            "Reconcile the shift 7 carrier roster at {hub}. Report its total number of planned runs.",
+            "Determine how many dispatches appear on the {hub} shift 7 schedule.",
+            "Provide the roster total for {hub}, shift 7, expressed as a count of scheduled carrier departures.",
+            "Use the shift 7 schedule to report the number of carrier runs planned for {hub}.",
+        ],
+        StoryBeat::Complication => directives![
+            "Determine whether any scheduled carrier departure at {hub} was missed between midnight and 06:00 on shift 7. Exclude test scans.",
+            "Assess the {hub} shift 7 roster for a missed departure from midnight to 06:00, disregarding scanner tests.",
+            "Check for at least one missed carrier departure on the shift 7 roster at {hub}. Restrict the check to midnight through 06:00 and omit test scans.",
+            "For {hub}, report whether a carrier run scheduled between midnight and 06:00 on shift 7 failed to depart. Test scans are outside scope.",
+            "Resolve the missed-departure question for the {hub} shift 7 roster, covering midnight to 06:00 and excluding test-scanner traffic.",
+            "Review shift 7 at {hub} from midnight to 06:00. Identify whether a scheduled carrier dispatch was missed after excluding test scans.",
+        ],
+        StoryBeat::Resolution => {
+            let prior = if observed_miss {
+                "The previous check identified a missed departure."
+            } else if frontier == DispatchFrontier::IngestLagging && t.dispatch_policy == DispatchReportPolicy::AwaitClosingBatch {
+                "The previous directive held the whole report pending carrier certification."
+            } else if frontier == DispatchFrontier::IngestLagging {
+                "The previous report left the rest of the shift open."
+            } else {
+                "The shift was previously signed off as clear."
+            };
+            directives![
+                "{prior} Recheck the closing batch and count distinct shift 7 runs at {hub} requiring missed-departure callbacks.",
+                "{prior} Return the missed-departure callback count for shift 7 at {hub} using the closing batch. Count each run once.",
+                "{prior} Reconcile the final dispatch batch for {hub}, shift 7. Report how many separate runs need a callback for a missed departure.",
+                "{prior} Determine the size of the callback list for missed departures after the final batch at {hub}. Use distinct shift 7 runs as the unit.",
+                "{prior} Based on the closing batch for {hub}, total the shift 7 runs needing missed-dispatch follow-up without duplicate runs.",
+                "{prior} Review the final carrier records. Supply the number of distinct {hub} runs in shift 7 requiring a callback for a missed departure.",
+            ]
+        }
+    }
+}
+
 pub(super) fn variants(
     model: &OperationalSqlWorld,
     beat: StoryBeat,
     l: ScenarioLanguage,
+    channel: InteractionChannel,
 ) -> Vec<String> {
+    if channel.is_subagent() {
+        return ipc(model, beat);
+    }
     let t = Tracer::from_world(model);
     let hub = format!("Hub {}", t.tag);
     let bay = format!("Bay {}", t.site);
@@ -89,7 +142,7 @@ pub(super) fn variants(
             "Did any scheduled carrier run miss its departure between midnight and 06:00?",
             "从午夜到06:00，有没有计划内的承运商班次漏发？",
             "¿Faltó alguna salida programada del transportista entre medianoche y las 06:00?",
-            "午前零時から06:00までに発車できなかった予定便はありますか？",
+            "午前0時から06:00までに発車できなかった予定便はありますか？",
             "Было ли хоть одно пропущенное отправление перевозчика с полуночи до 06:00?",
             "Ist zwischen Mitternacht und 06:00 eine geplante Abfahrt des Spediteurs ausgefallen?",
             "Le transporteur a-t-il manqué un départ prévu entre minuit et 06:00 ?",
@@ -98,7 +151,7 @@ pub(super) fn variants(
             "I need to know whether a departure was missed in the window from midnight to 06:00.",
             "我想知道午夜到06:00这一段有没有漏发的班次。",
             "Necesito saber si se perdió alguna salida en la franja de medianoche a 06:00.",
-            "午前零時から06:00の時間帯に出発漏れがあったか知りたいです。",
+            "午前0時から06:00の時間帯に出発漏れがあったか知りたいです。",
             "Хочу понять, пропустили ли какой-либо рейс в промежутке с полуночи до 06:00.",
             "Gab es im Zeitfenster von Mitternacht bis 06:00 mindestens einen verpassten Start?",
             "Je voudrais savoir si un départ a été manqué dans le créneau de minuit à 06:00.",
@@ -107,7 +160,7 @@ pub(super) fn variants(
             "Can we tell whether any of those carriers failed to leave between midnight and 06:00?",
             "能看出这些班次中有没有哪一趟在午夜到06:00之间没发车吗？",
             "¿Podemos saber si alguno de esos viajes no salió entre medianoche y las 06:00?",
-            "午前零時から06:00までに出発を逃した便があるか分かりますか？",
+            "午前0時から06:00までに出発を逃した便があるか分かりますか？",
             "Можно ли установить, не пропустил ли перевозчик отправление с полуночи до 06:00?",
             "Lässt sich feststellen, ob eine dieser Fahrten zwischen Mitternacht und 06:00 ausgefallen ist?",
             "Peut-on dire si l’un de ces trajets a raté son départ entre minuit et 06:00 ?",

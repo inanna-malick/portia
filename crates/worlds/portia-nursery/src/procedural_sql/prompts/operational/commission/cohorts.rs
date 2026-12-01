@@ -1,11 +1,84 @@
 use super::*;
 use crate::procedural_sql::{OperationalWorldPurpose, ScenarioControl};
 
+fn ipc(model: &OperationalSqlWorld, beat: StoryBeat) -> Vec<String> {
+    if matches!(model.state.projection, DbProjectionOp::CohortRollup { .. }) {
+        let b = domains::audience::names(model);
+        let (topic, scope, people) = (b.campaign, b.scope, b.noun);
+        return match beat {
+            StoryBeat::Opening => directives![
+                "Return the distinct {people} count for {topic} {scope} separately on October 30 and 31.",
+                "Report daily unique attendance for {topic} {scope} on October 30 and 31, using distinct {people} within each day.",
+                "Count participating {people} on October 30 and 31 for {topic} {scope}. Deduplicate within each date and report the two counts.",
+                "Produce separate October 30 and 31 reach totals for {topic} {scope} measured in distinct {people}.",
+                "Calculate daily attendance for {topic} {scope}, counting each of the {people} only once per day on October 30 and 31.",
+                "Summarize {topic} {scope} by day for October 30 and 31. Supply the number of different {people} who attended each day.",
+            ],
+            StoryBeat::Complication => directives![
+                "Count distinct {people} across both days of that {topic} together.",
+                "Report a single two-day reach figure for the {topic}, deduplicating {people} who appeared on both days.",
+                "Calculate how many different {people} attended the {topic} on either day of the two-day interval.",
+                "Determine the total reach of the {topic} across the two dates with one count per participant.",
+                "Combine the two attendance days for that {topic}. Return the unique {people} count over the full interval.",
+                "Reconcile overall attendance at the {topic} by counting distinct {people} over the two days as a whole.",
+            ],
+            StoryBeat::Resolution if model.purpose == OperationalWorldPurpose::Control(ScenarioControl::AudienceClaimSupport) => directives![
+                "Assess whether the retained records establish at least 100 distinct {people} at the {topic} across the two days.",
+                "Determine whether the surviving records substantiate a combined two-day reach of 100 or more distinct {people}.",
+                "Evaluate the evidence for a two-day {topic} attendance claim of at least 100 different {people}.",
+                "Report whether a minimum of 100 distinct {people} across both days is supported by the retained attendance data.",
+                "Decide from the retained records whether the claim of at least 100 different {people} over the two days is justified.",
+                "Verify whether the records establish that the combined {topic} reach met the threshold of 100 different {people}.",
+            ],
+            StoryBeat::Resolution => directives![
+                "Determine whether at least 100 different {people} participated in the {topic} across both days.",
+                "Report whether the combined two-day attendance reached 100 distinct {people}.",
+                "Evaluate the actual reach of the {topic} against a minimum of 100 different {people} across the two dates.",
+                "Count an attendee once across both days and determine whether attendance reached at least 100.",
+                "Assess whether 100 or more unique {people} attended the {topic} on either of the two days combined.",
+                "Resolve whether the combined two-day participation met the threshold of 100 distinct {people}.",
+            ],
+        };
+    }
+    let b = domains::jobs::names(model);
+    let (scope, topic, job) = (b.scope, b.batch, b.noun);
+    match beat {
+        StoryBeat::Opening => directives![
+            "Return the number of completed {job}s in {topic} {scope} and their mean runtime in seconds.",
+            "Summarize completions for {topic} {scope}. Provide the completed {job} count together with average seconds per completed {job}.",
+            "Count finished {job}s in {topic} {scope} and report the average runtime of those finished {job}s in seconds.",
+            "For {topic} {scope}, calculate two figures over completed {job}s: count and mean elapsed seconds.",
+            "Produce the completion report for {topic} {scope}, giving number finished and mean duration in seconds for that population.",
+            "Measure completed work within {topic} {scope}. Return the count of finished {job}s and the arithmetic mean of their runtimes in seconds.",
+        ],
+        StoryBeat::Complication => directives![
+            "Determine eventual mean runtime in seconds across all {job}s in the {topic}, including those still running.",
+            "Report the final average duration in seconds for the entire {topic}. Include ongoing {job}s in the population.",
+            "Calculate the mean runtime the {topic} will have once every {job} finishes, in seconds.",
+            "Evaluate final seconds per {job} on average over all launches in the {topic}, whether already complete or still in progress.",
+            "Provide the eventual average runtime in seconds across the full {topic}, covering finished and unfinished {job}s.",
+            "Assess the final mean duration in seconds per launch using the whole {topic}, including launches that have not yet finished.",
+        ],
+        StoryBeat::Resolution => directives![
+            "Determine whether the entire {topic} meets the mean runtime target of at most 120 seconds.",
+            "Report whether mean runtime over all {job}s in the {topic} is 120 seconds or less.",
+            "Evaluate whole-{topic} mean duration against the inclusive upper limit of 120 seconds.",
+            "Check the full {topic} against its runtime objective. The final average must not exceed 120 seconds.",
+            "Resolve whether average runtime for every launch taken together remains within the 120 second ceiling.",
+            "Assess the entire {topic} for compliance with the runtime target, including equality at a mean of 120 seconds.",
+        ],
+    }
+}
+
 pub(super) fn variants(
     model: &OperationalSqlWorld,
     beat: StoryBeat,
     l: ScenarioLanguage,
+    channel: InteractionChannel,
 ) -> Vec<String> {
+    if channel.is_subagent() {
+        return ipc(model, beat);
+    }
     let train = model.partition == WorldPartition::CalibrationTrain;
     if matches!(model.state.projection, DbProjectionOp::CohortRollup { .. }) {
         return audience(model, beat, train, l);

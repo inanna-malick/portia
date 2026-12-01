@@ -1,11 +1,64 @@
 use super::*;
 use domains::rollup::DeliveryReport;
 
+fn ipc(model: &OperationalSqlWorld, beat: StoryBeat) -> Vec<String> {
+    if !matches!(model.state.projection, DbProjectionOp::Rollup { .. }) {
+        return super::workspace::ipc(model, beat);
+    }
+    let report = domains::rollup::names(model).report;
+    let (group, items, measure) = (
+        report.group_noun(),
+        report.entity_noun(),
+        report.mean_measure(),
+    );
+    match beat {
+        StoryBeat::Opening => directives![
+            "Report {measure} by {group} for October 2026 in Los Angeles local time. Count each confirmed delivery once and exclude voids, cancellations and deliveries already flagged as tests.",
+            "Reconcile October 2026 {items} using Los Angeles dates. Give {measure} for each {group}, counting only confirmed deliveries once and omitting voided, cancelled and already test-marked deliveries.",
+            "Calculate {measure} separately for each {group} over October 2026 in Los Angeles. Deduplicate confirmed deliveries and omit voids, cancellations and deliveries flagged as tests.",
+            "Prepare the October 2026 delivery report by {group} using Los Angeles local dates. Return {measure} with each confirmed delivery counted once after excluding voided, cancelled and already test-flagged deliveries.",
+            "Aggregate October 2026 {items} by {group} on the Los Angeles calendar. Return {measure}, ignoring voids, cancellations and already-marked tests, with one contribution per confirmed delivery.",
+            "For each {group}, determine {measure} during October 2026 local to Los Angeles. Include confirmed deliveries once even if retried, excluding voided, cancelled and previously test-marked deliveries.",
+        ],
+        StoryBeat::Complication => {
+            let mut variants = directives![
+                "Find the {group} with the highest mean in that report. List each included test-source delivery there, its latency in minutes and its source.",
+                "Inspect the highest-mean {group} from the previous report. Return the test-source deliveries still counted, with minutes of latency and the source for each.",
+                "Identify still-counted deliveries originating from test sources on the slowest {group}. Supply delivery identity, minutes of latency and source.",
+                "Trace test-source contributions to the {group} with the greatest average delivery time. Return every such included delivery alongside its latency in minutes and source.",
+                "From the report's highest-mean {group}, enumerate included deliveries with test origins. Give the delivery, duration in minutes and origin for every entry.",
+                "Review the slowest {group}'s reported average. List which deliveries from test sources contributed, the latency in minutes of each, and where each originated.",
+            ];
+            if model.state.disturbances.linked_history {
+                for request in &mut variants {
+                    request.push_str(" For each listed delivery include the number of transit audits recorded for its route.");
+                    if model.state.disturbances.nullable_facet {
+                        request.push_str(" If its route has an inspection scheduled, count only audits before that appointment.");
+                    }
+                }
+            }
+            variants
+        }
+        StoryBeat::Resolution => directives![
+            "Check the October reporting period for the slowest {group}. If open, flag only the identified test-source deliveries and report corrected October averages by {group}. If closed, preserve the records and identify the blocking period.",
+            "Correct the slowest {group} only if the October period is open. Mark the traced test-source deliveries alone, then recompute October means by {group}. Otherwise return the blocking period without editing.",
+            "Determine whether October is open for the highest-mean {group}. For an open period, apply test flags solely to the identified deliveries and recalculate October means by {group}. For a closed period, name it and leave the data unchanged.",
+            "Gate the October correction on the reporting period for the slowest {group}. When open, mark just the identified test-source deliveries and return revised October means by {group}. When closed, withhold all edits and state the blocking period.",
+            "If the slowest {group}'s October period is closed, keep the records intact and identify that period. If open, flag only its previously traced test-source deliveries and supply the corrected October averages by {group}.",
+            "Reconcile the slowest {group} with its October reporting period. An open period permits flagging only the identified test-source deliveries and reporting corrected means by {group}. If closed, do not edit and return the period preventing correction.",
+        ],
+    }
+}
+
 pub(super) fn variants(
     model: &OperationalSqlWorld,
     beat: StoryBeat,
     l: ScenarioLanguage,
+    channel: InteractionChannel,
 ) -> Vec<String> {
+    if channel.is_subagent() {
+        return ipc(model, beat);
+    }
     if !matches!(model.state.projection, DbProjectionOp::Rollup { .. }) {
         return super::workspace::variants(model, beat, l);
     }

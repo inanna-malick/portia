@@ -1,10 +1,92 @@
 use super::*;
 
+fn ipc(model: &OperationalSqlWorld, beat: StoryBeat) -> Vec<String> {
+    let b = domains::billing::names(model);
+    let name = b.focal;
+    let posted = domains::billing::posting_columns(model).is_some();
+    let retained = !matches!(
+        model.state.projection,
+        DbProjectionOp::Billing {
+            retained_history: false
+        }
+    );
+    match beat {
+        StoryBeat::Opening => {
+            let units = b.unit;
+            let qty = if posted {
+                format!("{units}s billed")
+            } else if model.partition == WorldPartition::CalibrationTrain {
+                "pallets shipped".into()
+            } else {
+                "metered blocks used".into()
+            };
+            let basis = if posted {
+                " Include only posted statements that were not voided."
+            } else {
+                ""
+            };
+            directives![
+                "Reconcile billing for {name} on Saturday, October 31. Return total {qty} and total charges in cents.{basis}",
+                "Calculate the number of {qty} by {name} for Saturday, October 31, and the full billed amount in cents.{basis}",
+                "Produce a Saturday billing summary for {name} on October 31, with the {qty} figure and aggregate charge in cents.{basis}",
+                "Determine the total quantity of {qty} and the corresponding total bill in cents for {name} on Saturday, October 31.{basis}",
+                "Report both October 31 totals for {name}: {qty} and cents charged for Saturday service.{basis}",
+                "For {name}, aggregate the Saturday, October 31 billing in two measures: {qty} and total charge in cents.{basis}",
+            ]
+        }
+        StoryBeat::Complication => {
+            let subject = if posted {
+                "the Saturday service on those statements"
+            } else {
+                "that customer's Saturday service"
+            };
+            directives![
+                "Identify the tier for {subject}. Compare its unit price as known when invoiced and as of Monday, November 2.",
+                "For {subject}, report the applicable tier and both unit prices: the one known on the invoice date and the one known on Monday, November 2.",
+                "Reconcile pricing for {subject}. Return the effective tier with the unit price at invoice issue and the unit price on record by Monday, November 2.",
+                "Determine which tier applied to {subject} and price it at both knowledge dates, invoice issuance and Monday, November 2.",
+                "Provide the tier covering {subject} and the unit price recorded at each cutoff: billing time and Monday, November 2.",
+                "Resolve the historical tier for {subject}. Report how its unit price appeared at invoicing alongside the price known on Monday, November 2.",
+            ]
+        }
+        StoryBeat::Resolution => {
+            let bills = if posted {
+                "those Saturday statements"
+            } else {
+                "all of that customer's Saturday bills"
+            };
+            if retained {
+                directives![
+                "Calculate the credit in cents for {bills} using corrections on file by Monday.",
+                "Report the amount due back on {bills}, expressed in cents, under the corrections recorded by Monday.",
+                "Reprice {bills} on paper using the correction known by Monday. Return the total credit in cents.",
+                "Determine the total credit applicable to {bills} as of the corrections recorded by Monday. Use cents.",
+                "Provide the difference due as a credit in cents on {bills} based on corrections on record by Monday.",
+                "Evaluate the correction on file by Monday against {bills} and report the resulting credit amount in cents.",
+            ]
+            } else {
+                directives![
+                "Calculate the credit on {bills} separately under each possible tier, in cents, using corrections recorded by Monday.",
+                "Price {bills} under every possible tier using the corrections on file by Monday. Return one credit amount in cents per tier.",
+                "Report the possible credits in cents for {bills}, keeping tiers separate and using the Monday correction cutoff.",
+                "Determine how much credit would be due on {bills} in each tier case. Use cents and corrections recorded by Monday.",
+                "Evaluate each possible tier for {bills} against corrections on record by Monday. Provide its credit in cents.",
+                "Reconcile {bills} under alternative tier assignments. Give the amount due back in cents for each possible tier using corrections recorded by Monday.",
+            ]
+            }
+        }
+    }
+}
+
 pub(super) fn variants(
     model: &OperationalSqlWorld,
     beat: StoryBeat,
     l: ScenarioLanguage,
+    channel: InteractionChannel,
 ) -> Vec<String> {
+    if channel.is_subagent() {
+        return ipc(model, beat);
+    }
     let name = domains::billing::names(model).focal;
     let posted = domains::billing::posting_columns(model).is_some();
     let retained = !matches!(
