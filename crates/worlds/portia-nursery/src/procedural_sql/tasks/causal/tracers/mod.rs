@@ -59,7 +59,7 @@ pub(crate) fn node(
             frontier,
             observed_miss,
         } => dispatch::turn(&t, beat, frontier, observed_miss),
-        DbProjectionOp::Receiving { evidence } => receiving::turn(&t, beat, evidence),
+        DbProjectionOp::Receiving { evidence } => receiving::turn(&t, beat, evidence, world.partition()),
         _ => unreachable!("this family uses a different story"),
     };
     let mut node = ScenarioBranchNode::operational(

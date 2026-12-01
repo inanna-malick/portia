@@ -116,7 +116,7 @@ fn every_receiving_beat_checks_stock_conservation_and_rejects_a_constant_cursor(
             let world = crate::procedural_sql::ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, seed, state);
             let t = Tracer::from_world(world.operational().unwrap());
             for beat in StoryBeat::ALL {
-                check_read_and_mutants(&t, receiving::turn(&t, beat, evidence));
+                check_read_and_mutants(&t, receiving::turn(&t, beat, evidence, world.partition()));
             }
         }
     }
