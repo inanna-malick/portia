@@ -9,7 +9,9 @@ use crate::automaton::{
 use crate::{TensorVmBundle, TensorVmError};
 use std::collections::BTreeMap;
 
+mod cascade;
 mod physical;
+mod registers;
 pub use physical::{IfevalPorts, NativeIfevalLayout};
 
 const OUTPUT_BITS: [i32; 3] = [
@@ -23,6 +25,7 @@ const OUTPUT_BITS: [i32; 3] = [
 /// inhibit the comma, uppercase and lowercase vocabulary rows, respectively.
 #[derive(Debug)]
 pub struct IFEvalLexicalMachine {
+    cascade: Option<cascade::Cascade>,
     token_class: Vec<usize>,
     next: Vec<Vec<usize>>,
     mask: Vec<u8>,
@@ -177,23 +180,46 @@ impl IFEvalLexicalMachine {
         for (i, &p) in partition.iter().enumerate() {
             representatives[p] = i;
         }
-        let mut columns = BTreeMap::new();
-        let mut compact = vec![Vec::new(); count];
+        let mut compact = representatives
+            .iter()
+            .map(|&s| next[s].iter().map(|&t| partition[t]).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let masks = representatives.iter().map(|&s| mask[s]).collect::<Vec<_>>();
+        let mut cascade = cascade::Cascade::prove(tables, &classes, &compact, &masks);
+        // Merge columns only when both the observable program and all native
+        // switch inputs agree. Physically indistinguishable tokens share a port.
+        let mut seen = BTreeMap::new();
         let mut remap = Vec::new();
+        let mut keep = Vec::new();
         for c in 0..classes.len() {
-            let col = representatives
-                .iter()
-                .map(|&s| partition[next[s][c]])
-                .collect::<Vec<_>>();
-            let id = columns.len();
-            remap.push(*columns.entry(col.clone()).or_insert_with(|| {
-                for (row, dst) in compact.iter_mut().zip(col) {
-                    row.push(dst);
-                }
-                id
+            let column = compact.iter().map(|r| r[c]).collect::<Vec<_>>();
+            let controls = cascade.as_ref().map(|machine| {
+                [&machine.cue, &machine.header].map(|w| {
+                    (
+                        w.writes[c],
+                        w.events.iter().map(|e| e[c]).collect::<Vec<_>>(),
+                    )
+                })
+            });
+            let new = seen.len();
+            remap.push(*seen.entry((column, controls)).or_insert_with(|| {
+                keep.push(c);
+                new
             }));
         }
+        for row in &mut compact {
+            *row = keep.iter().map(|&c| row[c]).collect();
+        }
+        if let Some(m) = &mut cascade {
+            for w in [&mut m.cue, &mut m.header] {
+                w.writes = keep.iter().map(|&c| w.writes[c]).collect();
+                for r in &mut w.events {
+                    *r = keep.iter().map(|&c| r[c]).collect();
+                }
+            }
+        }
         Ok(Self {
+            cascade,
             token_class: initial_classes.iter().map(|&c| remap[c]).collect(),
             mask: representatives.iter().map(|&s| mask[s]).collect(),
             next: compact,

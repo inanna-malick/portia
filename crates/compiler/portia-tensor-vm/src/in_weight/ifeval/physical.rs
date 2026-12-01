@@ -22,6 +22,8 @@ pub struct IfevalPorts {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct NativeIfevalLayout {
+    pub persistent: bool,
+    pub compute_dtype: &'static str,
     pub constant: usize,
     pub lexical: usize,
     pub state: usize,
@@ -78,7 +80,14 @@ impl IFEvalLexicalMachine {
         {
             return Err(invalid(format!("native lexical IFEval needs {} lexical ports and two banks of {} states plus three readouts",classes,states)));
         }
+        let persistent = self.cascade.as_ref().is_some_and(|m| {
+            max_sequence_tokens >= 3
+                && (m.cue.events.len() + m.header.events.len() + 11) <= 2 * states
+                && g.linear_value_head_dim() > m.cue.events.len().max(m.header.events.len()).max(2)
+        });
         Ok(NativeIfevalLayout {
+            persistent,
+            compute_dtype: "float32",
             constant: ports.first,
             lexical,
             state,
@@ -86,7 +95,11 @@ impl IFEvalLexicalMachine {
             readout,
             classes,
             states,
-            max_sequence_tokens,
+            max_sequence_tokens: if persistent {
+                1024
+            } else {
+                max_sequence_tokens
+            },
         })
     }
 
@@ -96,6 +109,14 @@ impl IFEvalLexicalMachine {
         ports: IfevalPorts,
     ) -> Result<(Qwen35HybridWidenPlan, NativeIfevalLayout), TensorVmError> {
         let abi = self.layout(g, ports)?;
+        if let Some(cascade) = self.cascade.as_ref().filter(|_| abi.persistent) {
+            let layers = (0..g.num_hidden_layers())
+                .filter(|&i| g.layer_type(i) == Some(Qwen35LayerType::LinearAttention))
+                .take(3)
+                .collect::<Vec<_>>();
+            let plan = super::registers::lower(g, &abi, ports, cascade, &layers)?;
+            return Ok((plan, abi));
+        }
         let h = g.hidden_size();
         let k = g.linear_key_head_dim();
         let v = g.linear_value_head_dim();
