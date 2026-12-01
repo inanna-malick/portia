@@ -25,21 +25,8 @@ fn omit_access_forks(tree: &mut ScenarioBranchTree) {
     tree.nodes.retain(|node| !matches!(node.scenario.calibration_exercise, Some(CalibrationExercise::AccessRename { .. })));
 }
 
-#[test]
-fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world() -> anyhow::Result<()> {
+fn session_access_tree(seed: u64, channel: InteractionChannel) -> anyhow::Result<ScenarioBranchTree> {
     use portia_nursery::procedural_sql::{CausalWorldState, DbProjectionOp, DispatchFrontier, ObservationForkFamily, WorldPartition};
-    use portia_sql_types::SessionAccessMode;
-    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
-        eprintln!("Skipping offline permission-fork BPE test: no cached Qwen tokenizer");
-        return Ok(());
-    };
-    let source = snapshot.join("tokenizer.json");
-    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
-    let dir = tempfile::tempdir()?;
-    let checkpoint = dir.path().join("checkpoint");
-    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, tokenizer.tok_env().tok_trie().vocab_size());
-    let seed = 713;
-    let channel = InteractionChannel::HumanColleague;
     let state = CausalWorldState {
         projection: DbProjectionOp::Dispatch {frontier: DispatchFrontier::IngestLagging, observed_miss:false},
         disturbances: OperationalDisturbances::default(), operational_rows: 24u16.try_into()?,
@@ -60,6 +47,24 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
         node.coord.parent_node_id = node.coord.parent_node_id.map(|p|ordered.binary_search(&p).unwrap());
         node
     }).collect();
+    Ok(tree)
+}
+
+#[test]
+fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world() -> anyhow::Result<()> {
+    use portia_sql_types::SessionAccessMode;
+    let Some(snapshot) = portia_compiler::find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") else {
+        eprintln!("Skipping offline permission-fork BPE test: no cached Qwen tokenizer");
+        return Ok(());
+    };
+    let source = snapshot.join("tokenizer.json");
+    let tokenizer = TokenizerHarness::from_hf_tokenizer_json(&source)?;
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("checkpoint");
+    let worker = write_checkpoint_tokenized_worker(&checkpoint, &source, tokenizer.tok_env().tok_trie().vocab_size());
+    let seed = 713;
+    let channel = InteractionChannel::HumanColleague;
+    let tree = session_access_tree(seed, channel)?;
     {
         use crate::nursery_cmd::oracle_capture::{harvester::evidence::CaptureTrajectory, CalibrationTrajectoryVariant};
         let node = tree.nodes.last().unwrap();
@@ -125,6 +130,88 @@ fn session_access_capture_certifies_hold_latch_and_discharge_on_one_sqlite_world
         }
     }
     assert_eq!(transitions.len(),4);
+    Ok(())
+}
+
+/// Exercises the actual PostThink worker, host discovery and signed semantic tape
+/// producer together. The stock four-block checkpoint is generated locally.
+#[test]
+#[ignore = "bounded CPU stock-worker capture"]
+fn postthink_session_access_publishes_scoped_semantic_controls() -> anyhow::Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::FitEvidence;
+    use std::process::Command;
+
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts").canonicalize()?;
+    let python = std::env::var("PORTIA_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = tempfile::tempdir()?;
+    let checkpoint = dir.path().join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
+    let writer = Command::new(&python)
+        .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"))
+        .arg("--write-checkpoint").arg(&checkpoint).arg("--clipboard-host")
+        .env("PYTHONPATH", &scripts).env("CUDA_VISIBLE_DEVICES", "-1")
+        .env("OMP_NUM_THREADS", "1").output()?;
+    anyhow::ensure!(writer.status.success(), "{}", String::from_utf8_lossy(&writer.stderr));
+    let runner = scripts.join("portia_qwen_stdio_worker.py");
+    let family = "Qwen/Qwen3.5-0.8B";
+    let worker = shlex::try_join([
+        "env", "CUDA_VISIBLE_DEVICES=-1", "PORTIA_DEVICE=cpu", "OMP_NUM_THREADS=1",
+        python.as_str(), runner.to_str().unwrap(), "--model-path", checkpoint.to_str().unwrap(),
+        "--model-family", family, "--cartridge-json", "none",
+    ])?;
+    let seed = 713;
+    let channel = InteractionChannel::HumanColleague;
+    let tree = session_access_tree(seed, channel)?;
+    let config = OracleCaptureHarvestConfig {
+        episodes: 1, seed, channel, model_family: family.into(), checkpoint_dir: Some(checkpoint),
+        jobs: 1, target_layer: Some(3), max_plan_tokens: 16, load_bank_trees: Some(vec![tree]),
+        ..Default::default()
+    };
+    let output = dir.path().join("postthink.json");
+    let receipt = run_oracle_capture_harvest_with_factory(&config, &output, move |_, _| {
+        Ok(StdioQwenWorkerClient::spawn_shell(&worker)?)
+    })?;
+    assert_eq!(receipt.verified_observation_pairs, 2);
+    let capture: Value = serde_json::from_slice(&fs::read(&output)?)?;
+    let evidence: FitEvidence = serde_json::from_value(capture["fit_evidence"].clone())?;
+    let sidecar = dir.path().join(capture["activations_safetensors"].as_str().unwrap());
+    let matrices = portia_compiler::read_activation_sidecar(&sidecar)?;
+    evidence.verify_semantic_binding(matrices.get("semantic_history_sha256").map(Vec::as_slice))?;
+    let histories = &evidence.physical_histories;
+    assert_eq!(histories.semantic_twins.len(), 1, "only the matched read-only duty is present");
+    let (scope, controls) = histories.semantic_twins.iter().next().unwrap();
+    assert!(!evidence.stages.contains_key(scope), "stock checkpoint has no measured receiver rail");
+    for sensor in controls.sensors.keys() {
+        assert!(!evidence.stages[sensor].is_empty());
+    }
+    let pairs = capture["sibling_pairs"]["records"].as_array().unwrap();
+    let decisions = capture["oracle_decisions"].as_array().unwrap();
+    for arm in pairs.iter().flat_map(|pair| pair["original_arms"].as_array().unwrap()) {
+        let decision = decisions.iter().find(|d| d["router_row"] == arm["router_row"]).unwrap();
+        let emitted = &decision["post_think"]["model_emission"];
+        assert_eq!(emitted["stop_reason"]["token_id"], 248069);
+        assert!(!emitted["token_ids"].as_array().unwrap().is_empty());
+    }
+    let parent_hashes = pairs.iter()
+        .map(|pair| pair["family_id"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(parent_hashes.len(), 2);
+    for hash in parent_hashes {
+        for event in ["read", "write"] {
+            let witness = format!("{hash}/{event}");
+            let twin = controls.pairs.iter().find(|t| t.source == witness)
+                .unwrap_or_else(|| panic!("missing {witness} across {:?}", controls.pairs));
+            let [a, b] = twin.cursors.map(|i| &histories.tapes[i]);
+            assert_eq!((&a.world_id, &a.pack, a.fold), (&b.world_id, &b.pack, b.fold));
+            assert_ne!(a.spans, b.spans);
+            for arm in [a, b] {
+                assert!(arm.spans.iter().any(|s| s.token_ids.contains(&248069)),
+                        "PostThinkDirect history must include the physically emitted closing token");
+            }
+        }
+    }
+    assert!(controls.pairs.iter().any(|t| t.source.contains("/close/")));
+    assert_eq!(controls.ports.len(), 4);
+    assert_eq!(controls.sensors.len(), 4);
     Ok(())
 }
 
