@@ -624,7 +624,7 @@ fn fixture_with_measured_readouts(dir: &Path) -> portia_arch::wire::PinIntentSpe
     spec
 }
 
-fn stock_pin(action: &str, dir: &Path) {
+pub(super) fn stock_pin(action: &str, dir: &Path) {
     use std::process::Command;
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../foundation/safetensors-surgeon/tests/hf_dark_pin.py");
@@ -927,6 +927,11 @@ fn transported_token_zero_rail_uses_operator_spectral_candidate_and_coactive_con
     verify_transport_case("prepare_rail_spectral");
 }
 
+#[test]
+fn physical_recurrent_shutter_disarms_off_phase_and_preserves_warm_state() {
+    verify_transport_case("prepare_shutter");
+}
+
 fn verify_transport_case(prepare: &str) {
     use portia_arch::wire::{
         DarkReadoutClaim, OmegaDarkFrame, RailConsumerWitness, RailInitPolicy,
@@ -1064,6 +1069,10 @@ fn verify_transport_case(prepare: &str) {
         assert!(format!("{err:#}").contains("guard"),"{err:#}");
     }
     let fitted=pin_intent::tests::semantic_fixture(&dir.join("producer"),dir,spec.clone(),original.clone());
+    if prepare=="prepare_shutter" {
+        pin_intent::shutter_test::physical(dir,fitted,&original,&options);
+        return;
+    }
     export(&fitted,"producer","semantic").unwrap();
     let fingerprint=verify_stage_forward(&dir.join("producer"),Some(&cart),Some(&dir.join("semantic"))).unwrap();
     assert_eq!(fingerprint.executable_sha256.as_deref(),Some(fitted.physical_executable_sha256().unwrap().as_str()));
