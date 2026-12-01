@@ -1,15 +1,15 @@
 //! Exact interval dynamic programming for the series-parallel Circuit algebra.
 use super::super::{Circuit, EpistemicBus, Organ, WireLeaf};
-use crate::ir::bus::check::verify_same_bus_geometry;
 use crate::error::V2CompilerError;
+use crate::ir::bus::check::verify_same_bus_geometry;
 use crate::ir::regalloc::RegisterAllocationPlan;
 use crate::wire::placement::{
     validate_topology, PlacedLeaf, PlacementAlternative, PlacementMeasurementPlan,
     PlacementMeasurements, PlacementProbe, PlacementProfileReceipt, StagePlacement,
 };
+use portia_arch::ir_id::EpistemicBusId;
 use portia_core::{LoopSiteCoord, MountPolicy, RecurrentLoopTopology, VisitStepIndex};
 use std::collections::{BTreeMap, BTreeSet};
-use portia_arch::ir_id::EpistemicBusId;
 use std::num::NonZeroU64;
 
 pub(crate) fn error(reason: impl Into<String>) -> V2CompilerError {
@@ -83,7 +83,8 @@ fn walk<'a>(
 ) -> Result<(), V2CompilerError> {
     match c {
         Circuit::Wire(w) => {
-            if let Organ::EpistemicStamp { bus, .. } | Organ::EpistemicRead { bus, .. } = w.organ() {
+            if let Organ::EpistemicStamp { bus, .. } | Organ::EpistemicRead { bus, .. } = w.organ()
+            {
                 let definition = buses.entry(bus.id()).or_insert(bus);
                 verify_same_bus_geometry(definition, bus)?;
             }
@@ -163,6 +164,7 @@ struct State {
     last: usize,
     mounts: BTreeSet<(usize, MountPolicy)>,
     buses: BTreeMap<EpistemicBusId, usize>,
+    sensors: BTreeMap<portia_arch::ir_id::LocusId, usize>,
     consecutive: BTreeMap<NonZeroU64, usize>,
 }
 
@@ -191,7 +193,11 @@ fn assignments(
                     .ok_or_else(|| error("site outside checkpoint"))?
                     .get();
                 let mut consecutive = BTreeMap::new();
+                let mut sensors = BTreeMap::new();
                 if let StagePlacement::ProfileGuided { constraint, .. } = req.requested {
+                    if let Some(anchor) = constraint.sensor_anchor {
+                        sensors.insert(anchor, step);
+                    }
                     if let Some(pos) = constraint.consecutive() {
                         let Some(start) = step.checked_sub(usize::from(pos.offset)) else {
                             continue;
@@ -211,6 +217,7 @@ fn assignments(
                     last: step,
                     mounts: BTreeSet::from([(step, mount)]),
                     buses,
+                    sensors,
                     consecutive,
                 });
             }
@@ -232,6 +239,7 @@ fn assignments(
                                     .iter()
                                     .any(|(j, y)| s == j && x.co_mounted_with(*y))
                             })
+                        || !compatible(&l.sensors, &r.sensors)
                         || !compatible(&l.buses, &r.buses)
                         || !compatible(&l.consecutive, &r.consecutive)
                     {
@@ -240,6 +248,8 @@ fn assignments(
                     if states.len() >= MAX_PLACEMENT_ASSIGNMENTS {
                         return Err(error(format!("placement exceeds {MAX_PLACEMENT_ASSIGNMENTS} physical alternatives; narrow the measured candidate bands")));
                     }
+                    let mut sensors = l.sensors.clone();
+                    sensors.extend(&r.sensors);
                     let mut buses = l.buses.clone();
                     buses.extend(&r.buses);
                     let mut consecutive = l.consecutive.clone();
@@ -250,6 +260,7 @@ fn assignments(
                         steps: [l.steps.as_slice(), r.steps.as_slice()].concat(),
                         mounts: l.mounts.union(&r.mounts).copied().collect(),
                         buses,
+                        sensors,
                         consecutive,
                     });
                 }

@@ -31,6 +31,31 @@ impl Symbol {
     }
 }
 
+/// Placement names become document-owned together with their associated triggers.
+pub trait PlacementSymbols {
+    fn remap_sensor(
+        &mut self,
+        f: impl FnOnce(portia_arch::ir_id::LocusId) -> portia_arch::ir_id::LocusId,
+    );
+}
+impl PlacementSymbols for portia_core::LoopSiteCoord {
+    fn remap_sensor(
+        &mut self,
+        _: impl FnOnce(portia_arch::ir_id::LocusId) -> portia_arch::ir_id::LocusId,
+    ) {
+    }
+}
+impl PlacementSymbols for crate::ir::StagePlacement {
+    fn remap_sensor(
+        &mut self,
+        f: impl FnOnce(portia_arch::ir_id::LocusId) -> portia_arch::ir_id::LocusId,
+    ) {
+        if let Self::ProfileGuided { constraint, .. } = self {
+            constraint.sensor_anchor = constraint.sensor_anchor.map(f);
+        }
+    }
+}
+
 /// Substitutions supplied when independently authored circuit fragments intentionally share state.
 #[derive(Debug, Default, Clone)]
 pub struct IrBindings(BTreeMap<Symbol, Symbol>);
@@ -49,7 +74,10 @@ impl IrBindings {
         self.0.insert(source, target);
         Ok(())
     }
-    pub fn instantiate<P: Clone>(&self, fragment: &Circuit<P>) -> Result<Circuit<P>, String> {
+    pub fn instantiate<P: Clone + PlacementSymbols>(
+        &self,
+        fragment: &Circuit<P>,
+    ) -> Result<Circuit<P>, String> {
         let mut out = fragment.clone();
         let mut document = IrDocument::new();
         let mut bindings = self.0.clone();
@@ -160,20 +188,24 @@ impl IrDocument {
         &self,
         mut clipboard: crate::wire::PinIntentSpec,
     ) -> Result<crate::wire::PinIntentSpec, crate::error::V2CompilerError> {
+        let mut lookup = Lookup {
+            bindings: &self.published,
+            missing: None,
+        };
         for slot in &mut clipboard.slots {
-            slot.id = self.published_id(slot.id).ok_or_else(|| {
-                crate::error::V2CompilerError::WireIntegrity(
-                    "compiled clipboard absent from allocated document".into(),
-                )
-            })?;
+            slot.id = lookup.id(slot.id);
+        }
+        clipboard.map_driver_loci(|locus| lookup.id(locus));
+        if let Some(reason) = lookup.missing {
+            return Err(crate::error::V2CompilerError::WireIntegrity(reason));
         }
         Ok(clipboard)
     }
 
-    pub(super) fn encode_circuit<P>(&mut self, circuit: &mut Circuit<P>) {
+    pub(super) fn encode_circuit<P: PlacementSymbols>(&mut self, circuit: &mut Circuit<P>) {
         visit_circuit(circuit, &mut Export(self));
     }
-    pub(super) fn decode_circuit<P>(&mut self, circuit: &mut Circuit<P>) {
+    pub(super) fn decode_circuit<P: PlacementSymbols>(&mut self, circuit: &mut Circuit<P>) {
         visit_circuit(circuit, &mut Import(self));
     }
 
@@ -265,7 +297,7 @@ impl Remap for Lookup<'_> {
             return target.typed();
         }
         self.missing
-            .get_or_insert_with(|| format!("capture refers to undeclared {id}"));
+            .get_or_insert_with(|| format!("reference to undeclared {id}"));
         id
     }
 }
@@ -300,10 +332,11 @@ impl Remap for RecipeReferences<'_> {
     }
 }
 
-fn visit_circuit<P>(c: &mut Circuit<P>, map: &mut impl Remap) {
+fn visit_circuit<P: PlacementSymbols>(c: &mut Circuit<P>, map: &mut impl Remap) {
     match c {
         Circuit::Wire(w) => {
             w.trigger = map.trigger(w.trigger);
+            w.placement.remap_sensor(|l| map.id(l));
             match &mut w.organ {
                 Organ::EpistemicRead { bus, .. } | Organ::EpistemicStamp { bus, .. } => {
                     bus.id = map.id(bus.id())
@@ -320,6 +353,7 @@ fn visit_circuit<P>(c: &mut Circuit<P>, map: &mut impl Remap) {
                     ..
                 } => *key_span = KeySpanLocus::from_id(map.id(key_span.id())),
                 Organ::PinIntent { clipboard } => {
+                    clipboard.map_driver_loci(|locus| map.id(locus));
                     for slot in &mut clipboard.slots {
                         slot.id = map.id(slot.id);
                     }

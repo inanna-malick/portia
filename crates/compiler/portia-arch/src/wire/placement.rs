@@ -36,6 +36,8 @@ pub struct StageBand {
     last: VisitStepIndex,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consecutive: Option<ConsecutiveStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_anchor: Option<crate::ir_id::LocusId>,
 }
 
 #[derive(Deserialize)]
@@ -44,12 +46,14 @@ struct BandBounds {
     first: VisitStepIndex,
     last: VisitStepIndex,
     consecutive: Option<ConsecutiveStep>,
+    sensor_anchor: Option<crate::ir_id::LocusId>,
 }
 
 impl TryFrom<BandBounds> for StageBand {
     type Error = &'static str;
     fn try_from(b: BandBounds) -> Result<Self, Self::Error> {
-        let band = Self::new(b.topology, b.first, b.last)?;
+        let mut band = Self::new(b.topology, b.first, b.last)?;
+        band.sensor_anchor = b.sensor_anchor;
         match b.consecutive {
             Some(step) => band.in_sequence(step),
             None => Ok(band),
@@ -72,6 +76,7 @@ impl StageBand {
             first,
             last,
             consecutive: None,
+            sensor_anchor: None,
         })
     }
 
@@ -84,6 +89,10 @@ impl StageBand {
         }
         self.consecutive = Some(step);
         Ok(self)
+    }
+    pub fn at_sensor(mut self, anchor: crate::ir_id::LocusId) -> Self {
+        self.sensor_anchor = Some(anchor);
+        self
     }
     pub fn consecutive(self) -> Option<ConsecutiveStep> {
         self.consecutive
