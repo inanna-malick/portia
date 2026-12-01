@@ -183,8 +183,8 @@ fn build_partial_stage_manifest<'a>(
         permanent_static,
         vocab_patches: Vec::new(),
         softcapped_swiglu: None,
-        mode_grammars: gram,
         bank_release: None,
+        mode_grammars: gram,
         bisimulation_receipt: None,
     }))
 }
