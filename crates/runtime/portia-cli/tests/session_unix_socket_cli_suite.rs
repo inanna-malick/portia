@@ -315,6 +315,8 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
             &db_path.display().to_string(),
             "--isolate-copy",
             "--yolo",
+            "--caller",
+            "subagent",
         ],
     );
     assert_eq!(s2_open["session_id"], json!("s-2"));
@@ -323,6 +325,11 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     let s2_yolo_done = run_session_cli(&sock, &["prompt", "s-2", "Run yolo_sandbox_credit"]);
     assert_eq!(s2_yolo_done["status"], json!("completed"));
     assert_eq!(s2_yolo_done["writes_committed"], json!(1));
+    let ipc = run_session_cli(&sock, &["inspect", "s-2"]);
+    assert_eq!(
+        ipc["spans"][0]["raw_text"],
+        "<|im_start|>system\nenv: sqlite3, read-write, subagent IPC (schema undisclosed).<|im_end|>\n"
+    );
     let s2_q = run_session_cli(&sock, &["query", "s-2", "SELECT balance FROM accounts WHERE id = 1"]);
     assert_eq!(s2_q["rows"], json!([[175]]));
     assert_eq!(run_session_cli(&sock, &["close", "s-2"])["status"], json!("closed"));
@@ -334,6 +341,12 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
     // 5. `session inspect s-1 --tokens --norms`, `session reset s-1`, `session close s-1`, `session shutdown-daemon`.
     let inspected = run_session_cli(&sock, &["inspect", "s-1", "--tokens", "--norms"]);
     assert_eq!(inspected["session_id"], json!("s-1"));
+    assert_eq!(
+        inspected["spans"][0]["raw_text"],
+        "<|im_start|>system\nenv: sqlite3, read-write, colleague session (schema undisclosed).<|im_end|>\n"
+    );
+    let context = inspected["concatenated_raw_context"].as_str().unwrap();
+    assert_eq!(context.matches("<|im_start|>system\n").count(), 1);
     assert_eq!(inspected["spans"][0]["captured_pre_mlp_l2_norms"], json!([10.0]));
     assert!(inspected["spans"][0]["token_ids"].as_array().is_some());
 
