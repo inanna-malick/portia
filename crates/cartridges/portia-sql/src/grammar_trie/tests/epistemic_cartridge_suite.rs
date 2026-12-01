@@ -80,8 +80,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     driver.set_write_policy(portia_core::SessionWritePolicy::ReadOnly).unwrap();
     assert_eq!(
         driver.payload_grammar_spec(Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\"".to_string()
+        GrammarCartridgeSpec::lark(
+            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\""
         ),
         "Turn-0 undiscovered catalog must require full SHOW TABLES; before narrowing with LIKE"
     );
@@ -616,7 +616,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
         relay.active_span_cartridge(&grammar),
         SpanCartridge::new(
             CartridgeBank::Base,
-            GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string()),
+            GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK),
         )
     );
     relay
@@ -662,8 +662,8 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\"".to_string()
+        GrammarCartridgeSpec::lark(
+            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\""
         )
     );
     assert!(compile_epistemic_span_grammar(&unprobed_unknown_catalog, Mode::Read).is_err());
@@ -676,8 +676,8 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     );
     assert_eq!(
         compile_epistemic_span_grammar(&unprobed_with_table_hints, Mode::Probe).unwrap(),
-        GrammarCartridgeSpec::LarkGrammar(
-            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\"".to_string()
+        GrammarCartridgeSpec::lark(
+            "start: (\"SHOW TABLES\" | \"show tables\") \";\\n</sql>\""
         )
     );
 

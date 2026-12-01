@@ -11,6 +11,23 @@ mod scanners_and_wire;
 mod schedule_and_bounds;
 
 #[test]
+fn stored_lark_reuses_the_source_buffer_and_preserves_its_wire_format() {
+    let source = String::from("start: \"SELECT\"");
+    let original = source.as_ptr();
+    let spec = GrammarCartridgeSpec::lark(source);
+    let cloned = spec.clone();
+    for mounted in [&spec, &cloned] {
+        let Some(std::borrow::Cow::Borrowed(text)) = mounted.to_llguidance_lark() else {
+            panic!("stored Lark must borrow its source");
+        };
+        assert_eq!(text.as_ptr(), original);
+    }
+    let json = serde_json::json!({"kind": "lark_grammar", "spec": "start: \"SELECT\""});
+    assert_eq!(serde_json::to_value(&cloned).unwrap(), json);
+    assert_eq!(serde_json::from_value::<GrammarCartridgeSpec>(json).unwrap(), spec);
+}
+
+#[test]
 fn relay_machine_consumes_close_bracket_under_orient_and_switches_on_newline() {
     let mut relay = RelayMachine::new(portia_sql_types::lexer::sql_has_unclosed_quote);
     assert_eq!(relay.active_pen(), PenOwner::HarnessPen);
@@ -221,9 +238,8 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
         }
         fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
             match mode {
-                Mode::Probe => GrammarCartridgeSpec::LarkGrammar(
-                    "start: \"SELECT name FROM sqlite_master WHERE type = 'table';\\n</sql>\""
-                        .to_string(),
+                Mode::Probe => GrammarCartridgeSpec::lark(
+                    "start: \"SELECT name FROM sqlite_master WHERE type = 'table';\\n</sql>\"",
                 ),
                 Mode::Ask => GrammarCartridgeSpec::JsonSchema(serde_json::json!({
                     "type": "object",
@@ -265,7 +281,7 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
         Some("start: \" PROBE]\" | \" ASK]\" | \"quote\\\"slash\\\\nl\\ncr\\r\"")
     );
 
-    let lark_spec = GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string());
+    let lark_spec = GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK);
     assert_eq!(
         lark_spec.to_llguidance_lark().as_deref(),
         Some(PLAN_BODY_SINGLE_LINE_LARK)
@@ -332,7 +348,7 @@ fn active_span_cartridge_mounts_universal_three_phase_grammars_and_lowers_to_lar
         relay.active_span_cartridge(&mock),
         SpanCartridge::new(
             CartridgeBank::Base,
-            GrammarCartridgeSpec::LarkGrammar(PLAN_BODY_SINGLE_LINE_LARK.to_string()),
+            GrammarCartridgeSpec::lark(PLAN_BODY_SINGLE_LINE_LARK),
         )
     );
 

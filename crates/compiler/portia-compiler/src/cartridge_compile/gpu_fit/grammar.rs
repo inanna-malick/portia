@@ -34,7 +34,8 @@ impl NativeGrammarProgram {
                 }
                 _ => GrammarUnderTest::Lark(
                     spec.to_llguidance_lark()
-                        .context("grammar-only override must constrain its declared mode")?,
+                        .context("grammar-only override must constrain its declared mode")?
+                        .into_owned(),
                 ),
             };
             GrammarVerifier::new(harness.clone(), grammar)
