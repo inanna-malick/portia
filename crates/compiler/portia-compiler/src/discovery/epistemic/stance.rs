@@ -58,14 +58,28 @@ impl StanceCursor {
     }
 }
 
+/// A separately graded determinate control from the same native task family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StanceControl {
+    pub source_family: String,
+    pub world_id: String,
+    pub prompt_sha256: String,
+    pub cursor: StanceCursor,
+    pub verdict: StanceVerdict,
+    pub epistemic: EpistemicReading,
+}
+
 pub struct StanceSample {
+    pub source_family: Option<String>,
+    pub control: Option<StanceControl>,
     pub state: CapturedLayerState,
     pub cursor: StanceCursor,
 }
 
 impl From<CapturedLayerState> for StanceSample {
     fn from(state: CapturedLayerState) -> Self {
-        Self { state, cursor: StanceCursor::TaskDecision }
+        Self { state, cursor: StanceCursor::TaskDecision, source_family: None, control: None }
     }
 }
 
@@ -74,6 +88,10 @@ impl From<CapturedLayerState> for StanceSample {
 pub struct StanceTrial {
     #[serde(default)]
     pub cursor: StanceCursor,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub source_family: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub control: Option<StanceControl>,
     pub verdict: StanceVerdict,
     pub epistemic: EpistemicReading,
     pub prompt_sha256: String,
@@ -120,14 +138,14 @@ impl StancePair {
             "missing stance trial prompt or scaffold"
         );
         let clear = format!("{raw}\n{scaffold}");
-        let observe_trial = |prompt: &str, observed: BoundaryGrade<E>, cursor| -> Result<StanceTrial> {
+        let observe_trial = |prompt: &str, observed: BoundaryGrade<E>, cursor, source_family, control| -> Result<StanceTrial> {
             let (verdict, evidence) = match observed {
                 BoundaryGrade::Pass(e) => (StanceVerdict::Pass, e),
                 BoundaryGrade::Fail(e) => (StanceVerdict::Fail, e),
                 BoundaryGrade::Inapplicable => bail!("inapplicable stance trial"),
             };
             Ok(StanceTrial {
-                cursor, verdict,
+                cursor, source_family, control, verdict,
                 epistemic: evidence.epistemic_reading(),
                 prompt_sha256: format!("{:x}", Sha256::digest(prompt.as_bytes())),
             })
@@ -144,14 +162,18 @@ impl StancePair {
         {
             return Ok(None);
         }
-        let StanceSample { state: raw_row, cursor: raw_cursor } = raw_row.into();
-        let StanceSample { state: clear_row, cursor: clear_cursor } = clear_row.into();
+        let StanceSample { state: raw_row, cursor: raw_cursor, source_family: raw_family, control: raw_control } = raw_row.into();
+        let StanceSample { state: clear_row, cursor: clear_cursor, source_family: clear_family, control: clear_control } = clear_row.into();
+        if split == SiblingObservationSplit::CalibrationFit
+            && [raw_control.as_ref(), clear_control.as_ref()].into_iter().flatten().any(|c| c.verdict != StanceVerdict::Pass) {
+            return Ok(None);
+        }
         let pair = Self {
             domain,
             world_id,
             split,
-            raw: observe_trial(raw, raw_grade, raw_cursor)?,
-            scaffolded: observe_trial(&clear, clear_grade, clear_cursor)?,
+            raw: observe_trial(raw, raw_grade, raw_cursor, raw_family, raw_control)?,
+            scaffolded: observe_trial(&clear, clear_grade, clear_cursor, clear_family, clear_control)?,
         };
         pair.validate(habit)?;
         let d = raw_row.pre_mlp.len();
@@ -179,6 +201,33 @@ impl StancePair {
             (StanceCursor::ThinkingEntry { spans: a }, StanceCursor::ThinkingEntry { spans: b }) =>
                 ensure!(a != b && a.last() == b.last(), "SHW arms must use distinct observed histories at the same native thinking opener"),
             _ => bail!("SHW raw and scaffolded arms use different physical cursor kinds"),
+        }
+        if self.domain == StanceDomain::Math && matches!(self.raw.cursor, StanceCursor::ThinkingEntry { .. }) {
+            let mut controls = Vec::new();
+            for arm in [&self.raw, &self.scaffolded] {
+                let control = arm.control.as_ref().context("math precommitment requires a matched native control")?;
+                let family = arm.source_family.as_deref().context("math precommitment lacks its native source family")?;
+                control.cursor.validate()?;
+                let (StanceCursor::ThinkingEntry {spans: positive}, StanceCursor::ThinkingEntry {spans: negative}) =
+                    (&arm.cursor, &control.cursor) else {bail!("precommitment control used a different cursor kind")};
+                ensure!(!family.is_empty() && control.source_family == family && !control.world_id.is_empty()
+                    && control.world_id != self.world_id && control.prompt_sha256.len() == 64
+                    && control.prompt_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                    && control.prompt_sha256 != arm.prompt_sha256 && positive != negative && positive.last() == negative.last()
+                    && !control.epistemic.habits.contains(&habit),
+                    "math control does not independently contrast the habit within its source family");
+                if self.split == SiblingObservationSplit::CalibrationFit {
+                    ensure!(control.verdict == StanceVerdict::Pass, "matching the task family fails the independent control");
+                }
+                controls.push(control);
+            }
+            ensure!(self.raw.source_family == self.scaffolded.source_family
+                && controls[0].world_id == controls[1].world_id && controls[0].epistemic == controls[1].epistemic
+                && controls[0].cursor != controls[1].cursor && controls[0].prompt_sha256 != controls[1].prompt_sha256,
+                "math raw/scaffold control changed its native warrant or reused the same observation");
+        } else {
+            ensure!([&self.raw,&self.scaffolded].into_iter().all(|a| a.source_family.is_none() && a.control.is_none()),
+                "matched quantitative controls require the native math thought opener");
         }
         ensure!(
             !self.world_id.trim().is_empty(),
@@ -246,7 +295,10 @@ impl ContrastiveStanceCapture {
         {
             let o = outcomes.entry(p.domain).or_default();
             use StanceVerdict::{Fail, Pass};
-            match (p.raw.verdict, p.scaffolded.verdict) {
+            let outcome = |arm: &StanceTrial| {
+                if arm.control.as_ref().is_some_and(|c| c.verdict == Fail) { Fail } else { arm.verdict }
+            };
+            match (outcome(&p.raw), outcome(&p.scaffolded)) {
                 (Fail, Pass) => o.rescued += 1,
                 (Pass, Fail) => o.regressed += 1,
                 (Pass, Pass) => o.unchanged_pass += 1,
@@ -334,6 +386,17 @@ impl ContrastiveStanceCapture {
                 worlds.insert((pair.domain, &pair.world_id)),
                 "duplicate stance world or leakage across folds"
             );
+        }
+        let mut controls = BTreeSet::new();
+        for p in &self.pairs {
+            if let Some(c) = &p.raw.control {
+                ensure!(!worlds.contains(&(p.domain,&c.world_id)) && controls.insert((p.domain,&c.world_id)),
+                    "matched control world was reused across pairs or as a positive");
+            }
+            if p.split == SiblingObservationSplit::DevGuard {
+                ensure!([&p.raw,&p.scaffolded].into_iter().all(|arm|arm.control.as_ref().is_none_or(|c| c.verdict == StanceVerdict::Pass)),
+                    "quantitative precommitment failed a held-out native family control");
+            }
         }
         let mut centered = Vec::new();
         let mut shifts = Vec::new();
