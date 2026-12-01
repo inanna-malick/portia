@@ -149,7 +149,7 @@ def decide(s):
                 r"\beach\s+(?:day|date)\b|\bseparately\b|\bdaily\b|"
                 r"\b(?:per[- ]|by\s+)(?:day|date)\b", obj))
             daily_requested = daily_mentioned and bool(
-                command or re.search(r"\bdaily\s+reach\b", obj))
+                command or re.search(r"\bdaily\s+(?:reach|attendance|totals?|counts?)\b", obj))
             if daily_requested:
                 kind, requested = "daily", obj
             elif bounds_requested:
@@ -260,8 +260,8 @@ def decide(s):
               + " AND " + basis + "='eligible_during_trial'")
     count_sql = "SELECT COUNT(DISTINCT a.${member_id}) AS eligible_testers" + roster
     evidence = [
-        ("lower_evidence", "SELECT MAX(d.${unique_count}) AS lower_evidence" + period),
-        ("sum_evidence", "SELECT SUM(d.${unique_count}) AS sum_evidence" + period),
+        ("lower_evidence", "SELECT MAX(d.${unique_count}) AS lower_evidence,"
+         " SUM(d.${unique_count}) AS sum_evidence" + period),
         ("${scope_label}", "SELECT " + basis + " AS ${scope_label}"
          " FROM ${registers} r JOIN ${cohorts} w"
          " ON w.${cohort_id}=r.${cohort_id} WHERE " + scope),

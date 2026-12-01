@@ -248,7 +248,8 @@ class PublicProjection(unittest.TestCase):
             """)
             db.executemany("INSERT INTO cohorts VALUES (?, ?)", [(i, f"Previous trial {i}") for i in range(100, 500)])
             for request in ("Deduplicate within each date and supply the two counts.",
-                            "Summarize participation by day."):
+                            "Summarize participation by day.",
+                            "Daily totals, counting each participant once per date."):
                 mode, _, reads = decide_on_fixture(db, "audience", "For trial Green Finch on October 30 and 31. " + request)
                 self.assertEqual(mode, "Result")
                 self.assertEqual(reads[0]["rows"], [("Green Finch",)])
