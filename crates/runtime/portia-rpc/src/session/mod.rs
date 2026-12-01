@@ -147,7 +147,6 @@ impl ManagedSqlSession {
             .resolved_model_family
             .as_ref()
             .map_or_else(|| worker_model_id.clone(), portia_core::ModelFamily::canonical_id);
-        driver.configure_for_model(&resolved_family);
         let model_scale = ModelScaleSpec::resolve(&resolved_family,
             worker
                 .provenance

@@ -292,7 +292,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: Default::default(),
     };

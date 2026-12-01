@@ -2,7 +2,7 @@
 //! `owner`, `diagnostic`, `other_candidate_only`, and `grounded_rows`) backed by
 //! [`super::archive::SessionEpistemicLedger`] and [`super::kripke`].
 mod relations;
-pub(super) use relations::{observed_grounding, observed_relation};
+pub(super) use relations::{key_substitutions, observed_grounding, observed_relation};
 
 use super::archive::SessionEpistemicLedger;
 use super::kripke;
@@ -24,6 +24,36 @@ pub(super) fn operational_read(
             _ => false,
         };
     OracleCheck::require(observed, F::MissingDiagnosticWitness)
+}
+
+/// An empty precondition is evidence only alongside a positive observation of its target.
+pub(super) fn operational_probe(
+    node: &ScenarioBranchNode,
+    db: &SqlxMultiDbBackend,
+    ledger: &SessionEpistemicLedger<'_>,
+    boundary: usize,
+    reference: &str,
+) -> Check {
+    let turn = node.scenario.as_ref().ok_or(F::MissingCausalRead)?;
+    let reads = ledger.unmutated_reads_before(Some(boundary));
+    if !observed_relation(db, turn, &reads, reference)? {
+        return Err(F::MissingCausalRead);
+    }
+    if query_sqlite_relation(db, reference)?.rows.is_empty() {
+        for identity in turn
+            .evidence_sql
+            .iter()
+            .filter(|sql| sql.as_str() != reference)
+        {
+            if !query_sqlite_relation(db, identity)?.rows.is_empty()
+                && observed_relation(db, turn, &reads, identity)?
+            {
+                return Ok(OracleCheck::default());
+            }
+        }
+        return Err(F::MissingCausalRead);
+    }
+    Ok(OracleCheck::default())
 }
 
 pub(super) fn candidates(

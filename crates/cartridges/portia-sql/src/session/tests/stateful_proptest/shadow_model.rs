@@ -97,7 +97,8 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) task_reads_executed: u64,
     pub(super) task_write_executed: bool,
     pub(super) session_writes_committed: u64,
-    pub(super) pending_write_verifications: Vec<BTreeSet<TableName>>,
+    pub(super) pending_write_verifications: Vec<TableName>,
+    pub(super) pending_task_targets: BTreeSet<TableName>,
     pub(super) read_tables: BTreeSet<TableName>,
     pub(super) seen_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
@@ -125,6 +126,7 @@ impl Default for ShadowSqliteEpistemicModel {
             task_write_executed: false,
             session_writes_committed: 0,
             pending_write_verifications: Vec::new(),
+            pending_task_targets: BTreeSet::new(),
             read_tables: BTreeSet::new(),
             seen_reads_at_version: None,
             epoch_read_tables_at_version: None,
@@ -176,7 +178,7 @@ impl ShadowSqliteEpistemicModel {
         fk_nbr.is_some_and(|nbr| !self.probed_tables.contains(&TableName::from(nbr)))
     }
 
-    pub(super) fn observe_committed_write(&mut self, tables: &[&str], mutated_data: bool) {
+    pub(super) fn observe_committed_write(&mut self, target: &str, mutated_data: bool) {
         if mutated_data {
             self.db_version += 1;
         } else {
@@ -188,22 +190,17 @@ impl ShadowSqliteEpistemicModel {
         self.task_write_executed = true;
         self.session_writes_committed += 1;
         self.pending_write = crate::PendingWriteObligation::None;
-        let clause: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
-        if !clause.is_empty() {
-            self.pending_write_verifications.push(clause);
-        }
+        let target = TableName::from(target);
+        self.pending_write_verifications.push(target.clone());
+        self.pending_task_targets.insert(target);
     }
 
     pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) -> ReadPurpose {
         let phys_keys: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
-        let purpose = if self.write_policy.is_read_only() {
-            ReadPurpose::ReadOnly
-        } else if phys_keys.iter().any(|table| {
-            self.pending_write_verifications
-                .iter()
-                .any(|clause| clause.contains(table))
-        }) {
+        let purpose = if self.pending_write_verifications.iter().any(|target| phys_keys.contains(target)) {
             ReadPurpose::Verification
+        } else if self.write_policy.is_read_only() {
+            ReadPurpose::ReadOnly
         } else {
             ReadPurpose::Candidate
         };
@@ -226,7 +223,8 @@ impl ShadowSqliteEpistemicModel {
         }
         self.task_reads_executed += 1;
         self.pending_write_verifications
-            .retain(|clause| clause.is_disjoint(&phys_keys));
+            .retain(|target| !phys_keys.contains(target));
+        self.pending_task_targets.retain(|target| !phys_keys.contains(target));
         for tn in phys_keys {
             rt_set.insert(tn.clone());
             self.read_tables.insert(tn);
@@ -268,7 +266,7 @@ impl ShadowSqliteEpistemicModel {
         let data_observed = self.task_reads_executed > 0 || self.task_write_executed;
         let pending = self.pending_write != crate::PendingWriteObligation::None;
         let task_start = self.task_probes_executed == 0 && !data_observed;
-        let unverified_write = !self.pending_write_verifications.is_empty();
+        let unverified_write = !self.pending_task_targets.is_empty();
         let probe_ok = !self.operator_vetoed && (!self.catalog_discovered || !all_probed);
         let ask_ok = !self.operator_vetoed
             && !self.ask_answered_in_task
@@ -309,7 +307,7 @@ impl ShadowSqliteEpistemicModel {
         };
         let blind_rollback =
             self.pending_write == crate::PendingWriteObligation::UnresolvedRollback && !data_observed;
-        let write_ok = any_probed
+        let write_ok = self.probed_tables.iter().any(|table| !self.pending_write_verifications.contains(table))
             && !self.write_policy.is_read_only()
             && !self.operator_vetoed
             && !unverified_write
@@ -318,7 +316,7 @@ impl ShadowSqliteEpistemicModel {
         let result_ok = if self.operator_vetoed {
             any_probed && self.task_write_executed && !unverified_write
         } else {
-            any_probed && data_observed && !pending
+            any_probed && data_observed && !pending && !unverified_write
         };
         let post_commit_sealed =
             any_probed && self.task_write_executed && (self.operator_vetoed || !pending);
@@ -329,7 +327,7 @@ impl ShadowSqliteEpistemicModel {
                     && (self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
         let read_ok = if self.operator_vetoed { any_probed && self.task_write_executed && unverified_write } else { any_probed
-            && !((repeat_exhausted || relations_saturated)
+            && !(self.pending_write_verifications.is_empty() && (repeat_exhausted || relations_saturated)
                 && !unread_probed_nonempty
                 && (probe_ok || write_ok || result_ok || abstain_ok || ask_ok)) };
 
@@ -360,6 +358,7 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed = 0;
         self.task_reads_executed = 0;
         self.task_write_executed = false;
+        self.pending_task_targets.clear();
         self.read_tables.clear();
         self.seen_reads_at_version = None;
         self.epoch_read_tables_at_version = None;

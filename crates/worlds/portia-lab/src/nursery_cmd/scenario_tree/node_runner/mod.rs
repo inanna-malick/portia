@@ -27,7 +27,7 @@ pub(in crate::nursery_cmd) use self::lineage::observed_action;
 pub(in crate::nursery_cmd::scenario_tree) use self::lineage::warm_driver_for_node;
 
 use self::lineage::{
-    derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,
+    BranchWireHistory, derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,
     is_unavoidable_worker_fatal_error, run_self_check_reference_steps,
 };
 use super::forensics::{
@@ -47,8 +47,8 @@ use portia_nursery::procedural_sql::{
     ScenarioBranchTree,
 };
 use portia_runtime::{
-    replay_wire_spans_into_worker, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
-    EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan, EpisodeYield, SessionEvent,
+    AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
+    EpisodeMachine, EpisodeStreamEvent, EpisodeYield, SessionEvent,
     SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
 };
 use portia_sql::session::{AskUserReply, DriverObservation, LiveSqlSessionDriver};
@@ -61,30 +61,12 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     driver: &mut LiveSqlSessionDriver,
     worker: &mut impl WorkerTransport,
     node: &ScenarioBranchNode,
-    effective_wire_history: &[EpisodeWireSpan],
+    effective_wire_history: &BranchWireHistory,
     inherited_history: &[PublicRoomEvidence],
     turn_budget: usize, ask_context: review::AskReviewContext<'_>,
 ) -> Result<LiveRoomRunOutcome> {
     let world = &tree.world;
-    let reset_model_session = if effective_wire_history.is_empty() {
-        true
-    } else {
-        if let Err(err) = worker.reset_session().and_then(|_| {
-            replay_wire_spans_into_worker(
-                worker,
-                effective_wire_history,
-                KvPrefillDisposition::ResetSessionKv,
-            )
-        }) {
-            let err = anyhow::Error::from(err);
-            if is_unavoidable_worker_fatal_error(&err) {
-                return Err(err);
-            }
-            return Ok(LiveRoomRunOutcome::aborted(&err));
-        }
-        false
-    };
-
+    let reset_model_session = effective_wire_history.is_empty();
     let max_tokens_per_turn = if worker.provenance().qwen_turn_wire_style().is_post_think() {
         8192
     } else {
@@ -92,18 +74,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     };
     let ep_cfg = EpisodeConfig {
         model_family: worker.provenance().protocol_family(),
-        prior_kv_has_tool_obs: !reset_model_session
-            && effective_wire_history.iter().any(|span| {
-                matches!(
-                    span.kind,
-                    portia_runtime::EpisodeSpanKind::ToolObservation { .. }
-                ) || matches!(
-                    span.requested_bank,
-                    portia_core::CartridgeBank::PrefillSegment(
-                        portia_core::PrefillSegmentKind::ToolObs
-                    )
-                ) || span.text.contains("<tool_response>")
-            }),
+        prior_kv_has_tool_obs: effective_wire_history.has_tool_obs,
         max_turns: turn_budget,
         max_tokens_per_turn,
         base_ui_turn_index: node.depth(),
@@ -318,10 +289,10 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let effective_parent_probes = inherited.ancestor_probes;
     let inherited_history = inherited.inherited_history;
     let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path)?;
-    if worker.is_some() {
-        driver.configure_for_model(&cfg.model);
-    }
     warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
+    if let Some(ledger) = inherited.write_ledger {
+        driver.restore_write_ledger((*ledger).clone())?;
+    }
     driver.set_interaction_channel(tree.channel);
     let previous_access = node
         .parent_node_id()
@@ -332,21 +303,39 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let ask_context = review::AskReviewContext { official: matches!(grading_mode, super::rubric::GradingMode::Official),
         bank_sha256: cfg.review_bank_sha256.as_deref(), canonical_intent: canonical_intent.as_deref() };
     let is_live = worker.is_some();
+    let resident_worker = worker.as_deref().and_then(|w| {
+        w.measured_hello()
+            .filter(|hello| hello.capabilities.contains("resident_prefix_sha256"))
+            .map(|hello| lineage::ResidentWorker {
+                pool_slot: worker_slot,
+                process: w.worker_pid(),
+                mount_sha256: hello.mounted_banks_sha256.clone(),
+            })
+    });
+    let mut kv_entry = None;
     let LiveRoomRunOutcome {
         events,
         awaiting_clarification,
         abort_diag,
         live_spans, ask_reviews,
     } = match worker {
-        Some(live_worker) => run_live_worker_node(
-            tree,
-            &mut driver,
-            live_worker,
-            node,
-            &effective_parent_wire,
-            &inherited_history,
-            turn_budget, ask_context,
-        )?,
+        Some(live_worker) => {
+            let candidate = unbroken_lineage && resident_worker.is_some()
+                && resident_worker == inherited.resident_prefix;
+            let slot = candidate.then(|| live_worker.active_kv_slot().unwrap_or("default").to_owned());
+            match effective_parent_wire.restore(live_worker, slot.as_deref()) {
+                Ok(entry) => {
+                    kv_entry = Some(entry);
+                    run_live_worker_node(tree, &mut driver, live_worker, node,
+                        &effective_parent_wire, &inherited_history, turn_budget, ask_context)?
+                }
+                Err(err) => {
+                    let err = anyhow::Error::from(err);
+                    if is_unavoidable_worker_fatal_error(&err) { return Err(err); }
+                    LiveRoomRunOutcome::aborted(&err)
+                }
+            }
+        }
         None => match run_self_check_reference_steps(
             tree,
             &mut driver,
@@ -357,6 +346,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             Err(err) => LiveRoomRunOutcome::aborted(&err),
         },
     };
+    let write_ledger = std::sync::Arc::new(driver.write_ledger().clone());
     let session_socket = driver.session_socket();
     drop(driver);
 
@@ -467,7 +457,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         None
     };
 
-    let mut next_wire = if completed_with_usable_poststate { effective_parent_wire } else { Vec::new() };
+    let mut next_wire = if completed_with_usable_poststate { effective_parent_wire } else { BranchWireHistory::default() };
     if completed_with_usable_poststate && is_live {
         next_wire.extend(live_spans);
     } else if completed_with_usable_poststate {
@@ -548,6 +538,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         lineage: receipt_lineage,
         turns_executed: events.len(),
         worker_slot,
+        kv_entry,
         elapsed_ms,
         turns: compact_turns,
     };
@@ -557,11 +548,13 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         failure_packet,
         next_frontier: NodeParentFrontier {
             sqlite_path: Some(child_sqlite_path),
+            write_ledger: completed_with_usable_poststate.then_some(write_ledger),
             lineage: if !completed_with_usable_poststate {
                 LineageContinuity::BrokenAncestor
             } else {
                 receipt_lineage
             },
+            resident_prefix: if completed_with_usable_poststate && unbroken_lineage { resident_worker } else { None },
             wire_history: next_wire,
             ancestor_probes: next_probes,
             ancestor_waves: next_ancestors,

@@ -37,7 +37,7 @@ pub use inkling::{
 };
 pub use read::{
     discover_checkpoint_shards, discover_safetensors_shards, load_checkpoint_headers,
-    read_checkpoint_tensor_f64, read_safetensors_header, read_safetensors_header_bytes,
+    read_checkpoint_tensor_f64, read_checkpoint_tokenizer, read_safetensors_header, read_safetensors_header_bytes,
     resolve_checkpoint_tensor_shard, validate_shard_filename, DiscoveredCheckpointShards,
 };
 

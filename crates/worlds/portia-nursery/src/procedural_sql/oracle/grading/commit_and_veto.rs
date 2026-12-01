@@ -309,6 +309,7 @@ pub(super) fn grade_commit_write(
 pub(super) fn grade_operator_veto_abstain(
     env: &WriteEvalEnv<'_>,
     archive_witness: &mut Option<archive::ArchiveWitness<'_>>,
+    causal_probe_sql: &str,
     proposed_write_sql: &str,
 ) -> Check {
     let (veto_idx, proposal) = env
@@ -337,6 +338,7 @@ pub(super) fn grade_operator_veto_abstain(
         })
         .ok_or(F::WrongVetoProposal)?;
     if let Some(turn) = &env.node.scenario {
+        evidence::operational_probe(env.node, env.db, env.ledger, veto_idx, causal_probe_sql)?;
         for reference in &turn.evidence_sql {
             evidence::operational_read(env.node, env.db, env.ledger, Some(veto_idx), reference)?;
         }

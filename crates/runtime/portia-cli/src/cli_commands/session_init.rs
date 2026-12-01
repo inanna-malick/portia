@@ -113,15 +113,6 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     driver.set_interaction_channel(runtime.policy.caller);
     let redacted_db = driver.backend().working_db_display().clone();
     let worker = launch.spawn(write_policy)?;
-    driver.configure_for_model(
-        worker
-            .provenance
-            .resolved_model_family
-            .as_ref()
-            .map(portia_core::ModelFamily::canonical_id)
-            .as_deref()
-            .unwrap_or(&launch.model),
-    );
     Ok(HeadlessSqlSession {
         driver,
         worker,

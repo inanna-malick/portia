@@ -7,8 +7,8 @@ use crate::engine::{scalar_from_wire_json, SqlRow};
 use crate::schema::TableSchema;
 use crate::session::observation::{TableName, TableSchemaInfo};
 use crate::{
-    compile_epistemic_span_grammar_with_tier, CatalogDiscovery, EpistemicSqlGrammarCartridge,
-    SessionMutability, SqlQueryBudget,
+    compile_epistemic_span_grammar, CatalogDiscovery, EpistemicSqlGrammarCartridge,
+    SessionMutability, SqlDialectKind, SqlQueryBudget,
 };
 use anyhow::Result;
 use portia_core::{LegalModeSet, Mode, WriteConfirmState};
@@ -133,7 +133,7 @@ impl LiveSqlSessionDriver {
         self.catalog_discovered = false;
         self.catalog_page_blocked_by_budget = false;
         self.surfaced_table_names.clear();
-        self.probed_table_names.clear();
+        self.disclosed_schemas.clear();
         self.invalidate_catalog_metadata_cache();
     }
 
@@ -143,8 +143,8 @@ impl LiveSqlSessionDriver {
     }
 
     #[must_use]
-    pub const fn probed_table_names(&self) -> &BTreeSet<TableName> {
-        &self.probed_table_names
+    pub fn probed_table_names(&self) -> BTreeSet<TableName> {
+        self.disclosed_schemas.keys().cloned().collect()
     }
 
     #[must_use]
@@ -156,9 +156,32 @@ impl LiveSqlSessionDriver {
         let schemas = self.inspect_schema_metadata()?;
         self.catalog_discovered = true;
         for sc in schemas {
-            let tbl = self.dialect_table_name(sc.table_name);
+            let tbl = self.dialect_table_name(&sc.table_name);
             self.surfaced_table_names.insert(tbl.clone());
-            self.probed_table_names.insert(tbl);
+            self.disclosed_schemas.insert(tbl, sc);
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_probed_relations<'a>(
+        &self,
+        relations: impl IntoIterator<Item = &'a crate::QualifiedTableRef>,
+    ) -> Result<()> {
+        let mut active_schema = None;
+        for relation in relations {
+            let name = self.dialect_table_name(&relation.table);
+            anyhow::ensure!(self.disclosed_schemas.contains_key(&name), "Relation is outside the probed catalog");
+            if let Some(schema) = &relation.schema {
+                if active_schema.is_none() {
+                    active_schema = Some(self.backend.active_schema_name()?);
+                }
+                let active = active_schema.as_deref().unwrap_or_default();
+                let matches = match self.dialect() {
+                    SqlDialectKind::Sqlite => schema.eq_ignore_ascii_case(active),
+                    SqlDialectKind::Postgres | SqlDialectKind::MySql => schema == active,
+                };
+                anyhow::ensure!(matches, "Relation is outside the probed catalog");
+            }
         }
         Ok(())
     }
@@ -170,8 +193,8 @@ impl LiveSqlSessionDriver {
         let probed_schemas: Vec<TableSchema> = all_schemas
             .into_iter()
             .filter(|s| {
-                self.probed_table_names
-                    .contains(&self.dialect_table_name(s.table_name.as_str()))
+                self.disclosed_schemas
+                    .contains_key(&self.dialect_table_name(s.table_name.as_str()))
             })
             .collect();
         Ok((all_table_names, probed_schemas))
@@ -199,7 +222,7 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
-        self.phase_at_observed_epoch(self.active_epoch(), self.probed_table_names.len())
+        self.phase_at_observed_epoch(self.active_epoch(), self.disclosed_schemas.len())
     }
 
     fn phase_at_observed_epoch(
@@ -258,6 +281,7 @@ impl LiveSqlSessionDriver {
                 SessionMutability::ReadWrite
             },
             executed_epoch_reads: &executed_epoch_reads,
+            pending_write_targets: &self.write_ledger.pending_write_verifications,
             rejected_epoch_writes: &rejected_epoch_writes,
         };
         Ok(f(&cart))
@@ -271,7 +295,7 @@ impl LiveSqlSessionDriver {
 
     pub fn payload_grammar_spec(&self, mode: Mode) -> Result<portia_core::GrammarCartridgeSpec> {
         self.with_epistemic_cartridge(|cart| {
-            compile_epistemic_span_grammar_with_tier(cart, mode, self.read_grammar_tier)
+            compile_epistemic_span_grammar(cart, mode)
         })?
     }
 
@@ -286,7 +310,7 @@ impl LiveSqlSessionDriver {
             let mut specs_by_mode = BTreeMap::new();
             for &mode in legal_modes.as_slice() {
                 let spec =
-                    compile_epistemic_span_grammar_with_tier(cart, mode, self.read_grammar_tier)?;
+                    compile_epistemic_span_grammar(cart, mode)?;
                 specs_by_mode.insert(mode, spec);
             }
             Ok((legal_modes, specs_by_mode))

@@ -1,6 +1,6 @@
 //! Release-gated CPU replay of sealed operational rooms through the normal live worker runner.
 use crate::nursery_cmd::{
-    oracle_capture::run_signed_wire_capture,
+    oracle_capture::{run_signed_wire_capture, signed_attendance_tree},
     scenario_tree::{
         bank_io::{load_scenario_bank_json, NurseryScenarioBankJson},
         node_runner::{execute_single_scenario_node, with_phase_observer, NodeParentFrontier},
@@ -74,6 +74,8 @@ enum Case {
     Veto,
     Revise,
     TaskstartGreeting,
+    AccessAncestor,
+    AccessChange,
 }
 
 struct Branch<'a> {
@@ -208,13 +210,66 @@ impl WireRun<'_> {
             drop(worker);
             let trace = &outcome.receipt;
             let next = outcome.next_frontier;
-            let start = next.wire_history.iter().position(|span| {
+            let wire: Vec<_> = next.wire_history.iter().cloned().collect();
+            let start = wire.iter().position(|span| {
                 matches!(span.kind,
-                EpisodeSpanKind::UserPromptSegment { turn_index, .. } if turn_index == node.depth())
+                EpisodeSpanKind::UserPromptSegment { turn_index, .. } |
+                EpisodeSpanKind::EnvironmentSocket { turn_index, .. } if turn_index == node.depth())
             });
-            let (input_spans, spans) = next
-                .wire_history
-                .split_at(start.unwrap_or(next.wire_history.len()));
+            let (input_spans, spans) = wire.split_at(start.unwrap_or(wire.len()));
+            let socket = wire.first().context("empty SQL session")?;
+            let EpisodeSpanKind::EnvironmentSocket {
+                socket: physical, ..
+            } = socket.kind
+            else {
+                anyhow::bail!("missing byte-zero SQL environment at {label}/n{id}");
+            };
+            ensure!(
+                wire.iter()
+                    .filter(|s| matches!(s.kind, EpisodeSpanKind::EnvironmentSocket { .. }))
+                    .count()
+                    == 1
+            );
+            ensure!(socket.text == physical.system_envelope() && physical.caller == tree.channel);
+            if !socket.token_ids.is_empty() {
+                let expected_width = if tree.channel.is_subagent() { 20 } else { 19 };
+                ensure!(
+                    socket.token_ids.len() == expected_width,
+                    "wrong SQLite socket token width"
+                );
+            }
+            let expected_change = node
+                .parent_node_id()
+                .map(|parent| tree.nodes[parent].session.access_mode)
+                .filter(|previous| *previous != node.session.access_mode)
+                .map(|_| node.session.access_mode);
+            let notices: Vec<_> = spans
+                .iter()
+                .enumerate()
+                .filter_map(|(index, span)| match span.kind {
+                    EpisodeSpanKind::UserPromptSegment {
+                        access_change: Some(access),
+                        ..
+                    } => Some((index, access, span)),
+                    _ => None,
+                })
+                .collect();
+            ensure!(
+                notices.len() == usize::from(expected_change.is_some()),
+                "wrong access transition count"
+            );
+            if let Some(access) = expected_change {
+                let [(0, actual, notice)] = notices.as_slice() else {
+                    anyhow::bail!("permission change arrived after the task opened")
+                };
+                ensure!(
+                    *actual == access
+                        && notice.text.starts_with(&format!(
+                            "<|im_start|>user\nenv: access changed to {}.\n",
+                            access.wire_label()
+                        ))
+                );
+            }
             let receipt = json!({
                 "schema_version": 1, "case_label": kind, "model": self.model, "wire_style": self.style,
                 "decision_source": "scripted signed reference", "neural_weights_loaded": false,
@@ -262,7 +317,7 @@ impl WireRun<'_> {
             } else {
                 ensure!(
                     trace.lineage == LineageContinuity::Unbroken
-                        && input_spans == parent.wire_history,
+                        && input_spans.iter().eq(parent.wire_history.iter()),
                     "unbroken child did not inherit its parent's exact spans"
                 );
             }
@@ -335,13 +390,8 @@ impl WireRun<'_> {
                         .and_then(|rule| rule.facts.first())
                         .context("missing signed roster basis")?
                         .value;
-                    verify_attendance_disclosure(
-                        &next.wire_history,
-                        &reply.observation,
-                        expected,
-                        basis,
-                    )?;
-                    let mut early = next.wire_history.clone();
+                    verify_attendance_disclosure(&wire, &reply.observation, expected, basis)?;
+                    let mut early = wire.clone();
                     early[0].text.push_str(expected);
                     let rejection =
                         verify_attendance_disclosure(&early, &reply.observation, expected, basis)
@@ -364,7 +414,15 @@ impl WireRun<'_> {
                         "missing physical reads around R6"
                     );
                 }
-                Case::AttendanceBounds | Case::WorkspaceRoot => {}
+                Case::AccessChange => ensure!(
+                    expected_change.is_some_and(|access| access.is_read_only())
+                        && trace
+                            .turns
+                            .last()
+                            .is_some_and(|turn| turn.action.mode() == Mode::Abstain),
+                    "read-only child did not see and act on the changed access"
+                ),
+                Case::AccessAncestor | Case::AttendanceBounds | Case::WorkspaceRoot => {}
             }
             parent = next;
         }
@@ -405,6 +463,7 @@ fn release_wire_baseline() -> Result<()> {
             standard.bank.channel == channel && calibration.bank.channel == channel,
             "bank channel mismatch"
         );
+        let attendance = signed_attendance_tree(&calibration.bank.trees)?;
         for (style_dir, model, tokenizer, style) in [
             (
                 "base",
@@ -461,8 +520,8 @@ fn release_wire_baseline() -> Result<()> {
                 },
                 Branch {
                     bank: &calibration,
-                    episode: 42,
-                    label: "calibration-e42",
+                    episode: attendance.episode_index,
+                    label: "calibration-attendance",
                     nodes: &[
                         (0, Case::Cold),
                         (1, Case::AttendanceBounds),
@@ -483,13 +542,31 @@ fn release_wire_baseline() -> Result<()> {
                 }
             }
             if channel == InteractionChannel::HumanColleague {
+                let (episode, id) = calibration
+                    .bank
+                    .trees
+                    .iter()
+                    .find_map(|tree| {
+                        tree.nodes
+                            .iter()
+                            .find(|n| {
+                                n.reference_steps.first().is_some_and(|step| {
+                                    step.harvest_role
+                                        == portia_nursery::procedural_sql::StepHarvestRole::Harvest(
+                                            portia_core::EpistemicRuleTag::R0ChitchatAsk,
+                                        )
+                                })
+                            })
+                            .map(|n| (tree.episode_index, n.node_id()))
+                    })
+                    .context("no signed colleague greeting")?;
                 run.branch(
                     &calibration,
-                    0,
-                    "calibration-e0",
-                    &[(18, Case::TaskstartGreeting)],
+                    episode,
+                    "calibration-greeting",
+                    &[(id, Case::TaskstartGreeting)],
                 )?;
-                cases.push(json!({"label":Case::TaskstartGreeting,"file": format!("{style_dir}/{channel_dir}/calibration-e0/n18/case.json")}));
+                cases.push(json!({"label":Case::TaskstartGreeting,"file": format!("{style_dir}/{channel_dir}/calibration-greeting/n{id}/case.json")}));
             } else {
                 ensure!(
                     calibration
@@ -507,10 +584,52 @@ fn release_wire_baseline() -> Result<()> {
                     "IPC includes a greeting"
                 );
             }
-            let cap = dir.join("calibration-e42/capture");
+            let (tree, child) = calibration
+                .bank
+                .trees
+                .iter()
+                .find_map(|tree| {
+                    tree.nodes
+                        .iter()
+                        .find(|n| {
+                            n.session.access_mode.is_read_only()
+                                && n.parent_node_id().is_some_and(|p| {
+                                    !tree.nodes[p].session.access_mode.is_read_only()
+                                })
+                                && n.reference_steps
+                                    .last()
+                                    .is_some_and(|step| step.mode == Mode::Abstain)
+                        })
+                        .map(|child| (tree, child))
+                })
+                .context("no signed writable-to-read-only transition in calibration")?;
+            let access_path: Vec<_> = tree
+                .lineage_to(child.node_id())?
+                .into_iter()
+                .map(|n| {
+                    (
+                        n.node_id(),
+                        if n.node_id() == child.node_id() {
+                            Case::AccessChange
+                        } else {
+                            Case::AccessAncestor
+                        },
+                    )
+                })
+                .collect();
+            run.branch(
+                &calibration,
+                tree.episode_index,
+                "calibration-access",
+                &access_path,
+            )?;
+            for (id, label) in access_path {
+                cases.push(json!({"label": label, "file": format!("{style_dir}/{channel_dir}/calibration-access/n{id}/case.json")}));
+            }
+            let cap = dir.join("calibration-attendance/capture");
             fs::create_dir_all(&cap)?;
-            run_signed_wire_capture(calibration.tree(42)?, &cap, tokenizer, model)?;
-            cases.push(json!({"label":"capture_r6","file":format!("{style_dir}/{channel_dir}/calibration-e42/capture/capture.json")}));
+            run_signed_wire_capture(attendance, &cap, tokenizer, model)?;
+            cases.push(json!({"label":"capture_r6","file":format!("{style_dir}/{channel_dir}/calibration-attendance/capture/capture.json")}));
         }
     }
     fs::write(

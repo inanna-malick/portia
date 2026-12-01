@@ -97,6 +97,8 @@ fn large_catalog_pages_only_expose_witnessed_describe_targets() {
     assert!(past.probe_wire_sql().unwrap().contains("past the last of 5 matching tables"));
     let page = driver.execute_turn(Mode::Probe, "SHOW TABLES OFFSET 40;", |_| unreachable!());
     assert_eq!(page.rows.len(), 5);
+    let describe = driver.execute_turn(Mode::Probe, "DESCRIBE log_44;", |_| unreachable!());
+    assert!(describe.probe_wire_sql().is_some());
     let read = driver.execute_turn(Mode::Read, "SELECT id FROM log_44;", |_| unreachable!());
     let wire = format_observation_wire_chunk(&read).unwrap();
     assert!(wire.contains("(0 rows)\n-- session_access: READ_ONLY (writes disabled)"));
@@ -429,14 +431,23 @@ fn describe_count_uses_complete_read_evidence_and_validates_recorded_qualifiers(
     use crate::session::{render_describe_table_ddl_sketch, witnessed_describe_prefix, LiveSqlSessionDriver};
     use crate::TableRowCount::{AtLeast, Estimate, Exact, Unknown};
     let driver = LiveSqlSessionDriver::from_setup_sql(
-        "CREATE TABLE t(id INTEGER); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
+        "CREATE TABLE t(id INTEGER DEFAULT (7 + 2)); WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
          SELECT i+1 FROM n WHERE i < 2001) INSERT INTO t SELECT i FROM n;"
     ).unwrap();
     let catalog = driver.inspect_schema_metadata().unwrap();
     let table = &catalog[0];
     // The 2,000-row sketch cannot measure this total. A complete COUNT(*) can.
     let live = render_describe_table_ddl_sketch(Some(driver.backend()), table);
-    assert!(live.starts_with("-- table: t (2001 rows)"));
+    assert!(live.starts_with("-- table: t (2001 rows) (sampled 2000 rows)\n"));
+    assert!(live.contains("id INTEGER DEFAULT (7 + 2)"));
+    let witness = |body: &str| witnessed_describe_prefix(body, &[table], "DESCRIBE t;", SqlDialectKind::Sqlite);
+    assert_eq!(witness(&live), 1);
+    let historical = live.replace(" (sampled 2000 rows)", "").replace(" DEFAULT (7 + 2)", "");
+    assert_eq!(witness(&historical), 1);
+    for forged in ["020", "2001", "invalid"] {
+        assert_eq!(witness(&live.replace("sampled 2000", &format!("sampled {forged}"))), 0);
+    }
+    assert_eq!(witness(&live.replace("DEFAULT (7 + 2)", "DEFAULT (7 - 2)")), 0);
     for count in [Unknown, Exact(0), AtLeast(100_000), Estimate(42)] {
         let recorded = render_describe_table_ddl_sketch(None, &table.clone().with_row_count(count));
         assert!(recorded.starts_with(&format!("-- table: t ({count} rows)")));
@@ -488,7 +499,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
 
     assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("subquery_stmt"));
     assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("insert_num_val"));
-    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("%ignore /[ \\n]+/"));
+    assert!(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR.contains("%ignore /[ \\n]{1,4}/"));
 
     for unconstrained_mode in [Mode::Ask, Mode::Result, Mode::Abstain] {
         assert_eq!(
@@ -537,7 +548,7 @@ fn sqlite_lark_specialization_compiles_and_legal_mode_set_mounts_in_relay() {
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
-    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\"?"));
+    assert!(write_lark.contains("start: ((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt) \";\"?"));
 
     let grammar = LegalModeSet::all();
     assert_eq!(grammar.legal_modes(), Mode::ALL.to_vec());
@@ -710,7 +721,7 @@ fn epistemic_sql_grammar_cartridge_enforces_discovery_write_confirm_and_readonly
     else {
         panic!("expected LarkGrammar for Mode::Write");
     };
-    assert!(write_lark.contains("start: (update_stmt | insert_stmt | delete_stmt) \";\\n</sql>\""));
+    assert!(write_lark.contains("start: ((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt) \";\\n</sql>\""));
     assert!(
         write_lark.contains("bgp_incidents") && !write_lark.contains("bgp_incidents_audit_log")
     );

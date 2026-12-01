@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from worker_common.banks import QwenStopReason, classify_qwen_stop_token
 from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.tensor_vm import TorchTensorVm
+from worker_common.sampling import QwenSamplingVocabulary
 
 from .siblings import (
     _Mux,
@@ -356,6 +357,7 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
     without mutating named `engine._kv_slots`."""
     prompts_token_ids = _parse_prompts_batch(engine, req)
     batch_b = len(prompts_token_ids)
+    vocabulary = QwenSamplingVocabulary.from_tokenizer(engine.tokenizer)
 
     bank = req.get("bank", "Base")
     max_new_tokens = _strict_nonbool_int(req.get("max_new_tokens", 64), "max_new_tokens")
@@ -538,13 +540,18 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
                     vm_ever_active_dev = vm_ever_active_dev | lane_vm_act
 
                 if temperature <= 1e-8:
-                    sampled_tids = [int(t) for t in torch.argmax(step_logits.detach(), dim=-1).tolist()]
+                    scores, indices = vocabulary.mask_logits(step_logits.detach()).max(dim=-1)
+                    indices = indices.masked_fill(~torch.isfinite(scores), -1)
+                    sampled_tids = indices.tolist()
+                    if any(alive and tid < 0 for alive, tid in zip(alive_list, sampled_tids)):
+                        raise RuntimeError("no finite legal token in active Qwen batch lane")
                 else:
                     sampled_tids = [pad_id for _ in range(batch_b)]
                     for b_idx in range(batch_b):
                         if alive_list[b_idx]:
                             sampled_tids[b_idx] = _sample_with_generator(
                                 step_logits[b_idx],
+                                vocabulary=vocabulary,
                                 temperature=temperature,
                                 top_p=top_p,
                                 min_p=min_p,

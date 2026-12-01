@@ -4,6 +4,10 @@ use super::*;
 /// zero `.lark` grammar mask). Supports either fresh `prompt_token_ids` or incremental `prefix_slot_id` + `append_token_ids`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateRawTokensRequest {
+    /// The batched relay thinking fast path shares the single-token thinking vocabulary.
+    /// Generic unframed generation omits the phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::relay::RelayPhase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -34,6 +38,7 @@ pub struct GenerateRawTokensRequest {
 impl Default for GenerateRawTokensRequest {
     fn default() -> Self {
         Self {
+            phase: None,
             slot_id: None,
             prompt_token_ids: Vec::new(),
             prefix_slot_id: None,
@@ -53,6 +58,11 @@ impl Default for GenerateRawTokensRequest {
 
 impl GenerateRawTokensRequest {
     pub fn validate(&self) -> Result<(), CoreProtocolError> {
+        if self.phase.is_some_and(|phase| phase != crate::relay::RelayPhase::ThinkingBody) {
+            return Err(CoreProtocolError::BoundaryViolation(
+                "generate_raw_tokens supports only the ThinkingBody relay phase".into(),
+            ));
+        }
         let has_prompt = !self.prompt_token_ids.is_empty();
         let has_prefix = self
             .prefix_slot_id

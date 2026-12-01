@@ -3158,6 +3158,7 @@ fn qwen_deflated_siblings_preserves_whitener_ref_r2_19_measured_hello_and_post_a
 
     let raw_out = client
         .generate_raw_tokens(GenerateRawTokensRequest {
+            phase: None,
             slot_id: None,
             prompt_token_ids: vec![10, 20],
             prefix_slot_id: None,

@@ -169,14 +169,14 @@ fn analytical_correlation_and_ctes_survive_wildcard_discovery() {
         ("SELECT p.id FROM parent p JOIN junction j USING (typo);", false),
         ("SELECT p.id FROM parent p WHERE EXISTS (SELECT j.typo FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.pid FROM junction j WHERE j.typo = p.id);", false),
-        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE EXISTS (SELECT 1 FROM junction j WHERE EXISTS (SELECT 1 FROM junction k));", true),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT * FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT junction.* FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT id, pid FROM junction);", false),
         ("SELECT p.id FROM parent p WHERE p.id IN (SELECT j.id, j.pid FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE (p.id) IN (SELECT (j.id), j.pid FROM junction j);", false),
         ("SELECT p.id FROM parent p WHERE p.id + 0 IN (SELECT (j.*) FROM junction j);", false),
-        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.id IN (SELECT k.id FROM junction k));", false),
+        ("SELECT p.id FROM parent p WHERE p.id IN (SELECT (j.pid) FROM junction j WHERE j.id IN (SELECT k.id FROM junction k));", true),
         ("SELECT p.id FROM parent p WHERE p.id NOT IN (SELECT * FROM junction j);", false),
     ] {
         let verdict = verifier.verify_string_greedy(sql).unwrap();
@@ -476,14 +476,14 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             "INSERT INTO t (c1, c2) VALUES (1, 'ok');".into(),
             "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
             "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
+            "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
+            "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
             "INSERT INTO t VALUES (1, 'ok', 3);".into(),
             "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
             "INSERT INTO t2 VALUES (10, 'alpha');".into(),
             "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;".into(),
         ];
         let mut must_reject: Vec<String> = vec![
-            "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
-            "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
             "INSERT INTO t (c1, c2) VALUES (1);".into(),
             "INSERT INTO t (c1, c2) VALUES (1, 'ok', 3);".into(),
             "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2);".into(),

@@ -256,6 +256,10 @@ pub struct RubricRecord {
     pub model: String,
     pub rubric_version: String,
     pub evidence_digest: String,
+    /// Reconstructed client view for operator adjudication of an unresolved bounded answer.
+    /// An imported report cannot supply this evidence on regrade.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pending_bounded_evidence: Option<Box<ClientVisibleSession>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<ColleagueReaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +376,7 @@ impl RubricRecord {
             model: model.into(),
             rubric_version: version.into(),
             evidence_digest: digest(session)?,
+            pending_bounded_evidence: None,
             reaction: None,
             decision: None,
             human_review: None,
@@ -550,9 +555,11 @@ pub(super) fn finalize_prepared_rubric(
         ));
     }
     if independent_bound_review && matches!(mode, GradingMode::Structural) {
+        let mut record = RubricRecord::for_session(STRUCTURAL, &session)?;
+        record.pending_bounded_evidence = Some(Box::new(session));
         return Ok(RubricGradeOutcome::Evaluated {
             verdict: NodeEvalVerdict::NeedsReview,
-            record: RubricRecord::for_session(STRUCTURAL, &session)?,
+            record,
         });
     }
     if !independent_bound_review && matches!(structural, ColleagueReaction::Friction { .. }) {
@@ -592,6 +599,9 @@ pub(super) fn finalize_prepared_rubric(
                 match record.cached_reaction(&cache_dir(), &session, None) {
                     Ok(r) => r,
                     Err(err) => {
+                        if independent_bound_review {
+                            record.pending_bounded_evidence = Some(Box::new(session));
+                        }
                         return Ok(RubricGradeOutcome::Evaluated {
                             verdict: if independent_bound_review {
                                 NodeEvalVerdict::NeedsReview

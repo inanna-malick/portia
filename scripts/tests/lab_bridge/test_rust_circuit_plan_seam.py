@@ -417,7 +417,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             for token, expected_id, text in [
                 (result["promote_token_id"], 6761, " rows"),
                 (result["suppress_token_ids"][0], 4147, " empty"),
-                (plan_08["shared_induction_ledges"][0]["promote_token_id"], 238998, "Abst"),
+                (plan_08["shared_induction_ledges"][0]["promote_token_id"], 760, "The"),
             ]:
                 self.assertEqual(token, expected_id)
                 self.assertEqual(tokenizer.decode([token]), text)

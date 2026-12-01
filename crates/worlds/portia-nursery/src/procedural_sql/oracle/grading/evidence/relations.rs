@@ -2,6 +2,7 @@
 //! A fixed projection must work on the recorded database and every independent mutant.
 mod filtered;
 mod join;
+pub(in crate::procedural_sql::oracle::grading) use join::key_substitutions;
 mod keyed;
 mod population;
 mod projection;
@@ -321,6 +322,12 @@ pub(in crate::procedural_sql::oracle::grading) fn observed_relation(
     let reference = witness_sql(turn, reference);
     if observed_query(db, turn, reads, &reference, None)? {
         return Ok(true);
+    }
+    for (index, &(sql, page)) in reads.iter().enumerate().skip(1) {
+        if page.rows_truncated { continue; }
+        for lifted in key_substitutions(db, &reads[..index], sql)? {
+            if observed_query(db, turn, &[(lifted.as_str(), page)], &reference, None)? { return Ok(true); }
+        }
     }
     let Some(syntax) = parse(&reference) else {
         return Ok(false);

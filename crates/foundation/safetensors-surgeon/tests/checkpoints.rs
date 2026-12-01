@@ -49,6 +49,46 @@ fn write_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
+#[test]
+fn checkpoint_tokenizer_checks_decoder_ids_and_preserves_matching_flags() {
+    let (_root, input, _) = dirs();
+    let path = input.join("tokenizer.json");
+    let config = input.join("tokenizer_config.json");
+    let tokenizer = json!({
+        "model": {"vocab": {"a": 0}},
+        "added_tokens": [{"id": 1, "content": "<s>", "special": true}]
+    });
+    write_json(&path, &tokenizer);
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(read_checkpoint_tokenizer(&input).unwrap(), raw);
+    write_json(&config, &json!({"added_tokens_decoder": {
+        "2": {"content": "<think>", "normalized": false, "single_word": true, "rstrip": true, "special": false},
+        "1": {"content": "<s>", "special": true, "lstrip": true}
+    }}));
+    let merged: Value = serde_json::from_slice(&read_checkpoint_tokenizer(&path).unwrap()).unwrap();
+    assert_eq!(merged["added_tokens"], json!([
+        {"id": 1, "content": "<s>", "special": true, "normalized": false, "single_word": false, "lstrip": true, "rstrip": false},
+        {"id": 2, "content": "<think>", "special": false, "normalized": false, "single_word": true, "lstrip": false, "rstrip": true}
+    ]));
+    let exported = input.join("effective_tokenizer.json");
+    fs::write(&exported, &raw).unwrap();
+    assert_eq!(read_checkpoint_tokenizer(&exported).unwrap(), raw);
+
+    for decoder in [
+        json!({"1": {"content": "different"}}),
+        json!({"2": {"content": "<s>"}}),
+        json!({"2": {"content": "a"}}),
+        json!({"0": {"content": "<think>"}}),
+        json!({"4": {"content": "<think>"}}),
+        json!({"2": {"content": "<think>", "special": "false"}}),
+        json!({"id": {"content": "bad"}}),
+        json!([]),
+    ] {
+        write_json(&config, &json!({"added_tokens_decoder": decoder}));
+        assert!(read_checkpoint_tokenizer(&input).is_err(), "{decoder}");
+    }
+}
+
 fn index(input: &Path, weights: Value) {
     write_json(
         &input.join("model.safetensors.index.json"),

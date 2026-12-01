@@ -180,6 +180,7 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             },
             mutability: SessionMutability::ReadWrite,
             executed_epoch_reads: &[],
+            pending_write_targets: &[],
             rejected_epoch_writes: &[],
         };
         assert!(cart.probe_available());
@@ -250,6 +251,8 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         "mysql_mixed_case_read",
         mysql_read_lark,
         vec![
+            "SELECT u.id FROM users AS u;".into(),
+            "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;".into(),
             "SELECT id, CAST(id AS SIGNED), CAST(id AS UNSIGNED), CAST(id AS CHAR) FROM users;".into(),
             "SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM users;".into(),
             "SELECT COALESCE(name, 'x'), SUBSTR(name, 1, 3), REPLACE(name, 'a', 'b'), ROUND(id, 1) FROM users;".into(),
@@ -257,8 +260,6 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         ],
         vec![
             "SELECT name, COUNT(*) FROM users;".into(),
-            "SELECT u.id FROM users AS u;".into(),
-            "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;".into(),
             "SELECT id FROM USERS;".into(),
             "SELECT CAST(id AS TEXT) FROM users;".into(),
             "SELECT CAST(id AS SIGNED INTEGER) FROM users;".into(),
@@ -274,11 +275,13 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
     verify_lark_suite(
         "pg_mixed_case_read",
         pg_read_lark,
-        vec!["SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;".into()],
         vec![
-            "SELECT CAST(id AS SIGNED) FROM users;".into(),
             "WITH cte_u AS (SELECT id FROM users) SELECT * FROM cte_u;".into(),
             "SELECT u.id FROM users AS u;".into(),
+            "SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;".into(),
+        ],
+        vec![
+            "SELECT CAST(id AS SIGNED) FROM users;".into(),
         ],
     );
 
@@ -373,10 +376,10 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             "SELECT \"group\", COUNT(*) AS \"row count\", SUM(\"limit\") AS \"sum of limit\" FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
             "SELECT \"group\", COUNT(*) AS count, SUM(\"limit\") AS sum FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
             "SELECT dispatch_queue_entries.\"group\", COUNT(*) AS row_count, SUM(dispatch_queue_entries.\"limit\") AS sum_limit FROM dispatch_queue_entries WHERE dispatch_queue_entries.\"check\" = 'PASSED' GROUP BY dispatch_queue_entries.\"group\" ORDER BY dispatch_queue_entries.\"group\" ASC;".into(),
+            "SELECT d.\"group\", COUNT(*) AS row_count, SUM(d.\"limit\") AS sum_limit FROM dispatch_queue_entries AS d WHERE d.\"check\" = 'PASSED' GROUP BY d.\"group\" ORDER BY d.\"group\" ASC;".into(),
             "SELECT entry_id, \"user\", (\"limit\" * \"Unit Cost (USD)\") AS ceiling_usd FROM dispatch_queue_entries WHERE \"order\" <= 20 ORDER BY \"order\" ASC;".into(),
         ],
         vec![
-            "SELECT d.\"group\", COUNT(*) AS row_count, SUM(d.\"limit\") AS sum_limit FROM dispatch_queue_entries AS d WHERE d.\"check\" = 'PASSED' GROUP BY d.\"group\" ORDER BY d.\"group\" ASC;".into(),
             "SELECT group FROM dispatch_queue_entries;".into(),
             "SELECT \"group\", COUNT(*) AS row_count, SUM(limit) FROM dispatch_queue_entries;".into(),
             "SELECT \"group\" FROM dispatch_queue_entries WHERE check = 'PASSED';".into(),

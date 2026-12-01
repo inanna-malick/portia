@@ -594,6 +594,7 @@ fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
         },
         mutability: SessionMutability::ReadWrite,
         executed_epoch_reads: &[],
+        pending_write_targets: &[],
         rejected_epoch_writes: &[],
     };
     let harness =
@@ -700,6 +701,7 @@ proptest! {
             },
             mutability: SessionMutability::ReadWrite,
             executed_epoch_reads: &[],
+            pending_write_targets: &[],
             rejected_epoch_writes: &[],
         };
         let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();

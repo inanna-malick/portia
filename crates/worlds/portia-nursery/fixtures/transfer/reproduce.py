@@ -15,16 +15,30 @@ SOURCES = {
     "sakila-rows": (f"https://raw.githubusercontent.com/jOOQ/sakila/{SAKILA}/sqlite-sakila-db/sqlite-sakila-insert-data.sql", "4d69a56acbd3f60501e45737353707df0cf51fdb7fcab65cc9db3a72c8c85f34"),
 }
 
-# Upstream PK shards and their foreign-key closure, in parent-before-child insertion order.
+# Use complete invoices so summing their lines reconciles with the upstream header.
+INVOICED_TRACKS = "SELECT TrackId FROM InvoiceLine WHERE InvoiceId <= 206"
+TRACKS = f"AlbumId IN (SELECT AlbumId FROM Album WHERE ArtistId <= 12) OR TrackId IN ({INVOICED_TRACKS})"
+ALBUMS = f"ArtistId <= 12 OR AlbumId IN (SELECT AlbumId FROM Track WHERE TrackId IN ({INVOICED_TRACKS}))"
+
+# Keep the complete checkout history for the last 26 titles, including outstanding loans.
+RENTED_INVENTORY = "SELECT inventory_id FROM inventory WHERE film_id BETWEEN 175 AND 200"
+RENTALS = f"inventory_id IN ({RENTED_INVENTORY})"
+PAYMENTS = f"rental_id IN (SELECT rental_id FROM rental WHERE {RENTALS})"
 TABLES = {
     "chinook": {
-        "Artist": "ArtistId<=12", "Genre": "1", "MediaType": "1", "Album": "ArtistId<=12",
-        "Track": "AlbumId IN (SELECT AlbumId FROM Album WHERE ArtistId<=12)",
+        "Artist": f"ArtistId IN (SELECT ArtistId FROM Album WHERE {ALBUMS})",
+        "Genre": "1", "MediaType": "1", "Album": ALBUMS, "Track": TRACKS,
+        "Employee": "1", "Customer": "1", "Invoice": "InvoiceId <= 206",
+        "InvoiceLine": "InvoiceId <= 206",
     },
     "sakila": {
         "language": "1", "category": "1",
-        "actor": "actor_id IN (SELECT actor_id FROM film_actor WHERE film_id<=48)",
-        "film": "film_id<=48", "film_actor": "film_id<=48", "film_category": "film_id<=48",
+        "actor": "actor_id IN (SELECT actor_id FROM film_actor WHERE film_id <= 200)",
+        "film": "film_id <= 200", "film_actor": "film_id <= 200", "film_category": "film_id <= 200",
+        "country": "1", "city": "1", "address": "1", "store": "1", "staff": "1",
+        "customer": f"customer_id IN (SELECT customer_id FROM rental WHERE {RENTALS}) "
+                    f"OR customer_id IN (SELECT customer_id FROM payment WHERE {PAYMENTS})",
+        "inventory": "film_id <= 200", "rental": RENTALS, "payment": PAYMENTS,
     },
 }
 
@@ -59,9 +73,15 @@ def export(dataset, cache):
         key = ",".join('"'+c[1]+'"' for c in sorted(columns,key=lambda c:c[5]) if c[5])
         values = ",".join(f'quote("{c[1]}")' for c in columns)
         rows = db.execute(f'SELECT {values} FROM "{table}" WHERE {predicate} ORDER BY {key}').fetchall()
-        seeds.extend(f'INSERT INTO "{table}" VALUES ('+ ",".join(row)+");" for row in rows)
+        for start in range(0, len(rows), 64):
+            tuples = ",\n".join("(" + ",".join(row) + ")" for row in rows[start:start + 64])
+            seeds.append(f'INSERT INTO "{table}" VALUES {tuples};')
         counts[table] = len(rows)
     target = ROOT / dataset
+    # The upstream Sakila staff and store tables reference each other. The outer
+    # loader may already own a transaction; a savepoint also works standalone.
+    seeds = ["SAVEPOINT upstream_slice;", "PRAGMA defer_foreign_keys=ON;", *seeds,
+             "RELEASE upstream_slice;"]
     files = {"schema.sql": "\n".join(ddl)+"\n", "rows.sql": "\n".join(seeds+after_rows)+"\n"}
     for name, text in files.items():
         (target / name).write_bytes(text.encode())

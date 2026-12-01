@@ -460,6 +460,11 @@ def canonical_manifest_bank(name: str) -> str:
     raise ValueError(f"Unsupported cartridge bank {name!r}")
 
 
+def token_pair_wire_bytes(bank: Any, token_id: int) -> bytes:
+    """Canonical digest framing shared by Qwen and Inkling KV receipts."""
+    return f"{normalize_bank_key(bank)}\t{int(token_id)}\n".encode("utf-8")
+
+
 def normalize_bank_key(bank: Any) -> str:
     """Normalize canonical colon strings or legacy externally-tagged enum objects into `CartridgeBank::wire_key`."""
     if isinstance(bank, dict):

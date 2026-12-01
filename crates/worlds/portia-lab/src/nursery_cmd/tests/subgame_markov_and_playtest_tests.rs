@@ -225,7 +225,7 @@ pub(super) fn build_markov_custom_default_two_room_bank() -> (
         partition: WorldPartition::HeldOutEval,
         channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 0x51B6_A4E0,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: std::collections::BTreeMap::new(),
     };
@@ -488,6 +488,8 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
         out1.receipt.verdict.failure_reason()
     );
     assert!(out1.receipt.lineage.unbroken());
+    assert_eq!(out0.next_frontier.write_ledger.as_ref().unwrap().session_writes_committed, 1);
+    assert_eq!(out1.next_frontier.write_ledger.as_ref().unwrap().session_writes_committed, 2);
 
     // A wrong write in Room 1 produces a ForensicFailurePacket whose `table_diff` preserves `777` on
     // `facet_col` in both expected and actual rows (zero phantom diff against static default `0`):
@@ -614,7 +616,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
 
     let verify_out = step_playtest_session(&pt_dir, "read", &verify_sql).unwrap();
     assert!(
-        verify_out.contains("| 333") && verify_out.contains("(1 rows)"),
+        verify_out.contains("| 333") && verify_out.contains("(1 row)"),
         "rehydrated verification read must show the committed value: {verify_out}"
     );
 
@@ -825,7 +827,7 @@ fn control_bank(
         partition: tree.world.partition(),
         channel,
         seed: 7,
-        rewriter_model: None,
+        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: Default::default(),
     }

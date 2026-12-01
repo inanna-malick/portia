@@ -57,7 +57,7 @@ fn scale_recipe_shares_epistemic_core_and_graduates_prosthetics_across_08b_2b_4b
             p.causal_stage_count, 2,
             "expected 2 causal capture stages (aux >> target)"
         );
-        assert_eq!(p.ribbon_bridge.wires.len(), 13);
+        assert_eq!(p.ribbon_bridge.wires.len(), 14);
         assert_eq!(
             serde_json::to_value(&p.orient_router).unwrap()["exit_speaker_boost_rules"],
             legacy_defaults["exit_speaker_boost_rules"]
@@ -234,6 +234,13 @@ fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
     ];
     let by_rule: BTreeMap<EpistemicRuleTag, &DarkRibbonWireSpec> =
         plan.ribbon_bridge.wires.iter().map(|w| (w.rule, w)).collect();
+    let policy = Rule::R7dAbstainPolicyHold;
+    let write = Rule::R8aWriteTargetRow;
+    assert_eq!(by_rule[&Rule::R6AskAmbiguousCandidates].max_target_subcones, 3);
+    assert!(by_rule[&policy].counterfactual_twin_repel.contains(&write));
+    assert!(by_rule[&write].counterfactual_twin_repel.contains(&policy));
+    assert!(plan.orient_router.sharp_boundary_rules.contains(&policy));
+    assert!(plan.orient_router.exit_speaker_boost_rules.contains(&policy));
     let revise = Rule::R8bWriteAfterOperatorRevise;
     let cold = Rule::R2cProbeSecondTableColdJoin;
     let read = Rule::R3aReadAfterPragma;

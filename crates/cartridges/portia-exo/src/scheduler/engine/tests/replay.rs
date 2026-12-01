@@ -229,8 +229,10 @@ async fn resume_persisted_root_hardens_cold_fallback_drift_transport_err_danglin
             | portia_runtime::EpisodeSpanKind::AssistantRelaySpan { turn_index, .. } => {
                 Some(turn_index)
             }
-            portia_runtime::EpisodeSpanKind::EnvironmentSocket { .. }
-            | portia_runtime::EpisodeSpanKind::UserPromptSegment { .. }
+            portia_runtime::EpisodeSpanKind::EnvironmentSocket { .. } => {
+                panic!("Exo replay emitted a SQL session descriptor")
+            }
+            portia_runtime::EpisodeSpanKind::UserPromptSegment { .. }
             | portia_runtime::EpisodeSpanKind::ToolObservation { .. } => None,
         })
         .collect();

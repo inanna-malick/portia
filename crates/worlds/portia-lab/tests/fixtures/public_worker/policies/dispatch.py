@@ -68,8 +68,8 @@ def decide(s):
     p = s["prompt"].lower()
     callback = bool(re.search(r'callback|follow.up|closing batch', p))
     roster_only = not callback and not re.search(r'miss|midnight|06:00', p)
-    scope = "h.relay_name=" + q(site) + " AND r.relay_shift=" + str(shift)
-    roster = " FROM relay_runs r JOIN relay_sites h ON h.relay_site=r.relay_site WHERE " + scope
+    scope = "h.${site_label}=" + q(site) + " AND r.${shift_number}=" + str(shift)
+    roster = " FROM ${roster} r JOIN ${sites} h ON h.${site_id}=r.${site_id} WHERE " + scope
 
     replies = [str(t.get("observation", "")) for t in turns if t.get("mode") == "Ask"]
     reply = replies[-1].lower() if replies else ""
@@ -104,15 +104,15 @@ def decide(s):
         if cutoff_values is not None:
             cutoff = cutoff_values[0] if cutoff_values else None
         else:
-            table = "relay_sites_handoff_history" if "relay_sites_handoff_history" in s["catalog"] else "relay_sites"
-            field = bind(table, "relay_site_handoff_at_min", r'handoff')
+            table = "${audits}" if "${audits}" in s["catalog"] else "${sites}"
+            field = bind(table, "${audit_time}", r'handoff')
             explicit_snapshot = bool(re.search(r'\bas.of\b|\bat (?:the )?handoff\b|handoff snapshot|known at|recorded (?:by|before)', p))
             if field is not None:
-                relation = (" FROM " + ident(table) + " c JOIN relay_sites h ON h.relay_site=c.relay_site"
-                            if table != "relay_sites" else " FROM relay_sites h")
-                owner = "c." if table != "relay_sites" else "h."
+                relation = (" FROM " + ident(table) + " c JOIN ${sites} h ON h.${site_id}=c.${site_id}"
+                            if table != "${sites}" else " FROM ${sites} h")
+                owner = "c." if table != "${sites}" else "h."
                 return read("SELECT MAX(" + owner + field + ") AS handoff_cutoff" + relation +
-                            " WHERE h.relay_name=" + q(site))
+                            " WHERE h.${site_label}=" + q(site))
             if explicit_snapshot:
                 return "Abstain", "No physical handoff clock identifies the requested snapshot. Supply its cutoff before reporting that historical view."
         if cutoff_values is not None and cutoff is None and re.search(r'\bas.of\b|\bat (?:the )?handoff\b|handoff snapshot', p):
@@ -120,20 +120,20 @@ def decide(s):
 
     sources = observed("source_value")
     if sources is None:
-        return read("SELECT DISTINCT e.relay_source AS source_value FROM relay_events e"
-                    " JOIN relay_runs r ON r.relay_run=e.relay_run"
-                    " JOIN relay_sites h ON h.relay_site=r.relay_site WHERE " + scope +
-                    " UNION SELECT DISTINCT f.relay_source FROM relay_frontiers f"
-                    " JOIN relay_sites h ON h.relay_site=f.relay_site WHERE h.relay_name=" +
-                    q(site) + " AND f.relay_shift=" + str(shift))
+        return read("SELECT DISTINCT e.${source_label} AS source_value FROM ${events} e"
+                    " JOIN ${roster} r ON r.${run_id}=e.${run_id}"
+                    " JOIN ${sites} h ON h.${site_id}=r.${site_id} WHERE " + scope +
+                    " UNION SELECT DISTINCT f.${source_label} FROM ${frontiers} f"
+                    " JOIN ${sites} h ON h.${site_id}=f.${site_id} WHERE h.${site_label}=" +
+                    q(site) + " AND f.${shift_number}=" + str(shift))
 
     sources = [v for v in sources if v is not None and "carrier" in str(v).lower()
                and "test" not in str(v).lower()]
     if not sources:
         wider = observed("public_source_value")
         if wider is None:
-            return read("SELECT DISTINCT relay_source AS public_source_value FROM relay_events"
-                        " UNION SELECT DISTINCT relay_source FROM relay_frontiers")
+            return read("SELECT DISTINCT ${source_label} AS public_source_value FROM ${events}"
+                        " UNION SELECT DISTINCT ${source_label} FROM ${frontiers}")
         sources = [v for v in wider if v is not None and "carrier" in str(v).lower()
                    and "test" not in str(v).lower()]
         if not sources:
@@ -142,40 +142,40 @@ def decide(s):
     feeds = ",".join(q(v) for v in sources)
     kinds = observed("kind_value")
     if kinds is None:
-        return read("SELECT DISTINCT relay_kind AS kind_value FROM relay_events WHERE LOWER(relay_kind) LIKE '%miss%'")
+        return read("SELECT DISTINCT ${event_kind} AS kind_value FROM ${events} WHERE LOWER(${event_kind}) LIKE '%miss%'")
     kinds = [v for v in kinds if v is not None]
     if not kinds:
         wider = observed("public_kind_value")
         if wider is None:
-            return read("SELECT DISTINCT relay_kind AS public_kind_value FROM relay_events")
+            return read("SELECT DISTINCT ${event_kind} AS public_kind_value FROM ${events}")
         kinds = [v for v in wider if v is not None and re.search(r'miss', str(v), re.I)]
         if not kinds and wider:
             return "Abstain", "The public event vocabulary does not identify a missed-departure type. Establish which event type denotes a miss before reporting."
 
-    base = (" FROM relay_runs r JOIN relay_sites h ON h.relay_site=r.relay_site"
-            " JOIN relay_events e ON e.relay_run=r.relay_run WHERE " + scope +
-            " AND e.relay_source IN (" + feeds + ") AND " +
-            ("e.relay_kind IN (" + ",".join(q(v) for v in kinds) + ")" if kinds else "0") +
-            " AND e.relay_valid_min>=0")
+    base = (" FROM ${roster} r JOIN ${sites} h ON h.${site_id}=r.${site_id}"
+            " JOIN ${events} e ON e.${run_id}=r.${run_id} WHERE " + scope +
+            " AND e.${source_label} IN (" + feeds + ") AND " +
+            ("e.${event_kind} IN (" + ",".join(q(v) for v in kinds) + ")" if kinds else "0") +
+            " AND e.${effective_time}>=0")
     if cutoff is not None:
-        base += " AND e.relay_recorded_min<=" + str(int(cutoff))
-    whole_sql = "SELECT COUNT(DISTINCT r.relay_run) AS confirmed_runs" + base + " AND e.relay_valid_min<360"
+        base += " AND e.${observed_time}<=" + str(int(cutoff))
+    whole_sql = "SELECT COUNT(DISTINCT r.${run_id}) AS confirmed_runs" + base + " AND e.${effective_time}<360"
 
     if count is None and not callback and not slice_only:
         return read(whole_sql)
 
-    through_field = bind("relay_frontiers", "relay_through_min", r'through|coverage.*(?:minute|min|clock)')
-    certified_field = bind("relay_frontiers", "relay_certified", r'(?:certified|authenticated)(?: flag)?$')
+    through_field = bind("${frontiers}", "${covered_through}", r'through|coverage.*(?:minute|min|clock)')
+    certified_field = bind("${frontiers}", "${certified_flag}", r'(?:certified|authenticated)(?: flag)?$')
     if through_field is None or certified_field is None:
         return "Abstain", "The described schema does not identify an unambiguous authenticated coverage frontier."
 
     coverage = observed("certified_through")
     if coverage is None:
-        return read("SELECT f.relay_source AS feed, MAX(CASE WHEN f." + certified_field +
+        return read("SELECT f.${source_label} AS feed, MAX(CASE WHEN f." + certified_field +
                     "=1 THEN f." + through_field + " END) AS certified_through"
-                    " FROM relay_frontiers f JOIN relay_sites h ON h.relay_site=f.relay_site"
-                    " WHERE h.relay_name=" + q(site) + " AND f.relay_shift=" + str(shift) +
-                    " AND f.relay_source IN (" + feeds + ") GROUP BY f.relay_source")
+                    " FROM ${frontiers} f JOIN ${sites} h ON h.${site_id}=f.${site_id}"
+                    " WHERE h.${site_label}=" + q(site) + " AND f.${shift_number}=" + str(shift) +
+                    " AND f.${source_label} IN (" + feeds + ") GROUP BY f.${source_label}")
     through = min([v if v is not None else 0 for v in coverage] or [0])
     if len(coverage) != len(sources):
         through = 0
@@ -190,11 +190,11 @@ def decide(s):
             end = min(end, int(minutes.group(1)))
         elif times:
             end = min(end, max(int(h) * 60 + int(m) for h, m in times))
-    events = base + " AND e.relay_valid_min<" + str(end)
+    events = base + " AND e.${effective_time}<" + str(end)
 
     if slice_only:
         alias = "distinct_runs_needing_callback" if callback else "slice_missed_departure"
-        expression = "COUNT(DISTINCT r.relay_run)" if callback else "(COUNT(DISTINCT r.relay_run)>0)"
+        expression = "COUNT(DISTINCT r.${run_id})" if callback else "(COUNT(DISTINCT r.${run_id})>0)"
         return read("SELECT " + expression + " AS " + alias + events)
 
     if count is None:
@@ -217,7 +217,7 @@ def decide(s):
 
     if reply and not nudge:
         if bounds:
-            low = "COUNT(DISTINCT r.relay_run)"
+            low = "COUNT(DISTINCT r.${run_id})"
             high = "(SELECT COUNT(*)" + roster + ")"
             if not callback:
                 low, high = "(" + low + ">0)", "(" + high + ">0)"
@@ -227,8 +227,8 @@ def decide(s):
     if nudge:
         alias = "matching_records_" + str(len(replies))
         if observed(alias) is None:
-            return read("SELECT COUNT(*) AS " + alias + ", MIN(e.relay_valid_min) AS earliest_miss,"
-                        " MAX(e.relay_valid_min) AS latest_miss" + events)
+            return read("SELECT COUNT(*) AS " + alias + ", MIN(e.${effective_time}) AS earliest_miss,"
+                        " MAX(e.${effective_time}) AS latest_miss" + events)
 
     return "Ask", ("Found %s missed runs; roster ceiling %s; certified through %s. "
                    "Report midnight–%s only, bounds, or wait for 06:00 certification?"

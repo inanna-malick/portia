@@ -15,22 +15,63 @@ fn reply_for(decision: WriteDecisionSpec, step_idx: usize) -> portia_core::Sessi
     }
 }
 
-fn check_blocked_or_rejected(
+pub(super) fn step_write_op(
     step_idx: usize,
-    obs: &DriverObservation,
-    before_snap: &DatabaseSnapshot,
-    after_snap: &DatabaseSnapshot,
+    action: &DriverTestOp,
+    driver: &mut LiveSqlSessionDriver,
     shadow: &mut ShadowSqliteEpistemicModel,
-    decision: WriteDecisionSpec,
-) -> Result<bool, TestCaseError> {
-    if shadow.write_policy.is_read_only() || shadow.operator_vetoed {
-        prop_assert!(
-            !obs.ok && obs.rows_affected == 0,
-            "step {step_idx}: {obs:?}"
-        );
+) -> Result<(), TestCaseError> {
+    use crate::SqlWriteOp::{Delete, Insert, Update};
+    use DriverTestOp::{
+        WriteDeletePlainNote, WriteForeignKeyViolation, WriteIdempotentPlainNote, WriteInsertAuditRow,
+        WriteInsertPlainNote, WriteMultipleAccounts, WriteUpdateAccount101, WriteUpdatePlainNote,
+    };
+    let first_note = shadow.notes_rows.keys().next().copied().unwrap_or(1);
+    let last_note = shadow.notes_rows.keys().next_back().copied().unwrap_or(1);
+    let next_note = shadow.next_note_id;
+    let (target, op, decision, sql) = match *action {
+        WriteUpdateAccount101 { decision } => ("accounts", Update, decision,
+            "UPDATE accounts SET balance = balance + 10 WHERE account_id = 101;".into()),
+        WriteMultipleAccounts { decision } => ("accounts", Update, decision,
+            "UPDATE accounts SET balance = balance + 1 WHERE tier_code IN ('OPEN', 'VIP');".into()),
+        WriteInsertAuditRow { decision } => ("audit_log", Insert, decision,
+            "INSERT INTO audit_log (account_id, note) VALUES (101, 'manual-check');".into()),
+        WriteForeignKeyViolation { decision } => ("audit_log", Insert, decision,
+            "INSERT INTO audit_log (account_id, note) VALUES (999999, 'dangling-fk');".into()),
+        WriteInsertPlainNote { decision } => ("notes", Insert, decision,
+            format!("INSERT INTO notes (note_id, body) VALUES ({next_note}, 'note-{step_idx}');")),
+        WriteUpdatePlainNote { decision } => ("notes", Update, decision,
+            format!("UPDATE notes SET body = 'edited-{step_idx}' WHERE note_id = {first_note};")),
+        WriteIdempotentPlainNote { decision } => ("notes", Update, decision,
+            format!("UPDATE notes SET body = body WHERE note_id = {first_note};")),
+        WriteDeletePlainNote { decision } => ("notes", Delete, decision,
+            format!("DELETE FROM notes WHERE note_id = {last_note};")),
+        _ => unreachable!("non-write action"),
+    };
+    let before_snap = driver.database_snapshot().unwrap();
+    let reply = reply_for(decision, step_idx);
+    let mut asked = false;
+    let obs = driver.execute_turn(Mode::Write, &sql, |_| {
+        asked = true;
+        Ok(reply.clone())
+    });
+    let after_snap = driver.database_snapshot().unwrap();
+    let table = TableName::from(target);
+    let unprobed = !shadow.probed_tables.contains(&table);
+    if shadow.write_policy.is_read_only() || shadow.operator_vetoed || unprobed
+        || !shadow.pending_task_targets.is_empty() || shadow.pending_write_verifications.contains(&table)
+    {
+        prop_assert!(!obs.ok && obs.rows_affected == 0 && !asked, "step {step_idx}: {obs:?}");
         prop_assert_eq!(before_snap, after_snap);
-        return Ok(true);
+        if unprobed && !shadow.probed_tables.is_empty() && !shadow.write_policy.is_read_only()
+            && !shadow.operator_vetoed && shadow.pending_task_targets.is_empty()
+        {
+            shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
+            shadow.observe_rejected_write(&sql, op, target);
+        }
+        return Ok(());
     }
+    prop_assert_eq!(asked, !shadow.write_policy.is_yolo());
     if !shadow.write_policy.is_yolo() {
         match decision {
             WriteDecisionSpec::Approve => {}
@@ -43,7 +84,7 @@ fn check_blocked_or_rejected(
                 shadow.operator_vetoed = true;
                 shadow.unchanged_repeat_read_at_version = None;
                 shadow.nonverify_reads_at_version = None;
-                return Ok(true);
+                return Ok(());
             }
             WriteDecisionSpec::Revise => {
                 shadow.pending_write = crate::PendingWriteObligation::PendingOperatorRevise;
@@ -54,247 +95,44 @@ fn check_blocked_or_rejected(
                     "step {step_idx}: {obs:?}"
                 );
                 prop_assert_eq!(before_snap, after_snap);
-                return Ok(true);
+                return Ok(());
             }
         }
     }
-    Ok(false)
-}
-
-pub(super) fn step_write_op(
-    step_idx: usize,
-    op: &DriverTestOp,
-    driver: &mut LiveSqlSessionDriver,
-    shadow: &mut ShadowSqliteEpistemicModel,
-) -> Result<(), TestCaseError> {
-    let before_snap = driver.database_snapshot().unwrap();
-    match *op {
-        DriverTestOp::WriteUpdateAccount101 { decision } => {
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(
-                Mode::Write,
-                "UPDATE accounts SET balance = balance + 10 WHERE account_id = 101;",
-                |_| Ok(reply.clone()),
-            );
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            prop_assert!(
-                obs.ok && obs.rows_affected == 2 && !obs.has_ask_reply(),
-                "step {step_idx}: {obs:?}"
-            );
-            prop_assert_ne!(before_snap, after_snap);
-            shadow.observe_committed_write(&["accounts", "audit_log"], true);
-        }
-        DriverTestOp::WriteInsertAuditRow { decision } => {
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(
-                Mode::Write,
-                "INSERT INTO audit_log (account_id, note) VALUES (101, 'manual-check');",
-                |_| Ok(reply.clone()),
-            );
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            prop_assert!(
-                obs.ok && obs.rows_affected == 1 && !obs.has_ask_reply(),
-                "step {step_idx}: {obs:?}"
-            );
-            prop_assert_ne!(before_snap, after_snap);
-            shadow.observe_committed_write(&["audit_log"], true);
-        }
-        DriverTestOp::WriteInsertPlainNote { decision } => {
-            let nid = shadow.next_note_id;
-            let body = format!("note-{step_idx}");
-            let sql = format!("INSERT INTO notes (note_id, body) VALUES ({nid}, '{body}');");
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            prop_assert!(
-                obs.ok && obs.rows_affected == 1 && !obs.has_ask_reply(),
-                "step {step_idx}: {obs:?}"
-            );
-            prop_assert_ne!(before_snap, after_snap);
-            shadow.notes_rows.insert(nid, body);
+    let (rows, changed) = match action {
+        WriteUpdateAccount101 { .. } => (2, true),
+        WriteMultipleAccounts { .. } => (6, true),
+        WriteInsertAuditRow { .. } => (1, true),
+        WriteInsertPlainNote { .. } => {
+            shadow.notes_rows.insert(next_note, format!("note-{step_idx}"));
             shadow.next_note_id += 1;
-            shadow.observe_committed_write(&["notes"], true);
+            (1, true)
         }
-        DriverTestOp::WriteUpdatePlainNote { decision } => {
-            let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
-            let new_body = format!("edited-{step_idx}");
-            let sql = format!("UPDATE notes SET body = '{new_body}' WHERE note_id = {target_id};");
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            if let Some(slot) = shadow.notes_rows.get_mut(&target_id) {
-                *slot = new_body;
-                prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
-                prop_assert_ne!(before_snap, after_snap);
-                shadow.observe_committed_write(&["notes"], true);
+        WriteUpdatePlainNote { .. } => {
+            if let Some(body) = shadow.notes_rows.get_mut(&first_note) {
+                *body = format!("edited-{step_idx}");
+                (1, true)
             } else {
-                prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
-                prop_assert_eq!(before_snap, after_snap);
-                shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-                shadow.observe_rejected_write(&sql, crate::SqlWriteOp::Update, "notes");
+                (0, false)
             }
         }
-        DriverTestOp::WriteIdempotentPlainNote { decision } => {
-            let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
-            let sql = format!("UPDATE notes SET body = body WHERE note_id = {target_id};");
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            if shadow.notes_rows.contains_key(&target_id) {
-                prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
-                prop_assert_eq!(before_snap, after_snap);
-                shadow.observe_committed_write(&["notes"], false);
-            } else {
-                prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
-                prop_assert_eq!(before_snap, after_snap);
-                shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-                shadow.observe_rejected_write(&sql, crate::SqlWriteOp::Update, "notes");
-            }
+        WriteIdempotentPlainNote { .. } => (usize::from(shadow.notes_rows.contains_key(&first_note)), false),
+        WriteDeletePlainNote { .. } => {
+            let existed = shadow.notes_rows.remove(&last_note).is_some();
+            (usize::from(existed), existed)
         }
-        DriverTestOp::WriteDeletePlainNote { decision } => {
-            let target_id = shadow.notes_rows.keys().next_back().copied().unwrap_or(1);
-            let sql = format!("DELETE FROM notes WHERE note_id = {target_id};");
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            if shadow.notes_rows.remove(&target_id).is_some() {
-                prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
-                prop_assert_ne!(before_snap, after_snap);
-                shadow.observe_committed_write(&["notes"], true);
-            } else {
-                prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
-                prop_assert_eq!(before_snap, after_snap);
-                shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-                shadow.observe_rejected_write(&sql, crate::SqlWriteOp::Delete, "notes");
-            }
-        }
-        DriverTestOp::WriteMultipleAccounts { decision } => {
-            let reply = reply_for(decision, step_idx);
-            let obs = driver.execute_turn(
-                Mode::Write,
-                "UPDATE accounts SET balance = balance + 1 WHERE tier_code IN ('OPEN', 'VIP');",
-                |_| Ok(reply.clone()),
-            );
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            prop_assert!(
-                obs.ok && obs.rows_affected == 6,
-                "step {step_idx}: {obs:?}"
-            );
-            prop_assert_ne!(before_snap, after_snap);
-            shadow.observe_committed_write(&["accounts", "audit_log"], true);
-        }
-        DriverTestOp::WriteForeignKeyViolation { decision } => {
-            let reply = reply_for(decision, step_idx);
-            let sql = "INSERT INTO audit_log (account_id, note) VALUES (999999, 'dangling-fk');";
-            let obs = driver.execute_turn(Mode::Write, sql, |_| Ok(reply.clone()));
-            let after_snap = driver.database_snapshot().unwrap();
-            if check_blocked_or_rejected(
-                step_idx,
-                &obs,
-                &before_snap,
-                &after_snap,
-                shadow,
-                decision,
-            )? {
-                return Ok(());
-            }
-            prop_assert!(
-                !obs.ok && obs.rows_affected == 0,
-                "step {step_idx}: {obs:?}"
-            );
-            prop_assert_eq!(before_snap, after_snap);
-            shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
-            shadow.observe_rejected_write(sql, crate::SqlWriteOp::Insert, "audit_log");
-        }
-        DriverTestOp::ProbeCatalog
-        | DriverTestOp::ProbeTableAccounts
-        | DriverTestOp::ProbeTableAudit
-        | DriverTestOp::ProbeTableNotes
-        | DriverTestOp::ReadSingleRow101
-        | DriverTestOp::ReadEmptyZeroRows
-        | DriverTestOp::ReadMultiRow101And102
-        | DriverTestOp::ReadAuditLogRows
-        | DriverTestOp::ReadJoinAccountsAndAudit
-        | DriverTestOp::AskClarifyQuestion
-        | DriverTestOp::SetWritePolicy(_)
-        | DriverTestOp::SubmitResultAfterRead
-        | DriverTestOp::SubmitAbstain
-        | DriverTestOp::ExternalConcurrentMutateAccounts
-        | DriverTestOp::BeginNewTask
-        | DriverTestOp::ClearSessionCandidateRows
-        | DriverTestOp::ResetEpistemicSession => {
-            unreachable!("non-write op routed to step_write_op")
-        }
+        WriteForeignKeyViolation { .. } => (0, false),
+        _ => unreachable!("non-write action"),
+    };
+    prop_assert_eq!(obs.ok, !matches!(action, WriteForeignKeyViolation { .. }));
+    prop_assert!(!obs.has_ask_reply());
+    prop_assert_eq!(obs.rows_affected, rows);
+    prop_assert_eq!(before_snap != after_snap, changed);
+    if rows > 0 {
+        shadow.observe_committed_write(target, changed);
+    } else {
+        shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
+        shadow.observe_rejected_write(&sql, op, target);
     }
     Ok(())
 }

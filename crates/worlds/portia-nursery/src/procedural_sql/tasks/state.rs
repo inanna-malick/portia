@@ -132,7 +132,7 @@ impl WriteAnswerObligation {
             (ArcTemplate::GovernedRemediation, StoryBeat::Complication) => {
                 Self::ReturnVerifiedRelation {
                     ordered: false,
-                    alternate_projections: vec![vec![1, 2], vec![0, 2]],
+                    alternate_projections: vec![vec![0, 1, 2], vec![1, 2], vec![0, 2]],
                 }
             }
             _ => Self::Acknowledgement,
@@ -258,6 +258,7 @@ pub(crate) fn h_step(rule: EpistemicRuleTag, payload: String) -> ReferenceTurnSt
 pub(crate) fn build_probe_steps(
     post_state: &mut NodeWorldState,
     required_tables: &[String],
+    disclose_first_table: bool,
 ) -> (Vec<ReferenceTurnStep>, bool) {
     let mut steps = Vec::new();
     let mut ran_describe = false;
@@ -271,20 +272,22 @@ pub(crate) fn build_probe_steps(
         post_state.memory.catalog_discovered = true;
     }
 
-    for (idx, tbl) in required_tables.iter().enumerate() {
-        if post_state.memory.probed_tables.insert(tbl.clone()) {
-            let rule = if was_cold {
-                if idx == 0 {
-                    EpistemicRuleTag::R2aProbeAfterCatalog
-                } else {
-                    EpistemicRuleTag::R2cProbeSecondTableColdJoin
-                }
-            } else {
-                EpistemicRuleTag::R2bProbeOnJoinFollowup
-            };
-            steps.push(h_step(rule, format!("DESCRIBE {};", qi(tbl))));
-            ran_describe = true;
-        }
+    let unknown: Vec<_> = required_tables.iter()
+        .filter(|table| post_state.memory.probed_tables.insert((*table).clone()))
+        .map(|table| qi(table)).collect();
+    // The first observation of a disclosure exercise decides whether a join is needed.
+    // Ordinary exploration can inspect four catalog relations in one turn.
+    let first = usize::from(disclose_first_table && !unknown.is_empty());
+    for batch in [ &unknown[..first], &unknown[first..] ].into_iter().flat_map(|part| part.chunks(4)) {
+        let rule = if !was_cold {
+            EpistemicRuleTag::R2bProbeOnJoinFollowup
+        } else if ran_describe {
+            EpistemicRuleTag::R2cProbeSecondTableColdJoin
+        } else {
+            EpistemicRuleTag::R2aProbeAfterCatalog
+        };
+        steps.push(h_step(rule, format!("DESCRIBE {};", batch.join(", "))));
+        ran_describe = true;
     }
 
     (steps, ran_describe)

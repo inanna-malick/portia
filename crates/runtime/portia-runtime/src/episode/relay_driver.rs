@@ -143,6 +143,7 @@ where
                 let raw_budget = max_tokens_per_turn.saturating_sub(steps);
                 let active_slot = worker.active_kv_slot_id().to_string();
                 let raw_req = GenerateRawTokensRequest {
+                    phase: Some(RelayPhase::ThinkingBody),
                     slot_id: None,
                     prompt_token_ids: Vec::new(),
                     prefix_slot_id: Some(active_slot),

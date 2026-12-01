@@ -360,9 +360,9 @@ fn catalog_row_options(sc: &TableSchema, count: TableRowCount, layout: CatalogPr
 fn sample_table_for_sketch(
     backend: &SqlxMultiDbBackend,
     schema: &TableSchema,
-) -> (TableRowCount, Vec<Vec<serde_json::Value>>) {
+) -> (TableRowCount, Option<Vec<Vec<serde_json::Value>>>) {
     if schema.relation_kind != RelationKind::BaseTable || schema.columns.is_empty() {
-        return (schema.row_count, Vec::new());
+        return (schema.row_count, None);
     }
     let dialect = backend.dialect();
     let projected: Vec<String> = schema
@@ -382,7 +382,7 @@ fn sample_table_for_sketch(
         max_elapsed: Duration::from_secs(2),
     };
     let Ok(outcome) = backend.query_readonly(&sample_sql, budget, None) else {
-        return (schema.row_count, Vec::new());
+        return (schema.row_count, None);
     };
     let sampled = outcome.rows.len() as u64;
     let total = if outcome.rows.len() < SKETCH_SAMPLE_ROW_LIMIT && outcome.limit_hit.is_none() {
@@ -400,7 +400,7 @@ fn sample_table_for_sketch(
             .map(TableRowCount::Exact)
             .unwrap_or_else(|| partial_sample_count(schema.row_count, sampled))
     };
-    (total, outcome.rows)
+    (total, Some(outcome.rows))
 }
 
 fn partial_sample_count(catalog: TableRowCount, sampled: u64) -> TableRowCount {
@@ -453,10 +453,12 @@ pub fn render_describe_table_ddl_sketch(
 
     let (total_rows, sample_rows) = match backend {
         Some(db) => sample_table_for_sketch(db, schema),
-        None => (schema.row_count, Vec::new()),
+        None => (schema.row_count, None),
     };
-    let items = describe_items(schema, &sample_rows);
-    let mut out = format!("-- table: {tname} ({total_rows} rows)\nCREATE TABLE {tname} (\n");
+    let items = describe_items(schema, sample_rows.as_deref().unwrap_or_default(), true);
+    let sample = sample_rows.as_ref().filter(|rows| total_rows != TableRowCount::Exact(rows.len() as u64))
+        .map_or_else(String::new, |rows| format!(" (sampled {} rows)", rows.len()));
+    let mut out = format!("-- table: {tname} ({total_rows} rows){sample}\nCREATE TABLE {tname} (\n");
     if items.is_empty() { out.push('\n'); }
     for (decl, comment) in items {
         out.push_str(&decl);
@@ -467,7 +469,7 @@ pub fn render_describe_table_ddl_sketch(
     out
 }
 
-fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>]) -> Vec<(String, Option<String>)> {
+fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>], include_defaults: bool) -> Vec<(String, Option<String>)> {
     let pk_cols = primary_key_names(schema, format_ddl_ident);
     let composite_pk = pk_cols.len() > 1;
 
@@ -489,6 +491,11 @@ fn describe_items(schema: &TableSchema, sample_rows: &[Vec<serde_json::Value>]) 
         }
         if matches!(col.generation, ColumnGenerationPolicy::GeneratedAlwaysIdentity) {
             decl.push_str(" GENERATED ALWAYS AS IDENTITY");
+        }
+        if include_defaults && col.generation == ColumnGenerationPolicy::DefaultExpr {
+            if let Some(expr) = &col.default_expression {
+                decl.push_str(&format!(" DEFAULT ({expr})"));
+            }
         }
         let mut sketch = summarize_column_sketch(col, col_idx, sample_rows);
         if composite_pk && col.is_primary_key() {
@@ -615,10 +622,27 @@ fn consume_describe_block<'a>(body: &'a str, schema: &TableSchema) -> Option<&'a
         return body.strip_prefix(&render_describe_table_ddl_sketch(None, schema));
     }
     let name = format_ddl_ident(&schema.table_name);
-    let (count, ddl) = body.strip_prefix(&format!("-- table: {name} ("))?.split_once(" rows)\n")?;
-    TableRowCount::from_wire_token(count)?;
-    let mut rest = ddl.strip_prefix(&format!("CREATE TABLE {name} (\n"))?;
-    let items = describe_items(schema, &[]);
+    let (header, ddl) = body.strip_prefix(&format!("-- table: {name} ("))?.split_once('\n')?;
+    let (count, tail) = header.split_once(" rows)")?;
+    let count = TableRowCount::from_wire_token(count)?;
+    if !tail.is_empty() {
+        let token = tail.strip_prefix(" (sampled ")?.strip_suffix(" rows)")?;
+        let rows = token.parse::<usize>().ok()?;
+        if rows > SKETCH_SAMPLE_ROW_LIMIT || token != rows.to_string()
+            || matches!(count, TableRowCount::Exact(n) if n <= rows as u64)
+        {
+            return None;
+        }
+    }
+    let rest = ddl.strip_prefix(&format!("CREATE TABLE {name} (\n"))?;
+    consume_describe_items(rest, schema, true).or_else(|| {
+        // Historical DDL lacks DEFAULT clauses even when today's catalog knows the expression.
+        consume_describe_items(rest, schema, false)
+    })
+}
+
+fn consume_describe_items<'a>(mut rest: &'a str, schema: &TableSchema, include_defaults: bool) -> Option<&'a str> {
+    let items = describe_items(schema, &[], include_defaults);
     if items.is_empty() { rest = rest.strip_prefix('\n')?; }
     for (index, (declaration, _)) in items.into_iter().enumerate() {
         rest = rest.strip_prefix(&declaration)?;
@@ -773,4 +797,85 @@ pub fn format_fk_violation_hint(
     } else {
         Some(format!("({})", parts.join("; ")))
     }
+}
+
+/// Render facts from DESCRIBE for a classified database constraint error. A trigger or cascade
+/// may have raised the error on another table, so declarations are candidates for the failure.
+/// In particular, driver messages can include the *values* of a conflicting row on PostgreSQL
+/// or MySQL and the text of an undisclosed CHECK on SQLite.
+pub(crate) fn format_constraint_rollback(
+    error: &dyn sqlx::error::DatabaseError,
+    dialect: SqlDialectKind,
+    target: &crate::TableName,
+    op: SqlWriteOp,
+    disclosed: &BTreeMap<crate::TableName, TableSchema>,
+) -> Option<String> {
+    use sqlx::error::ErrorKind;
+    let code = error.code();
+    // SQLite implements ON DELETE RESTRICT using the same result code as a user RAISE.
+    let sqlite_trigger = dialect == SqlDialectKind::Sqlite
+        && code.as_deref().and_then(|s| s.parse::<i32>().ok()) == Some(libsqlite3_sys::SQLITE_CONSTRAINT_TRIGGER);
+    let raised = sqlite_trigger || matches!((dialect, code.as_deref()),
+        (SqlDialectKind::Postgres, Some("P0001" | "09000" | "27000")) |
+        (SqlDialectKind::MySql, Some("45000")));
+    let kind = error.kind();
+    let failure = match kind {
+        ErrorKind::CheckViolation => "CHECK constraint violation",
+        ErrorKind::UniqueViolation => "UNIQUE or PRIMARY KEY constraint violation",
+        ErrorKind::NotNullViolation => "NOT NULL constraint violation",
+        ErrorKind::ForeignKeyViolation => "FOREIGN KEY constraint violation",
+        _ if sqlite_trigger => "trigger or FOREIGN KEY restriction",
+        _ if raised => "database exception",
+        _ => return None,
+    };
+    let mut body = format!("SQL write error (rolled back): {failure}");
+    if let Some(code) = code {
+        body.push_str(&format!(" (code: {code})"));
+    }
+    let Some(schema) = disclosed.get(target) else { return Some(body); };
+
+    // Reserve space for framing, then add only entire declarations: truncated CHECKs or
+    // trigger bodies can misrepresent the constraint. Escaping is done by the wire encoder.
+    const ROLLBACK_HINT_WIRE_BYTES: usize = 2048;
+    let mut hint = |item: &str| super::wire::append_if_fits(&mut body, item, ROLLBACK_HINT_WIRE_BYTES - "ERROR: ".len());
+    if matches!(kind, ErrorKind::CheckViolation) {
+        for check in &schema.check_constraints {
+            hint(&format!("Declared check: {check}"));
+        }
+    }
+    if matches!(kind, ErrorKind::UniqueViolation) {
+        for cols in &schema.unique_constraints {
+            let cols = cols.iter().map(|c| format_ddl_ident(c)).collect::<Vec<_>>();
+            hint(&format!("Declared key: UNIQUE ({})", cols.join(", ")));
+        }
+        let pk = primary_key_names(schema, format_ddl_ident);
+        if !pk.is_empty() {
+            hint(&format!("Declared key: PRIMARY KEY ({})", pk.join(", ")));
+        }
+    }
+    if matches!(kind, ErrorKind::ForeignKeyViolation) || sqlite_trigger {
+        if let Some(direct) = format_fk_violation_hint(schema, Some(op)) {
+            hint(&direct);
+        }
+        if op == SqlWriteOp::Delete {
+            let children: BTreeSet<_> = schema.referenced_by.iter().filter(|fk|
+                fk.on_delete == ForeignKeyDeleteRule::Cascade
+            ).map(|fk| crate::TableName::for_dialect(&fk.child_table, dialect)).collect();
+            for child in children.iter().filter_map(|key| disclosed.get(key)) {
+                // The intermediate relation's incoming edges were disclosed only by its DESCRIBE.
+                let blockers: BTreeSet<_> = child.referenced_by.iter().filter(|fk|
+                    matches!(fk.on_delete, ForeignKeyDeleteRule::Restrict | ForeignKeyDeleteRule::NoAction)
+                ).map(|fk| (&fk.child_table, fk.on_delete)).collect();
+                for (descendant, action) in blockers {
+                    hint(&format!("Declared path: {} --ON DELETE CASCADE--> {} --{}--> {}",
+                        format_ddl_ident(&schema.table_name), format_ddl_ident(&child.table_name),
+                        action.as_sql_str(), format_ddl_ident(descendant)));
+                }
+            }
+        }
+    }
+    for trigger in &schema.triggers {
+        hint(&format!("Declared trigger: {trigger}"));
+    }
+    Some(body)
 }

@@ -54,7 +54,7 @@ pub(super) fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
                 true,
                 3,
                 0.90,
-                2,
+                3,
                 true,
                 &[
                     Rule::R8aWriteTargetRow,
@@ -103,6 +103,15 @@ pub(super) fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
                 ],
             ),
             wire(
+                Rule::R7dAbstainPolicyHold,
+                true,
+                2,
+                0.90,
+                2,
+                false,
+                &[Rule::R8aWriteTargetRow],
+            ),
+            wire(
                 Rule::R8aWriteTargetRow,
                 true,
                 3,
@@ -118,6 +127,7 @@ pub(super) fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
                     Rule::R3dReadSecondHop,
                     Rule::R5AbstainZeroRows,
                     Rule::R7aAbstainFkRestrict,
+                    Rule::R7dAbstainPolicyHold,
                     Rule::R8bWriteAfterOperatorRevise,
                     Rule::R8cWriteRepairAfterSqlError,
                 ],
@@ -283,6 +293,7 @@ pub(super) fn default_exit_speaker_boost_rules() -> Vec<EpistemicRuleTag> {
         Rule::R5AbstainZeroRows,
         Rule::R6AskAmbiguousCandidates,
         Rule::R7aAbstainFkRestrict,
+        Rule::R7dAbstainPolicyHold,
         Rule::R10ResultAfterVerify,
     ]
 }
@@ -422,6 +433,7 @@ pub(super) fn shared_orient_router_plan() -> ModeWideRouterPlan {
             Rule::R10ResultAfterVerify,
             Rule::R6AskAmbiguousCandidates,
             Rule::R7aAbstainFkRestrict,
+            Rule::R7dAbstainPolicyHold,
             Rule::R7cAbstainReadOnlySession,
             Rule::R3dReadSecondHop,
         ],

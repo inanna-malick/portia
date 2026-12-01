@@ -312,7 +312,7 @@ mod tests {
             partition: WorldPartition::HeldOutEval,
             channel: portia_nursery::InteractionChannel::HumanColleague,
             seed,
-            rewriter_model: None,
+            luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
             trees: vec![tree.clone()],
             canonical_intents_by_tree: BTreeMap::new(),
         };

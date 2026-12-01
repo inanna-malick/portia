@@ -126,6 +126,10 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
     assert!(!driver.catalog_discovered());
     assert!(driver.probed_table_names().is_empty());
 
+    let undiscovered = driver.execute_turn(Mode::Read, "SELECT * FROM pop_facilities;", |_| unreachable!());
+    assert!(!undiscovered.ok && driver.probed_table_names().is_empty());
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE pop_facilities;", |_| unreachable!()).ok);
+    let probed = driver.probed_table_names();
     // 2. Mode::Read rejects SHOW TABLES and DESCRIBE commands:
     for probe_cmd in ["SHOW TABLES;", "DESCRIBE pop_facilities;"] {
         let bad_read = driver.execute_turn(Mode::Read, probe_cmd, |_| unreachable!());
@@ -137,15 +141,14 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
             .starts_with("InvalidReadSQL:"));
     }
 
-    // 3. Mode::Read succeeds on SELECT without mutating catalog_discovered or probed_table_names:
+    // 3. Mode::Read succeeds on SELECT without extending catalog discovery:
     let good_read = driver.execute_turn(
         Mode::Read,
         "SELECT facility_id, pop_code FROM pop_facilities ORDER BY facility_id;",
         |_| unreachable!(),
     );
     assert!(good_read.ok && good_read.rows.len() == 2);
-    assert!(!driver.catalog_discovered());
-    assert!(driver.probed_table_names().is_empty());
+    assert_eq!(driver.probed_table_names(), probed);
 
     // A later successful commit resolves a rollback. Starting a task resets both axes.
     assert_eq!(driver.task_epistemic_phase().pending_write, PendingWriteObligation::None);
@@ -489,7 +492,7 @@ fn describe_reserves_the_omission_notice_at_the_exact_budget_boundary() {
 }
 
 #[test]
-fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_shot_purpose() {
+fn only_direct_targets_discharge_write_obligations_across_tasks() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
          CREATE TABLE flap_events (flap_id INTEGER PRIMARY KEY AUTOINCREMENT, router_id INTEGER NOT NULL, note TEXT NOT NULL);
@@ -505,14 +508,16 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
     .unwrap();
     driver.mark_all_tables_probed().unwrap();
 
-    // Write 1 updates `routers` and triggers `flap_events` (`T_1 = {routers, flap_events}`);
-    // Write 2 updates `notes` (`T_2 = {notes}`).
+    // A trigger side effect is recorded on the receipt along with its direct target.
     let w1 = driver.execute_turn(
         Mode::Write,
         "UPDATE routers SET status = 'drained' WHERE router_id = 1;",
         |_| unreachable!(),
     );
     assert!(w1.ok, "{w1:?}");
+    assert!(w1.write_commit_receipt.unwrap().mutated_tables.contains(&TableName::from("flap_events")));
+    driver.begin_new_task();
+    assert!(driver.has_unverified_writes() && !driver.task_epistemic_phase().unverified_committed_write);
     let w2 = driver.execute_turn(
         Mode::Write,
         "UPDATE notes SET body = 'acked' WHERE note_id = 10;",
@@ -521,8 +526,7 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
     assert!(w2.ok, "{w2:?}");
     assert!(driver.task_epistemic_phase().unverified_committed_write);
 
-    // Reading ONLY `flap_events` verifies `T_1` (`ReadPurpose::Verification`), while `T_2` keeps
-    // `unverified_committed_write == true`:
+    // The trigger table can provide candidate rows, while both obligations remain.
     let r_child_1 = driver.execute_turn(
         Mode::Read,
         "SELECT flap_id, note FROM flap_events WHERE router_id = 1;",
@@ -530,7 +534,7 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
     );
     assert_eq!(
         r_child_1.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
     assert!(driver.task_epistemic_phase().unverified_committed_write);
 
@@ -547,7 +551,7 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
     );
     assert!(r_child_2.repeated_read.is_some());
 
-    // Reading `notes` discharges `T_2`, clearing `unverified_committed_write`:
+    // Reading the current target permits this task to finish while the first target remains pending.
     let r_notes = driver.execute_turn(
         Mode::Read,
         "SELECT note_id, body FROM notes WHERE note_id = 10;",
@@ -558,7 +562,8 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
-    assert!(!driver.has_unverified_writes());
+    assert!(driver.has_unverified_writes());
+    assert!(driver.execute_turn(Mode::Result, "RETURN rows\nCurrent notes.", |_| unreachable!()).ok);
     let other_member = driver.execute_turn(
         Mode::Read,
         "SELECT status FROM routers;",
@@ -566,8 +571,9 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
     );
     assert_eq!(
         other_member.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
+    assert!(!driver.has_unverified_writes());
 }
 
 #[test]

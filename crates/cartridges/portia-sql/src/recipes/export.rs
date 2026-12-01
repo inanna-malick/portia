@@ -124,10 +124,11 @@ fn check_plan_destination(
     tokenizer: Option<&Path>,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    const INPUTS: [&str; 3] = [
+    const INPUTS: [&str; 4] = [
         "config.json",
         "portia_model_provenance.json",
         "tokenizer.json",
+        "tokenizer_config.json",
     ];
     let (capture, snapshot) = match source {
         SqlPlanSource::Capture(path) => (Some(path), None),
@@ -141,6 +142,16 @@ fn check_plan_destination(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let decoder = tokenizer
+        .filter(|path| path.file_name().is_some_and(|name| name == "tokenizer.json"))
+        .map(|path| path.with_file_name("tokenizer_config.json"));
+    if let Some(path) = decoder.as_ref().filter(|path| path.file_name() == Some(name)) {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        ensure!(
+            parent.canonicalize()? != dir.canonicalize()?,
+            "{} is reserved for tokenizer metadata; choose a different --out-json", out.display()
+        );
+    }
     if let Some(snapshot) = snapshot.filter(|_| INPUTS.iter().any(|input| name == *input)) {
         ensure!(
             parent.canonicalize()? != snapshot.canonicalize()?,
@@ -163,7 +174,7 @@ fn check_plan_destination(
     let inputs = snapshot
         .into_iter()
         .flat_map(|dir| INPUTS.map(|name| dir.join(name)));
-    for input in inputs.chain(capture.into_iter().chain(tokenizer).map(Path::to_owned)) {
+    for input in inputs.chain(capture.into_iter().chain(tokenizer).map(Path::to_owned)).chain(decoder) {
         match fs::metadata(&input) {
             Ok(meta) => ensure!(
                 (dest.dev(), dest.ino()) != (meta.dev(), meta.ino()),

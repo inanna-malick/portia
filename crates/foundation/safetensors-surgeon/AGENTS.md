@@ -23,6 +23,7 @@
   - `apply_checkpoint_patch(input_dir, output_dir, &plan) -> Result<PatchReceipt, SurgeonError>` returning `PatchReceipt`, `CheckpointTopology`, `ShardReceipt` (per-shard SHA-256 and signed `byte_delta`), and `ShardDisposition`.
   - `stage_checkpoint_patch_no_clobber(input_dir, output_dir, &plan) -> Result<StagedCheckpointPublication, SurgeonError>` staging shards and auxiliaries into `.safetensors-surgeon-stage-*` while rejecting pre-existing `output_dir` with `DestinationAlreadyExists`, verifying open-FD SHA-256 + shard header/JSON reload via `verify_open_fds_and_reload_headers()`, and publishing atomically via Linux `renameat2(..., RENAME_NOREPLACE)` (`publish_no_clobber()`).
   - `discover_checkpoint_shards`, `discover_safetensors_shards`, `validate_shard_filename`, `read_safetensors_header`, `read_safetensors_header_bytes`, `load_checkpoint_headers`, `resolve_checkpoint_tensor_shard`, and `read_checkpoint_tensor_f64` (`src/read.rs`) for validated shard discovery, header-only provenance hashing, and offline `f64` tensor inspection.
+  - `read_checkpoint_tokenizer` (`src/read/tokenizer.rs`) loads the tokenizer and its sibling added-token decoder from one checkpoint. It validates token IDs and matching flags and accepts standalone backend exports.
 
 ---
 

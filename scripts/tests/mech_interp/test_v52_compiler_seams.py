@@ -437,6 +437,15 @@ class CompilerSeams(unittest.TestCase):
             self.assertEqual(result['manifest']['widened_slots'], data['widened_slots'] + 4)
             self.assertEqual(result['manifest']['header']['capture_sha256'], hashlib.sha256(capture.read_bytes()).hexdigest())
 
+            # External target-layer organs reserve their own columns without reducing the payload width.
+            budget = dict(preloaded_bundle=(meta, tensors), router_only=True, max_target_orient_slots=6)
+            bounded = compile_fisher_cartridge_from_captures(capture, **budget)['manifest']
+            self.assertEqual(bounded['widened_slots'], data['widened_slots'])
+            self.assertEqual(sum(e['slot_hi'] - e['slot_lo'] for e in bounded['banks']['OrientTrunk']['22']), 6)
+            budget['max_target_orient_slots'] = 4
+            with self.assertRaisesRegex(RuntimeError, 'target-layer budget of 4 slots'):
+                compile_fisher_cartridge_from_captures(capture, **budget)
+
     def test_duplicate_capture_plan_and_preload_fields_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             capture = Path(tmp) / 'capture.json'

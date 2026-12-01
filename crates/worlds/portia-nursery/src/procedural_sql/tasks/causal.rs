@@ -54,7 +54,7 @@ impl StoryBeat {
 #[serde(rename_all = "snake_case")]
 pub enum OperationalAction { Query, Mutate, Abstain, Clarify }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolutionLocus {
     DbSettled,
@@ -292,6 +292,8 @@ pub enum CalibrationExercise {
     RecoverWrite,
     MissingRecord { target_key: i64 },
     LocateRemittance { reference: i64 },
+    CorrectAllocatedStatement { statement: i64 },
+    ReconcileHistoricalCredit,
     ReconcileReceipt { receipt: u32 },
     RestrictedParent { target_key: i64 },
     Veto,

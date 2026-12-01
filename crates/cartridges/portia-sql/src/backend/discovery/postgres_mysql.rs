@@ -9,7 +9,7 @@ use crate::schema::ForeignKeyEdge;
 use crate::schema::{ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableRowCount, TableSchema};
 use sea_schema::mysql::def::ColumnKey as MySqlColumnKey;
 use sea_schema::mysql::{discovery::SchemaDiscovery, query::SchemaQueryBuilder};
-use sea_schema::sea_query::{Alias, IntoIden};
+use sea_schema::sea_query::{Alias, IntoIden, MysqlQueryBuilder, QueryBuilder};
 use sqlx::{MySqlPool, PgPool};
 
 use crate::backend::SqlDialectKind;
@@ -189,6 +189,7 @@ pub(super) async fn discover_postgres_schemas(
                 )
                 .with_primary_key_ordinal(ordinal)
                 .with_generation(generation)
+                .with_default_expression(c.default.as_ref().map(|default| default.0.clone()))
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef
@@ -328,20 +329,22 @@ pub(super) async fn discover_mysql_schemas(
             .push(compact_ws(&format!("{name}: {timing} {manip} {stmt}")));
     }
 
-    let col_extra_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT TABLE_NAME, COLUMN_NAME, COALESCE(EXTRA, '') \
+    let col_extra_rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT TABLE_NAME, COLUMN_NAME, COALESCE(EXTRA, ''), COLUMN_DEFAULT \
          FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?",
     )
     .bind(&db_name)
     .fetch_all(pool)
     .await?;
-    let mut mysql_col_extras: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (tbl, col, extra) in col_extra_rows {
-        mysql_col_extras.insert((tbl, col.to_ascii_lowercase()), extra);
+    let mut mysql_col_extras = BTreeMap::new();
+    for (tbl, col, extra, default) in col_extra_rows {
+        mysql_col_extras.insert((tbl, col.to_ascii_lowercase()), (extra, default));
     }
 
     let mut discovery = SchemaDiscovery::new(pool.clone(), &db_name);
-    discovery.query = SchemaQueryBuilder::new(discovery.discover_system().await?);
+    let system = discovery.discover_system().await?;
+    let catalog_defaults_are_sql = system.is_maria_db() && system.version >= 100207;
+    discovery.query = SchemaQueryBuilder::new(system);
     let definitions = futures::future::try_join_all(tables.into_iter().map(|(name, count)| {
         let discovery = &discovery;
         async move {
@@ -382,25 +385,38 @@ pub(super) async fn discover_mysql_schemas(
             .map(|(i, c)| {
                 let name = c.name.to_lowercase();
                 let ordinal = pk_cols.iter().position(|col| col == &name).map(|idx| idx + 1);
-                let raw_extra = mysql_col_extras
-                    .get(&(table_name.clone(), c.name.to_ascii_lowercase()))
-                    .map(String::as_str);
+                let (extra, raw_default) = mysql_col_extras
+                    .remove(&(table_name.clone(), c.name.to_ascii_lowercase())).unwrap_or_default();
                 let generation = classify_mysql_column_generation(
                     c.extra.auto_increment,
                     c.extra.generated,
                     c.expression.is_some(),
-                    raw_extra,
-                    c.default.is_some(),
+                    Some(&extra),
+                    raw_default.is_some(),
                     c.extra.default_generated,
                 );
+                // MySQL returns unquoted literal defaults, including numeric-looking strings.
+                // MariaDB 10.2.7+ returns the complete SQL expression.
+                let col_type = normalize_sea_mysql_type(&c.col_type);
+                let default = raw_default.map(|sql| {
+                    if catalog_defaults_are_sql || col_type.is_numeric() || c.extra.default_generated
+                        || matches!(c.default, Some(sea_schema::mysql::def::ColumnDefault::CurrentTimestamp))
+                        || matches!(c.col_type, sea_schema::mysql::def::Type::Bit(_))
+                    {
+                        sql
+                    } else {
+                        MysqlQueryBuilder.value_to_string(&sql.into())
+                    }
+                });
                 ColumnSchema::with_cid(
                     i as i64,
                     c.name.clone(),
-                    normalize_sea_mysql_type(&c.col_type),
+                    col_type,
                     ColumnConstraint::from_pk_and_notnull(ordinal.is_some(), !c.null),
                 )
                 .with_primary_key_ordinal(ordinal)
                 .with_generation(generation)
+                .with_default_expression(default)
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = foreign_keys

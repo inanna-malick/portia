@@ -90,13 +90,29 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Workspace {
     let live_seats = 4 + (w.seed.rotate_right(7) % 6) as i64;
     let drift = 1 + (w.seed.rotate_left(17) % 3) as i64;
     Workspace {
-        account,
-        seat,
-        hook,
-        bill,
+        account: w.physical_pack.select(account, [
+            ["workspace_directory", "directory_id", "client_handle", "recorded_seat_count", "retired_hook_uri", "deactivated_day"],
+            ["tenant_portfolio", "tenant_no", "tenant_handle", "booked_licenses", "former_callback_address", "closed_on"],
+            ["organization_spaces", "space_ref", "space_alias", "seat_count_hint", "obsolete_notify_url", "sunset_date"],
+        ]),
+        seat: w.physical_pack.select(seat, [
+            ["directory_entitlements", "entitlement_id", "released_day"],
+            ["tenant_seat_ledger", "seat_line_no", "surrendered_day"],
+            ["space_seat_grants", "grant_ref", "rescinded_on"],
+        ]),
+        hook: w.physical_pack.select(hook, [
+            ["directory_callbacks", "callback_id", "deployment_stage", "receives_events", "consecutive_errors"],
+            ["tenant_webhook_routes", "hook_route_no", "runtime_tier", "subscription_active", "successive_faults"],
+            ["space_event_sinks", "sink_ref", "service_stage", "delivery_active", "failed_deliveries"],
+        ]),
+        bill: w.physical_pack.select(bill, [
+            ["directory_receivables", "receivable_id", "unpaid_amount_cents", "settled_day"],
+            ["tenant_billing_ledger", "bill_line_no", "amount_open_cents", "collected_date"],
+            ["space_billing_docs", "document_ref", "residual_cents", "payment_day"],
+        ]),
         statement_recipient: match w.partition {
             WorldPartition::CalibrationTrain => "statement_addressee",
-            WorldPartition::HeldOutEval => "invoice_recipient",
+            WorldPartition::HeldOutEval => w.physical_pack.select("invoice_recipient", ["billing_addressee", "debtor_caption", "recipient_ref"]),
         },
         name: super::organization(w, prefix, match w.partition {
             WorldPartition::CalibrationTrain => &["Studio", "Animation", "Pictures", "Edit House"],

@@ -186,7 +186,7 @@ impl<'a> QueryBinder<'a> {
                         return Ok(());
                     }
                 }
-                if is_ignored_sqlite_system_table(resolved_tbl.as_str(), self.dialect) {
+                if self.schemas.is_none() && is_ignored_sqlite_system_table(resolved_tbl.as_str(), self.dialect) {
                     in_scope
                         .relations
                         .push((scope_key, BoundRelationCols::OpaqueDerived));

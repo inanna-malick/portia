@@ -12,6 +12,7 @@ mod abstention;
 mod clarification;
 pub(crate) use clarification::audience_reporting_floor;
 mod controls;
+pub(super) use controls::render as render_control;
 mod replies;
 
 pub(super) struct Clarification {
@@ -57,15 +58,19 @@ pub fn apply_operational_node_overlay(
     } else {
         lang
     };
-    if world.operational().and_then(|w| w.transfer_dataset()).is_some() {
+    if let Some(crate::procedural_sql::DbProjectionOp::Transfer { fixture, case }) = world.causal_state().map(|state| state.projection) {
         ensure!(lang == ScenarioLanguage::English && flavor == OperationalPromptFlavor::Plain,
             "the sealed external suite has a fixed English commissioning surface");
-        node.user_prompt = node.canonical_spec.clone().context("missing external commission")?;
+        node.user_prompt = if channel.is_subagent() {
+            let turn = node.scenario.as_ref().context("missing external transfer turn")?;
+            crate::procedural_sql::tasks::causal::transfer::ipc_request(fixture, case, turn.beat)
+        } else {
+            node.canonical_spec.clone().context("missing external commission")?
+        };
         set_surface_channel(node, channel, lang);
         return Ok(());
     }
-    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) =
-        world.operational().map(|m| m.purpose)
+    if let Some(control) = world.operational().and_then(|w| w.control_script())
     {
         if controls::apply(world, node, control, channel, lang, flavor)? {
             return Ok(());

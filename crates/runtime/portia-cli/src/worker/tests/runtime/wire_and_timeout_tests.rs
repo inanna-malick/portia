@@ -110,7 +110,7 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
         WriteConfirmState::Ready,
     );
     assert_eq!(dup_obs.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)));
-    assert_tool_response(&dup_obs, " x | x \n---+---\n 1 | 2 \n(1 rows)");
+    assert_tool_response(&dup_obs, " x | x \n---+---\n 1 | 2 \n(1 row)");
 
     let ordered_obs = DriverObservation::ok_read(
         "obs-order-01",
@@ -131,7 +131,7 @@ fn format_observation_wire_chunk_preserves_duplicate_column_names_and_per_task_r
     );
     assert_tool_response(
         &ordered_obs,
-        " z_col | a_col | m_col \n-------+-------+-------\n 10 | 20 | 30 \n(1 rows)",
+        " z_col | a_col | m_col \n-------+-------+-------\n 10 | 20 | 30 \n(1 row)",
     );
 }
 

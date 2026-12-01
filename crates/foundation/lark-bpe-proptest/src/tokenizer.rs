@@ -172,10 +172,11 @@ impl TokenizerHarness {
         &self.tok_env
     }
 
-    /// Load an HF byte-level or byte-fallback tokenizer with an identifiable EOS.
+    /// Load an HF byte-level or byte-fallback tokenizer with an identifiable EOS. A
+    /// checkpoint directory or its `tokenizer.json` includes the adjacent decoder table.
     /// Padding and truncation are disabled so verification sees the complete input.
     pub fn from_hf_tokenizer_json(path: &Path) -> Result<Self, GrammarHarnessError> {
-        let bytes = std::fs::read(path).map_err(init_error)?;
+        let bytes = safetensors_surgeon::read_checkpoint_tokenizer(path).map_err(init_error)?;
         Self::from_hf_tokenizer_json_bytes(&bytes)
     }
 
@@ -347,6 +348,42 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         serde_json::to_writer(&mut file, json).unwrap();
         TokenizerHarness::from_hf_tokenizer_json(file.path())
+    }
+
+    #[test]
+    fn checkpoint_loader_merges_split_decoder_while_backend_bytes_remain_standalone() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = serde_json::to_vec(&hf_fixture()).unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), &raw).unwrap();
+        let cfg = json!({"added_tokens_decoder": {"4": {
+            "content": "</think>", "special": false, "normalized": false
+        }}});
+        std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+        let raw = TokenizerHarness::from_hf_tokenizer_json_bytes(&raw).unwrap();
+        let effective = TokenizerHarness::from_hf_tokenizer_json(dir.path()).unwrap();
+        assert_eq!(raw.tok_env().tok_trie().vocab_size(), 4);
+        assert_eq!(effective.tok_env().tok_trie().vocab_size(), 5);
+        assert_eq!(effective.tokenize_str("</think>"), [4]);
+        assert_eq!(effective.tok_env().tok_trie().decode(&[4]), b"</think>");
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen3 and Qwen3.5 Base tokenizer checkpoints"]
+    fn native_qwen_decoder_matches_pretrained_controls() {
+        for (env, width, controls, mode) in [
+            ("PORTIA_QWEN3_BASE_TOKENIZER", 151_669, 151_665, 22_808),
+            ("PORTIA_WIRE_BASELINE_BASE_TOKENIZER", 248_077, 248_066, 22_098),
+        ] {
+            let path = std::env::var_os(env).expect(env);
+            let harness = TokenizerHarness::from_hf_tokenizer_json(Path::new(&path)).unwrap();
+            assert_eq!(harness.tok_env().tok_trie().vocab_size(), width);
+            for (offset, piece) in ["<tool_response>", "</tool_response>", "<think>", "</think>"].iter().enumerate() {
+                let id = controls + offset as u32;
+                assert_eq!(harness.tokenize_str(piece), [id]);
+                assert_eq!(harness.tok_env().tok_trie().decode(&[id]), piece.as_bytes());
+            }
+            assert_eq!(harness.tokenize_str("\n\n[MODE:"), [271, 58, mode, 25]);
+        }
     }
 
     #[test]

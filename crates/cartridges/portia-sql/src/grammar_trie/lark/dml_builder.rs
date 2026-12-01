@@ -19,7 +19,7 @@ use super::numeric_exprs::{
     is_postgres_strict_boolean, partition_columns_by_homonym,
 };
 use super::select_scoping::{
-    emit_scoped_expr_family, emit_select_scoping_rules, EpochReadScope, ScopedColumnTyping,
+    emit_expr_family, emit_select_scoping_rules, EpochReadScope, ScopedColumnTyping,
 };
 use crate::backend::SqlDialectKind;
 use crate::grammar_trie::sealed_mode_empty_payload_spec;
@@ -226,12 +226,14 @@ fn compile_required_pk_terms(
 fn compile_table_dml_specs(
     dedup: &[&TableSchema],
     dialect: SqlDialectKind,
+    excluded_write_targets: &[TableName],
 ) -> Vec<CompiledTableDmlSpec> {
     let mut specs = Vec::with_capacity(dedup.len());
     for (idx, sc) in dedup
         .iter()
         .copied()
-        .filter(|sc| sc.relation_kind == crate::schema::RelationKind::BaseTable)
+        .filter(|sc| sc.relation_kind == crate::schema::RelationKind::BaseTable
+            && !excluded_write_targets.contains(&TableName::for_dialect(&sc.table_name, dialect)))
         .enumerate()
     {
         let tbl_term_name = format!("SCHEMA_TBL_{idx}_IDENT");
@@ -371,9 +373,9 @@ fn emit_required_pk_insert_dfa(
                 continue;
             }
             let lhs = if n == 1 && mask == 0 {
-                format!("insert_open_1_t{i}")
+                format!("insert_open_1_t{i}::_")
             } else {
-                format!("insert_open_m{mask}_{n}_t{i}")
+                format!("insert_open_m{mask}_{n}_t{i}::_")
             };
             let mut branches = Vec::with_capacity(k_bits + 1);
 
@@ -385,16 +387,16 @@ fn emit_required_pk_insert_dfa(
                 let can_close = next_mask == all_mask;
                 let can_cont = can_advance_to(next_n, next_mask);
                 let next_nt = if n < exact_cap {
-                    format!("insert_open_m{next_mask}_{next_n}_t{i}")
+                    format!("insert_open_m{next_mask}_{next_n}_t{i}::_")
                 } else {
-                    format!("insert_open_ov_m{next_mask}_t{i}")
+                    format!("insert_open_ov_m{next_mask}_t{i}::_")
                 };
                 match (can_close, can_cont) {
                     (true, true) => branches.push(format!(
-                        "{pk_term} ( \")\" insert_after_cols_{n} | \",\" {next_nt} )"
+                        "{pk_term} ( \")\" insert_after_cols_{n}::_ | \",\" {next_nt} )"
                     )),
                     (true, false) => {
-                        branches.push(format!("{pk_term} \")\" insert_after_cols_{n}"))
+                        branches.push(format!("{pk_term} \")\" insert_after_cols_{n}::_"))
                     }
                     (false, true) => branches.push(format!("{pk_term} \",\" {next_nt}")),
                     (false, false) => {}
@@ -414,15 +416,15 @@ fn emit_required_pk_insert_dfa(
                 let can_close = mask == all_mask;
                 let can_cont = can_advance_to(next_n, mask);
                 let next_nt = if n < exact_cap {
-                    format!("insert_open_m{mask}_{next_n}_t{i}")
+                    format!("insert_open_m{mask}_{next_n}_t{i}::_")
                 } else {
-                    format!("insert_open_ov_m{mask}_t{i}")
+                    format!("insert_open_ov_m{mask}_t{i}::_")
                 };
                 match (can_close, can_cont) {
                     (true, true) => branches.push(format!(
-                        "{ft} ( \")\" insert_after_cols_{n} | \",\" {next_nt} )"
+                        "{ft} ( \")\" insert_after_cols_{n}::_ | \",\" {next_nt} )"
                     )),
-                    (true, false) => branches.push(format!("{ft} \")\" insert_after_cols_{n}")),
+                    (true, false) => branches.push(format!("{ft} \")\" insert_after_cols_{n}::_")),
                     (false, true) => branches.push(format!("{ft} \",\" {next_nt}")),
                     (false, false) => {}
                 }
@@ -439,21 +441,21 @@ fn emit_required_pk_insert_dfa(
             if !can_advance_to(exact_cap + 1, mask) {
                 continue;
             }
-            let lhs = format!("insert_open_ov_m{mask}_t{i}");
+            let lhs = format!("insert_open_ov_m{mask}_t{i}::_");
             let mut branches = Vec::with_capacity(k_bits + 1);
             for (bit, (pk_term, _)) in req_pk.pk_bit_terms.iter().enumerate() {
                 if (mask & (1 << bit)) != 0 {
                     continue;
                 }
                 let next_mask = mask | (1 << bit);
-                let next_nt = format!("insert_open_ov_m{next_mask}_t{i}");
+                let next_nt = format!("insert_open_ov_m{next_mask}_t{i}::_");
                 if next_mask == all_mask {
                     if filler_term_after_set.is_some() {
                         branches.push(format!(
-                            "{pk_term} ( \")\" insert_after_cols_overflow | \",\" {next_nt} )"
+                            "{pk_term} ( \")\" insert_after_cols_overflow::_ | \",\" {next_nt} )"
                         ));
                     } else {
-                        branches.push(format!("{pk_term} \")\" insert_after_cols_overflow"));
+                        branches.push(format!("{pk_term} \")\" insert_after_cols_overflow::_"));
                     }
                 } else {
                     branches.push(format!("{pk_term} \",\" {next_nt}"));
@@ -469,10 +471,10 @@ fn emit_required_pk_insert_dfa(
                     .or((!req_pk.exact_one_col_per_bit).then_some(col_term_name))
             };
             if let Some(ft) = filler_opt {
-                let self_nt = format!("insert_open_ov_m{mask}_t{i}");
+                let self_nt = format!("insert_open_ov_m{mask}_t{i}::_");
                 if mask == all_mask {
                     branches.push(format!(
-                        "{ft} ( \")\" insert_after_cols_overflow | \",\" {self_nt} )"
+                        "{ft} ( \")\" insert_after_cols_overflow::_ | \",\" {self_nt} )"
                     ));
                 } else {
                     branches.push(format!("{ft} \",\" {self_nt}"));
@@ -512,6 +514,9 @@ fn emit_per_table_write_dml_rules(
     out: &mut String,
     terminal_defs: &mut Vec<String>,
     dml_specs: &[CompiledTableDmlSpec],
+    dialect: SqlDialectKind,
+    analytical: bool,
+    has_catalog_columns: bool,
 ) {
     let updatable_indices: Vec<usize> = dml_specs
         .iter()
@@ -537,7 +542,7 @@ fn emit_per_table_write_dml_rules(
     if !insertable_indices.is_empty() {
         let rhs = insertable_indices
             .iter()
-            .map(|i| format!("insert_t{i}"))
+            .map(|i| format!("insert_t{i}::0"))
             .collect::<Vec<_>>()
             .join(" | ");
         let _ = writeln!(out, "insert_stmt\t: {rhs}");
@@ -550,14 +555,38 @@ fn emit_per_table_write_dml_rules(
 
     let (mut max_exact_arity, mut has_arity_overflow) = (0usize, false);
 
+    if dml_specs.iter().any(|s| matches!(s.insert_spec, TableInsertSpec::UntypedAny)) {
+        out.push_str("untyped_val_tuple: insert_any_val ( \",\" insert_any_val )* \")\"\n");
+    }
+    let target_alias = match (analytical, dialect) {
+        (false, _) => "",
+        (true, SqlDialectKind::Sqlite) => " (K_AS IDENTIFIER)?",
+        (true, SqlDialectKind::Postgres | SqlDialectKind::MySql) => " anal_alias?",
+    };
+    let select_source = if analytical { " | insert_select::_" } else { "" };
+    if analytical {
+        out.push_str("insert_select::_: select_single_ordered | analytical_select | anal_body_stmt %if bit_set(0)\n");
+        let mut cte_targets: Vec<_> = updatable_indices.iter().map(|i| format!("cte_update_t{i}")).collect();
+        if dialect != SqlDialectKind::MySql {
+            cte_targets.extend(insertable_indices.iter().map(|i| format!("insert_t{i}::1")));
+        }
+        cte_targets.extend((0..dml_specs.len()).map(|i| format!("cte_delete_t{i}")));
+        let _ = writeln!(out, "cte_write_stmt: WITH_HEAD anal_first_cte ( \",\" anal_cte ){{0,2}} ( {} )", cte_targets.join(" | "));
+    }
     for (i, spec) in dml_specs.iter().enumerate() {
         terminal_defs.push(spec.tbl_term_def.clone());
         let tbl = &spec.tbl_term_name;
         let wp = format!("w{i}_");
+        let qualifier = if analytical {
+            "qualifier_dot?".to_string()
+        } else {
+            format!("( {tbl} \".\" )?")
+        };
 
         let dml_typing = if !spec.has_known_columns || spec.expr_cols.is_empty() {
-            let any_col = format!("( {tbl} \".\" )? any_name");
+            let any_col = format!("{qualifier} any_name");
             ScopedColumnTyping {
+            sqlite_functions: dialect == SqlDialectKind::Sqlite,
                 strict_pg_operands: false,
                 num_col_ref_rhs: None,
                 non_num_col_ref_rhs: Some(any_col.clone()),
@@ -578,31 +607,40 @@ fn emit_per_table_write_dml_rules(
                 terminal_defs.push(def.clone());
             }
             ScopedColumnTyping {
+            sqlite_functions: dialect == SqlDialectKind::Sqlite,
                 strict_pg_operands: false,
                 num_col_ref_rhs: spec
                     .expr_cols
                     .num_term
                     .as_ref()
-                    .map(|(n, _)| format!("( {tbl} \".\" )? {n}")),
+                    .map(|(n, _)| format!("{qualifier} {n}")),
                 non_num_col_ref_rhs: spec
                     .expr_cols
                     .non_num_term
                     .as_ref()
-                    .map(|(nn, _)| format!("( {tbl} \".\" )? {nn}")),
+                    .map(|(nn, _)| format!("{qualifier} {nn}")),
                 text_col_ref_rhs: spec
                     .expr_cols
                     .text_term
                     .as_ref()
-                    .map(|(tx, _)| format!("( {tbl} \".\" )? {tx}")),
+                    .map(|(tx, _)| format!("{qualifier} {tx}")),
                 bool_col_ref_rhs: spec
                     .expr_cols
                     .bool_term
                     .as_ref()
-                    .map(|(b, _)| format!("( {tbl} \".\" )? {b}")),
+                    .map(|(b, _)| format!("{qualifier} {b}")),
             }
         };
-        emit_scoped_expr_family(out, &wp, &dml_typing, false, false);
+        emit_expr_family(out, &wp, &dml_typing, false, false, analytical && has_catalog_columns);
 
+        if analytical {
+            // A CTE reference may supply derived names only inside its enclosing WITH.
+            let _ = writeln!(out, "{wp}cte_pred: {wp}cte_term ( ( K_AND | K_OR ) {wp}cte_term )*\n{wp}cte_term: {wp}expr | K_NOT? EXISTS_OPEN anal_body_stmt \")\" | {wp}expr IN_OP anal_body_stmt \")\" | {wp}expr cmp_op \"(\" anal_body_stmt \")\" | \"(\" {wp}cte_pred \")\"");
+            let _ = writeln!(out, "cte_delete_t{i}: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}cte_pred");
+            if !matches!(spec.update_spec, TableUpdateSpec::Sealed) {
+                let _ = writeln!(out, "cte_update_t{i}: K_UPDATE {tbl}{target_alias} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}cte_pred");
+            }
+        }
         match &spec.update_spec {
             TableUpdateSpec::Sealed => {}
             TableUpdateSpec::UntypedAny => {
@@ -612,12 +650,13 @@ fn emit_per_table_write_dml_rules(
                         "assign_tail_3_t{i}\t: ( \",\" assign_t{i} )?\n",
                         "assign_tail_2_t{i}\t: ( \",\" assign_t{i} assign_tail_3_t{i} )?\n",
                         "assign_tail_1_t{i}\t: ( \",\" assign_t{i} assign_tail_2_t{i} )?\n",
-                        "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}expr\n",
+                        "update_t{i}\t: K_UPDATE {tbl}{target_alias} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}expr\n",
                         "assign_t{i}\t: any_name \"=\" {wp}expr"
                     ),
                     i = i,
                     tbl = tbl,
                     wp = wp,
+                    target_alias = target_alias,
                 );
             }
             TableUpdateSpec::TypedUpdatable(part) => {
@@ -627,11 +666,12 @@ fn emit_per_table_write_dml_rules(
                         "assign_tail_3_t{i}\t: ( \",\" assign_t{i} )?\n",
                         "assign_tail_2_t{i}\t: ( \",\" assign_t{i} assign_tail_3_t{i} )?\n",
                         "assign_tail_1_t{i}\t: ( \",\" assign_t{i} assign_tail_2_t{i} )?\n",
-                        "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}expr"
+                        "update_t{i}\t: K_UPDATE {tbl}{target_alias} K_SET assign_t{i} assign_tail_1_t{i} K_WHERE {wp}expr"
                     ),
                     i = i,
                     tbl = tbl,
                     wp = wp,
+                    target_alias = target_alias,
                 );
                 let mut assign_branches = Vec::with_capacity(3);
                 if let Some((ref num_term_name, ref num_term_def)) = part.num_term {
@@ -660,11 +700,10 @@ fn emit_per_table_write_dml_rules(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "untyped_val_tuple\t: \"(\" insert_any_val ( \",\" insert_any_val )* \")\"\n",
-                        "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES untyped_val_tuple ( \",\" untyped_val_tuple )*"
+                        "insert_t{i}::_\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? ( K_VALUES untyped_val_tuple ( \",\" \"(\" untyped_val_tuple )*{select_source} )"
                     ),
                     i = i,
-                    tbl = tbl,
+                    tbl = tbl, select_source = select_source,
                 );
             }
             TableInsertSpec::Typed {
@@ -674,17 +713,20 @@ fn emit_per_table_write_dml_rules(
             } => {
                 let mut tail_branches = Vec::with_capacity(2);
                 if let Some(slots) = positional_slots {
+                    if analytical {
+                        tail_branches.push("insert_select::_".to_string());
+                    }
                     let pos_count = slots.len();
                     if pos_count <= MAX_POSITIONAL_INSERT_ARITY {
                         let full_slots: Vec<&str> =
                             slots.iter().map(|s| s.lark_nonterminal()).collect();
                         let _ = writeln!(
                             out,
-                            "tuple_full_t{i}\t: \"(\" {} \")\"",
+                            "tuple_full_t{i}\t: {} \")\"",
                             full_slots.join(" \",\" ")
                         );
                         tail_branches.push(format!(
-                            "K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"
+                            "K_VALUES tuple_full_t{i} ( \",\" \"(\" tuple_full_t{i} )*"
                         ));
                     } else {
                         let prefix_slots: Vec<&str> = slots[..MAX_POSITIONAL_INSERT_ARITY]
@@ -693,17 +735,17 @@ fn emit_per_table_write_dml_rules(
                             .collect();
                         let _ = writeln!(
                             out,
-                            "tuple_full_t{i}\t: \"(\" {} ( \",\" insert_any_val )+ \")\"",
+                            "tuple_full_t{i}\t: {} ( \",\" insert_any_val )+ \")\"",
                             prefix_slots.join(" \",\" ")
                         );
                         tail_branches.push(format!(
-                            "K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"
+                            "K_VALUES tuple_full_t{i} ( \",\" \"(\" tuple_full_t{i} )*"
                         ));
                     }
                 }
                 if let Some((col_term_name, col_term_def, col_count)) = explicit_cols {
                     terminal_defs.push(col_term_def.clone());
-                    tail_branches.push(format!("\"(\" insert_open_1_t{i}"));
+                    tail_branches.push(format!("\"(\" insert_open_1_t{i}::_"));
 
                     let exact_cap = (*col_count).min(MAX_EXACT_EXPLICIT_INSERT_ARITY);
                     max_exact_arity = max_exact_arity.max(exact_cap);
@@ -725,7 +767,7 @@ fn emit_per_table_write_dml_rules(
                             let next = n + 1;
                             let _ = writeln!(
                                 out,
-                                "insert_open_{n}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{n} | \",\" insert_open_{next}_t{i} )"
+                                "insert_open_{n}_t{i}::_\t: {col_term_name} ( \")\" insert_after_cols_{n}::_ | \",\" insert_open_{next}_t{i}::_ )"
                             );
                         }
                         if *col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
@@ -733,8 +775,8 @@ fn emit_per_table_write_dml_rules(
                             let _ = writeln!(
                                 out,
                                 concat!(
-                                    "insert_open_{cap}_t{i}\t: {col} ( \")\" insert_after_cols_{cap} | \",\" insert_open_ov_t{i} )\n",
-                                    "insert_open_ov_t{i}\t: {col} ( \")\" insert_open_ov_t{i} | \")\" insert_after_cols_overflow )"
+                                    "insert_open_{cap}_t{i}::_\t: {col} ( \")\" insert_after_cols_{cap}::_ | \",\" insert_open_ov_t{i}::_ )\n",
+                                    "insert_open_ov_t{i}::_\t: {col} ( \")\" insert_open_ov_t{i}::_ | \")\" insert_after_cols_overflow::_ )"
                                 ),
                                 cap = exact_cap,
                                 i = i,
@@ -743,16 +785,16 @@ fn emit_per_table_write_dml_rules(
                         } else {
                             let _ = writeln!(
                                 out,
-                                "insert_open_{exact_cap}_t{i}\t: {col_term_name} \")\" insert_after_cols_{exact_cap}"
+                                "insert_open_{exact_cap}_t{i}::_\t: {col_term_name} \")\" insert_after_cols_{exact_cap}::_"
                             );
                         }
                     }
                 }
-                let _ = writeln!(out, "insert_t{i}\t: K_INSERT K_INTO {tbl} insert_tail_t{i}");
-                let _ = writeln!(out, "insert_tail_t{i}\t: {}", tail_branches.join(" | "));
+                let _ = writeln!(out, "insert_t{i}::_\t: K_INSERT K_INTO {tbl} insert_tail_t{i}::_");
+                let _ = writeln!(out, "insert_tail_t{i}::_\t: {}", tail_branches.join(" | "));
             }
         }
-        let _ = writeln!(out, "delete_t{i}\t: K_DELETE K_FROM {tbl} K_WHERE {wp}expr");
+        let _ = writeln!(out, "delete_t{i}\t: K_DELETE K_FROM {tbl}{target_alias} K_WHERE {wp}expr");
     }
 
     if max_exact_arity >= 1 {
@@ -768,10 +810,10 @@ fn emit_per_table_write_dml_rules(
             let _ = writeln!(
                 out,
                 concat!(
-                    "insert_tuple_{n}\t: \"(\" insert_val_chain_{n}\n",
-                    "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )*"
+                    "insert_tuple_{n}\t: insert_val_chain_{n}\n",
+                    "insert_after_cols_{n}::_\t: K_VALUES insert_tuple_{n} ( \",\" \"(\" insert_tuple_{n} )*{select_source}"
                 ),
-                n = n,
+                n = n, select_source = select_source,
             );
         }
     }
@@ -780,21 +822,23 @@ fn emit_per_table_write_dml_rules(
             out,
             concat!(
                 "insert_val_overflow_plus\t: insert_any_val \",\" ( insert_val_chain_{cap} | insert_val_overflow_plus )\n",
-                "insert_tuple_overflow\t: \"(\" insert_val_overflow_plus\n",
-                "insert_after_cols_overflow\t: K_VALUES insert_tuple_overflow ( \",\" insert_tuple_overflow )*"
+                "insert_tuple_overflow\t: insert_val_overflow_plus\n",
+                "insert_after_cols_overflow::_\t: K_VALUES insert_tuple_overflow ( \",\" \"(\" insert_tuple_overflow )*{select_source}"
             ),
-            cap = MAX_EXACT_EXPLICIT_INSERT_ARITY,
+            cap = MAX_EXACT_EXPLICIT_INSERT_ARITY, select_source = select_source,
         );
     }
 }
 
-pub(super) fn assemble_specialized_portable_lark(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     schemas: &[TableSchema],
     start_rule: &str,
     mode: Mode,
     dialect: SqlDialectKind,
     executed_epoch_reads: &[String],
     required_unread_tables: Option<&BTreeSet<TableName>>,
+    excluded_write_targets: &[TableName],
     tier: super::ReadGrammarTier,
 ) -> GrammarCartridgeSpec {
     let Some(table_term_def) = compile_schema_ident_terminal(
@@ -807,7 +851,7 @@ pub(super) fn assemble_specialized_portable_lark(
 
     if matches!(mode, Mode::Probe) {
         return GrammarCartridgeSpec::LarkGrammar(format!(
-            "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT\n{table_term_def}\n%ignore /[ \\n]+/\n"
+            "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT\n{table_term_def}\n%llguidance {{\"ignore_once\":true}}\n%ignore /[ \\n]{{1,4}}/\n"
         ));
     }
 
@@ -827,7 +871,7 @@ pub(super) fn assemble_specialized_portable_lark(
 
     let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
     let dml_specs = if matches!(mode, Mode::Write) {
-        let specs = compile_table_dml_specs(&dedup, dialect);
+        let specs = compile_table_dml_specs(&dedup, dialect, excluded_write_targets);
         if specs.is_empty() {
             return sealed_mode_empty_payload_spec(mode);
         }
@@ -844,7 +888,12 @@ pub(super) fn assemble_specialized_portable_lark(
             let has_insert = specs
                 .iter()
                 .any(|s| !matches!(s.insert_spec, TableInsertSpec::Sealed));
-            rewrite_start_rule_for_sealed_dml(start_rule, has_update, has_insert)
+            let root = if tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases {
+                start_rule.replace("(update_stmt | insert_stmt | delete_stmt)", "((update_stmt | insert_stmt | delete_stmt) | cte_write_stmt)")
+            } else {
+                start_rule.to_string()
+            };
+            rewrite_start_rule_for_sealed_dml(&root, has_update, has_insert)
         }
         None => start_rule.to_string(),
     };
@@ -858,7 +907,8 @@ pub(super) fn assemble_specialized_portable_lark(
     }
 
     if let Some(specs) = &dml_specs {
-        emit_per_table_write_dml_rules(&mut out, &mut terminal_defs, specs);
+        emit_per_table_write_dml_rules(&mut out, &mut terminal_defs, specs, dialect,
+            tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases, has_catalog_columns);
         out.push('\n');
     }
 
@@ -878,7 +928,7 @@ pub(super) fn assemble_specialized_portable_lark(
             executed_reads: executed_epoch_reads,
             required_unread_tables,
         },
-        mode == Mode::Read && tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
+        tier == super::ReadGrammarTier::AnalyticalWithCteAndAliases,
         has_catalog_columns,
     );
     emit_typed_expr_rules(
@@ -889,15 +939,22 @@ pub(super) fn assemble_specialized_portable_lark(
         dialect,
     );
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
+    let text_cast = if dialect == SqlDialectKind::MySql { "CHAR" } else { "TEXT" };
+    if dialect == SqlDialectKind::Sqlite {
+        out.push_str("temporal_end: ( \",\" STRING_LITERAL )* \")\"\n");
+    } else {
+        out.push_str("temporal_end: \")\"\n");
+    }
+    let _ = writeln!(out, "text_cast_type: \"{text_cast}\"i");
     out.push_str(match dialect {
         SqlDialectKind::Sqlite => concat!(
-            "temporal_prefix: /(?i-u:date|datetime)\\(/ | /(?i-u:strftime)\\(/ STRING_LITERAL \",\"\n",
-            "json_open: /(?i-u:json_extract)\\(/\njson_key: JSON_FIELD_PATH\n",
+            "temporal_prefix: /(?i-u:date|datetime)[ \\n]?\\(/ | /(?i-u:strftime)[ \\n]?\\(/ STRING_LITERAL \",\"\n",
+            "json_open: /(?i-u:json_extract)[ \\n]?\\(/\njson_key: JSON_FIELD_PATH\n",
         ),
-        SqlDialectKind::MySql => "temporal_prefix: /(?i-u:date)\\(/\njson_open: /(?i-u:json_extract)\\(/\njson_key: JSON_FIELD_PATH\n",
+        SqlDialectKind::MySql => "temporal_prefix: /(?i-u:date)[ \\n]?\\(/\njson_open: /(?i-u:json_extract)[ \\n]?\\(/\njson_key: JSON_FIELD_PATH\n",
         SqlDialectKind::Postgres => concat!(
-            "temporal_prefix: /(?i-u:date)\\(/ | /(?i-u:date_trunc)\\(/ /'(?i-u:year|quarter|month|week|day|hour|minute|second)'/ \",\" | /(?i-u:extract)\\(/ /(?i-u:year|month|day|hour|minute|second)/ K_FROM\n",
-            "json_open: /(?i-u:json_extract_path_text)\\(/\njson_key: STRING_LITERAL\n",
+            "temporal_prefix: /(?i-u:date)[ \\n]?\\(/ | /(?i-u:date_trunc)[ \\n]?\\(/ /'(?i-u:year|quarter|month|week|day|hour|minute|second)'/ \",\" | /(?i-u:extract)[ \\n]?\\(/ /(?i-u:year|month|day|hour|minute|second)/ K_FROM\n",
+            "json_open: /(?i-u:json_extract_path_text)[ \\n]?\\(/\njson_key: STRING_LITERAL\n",
         ),
     });
     out.push_str(PORTABLE_SQL_EXPR_CORE_LARK_GRAMMAR);

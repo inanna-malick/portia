@@ -25,94 +25,8 @@ pub fn reference_order_ranks(db: &SqlxMultiDbBackend, sql: &str) -> Result<Vec<i
     if baseline.limit_hit.is_some() {
         return Err(EngineError::Backend("reference result truncated".into()));
     }
-    let mut ast = Parser::parse_sql(dialect.sqlparser_dialect(), sql)
-        .map_err(|e| EngineError::Backend(e.to_string()))?;
-    let [Statement::Query(q)] = &mut ast[..] else {
-        unreachable!("validated SELECT")
-    };
-    let Some(order) = &q.order_by else {
+    let Some(ranked_sql) = reference_order_rank_sql(sql, &baseline.columns, dialect)? else {
         return Ok(vec![1; baseline.rows.len()]);
-    };
-    let mut exprs = order.exprs.clone();
-    // An ordinal references the expanded result position, including stars in joins.
-    // Name every position explicitly so duplicate output labels stay unambiguous.
-    let all_ordinals = exprs
-        .iter()
-        .all(|term| matches!(term.expr, Expr::Value(Value::Number(_, _))));
-    let has_window = matches!(q.body.as_ref(), SetExpr::Select(_))
-        && visit_expressions(q.as_ref(), |expr| {
-            if matches!(expr, Expr::Function(call) if call.over.is_some()) {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .is_break();
-    let ranked_sql = if all_ordinals || has_window {
-        rank_returned_page(q, &baseline.columns, &mut exprs, dialect)?
-    } else {
-        match q.body.as_mut() {
-            SetExpr::Select(select) => {
-                for term in &mut exprs {
-                    let target = match &term.expr {
-                    Expr::Identifier(id) => select.projection.iter().find(|p| matches!(p, SelectItem::ExprWithAlias {alias, ..} if alias.value.eq_ignore_ascii_case(&id.value))),
-                    Expr::Value(Value::Number(s,_)) => s.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).and_then(|i| select.projection.get(i)),
-                    _ => None,
-                };
-                    if let Some(
-                        SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr),
-                    ) = target
-                    {
-                        term.expr = expr.clone();
-                    } else if let Expr::Value(Value::Number(s, _)) = &term.expr {
-                        // Positional ORDER BY after wildcard expansion.
-                        let col = s
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|n| n.checked_sub(1))
-                            .and_then(|n| baseline.columns.get(n))
-                            .ok_or_else(|| {
-                                EngineError::Backend("unresolved ORDER BY ordinal".into())
-                            })?;
-                        term.expr =
-                            Expr::Identifier(sqlparser::ast::Ident::with_quote('"', col.clone()));
-                    }
-                }
-                let order_sql = exprs
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let rank = Parser::new(dialect.sqlparser_dialect())
-                    .try_with_sql(&format!("DENSE_RANK() OVER (ORDER BY {order_sql})"))
-                    .and_then(|mut p| p.parse_expr())
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
-                select.projection.push(SelectItem::UnnamedExpr(rank));
-                q.to_string()
-            }
-            _ => {
-                for term in &mut exprs {
-                    if let Expr::Value(Value::Number(s, _)) = &term.expr {
-                        let col = s
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|n| n.checked_sub(1))
-                            .and_then(|i| baseline.columns.get(i))
-                            .ok_or_else(|| {
-                                EngineError::Backend("unresolved ORDER BY ordinal".into())
-                            })?;
-                        term.expr =
-                            Expr::Identifier(sqlparser::ast::Ident::with_quote('"', col.clone()));
-                    }
-                }
-                let keys = exprs
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("SELECT ranked_input.*, DENSE_RANK() OVER (ORDER BY {keys}) FROM ({q}) AS ranked_input ORDER BY {keys}")
-            }
-        }
     };
     let ranked = db.query_readonly(&ranked_sql, Default::default(), None)?;
     if ranked.limit_hit.is_some() || ranked.rows.len() != baseline.rows.len() {
@@ -148,6 +62,100 @@ pub fn reference_order_ranks(db: &SqlxMultiDbBackend, sql: &str) -> Result<Vec<i
         ));
     }
     Ok(ranks)
+}
+
+/// Construct the ranked reference for execution on the same connection as a counterfactual.
+pub fn reference_order_rank_sql(sql: &str, labels: &[String], dialect: crate::SqlDialectKind) -> Result<Option<String>, EngineError> {
+    let mut ast = Parser::parse_sql(dialect.sqlparser_dialect(), sql)
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let [Statement::Query(q)] = &mut ast[..] else {
+        return Err(EngineError::Backend("ranks require a single SELECT".into()));
+    };
+    let Some(order) = &q.order_by else {
+        return Ok(None);
+    };
+    let mut exprs = order.exprs.clone();
+    // An ordinal references the expanded result position, including stars in joins.
+    // Name every position explicitly so duplicate output labels stay unambiguous.
+    let all_ordinals = exprs
+        .iter()
+        .all(|term| matches!(term.expr, Expr::Value(Value::Number(_, _))));
+    let has_window = matches!(q.body.as_ref(), SetExpr::Select(_))
+        && visit_expressions(q.as_ref(), |expr| {
+            if matches!(expr, Expr::Function(call) if call.over.is_some()) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break();
+    let ranked_sql = if all_ordinals || has_window {
+        rank_returned_page(q, labels, &mut exprs, dialect)?
+    } else {
+        match q.body.as_mut() {
+            SetExpr::Select(select) => {
+                for term in &mut exprs {
+                    let target = match &term.expr {
+                    Expr::Identifier(id) => select.projection.iter().find(|p| matches!(p, SelectItem::ExprWithAlias {alias, ..} if alias.value.eq_ignore_ascii_case(&id.value))),
+                    Expr::Value(Value::Number(s,_)) => s.parse::<usize>().ok().and_then(|i| i.checked_sub(1)).and_then(|i| select.projection.get(i)),
+                    _ => None,
+                };
+                    if let Some(
+                        SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr),
+                    ) = target
+                    {
+                        term.expr = expr.clone();
+                    } else if let Expr::Value(Value::Number(s, _)) = &term.expr {
+                        // Positional ORDER BY after wildcard expansion.
+                        let col = s
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|n| labels.get(n))
+                            .ok_or_else(|| {
+                                EngineError::Backend("unresolved ORDER BY ordinal".into())
+                            })?;
+                        term.expr =
+                            Expr::Identifier(sqlparser::ast::Ident::with_quote('"', col.clone()));
+                    }
+                }
+                let order_sql = exprs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rank = Parser::new(dialect.sqlparser_dialect())
+                    .try_with_sql(&format!("DENSE_RANK() OVER (ORDER BY {order_sql})"))
+                    .and_then(|mut p| p.parse_expr())
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                select.projection.push(SelectItem::UnnamedExpr(rank));
+                q.to_string()
+            }
+            _ => {
+                for term in &mut exprs {
+                    if let Expr::Value(Value::Number(s, _)) = &term.expr {
+                        let col = s
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|i| labels.get(i))
+                            .ok_or_else(|| {
+                                EngineError::Backend("unresolved ORDER BY ordinal".into())
+                            })?;
+                        term.expr =
+                            Expr::Identifier(sqlparser::ast::Ident::with_quote('"', col.clone()));
+                    }
+                }
+                let keys = exprs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("SELECT ranked_input.*, DENSE_RANK() OVER (ORDER BY {keys}) FROM ({q}) AS ranked_input ORDER BY {keys}")
+            }
+        }
+    };
+    Ok(Some(ranked_sql))
 }
 
 fn rank_returned_page(

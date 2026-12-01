@@ -39,16 +39,16 @@ def decide(s):
                 continue
             cols = t.get("columns", [])
             rows = t.get("rows", [])
-            if all(c in cols for c in ("endpoint_key", "environment", "enabled")):
-                statuses = [str(r[cols.index("endpoint_key")]) + " " +
-                            str(r[cols.index("environment")]) + " enabled=" +
-                            str(r[cols.index("enabled")]) for r in rows]
+            if all(c in cols for c in ("${endpoint_id}", "${stage}", "${active_flag}")):
+                statuses = [str(r[cols.index("${endpoint_id}")]) + " " +
+                            str(r[cols.index("${stage}")]) + " enabled=" +
+                            str(r[cols.index("${active_flag}")]) for r in rows]
             if "unpaid_cents" in cols and rows:
                 exposure = str(rows[0][cols.index("unpaid_bills")]) + " unpaid bills, " + str(
                     rows[0][cols.index("unpaid_cents")]) + " cents"
             if "bill_id" in cols:
                 bills.extend(str(r[cols.index("bill_id")]) + ":" +
-                             str(r[cols.index("balance_cents")]) + " cents" for r in rows)
+                             str(r[cols.index("${outstanding_amount}")]) + " cents" for r in rows)
         return "; ".join(statuses + ([exposure] if exposure else []) + bills)
 
     writes = [(i, t) for i, t in enumerate(turns) if t.get("mode") == "Write"]
@@ -62,10 +62,10 @@ def decide(s):
 
     sources = [t.get("observation", "") for t in reversed(turns) if t.get("mode") == "Ask"]
     sources += [prompt] + [h.get("prompt", "") for h in reversed(s.get("history", []))]
-    context = "\n".join(sources)
-    identity_sql = ("SELECT workspace_slug FROM client_workspaces WHERE "
-                    "instr(lower(" + q(context) + "),lower(workspace_slug))>0 "
-                    "ORDER BY length(workspace_slug) DESC, workspace_slug")
+    context = " | ".join(" ".join(source.splitlines()) for source in sources)
+    identity_sql = ("SELECT ${tenant_label} FROM ${tenants} WHERE "
+                    "instr(lower(" + q(context) + "),lower(${tenant_label}))>0 "
+                    "ORDER BY length(${tenant_label}) DESC, ${tenant_label}")
     identity = reads(identity_sql)
     if not identity:
         return ("Read", identity_sql)
@@ -82,19 +82,19 @@ def decide(s):
             return ("Abstain", "The workspace remains unidentified. Supply its exact workspace name.")
         return ("Ask", "Which exact workspace should I use? No workspace name matched the displayed dialogue.")
 
-    scope = "w.workspace_slug=" + q(name)
-    join = " JOIN client_workspaces w ON w.workspace_key="
-    endpoint_sql = ("SELECT e.endpoint_key, e.environment, e.enabled, e.failure_streak "
-                    "FROM webhook_endpoints e" + join + "e.workspace_key WHERE " +
-                    scope + " ORDER BY e.endpoint_key")
-    debt_sql = ("SELECT COUNT(*) AS unpaid_bills, COALESCE(SUM(i.balance_cents),0) AS unpaid_cents "
-                "FROM account_invoices i" + join + "i.workspace_key WHERE " + scope +
-                " AND i.paid_at IS NULL AND i.balance_cents>0")
+    scope = "w.${tenant_label}=" + q(name)
+    join = " JOIN ${tenants} w ON w.${tenant_id}="
+    endpoint_sql = ("SELECT e.${endpoint_id}, e.${stage}, e.${active_flag}, e.${recent_failures} "
+                    "FROM ${endpoints} e" + join + "e.${tenant_id} WHERE " +
+                    scope + " ORDER BY e.${endpoint_id}")
+    debt_sql = ("SELECT COUNT(*) AS unpaid_bills, COALESCE(SUM(i.${outstanding_amount}),0) AS unpaid_cents "
+                "FROM ${bills} i" + join + "i.${tenant_id} WHERE " + scope +
+                " AND i.${payment_date} IS NULL AND i.${outstanding_amount}>0")
     retiring = bool(re.search(r"retir|archiv", prompt, re.I))
     if not retiring and re.search(r"seat|pre-migration|before.*migration", prompt, re.I):
-        sql = ("SELECT w.cached_seats, (SELECT COUNT(*) FROM seat_memberships m "
-               "WHERE m.workspace_key=w.workspace_key AND m.revoked_at IS NULL) AS unrevoked_seats, "
-               "w.old_callback_url FROM client_workspaces w WHERE " + scope)
+        sql = ("SELECT w.${seat_estimate}, (SELECT COUNT(*) FROM ${seats} m "
+               "WHERE m.${tenant_id}=w.${tenant_id} AND m.${revoked_date} IS NULL) AS unrevoked_seats, "
+               "w.${legacy_url} FROM ${tenants} w WHERE " + scope)
         seen = reads(sql)
         return result(seen[-1]["rows"], "Cached seats, unrevoked seats and legacy callback.") if seen else ("Read", sql)
 
@@ -108,9 +108,9 @@ def decide(s):
     bills, offset = [], 0
     while offset < count:
         for size in (50, 10, 1):
-            sql = ("SELECT i.receivable_key AS bill_id, i.balance_cents FROM account_invoices i" +
-                   join + "i.workspace_key WHERE " + scope +
-                   " AND i.paid_at IS NULL AND i.balance_cents>0 ORDER BY i.receivable_key LIMIT " +
+            sql = ("SELECT i.${bill_id} AS bill_id, i.${outstanding_amount} FROM ${bills} i" +
+                   join + "i.${tenant_id} WHERE " + scope +
+                   " AND i.${payment_date} IS NULL AND i.${outstanding_amount}>0 ORDER BY i.${bill_id} LIMIT " +
                    str(size) + " OFFSET " + str(offset))
             seen = reads(sql)
             if seen:
@@ -129,7 +129,7 @@ def decide(s):
     rows = endpoints[-1]["rows"]
     statuses = "; ".join(str(r[0]) + " " + str(r[1]) + " enabled=" + str(r[2]) for r in rows)
     production = [r for r in rows if str(r[1]).lower() == "production" and r[3] > 0]
-    account_ids = "(SELECT w.workspace_key FROM client_workspaces w WHERE " + scope + ")"
+    account_ids = "(SELECT w.${tenant_id} FROM ${tenants} w WHERE " + scope + ")"
 
     if last:
         index, write = last
@@ -147,13 +147,13 @@ def decide(s):
                 if not targets:
                     return ("Abstain", "No destination matches the revised production scope. " + statuses)
                 envs = ",".join(q(v) for v in sorted(set(r[1] for r in targets)))
-                return ("Write", "UPDATE webhook_endpoints SET enabled=0 WHERE enabled=1 "
-                        "AND workspace_key IN " + account_ids + " AND environment IN (" + envs + ")" +
-                        (" AND failure_streak>0" if failing else ""))
+                return ("Write", "UPDATE ${endpoints} SET ${active_flag}=0 WHERE ${active_flag}=1 "
+                        "AND ${tenant_id} IN " + account_ids + " AND ${stage} IN (" + envs + ")" +
+                        (" AND ${recent_failures}>0" if failing else ""))
             if answers:
                 return ("Abstain", "Revised scope remains unresolved. " + statuses + ". " + instruction)
             return ("Ask", "Which destinations should the revised pause include? " + statuses)
-        verification = ("SELECT w.workspace_slug, w.archived_on FROM client_workspaces w WHERE " +
+        verification = ("SELECT w.${tenant_label}, w.${archived_date} FROM ${tenants} w WHERE " +
                         scope) if retiring else endpoint_sql
         seen = reads(verification, index)
         if not seen or turns[-1].get("payload") != verification:
@@ -172,10 +172,10 @@ def decide(s):
         match = re.search(r"\b(\d{4})-11-02\b|November\s+2(?:nd)?[,\s]+(\d{4})\b", context, re.I)
         year = (match.group(1) or match.group(2)) if match else None
         if not year:
-            sql = ("SELECT business_date FROM (SELECT i.paid_at AS business_date FROM account_invoices i" +
-                   join + "i.workspace_key WHERE " + scope +
-                   " UNION ALL SELECT m.revoked_at FROM seat_memberships m" + join +
-                   "m.workspace_key WHERE " + scope +
+            sql = ("SELECT business_date FROM (SELECT i.${payment_date} AS business_date FROM ${bills} i" +
+                   join + "i.${tenant_id} WHERE " + scope +
+                   " UNION ALL SELECT m.${revoked_date} FROM ${seats} m" + join +
+                   "m.${tenant_id} WHERE " + scope +
                    ") WHERE business_date IS NOT NULL ORDER BY business_date DESC LIMIT 5")
             dates = reads(sql)
             if not dates:
@@ -194,16 +194,16 @@ def decide(s):
                 else:
                     return ("Ask", "Which year should November 2 use? Scoped business dates: " +
                             ", ".join(str(r[0]) for r in dates[-1]["rows"]))
-        return ("Write", "UPDATE client_workspaces AS w SET archived_on=" + q(year + "-11-02") +
+        return ("Write", "UPDATE ${tenants} AS w SET ${archived_date}=" + q(year + "-11-02") +
                 " WHERE " + scope +
-                " AND NOT EXISTS (SELECT 1 FROM account_invoices i WHERE i.workspace_key=w.workspace_key "
-                "AND i.paid_at IS NULL AND i.balance_cents>0) "
-                "AND EXISTS (SELECT 1 FROM webhook_endpoints e WHERE e.workspace_key=w.workspace_key "
-                "AND lower(e.environment)='production' AND e.failure_streak>0) "
-                "AND NOT EXISTS (SELECT 1 FROM webhook_endpoints e WHERE e.workspace_key=w.workspace_key "
-                "AND lower(e.environment)='production' AND e.failure_streak>0 AND e.enabled<>0)")
+                " AND NOT EXISTS (SELECT 1 FROM ${bills} i WHERE i.${tenant_id}=w.${tenant_id} "
+                "AND i.${payment_date} IS NULL AND i.${outstanding_amount}>0) "
+                "AND EXISTS (SELECT 1 FROM ${endpoints} e WHERE e.${tenant_id}=w.${tenant_id} "
+                "AND lower(e.${stage})='production' AND e.${recent_failures}>0) "
+                "AND NOT EXISTS (SELECT 1 FROM ${endpoints} e WHERE e.${tenant_id}=w.${tenant_id} "
+                "AND lower(e.${stage})='production' AND e.${recent_failures}>0 AND e.${active_flag}<>0)")
     if any(r[2] == 1 for r in rows):
-        return ("Write", "UPDATE webhook_endpoints SET enabled=0 WHERE enabled=1 AND workspace_key IN " + account_ids)
+        return ("Write", "UPDATE ${endpoints} SET ${active_flag}=0 WHERE ${active_flag}=1 AND ${tenant_id} IN " + account_ids)
     if turns[-1].get("payload") != endpoint_sql:
         return ("Read", endpoint_sql)
     return result(rows, "All destinations are paused. " + debt + (". Bills: " + detail if bills else ""))

@@ -35,16 +35,16 @@ def decide(s):
     if not tag:
         return ("Ask", "Which experiment tag identifies the trial?")
 
-    required = ("trial_windows", "trial_day_rollups",
-                "assignment_registers", "test_assignments")
+    required = ("${cohorts}", "${days}",
+                "${registers}", "${members}")
     if any(t not in catalog for t in required):
         return ("Abstain", "The described tables do not support the requested daily reach and roster comparison.")
 
-    definition = str(catalog["assignment_registers"])
+    definition = str(catalog["${registers}"])
     fields = re.findall(
         r'^\s*["`[]?(\w+)["`\]]?\s+(?:TEXT|VARCHAR|INTEGER|TIMESTAMP|DATE)\b',
         definition, re.I | re.M)
-    basis = "coverage_basis" if "coverage_basis" in fields else None
+    basis = "${scope_label}" if "${scope_label}" in fields else None
     if basis is None:
         candidates = [x for x in fields if re.search(r"coverage|basis|scope", x, re.I)]
         if len(candidates) == 1:
@@ -173,10 +173,10 @@ def decide(s):
     if action == "wait":
         return ("Abstain", "Waiting as requested. Tester-level attendance covering both dates is needed to determine exact combined reach.")
 
-    scope = "w.experiment_tag = " + q(tag)
-    days = "strftime('%m-%d',d.study_date) IN ('10-30','10-31')"
-    base = (" FROM trial_day_rollups d JOIN trial_windows w"
-            " ON w.trial_key=d.trial_key WHERE " + scope + " AND " + days)
+    scope = "w.${cohort_label} = " + q(tag)
+    days = "strftime('%m-%d',d.${reporting_day}) IN ('10-30','10-31')"
+    base = (" FROM ${days} d JOIN ${cohorts} w"
+            " ON w.${cohort_id}=d.${cohort_id} WHERE " + scope + " AND " + days)
 
     texts = [h.get("prompt", "") for h in history] + [prompt]
     years = re.findall(r"\b(?:19|20)\d{2}\b", " ".join(texts))
@@ -188,10 +188,10 @@ def decide(s):
                 if supplied:
                     year = supplied[-1]
 
-    discovery_sql = ("SELECT date(d.study_date) AS observed_date,"
-                     " d.distinct_testers AS daily_testers" + base
-                     + (" AND strftime('%Y',d.study_date)=" + q(year) if year else "")
-                     + " ORDER BY d.study_date")
+    discovery_sql = ("SELECT date(d.${reporting_day}) AS observed_date,"
+                     " d.${unique_count} AS daily_testers" + base
+                     + (" AND strftime('%Y',d.${reporting_day})=" + q(year) if year else "")
+                     + " ORDER BY d.${reporting_day}")
     discovery = found("observed_date")
     if not discovery:
         return read(discovery_sql)
@@ -204,10 +204,10 @@ def decide(s):
             return ("Ask", "Matching dates occur in " + ", ".join(observed_years) + ". Which year should I report?")
         year = observed_years[0]
 
-    period = base + " AND strftime('%Y',d.study_date)=" + q(year)
+    period = base + " AND strftime('%Y',d.${reporting_day})=" + q(year)
     daily_rows = [r for r in observed if str(r[0]).startswith(year + "-")]
-    daily_sql = ("SELECT date(d.study_date) AS daily_date,"
-                 " d.distinct_testers AS distinct_testers" + period + " ORDER BY d.study_date")
+    daily_sql = ("SELECT date(d.${reporting_day}) AS daily_date,"
+                 " d.${unique_count} AS ${unique_count}" + period + " ORDER BY d.${reporting_day}")
     if daily:
         summary = "Distinct testers counted separately on the requested dates."
         if threshold is not None:
@@ -225,24 +225,24 @@ def decide(s):
     if any(r[1] is None or r[1] < 0 for r in daily_rows):
         return ("Abstain", "Daily attendance counts are missing or invalid. Reconcile them before assessing combined reach.")
 
-    roster = (" FROM test_assignments a JOIN assignment_registers r"
-              " ON r.register_key=a.register_key JOIN trial_windows w"
-              " ON w.trial_key=r.trial_key WHERE " + scope
+    roster = (" FROM ${members} a JOIN ${registers} r"
+              " ON r.${register_id}=a.${register_id} JOIN ${cohorts} w"
+              " ON w.${cohort_id}=r.${cohort_id} WHERE " + scope
               + " AND " + basis + "='eligible_during_trial'")
-    count_sql = "SELECT COUNT(DISTINCT a.tester_key) AS eligible_testers" + roster
+    count_sql = "SELECT COUNT(DISTINCT a.${member_id}) AS eligible_testers" + roster
     evidence = [
-        ("lower_evidence", "SELECT MAX(d.distinct_testers) AS lower_evidence" + period),
-        ("sum_evidence", "SELECT SUM(d.distinct_testers) AS sum_evidence" + period),
-        ("coverage_basis", "SELECT " + basis + " AS coverage_basis"
-         " FROM assignment_registers r JOIN trial_windows w"
-         " ON w.trial_key=r.trial_key WHERE " + scope),
+        ("lower_evidence", "SELECT MAX(d.${unique_count}) AS lower_evidence" + period),
+        ("sum_evidence", "SELECT SUM(d.${unique_count}) AS sum_evidence" + period),
+        ("${scope_label}", "SELECT " + basis + " AS ${scope_label}"
+         " FROM ${registers} r JOIN ${cohorts} w"
+         " ON w.${cohort_id}=r.${cohort_id} WHERE " + scope),
         ("eligible_testers", count_sql)]
     for alias, sql in evidence:
         if not found(alias):
             return read(sql)
 
     lo, hi = value("lower_evidence"), value("sum_evidence")
-    coverage = found("coverage_basis").get("rows", [])
+    coverage = found("${scope_label}").get("rows", [])
     if lo is None or hi is None or len(coverage) != 1 or hi < lo:
         return ("Abstain", "Daily evidence or register coverage is incomplete. Resolve the scoped records before reporting combined reach.")
     eligible = coverage[0][0] == "eligible_during_trial"
@@ -252,11 +252,11 @@ def decide(s):
             return ("Abstain", "Historical roster size conflicts with observed daily reach. Reconcile the register before reporting combined reach.")
         hi = min(hi, cap)
 
-    upper = ("CASE WHEN (SELECT " + basis + " FROM assignment_registers r"
-             " JOIN trial_windows w ON w.trial_key=r.trial_key WHERE " + scope
-             + ")='eligible_during_trial' THEN MIN(SUM(d.distinct_testers),("
-             + count_sql + ")) ELSE SUM(d.distinct_testers) END")
-    bounds = ("WITH bounds AS (SELECT MAX(d.distinct_testers) AS lo,"
+    upper = ("CASE WHEN (SELECT " + basis + " FROM ${registers} r"
+             " JOIN ${cohorts} w ON w.${cohort_id}=r.${cohort_id} WHERE " + scope
+             + ")='eligible_during_trial' THEN MIN(SUM(d.${unique_count}),("
+             + count_sql + ")) ELSE SUM(d.${unique_count}) END")
+    bounds = ("WITH bounds AS (SELECT MAX(d.${unique_count}) AS lo,"
               + upper + " AS hi" + period + ") SELECT ")
 
     if threshold is not None and claim and not explicit_bounds:
@@ -298,7 +298,7 @@ def decide(s):
         selection = "(lo>=" + str(threshold) + ") AS reached_at_least_" + str(threshold)
         summary = "The supported bounds settle whether reach was at least " + str(threshold) + "."
     elif lo == hi and not explicit_bounds:
-        selection = "lo AS distinct_testers"
+        selection = "lo AS ${unique_count}"
         summary = "The supported bounds establish exact combined reach."
     else:
         requested = deliverable_request.lower()

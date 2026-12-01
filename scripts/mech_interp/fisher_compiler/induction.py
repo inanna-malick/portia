@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import fisher_compiler as _pkg
 from .capture import localized_abstain_openers
+from portia_schemas.capture_and_plan import partition_observed_starters
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -348,6 +349,10 @@ class _SolveInduction:
                     foreign = localized[ledge["name"]]
                     neg_l.extend(i for i in pos_l if i in foreign)
                     pos_l = [i for i in pos_l if i not in foreign]
+                payload_starter = ledge['name'] == 'payload_abstain_refusal_step0'
+                if payload_starter:
+                    pos_l, other_starters = partition_observed_starters(self.meta, pos_l, ledge['promote_token_id'])
+                    neg_l.extend(other_starters)
                 v_prom = self._tok_eff(int(ledge["promote_token_id"]))
                 supp_vs = [self._tok_eff(int(t)) for t in ledge.get("suppress_token_ids", []) if self._tok_eff(int(t)) is not None]
                 if not pos_l or not neg_l or v_prom is None or not supp_vs:
@@ -404,6 +409,7 @@ class _SolveInduction:
                         "slot_hi": int(cur_lo + 2),
                         "w_gate": _pkg.torch.stack([wg_l, wg_l], dim=0).tolist(),
                         "obligation_id": ledge['name'],
+                        **({"starter_token_id": ledge["promote_token_id"]} if payload_starter else {}),
                         "cursor_offset": 0,
                         "w_up": _pkg.torch.stack([wu_l, wu_l], dim=0).tolist(),
                         "w_down": _pkg.torch.stack([0.5 * wd_l, 0.5 * wd_l], dim=1).tolist(),

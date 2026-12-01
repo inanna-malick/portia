@@ -49,7 +49,8 @@ fn compile_standalone_sql_plans_from_catalog() {
             .iter()
             .find(|ledge| ledge["name"] == "payload_abstain_refusal_step0")
             .unwrap();
-        assert_eq!(abstain["promote_token_id"], 238998);
+        assert_eq!(abstain["promote_token_id"], 760);
+        assert_eq!(abstain["suppress_token_ids"], serde_json::json!([4703, 8966, 12334, 14011]));
         assert!(json["payload_diodes"]["result_array_open_diode"].is_object());
         let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
             serde_json::from_value(json.clone()).unwrap();
@@ -254,6 +255,16 @@ fn capture_plan_preserves_explicit_tokenizer_and_its_aliases() {
         assert!(err.to_string().contains("different --out-json"), "{err:#}");
         assert_eq!(fs::read(&tokenizer).unwrap(), original);
         assert_eq!(fs::read(out).unwrap(), original);
+    }
+    let decoder = dir.path().join("tokenizer_config.json");
+    assert!(run_compile(&decoder, &flags).is_err());
+    assert!(!decoder.exists());
+    fs::write(&decoder, "{}").unwrap();
+    let alias = dir.path().join("decoder-alias.json");
+    fs::hard_link(&decoder, &alias).unwrap();
+    for out in [&decoder, &alias] {
+        assert!(run_compile(out, &flags).is_err());
+        assert_eq!(fs::read(out).unwrap(), b"{}");
     }
 }
 

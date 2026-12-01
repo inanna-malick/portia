@@ -116,12 +116,12 @@ pub struct LiveSqlSessionDriver {
     pub(super) catalog_discovered: bool,
     pub(super) catalog_page_blocked_by_budget: bool,
     pub(super) surfaced_table_names: BTreeSet<TableName>,
-    pub(super) probed_table_names: BTreeSet<TableName>,
+    /// The last complete DESCRIBE (or explicit schema preload) for each disclosed relation.
+    pub(super) disclosed_schemas: BTreeMap<TableName, crate::schema::TableSchema>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
     catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
     pub(super) write_policy: SessionWritePolicy,
     pub(super) configured_writable_policy: Option<SessionWritePolicy>,
-    pub(super) read_grammar_tier: crate::ReadGrammarTier,
     pub(super) execution_budget: SqlExecutionBudget,
     pub(super) cancel_flag: Option<Arc<AtomicBool>>,
 }
@@ -310,36 +310,14 @@ impl LiveSqlSessionDriver {
             catalog_discovered: false,
             catalog_page_blocked_by_budget: false,
             surfaced_table_names: BTreeSet::new(),
-            probed_table_names: BTreeSet::new(),
+            disclosed_schemas: BTreeMap::new(),
             session_last_read: None,
             catalog_metadata_cache: Mutex::new(Some(initial_cache)),
             write_policy: policy,
             configured_writable_policy,
-            read_grammar_tier: crate::ReadGrammarTier::StrictContextFree,
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
         })
-    }
-
-    #[must_use]
-    pub const fn read_grammar_tier(&self) -> crate::ReadGrammarTier {
-        self.read_grammar_tier
-    }
-
-    pub fn set_read_grammar_tier(&mut self, tier: crate::ReadGrammarTier) {
-        self.read_grammar_tier = tier;
-    }
-
-    #[must_use]
-    pub fn with_read_grammar_tier(mut self, tier: crate::ReadGrammarTier) -> Self {
-        self.read_grammar_tier = tier;
-        self
-    }
-
-    /// Select the scale-appropriate [`crate::ReadGrammarTier`] (`AnalyticalWithCteAndAliases` on
-    /// `4B`+ trunks across SQLite, PostgreSQL, and MySQL; `StrictContextFree` on `0.6B–2B`).
-    pub fn configure_for_model(&mut self, model_id: &str) {
-        self.read_grammar_tier = crate::ReadGrammarTier::for_model_label(model_id);
     }
 
     /// Apply a validated [`SessionWritePolicy`] (`ReadOnly | ConfirmWrites | YoloWrites`),
@@ -401,6 +379,14 @@ impl LiveSqlSessionDriver {
     #[must_use]
     pub const fn write_ledger(&self) -> &SessionDbWriteLedger {
         &self.write_ledger
+    }
+
+    /// Restore the session obligations paired with this newly opened database snapshot.
+    pub fn restore_write_ledger(&mut self, ledger: SessionDbWriteLedger) -> Result<()> {
+        anyhow::ensure!(self.write_ledger == SessionDbWriteLedger::default(),
+            "cannot overwrite a live write ledger");
+        self.write_ledger = ledger;
+        Ok(())
     }
 
     #[must_use]

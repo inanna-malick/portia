@@ -4,6 +4,7 @@ import json
 import re
 import os
 import tempfile
+import struct
 
 
 def canonical(value):
@@ -12,6 +13,17 @@ def canonical(value):
 
 def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def evidence_key(history, prompt, turns):
+    """Join a sampled action to its exact disclosed path without giving the policy a room ID."""
+    def turn(t):
+        mode = t["mode"].lower()
+        obs = "" if mode in ("result", "abstain") else t["observation"]
+        return [mode, t["payload"], obs]
+    parents = [[h["prompt"], [turn(t) for t in h["turns"] if t["mode"].lower() != "probe"]]
+               for h in history]
+    return digest([parents, prompt, [turn(t) for t in turns]])
 
 
 def cell(value):
@@ -69,9 +81,12 @@ IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
 def catalog_command(sql):
     if sql == "SHOW TABLES;":
         return ("show", None)
-    match = re.fullmatch(rf'DESCRIBE (?:"({IDENTIFIER})"|({IDENTIFIER}));', sql)
+    identifier = rf'(?:"{IDENTIFIER}"|{IDENTIFIER})'
+    match = re.fullmatch(rf'DESCRIBE ({identifier}(?:, *{identifier}){{0,3}});', sql)
     if match:
-        return ("describe", match[1] or match[2])
+        names = [name.strip().strip('"') for name in match[1].split(",")]
+        if len(names) == len(set(names)):
+            return ("describe", names)
     return None
 
 
@@ -116,22 +131,26 @@ class ProbeExchange:
 class PublicSession:
     def __init__(self):
         self.prompt = None
+        self.environment = None
         self.history = []
         self.turns = []
         self.catalog = {}
         self.tables = []
         self.pending = None
-        self.stage = 0
+        self.span = None
         self.choice = None
+        self.completed = None
         self.negative_steps = []
         self.prefix_hash = hashlib.sha256()
         self.probe = ProbeExchange()
         self.user_frame = ""
 
-    def track_public_span(self, pen, text):
-        # Hash the entire delivered lineage, including framing and pen ownership.
-        # Only a receipt for sampled candidate output can restore a policy history.
-        self.prefix_hash.update(canonical([pen, text]) + b"\n")
+    def track_public_ids(self, pen, ids):
+        # Pen and token partition are part of the delivered prefix. Transport
+        # batching can differ when another worker restores the same parent.
+        prefix = {HARNESS: b"H", PAYLOAD: b"P", ROUTER: b"R"}[pen]
+        for token in ids:
+            self.prefix_hash.update(prefix + struct.pack("<I", token))
 
     def apply_catalog(self, command, observation):
         if command is None:
@@ -142,21 +161,42 @@ class PublicSession:
                        for line in observation.splitlines()]
             if entries and all(entries):
                 self.tables = [entry[1] for entry in entries]
-        elif name in self.tables:
-            lines = observation.splitlines()
-            if (len(lines) >= 2 and re.fullmatch(rf"-- table: {re.escape(name)} \(\d+ rows?\)", lines[0])
-                    and re.fullmatch(rf'CREATE TABLE (?:{re.escape(name)}|"{re.escape(name)}") \(', lines[1])):
-                self.catalog[name] = observation
+        elif set(name).issubset(self.tables):
+            # A batched DESCRIBE may truncate at a complete table boundary.
+            blocks = re.split(r"\n\n(?=-- table: )", observation)
+            described = {}
+            for index, block in enumerate(blocks):
+                if index >= len(name):
+                    return
+                table = name[index]
+                lines = block.splitlines()
+                header = rf"-- table: {re.escape(table)} \(\d+ rows?\)(?: \(sampled \d+ rows?\))?"
+                if (len(lines) < 2 or not re.fullmatch(header, lines[0]) or not re.fullmatch(
+                        rf'CREATE TABLE (?:{re.escape(table)}|"{re.escape(table)}") \(', lines[1])):
+                    return
+                described[table] = block
+            self.catalog.update(described)
 
     def begin_task(self):
+        if self.completed is not None:
+            self.restored(self.completed)
+            self.completed = None
         self.prompt = None
         self.turns = []
         self.pending = None
+        self.choice = None
+        self.span = None
         self.user_frame = ""
         self.probe = ProbeExchange()
 
     def prefill(self, pen, text, *, replayed=False):
-        self.track_public_span(pen, text)
+        if pen == HARNESS and text.startswith("<|im_start|>system\n"):
+            socket = re.fullmatch(r"<\|im_start\|>system\nenv: (sqlite3|postgres|mysql), "
+                                  r"(read-write|read-only), (colleague session|subagent IPC) "
+                                  r"\(schema undisclosed\)\.<\|im_end\|>\n", text)
+            if socket:
+                self.environment = {"dialect": socket[1], "access": socket[2], "caller": socket[3]}
+            return
         if pen != HARNESS or not (text.startswith(USER_OPEN) or self.user_frame):
             self.user_frame = ""
             self.probe.span(pen, text)
@@ -175,6 +215,11 @@ class PublicSession:
         if "<|im_" in body:
             return
         if not body.startswith("<tool_response>"):
+            if self.environment is not None:
+                notice = re.match(r"^env: access changed to (read-only|read-write)\.\n", body)
+                if notice:
+                    self.environment["access"] = notice[1]
+                    body = body[notice.end():]
             if not replayed:
                 self.prompt = body
                 self.turns = []
@@ -200,15 +245,16 @@ class PublicSession:
     def state(self):
         if not self.prompt:
             raise ValueError("scheduler did not display a user request")
-        return {"prompt": self.prompt, "turns": [t for t in self.turns if t["mode"] != "Probe"],
+        return {**({"environment": dict(self.environment)} if self.environment is not None else {}),
+                "prompt": self.prompt, "turns": [t for t in self.turns if t["mode"] != "Probe"],
                 "catalog": dict(self.catalog), "history": list(self.history)}
 
     def discover(self):
         if not self.tables:
             return "Probe", "SHOW TABLES;"
-        for name in self.tables:
-            if name not in self.catalog:
-                return "Probe", f"DESCRIBE {name};"
+        missing = [name for name in self.tables if name not in self.catalog]
+        if missing:
+            return "Probe", "DESCRIBE " + ", ".join(missing[:4]) + ";"
         return None
 
     def send(self, mode, payload):
@@ -217,5 +263,5 @@ class PublicSession:
 
     def snapshot(self):
         state = self.state()
-        return {"room": {"prompt": state["prompt"], "turns": state["turns"]},
+        return {"room": {key: state[key] for key in ("prompt", "turns", "environment") if key in state},
                 "catalog": state["catalog"], "tables": list(self.tables), "history": state["history"]}

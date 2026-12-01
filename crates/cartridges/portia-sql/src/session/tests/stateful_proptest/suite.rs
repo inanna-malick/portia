@@ -63,12 +63,15 @@ proptest! {
             DriverTestOp::ProbeTableAccounts,
             DriverTestOp::ProbeTableAudit,
             DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Approve },
-            // Simulated mid-prompt cancel/error -> Prompt 2 Turn 0 keeps Write + Result sealed!
+            // A fresh prompt can report unrelated data while the earlier target stays fenced.
             DriverTestOp::BeginNewTask,
-            // Simulated `/reset` (`clear_session_candidate_rows`) -> re-probe still keeps Write sealed!
+            DriverTestOp::ReadAuditLogRows,
+            DriverTestOp::SubmitResultAfterRead,
+            DriverTestOp::WriteUpdateAccount101 { decision: WriteDecisionSpec::Approve },
+            // Clearing candidate rows removes probe evidence but preserves the outstanding target.
             DriverTestOp::ClearSessionCandidateRows,
             DriverTestOp::ProbeTableAccounts,
-            // Reading `accounts` discharges the `accounts ∪ audit_log` clause and re-opens Write + Result!
+            // A completed read of the direct target discharges this write.
             DriverTestOp::ReadSingleRow101,
             DriverTestOp::SubmitResultAfterRead,
         ]);

@@ -308,6 +308,14 @@ class CartridgeManifestHeader:
         return cls.from_dict(read_json(path))
 
 
+def partition_observed_starters(meta, rows, target):
+    """Separate recorded target-token openings from all other physical lead tokens."""
+    gold = meta.get("capture_row_token_ids") or meta.get("row_token_ids") or []
+    if any(row >= len(gold) for row in rows):
+        raise ValueError("Abstain opener is missing its recorded capture row token")
+    return [i for i in rows if gold[i] == target], [i for i in rows if gold[i] != target]
+
+
 def localized_abstain_openers(meta):
     """Map English-only induction prescriptions to localized, physically recorded opener rows."""
     decisions = meta.get("oracle_decisions", ())

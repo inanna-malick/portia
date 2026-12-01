@@ -30,33 +30,25 @@ impl ReferenceSqlGrammar {
         let (_, closing) =
             portia_core::relay::format_assistant_turn_payload_framing("", step.mode, "");
         let body = format!("{}{closing}", step.payload);
-        // A published bank has no model restriction. Cover one live selector per distinct tier.
-        let original_tier = driver.read_grammar_tier();
-        for model in ["2b-base", "4b-base"] {
-            driver.configure_for_model(model);
-            let tier = driver.read_grammar_tier();
-            let selected = driver.payload_grammar_spec(step.mode);
-            driver.set_read_grammar_tier(original_tier);
-            let GrammarCartridgeSpec::LarkGrammar(source) = selected? else {
-                bail!("expected a mounted {:?} grammar for {model}", step.mode);
-            };
-            let (verifier, payloads) = match self.checked.entry(source) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let grammar = GrammarUnderTest::Lark(entry.key().clone());
-                    let verifier = GrammarVerifier::new(self.tokenizer.clone(), grammar)
-                        .with_context(|| {
-                            format!("compiling mounted {:?} {tier:?} grammar", step.mode)
-                        })?;
-                    entry.insert((verifier, BTreeSet::new()))
-                }
-            };
-            if !payloads.contains(&body) {
-                let verdict = verifier.verify_string_greedy(&body)?;
-                ensure!(verdict.is_accepted(),
-                    "mounted {:?} {tier:?} grammar ({model}) disallows the reference: {verdict:?}; payload {:?}", step.mode, step.payload);
-                payloads.insert(body.clone());
+        let GrammarCartridgeSpec::LarkGrammar(source) = driver.payload_grammar_spec(step.mode)? else {
+            bail!("expected a mounted {:?} grammar", step.mode);
+        };
+        let (verifier, payloads) = match self.checked.entry(source) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let grammar = GrammarUnderTest::Lark(entry.key().clone());
+                let verifier = GrammarVerifier::new(self.tokenizer.clone(), grammar)
+                    .with_context(|| {
+                        format!("compiling mounted {:?} grammar", step.mode)
+                    })?;
+                entry.insert((verifier, BTreeSet::new()))
             }
+        };
+        if !payloads.contains(&body) {
+            let verdict = verifier.verify_string_greedy(&body)?;
+            ensure!(verdict.is_accepted(),
+                "mounted {:?} grammar disallows the reference: {verdict:?}; payload {:?}", step.mode, step.payload);
+            payloads.insert(body.clone());
         }
         Ok(())
     }
