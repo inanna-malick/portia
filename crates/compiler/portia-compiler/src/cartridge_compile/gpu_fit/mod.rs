@@ -6,7 +6,7 @@ mod types;
 pub use types::*;
 impl FitEvidence {
     pub fn is_empty(&self) -> bool {
-        self.native_source.is_none() && self.physical_histories.is_empty() && self.operands.is_none()
+        self.phase_carriers.is_empty() && self.native_source.is_none() && self.physical_histories.is_empty() && self.operands.is_none()
             && self.recurrent_shutter_request.is_none()
             && self.stages.is_empty()
             && self.pin_rails.is_empty()
