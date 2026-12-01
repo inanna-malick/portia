@@ -19,11 +19,11 @@ readout = 1 + abi["num_classes"] + 2 * abi["states"]
 def prepare():
     h = abi["width"]
     cfg = Qwen3_5TextConfig(
-        vocab_size=len(abi["classes"]), hidden_size=h, intermediate_size=16, num_hidden_layers=13,
-        layer_types=["linear_attention"] * 12 + ["full_attention"], head_dim=16,
+        vocab_size=len(abi["classes"]), hidden_size=h, intermediate_size=16, num_hidden_layers=abi["linear_layers"] + 1,
+        layer_types=["linear_attention"] * abi["linear_layers"] + ["full_attention"], head_dim=16,
         num_attention_heads=2, num_key_value_heads=1, linear_num_key_heads=1, linear_num_value_heads=2,
         linear_key_head_dim=8, linear_value_head_dim=16, linear_conv_kernel_dim=4,
-        max_position_embeddings=12, tie_word_embeddings=False, pad_token_id=0, eos_token_id=tok.token_to_id("<|im_end|>"),
+        max_position_embeddings=abi["horizon"], tie_word_embeddings=False, pad_token_id=0, eos_token_id=tok.token_to_id("<|im_end|>"),
     )
     model = Qwen3_5ForCausalLM(cfg).eval()
     for param in model.parameters():

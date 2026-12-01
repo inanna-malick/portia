@@ -24,7 +24,16 @@ fn stock(action: &str, dir: &Path) {
 }
 
 #[test]
-fn checkpoint_masks_follow_raw_user_turn_and_survive_stock_cached_generation() {
+fn persistent_rules_survive_a_thousand_tokens_and_stock_cached_generation() {
+    exercise(false);
+}
+
+#[test]
+fn split_subwords_lower_to_the_bounded_native_transition_stack() {
+    exercise(true);
+}
+
+fn exercise(split: bool) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     fs::create_dir(&base).unwrap();
@@ -54,6 +63,10 @@ fn checkpoint_masks_follow_raw_user_turn_and_survive_stock_cached_generation() {
         .into_iter()
         .map(str::to_owned),
     );
+    if split {
+        pieces.retain(|s| s != " lowercase");
+        pieces.extend([" lower".into(), "case".into()]);
+    }
     let vocab: BTreeMap<_, _> = pieces
         .iter()
         .cloned()
@@ -78,7 +91,9 @@ fn checkpoint_masks_follow_raw_user_turn_and_survive_stock_cached_generation() {
         unit: 1.,
         ballast: 128.,
     };
-    fs::write(dir.path().join("abi.json"),json!({"classes":machine.token_classes(),"token_mask":machine.token_masks(),"states":machine.state_masks().len(),"width":h,"num_classes":n,"ports":ports}).to_string()).unwrap();
+    let horizon = if split { 13 } else { 1024 };
+    let linear_layers = if split { 13 } else { 3 };
+    fs::write(dir.path().join("abi.json"),json!({"horizon":horizon,"linear_layers":linear_layers,"classes":machine.token_classes(),"token_mask":machine.token_masks(),"states":machine.state_masks().len(),"width":h,"num_classes":n,"ports":ports}).to_string()).unwrap();
     stock("prepare", dir.path());
     let (_, layout) = machine
         .lower(&Qwen35GeometryWitness::read(&base).unwrap(), ports)
@@ -89,9 +104,10 @@ fn checkpoint_masks_follow_raw_user_turn_and_survive_stock_cached_generation() {
         .is_err());
     let out = dir.path().join("wide");
     let receipt = bundle.export_qwen35_ifeval(&base, &out, ports).unwrap();
-    assert_eq!(receipt.max_sequence_tokens, 12);
+    assert_eq!(receipt.persistent, !split);
+    assert_eq!(receipt.max_sequence_tokens, horizon);
     let mut tests = Vec::new();
-    for words in [
+    let mut scenarios = vec![
         vec![" no", " comma"],
         vec![" no", " fruit", " comma"],
         vec![" in", " lowercase"],
@@ -99,9 +115,21 @@ fn checkpoint_masks_follow_raw_user_turn_and_survive_stock_cached_generation() {
         vec![" in", " lowercase", " in", " uppercase"],
         vec![" no", " comma", " in", " lowercase"],
         vec![" mixed"],
-    ] {
+    ];
+    let mut long = vec![" no", " comma", " in", " lowercase"];
+    if !split {
+        long.resize(1016, " mixed");
+        scenarios.push(long);
+    }
+    for words in scenarios {
         let mut prompt = vec!["<|im_start|>", "user\n", " reply"];
-        prompt.extend(words);
+        for word in words {
+            if split && word == " lowercase" {
+                prompt.extend([" lower", "case"]);
+            } else {
+                prompt.push(word);
+            }
+        }
         prompt.extend(["<|im_end|>", "<|im_start|>", "assistant\n"]);
         let ids = prompt.iter().map(|s| vocab[*s] as u32).collect::<Vec<_>>();
         let mut vm = ReferenceTensorVm::new(bundle.clone(), 1);
