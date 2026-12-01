@@ -3,11 +3,8 @@
 //! `emit_replay_spans_for_episode`) against live `portia_sql::LiveSqlSessionDriver` ().
 
 use portia_core::coords::LayerMap;
-use portia_core::bpe::{
-    TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
-    TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO,
-    TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE,
-};
+use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
+use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST, TOKEN_SPACE_AB, TOKEN_SPACE_AS, TOKEN_SPACE_PRO, TOKEN_SPACE_READ, TOKEN_SPACE_RESULT, TOKEN_SPACE_WRITE};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, NormalizedWireChunk, Mode,

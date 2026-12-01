@@ -158,6 +158,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
         Ok(bytes[id as usize / 8] & (1 << (id % 8)) != 0)
     };
     assert!(mask(proposal.token_id.into())?);
-    assert!(!mask(portia_core::bpe::TOKEN_SPACE_READ.into())?);
+    let tokenizer = lark_bpe_proptest::TokenizerHarness::from_hf_tokenizer_json(&snapshot.join("tokenizer.json"))?;
+    assert!(!mask(tokenizer.tokenize_str(" READ]")[0].into())?);
     Ok(())
 }

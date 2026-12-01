@@ -125,9 +125,8 @@ fn warm_capture_history_replays_exact_ids_and_distinguishes_equal_text_cache_key
 }
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
-use portia_core::bpe::{
-    TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,
-};
+use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
+use portia_core::proptest_support::qwen_token_fixtures::{TOKEN_CONT_K, TOKEN_SPACE_AS};
 use portia_core::relay::{
     has_completed_close_tag_outside_literals, normalize_wire_chunk,
     verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,

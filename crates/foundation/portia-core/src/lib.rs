@@ -175,31 +175,6 @@ impl Mode {
         }
     }
 
-    /// Exact first-token BPE ID in the shared 248,320-token Qwen3.5 (0.8B / 4B / 27B) vocabulary
-    /// when prefill ends at `[MODE:` (no trailing space).
-    pub const fn qwen35_first_token_id(self) -> u32 {
-        match self {
-            Mode::Probe => 5140,    // " PRO"
-            Mode::Read => 18104,    // " READ"
-            Mode::Ask => 5574,      // " AS"
-            Mode::Write => 37272,   // " WRITE"
-            Mode::Result => 27604,  // " RESULT"
-            Mode::Abstain => 13732, // " AB"
-        }
-    }
-
-    /// Remaining BPE continuation token IDs (before `]` = 60) in Qwen3.5.
-    pub const fn qwen35_continuation_token_ids(self) -> &'static [u32] {
-        match self {
-            Mode::Probe => &[11261],       // "BE"
-            Mode::Read => &[],             // single token " READ"
-            Mode::Ask => &[42],            // "K"
-            Mode::Write => &[],            // single token " WRITE"
-            Mode::Result => &[],           // single token " RESULT"
-            Mode::Abstain => &[759, 6622], // "ST", "AIN"
-        }
-    }
-
     /// Canonical outbound route tag for this mode's payload block.
     pub const fn route_tag(self) -> RouteTag {
         match self {
