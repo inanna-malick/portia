@@ -217,19 +217,18 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
             let axis = normalize_unit_vec(&spec.v_target).ok_or_else(|| {
                 anyhow::anyhow!("empty margin-assist direction for {}", spec.obligation_id)
             })?;
-            let radius = (0..pos_res.nrows())
-                .map(|i| l2_norm(pos_res.row(i)))
-                .sum::<f64>()
-                / pos_res.nrows() as f64;
-            let strength = radius * spec.theta_rad.tan();
+            let strength = envelope.strength(&pos_res, spec.theta_rad)?;
+            use crate::solvers::mlp::margin::actuation::deployed_delta;
             let mut audit = envelope.audit(
                 entry.slot_lo,
                 &pos_pre,
+                &pos_res,
                 &neg_pre,
+                None,
                 &axis,
                 spec.theta_rad,
                 strength,
-                |row| entry.eval_delta_h(row),
+                |row| deployed_delta([entry], row),
             )?;
             audit.bank = match mount_policy {
                 portia_core::MountPolicy::PermanentStatic => None,
@@ -240,20 +239,20 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 let composed = envelope.audit(
                     entry.slot_lo,
                     &pos_pre,
+                    &pos_res,
                     &neg_pre,
+                    None,
                     &axis,
                     spec.theta_rad,
                     strength,
-                    |row| {
-                        let mut delta = vec![0.; d];
-                        for e in target_entries.iter().chain(co_mounted.iter()) {
-                            for (v, add) in delta.iter_mut().zip(e.eval_delta_h(row)?) {
-                                *v += add;
-                            }
-                        }
-                        Ok(delta)
-                    },
+                    |row| deployed_delta(target_entries.iter().chain(co_mounted.iter()), row),
                 )?;
+                if let (Some(target), Some(other)) = (&mut audit.saturated_turns, composed.saturated_turns) {
+                    target.min_degrees = target.min_degrees.min(other.min_degrees);
+                    target.max_degrees = target.max_degrees.max(other.max_degrees);
+                }
+                audit.max_unsaturated_turn_degrees = audit.max_unsaturated_turn_degrees.max(composed.max_unsaturated_turn_degrees);
+                audit.max_unsaturated_overshoot_degrees = audit.max_unsaturated_overshoot_degrees.max(composed.max_unsaturated_overshoot_degrees);
                 audit.max_relative_pivot_error = audit
                     .max_relative_pivot_error
                     .max(composed.max_relative_pivot_error);

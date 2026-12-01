@@ -157,6 +157,7 @@ fn certified_widened_margin_checks_physical_columns_and_rejects_export_only_edit
         layer,
         MarginAssistCapture {
             native_margin_readout: vec![0., 1., 0., 0.],
+            fit_scale: None,
             homogeneous_rail: None,
             unit_bias_readout: vec![1., 0., 0., 0.],
             commitment_readout: vec![0., 0., 1., 0.],

@@ -403,6 +403,14 @@ fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligatio
     let turns:Vec<_>=primary.candidates.iter().filter(|l|l.rule.contains("/turn_")).collect();
     assert_eq!(turns.len(),3);
     assert!(turns.iter().all(|t|t.trigger==turns[0].trigger && t.sites.len()==6));
+    use portia_compiler::cartridge_compile::gpu_fit::{FitEvidence, MeasuredSqlReadout};
+    let measured = MeasuredSqlReadout { direction: Some(vec![0., 1.]), contrast: None };
+    let mut evidence = FitEvidence { measured_readouts: [(rule.as_str().to_owned(), measured.clone())].into(), ..Default::default() };
+    super::export::project_decision_readouts(&sql, &mut evidence).unwrap();
+    for turn in turns {
+        assert_eq!(evidence.measured_readouts.get(&turn.rule), Some(&measured));
+    }
+    assert!(!evidence.measured_readouts.keys().any(|key|key.contains("ribbon_")));
     assert_eq!(sql.causal_stage_count,4);
     assert_eq!(serde_json::from_value::<LoweredSqlCircuitPlan>(serde_json::to_value(&sql).unwrap()).unwrap(),sql);
 
@@ -413,6 +421,15 @@ fn sql_stance_records_the_one_cursor_stage_chain_and_requires_measured_obligatio
     use portia_compiler::cartridge_compile::CompileCartridgeInputSpec;
     let err = CompileCartridgeInputSpec::read_with_plan_validator(&path, validate_sql_plan).unwrap_err();
     assert!(format!("{err:#}").contains("missing measured margin-assist obligation"));
+    let bad_source = dir.path().join("wrong-bank.json");
+    let ob = serde_json::json!({
+        "obligation_id":rule.as_str(), "layer":sql.target_layer, "bank_name":"ThinkingStance",
+        "expected_mode":rule.expected_mode::<Mode>(), "slot_lo":0, "slot_hi":2,
+        "positive_prompt_indices":[], "negative_prompt_indices":[], "v_target":[],
+        "theta_rad":0.1, "gate_target":1.0, "gate_neg_target":-1.0
+    });
+    std::fs::write(&bad_source, serde_json::to_vec(&serde_json::json!({"lowered_circuit_plan":sql, "obligations":[ob]})).unwrap()).unwrap();
+    assert!(read_sql_fit_capture(&bad_source, None).unwrap_err().to_string().contains("source mode, bank or pivot layer"));
 }
 
 #[test]

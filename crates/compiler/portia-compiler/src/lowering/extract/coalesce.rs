@@ -193,6 +193,9 @@ pub(crate) fn compile_coalesced_group(
             let (entry, mut audit, release_l2) = evidence.compile(
                 cap,
                 &controls,
+                registry.observed_margins.get(&group.member_wire_indices[0])
+                    .filter(|trace| trace.pass == crate::lowering::StagePass::Predecessors)
+                    .map(|trace| trace.logits.as_slice()),
                 target_dir,
                 angle.radians(),
                 geom.base_intermediate_size,

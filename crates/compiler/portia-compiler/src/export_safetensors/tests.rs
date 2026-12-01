@@ -74,6 +74,32 @@ pub(super) fn write_tiny_qwen3_ckpt(dir: &Path, d: usize, m: usize, vocab: usize
 }
 
 #[test]
+fn measured_sql_readouts_recheck_installed_tied_head_and_final_rmsnorm() {
+    use crate::cartridge_compile::{CompileCartridgeInputSpec, CompilerWeightGeometrySpec};
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, vocab) = (8, 32);
+    write_tiny_qwen3_ckpt(tmp.path(), d, 16, vocab);
+    let mut spec = CompileCartridgeInputSpec {
+        compiler_weight_geometry: Some(CompilerWeightGeometrySpec {
+            rmsnorm_convention: portia_core::RmsNormWeightConvention::DirectWeight,
+            norm_weight: vec![1.; d],
+            named_token_unembeddings: [("7".to_owned(), vec![0.125; d])].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let input = tmp.path().join("capture.json");
+    spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap();
+    let g = spec.compiler_weight_geometry.as_mut().unwrap();
+    g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.25;
+    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("captured W_U row"));
+    let g = spec.compiler_weight_geometry.as_mut().unwrap();
+    g.named_token_unembeddings.get_mut("7").unwrap()[3] = 0.125;
+    g.norm_weight[1] = 0.;
+    assert!(spec.hydrate_fit_readouts(&input, Some(tmp.path())).unwrap_err().to_string().contains("final normalization"));
+}
+
+#[test]
 fn manifest_driven_native_slot_replace_without_vocab_patches_and_strict_zero_widen_guards() {
     let tmp = tempfile::tempdir().unwrap();
     let (d, m, vocab) = (4usize, 6usize, 32usize);
@@ -1024,7 +1050,7 @@ fn verify_transport_case(prepare: &str) {
     };
     export(&manifest, "base", "producer").unwrap();
     let req=prepare_rail_capture(&portia_arch::wire::RailCapturePlan{
-        baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
+        guard: Default::default(), baseline_checkpoint:"base".into(),producer_checkpoint:"producer".into(),
         layer:1,consumer_prefixes:vec![vec![],vec![18,21]],frame:frame.clone(),producer_slot_lo:32,probe_count:32,amplitude:1e-5,
     },dir).unwrap();
     std::fs::write(dir.join("request.json"),serde_json::to_vec(&req).unwrap()).unwrap();
@@ -1062,7 +1088,7 @@ fn verify_transport_case(prepare: &str) {
     let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
         "model.layers.1.post_attention_layernorm.weight").unwrap();
     let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
-    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{homogeneous_rail:Some(Box::new(original.clone())),
+    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{fit_scale:None,homogeneous_rail:Some(Box::new(original.clone())),
         unit_bias_readout:row.into_iter().map(f64::from).collect(),native_margin_readout:vec![0.;gamma.len()],
         commitment_readout:vec![0.;gamma.len()],target_margin:1.,saturation_deficit:1.};
     let mut registry=crate::lowering::CaptureRegistry::new();

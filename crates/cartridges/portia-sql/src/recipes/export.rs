@@ -35,6 +35,84 @@ pub fn read_sql_capture(path: &Path) -> Result<CompileCartridgeInputSpec> {
     CompileCartridgeInputSpec::read_with_plan_validator(path, |raw,spec| validate_measured_obligations(&decode_recorded_plan(raw)?,spec,false))
 }
 
+/// Bind checkpoint-derived SQL directions to the exact authored receiver occurrences.
+pub fn read_sql_fit_capture(
+    path: &Path,
+    installed: Option<&Path>,
+) -> Result<CompileCartridgeInputSpec> {
+    let mut plan = None;
+    let mut spec = CompileCartridgeInputSpec::read_with_plan_validator(path, |raw, spec| {
+        let decoded = decode_recorded_plan(raw)?;
+        validate_measured_obligations(&decoded, spec, false)?;
+        plan = Some(decoded);
+        Ok(())
+    })?;
+    let plan = plan.context("missing authored SQL fit plan")?;
+    for rule in plan.orient_router.margin_assists.keys() {
+        if let Some(ob) = spec.obligations.iter().flatten().find(|ob| ob.obligation_id == rule.as_str()) {
+            ensure!(
+                ob.mount.policy() == portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::OrientTrunk)
+                    && ob.expected_mode == Some(rule.expected_mode())
+                    && ob.layer.get() == plan.target_layer,
+                "source mode, bank or pivot layer differs from the declared SQL margin decision for {rule}"
+            );
+        }
+    }
+    spec.hydrate_fit_readouts(path, installed)?;
+    project_decision_readouts(&plan, &mut spec.fit_evidence)?;
+    Ok(spec)
+}
+
+pub(super) fn project_decision_readouts(
+    plan: &LoweredSqlCircuitPlan,
+    evidence: &mut portia_compiler::cartridge_compile::gpu_fit::FitEvidence,
+) -> Result<()> {
+    use super::SqlMeasurementDuty;
+    use portia_compiler::cartridge_compile::gpu_fit::PostThinkPolarity;
+    let mut post = std::collections::BTreeSet::new();
+    for leaf in plan.native_measurement_duties() {
+        if let Some(rule) = leaf.decision_readout {
+            if let Some(source) = evidence.measured_readouts.get(rule.as_str()).cloned() {
+                ensure!(
+                    evidence
+                        .measured_readouts
+                        .insert(leaf.scoped.clone(), source)
+                        .is_none(),
+                    "conflicting measured direction for {}",
+                    leaf.scoped
+                );
+            }
+        }
+        if let Some(entry) = evidence.post_think_readouts.get(&leaf.scoped) {
+            let (token, polarity) = match leaf.duty {
+                Some(SqlMeasurementDuty::EmitThoughtClose { token }) => {
+                    (Some(token), PostThinkPolarity::CloseOverContinuation)
+                }
+                Some(SqlMeasurementDuty::CompletedThought) => (
+                    plan.stance.as_ref().and_then(|s| s.thinking_close),
+                    PostThinkPolarity::CloseOverContinuation,
+                ),
+                Some(SqlMeasurementDuty::RunawayThought) => (
+                    plan.stance.as_ref().and_then(|s| s.thinking_close),
+                    PostThinkPolarity::ContinuationOverClose,
+                ),
+                _ => anyhow::bail!("PostThink readout on unrelated receiver {}", leaf.scoped),
+            };
+            ensure!(
+                Some(entry.close) == token && entry.polarity == polarity,
+                "PostThink close token or polarity differs from {}",
+                leaf.scoped
+            );
+            post.insert(leaf.scoped);
+        }
+    }
+    ensure!(
+        post.len() == evidence.post_think_readouts.len(),
+        "PostThink readout has no authored receiver"
+    );
+    Ok(())
+}
+
 /// Physical checkpoint metadata required to lower a SQL plan.
 pub struct SqlRecipeSnapshot {
     pub directory: std::path::PathBuf,

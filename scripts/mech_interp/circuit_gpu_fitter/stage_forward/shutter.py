@@ -11,14 +11,17 @@ from pathlib import Path
 import torch
 from transformers import Qwen3_5ForCausalLM
 
+from worker_common.checkpoint import unwrap_text_backbone
+
 from .mount import checked_stage_mount
 
 
 @contextlib.contextmanager
-def _suppress_output(model, slot):
+def suppress_recurrent_output(model, slot):
     """Remove only this private value head's output; every other mounted row survives."""
-    norm = model.model.layers[slot["layer"]].linear_attn
-    width = model.config.linear_value_head_dim
+    norm = unwrap_text_backbone(model).layers[slot["layer"]].linear_attn
+    cfg = getattr(model.config, "text_config", model.config)
+    width = cfg.linear_value_head_dim
     lo = slot["value_head"] * width
     cols = norm.out_proj.weight[:, lo : lo + width]
     if cols.shape[1] != width:
@@ -104,7 +107,7 @@ class StockReplay:
             if len(tokens) > 1:
                 cache = self.step(case["bank"], tokens[:-1], cache).cache
             guard = (
-                _suppress_output(self.model, slot)
+                suppress_recurrent_output(self.model, slot)
                 if ablated
                 else contextlib.nullcontext()
             )
@@ -130,7 +133,7 @@ class StockReplay:
                         if cache is not None:
                             before = self.states(cache, slot)[0]
                     else:
-                        with _suppress_output(self.model, slot):
+                        with suppress_recurrent_output(self.model, slot):
                             off = (
                                 self.step(bank, [token], deepcopy(cache))
                                 .logits[0, -1]

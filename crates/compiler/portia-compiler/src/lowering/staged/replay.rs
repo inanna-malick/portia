@@ -553,6 +553,25 @@ pub(super) fn compare(
     for hash in &mut hashes {
         serde_json::to_writer(hash, &parameters).map_err(|e| err(e.to_string()))?;
     }
+    if isolated.observed_margins.keys().ne(physical.observed_margins.keys()) {
+        return Err(err("counterfactual omitted a native margin observation"));
+    }
+    for (index,before) in &isolated.observed_margins {
+        let after=&physical.observed_margins[index];
+        if before.contrast!=after.contrast || before.logits.len()!=after.logits.len() {
+            return Err(err("counterfactual substituted a native output contrast or pivot"));
+        }
+        // Compare actual end-of-backbone decisions across the complete physical
+        // interventions. A sufficient native decision must remain sufficient;
+        // a deficient one must not move farther from the declared target.
+        for (&native,&treated) in before.logits.iter().zip(&after.logits) {
+            if treated<native.min(0.) {return Err(err("mounted intervention regressed the observed native decision margin"));}
+        }
+        for (hash,observation) in hashes.iter_mut().zip([before,after]) {
+            serde_json::to_writer(&mut *hash,&(index,&observation.contrast,observation.logits.len())).map_err(|e|err(e.to_string()))?;
+            for value in &observation.logits {hash.update(value.to_le_bytes());}
+        }
+    }
     let mut min_signed = f64::INFINITY;
     let mut max_signed = f64::NEG_INFINITY;
 

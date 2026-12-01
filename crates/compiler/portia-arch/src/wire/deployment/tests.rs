@@ -105,7 +105,7 @@ fn candidate(dir: &Path, steer: bool) -> WireCartridgeManifestJson {
         packs,
         stages: BTreeMap::from([("phase".to_owned(), stage)]),
     });
-    cart.bind_dynamic_bank_release(&routes, InstalledSubstrate::read(dir).unwrap())
+    cart.bind_dynamic_bank_release(&routes, InstalledSubstrate::read(dir).unwrap(), None, None)
         .unwrap();
     cart.verify_compiled_circuit_integrity().unwrap();
     cart
@@ -268,7 +268,7 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     assert_eq!(installed.recurrent_host.as_ref(), Some(&host));
     assert_ne!(installed.sha256, old.installed_substrate.sha256);
     assert!(cart
-        .bind_dynamic_bank_release(&old.routing, installed.clone())
+        .bind_dynamic_bank_release(&old.routing, installed.clone(), None, None)
         .is_err());
     let original = recurrent_origin::origin(
         cart.compilation.as_ref().unwrap(),
@@ -339,17 +339,18 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
             }
         }
         assert!(
-            cart.bind_dynamic_bank_release_with_shutters(
+            cart.bind_dynamic_bank_release(
                 &old.routing,
                 installed.clone(),
-                Some(changed)
+                Some(changed),
+                None,
             )
             .is_err(),
             "{mutation}"
         );
         assert!(cart.bank_release.is_none());
     }
-    cart.bind_dynamic_bank_release_with_shutters(&old.routing, installed, Some(proof))
+    cart.bind_dynamic_bank_release(&old.routing, installed, Some(proof), None)
         .unwrap();
     let ready = cart.bank_release.as_ref().unwrap();
     assert!(ready.recurrent_shutter_sha256().unwrap().is_some());
@@ -370,10 +371,11 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     assert!(changed_source.verify_dynamic_bank_release().is_err());
     let previous = changed_source.bank_release.take().unwrap();
     assert!(changed_source
-        .bind_dynamic_bank_release_with_shutters(
+        .bind_dynamic_bank_release(
             &previous.routing,
             previous.installed_substrate.clone(),
-            previous.recurrent_shutters.clone()
+            previous.recurrent_shutters.clone(),
+            None,
         )
         .is_err());
     let mut changed_folds = cart.clone();
@@ -401,10 +403,11 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     original.compilation.validate().unwrap();
     changed_folds.bank_release = None;
     assert!(changed_folds
-        .bind_dynamic_bank_release_with_shutters(
+        .bind_dynamic_bank_release(
             &previous.routing,
             previous.installed_substrate.clone(),
-            previous.recurrent_shutters.clone()
+            previous.recurrent_shutters.clone(),
+            None,
         )
         .is_err());
     let mut unratified = cart.clone();
@@ -459,8 +462,8 @@ fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
     };
     let effective = projection.effective_routing().unwrap();
     assert_eq!(effective, original.routing);
-    assert!(cart.bind_dynamic_bank_release(&declared, original.installed_substrate.clone()).is_err());
-    assert!(cart.bind_dynamic_bank_release(&effective, original.installed_substrate.clone()).is_err());
+    assert!(cart.bind_dynamic_bank_release(&declared, original.installed_substrate.clone(), None, None).is_err());
+    assert!(cart.bind_dynamic_bank_release(&effective, original.installed_substrate.clone(), None, None).is_err());
     for change in ["retained", "reason", "allocation", "plan", "sealed", "effective"] {
         let mut bad = cart.clone();
         let mut claimed = projection.clone();
@@ -480,10 +483,10 @@ fn rapid_diagnostic_projects_only_registered_whole_bank_omissions() {
             "effective" => routed = declared.clone(),
             _ => unreachable!(),
         }
-        assert!(bad.bind_projected_bank_release(&routed, original.installed_substrate.clone(), None, Some(claimed)).is_err(), "{change}");
+        assert!(bad.bind_dynamic_bank_release(&routed, original.installed_substrate.clone(), None, Some(claimed)).is_err(), "{change}");
         assert!(bad.bank_release.is_none());
     }
-    cart.bind_projected_bank_release(&effective, original.installed_substrate, None, Some(projection.clone())).unwrap();
+    cart.bind_dynamic_bank_release(&effective, original.installed_substrate, None, Some(projection.clone())).unwrap();
     let release = cart.bank_release.as_ref().unwrap();
     assert_ne!(release.replay_sha256, original.replay_sha256);
     assert_eq!(release.resolve(missing).unwrap(), CartridgeBank::Base);

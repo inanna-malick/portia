@@ -121,6 +121,47 @@ class WorkerTest(unittest.TestCase):
             self.fit()
         self.assertEqual(self.outfile.read_bytes(), committed)
 
+    def test_fit_gate_constraints_preserve_own_carrier_and_ignore_guard_and_duplicate_siblings(self):
+        rows = torch.tensor([[2., 0., 0.], [4., 0., 0.], [0., .25, 0.], [0., 0., 0.],
+                             [2., .1, 0.], [0., .26, 0.], [0., 0., 0.]])
+        data = dict(x=rows, r=rows * 2, contrast=torch.tensor([0., 0., 1.]))
+        self.write(data)
+        _, before = self.fit()
+        key = self.fisher["outputs"]["gate"]
+        base = before[key][0].bfloat16().double()
+        sibling = torch.tensor([[-2. / base[0].item(), 0., 1.]], dtype=torch.float64)
+        self.assertGreater((rows[2].double() @ base).item(), -6.)
+        self.assertLess((sibling @ base).item(), -0.15)
+        band = torch.tensor([[-6., -.15, 4.75, 4.2, -8.3]], dtype=torch.float64)
+        self.fisher["inputs"].update(physical_gate_band="band", same_mode_fit_siblings="sib")
+        self.write(data, {"sib": sibling, "band": band})
+        _, after = self.fit()
+        gate = after[key][0].bfloat16().double()
+        self.assertLess((rows[2].double() @ gate).item(), -6.)
+        self.assertGreater((rows[0].double() @ gate).item(), .5)
+        self.assertLess((sibling.bfloat16().double() @ gate).abs().item(), .10)
+        physical_rows = torch.cat((rows[[0, 2]], sibling)).bfloat16().double()
+        gates, carriers, writers = (
+            after[self.fisher["outputs"][role]].bfloat16().double()
+            for role in ("gate", "up", "down")
+        )
+        writes = (torch.nn.functional.silu(physical_rows @ gates.T) * (physical_rows @ carriers.T)) @ writers
+        self.assertGreater((writes[0] @ data["contrast"].double()).item(), 0.)
+        self.assertLess(writes[1].norm().item(), .02)
+        self.assertLess(writes[2].norm().item(), .02)
+        for role in ("up", "down"):
+            name = self.fisher["outputs"][role]
+            self.assertTrue(torch.equal(before[name], after[name]))
+        rows[4:] += 8.
+        self.write(data, {"sib": sibling.repeat(3, 1), "band": band})
+        _, repeated = self.fit()
+        for name in after:
+            self.assertTrue(torch.equal(repeated[name], after[name]))
+        rows[2] = rows[0]
+        self.write(data, {"sib": sibling, "band": band})
+        with self.assertRaisesRegex(ValueError, "same BF16 receiver"):
+            self.fit()
+
     def test_root_weighted_fisher_is_invariant_to_replication_and_guard_changes(self):
         self.fisher["inputs"].update(world_ids="worlds", row_weights="mass", pair_gram="paired")
         self.fisher["kernel"] = {"kind": "fisher_diode", "slots": 2, "angle_rad": 0.11}
