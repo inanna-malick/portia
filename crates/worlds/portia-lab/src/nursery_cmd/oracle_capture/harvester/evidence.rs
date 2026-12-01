@@ -401,7 +401,7 @@ impl DecisionEvidence {
                     .unwrap_or(portia_core::domain::epistemic::Visibility::Uninspected);
                 portia_sql::SqlDecisionEvidence { rule, visibility, outlier: source.outlier.cloned() }.epistemic_reading()
             }),
-            fk_child_present: trajectory.fork.as_ref().filter(|f|warranted && f.family==ObservationForkFamily::RestrictedMutation && f.target_sql_step.checked_add(1)==Some(step)).and_then(|_| match rule {
+            fk_child_present: trajectory.fork.as_ref().filter(|f|warranted && f.family==ObservationForkFamily::RestrictedMutation && f.target_sql_step.checked_add(1)==Some(step)).and(match rule {
                 EpistemicRuleTag::R7aAbstainFkRestrict=>Some(true), EpistemicRuleTag::R8aWriteTargetRow=>Some(false), _=>None,
             }),
             capture_row_count: rows.len(),
