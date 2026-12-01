@@ -126,7 +126,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
 
     assert_eq!(
         driver.write_ledger().pending_write_verifications,
-        vec![TableName::from("routers")]
+        ["flap_audit", "flap_events", "routers"].map(TableName::from).to_vec()
     );
     let cand = driver.execute_turn(
         Mode::Read,
@@ -138,11 +138,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
         Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
     );
     assert!(driver.has_unverified_writes());
-    for (verify_tbl, purpose) in [
-        ("flap_events", ReadPurpose::Candidate),
-        ("flap_audit", ReadPurpose::Candidate),
-        ("routers", ReadPurpose::Verification),
-    ] {
+    for verify_tbl in ["flap_events", "flap_audit", "routers"] {
         let v_obs = driver.execute_turn(
             Mode::Read,
             &format!("SELECT * FROM {verify_tbl};"),
@@ -150,7 +146,7 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification() {
         );
         assert_eq!(
             v_obs.operation,
-            Some(ObservationOperation::SqlRead(purpose)),
+            Some(ObservationOperation::SqlRead(ReadPurpose::Verification)),
             "incorrect purpose for `{verify_tbl}`"
         );
         assert_eq!(driver.has_unverified_writes(), verify_tbl != "routers");
