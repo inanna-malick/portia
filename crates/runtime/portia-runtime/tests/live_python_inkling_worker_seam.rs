@@ -241,7 +241,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
                 channel: ExoChannel::Rg,
                 plan_gear_shift: None,
                 payload_bank: CartridgeBank::ExoPayload(ExoChannel::Rg),
-                payload_grammar: GrammarCartridgeSpec::LarkGrammar(held_karp_rg_unordered_lark()),
+                payload_grammar: GrammarCartridgeSpec::lark(held_karp_rg_unordered_lark()),
                 max_payload_tokens: 64,
                 prefill_hud_text: None,
             }]
@@ -250,8 +250,8 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
                 channel: ExoChannel::Respond,
                 plan_gear_shift: None,
                 payload_bank: CartridgeBank::ExoPayload(ExoChannel::Respond),
-                payload_grammar: GrammarCartridgeSpec::LarkGrammar(
-                    r#"start: "{\"summary\":\"ok\"}""#.to_string(),
+                payload_grammar: GrammarCartridgeSpec::lark(
+                    r#"start: "{\"summary\":\"ok\"}""#,
                 ),
                 max_payload_tokens: 32,
                 prefill_hud_text: None,

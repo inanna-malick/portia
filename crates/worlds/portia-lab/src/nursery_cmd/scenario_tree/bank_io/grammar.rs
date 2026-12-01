@@ -11,7 +11,7 @@ pub(super) struct ReferenceSqlGrammar {
     tokenizer: TokenizerHarness,
     // A live tree revisits the same discovery state across rooms/checkpoints. Bound the cache
     // to that tree; equal text in different grammar specializations must be checked separately.
-    checked: BTreeMap<String, (GrammarVerifier, BTreeSet<String>)>,
+    checked: BTreeMap<std::sync::Arc<String>, (GrammarVerifier, BTreeSet<String>)>,
 }
 
 impl ReferenceSqlGrammar {
@@ -22,11 +22,11 @@ impl ReferenceSqlGrammar {
         })
     }
 
-    fn verifier_for(&mut self, source: String) -> Result<&mut (GrammarVerifier, BTreeSet<String>)> {
+    fn verifier_for(&mut self, source: std::sync::Arc<String>) -> Result<&mut (GrammarVerifier, BTreeSet<String>)> {
         Ok(match self.checked.entry(source) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let grammar = GrammarUnderTest::Lark(entry.key().clone());
+                let grammar = GrammarUnderTest::Lark(entry.key().as_ref().clone());
                 let verifier = GrammarVerifier::with_limits(
                     self.tokenizer.clone(),
                     grammar,
@@ -182,7 +182,7 @@ mod tests {
                             let grammar_sha256 = if let Some(dir) = &mask_dir {
                                 let sha = format!("{:x}", Sha256::digest(source.as_bytes()));
                                 if saved_masks.insert(sha.clone()) {
-                                    std::fs::write(dir.join(format!("{sha}.lark")), &source)?;
+                                    std::fs::write(dir.join(format!("{sha}.lark")), source.as_bytes())?;
                                 }
                                 Some(sha)
                             } else {

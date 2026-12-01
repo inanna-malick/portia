@@ -2,6 +2,7 @@
 //! <-> live `SQLite` execution & bytecode authorizer provenance) across `Mode::Probe`,
 //! `Mode::Read`, and `Mode::Write` ().
 
+use std::sync::Arc;
 use lark_bpe_proptest::{
     strategies::{arb_adversarial_bpe_merges, arb_token_partition_for_bytes},
     GrammarUnderTest, GrammarVerifier, TokenizerHarness,
@@ -55,7 +56,7 @@ fn setup_fixture(profile: SchemaProfile) -> (SqlxMultiDbBackend, Vec<TableSchema
 
 fn lark_for(schemas: &[TableSchema], mode: Mode) -> String {
     match compile_portable_lark_grammar_for_schemas_for_dialect(schemas, mode, portia_sql::SqlDialectKind::Sqlite) {
-        GrammarCartridgeSpec::LarkGrammar(g) => g,
+        GrammarCartridgeSpec::LarkGrammar(g) => Arc::unwrap_or_clone(g),
         GrammarCartridgeSpec::Unconstrained
         | GrammarCartridgeSpec::LiteralSet(_)
         | GrammarCartridgeSpec::JsonSchema(_) => {
@@ -94,7 +95,7 @@ fn analytical_verifier_with_harness(
     else {
         panic!("expected read grammar");
     };
-    GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap()
+    GrammarVerifier::new(harness, GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark))).unwrap()
 }
 
 #[path = "proptest_lark_binder_sqlite_seam/analytical.rs"]
@@ -474,7 +475,7 @@ fn regression_mysql_mixed_case_numeric_collision_falls_back_untyped_and_binder_c
         panic!("expected MySQL LarkGrammar");
     };
     let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
-    let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+    let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark))).unwrap();
     let sql = "UPDATE t_txt SET val = 'hello' WHERE val = 'old';";
     let part = arb_token_partition_for_bytes(harness, sql.as_bytes().to_vec())
         .new_tree(&mut proptest::test_runner::TestRunner::deterministic())
@@ -646,7 +647,7 @@ fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
         else {
             panic!("expected LarkGrammar for {mode:?}");
         };
-        let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+        let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark))).unwrap();
         for bad in must_reject_by_grammar {
             let framed = format!("{bad}\n</to_user>");
             assert!(
@@ -711,7 +712,7 @@ proptest! {
             else {
                 panic!("expected LarkGrammar for {mode:?}");
             };
-            let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+            let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(Arc::unwrap_or_clone(lark))).unwrap();
             let framed = format!("{raw}\n</to_user>");
             if verifier.verify_string_greedy(&framed).unwrap().is_accepted() {
                 prop_assert!(

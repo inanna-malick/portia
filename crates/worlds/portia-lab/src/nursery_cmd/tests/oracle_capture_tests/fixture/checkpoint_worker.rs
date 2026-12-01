@@ -111,7 +111,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
     assert_eq!(prefix.token_ids, [portia_core::bpe::TOKEN_IM_START]);
     let phase = RelayPhase::ModeLabel;
     let pen = PenOwner::RouterPen;
-    let q = GrammarCartridgeSpec::LarkGrammar("start: \" ASK]\"".into());
+    let q = GrammarCartridgeSpec::lark("start: \" ASK]\"");
     let proposal = worker.sample_token(bank, pen, phase, None, Some(q))?;
     assert_eq!(proposal.token_piece, " AS");
     let mismatch = worker
@@ -127,7 +127,7 @@ fn checkpoint_worker_checks_native_mask_and_exact_ack_before_advancing_the_curso
         KvPrefillDisposition::AppendIntraTurnKv,
         &CaptureRequest::none(),
     )?;
-    let invalid = GrammarCartridgeSpec::LarkGrammar("start: \" READ]\"".into());
+    let invalid = GrammarCartridgeSpec::lark("start: \" READ]\"");
     let failure = worker
         .sample_token(bank, pen, phase, None, Some(invalid))
         .unwrap_err();

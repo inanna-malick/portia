@@ -86,7 +86,7 @@ fn extract_lark(spec: GrammarCartridgeSpec) -> String {
     let GrammarCartridgeSpec::LarkGrammar(lark) = spec else {
         panic!("expected LarkGrammar, got {spec:?}");
     };
-    lark
+    std::sync::Arc::unwrap_or_clone(lark)
 }
 
 fn build_sql_verifier(spec: GrammarCartridgeSpec) -> GrammarVerifier {

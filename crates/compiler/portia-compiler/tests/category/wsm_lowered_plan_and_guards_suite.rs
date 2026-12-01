@@ -554,8 +554,8 @@ fn qwen3_topology_and_static_placement_guards_reject_illegal_organs_and_spans() 
                             .mounted_on(
                                 HostSpan::mode_payload(Mode::Read).with_mode_grammar(
                                     Mode::Read,
-                                    GrammarCartridgeSpec::LarkGrammar(
-                                        "start: \"SELECT 1;\"\n".to_string(),
+                                    GrammarCartridgeSpec::lark(
+                                        "start: \"SELECT 1;\"\n",
                                     ),
                                 ),
                             ),
@@ -702,7 +702,7 @@ fn qwen3_topology_and_static_placement_guards_reject_illegal_organs_and_spans() 
         // Decoupled axis: PermanentStatic weight mount carrying a constrained runtime mode_grammar!
         base_rot().mounted_on(HostSpan::permanent_static().with_mode_grammar(
             Mode::Read,
-            GrammarCartridgeSpec::LarkGrammar("start: \"SELECT 1;\"\n".to_string()),
+            GrammarCartridgeSpec::lark("start: \"SELECT 1;\"\n"),
         )),
         // Nested DynamicBank inside an outer PermanentStatic wrapper:
         base_rot()
@@ -825,13 +825,13 @@ proptest! {
             PropMount::PermanentPlain => HostSpan::permanent_static(),
             PropMount::PermanentWithGrammar => HostSpan::permanent_static().with_mode_grammar(
                 Mode::Read,
-                GrammarCartridgeSpec::LarkGrammar("start: \"SELECT 1;\"\n".to_string()),
+                GrammarCartridgeSpec::lark("start: \"SELECT 1;\"\n"),
             ),
             PropMount::DynamicOrient => HostSpan::orient_trunk(),
             PropMount::DynamicPayloadWithGrammar => HostSpan::mode_payload(Mode::Read)
                 .with_mode_grammar(
                     Mode::Read,
-                    GrammarCartridgeSpec::LarkGrammar("start: \"SELECT 1;\"\n".to_string()),
+                    GrammarCartridgeSpec::lark("start: \"SELECT 1;\"\n"),
                 ),
         };
 

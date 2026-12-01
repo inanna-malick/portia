@@ -889,7 +889,7 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     };
 
     if matches!(mode, Mode::Probe) {
-        return GrammarCartridgeSpec::LarkGrammar(format!(
+        return GrammarCartridgeSpec::lark(format!(
             "{start_rule}\ntable_name\t: SCHEMA_TABLE_IDENT\n{table_term_def}\n%llguidance {{\"ignore_once\":true}}\n%ignore /[ \\n]{{1,4}}/\n"
         ));
     }
@@ -1044,5 +1044,5 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
     } else {
         super::scoped_rules::bounded_read(&out, &catalog)
     };
-    GrammarCartridgeSpec::LarkGrammar(lark)
+    GrammarCartridgeSpec::lark(lark)
 }

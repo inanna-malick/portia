@@ -94,7 +94,7 @@ fn body_grammar(headers: &str, multiline: bool, required: bool) -> GrammarCartri
         r"[^\x00\r\n]"
     };
     let nonblank = if required { r" & ~/\s*/" } else { "" };
-    GrammarCartridgeSpec::LarkGrammar(format!(
+    GrammarCartridgeSpec::lark(format!(
         "start: WIRE\nWIRE: /{headers}/ ((BODY & ~RESERVED) | {SEPARATOR:?} BODY)\nBODY: /{chars}*/{nonblank}\nRESERVED: {META:?} /{chars}*/\n"
     ))
 }
@@ -121,10 +121,10 @@ impl WireCodecAst {
                     description: "",
                     args_schema: args_schema.clone(),
                 })?
-                .to_grammar_cartridge_spec())
+                .into_grammar_cartridge_spec())
             }
             Self::FluentChain(_) => {
-                return Ok(compile_fold_fluent_lark().to_grammar_cartridge_spec())
+                return Ok(compile_fold_fluent_lark().into_grammar_cartridge_spec())
             }
             Self::FileSpanLocus(spec) => {
                 let range = if spec.allow_line_range {
@@ -143,7 +143,7 @@ impl WireCodecAst {
                 return Ok(body_grammar(&timeout(), spec.allow_multiline, true));
             }
             Self::PosixCliFlags(spec) => {
-                return Ok(GrammarCartridgeSpec::LarkGrammar(argv_grammar(spec)));
+                return Ok(GrammarCartridgeSpec::lark(argv_grammar(spec)));
             }
             Self::ConflictMarkerPatch(spec) => {
                 let rules = fence_rules(
@@ -152,12 +152,12 @@ impl WireCodecAst {
                     &[("left", '<'), ("mid", '='), ("end", '>')],
                     "body::_ mid::_ \"\\n\" body::_ end::_",
                 );
-                return Ok(GrammarCartridgeSpec::LarkGrammar(format!("start: hunk (\"\\n\" hunk)* \"\\n\"?\nhunk: /{path}\\n(?:# replace_all: true\\n)?/ opening::0\nbody::_: (line::_ | \"\\n\") lines::_\n{rules}")));
+                return Ok(GrammarCartridgeSpec::lark(format!("start: hunk (\"\\n\" hunk)* \"\\n\"?\nhunk: /{path}\\n(?:# replace_all: true\\n)?/ opening::0\nbody::_: (line::_ | \"\\n\") lines::_\n{rules}")));
             }
             Self::GitTrailerBlock(spec) => {
                 let trailer = spec.required_trailers.join("|");
                 let shell = shell_terminals(r"\n ");
-                return Ok(GrammarCartridgeSpec::LarkGrammar(format!(
+                return Ok(GrammarCartridgeSpec::lark(format!(
                     "start: WIRE\nWIRE: /[^\\x00]+\\n(?:{trailer}): / LEADING? ARG (WS ARG)* TRAILING?\n{shell}"
                 )));
             }
@@ -165,7 +165,7 @@ impl WireCodecAst {
                 let section =
                     format!(r"## {ACTOR} \| (?:coordinator|spec_tester|implementer|reviewer) \| ");
                 let rules = fence_rules('~', 3, &[("end", '~')], "contract::_ end::_");
-                return Ok(GrammarCartridgeSpec::LarkGrammar(format!(
+                return Ok(GrammarCartridgeSpec::lark(format!(
                     r#"start: /# fork: (?:subtasks|helper|speculative)\n/ section ("\n" section)* "\n"?
 section: /{section}/ (cached | fresh) opening::0
 cached: "cached_clone | " (UNRESTRICTED TRIM? | PREFIXES TRIM? OWNED*)
@@ -208,7 +208,7 @@ contract::_: line::_ lines::_ | "\n" (line::_ | "\n") lines::_
                 return Ok(body_grammar(&headers, true, spec.forbid_empty));
             }
         };
-        Ok(GrammarCartridgeSpec::LarkGrammar(format!(
+        Ok(GrammarCartridgeSpec::lark(format!(
             "start: /{regex}/\n"
         )))
     }

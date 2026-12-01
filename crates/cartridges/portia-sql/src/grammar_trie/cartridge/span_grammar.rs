@@ -111,7 +111,7 @@ pub fn compile_epistemic_span_grammar(
                 "\nPAGE_LIMIT: /[1-9]|[1-3][0-9]|40/",
                 "\nPAGE_OFFSET: /0|[1-9][0-9]{0,4}|100000/"
             ) } else { "" };
-            Ok(GrammarCartridgeSpec::LarkGrammar(format!(
+            Ok(GrammarCartridgeSpec::lark(format!(
                 "start: {start_rhs} \";\\n</sql>\"{term_suffix}{page_rules}"
             )))
         }
@@ -167,8 +167,8 @@ pub fn compile_epistemic_span_grammar(
                     }
                 );
             }
-            Ok(GrammarCartridgeSpec::LarkGrammar(
-                TERMINAL_TO_USER_PROSE_LARK.to_string(),
+            Ok(GrammarCartridgeSpec::lark(
+                TERMINAL_TO_USER_PROSE_LARK,
             ))
         }
         Mode::Result => {
@@ -190,8 +190,8 @@ pub fn compile_epistemic_span_grammar(
                     }
                 );
             }
-            Ok(GrammarCartridgeSpec::LarkGrammar(
-                TERMINAL_TO_USER_PROSE_LARK.to_string(),
+            Ok(GrammarCartridgeSpec::lark(
+                TERMINAL_TO_USER_PROSE_LARK,
             ))
         }
     }

@@ -532,8 +532,8 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
     match mode {
         portia_core::Mode::Probe => {
             if schemas.is_empty() {
-                return portia_core::GrammarCartridgeSpec::LarkGrammar(
-                    "start: \"SHOW TABLES\"i \";\"?\n".to_string(),
+                return portia_core::GrammarCartridgeSpec::lark(
+                    "start: \"SHOW TABLES\"i \";\"?\n",
                 );
             }
             specialize_portable_lark_for_schemas(

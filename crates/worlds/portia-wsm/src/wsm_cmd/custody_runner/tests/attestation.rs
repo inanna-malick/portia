@@ -92,7 +92,7 @@ fn row_b_plain_rejection_script_provenance_and_one_shot_arm_claim() {
     let valid_cart = portia_compiler::wire::WireCartridgeManifestJson {
         mode_grammars: BTreeMap::from([(
             portia_core::Mode::Result,
-            portia_core::GrammarCartridgeSpec::LarkGrammar("start: \"(B)\"".to_string()),
+            portia_core::GrammarCartridgeSpec::lark("start: \"(B)\""),
         )]),
         ..Default::default()
     };

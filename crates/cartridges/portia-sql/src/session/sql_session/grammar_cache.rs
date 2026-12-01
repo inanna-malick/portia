@@ -157,7 +157,13 @@ mod tests {
         driver.mark_all_tables_probed()?;
         let (_, compiled) = driver.prepare_all_legal_mode_grammars()?;
         let before = &compiled[&Mode::Read];
-        assert_eq!(&driver.payload_grammar_spec(Mode::Read)?, before);
+        let reacquired = driver.payload_grammar_spec(Mode::Read)?;
+        let (GrammarCartridgeSpec::LarkGrammar(first), GrammarCartridgeSpec::LarkGrammar(second)) =
+            (before, &reacquired)
+        else {
+            panic!("the READ payload must have a specialized Lark grammar");
+        };
+        assert!(std::sync::Arc::ptr_eq(first, second));
 
         driver.with_epistemic_cartridge(|cart| -> Result<()> {
             let mut cache = driver.grammar_cache.lock().unwrap();

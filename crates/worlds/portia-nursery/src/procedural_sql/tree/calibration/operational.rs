@@ -397,7 +397,7 @@ mod tests {
                 let grammar = compile_portable_lark_grammar_for_schemas_for_dialect(schemas, step.mode, portia_sql::SqlDialectKind::Sqlite);
                 let GrammarCartridgeSpec::LarkGrammar(grammar) = grammar else { panic!("missing SQL grammar") };
                 let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
-                let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(grammar)).unwrap();
+                let verifier = GrammarVerifier::new(tokenizer, GrammarUnderTest::Lark(std::sync::Arc::unwrap_or_clone(grammar))).unwrap();
                 let receipt = verifier.verify_string_greedy(&step.payload).unwrap();
                 assert!(receipt.is_accepted(), "{:?}: {} {receipt:?}", step.mode, step.payload);
                 checked.insert(step.mode);

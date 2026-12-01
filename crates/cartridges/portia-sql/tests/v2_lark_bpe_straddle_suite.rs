@@ -23,7 +23,7 @@ fn hex_schema_lark_grammar() -> String {
     let graph = RelationalSchemaGraph::inspect_from_connection(&conn).unwrap();
     let tables: Vec<TableSchema> = graph.tables.values().cloned().collect();
     match compile_portable_lark_grammar_for_schemas_for_dialect(&tables, Mode::Read, portia_sql::SqlDialectKind::Sqlite) {
-        GrammarCartridgeSpec::LarkGrammar(g) => g,
+        GrammarCartridgeSpec::LarkGrammar(g) => std::sync::Arc::unwrap_or_clone(g),
         other => panic!("expected LarkGrammar, got {other:?}"),
     }
 }
