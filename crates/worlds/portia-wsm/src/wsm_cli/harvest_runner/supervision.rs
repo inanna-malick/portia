@@ -152,19 +152,29 @@ pub struct HarvestSupervision {
     pub rows: Vec<HarvestFitRow>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GateCursor {
+    pub tokens: Vec<u32>,
+    pub intervention: Option<portia_compiler::lowering::RecordedDeflation>,
+}
+
+impl From<Vec<u32>> for GateCursor {
+    fn from(tokens: Vec<u32>) -> Self { Self { tokens, intervention: None } }
+}
+
 /// Features entering the gate and the unnormalized residual at that exact cursor.
 #[derive(Clone, Debug)]
 pub(super) struct GateActivation {
     pub pre_mlp: Vec<f64>,
     pub residual: Vec<f64>,
-    pub stock_prefix: Option<Vec<u32>>,
+    pub cursor: Option<GateCursor>,
 }
 impl GateActivation {
     pub fn captured(state: &portia_core::CapturedLayerState) -> Option<Self> {
         Some(Self {
             pre_mlp: state.pre_mlp.clone(),
             residual: state.residual.clone()?,
-            stock_prefix: None,
+            cursor: None,
         })
     }
     pub fn read(
@@ -179,15 +189,15 @@ impl GateActivation {
                 .get(&format!("{prefix}_residual.{layer}"))?
                 .get(row)?
                 .clone(),
-            stock_prefix: None,
+            cursor: None,
         })
     }
 }
 
 #[derive(Default)]
 pub(super) struct GateHistoryPair {
-    pub on: Option<Vec<u32>>,
-    pub off: Option<Vec<u32>>,
+    pub on: Option<GateCursor>,
+    pub off: Option<GateCursor>,
 }
 
 #[derive(Default)]
@@ -228,8 +238,8 @@ impl GateRows {
             self.off_block_outputs.push(off);
         }
         self.histories.push(GateHistoryPair {
-            on: on.stock_prefix,
-            off: off.stock_prefix,
+            on: on.cursor,
+            off: off.cursor,
         });
         self.on.push(on.pre_mlp);
         self.off.push(off.pre_mlp);
@@ -390,12 +400,13 @@ pub(super) fn attach_histories(
         let histories = rows
             .iter()
             .map(|r| {
-                let ids = match r.role {
-                    EvidenceRole::Positive => group.histories[r.row].on.as_ref(),
-                    EvidenceRole::Negative => group.histories[r.row].off.as_ref(),
-                    EvidenceRole::Background => background.cursor_tokens.get(r.row),
+                let cursor = match r.role {
+                    EvidenceRole::Positive => group.histories[r.row].on.clone(),
+                    EvidenceRole::Negative => group.histories[r.row].off.clone(),
+                    EvidenceRole::Background => background.cursor_tokens.get(r.row).cloned().map(Into::into),
                 };
-                ids.map(|ids| CaptureHistory {
+                cursor.map(|c| CaptureHistory {
+                    intervention: c.intervention,
                     world_id: r.world_id.clone(),
                     pack: r.pack.clone(),
                     fold: r.fold,
@@ -403,7 +414,7 @@ pub(super) fn attach_histories(
                     spans: vec![CaptureBankSpan {
                         requested_bank: CartridgeBank::Base,
                         bank: CartridgeBank::Base,
-                        token_ids: ids.clone(),
+                        token_ids: c.tokens,
                     }],
                 })
             })

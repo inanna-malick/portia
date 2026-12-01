@@ -59,6 +59,7 @@ impl HarvestCapture<'_> {
             equation_trigger_cursor,
             local_bpe,
             sidecar_dir,
+            capture_path,
             stop_tokens,
         } = *self;
         let use_unperturbed_ref = protect_stock_pass_stems || equation_trigger_cursor;
@@ -172,6 +173,8 @@ impl HarvestCapture<'_> {
 
             let world_sc_path = sidecar_dir.join(format!("{partition}_root_{root_idx:04}.safetensors"));
             let max_new_tokens = 128usize;
+            let basis_path = sidecar_dir.join(format!("{partition}_root_{root_idx:04}.basis.safetensors"));
+            let site = QwenInterventionSiteSpec { layer: inspect_layer, stem_lo: 0, stem_hi: 16, hook_point: LayerHookPoint::PreMlpNormalized };
             let req = QwenDeflatedSiblingsRequest {
                 qwen_turn: QwenSiblingTurnSpec {
                     prompt_token_ids: prompt_token_ids.clone(),
@@ -197,14 +200,9 @@ impl HarvestCapture<'_> {
                 include_unperturbed_reference: use_unperturbed_ref,
                 arm: QwenDeflationArm::Deflated,
                 gamma: 1.0,
-                intervention_site: QwenInterventionSiteSpec {
-                    layer: inspect_layer,
-                    stem_lo: 0,
-                    stem_hi: 16,
-                    hook_point: LayerHookPoint::PreMlpNormalized,
-                },
+                intervention_site: site,
                 whitener_ref: None,
-                basis_safetensors_out: None,
+                basis_safetensors_out: Some(basis_path.clone()),
                 emit_basis_blob: false,
             };
             let reply = worker
@@ -277,20 +275,30 @@ impl HarvestCapture<'_> {
             }
 
             let skip_root_pos = protect_stock_pass_stems && ref_passed;
-            let stock_prefix = |index: usize, offset: usize| -> Option<Vec<u32>> {
+            // Workers that return no basis can supply only stock histories. A partial
+            // or inconsistent artifact receipt can never identify the applied operation.
+            let basis_digest = match (&reply.basis_safetensors_path, &reply.basis_sha256) {
+                (Some(path), Some(sha)) if path == &basis_path && basis_path.is_file() => Some(sha),
+                (None, None) if !basis_path.exists() => None,
+                _ => bail!("incomplete or displaced deflation basis for {world_id}"),
+            };
+            let cursor = |index: usize, offset: usize| -> Option<supervision::GateCursor> {
                 let lane = &reply.qwen_siblings[index];
-                if !(use_unperturbed_ref && index == 0 && lane.is_unperturbed_reference) {
-                    return None;
-                }
-                let mut ids = prompt_token_ids.clone();
-                ids.extend_from_slice(lane.emitted_token_ids.get(..offset)?);
-                Some(ids)
+                let mut tokens = prompt_token_ids.clone();
+                tokens.extend_from_slice(lane.emitted_token_ids.get(..offset)?);
+                let intervention = if lane.is_unperturbed_reference { None } else {
+                    Some(portia_compiler::lowering::RecordedDeflation {
+                        basis_sha256: basis_digest?.clone(), site, prompt_tokens: prompt_token_ids.len(),
+                        preceding_siblings: index.checked_sub(usize::from(use_unperturbed_ref))?,
+                    })
+                };
+                Some(supervision::GateCursor { tokens, intervention })
             };
             let observed_pair = |mode: HarvestSupervisionMode, side: GateSide, offset: usize,
                                  a: SiblingLaneCursor, b: SiblingLaneCursor, post_means| {
                 let (mut on, mut off) = side.order(a, b);
-                on.gate.stock_prefix = stock_prefix(on.lane, offset);
-                off.gate.stock_prefix = stock_prefix(off.lane, offset);
+                on.gate.cursor = cursor(on.lane, offset);
+                off.gate.cursor = cursor(off.lane, offset);
                 let observation = SiblingPairObservation {
                     pair_id: format!("{world_id}:{}:{}_vs_{}@k{offset}", mode.obligation(), on.lane, off.lane),
                     layer_idx: Some(inspect_layer),
@@ -415,6 +423,11 @@ impl HarvestCapture<'_> {
 
             let n_wp = world_pairs.len();
             if n_wp > 0 {
+                if let Some(sha) = basis_digest {
+                    ensure!(reply.rank_valid_mask.len() == lanes - usize::from(use_unperturbed_ref)
+                        && reply.rank_valid_mask.iter().filter(|ok| **ok).count() == reply.basis_rank, "inconsistent sibling rank receipt");
+                    portia_compiler::lowering::DeflationBasis::publish(&basis_path, capture_path, sha, site, &prompt_token_ids, &reply.rank_valid_mask)?;
+                }
                 let w_inv = 1.0 / (n_wp as f64);
                 for MeasuredSiblingGate { mode, observation: mut wp, on, off, correction } in world_pairs {
                     wp.world_weight = w_inv;

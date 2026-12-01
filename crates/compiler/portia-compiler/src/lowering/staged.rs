@@ -11,6 +11,8 @@ use crate::ir::{Circuit, EpistemicBus, Organ};
 mod archive;
 pub use archive::{ArchivedReceiverRows, ArchivedStage, ArchivedStagePass, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive};
 mod calibration;
+mod deflation;
+pub use deflation::{RecordedDeflation, DeflationBasis};
 mod native;
 pub mod online;
 pub use native::{HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort};

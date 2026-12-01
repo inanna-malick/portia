@@ -93,3 +93,5 @@ A dynamic fit targeting an installed recurrent register pins its stock replay re
 The recurrent fitter in `gpu_fit/operations/semantic/` matches each slot to its signed native input histories and residual readout. Its `precursor.rs` verifies the source transactions and complete allocated projection before the ordinary Qwen exporter installs a private checkpoint for staged capture.
 
 `gpu_fit/operations/guard.rs` replays co-mounted fitted rows at each held-out cursor. Its one-sided bounds use the worst signed write or OFF leak for each independent world. The order-statistic coverage assumes exchangeable new worlds.
+
+Staged physical histories in `lowering/staged/deflation.rs` carry the measured unit-deflation basis, its exclusive preceding-sibling count and predecision stem. Category harvest binds their complete row assignments to the activation sidecar. Stage workers verify the original F64 basis and replay it on both predecessor and deployment passes.

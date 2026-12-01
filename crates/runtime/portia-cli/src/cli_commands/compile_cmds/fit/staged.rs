@@ -123,6 +123,9 @@ impl Run<'_> {
             &self.layout.evidence,
             self.layout.bank_routing.as_ref(),
         )?;
+        request.deflation_bases = portia_compiler::lowering::DeflationBasis::resolve(
+            self.input, &request.histories,
+        )?;
         let _native_tmp;
         if let Some(projected) = manifest.filter(|m| !m.pin_intents.is_empty()) {
             _native_tmp = tempfile::tempdir_in(&directory)?;

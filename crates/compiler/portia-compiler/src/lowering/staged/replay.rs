@@ -60,6 +60,8 @@ pub struct CaptureHistory {
     pub fold: EvidenceFold,
     pub role: EvidenceRole,
     pub spans: Vec<CaptureBankSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<super::RecordedDeflation>,
 }
 
 impl CaptureHistory {
@@ -69,6 +71,7 @@ impl CaptureHistory {
             && self.pack == other.pack
             && self.fold == other.fold
             && self.role == other.role
+            && self.intervention == other.intervention
             && self.spans.len() == other.spans.len()
             && self
                 .spans
