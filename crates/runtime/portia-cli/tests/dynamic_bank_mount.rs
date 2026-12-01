@@ -107,6 +107,7 @@ import sys, json, hashlib, os
 from pathlib import Path
 from types import SimpleNamespace
 from worker_common.checkpoint.verified_banks import inspect_bank_release
+from worker_common import compute_framed_tokenizer_sha256
 from worker_common.banks import bind_replay_prefix, token_pair_wire_bytes
 from qwen_worker.protocol import handle_worker_request
 model, first = Path(sys.argv[1]), Path(sys.argv[2])
@@ -120,7 +121,7 @@ def load(path):
     assert release.resolve('ThinkingStance', raw['banks']) == 'ThinkingStance'
     engine.cartridges = raw['banks']
     hello = dict(canonical_model_family=raw['model_id'], config_sha256=digest((model/'config.json').read_bytes()),
-        tokenizer_sha256=digest((model/'tokenizer.json').read_bytes()), compute_dtype='bfloat16',
+        tokenizer_sha256=compute_framed_tokenizer_sha256(model), compute_dtype='bfloat16',
         rmsnorm_convention='one_plus_offset', rms_norm_eps=0.000001, query_layout='interleaved_output_gate',
         tie_word_embeddings=True, hidden_size=1, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1,
         num_key_value_heads=1, head_dim=1, vocab_size=1, mounted_banks_sha256=release.replay_sha256)
