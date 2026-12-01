@@ -401,6 +401,7 @@ impl Circuit {
             })
         })?;
         let receipt = PlacementProfileReceipt {
+            source: m.source.clone(),
             topology: m.topology,
             leaves: solver.leaves,
             total_score: best.score,
@@ -459,7 +460,7 @@ mod tests {
                 let score=f64::from(weights[4*i+s]);
                 StageScore{site:LayerIndex::new(s).into(),readability:score, causal_leverage:-score}
             }).collect())).collect();
-            let m=PlacementMeasurements{topology:t,curves};
+            let m=PlacementMeasurements{source: None,topology:t,curves};
             let (_,receipt)=c.place(&m).unwrap();
             let mut optimum=f64::NEG_INFINITY;
             let mut chosen=Vec::new();
@@ -519,7 +520,7 @@ mod tests {
         })
         .collect();
         let (_, receipt) = circuit
-            .place(&PlacementMeasurements { topology, curves })
+            .place(&PlacementMeasurements { source: None, topology, curves })
             .unwrap();
         assert_eq!(receipt.total_score, 27.);
         assert_eq!(
@@ -551,6 +552,7 @@ mod tests {
         );
         assert!(cap.stages.is_empty());
         let mut m = PlacementMeasurements {
+            source: None,
             topology: t,
             curves: BTreeMap::from([(
                 "a".into(),
@@ -574,6 +576,7 @@ mod tests {
         let impossible = wire("a", fixed) >> wire("b", fixed);
         assert!(impossible
             .place(&PlacementMeasurements {
+                source: None,
                 topology: t,
                 curves: BTreeMap::new()
             })
@@ -600,6 +603,7 @@ mod tests {
         let sites = c.capture_plan().unwrap().candidates.remove(0).sites;
         assert_eq!(sites.len(), 2);
         let m = PlacementMeasurements {
+            source: None,
             topology: t,
             curves: BTreeMap::from([(
                 "window".into(),

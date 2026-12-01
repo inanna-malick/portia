@@ -42,3 +42,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-cli --no-default-featur
 ```
 
 `compile --emit-circuit-plan --input-json` preserves the captured SQL recipe, measured topology and sidecar receipts. Add `--refresh-sql-recipe` to lower the current recipe for the same checkpoint, framing and measured layers.
+
+For measured candidates, `export-safetensors --placement-diagnostic` writes a checkpoint for operator evaluation. Release the same static writer with `--placement-evidence PATH/TO/result.json --placement-evidence-sha256 SHA256`, keeping its registration, selection and four cohort receipts alongside the result. Release verifies the operator-issued SHA and reads the effective local checkpoint tokenizer.

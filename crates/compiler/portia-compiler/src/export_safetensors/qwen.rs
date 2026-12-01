@@ -59,6 +59,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         if !options.native_slot_edits.is_empty() || !site_cart.native_slot_replacements.is_empty() {
             bail!("native SwiGLU slot replacements require a dense Qwen checkpoint");
         }
+        if site_cart.placement_profile.is_some() || site_cart.placement_study.is_some() || !matches!(options.placement_evidence, PlacementExportUse::RequireEvidence) {
+            bail!("physical placement evidence for this recurrent checkpoint is unavailable");
+        }
         if !site_cart.pin_intents.is_empty() {
             bail!("PinIntent requires a Qwen3.5 DeltaNet checkpoint");
         }
@@ -103,6 +106,9 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
     };
 
     validate_checkpoint_identity(&cart, &hf)?;
+    let placement_custody = receipt::checked_placement_custody(
+        &cart, checkpoint_dir, &prov, include_banks, options,
+    )?;
     if cart.base_intermediate_size != 0 && cart.base_intermediate_size != hf.intermediate_size {
         bail!(
             "cartridge base_intermediate_size ({}) != checkpoint intermediate_size ({})",
@@ -609,6 +615,7 @@ pub fn export_cartridge_to_safetensors_dir_with_receipt(
         &emitted_banks,
     )?;
     let mut export_receipt = ExportSafetensorsReceipt {
+        placement_custody,
         schema_version: PORTIA_EXPORT_RECEIPT_SCHEMA_V1.to_string(),
         placement_kind: placement.as_str().to_string(),
         emitted_banks,

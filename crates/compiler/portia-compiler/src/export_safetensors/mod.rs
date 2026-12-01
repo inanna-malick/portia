@@ -18,7 +18,7 @@ mod pin_intent;
 pub mod receipt;
 
 pub use receipt::{
-    EmittedTensorTargetReceipt, ExportSafetensorsReceipt, ProjectedDenseEditSpec,
+    EmittedTensorTargetReceipt, ExportSafetensorsReceipt, PlacementExportUse, ProjectedDenseEditSpec,
     QwenExportPlacement, PORTIA_EXPORT_RECEIPT_SCHEMA_V1,
 };
 
@@ -96,6 +96,7 @@ impl Drop for ScopedTempFile {
 /// dynamic-bank selection, and `Inkling` 3D export.
 #[derive(Debug, Clone, Default)]
 pub struct ExportSafetensorsOptions {
+    pub placement_evidence: PlacementExportUse,
     /// Allow exporting only `permanent_static` (or `vocab_patches`) even when the cartridge declares dynamic `banks`.
     pub static_only: bool,
     /// Rewrite the `14` `Exo` ISA special tokens in `<out_dir>/tokenizer.json` & `tokenizer_config.json` (`0` resize).

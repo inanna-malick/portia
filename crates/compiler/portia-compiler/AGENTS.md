@@ -66,3 +66,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-compiler"
 - `cartridge_compile/input_specs/margin_assist.rs` resolves a measured one-token assist into consecutive physical obligations before capture hydration is consumed. It requires per-site direction, native margin, commitment, and upstream mount evidence.
 
 `export_safetensors/qwen/certified.rs` verifies each audited native or widened BF16 gate, up and down triplet in the staged checkpoint before publication. Certified exports require the full measured bank set and reject additional export-only edits.
+
+Static placement candidates use `export_safetensors/receipt/placement/` to verify the exact manifest and checkpoint against a pinned operator result. The verifier recalculates the registered static SQL writer's held-out mode repairs, bilateral gains, background and ablation gates on the original and COUNT projections. `--placement-diagnostic` enables export to collect this evidence. Read the typed `placement_custody` in the export receipt to distinguish supervised release from a diagnostic checkpoint.

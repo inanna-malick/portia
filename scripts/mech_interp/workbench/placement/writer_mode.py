@@ -1,4 +1,5 @@
 """Greedily complete each native SQL grammar on the same physical checkpoint."""
+
 import copy
 import hashlib
 import json
@@ -14,15 +15,27 @@ class ModeReader:
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
         self.ll = llguidance.hf.from_tokenizer(tokenizer)
-        self.cache = GrammarCache(natural_vocab_limit=self.ll.vocab_size, ll_tokenizer=self.ll, tokenizer=tokenizer)
-        self.buffer = PinnedGpuBitmaskBuffer(self.ll.vocab_size, "cpu", natural_vocab_limit=self.ll.vocab_size,
-                                             ll_tokenizer=self.ll, max_slots=1)
+        self.cache = GrammarCache(
+            natural_vocab_limit=self.ll.vocab_size,
+            ll_tokenizer=self.ll,
+            tokenizer=tokenizer,
+        )
+        self.buffer = PinnedGpuBitmaskBuffer(
+            self.ll.vocab_size,
+            "cpu",
+            natural_vocab_limit=self.ll.vocab_size,
+            ll_tokenizer=self.ll,
+            max_slots=1,
+        )
         self.vocab = QwenSamplingVocabulary.from_tokenizer(tokenizer)
         self.blocked = sorted(set(tokenizer.all_special_ids) | {self.ll.eos_token})
 
     def complete(self, model, kv, logits, literals, string_grammar):
-        grammar = ("start: " + " | ".join(json.dumps(s) for s in literals)
-                   if string_grammar else {"LiteralSet": literals})
+        grammar = (
+            "start: " + " | ".join(json.dumps(s) for s in literals)
+            if string_grammar
+            else {"LiteralSet": literals}
+        )
         matcher = self.cache.acquire_matcher(grammar)
         token_ids, first_ids = [], None
         # Identical initial logits and KV for production and segmentation diagnostic.
@@ -38,25 +51,55 @@ class ModeReader:
                 first_ids = valid.nonzero().flatten().tolist()
             token = int(masked.argmax())
             if not matcher.consume_token(token) or matcher.is_error():
-                raise ValueError(f"native SQL mode matcher refused greedy token {token}")
+                raise ValueError(
+                    f"native SQL mode matcher refused greedy token {token}"
+                )
             token_ids.append(token)
-            piece = self.tokenizer.decode(token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            piece = self.tokenizer.decode(
+                token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
             if piece in literals and matcher.is_accepting():
-                return dict(mode=piece.strip().removesuffix("]"), text=piece, pieces=token_ids,
-                            allowed_initial_token_ids=first_ids)
-            result = model(input_ids=torch.tensor([[token]]), cache=kv, use_cache=True, logits_to_keep=1)
-            logits, kv = result.logits[0,-1].float(), result.past_key_values
-        raise ValueError("native SQL mode grammar exhausted exact literal length budget")
+                return {
+                    "mode": piece.strip().removesuffix("]"),
+                    "text": piece,
+                    "pieces": token_ids,
+                    "allowed_initial_token_ids": first_ids,
+                }
+            result = model(
+                input_ids=torch.tensor([[token]]),
+                cache=kv,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            logits, kv = result.logits[0, -1].float(), result.past_key_values
+        raise ValueError(
+            "native SQL mode grammar exhausted exact literal length budget"
+        )
 
     def evaluate(self, model, kv, logits, row, arm, receipt):
         source = receipt[arm]
-        ids = row[arm+"_token_ids"]
-        if hashlib.sha256(row[arm+"_prefix"].encode()).hexdigest() != source["utf8_sha256"] or (
-                hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest() != source["token_ids_u32le_sha256"]):
-            raise ValueError("native grammar custody disagrees with precise cursor prefix")
+        ids = row[arm + "_token_ids"]
+        if hashlib.sha256(row[arm + "_prefix"].encode()).hexdigest() != source[
+            "utf8_sha256"
+        ] or (
+            hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+            != source["token_ids_u32le_sha256"]
+        ):
+            raise ValueError(
+                "native grammar custody disagrees with precise cursor prefix"
+            )
         literals = source["literal_set"]
         labels = {s.strip().removesuffix("]") for s in literals}
-        if any(not x.startswith(" ") for x in literals) or not labels or labels!={str(m).upper() for m in source["legal_modes"]}:
+        if (
+            any(not x.startswith(" ") for x in literals)
+            or not labels
+            or labels != {str(m).upper() for m in source["legal_modes"]}
+        ):
             raise ValueError(f"unexpected native relay mode literals {source}")
-        return {strategy:self.complete(model,kv,logits,literals,alternative) for strategy,alternative in
-                (("operational",False),("literal_string_partitions",True))}
+        return {
+            strategy: self.complete(model, kv, logits, literals, alternative)
+            for strategy, alternative in (
+                ("operational", False),
+                ("literal_string_partitions", True),
+            )
+        }
