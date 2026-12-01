@@ -253,7 +253,7 @@ pub(crate) fn compile_coalesced_group(
                 V2CompilerError::WireIntegrity("DampHeadwind requires a world-bound calibration and held-out capture".into()))?;
             if registry.expected_headwind.get(&(group.trigger,host_layer)).is_some_and(|declared|declared!=&evidence.provenance) {return Err(V2CompilerError::WireIntegrity("live headwind worlds or cursors differ from declared capture".into()));}
             evidence.verify_fit(&cap.on_cursor_pre_mlp, &passed.on_cursor_pre_mlp, &cap.off_cursor_pre_mlp, wrong_minus_right)?;
-            headwind_guard=Some((evidence,wrong_minus_right));
+            headwind_guard=Some((evidence,native,wrong_minus_right));
             let fit = fit_damping(
                 native,
                 &cap.on_cursor_pre_mlp,
@@ -546,9 +546,9 @@ pub(crate) fn compile_coalesced_group(
     let entry =
         WireSlotEntryJson::from_contiguous_slots(&compiled_slots, geom.base_intermediate_size)?;
 
-    if let (Some(audit),Some((evidence,axis))) = (headwind_audit.as_mut(),headwind_guard) {
+    if let (Some(audit),Some((evidence,native,axis))) = (headwind_audit.as_mut(),headwind_guard) {
         crate::solvers::mlp::headwind::verify_conditional_guard(
-            evidence, axis, audit, entry.slot_lo..entry.slot_hi, &[&entry],
+            evidence, native, axis, audit, entry.slot_lo..entry.slot_hi, &[&entry],
         )?;
         if !max_neg_leak_l2.is_finite() || max_neg_leak_l2 > audit.epsilon_bg {
             return Err(V2CompilerError::WireIntegrity(format!(

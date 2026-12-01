@@ -1,6 +1,6 @@
 //! Compile the clipped native-margin deficit into two ordinary SwiGLU neurons.
 //! A capture supplies the checkpoint's affine unit and one-token commitment readouts.
-pub(crate) mod actuation;
+use super::actuation;
 pub(crate) mod observed;
 #[cfg(test)]
 mod turn_tests;

@@ -223,7 +223,7 @@ pub(crate) fn verify_with_companions(cartridge:&WireCartridgeManifestJson,captur
                 anyhow::anyhow!("empty margin-assist direction for {}", spec.obligation_id)
             })?;
             let strength = envelope.strength(&pos_res, spec.theta_rad)?;
-            use crate::solvers::mlp::margin::actuation::deployed_delta;
+            use crate::solvers::mlp::actuation::deployed_delta;
             let mut audit = envelope.audit(
                 entry.slot_lo,
                 &pos_pre,

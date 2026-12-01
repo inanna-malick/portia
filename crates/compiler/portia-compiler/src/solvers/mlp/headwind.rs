@@ -277,40 +277,51 @@ pub(crate) fn verify_guard(
     audit: &mut HeadwindAudit,
     effect: impl Fn(&[f64]) -> Result<Vec<f64>, V2CompilerError>,
 ) -> Result<(), V2CompilerError> {
+    verify_guard_effects(capture, axis, audit, |x| effect(x).map(|v| [v]))
+}
+
+fn verify_guard_effects<const N: usize>(
+    capture: &HeadwindCapture,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    effects: impl Fn(&[f64]) -> Result<[Vec<f64>; N], V2CompilerError>,
+) -> Result<(), V2CompilerError> {
     let axis = normalize_unit_vec(axis).ok_or_else(|| invalid("invalid headwind readout axis"))?;
-    let deployed = |rows: &StateMatrix, i| -> Result<Vec<f64>, V2CompilerError> {
+    let deployed = |rows: &StateMatrix, i| -> Result<[Vec<f64>; N], V2CompilerError> {
         let x: Vec<_> = rows
             .row(i)
             .iter()
             .map(|v| bf16::from_f64(*v).to_f64())
             .collect();
-        let delta = effect(&x)?;
-        if delta.len() != axis.len() || !delta.iter().all(|v| v.is_finite()) {
+        let deltas = effects(&x)?;
+        if deltas.iter().any(|v| v.len() != axis.len() || !v.iter().all(|x| x.is_finite())) {
             return Err(invalid("invalid held-out damping effect"));
         }
-        Ok(delta)
+        Ok(deltas)
     };
     let mut worst = f64::INFINITY;
     for i in 0..capture.failed.nrows() {
-        let advantage = dot_f64(&axis, &deployed(&capture.passed, i)?)
-            - dot_f64(&axis, &deployed(&capture.failed, i)?);
-        if !advantage.is_finite() || advantage <= 0. {
-            return Err(invalid(
-                "no differential damping on a withheld headwind pair",
-            ));
+        let passed = deployed(&capture.passed, i)?;
+        let failed = deployed(&capture.failed, i)?;
+        for (passed, failed) in passed.iter().zip(&failed) {
+            let advantage = dot_f64(&axis, passed) - dot_f64(&axis, failed);
+            if !advantage.is_finite() || advantage <= 0. {
+                return Err(invalid("no differential damping on a withheld headwind pair"));
+            }
+            worst = worst.min(advantage);
         }
-        worst = worst.min(advantage);
     }
     let mut max_bg: f64 = 0.;
     for i in 0..capture.background.nrows() {
-        let drift = l2_norm(&deployed(&capture.background, i)?);
-        if !drift.is_finite() || drift > audit.epsilon_bg {
-            return Err(invalid(format!(
-                "held-out headwind background drift {drift} exceeds {}",
-                audit.epsilon_bg
-            )));
+        for effect in deployed(&capture.background, i)? {
+            let drift = l2_norm(&effect);
+            if !drift.is_finite() || drift > audit.epsilon_bg {
+                return Err(invalid(format!(
+                    "held-out headwind background drift {drift} exceeds {}", audit.epsilon_bg
+                )));
+            }
+            max_bg = max_bg.max(drift);
         }
-        max_bg = max_bg.max(drift);
     }
     audit.evidence_sha256 = capture.digest()?;
     audit.guard_twin_count = capture.failed.nrows();
@@ -324,6 +335,7 @@ pub(crate) fn verify_guard(
 /// Each comparison uses the same paired held-out rows and independent background controls.
 pub(crate) fn verify_conditional_guard(
     capture: &HeadwindCapture,
+    native: &DownstreamSwigluBlock,
     axis: &[f64],
     audit: &mut HeadwindAudit,
     slots: std::ops::Range<usize>,
@@ -338,26 +350,12 @@ pub(crate) fn verify_conditional_guard(
     if matches.next().is_some() {
         return Err(invalid("conditional headwind interval is ambiguous"));
     }
-    let mut own = audit.clone();
-    verify_guard(capture, axis, &mut own, |x| selected.eval_delta_h(x))?;
-    if co_mounted.len() > 1 {
-        let mut joint = audit.clone();
-        verify_guard(capture, axis, &mut joint, |x| {
-            let mut sum = vec![0.; x.len()];
-            for entry in co_mounted {
-                for (total, value) in sum.iter_mut().zip(entry.eval_delta_h(x)?) {
-                    *total += value;
-                }
-            }
-            Ok(sum)
-        })?;
-        own.min_guard_differential_push = own
-            .min_guard_differential_push
-            .min(joint.min_guard_differential_push);
-        own.max_background_l2 = own.max_background_l2.max(joint.max_background_l2);
-    }
-    *audit = own;
-    Ok(())
+    verify_guard_effects(capture, axis, audit, |x| {
+        let row = super::actuation::MlpProjectionRow::from_native(native, x)?;
+        let own = row.delta([*selected])?;
+        let joint = if co_mounted.len() == 1 { own.clone() } else { row.delta(co_mounted.iter().copied())? };
+        Ok([own, joint])
+    })
 }
 
 pub(crate) fn native_delta(
@@ -585,6 +583,14 @@ mod tests {
             .headwind_audits[0];
         assert!(!audit.native_projection);
         assert!(audit.max_background_l2 <= audit.epsilon_bg);
+        // An apparent slot write can disappear on rounding the widened native down projection.
+        let mut large_native = geom.downstream_mlps[&layer.get()].clone();
+        large_native.w_down_cols = mat(&[basis(4, 65_536.), basis(4, 65_536.)]);
+        let unobservable = verify_conditional_guard(
+            &heldout, &large_native, &readout, &mut audit.clone(),
+            entry.slot_lo..entry.slot_hi, &[entry],
+        ).unwrap_err();
+        assert!(unobservable.to_string().contains("no differential damping"));
         let mut neighbor = entry.clone();
         neighbor.slot_lo += 2;
         neighbor.slot_hi += 2;
@@ -592,7 +598,7 @@ mod tests {
         dead.w_down.iter_mut().for_each(|row| row.fill(0.));
         let check = |own: &crate::wire::WireSlotEntryJson, other: &crate::wire::WireSlotEntryJson| {
             verify_conditional_guard(
-                &heldout, &readout, &mut audit.clone(), own.slot_lo..own.slot_hi, &[own, other],
+                &heldout, &geom.downstream_mlps[&layer.get()], &readout, &mut audit.clone(), own.slot_lo..own.slot_hi, &[own, other],
             )
         };
         // A neighbor supplies a signed correction, but the declared brake is dead.

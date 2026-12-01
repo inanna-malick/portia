@@ -171,6 +171,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         let interval = entries[i].slot_lo..entries[i].slot_hi;
         crate::solvers::mlp::headwind::verify_conditional_guard(
             capture,
+            &geom.downstream_mlps[&layer.get()],
             &stock.axes[i],
             &mut audits[i],
             interval,
@@ -269,7 +270,9 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
             capture,
             &stock.axes[0],
             &mut audits[0].clone(),
-            |x| crate::solvers::mlp::margin::actuation::deployed_delta(rows.iter().copied(), x),
+            |x| crate::solvers::mlp::actuation::MlpProjectionRow::from_native(
+                &geom.downstream_mlps[&layer.get()], x,
+            )?.delta(rows.iter().copied()),
         )
     };
     assert!(check_effect(&[&entries[0]]).is_ok());
@@ -284,6 +287,7 @@ fn three_conditional_brakes_keep_their_own_signed_effect_beside_a_fisher_receive
         let stale = audit.clone();
         let error = crate::solvers::mlp::headwind::verify_conditional_guard(
             capture,
+            &geom.downstream_mlps[&layer.get()],
             &stock.axes[0],
             &mut audit,
             entries[0].slot_lo..entries[0].slot_hi,
