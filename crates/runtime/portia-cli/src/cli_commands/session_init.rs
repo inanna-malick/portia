@@ -108,19 +108,10 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     let write_policy = runtime.policy.write_policy()?;
     let cwd = std::env::current_dir().context("failed resolving current working directory")?;
     let launch = runtime.resolve_worker(&cwd)?;
-    let mut driver =
+    let driver =
         open_local_session_driver_with_policy(db, &cwd, runtime.policy.isolate_copy, write_policy)?;
     let redacted_db = driver.backend().working_db_display().clone();
     let worker = launch.spawn(write_policy)?;
-    driver.configure_for_model(
-        worker
-            .provenance
-            .resolved_model_family
-            .as_ref()
-            .map(portia_core::ModelFamily::canonical_id)
-            .as_deref()
-            .unwrap_or(&launch.model),
-    );
     Ok(HeadlessSqlSession {
         driver,
         worker,

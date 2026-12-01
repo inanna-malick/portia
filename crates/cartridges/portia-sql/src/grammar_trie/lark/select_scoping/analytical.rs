@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use super::super::numeric_exprs::emit_subquery_comparison;
 use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family};
 use super::mealy_heads::{emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
@@ -19,16 +18,18 @@ pub(super) fn emit_analytical_select(
         ("physical_", "physical_sc_", "physical_col"),
     ] {
         let typing = ScopedColumnTyping {
+            sqlite_functions: dialect == SqlDialectKind::Sqlite,
             non_num_col_ref_rhs: Some(column.into()),
             text_col_ref_rhs: Some(column.into()),
             ..Default::default()
         };
         emit_full_scoped_select_exprs(
-            out, family, scalar, &typing, "QUALIFIER_DOT \"*\"",
+            out, family, scalar, &typing, "qualifier_dot \"*\"",
             has_catalog_columns,
         );
     }
     let order_typing = ScopedColumnTyping {
+            sqlite_functions: dialect == SqlDialectKind::Sqlite,
         non_num_col_ref_rhs: Some("output_name".into()),
         text_col_ref_rhs: Some("output_name".into()),
         ..Default::default()
@@ -36,11 +37,20 @@ pub(super) fn emit_analytical_select(
     emit_scoped_expr_family(out, "output_", &order_typing, true, true);
     emit_scoped_expr_family(out, "output_sc_", &order_typing, true, false);
     out.push_str(concat!(
-        "analytical_select: anal_base_stmt | /(?-u:WITH|with)[ \\n]+/ anal_with_body\n",
+        "analytical_select: anal_scalar_row | anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | WITH_HEAD anal_with_body | anal_compound\n",
+        "anal_plain_stmt: anal_base_stmt | anal_base_independent | anal_derived_stmt | anal_derived_independent | select_core\n",
+        "anal_compound: anal_plain_stmt ( COMPOUND_OP anal_plain_stmt )+\n",
+        "anal_derived_rel: \"(\" (anal_plain_stmt | anal_compound) \")\" anal_alias?\n",
+        "anal_scalar_row: K_SELECT anal_scalar_item ( \",\" anal_scalar_item )*\n",
+        "anal_scalar_item: scalar_subquery ( arg_arith_op ( scalar_subquery | literal_value ) )* col_alias_opt\n",
+        "anal_cte_scalar: K_SELECT ( K_DISTINCT | K_ALL )? ( anal_col | COUNT_OPEN ( \"*\" | K_DISTINCT? anal_col ) \")\" | AGG_OPEN K_DISTINCT? anal_col \")\" ) col_alias_opt K_FROM anal_body_rel ( K_WHERE anal_sc_expr )?\n",
+        "CROSS_JOIN: /[ \\n]{1,4}(?:CROSS[ \\n]{1,4}JOIN|cross[ \\n]{1,4}join)[ \\n]{1,4}/\n",
+        "anal_aliased_rel: table_name anal_alias\n",
         "CTE_NAME: IDENTIFIER & /[a-z_][a-z_0-9]*|[A-Z_][A-Z_0-9]*/\n",
-        "anal_first_cte: CTE_NAME CTE_AS_OPEN anal_first_stmt \")\"\n",
-        "anal_cte: CTE_NAME CTE_AS_OPEN anal_def_stmt \")\"\n",
-        "anal_col: any_name | QUALIFIER_DOT any_name\n",
+        "anal_cte_cols: \"(\" any_name ( \",\" any_name )* \")\"\n",
+        "anal_first_cte: CTE_NAME ( CTE_AS_OPEN anal_first_stmt | anal_cte_cols CTE_AS_OPEN anal_named_stmt ) \")\"\n",
+        "anal_cte: CTE_NAME ( CTE_AS_OPEN anal_def_stmt | anal_cte_cols CTE_AS_OPEN anal_body_stmt ) \")\"\n",
+        "anal_col: any_name | qualifier_dot any_name\n",
         "anal_alias: K_AS IDENTIFIER | IMPLICIT_ALIAS\n",
         "anal_base_rel: table_name anal_alias?\n",
         "anal_body_rel: (table_name | CTE_NAME) anal_alias?\n",
@@ -49,20 +59,20 @@ pub(super) fn emit_analytical_select(
         "anal_def_scalar: anal_col | ( anal_sc_select_value | literal_value ) K_AS any_name\n",
         "anal_def_aggregate: anal_agg_proj_expr K_AS any_name\n",
         "physical_group_key: physical_sc_proj_expr | any_name\n",
-        "output_name: any_name | QUALIFIER_DOT column_name\n",
+        "output_name: any_name | qualifier_dot column_name\n",
         "physical_order_key: output_ord_expr ( K_ASC | K_DESC )?\n",
     ));
     if has_catalog_columns {
         out.push_str(concat!(
             "anal_inner_head: K_SELECT ( K_DISTINCT | K_ALL )?\n",
-            "anal_inner_scalar: anal_inner_head ( anal_inner_value anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? ) limit_tail?\n",
+            "anal_inner_scalar: anal_inner_head ( anal_inner_value col_alias_opt anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg col_alias_opt anal_inner_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? ) limit_tail?\n",
             "anal_inner_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} anal_inner_from\n",
-            "anal_inner_item: anal_inner_value | \"*\" | QUALIFIER_DOT \"*\"\n",
+            "anal_inner_item: anal_inner_value | \"*\" | qualifier_dot \"*\"\n",
             "anal_inner_from: K_FROM anal_inner_source ( K_WHERE anal_inner_pred )?\n",
-            "anal_inner_source: anal_base_rel | anal_inner_source JOIN_OP anal_base_rel ( K_ON anal_inner_pred | anal_using )\n",
+            "anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_source JOIN_OP (anal_base_rel | anal_derived_rel) ( K_ON anal_inner_pred | anal_using ) | table_name JOIN_OP anal_aliased_rel ( K_ON anal_inner_pred | anal_using )\n",
             "anal_inner_pred: anal_inner_term ( ( K_AND | K_OR ) anal_inner_term )*\n",
-            "anal_inner_term: K_NOT? ( anal_inner_cmp | \"(\" anal_inner_pred \")\" )\n",
-            "anal_inner_agg: COUNT_OPEN ( \"*\" | K_DISTINCT? anal_inner_value ) \")\" | AGG_OPEN K_DISTINCT? anal_inner_value \")\"\n",
+            "anal_inner_term: K_NOT? ( anal_inner_cmp | EXISTS_OPEN anal_inner_exists \")\" | \"(\" anal_inner_pred \")\" )\n",
+            "anal_inner_agg: COUNT_OPEN ( \"*\" | K_DISTINCT? anal_inner_value ) \")\" | AGG_OPEN K_DISTINCT? anal_inner_value \")\" | COALESCE_OPEN anal_inner_agg ( \",\" anal_inner_value )+ \")\"\n",
             "anal_inner_group: K_GROUP K_BY anal_inner_value ( \",\" anal_inner_value )*\n",
             "anal_inner_value_key: anal_inner_value ( K_ASC | K_DESC )?\n",
             "anal_inner_agg_key: anal_inner_agg ( K_ASC | K_DESC )?\n",
@@ -71,7 +81,7 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
-        emit_subquery_comparison(out, "anal_inner_cmp", "", "anal_inner_value", "anal_inner_value");
+        out.push_str("anal_inner_cmp: anal_inner_value ( cmp_op anal_inner_value | IS_PRED | LIKE_OP anal_inner_value | BETWEEN_OP anal_inner_value K_AND anal_inner_value | IN_OP ( anal_inner_scalar | anal_inner_value ( \",\" anal_inner_value )* ) \")\" )?\n");
     }
     let keywords = sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS
         .iter()
@@ -80,7 +90,7 @@ pub(super) fn emit_analytical_select(
         .join("|");
     let _ = writeln!(
         out,
-        "IMPLICIT_ALIAS: /[ \\n]+/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
+        "IMPLICIT_ALIAS: /[ \\n]/ (IDENTIFIER & ~/(?i-u:{keywords})/)"
     );
     let wildcard_seen = relations.iter().any(|rel| rel.unscoped_wildcard_seen);
     let mut with_bodies = vec!["anal_first_cte ( \",\" anal_cte ){0,2} anal_body_stmt".to_owned()];
@@ -112,16 +122,23 @@ pub(super) fn emit_analytical_select(
     }
     let _ = writeln!(out, "anal_with_body: {}", with_bodies.join(" | "));
     for (scope, relation) in [
-        ("base", "anal_base_rel"),
+        ("base", "anal_aliased_rel"),
+        ("derived", "anal_derived_rel"),
         ("body", "anal_body_rel"),
         ("first", "anal_base_rel"),
+        ("named", "anal_base_rel"),
         ("def", "anal_body_rel"),
     ] {
         let prefix = format!("anal_{scope}_");
-        let family = if scope == "base" { "physical" } else { "anal" };
+        let family = if matches!(scope, "base" | "named") { "physical" } else { "anal" };
         let predicate = format!("{family}_sc_expr");
         let using = if has_catalog_columns { " | anal_using" } else { "" };
-        let joined = format!("{relation} ( K_ON {predicate}{using} )");
+        let join_relation = match scope {
+            "base" => "anal_base_rel",
+            "derived" => "( anal_derived_rel | anal_base_rel )",
+            _ => relation,
+        };
+        let joined = format!("JOIN_OP {join_relation} ( K_ON {predicate}{using} ) | CROSS_JOIN {join_relation}");
         let filter = format!("K_WHERE {predicate}");
         let (group_key, order_key) = if scope == "base" {
             ("physical_group_key", "physical_order_key")
@@ -135,13 +152,20 @@ pub(super) fn emit_analytical_select(
         let post_join = format!("{filter} ({group})? {prefix}end | {group} {prefix}end | {order} limit_tail? | limit_tail");
         let _ = writeln!(
             out,
-            "{prefix}joins: {joined} | {prefix}joins JOIN_OP {joined}"
+            "{prefix}joins: ({joined}) | {prefix}joins ({joined})"
         );
-        let _ = writeln!(out, "{prefix}any: K_FROM {relation} {prefix}tail");
-        let _ = writeln!(out, "{prefix}tail: (JOIN_OP {prefix}joins ({post_join})? | {post_join})?");
+        let source = if scope == "base" {
+            let _ = writeln!(out, "{prefix}bare_joins: ( JOIN_OP table_name ( K_ON {predicate}{using} ) )* JOIN_OP anal_aliased_rel ( K_ON {predicate}{using} )");
+            format!("( {relation} | table_name {prefix}bare_joins )")
+        } else {
+            relation.to_owned()
+        };
+        let _ = writeln!(out, "{prefix}any: K_FROM {source} {prefix}tail");
+        let _ = writeln!(out, "{prefix}aggregate_from: K_FROM {source} ({prefix}joins)? ({filter})? ( {group} | K_HAVING {family}_agg_having_expr )? {prefix}end");
+        let _ = writeln!(out, "{prefix}tail: ({prefix}joins ({post_join})? | {post_join})?");
         let _ = writeln!(
             out,
-            "{prefix}grouped: K_FROM {relation} (JOIN_OP {prefix}joins)? ({filter})? {group} {prefix}end"
+            "{prefix}grouped: K_FROM {source} ({prefix}joins)? ({filter})? {group} {prefix}end"
         );
         let (scalar, aggregate, mixed) = if scope == "first" {
             (
@@ -155,7 +179,7 @@ pub(super) fn emit_analytical_select(
                 "anal_def_aggregate",
                 "( anal_def_scalar | anal_def_aggregate )",
             )
-        } else if scope == "base" {
+        } else if matches!(scope, "base" | "named") {
             (
                 "physical_sc_res_col",
                 "physical_agg_res_col",
@@ -164,6 +188,14 @@ pub(super) fn emit_analytical_select(
         } else {
             ("anal_sc_res_col", "anal_agg_res_col", "anal_res_col")
         };
+        if matches!(scope, "base" | "body" | "derived") {
+            let _ = writeln!(out, "{prefix}neutral: ( literal_value | {family}_sc_query_scalar ) col_alias_opt");
+            let _ = writeln!(out, "{prefix}aggregate_item: {aggregate} | {prefix}neutral");
+        }
+        if matches!(scope, "base" | "body" | "derived") {
+            let tail = if scope == "base" { "anal_base_rel" } else { relation };
+            let _ = writeln!(out, "{prefix}independent: K_SELECT ( K_DISTINCT | K_ALL )? ( {prefix}neutral ( \",\" {prefix}neutral )* \",\" ( {scalar} {prefix}sc_tail | {aggregate} {prefix}agg_tail ) | {scalar} \",\" {prefix}neutral {prefix}sc_tail | {aggregate} \",\" {prefix}neutral {prefix}agg_tail ) K_FROM {tail} {prefix}tail\n{prefix}sc_tail: ( \",\" ( {scalar} | {prefix}neutral ) )*\n{prefix}agg_tail: ( \",\" {prefix}aggregate_item )*");
+        }
         if matches!(scope, "base" | "body") && wildcard_seen {
             let mut unseen = relations
                 .iter()
@@ -173,7 +205,7 @@ pub(super) fn emit_analytical_select(
             if scope == "body" {
                 unseen.push("ANAL_UNSEEN_NAME");
             }
-            let _ = write!(out, "{prefix}wild_from: K_FROM {relation} ( JOIN_OP {prefix}joins ({post_join})? | {filter} ({group})? {prefix}end | {group} {prefix}end )");
+            let _ = write!(out, "{prefix}wild_from: K_FROM {relation} ( {prefix}joins ({post_join})? | {filter} ({group})? {prefix}end | {group} {prefix}end )");
             if !unseen.is_empty() {
                 let _ = write!(
                     out,
@@ -187,12 +219,12 @@ pub(super) fn emit_analytical_select(
                 &format!("{prefix}stmt"),
                 &prefix,
                 &format!("{family}_sc_select_value col_alias_opt"),
-                "( \"*\" | QUALIFIER_DOT \"*\" )",
+                "( \"*\" | qualifier_dot \"*\" )",
                 aggregate,
                 mixed,
                 &format!("{prefix}any"),
                 &format!("{prefix}wild_from"),
-                &format!("{prefix}any"),
+                &format!("{prefix}aggregate_from"),
                 &format!("{prefix}grouped"),
             );
             continue;
@@ -205,7 +237,7 @@ pub(super) fn emit_analytical_select(
             aggregate,
             mixed,
             &format!("{prefix}any"),
-            &format!("{prefix}any"),
+            &format!("{prefix}aggregate_from"),
             &format!("{prefix}grouped"),
         );
     }

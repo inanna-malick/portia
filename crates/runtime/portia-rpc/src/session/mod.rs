@@ -77,7 +77,7 @@ impl ManagedSqlSession {
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);
         let max_turns = args.max_turns.unwrap_or(64).max(1);
 
-        let mut driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
+        let driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
 
         let model_source = match args
             .model
@@ -146,7 +146,6 @@ impl ManagedSqlSession {
             .resolved_model_family
             .as_ref()
             .map_or_else(|| worker_model_id.clone(), portia_core::ModelFamily::canonical_id);
-        driver.configure_for_model(&resolved_family);
         let model_scale = ModelScaleSpec::resolve(&resolved_family,
             worker
                 .provenance
