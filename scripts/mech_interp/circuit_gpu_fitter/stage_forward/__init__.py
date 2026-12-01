@@ -92,7 +92,9 @@ def _read_request(path):
 
 
 def _projected_resolver(manifest, plan):
-    available = (manifest or {}).get("banks", {})
+    # An empty layer map is valid padding in a projection and mounts no hardware.
+    bank_layers = (manifest or {}).get("banks", {})
+    available = {bank for bank, layers in bank_layers.items() if any(layers.values())}
     if plan is None:
         if available:
             raise ValueError("a phase-switched stage needs its declared bank routing plan")
@@ -107,7 +109,7 @@ def _projected_resolver(manifest, plan):
             route.get(key).fail("duplicate bank declaration")
         return frozenset(entries)
     steered, passthrough = banks("steered_banks"), banks("declared_base_passthrough_banks")
-    if steered & passthrough or "Base" not in passthrough or not available.keys() <= steered:
+    if steered & passthrough or "Base" not in passthrough or not available <= steered:
         raise ValueError("stage rows and declared bank routing partition disagree")
     # The Rust planner authorizes a subset of the final groups for each intervention.
     # A bank whose groups are all absent in this arm physically resolves to stock.

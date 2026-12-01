@@ -101,6 +101,7 @@ mod tests {
             tokens: [(format!("p{id}"), id)].into(),
         };
         let slot = |a| PinIntentSlot {
+            phase_roles: Default::default(),
             id: ClipboardSlotId::new_local(),
             latch: PulseDriver::SemanticTwinDiode { locus: sensor.id() },
             discharge: lexical(a),
@@ -261,6 +262,7 @@ mod tests {
         )
         .unwrap();
         let mut archive = StageEvidenceArchive {
+            retained_groups: None,
             plan_sha256: "a".repeat(64),
             checkpoint_config_sha256: "b".repeat(64),
             allocation_sha256: allocation.physical_sha256().unwrap(),

@@ -30,8 +30,8 @@ pub use cli_commands::{
 };
 #[cfg(feature = "tui")]
 pub use cli_commands::{execute_session_command, SessionRenderMode};
-pub use compile::{
-    compile_cartridge_command, compile_cartridge_for_target, verify_wire_cartridge_bisimulation,
+pub use portia_compiler::cartridge_compile::{
+    verify_wire_cartridge_bisimulation,
     CaptureSource, CompileProvenanceReceipt, ObligationSource, TargetReadoutPolicy,
 };
 pub use driver::{

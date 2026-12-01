@@ -1293,6 +1293,7 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         let plan_sha = "a".repeat(64);
         let checkpoint_sha = "b".repeat(64);
         let archive = StageEvidenceArchive {
+            retained_groups: None,
             plan_sha256: plan_sha.clone(),
             checkpoint_config_sha256: checkpoint_sha.clone(),
             allocation_sha256: alloc.physical_sha256().unwrap(),
@@ -1329,6 +1330,14 @@ fn staged_capture_replays_the_allocated_bank_history_and_bounds_coactive_writes(
         assert_ne!(paired.on[0].history_index, paired.off[0].history_index);
         assert_eq!(paired.off[0].residual, basis_vec(d, 1, 7.5));
         assert_ne!(paired.off[0].pre_mlp, paired.off[0].residual);
+        let mut forged_stock = reopened.clone();
+        let span = forged_stock.histories.iter_mut().flat_map(|row| &mut row.spans)
+            .find(|s| s.bank == CartridgeBank::Base && s.requested_bank == orient)
+            .expect("stock records an OrientTrunk request consumed with Base");
+        span.bank = orient;
+        let error = forged_stock.measure(&circuit, &alloc, &out.manifest, tmp.path(),
+            &archive.plan_sha256, &archive.checkpoint_config_sha256).unwrap_err();
+        assert!(error.to_string().contains("worker observed"), "{error}");
         let mut switched = reopened.clone();
         let group_stage = schedule.stages.iter().find(|s| s.receiver_groups.contains(&id["orient_exit"])).unwrap();
         let group = &alloc.coalesced_groups[id["orient_exit"]];

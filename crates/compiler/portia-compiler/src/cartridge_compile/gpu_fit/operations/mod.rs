@@ -1,5 +1,6 @@
 //! Numerical operations with outputs consumed by several *existing* circuit receivers.
 pub(super) mod semantic;
+pub(super) mod guard;
 pub(super) mod relational;
 pub(super) mod transport;
 use super::*;
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Resolve each authored operand once to the key used for the verified physical register.
 pub(super) fn resolve_receivers(
     kernel: &PlannedKernel,
-    allocation: &RegisterAllocationPlan,
+    allocation: &RegisterAllocationPlan, evidence:&FitEvidence, required:&BTreeSet<String>,
 ) -> Result<PlannedKernel> {
     let mut resolved = kernel.clone();
     for receiver in &mut resolved.receivers {
@@ -28,7 +29,9 @@ pub(super) fn resolve_receivers(
             "{}: ambiguous receiver {name}",
             kernel.key
         );
-        *receiver.leaf_mut() = wire.wire.leaf_name.as_ref().unwrap_or(&wire.label).clone();
+        *receiver.leaf_mut() = if evidence.stages.contains_key(&wire.label) || required.contains(&wire.label) {
+            wire.label.clone()
+        } else {wire.wire.leaf_name.as_ref().unwrap_or(&wire.label).clone()};
     }
     Ok(resolved)
 }
@@ -67,6 +70,7 @@ pub(super) fn stage(
     let mut keys = BTreeSet::new();
     let mut queries = BTreeSet::new();
     let mut native = BTreeSet::new();
+    let mut receiver_evidence = BTreeMap::new();
     ensure!(
         !k.receivers.is_empty(),
         "{}: numerical operation has no physical consumers",
@@ -91,6 +95,9 @@ pub(super) fn stage(
             "{}: scoped receiver name {name} is ambiguous",
             k.key
         );
+        let local_name = wire.wire.leaf_name.as_ref().unwrap_or(&wire.label);
+        let measurements = evidence.stages.get(&wire.label).or_else(|| evidence.stages.get(local_name));
+        receiver_evidence.insert(name, measurements.map(Vec::as_slice).unwrap_or_default());
         let span = wire.rel_slot_hi - wire.rel_slot_lo;
         match (&k.kernel, receiver, wire.wire.organ()) {
             (FitKernel::SemanticDarkControl { ridge, margin }, FitReceiver::Clipboard { slot, .. }, Organ::PinIntent { clipboard }) => {
@@ -231,11 +238,7 @@ pub(super) fn stage(
             return None;
         }
         k.receivers.iter().find_map(|r| {
-            let required = evidence
-                .stages
-                .get(r.leaf())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let required = receiver_evidence[r.leaf()];
             [
                 (
                     EvidenceFold::Fit,

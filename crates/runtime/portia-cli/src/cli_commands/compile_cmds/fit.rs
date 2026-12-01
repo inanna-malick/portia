@@ -1,5 +1,6 @@
 //! Rust owns both ends of the numerical request. Offline and synchronous callers use the same verifier.
 pub(super) mod pin_projection;
+mod staged;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
@@ -28,6 +29,21 @@ impl From<FitMode> for CompilationMode {
     }
 }
 
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+pub enum FitDevice {
+    Cpu,
+    Cuda,
+}
+
+impl FitDevice {
+    const fn worker_name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+        }
+    }
+}
+
 #[derive(Debug, Default, clap::Args)]
 pub struct FitArgs {
     /// Fit inhabited stages on targeted captures, or enforce release evidence coverage.
@@ -45,8 +61,8 @@ pub struct FitArgs {
     #[arg(long)]
     pub installed_checkpoint: Option<PathBuf>,
     /// Device for the synchronous numerical fit.
-    #[arg(long,value_parser=["cpu","cuda"])]
-    pub fit_device: Option<String>,
+    #[arg(long, value_enum)]
+    pub fit_device: Option<FitDevice>,
 }
 
 fn prepare_for_stage(
@@ -246,6 +262,9 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .prefix("run-")
                 .tempdir_in(work)?
                 .keep();
+            if let Some(layout)=staged::layout(input,category.as_ref())? {
+                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
+            }
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
             let prepared = prepare_for_stage(input, mode.into(), &saved, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
@@ -278,8 +297,8 @@ fn run_numerical(req:&Path,rsp:&Path,args:&FitArgs)->Result<()> {
             if let Some(p) = &args.installed_checkpoint {
                 worker.arg("--checkpoint").arg(p);
             }
-            if let Some(device) = &args.fit_device {
-                worker.arg("--device").arg(device);
+            if let Some(device) = args.fit_device {
+                worker.arg("--device").arg(device.worker_name());
             }
             let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
             let mut path = vec![scripts];

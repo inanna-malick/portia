@@ -409,6 +409,8 @@ where
         receipt,
     )?;
     let report = StageInterferenceReport {
+        allocated_groups: reg_plan.coalesced_groups.len(),
+        omitted_groups: Default::default(),
         executable_sha256: result.manifest.physical_executable_sha256()?,
         allocation_sha256,
         stages: checks,

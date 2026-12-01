@@ -197,6 +197,9 @@ pub struct MeasuredWorkerHello {
     pub mounted_banks_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_pin_sha256: Option<String>,
+    /// Release-specific proof for the resident register and its current phase drivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eos_token_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -221,9 +224,14 @@ impl MeasuredWorkerHello {
                 value: self.tokenizer_sha256.clone(),
             });
         }
-        if let Some(sha) = &self.resident_pin_sha256 {
-            if !is_valid_sha256_hex(sha) {
-                return Err(ProvenanceError::InvalidSha256Hex { field: "measured_hello.resident_pin_sha256", value:sha.clone() });
+        for (field, digest) in [
+            ("measured_hello.resident_pin_sha256", &self.resident_pin_sha256),
+            ("measured_hello.recurrent_shutter_sha256", &self.recurrent_shutter_sha256),
+        ] {
+            if let Some(value) = digest {
+                if !is_valid_sha256_hex(value) {
+                    return Err(ProvenanceError::InvalidSha256Hex { field, value: value.clone() });
+                }
             }
         }
         if let Some(ref bank_sha) = self.mounted_banks_sha256 {
@@ -289,6 +297,7 @@ impl PartialEq for MeasuredWorkerHello {
             && self.head_dim == other.head_dim
             && self.vocab_size == other.vocab_size
             && self.resident_pin_sha256 == other.resident_pin_sha256
+            && self.recurrent_shutter_sha256 == other.recurrent_shutter_sha256
             && self.mounted_banks_sha256 == other.mounted_banks_sha256
             && self.eos_token_ids == other.eos_token_ids
             && self.capabilities == other.capabilities

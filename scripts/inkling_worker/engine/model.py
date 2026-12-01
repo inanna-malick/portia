@@ -306,6 +306,7 @@ class LiveInkling2LoopEngine(_SlotOperations, _TurnDecode, _SnapshotReplay):
             load_dtype=self.load_dtype,
             base_intermediate_size_override=self.base_intermediate_size,
             mounted_banks_sha256=mounted_sha,
+            verified_release=release,
             capabilities=(
                 "capture_visit48_sidecar",
                 "clone_kv_slot",

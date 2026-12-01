@@ -549,7 +549,12 @@ impl Circuit {
 
     /// Extract static topological capture stages, required handles, & bus plans before forward passes.
     pub fn capture_plan(&self) -> Result<CapturePlan, V2CompilerError> {
-        capture_plan::build_capture_plan(self)
+        capture_plan::build_capture_plan(self, None)
+    }
+
+    /// Keep the original physical addresses and stage ordinals of a causally closed diagnostic subset.
+    pub fn capture_plan_for_groups(&self, groups: Option<&std::collections::BTreeSet<usize>>) -> Result<CapturePlan, V2CompilerError> {
+        capture_plan::build_capture_plan(self, groups)
     }
 }
 
