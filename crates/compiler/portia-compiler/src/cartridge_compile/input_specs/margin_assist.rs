@@ -180,6 +180,14 @@ mod tests {
         });
         std::fs::write(&src,serde_json::to_vec(&doc).unwrap()).unwrap();
         let (manifest,_)=compile_cartridge(&src,CompileSessionMutability::ReadWrite,TargetReadoutPolicy::ProductionCheckpointOnly,&dest).unwrap();
+        let executable_sha256 = manifest.physical_executable_sha256().unwrap();
+        let verified = manifest.bisimulation_receipt.as_ref().unwrap();
+        assert_eq!(verified.margin_assists.len(), 2);
+        assert!(verified
+            .margin_assists
+            .iter()
+            .all(|audit| audit.executable_sha256 == executable_sha256));
+        manifest.verify_compiled_circuit_integrity().unwrap();
         let receipt=manifest.placement_profile.unwrap();
         let selected:Vec<_>=receipt.leaves.iter().map(|l|l.chosen.layer.get()).collect();
         assert_eq!(selected,[1,2]);

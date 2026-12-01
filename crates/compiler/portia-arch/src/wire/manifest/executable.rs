@@ -9,7 +9,8 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             .is_some_and(|r| !r.headwind_audits.is_empty() || !r.margin_assists.is_empty())
     }
 
-    fn executable_sha256(&self) -> Result<String, V2CompilerError> {
+    /// Digest of the executable coefficients and controls used to measure physical effects.
+    pub fn physical_executable_sha256(&self) -> Result<String, V2CompilerError> {
         use sha2::{Digest, Sha256};
         fn canonical_layers<K: ManifestCoordKey>(
             source: &BTreeMap<K, Vec<WireSlotEntryJson>>,
@@ -55,7 +56,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         if !self.has_physical_audit() {
             return Ok(());
         }
-        let digest = self.executable_sha256()?;
+        let digest = self.physical_executable_sha256()?;
         if let Some(r) = &mut self.bisimulation_receipt {
             if r.headwind_audits
                 .iter()
@@ -87,7 +88,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         if !self.has_physical_audit() {
             return Ok(());
         }
-        let digest = self.executable_sha256()?;
+        let digest = self.physical_executable_sha256()?;
         if let Some(r) = &self.bisimulation_receipt {
             if r.headwind_audits
                 .iter()
