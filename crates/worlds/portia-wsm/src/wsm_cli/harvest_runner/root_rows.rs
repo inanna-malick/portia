@@ -286,13 +286,16 @@ impl HarvestCapture<'_> {
                 let lane = &reply.qwen_siblings[index];
                 let mut tokens = prompt_token_ids.clone();
                 tokens.extend_from_slice(lane.emitted_token_ids.get(..offset)?);
-                let intervention = if lane.is_unperturbed_reference { None } else {
-                    Some(portia_compiler::lowering::RecordedDeflation {
+                use portia_compiler::lowering::{SiblingForward, RecordedDeflation};
+                let intervention = if lane.is_unperturbed_reference {
+                    SiblingForward::Reference { reference_prompt_tokens: prompt_token_ids.len() }
+                } else {
+                    SiblingForward::Deflated(RecordedDeflation {
                         basis_sha256: basis_digest?.clone(), site, prompt_tokens: prompt_token_ids.len(),
                         preceding_siblings: index.checked_sub(usize::from(use_unperturbed_ref))?,
                     })
                 };
-                Some(supervision::GateCursor { tokens, intervention })
+                Some(supervision::GateCursor { tokens, intervention: Some(intervention) })
             };
             let observed_pair = |mode: HarvestSupervisionMode, side: GateSide, offset: usize,
                                  a: SiblingLaneCursor, b: SiblingLaneCursor, post_means| {

@@ -13,6 +13,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The reference and first stochastic lane both use zero columns, but their
+/// provenance differs. Both share the worker's split prefill and serial stem.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SiblingForward {
+    Reference { reference_prompt_tokens: usize },
+    Deflated(RecordedDeflation),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordedDeflation {
@@ -169,8 +178,14 @@ impl DeflationBasis {
         let mut checked = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for h in histories {
-            let Some(replay) = &h.intervention else {
-                continue;
+            let len = h.spans.iter().map(|s| s.token_ids.len()).sum::<usize>();
+            let replay = match &h.intervention {
+                None => continue,
+                Some(SiblingForward::Reference { reference_prompt_tokens }) => {
+                    ensure!((1..=len).contains(reference_prompt_tokens), "invalid sibling reference prefill boundary");
+                    continue;
+                }
+                Some(SiblingForward::Deflated(replay)) => replay,
             };
             if !checked.contains_key(&replay.basis_sha256) {
                 let path = dir
@@ -184,7 +199,6 @@ impl DeflationBasis {
                 paths.insert(replay.basis_sha256.clone(), path);
             }
             let basis = &checked[&replay.basis_sha256];
-            let len = h.spans.iter().map(|s| s.token_ids.len()).sum::<usize>();
             ensure!(
                 replay.site == basis.site
                     && replay.preceding_siblings < basis.rank_valid.len()

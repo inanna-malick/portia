@@ -61,7 +61,7 @@ pub struct CaptureHistory {
     pub role: EvidenceRole,
     pub spans: Vec<CaptureBankSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intervention: Option<super::RecordedDeflation>,
+    pub intervention: Option<super::SiblingForward>,
 }
 
 impl CaptureHistory {

@@ -155,7 +155,7 @@ pub struct HarvestSupervision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GateCursor {
     pub tokens: Vec<u32>,
-    pub intervention: Option<portia_compiler::lowering::RecordedDeflation>,
+    pub intervention: Option<portia_compiler::lowering::SiblingForward>,
 }
 
 impl From<Vec<u32>> for GateCursor {
