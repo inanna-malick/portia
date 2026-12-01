@@ -21,6 +21,7 @@ pub(in crate::nursery_cmd::oracle_capture) struct JoinedCursors {
     pub query: Prefix,
     pub decoys: Vec<Prefix>,
     pub key_off: Prefix,
+    pub key_background: Prefix,
     pub query_off: Prefix,
     pub background: Prefix,
 }
@@ -262,6 +263,7 @@ impl OperationalTape {
                 query,
                 decoys,
                 key_off,
+                key_background: self.history_prefix(i, 1)?,
                 query_off,
                 background,
             });

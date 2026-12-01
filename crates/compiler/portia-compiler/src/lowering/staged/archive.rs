@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +41,9 @@ pub struct ArchivedStage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedStagePass {
+    /// Joint key/query measurements made under this exact physical ancestor projection.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub relational: BTreeMap<String,super::online::relational::RelationalObservation>,
     pub executable_sha256: Option<String>,
     pub sidecar: SidecarBindingReceipt,
     /// In CaptureStageSpec::receiver_inputs order, as emitted in the physical fit request.
@@ -161,6 +163,7 @@ impl ArchivedStagePass {
         }
         histories.extend(added.into_iter().cloned());
         Ok(Self {
+            relational: Default::default(),
             executable_sha256: replay.executable_sha256.clone(),
             sidecar: SidecarBindingReceipt {
                 sidecar_rel_path: name,
