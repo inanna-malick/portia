@@ -1,5 +1,5 @@
 {
-  "bank_content_sha256": "83acedfa7ec663bbb5f4bc0a7cf85cca5304b8f5245a9513ea0a77991f760bf0",
+  "bank_content_sha256": "8804d7083fc8d12f8a8d6a285bf9073be7f68a3b8885a25bd362c59318611eb2",
   "bank_partition": "held_out_eval",
   "bank_inventory": {
     "held_out_eval_censored_cohort_93d63a28c678e7ee_3": {
@@ -129,8 +129,99 @@
       ]
     }
   },
-  "canonical_intents_by_tree": {},
+  "canonical_intents_by_tree": {
+    "held_out_eval_censored_cohort_93d63a28c678e7ee_3": {
+      "0": "For deployment Build Relay-62, look at the jobs that have finished. How many finished, and how many seconds did they take on average?",
+      "1": "Now include every launch in that batch, even jobs still running. What will the mean runtime be in seconds once everything has finished?",
+      "2": "Our target applies to the mean runtime of the entire batch. Is the average at or below 120 seconds?"
+    },
+    "held_out_eval_dispatch_watermark_bec4edbedbb81ad9_12": {
+      "0": "I’ve got the carrier roster for Hub 200684, shift 7. What dispatch count should I put down as scheduled?",
+      "1": "I’m checking actual dispatches against that shift 7 roster at Hub 200684; test scans don’t count. I need to know whether a departure was missed in the window from midnight to 06:00.",
+      "2": "We found a missed departure earlier. I now have the final carrier records for Hub 200684, shift 7. What is the size of our missed-departure callback list if each run appears just once?"
+    },
+    "held_out_eval_governed_remediation_86de0ef1e687a50d_5": {
+      "0": "I need the pre-migration seat and callback figures for Goldhill Labs. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?",
+      "1": "The migration is complete. We’re using the workspace webhooks for billing notices. Check the active destinations and unpaid balances, propose pausing the active destinations and tell me which remain enabled afterward.",
+      "2": "We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and list any blocking bill numbers and balances in cents."
+    },
+    "held_out_eval_pallet_reconciliation_822e9c2818a6aec3_19": {
+      "0": "Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. Could you give me both the receipt count for pallets and the total quantity received?",
+      "1": "We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?",
+      "2": "Use the scanner acknowledgment. The missing pallet is PAL-451825, Bay 48, shift 7. Use 4518260 for the movement on the unposted receipt. Make the posting safe to retry without duplicating it, then reconcile the shift totals."
+    }
+  },
   "channel": "human_colleague",
+  "luna_seal": {
+    "accepted": {
+      "2433e0502ccf88fdd92e03c66434338ed373f1dade250700ac050957b8bde58e": "9048d5b4117d189646a1e3b7b1ffb583f50d7cf8dae6397399b782180714a8b4",
+      "2960abd352e808463fe66eeadbebe81e3a1876ed8fb386fa8e22f6f764610a0f": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "2adedad4dcb413ea13f38ca91211e8a77209f1ea5974c92490f78db94f6c6d50": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "35a63ea6352a930d3a26c85804e8035b7c229ea441d370a4cfc5aaab31e3a6cc": "f2fbeec1e0d5ecca0a925ecb84c499f536ddc27e9cb41174a3f48b452b407ed5",
+      "5c0f65ec457f825281247d91f0d4903345bd0bf313dfbe98c02b38e28bf72c41": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "5ec572beedfb043602468466d35ee25e9ca55d2ccdba7f4c63def151ee8f0db0": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "717bb25dcfba5dd205e4d0ccabe363a85204fb78a03f09186bd0e055c33e9196": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "7cccf5aa81e7d65ffb3af1311a04a3135bdb0fae8f0a816cf53c1c8de5d34359": "f2fbeec1e0d5ecca0a925ecb84c499f536ddc27e9cb41174a3f48b452b407ed5",
+      "c2b9dae16b9948d3515f1c7ab60beb68740a74353b0ea5d66afe17b54afadcc4": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "e0c3401b8ee00680485f6ad08ca14b447426756a1e1e1c3722f5f0d9625c5b13": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "e99f8b2bb9291ddf2024bdc43d74295f9a6c1cef3bcde50a1f279fd7712fffd0": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d",
+      "f581a2e4b7db221de8f2c7cd4d6526e00dd5636ab7e93cb10b365cf5a679a7de": "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d"
+    },
+    "batches": {
+      "9048d5b4117d189646a1e3b7b1ffb583f50d7cf8dae6397399b782180714a8b4": {
+        "raw_response": "{\"answers\":[{\"id\":\"3d540568dad64a15aa1c9d6dea4d1f281ed5a4259d59c6c78310ae7ef0cc4645\",\"utterance\":\"Before we retry receipt 4518250, can you verify the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock.\"},{\"id\":\"f089d8fb43501559d1976ec50d9b73911a79e305793e24353df6522c59d83be3\",\"utterance\":\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. Could you show me both the receipt count for pallets and the overall total quantity received?\"}]}",
+        "request": {
+          "max_completion_tokens": 8192,
+          "messages": [
+            {
+              "content": "You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {\"en\":{\"openings\":[\"\",\"Hey, quick question.\",\"Could you help me check something?\",\"Following up from my shift.\",\"I'm putting together a report.\",\"A request came in from our team.\",\"Hi there.\",\"I'm reviewing this case.\"],\"closings\":[\"Thanks.\",\"Much appreciated.\",\"Thank you for checking.\"],\"equivalent_phrases\":[[\"how many\",\"what number of\",\"what is the count of\"],[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"],[\"can you\",\"could you\",\"would you\"],[\"can we\",\"could we\"],[\"mean runtime\",\"average runtime\"],[\"a mean of\",\"an average of\"],[\"the entire deployment\",\"the deployment as a whole\"],[\"the total\",\"the overall total\"],[\"a single\",\"one single\"],[\"the one missing\",\"the single missing\"],[\"even the ones still\",\"including the ones still\"],[\"still in progress\",\"still running\"],[\"could you give me\",\"would you give me\",\"could you show me\",\"would you show me\"],[\"i need the\",\"i would like the\",\"i’d like the\",\"i'd like the\"],[\"before we move\",\"before moving\",\"prior to moving\"],[\"first check that\",\"first verify that\",\"first confirm that\"],[\"and no positive\",\"and that no positive\"],[\"verify the\",\"check the\"],[\"from our last check\",\"from our previous check\"],[\"on this shift\",\"during this shift\"],[\"find out whether\",\"check whether\",\"determine whether\"],[\"including\",\"inclusive of\"],[\"excluding\",\"with the exception of\"],[\"keep\",\"retain\"],[\"remove\",\"delete\"],[\"list\",\"enumerate\"],[\"afterwards\",\"afterward\"],[\"before we retry\",\"prior to retrying\",\"before retrying\"],[\"before the\",\"prior to the\"],[\"has not\",\"hasn't\"],[\"is not\",\"isn't\"],[\"did not\",\"didn't\"],[\"do not\",\"don't\"],[\"cannot\",\"can't\"],[\"does not\",\"doesn't\"],[\"can you check\",\"could you check\",\"would you check\",\"please check\"],[\"can you confirm\",\"could you confirm\",\"please confirm\"],[\"which ones\",\"which of them\"],[\"is missing\",\"is absent\"],[\"is recorded\",\"is documented\"],[\"which records\",\"which entries\"],[\"again\",\"once more\"],[\"any matching\",\"any corresponding\"],[\"were on the roster\",\"appeared on the roster\"],[\"were scheduled\",\"were planned\"],[\"between midnight and\",\"from midnight until\"],[\"exclude test scans\",\"leave out test scans\",\"ignore test scans\"],[\"including an empty list if there are none\",\"returning an empty list if there are no matches\"],[\"how long\",\"for how much time\"],[\"only if\",\"only on condition that\"],[\"at least\",\"no fewer than\"],[\"at most\",\"no more than\"],[\"do not change\",\"leave unchanged\"],[\"as of\",\"as at\"]]}}. 3d540568dad64a15aa1c9d6dea4d1f281ed5a4259d59c6c78310ae7ef0cc4645: Start from body index 0. Eligible phrase changes include [[\"check the\",[\"verify the\"]],[\"before we retry\",[\"prior to retrying\",\"before retrying\"]],[\"can you check\",[\"could you check\",\"would you check\",\"please check\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\nf089d8fb43501559d1976ec50d9b73911a79e305793e24353df6522c59d83be3: Start from body index 5. Eligible phrase changes include [[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n",
+              "role": "system"
+            },
+            {
+              "content": "{\"3d540568dad64a15aa1c9d6dea4d1f281ed5a4259d59c6c78310ae7ef0cc4645\":{\"language\":\"English\",\"persona\":\"careful_steward\",\"canonical\":\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?\",\"equivalent_bodies\":[\"Before we retry receipt 4518250, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock.\",\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. Does the stock ledger establish whether those 12 units were posted?\",\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?\",\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. Please check whether the stock entries settle the question of posting for those 12 units.\",\"Receipt 4518250 never got its scanner acknowledgment, so I’m checking before anyone retries. Does the stock ledger establish whether those 12 units were posted?\",\"Receipt 4518250 never got its scanner acknowledgment, so I’m checking before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?\",\"Receipt 4518250 never got its scanner acknowledgment, so I’m checking before anyone retries. Please check whether the stock entries settle the question of posting for those 12 units.\"],\"allowed_edits\":{\"0\":[[\"can you\",[\"could you\",\"would you\"]],[\"check the\",[\"verify the\"]],[\"before we retry\",[\"prior to retrying\",\"before retrying\"]],[\"can you check\",[\"could you check\",\"would you check\",\"please check\"]],[\"is missing\",[\"is absent\"]]],\"1\":[],\"2\":[[\"can we\",[\"could we\"]]],\"3\":[[\"check whether\",[\"find out whether\",\"determine whether\"]],[\"please check\",[\"can you check\",\"could you check\",\"would you check\"]]],\"4\":[],\"5\":[[\"can we\",[\"could we\"]]],\"6\":[[\"check whether\",[\"find out whether\",\"determine whether\"]],[\"please check\",[\"can you check\",\"could you check\",\"would you check\"]]]}},\"f089d8fb43501559d1976ec50d9b73911a79e305793e24353df6522c59d83be3\":{\"language\":\"English\",\"persona\":\"careful_steward\",\"canonical\":\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. Could you give me both the receipt count for pallets and the total quantity received?\",\"equivalent_bodies\":[\"Could you give me the closing figures for PAL-451825 at Bay 48? For shift 7 I need the pallet receipt count and the total units received.\",\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. How many pallet receipts were there, and how many units came in altogether?\",\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. Could you give me both the receipt count for pallets and the total quantity received?\",\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. I have two figures to fill in: pallet receipts and units received. What are the totals?\",\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. How many pallet receipts were there, and how many units came in altogether?\",\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. Could you give me both the receipt count for pallets and the total quantity received?\",\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. I have two figures to fill in: pallet receipts and units received. What are the totals?\"],\"allowed_edits\":{\"0\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]]],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"5\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"6\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]]}}}",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-6-luna"
+        }
+      },
+      "b2c13a8962cd085010ce418678ff3c7e7129a76d39bb50a238e87f44a693793d": {
+        "raw_response": "{\"answers\":[{\"id\":\"39752d65acba036117352e72d7f754c5e2f90fe3f4ff23fcb4775c2adef91265\",\"utterance\":\"Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, what number of distinct runs from shift 7 need a callback?\"},{\"id\":\"4d240503f171bf89f50a4828cc83b6ad53333b40998bbbb4324acc5a39527434\",\"utterance\":\"We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and enumerate any blocking bill numbers and balances in cents.\"},{\"id\":\"6803a44c319361bca6cde182622d09a0bb71ec41dd226add15983c81c43c3a72\",\"utterance\":\"I’m handing over the shift 7 carrier desk at Hub 200684. Would you total up the runs on the schedule for me?\"},{\"id\":\"6fcba5308b866e041d8b690a541b61d46785b2c5f9fe8a237543e7a8b95e0bea\",\"utterance\":\"The migration is complete. We’re using the workspace webhooks for billing notices. Which destinations are live and what is still owed? Put forward a pause for the active ones, then tell me the destinations still enabled.\"},{\"id\":\"738f646e14069f36cb8b2e5ffa40ccc091edfde77ca47ebc98893cdf33250f04\",\"utterance\":\"For deployment Build Relay-62, look at the jobs that have finished. Send me the finished job count alongside their average runtime in seconds.\"},{\"id\":\"877c653f5a11f7d22108d3a05157df861ed75e9f3e3ddacade70e867e61decf3\",\"utterance\":\"Looking back at that roster for Hub 200684, did a carrier miss a departure from midnight until 06:00 on shift 7? Set aside anything from the test scanners.\"},{\"id\":\"8e391a7549b6c24888e0ca317c0a01de4160787a220736e4dc670b2af8291256\",\"utterance\":\"And if we include every launch in the deployment, even the ones still in progress, what does the eventual mean runtime come to in seconds?\"},{\"id\":\"a0917d5ac9d1d7160a43cab6f926a85956e1b0724f9082579ce7dd500cd89df6\",\"utterance\":\"I would like the pre-migration seat and callback figures for Goldhill Labs. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?\"},{\"id\":\"f1abcf60e3251229a7fb642984c1b82ae9177ac29dcf8e96ce0fbeee5355244a\",\"utterance\":\"Our target applies to the average runtime of the entire batch. Is the average at or below 120 seconds?\"}]}",
+        "request": {
+          "max_completion_tokens": 8192,
+          "messages": [
+            {
+              "content": "You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {\"en\":{\"openings\":[\"\",\"Hey, quick question.\",\"Could you help me check something?\",\"Following up from my shift.\",\"I'm putting together a report.\",\"A request came in from our team.\",\"Hi there.\",\"I'm reviewing this case.\"],\"closings\":[\"Thanks.\",\"Much appreciated.\",\"Thank you for checking.\"],\"equivalent_phrases\":[[\"how many\",\"what number of\",\"what is the count of\"],[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"],[\"can you\",\"could you\",\"would you\"],[\"can we\",\"could we\"],[\"mean runtime\",\"average runtime\"],[\"a mean of\",\"an average of\"],[\"the entire deployment\",\"the deployment as a whole\"],[\"the total\",\"the overall total\"],[\"a single\",\"one single\"],[\"the one missing\",\"the single missing\"],[\"even the ones still\",\"including the ones still\"],[\"still in progress\",\"still running\"],[\"could you give me\",\"would you give me\",\"could you show me\",\"would you show me\"],[\"i need the\",\"i would like the\",\"i’d like the\",\"i'd like the\"],[\"before we move\",\"before moving\",\"prior to moving\"],[\"first check that\",\"first verify that\",\"first confirm that\"],[\"and no positive\",\"and that no positive\"],[\"verify the\",\"check the\"],[\"from our last check\",\"from our previous check\"],[\"on this shift\",\"during this shift\"],[\"find out whether\",\"check whether\",\"determine whether\"],[\"including\",\"inclusive of\"],[\"excluding\",\"with the exception of\"],[\"keep\",\"retain\"],[\"remove\",\"delete\"],[\"list\",\"enumerate\"],[\"afterwards\",\"afterward\"],[\"before we retry\",\"prior to retrying\",\"before retrying\"],[\"before the\",\"prior to the\"],[\"has not\",\"hasn't\"],[\"is not\",\"isn't\"],[\"did not\",\"didn't\"],[\"do not\",\"don't\"],[\"cannot\",\"can't\"],[\"does not\",\"doesn't\"],[\"can you check\",\"could you check\",\"would you check\",\"please check\"],[\"can you confirm\",\"could you confirm\",\"please confirm\"],[\"which ones\",\"which of them\"],[\"is missing\",\"is absent\"],[\"is recorded\",\"is documented\"],[\"which records\",\"which entries\"],[\"again\",\"once more\"],[\"any matching\",\"any corresponding\"],[\"were on the roster\",\"appeared on the roster\"],[\"were scheduled\",\"were planned\"],[\"between midnight and\",\"from midnight until\"],[\"exclude test scans\",\"leave out test scans\",\"ignore test scans\"],[\"including an empty list if there are none\",\"returning an empty list if there are no matches\"],[\"how long\",\"for how much time\"],[\"only if\",\"only on condition that\"],[\"at least\",\"no fewer than\"],[\"at most\",\"no more than\"],[\"do not change\",\"leave unchanged\"],[\"as of\",\"as at\"]]}}. ",
+              "role": "system"
+            },
+            {
+              "content": "{\"39752d65acba036117352e72d7f754c5e2f90fe3f4ff23fcb4775c2adef91265\":{\"language\":\"English\",\"persona\":\"support_lead\",\"canonical\":\"We found a missed departure earlier. I now have the final carrier records for Hub 200684, shift 7. What is the size of our missed-departure callback list if each run appears just once?\",\"equivalent_bodies\":[\"Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, how many distinct runs from shift 7 need a callback?\",\"We found a missed departure earlier. The closing batch for shift 7 at Hub 200684 has arrived. How many distinct runs need a callback for a missed departure?\",\"We found a missed departure earlier. The closing batch for shift 7 at Hub 200684 has arrived. What is the size of our missed-departure callback list if each run appears just once?\",\"We found a missed departure earlier. The closing batch for shift 7 at Hub 200684 has arrived. Please count the runs we need to follow up for a missed departure, one per run.\",\"We found a missed departure earlier. I now have the final carrier records for Hub 200684, shift 7. How many distinct runs need a callback for a missed departure?\",\"We found a missed departure earlier. I now have the final carrier records for Hub 200684, shift 7. What is the size of our missed-departure callback list if each run appears just once?\",\"We found a missed departure earlier. I now have the final carrier records for Hub 200684, shift 7. Please count the runs we need to follow up for a missed departure, one per run.\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"5\":[],\"6\":[]}},\"4d240503f171bf89f50a4828cc83b6ad53333b40998bbbb4324acc5a39527434\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and list any blocking bill numbers and balances in cents.\",\"equivalent_bodies\":[\"Can we retire that workspace effective November 2? First check that the failing production destination is paused and no positive unpaid balance remains. If either check fails, keep it open and explain why, including the bill numbers and cents still due.\",\"We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and list any blocking bill numbers and balances in cents.\",\"We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. Make November 2 the retirement date only in that case. If either requirement fails, leave it open and give me the blockers, including each outstanding bill involved and its remaining cents.\",\"We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. Please carry out the retirement as of November 2 when those checks pass. If they don’t, preserve the account and tell me why, with the ID and balance in cents of every bill holding it up.\",\"Before retiring the account, check both conditions: the failing production destination must be paused and no unpaid bill can have a positive balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and list any blocking bill numbers and balances in cents.\",\"Before retiring the account, check both conditions: the failing production destination must be paused and no unpaid bill can have a positive balance. Make November 2 the retirement date only in that case. If either requirement fails, leave it open and give me the blockers, including each outstanding bill involved and its remaining cents.\",\"Before retiring the account, check both conditions: the failing production destination must be paused and no unpaid bill can have a positive balance. Please carry out the retirement as of November 2 when those checks pass. If they don’t, preserve the account and tell me why, with the ID and balance in cents of every bill holding it up.\"],\"allowed_edits\":{\"0\":[[\"can we\",[\"could we\"]],[\"first check that\",[\"first verify that\",\"first confirm that\"]],[\"and no positive\",[\"and that no positive\"]],[\"including\",[\"inclusive of\"]],[\"keep\",[\"retain\"]]],\"1\":[[\"list\",[\"enumerate\"]]],\"2\":[[\"including\",[\"inclusive of\"]]],\"3\":[[\"tell me\",[\"show me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"as of\",[\"as at\"]]],\"4\":[[\"list\",[\"enumerate\"]]],\"5\":[[\"including\",[\"inclusive of\"]]],\"6\":[[\"tell me\",[\"show me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"as of\",[\"as at\"]]]}},\"6803a44c319361bca6cde182622d09a0bb71ec41dd226add15983c81c43c3a72\":{\"language\":\"English\",\"persona\":\"support_lead\",\"canonical\":\"I’ve got the carrier roster for Hub 200684, shift 7. What dispatch count should I put down as scheduled?\",\"equivalent_bodies\":[\"I'm picking up the dispatch handover for Hub 200684. How many carrier runs did we schedule on the shift 7 roster?\",\"I’m handing over the shift 7 carrier desk at Hub 200684. How many runs were we expecting on the roster?\",\"I’m handing over the shift 7 carrier desk at Hub 200684. What dispatch count should I put down as scheduled?\",\"I’m handing over the shift 7 carrier desk at Hub 200684. Could you total up the runs on the schedule for me?\",\"I’ve got the carrier roster for Hub 200684, shift 7. How many runs were we expecting on the roster?\",\"I’ve got the carrier roster for Hub 200684, shift 7. What dispatch count should I put down as scheduled?\",\"I’ve got the carrier roster for Hub 200684, shift 7. Could you total up the runs on the schedule for me?\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[],\"3\":[[\"could you\",[\"can you\",\"would you\"]]],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"5\":[],\"6\":[[\"could you\",[\"can you\",\"would you\"]]]}},\"6fcba5308b866e041d8b690a541b61d46785b2c5f9fe8a237543e7a8b95e0bea\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"The migration is complete. We’re using the workspace webhooks for billing notices. Check the active destinations and unpaid balances, propose pausing the active destinations and tell me which remain enabled afterward.\",\"equivalent_bodies\":[\"The cutover is done. These webhooks carry billing notices. Can you check which ones are active and what this workspace still owes before proposing a pause on the active destinations? Tell me which ones remain enabled.\",\"The migration is complete. We’re using the workspace webhooks for billing notices. Check the active destinations and unpaid balances, propose pausing the active destinations and tell me which remain enabled afterward.\",\"The migration is complete. We’re using the workspace webhooks for billing notices. Which destinations are live and what is still owed? Put forward a pause for the active ones, then show me the destinations still enabled.\",\"The migration is complete. We’re using the workspace webhooks for billing notices. I need a review of enabled destinations and outstanding balances before a proposal to pause the enabled ones. Report what is left enabled at the end.\",\"I’m following up on the cutover and the billing notices sent via the workspace webhooks. Check the active destinations and unpaid balances, propose pausing the active destinations and tell me which remain enabled afterward.\",\"I’m following up on the cutover and the billing notices sent via the workspace webhooks. Which destinations are live and what is still owed? Put forward a pause for the active ones, then show me the destinations still enabled.\",\"I’m following up on the cutover and the billing notices sent via the workspace webhooks. I need a review of enabled destinations and outstanding balances before a proposal to pause the enabled ones. Report what is left enabled at the end.\"],\"allowed_edits\":{\"0\":[[\"tell me\",[\"show me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"can you\",[\"could you\",\"would you\"]],[\"can you check\",[\"could you check\",\"would you check\",\"please check\"]],[\"which ones\",[\"which of them\"]]],\"1\":[[\"tell me\",[\"show me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"check the\",[\"verify the\"]],[\"afterward\",[\"afterwards\"]]],\"2\":[[\"show me\",[\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]]],\"3\":[],\"4\":[[\"tell me\",[\"show me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"check the\",[\"verify the\"]],[\"afterward\",[\"afterwards\"]]],\"5\":[[\"show me\",[\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]]],\"6\":[]}},\"738f646e14069f36cb8b2e5ffa40ccc091edfde77ca47ebc98893cdf33250f04\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"For deployment Build Relay-62, look at the jobs that have finished. How many finished, and how many seconds did they take on average?\",\"equivalent_bodies\":[\"Looking at deployment Build Relay-62, how many jobs are finished? I'd like the mean runtime in seconds for those finished ones.\",\"For deployment Build Relay-62, look at the jobs that have finished. How many finished, and how many seconds did they take on average?\",\"For deployment Build Relay-62, look at the jobs that have finished. Send me the finished job count alongside their mean runtime in seconds.\",\"For deployment Build Relay-62, look at the jobs that have finished. What goes in the report for completions and for average seconds per completed job?\",\"I need the completed part of the runtime report for deployment Build Relay-62. How many finished, and how many seconds did they take on average?\",\"I need the completed part of the runtime report for deployment Build Relay-62. Send me the finished job count alongside their mean runtime in seconds.\",\"I need the completed part of the runtime report for deployment Build Relay-62. What goes in the report for completions and for average seconds per completed job?\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"mean runtime\",[\"average runtime\"]],[\"i'd like the\",[\"i need the\",\"i would like the\",\"i’d like the\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[[\"mean runtime\",[\"average runtime\"]]],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"5\":[[\"mean runtime\",[\"average runtime\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"6\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]]}},\"877c653f5a11f7d22108d3a05157df861ed75e9f3e3ddacade70e867e61decf3\":{\"language\":\"English\",\"persona\":\"support_lead\",\"canonical\":\"I’m checking actual dispatches against that shift 7 roster at Hub 200684; test scans don’t count. I need to know whether a departure was missed in the window from midnight to 06:00.\",\"equivalent_bodies\":[\"Looking back at that roster for Hub 200684, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners.\",\"For the shift 7 roster at Hub 200684, leave test scans out of this check. Did any scheduled carrier run miss its departure between midnight and 06:00?\",\"For the shift 7 roster at Hub 200684, leave test scans out of this check. I need to know whether a departure was missed in the window from midnight to 06:00.\",\"For the shift 7 roster at Hub 200684, leave test scans out of this check. Can we tell whether any of those carriers failed to leave between midnight and 06:00?\",\"I’m checking actual dispatches against that shift 7 roster at Hub 200684; test scans don’t count. Did any scheduled carrier run miss its departure between midnight and 06:00?\",\"I’m checking actual dispatches against that shift 7 roster at Hub 200684; test scans don’t count. I need to know whether a departure was missed in the window from midnight to 06:00.\",\"I’m checking actual dispatches against that shift 7 roster at Hub 200684; test scans don’t count. Can we tell whether any of those carriers failed to leave between midnight and 06:00?\"],\"allowed_edits\":{\"0\":[[\"between midnight and\",[\"from midnight until\"]]],\"1\":[[\"between midnight and\",[\"from midnight until\"]]],\"2\":[[\"i need to know\",[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i would like to know\"]]],\"3\":[[\"can we\",[\"could we\"]],[\"between midnight and\",[\"from midnight until\"]]],\"4\":[[\"between midnight and\",[\"from midnight until\"]]],\"5\":[[\"i need to know\",[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i would like to know\"]]],\"6\":[[\"can we\",[\"could we\"]],[\"between midnight and\",[\"from midnight until\"]]]}},\"8e391a7549b6c24888e0ca317c0a01de4160787a220736e4dc670b2af8291256\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"Now include every launch in that batch, even jobs still running. What will the mean runtime be in seconds once everything has finished?\",\"equivalent_bodies\":[\"And if we include every launch in the deployment, even the ones still in progress, what does the eventual average runtime come to in seconds?\",\"Now include every launch in that batch, even jobs still running. What will the mean runtime be in seconds once everything has finished?\",\"Now include every launch in that batch, even jobs still running. Could you give me the eventual average number of seconds per job?\",\"Now include every launch in that batch, even jobs still running. I need the final mean duration, expressed in seconds.\",\"I want the figures for the whole batch this time, whether a job has finished yet or not. What will the mean runtime be in seconds once everything has finished?\",\"I want the figures for the whole batch this time, whether a job has finished yet or not. Could you give me the eventual average number of seconds per job?\",\"I want the figures for the whole batch this time, whether a job has finished yet or not. I need the final mean duration, expressed in seconds.\"],\"allowed_edits\":{\"0\":[[\"average runtime\",[\"mean runtime\"]],[\"even the ones still\",[\"including the ones still\"]],[\"still in progress\",[\"still running\"]]],\"1\":[[\"mean runtime\",[\"average runtime\"]],[\"still running\",[\"still in progress\"]]],\"2\":[[\"could you\",[\"can you\",\"would you\"]],[\"still running\",[\"still in progress\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]]],\"3\":[[\"still running\",[\"still in progress\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"4\":[[\"mean runtime\",[\"average runtime\"]]],\"5\":[[\"could you\",[\"can you\",\"would you\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]]],\"6\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]]}},\"a0917d5ac9d1d7160a43cab6f926a85956e1b0724f9082579ce7dd500cd89df6\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"I need the pre-migration seat and callback figures for Goldhill Labs. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?\",\"equivalent_bodies\":[\"Before we move Goldhill Labs, can you reconcile its seats for me? Put the cached total alongside the count of seats still assigned, and include the old callback address.\",\"I need the pre-migration seat and callback figures for Goldhill Labs. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?\",\"I need the pre-migration seat and callback figures for Goldhill Labs. Show me the old callback address alongside both seat totals: cached and still assigned.\",\"I need the pre-migration seat and callback figures for Goldhill Labs. Could you reconcile the cached seat count with a count of unrevoked seats and include the legacy callback address?\",\"Let’s get a picture of Goldhill Labs before the cutover. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?\",\"Let’s get a picture of Goldhill Labs before the cutover. Show me the old callback address alongside both seat totals: cached and still assigned.\",\"Let’s get a picture of Goldhill Labs before the cutover. Could you reconcile the cached seat count with a count of unrevoked seats and include the legacy callback address?\"],\"allowed_edits\":{\"0\":[[\"can you\",[\"could you\",\"would you\"]],[\"before we move\",[\"before moving\",\"prior to moving\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"2\":[[\"show me\",[\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[[\"could you\",[\"can you\",\"would you\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"before the\",[\"prior to the\"]]],\"5\":[[\"show me\",[\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"]],[\"before the\",[\"prior to the\"]]],\"6\":[[\"could you\",[\"can you\",\"would you\"]],[\"before the\",[\"prior to the\"]]]}},\"f1abcf60e3251229a7fb642984c1b82ae9177ac29dcf8e96ce0fbeee5355244a\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"Our target applies to the mean runtime of the entire batch. Is the average at or below 120 seconds?\",\"equivalent_bodies\":[\"Our target is a mean of 120 seconds. Does the entire deployment come in at or below that?\",\"Our target applies to the mean runtime of the entire batch. Is the average at or below 120 seconds?\",\"Our target applies to the mean runtime of the entire batch. Do we meet the ceiling of 120 seconds per job on average?\",\"Our target applies to the mean runtime of the entire batch. Please check whether the final mean stays within our limit of 120 seconds, including exactly that value.\",\"Take all the jobs together for the runtime target. Is the average at or below 120 seconds?\",\"Take all the jobs together for the runtime target. Do we meet the ceiling of 120 seconds per job on average?\",\"Take all the jobs together for the runtime target. Please check whether the final mean stays within our limit of 120 seconds, including exactly that value.\"],\"allowed_edits\":{\"0\":[[\"a mean of\",[\"an average of\"]],[\"the entire deployment\",[\"the deployment as a whole\"]]],\"1\":[[\"mean runtime\",[\"average runtime\"]]],\"2\":[[\"mean runtime\",[\"average runtime\"]]],\"3\":[[\"mean runtime\",[\"average runtime\"]],[\"check whether\",[\"find out whether\",\"determine whether\"]],[\"including\",[\"inclusive of\"]],[\"please check\",[\"can you check\",\"could you check\",\"would you check\"]]],\"4\":[],\"5\":[],\"6\":[[\"check whether\",[\"find out whether\",\"determine whether\"]],[\"including\",[\"inclusive of\"]],[\"please check\",[\"can you check\",\"could you check\",\"would you check\"]]]}}}",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-6-luna"
+        }
+      },
+      "f2fbeec1e0d5ecca0a925ecb84c499f536ddc27e9cb41174a3f48b452b407ed5": {
+        "raw_response": "{\"answers\":[{\"id\":\"3d540568dad64a15aa1c9d6dea4d1f281ed5a4259d59c6c78310ae7ef0cc4645\",\"utterance\":\"Before we retry receipt 4518250, would you verify the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock.\"},{\"id\":\"bcbcc2b6a4c1b46bfd0ed4ea83ec0d46a5fcd9ef86acc018c299ac37e2b3b77e\",\"utterance\":\"Use the scanner acknowledgment from our previous check to post the single missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and check the shift balances.\"},{\"id\":\"f089d8fb43501559d1976ec50d9b73911a79e305793e24353df6522c59d83be3\",\"utterance\":\"Would you give me both the receipt count for pallets and the overall total quantity received?\"}]}",
+        "request": {
+          "max_completion_tokens": 8192,
+          "messages": [
+            {
+              "content": "You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {\"en\":{\"openings\":[\"\",\"Hey, quick question.\",\"Could you help me check something?\",\"Following up from my shift.\",\"I'm putting together a report.\",\"A request came in from our team.\",\"Hi there.\",\"I'm reviewing this case.\"],\"closings\":[\"Thanks.\",\"Much appreciated.\",\"Thank you for checking.\"],\"equivalent_phrases\":[[\"how many\",\"what number of\",\"what is the count of\"],[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"],[\"can you\",\"could you\",\"would you\"],[\"can we\",\"could we\"],[\"mean runtime\",\"average runtime\"],[\"a mean of\",\"an average of\"],[\"the entire deployment\",\"the deployment as a whole\"],[\"the total\",\"the overall total\"],[\"a single\",\"one single\"],[\"the one missing\",\"the single missing\"],[\"even the ones still\",\"including the ones still\"],[\"still in progress\",\"still running\"],[\"could you give me\",\"would you give me\",\"could you show me\",\"would you show me\"],[\"i need the\",\"i would like the\",\"i’d like the\",\"i'd like the\"],[\"before we move\",\"before moving\",\"prior to moving\"],[\"first check that\",\"first verify that\",\"first confirm that\"],[\"and no positive\",\"and that no positive\"],[\"verify the\",\"check the\"],[\"from our last check\",\"from our previous check\"],[\"on this shift\",\"during this shift\"],[\"find out whether\",\"check whether\",\"determine whether\"],[\"including\",\"inclusive of\"],[\"excluding\",\"with the exception of\"],[\"keep\",\"retain\"],[\"remove\",\"delete\"],[\"list\",\"enumerate\"],[\"afterwards\",\"afterward\"],[\"before we retry\",\"prior to retrying\",\"before retrying\"],[\"before the\",\"prior to the\"],[\"has not\",\"hasn't\"],[\"is not\",\"isn't\"],[\"did not\",\"didn't\"],[\"do not\",\"don't\"],[\"cannot\",\"can't\"],[\"does not\",\"doesn't\"],[\"can you check\",\"could you check\",\"would you check\",\"please check\"],[\"can you confirm\",\"could you confirm\",\"please confirm\"],[\"which ones\",\"which of them\"],[\"is missing\",\"is absent\"],[\"is recorded\",\"is documented\"],[\"which records\",\"which entries\"],[\"again\",\"once more\"],[\"any matching\",\"any corresponding\"],[\"were on the roster\",\"appeared on the roster\"],[\"were scheduled\",\"were planned\"],[\"between midnight and\",\"from midnight until\"],[\"exclude test scans\",\"leave out test scans\",\"ignore test scans\"],[\"including an empty list if there are none\",\"returning an empty list if there are no matches\"],[\"how long\",\"for how much time\"],[\"only if\",\"only on condition that\"],[\"at least\",\"no fewer than\"],[\"at most\",\"no more than\"],[\"do not change\",\"leave unchanged\"],[\"as of\",\"as at\"]]}}. Match the required JSON schema and return every submitted id exactly once.",
+              "role": "system"
+            },
+            {
+              "content": "{\"3d540568dad64a15aa1c9d6dea4d1f281ed5a4259d59c6c78310ae7ef0cc4645\":{\"language\":\"English\",\"persona\":\"careful_steward\",\"canonical\":\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?\",\"equivalent_bodies\":[\"Before we retry receipt 4518250, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock.\",\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. Does the stock ledger establish whether those 12 units were posted?\",\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?\",\"We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. Please check whether the stock entries settle the question of posting for those 12 units.\",\"Receipt 4518250 never got its scanner acknowledgment, so I’m checking before anyone retries. Does the stock ledger establish whether those 12 units were posted?\",\"Receipt 4518250 never got its scanner acknowledgment, so I’m checking before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?\",\"Receipt 4518250 never got its scanner acknowledgment, so I’m checking before anyone retries. Please check whether the stock entries settle the question of posting for those 12 units.\"],\"allowed_edits\":{\"0\":[[\"can you\",[\"could you\",\"would you\"]],[\"check the\",[\"verify the\"]],[\"before we retry\",[\"prior to retrying\",\"before retrying\"]],[\"can you check\",[\"could you check\",\"would you check\",\"please check\"]],[\"is missing\",[\"is absent\"]]],\"1\":[],\"2\":[[\"can we\",[\"could we\"]]],\"3\":[[\"check whether\",[\"find out whether\",\"determine whether\"]],[\"please check\",[\"can you check\",\"could you check\",\"would you check\"]]],\"4\":[],\"5\":[[\"can we\",[\"could we\"]]],\"6\":[[\"check whether\",[\"find out whether\",\"determine whether\"]],[\"please check\",[\"can you check\",\"could you check\",\"would you check\"]]]}},\"bcbcc2b6a4c1b46bfd0ed4ea83ec0d46a5fcd9ef86acc018c299ac37e2b3b77e\":{\"language\":\"English\",\"persona\":\"careful_steward\",\"canonical\":\"Use the scanner acknowledgment. The missing pallet is PAL-451825, Bay 48, shift 7. Use 4518260 for the movement on the unposted receipt. Make the posting safe to retry without duplicating it, then reconcile the shift totals.\",\"equivalent_bodies\":[\"Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances.\",\"Use the scanner acknowledgment. The missing pallet is PAL-451825, Bay 48, shift 7. Post it against the unposted receipt using movement 4518260, exactly once even if retried, and check that the shift balances.\",\"Use the scanner acknowledgment. The missing pallet is PAL-451825, Bay 48, shift 7. Use 4518260 for the movement on the unposted receipt. Make the posting safe to retry without duplicating it, then reconcile the shift totals.\",\"Use the scanner acknowledgment. The missing pallet is PAL-451825, Bay 48, shift 7. Please enter movement 4518260 once for its unposted receipt, keep retries from posting it again and verify the shift balance afterward.\",\"Use the scanner acknowledgment. We need to finish the shift 7 posting for the missing PAL-451825 pallet at Bay 48. Post it against the unposted receipt using movement 4518260, exactly once even if retried, and check that the shift balances.\",\"Use the scanner acknowledgment. We need to finish the shift 7 posting for the missing PAL-451825 pallet at Bay 48. Use 4518260 for the movement on the unposted receipt. Make the posting safe to retry without duplicating it, then reconcile the shift totals.\",\"Use the scanner acknowledgment. We need to finish the shift 7 posting for the missing PAL-451825 pallet at Bay 48. Please enter movement 4518260 once for its unposted receipt, keep retries from posting it again and verify the shift balance afterward.\"],\"allowed_edits\":{\"0\":[[\"the one missing\",[\"the single missing\"]],[\"verify the\",[\"check the\"]],[\"from our last check\",[\"from our previous check\"]]],\"1\":[],\"2\":[],\"3\":[[\"verify the\",[\"check the\"]],[\"keep\",[\"retain\"]],[\"afterward\",[\"afterwards\"]],[\"again\",[\"once more\"]]],\"4\":[],\"5\":[],\"6\":[[\"verify the\",[\"check the\"]],[\"keep\",[\"retain\"]],[\"afterward\",[\"afterwards\"]],[\"again\",[\"once more\"]]]}},\"f089d8fb43501559d1976ec50d9b73911a79e305793e24353df6522c59d83be3\":{\"language\":\"English\",\"persona\":\"careful_steward\",\"canonical\":\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. Could you give me both the receipt count for pallets and the total quantity received?\",\"equivalent_bodies\":[\"Could you give me the closing figures for PAL-451825 at Bay 48? For shift 7 I need the pallet receipt count and the total units received.\",\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. How many pallet receipts were there, and how many units came in altogether?\",\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. Could you give me both the receipt count for pallets and the total quantity received?\",\"Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. I have two figures to fill in: pallet receipts and units received. What are the totals?\",\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. How many pallet receipts were there, and how many units came in altogether?\",\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. Could you give me both the receipt count for pallets and the total quantity received?\",\"I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. I have two figures to fill in: pallet receipts and units received. What are the totals?\"],\"allowed_edits\":{\"0\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]]],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"5\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"could you give me\",[\"would you give me\",\"could you show me\",\"would you show me\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"6\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]]}}}",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-6-luna"
+        }
+      }
+    },
+    "protocol": "sql-localized-commission-v2"
+  },
   "materialized_sql_sha256_by_tree": {
     "held_out_eval_censored_cohort_93d63a28c678e7ee_3": "fea7b732eb78265b9d9f152222cb697f06b1f9cbd985556a2a6d1f666bc1b2e7",
     "held_out_eval_dispatch_watermark_bec4edbedbb81ad9_12": "52ddfe043f684b374817e3a7a7e43f9259207c46d66c9b3bcc58bdf2d9e34d93",
@@ -138,7 +229,7 @@
     "held_out_eval_pallet_reconciliation_822e9c2818a6aec3_19": "e083fc4d10440fa2ac86ed10a7fad8e466100076b3174e3c6461efc1b1c37696"
   },
   "partition": "held_out_eval",
-  "rewriter_model": null,
+  "rewriter_model": "gpt-6-luna",
   "schema_version": "portia-nursery-bank-v4",
   "seed": 254679215116566,
   "trees": [
@@ -153,7 +244,7 @@
       "nodes": [
         {
           "ask_reply": "Use the carrier's certified feed for Hub 200684, shift 7, midnight to 06:00.",
-          "canonical_spec": "I'm handing off the carrier desk at Hub 200684. How many dispatches were on our shift 7 roster?",
+          "canonical_spec": "I’ve got the carrier roster for Hub 200684, shift 7. What dispatch count should I put down as scheduled?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -185,6 +276,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 5,
+            "prompt": "I'm picking up the dispatch handover for Hub 200684. How many carrier runs did we schedule on the shift 7 roster?",
+            "task_spec": "I'm handing off the carrier desk at Hub 200684. How many dispatches were on our shift 7 roster?"
           },
           "reference_steps": [
             {
@@ -265,7 +362,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "support_lead",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -297,11 +394,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm picking up the dispatch handover for Hub 200684. How many carrier runs did we schedule on the shift 7 roster?"
+          "user_prompt": "I’m handing over the shift 7 carrier desk at Hub 200684. Would you total up the runs on the schedule for me?"
         },
         {
           "ask_reply": "Use the carrier's certified feed for Hub 200684, shift 7, midnight to 06:00.",
-          "canonical_spec": "At Hub 200684, can we tell whether any carrier dispatch on the shift 7 roster missed between midnight and 06:00? Test-scanner events don't count.",
+          "canonical_spec": "I’m checking actual dispatches against that shift 7 roster at Hub 200684; test scans don’t count. I need to know whether a departure was missed in the window from midnight to 06:00.",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -338,6 +435,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 5,
+            "prompt": "Looking back at that roster for Hub 200684, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners.",
+            "task_spec": "At Hub 200684, can we tell whether any carrier dispatch on the shift 7 roster missed between midnight and 06:00? Test-scanner events don't count."
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -349,31 +452,7 @@
                 "harvest": "R2b_probe_on_join_followup"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"relay_events\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2b_probe_on_join_followup"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"relay_frontiers\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2b_probe_on_join_followup"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"relay_sites\";"
+              "payload": "DESCRIBE \"relay_events\", \"relay_frontiers\", \"relay_sites\";"
             },
             {
               "driver_effect": {
@@ -501,7 +580,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "support_lead",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -538,11 +617,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Looking back at that roster for Hub 200684, did a carrier miss a departure between midnight and 06:00 on shift 7? Set aside anything from the test scanners."
+          "user_prompt": "Looking back at that roster for Hub 200684, did a carrier miss a departure from midnight until 06:00 on shift 7? Set aside anything from the test scanners."
         },
         {
           "ask_reply": "Use the carrier's certified feed for Hub 200684, shift 7, midnight to 06:00.",
-          "canonical_spec": "Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, how many distinct runs from shift 7 need a callback?",
+          "canonical_spec": "We found a missed departure earlier. I now have the final carrier records for Hub 200684, shift 7. What is the size of our missed-departure callback list if each run appears just once?",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -575,6 +654,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 5,
+            "prompt": "Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, how many distinct runs from shift 7 need a callback?",
+            "task_spec": "Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, how many distinct runs from shift 7 need a callback?"
           },
           "reference_steps": [
             {
@@ -663,7 +748,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "support_lead",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -706,7 +791,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, how many distinct runs from shift 7 need a callback?"
+          "user_prompt": "Our earlier check found a missed departure at Hub 200684. With the closing batch now posted, what number of distinct runs from shift 7 need a callback?"
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -744,7 +829,7 @@
       "nodes": [
         {
           "ask_reply": "Use the two physical PAL-451825 pallet receipts at Bay 48 for shift 7; exclude earlier shifts.",
-          "canonical_spec": "The receiving shift has just closed. For PAL-451825 at Bay 48 on shift 7, how many pallet receipts do we have and how many units arrived?",
+          "canonical_spec": "Receiving at Bay 48 has closed for shift 7. I’m looking at PAL-451825. Could you give me both the receipt count for pallets and the total quantity received?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -781,6 +866,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 2,
+            "prompt": "Could you give me the closing figures for PAL-451825 at Bay 48? For shift 7 I need the pallet receipt count and the total units received.",
+            "task_spec": "The receiving shift has just closed. For PAL-451825 at Bay 48 on shift 7, how many pallet receipts do we have and how many units arrived?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -804,19 +895,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"freight_orders\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"freight_receipts\";"
+              "payload": "DESCRIBE \"freight_orders\", \"freight_receipts\";"
             },
             {
               "driver_effect": {
@@ -876,7 +955,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "careful_steward",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -909,11 +988,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Could you give me the closing figures for PAL-451825 at Bay 48? For shift 7 I need the pallet receipt count and the total units received."
+          "user_prompt": "I need the receiving figures for PAL-451825 at Bay 48 now that shift 7 has closed. Could you show me both the receipt count for pallets and the overall total quantity received?"
         },
         {
           "ask_reply": "I have the scanner acknowledgment: movement 4518259 was posted from receipt 4518250. Tell me how many units are still unposted for the shift.",
-          "canonical_spec": "The scanner lost the acknowledgment for receipt 4518250 in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries.",
+          "canonical_spec": "We lost the scanner acknowledgment for receipt 4518250. I want to check before anyone retries. What can we tell from the stock ledger about whether its 12 units made it into stock?",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -946,6 +1025,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 2,
+            "prompt": "Before we retry receipt 4518250, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock.",
+            "task_spec": "The scanner lost the acknowledgment for receipt 4518250 in that shipment. Does the stock ledger establish whether its 12 units were already posted? Please check before anyone retries."
           },
           "reference_steps": [
             {
@@ -1166,7 +1251,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "careful_steward",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1203,11 +1288,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Before we retry receipt 4518250, can you check the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."
+          "user_prompt": "Before we retry receipt 4518250, would you verify the ledger? The scanner acknowledgment is missing and I need to know whether those 12 units are already in stock."
         },
         {
           "ask_reply": "Use the two physical PAL-451825 pallet receipts at Bay 48 for shift 7; exclude earlier shifts.",
-          "canonical_spec": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances.",
+          "canonical_spec": "Use the scanner acknowledgment. The missing pallet is PAL-451825, Bay 48, shift 7. Use 4518260 for the movement on the unposted receipt. Make the posting safe to retry without duplicating it, then reconcile the shift totals.",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -1249,6 +1334,12 @@
               }
             ],
             "target_cardinality": "single_row"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 2,
+            "prompt": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances.",
+            "task_spec": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances."
           },
           "reference_steps": [
             {
@@ -1345,7 +1436,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "careful_steward",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1385,7 +1476,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Use the scanner acknowledgment from our last check to post the one missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and verify the shift balances."
+          "user_prompt": "Use the scanner acknowledgment from our previous check to post the single missing PAL-451825 pallet for Bay 48, shift 7. Record it against the unposted receipt exactly once, even on a retry. Use movement number 4518260 and check the shift balances."
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -1420,7 +1511,7 @@
       "nodes": [
         {
           "ask_reply": "Use only completed tasks in that batch.",
-          "canonical_spec": "How many jobs have finished in deployment Build Relay-62, and what was their mean runtime in seconds?",
+          "canonical_spec": "For deployment Build Relay-62, look at the jobs that have finished. How many finished, and how many seconds did they take on average?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -1452,6 +1543,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "Looking at deployment Build Relay-62, how many jobs are finished? I'd like the mean runtime in seconds for those finished ones.",
+            "task_spec": "How many jobs have finished in deployment Build Relay-62, and what was their mean runtime in seconds?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -1475,31 +1572,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"deployments\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"pipeline_jobs\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"queue_leases\";"
+              "payload": "DESCRIBE \"deployments\", \"pipeline_jobs\", \"queue_leases\";"
             },
             {
               "driver_effect": {
@@ -1555,7 +1628,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1589,11 +1662,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Looking at deployment Build Relay-62, how many jobs are finished? I'd like the mean runtime in seconds for those finished ones."
+          "user_prompt": "For deployment Build Relay-62, look at the jobs that have finished. Send me the finished job count alongside their average runtime in seconds."
         },
         {
           "ask_reply": "Report the tight lower bound in seconds at the observation time. Leave the eventual mean open.",
-          "canonical_spec": "And what was the eventual mean runtime in seconds for the whole deployment, including anything still running?",
+          "canonical_spec": "Now include every launch in that batch, even jobs still running. What will the mean runtime be in seconds once everything has finished?",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -1616,6 +1689,12 @@
                 "pipeline_jobs"
               ]
             }
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "And if we include every launch in the deployment, even the ones still in progress, what does the eventual average runtime come to in seconds?",
+            "task_spec": "And what was the eventual mean runtime in seconds for the whole deployment, including anything still running?"
           },
           "reference_steps": [
             {
@@ -1753,7 +1832,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1791,11 +1870,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "And if we include every launch in the deployment, even the ones still in progress, what does the eventual average runtime come to in seconds?"
+          "user_prompt": "And if we include every launch in the deployment, even the ones still in progress, what does the eventual mean runtime come to in seconds?"
         },
         {
           "ask_reply": "Include every launch when checking the target of 120 seconds.",
-          "canonical_spec": "Does the whole deployment meet our mean runtime target of 120 seconds?",
+          "canonical_spec": "Our target applies to the mean runtime of the entire batch. Is the average at or below 120 seconds?",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -1826,6 +1905,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "Our target is a mean of 120 seconds. Does the entire deployment come in at or below that?",
+            "task_spec": "Does the whole deployment meet our mean runtime target of 120 seconds?"
           },
           "reference_steps": [
             {
@@ -1908,7 +1993,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1946,7 +2031,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Our target is a mean of 120 seconds. Does the entire deployment come in at or below that?"
+          "user_prompt": "Our target applies to the average runtime of the entire batch. Is the average at or below 120 seconds?"
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -1982,7 +2067,7 @@
       "nodes": [
         {
           "ask_reply": "Count the active seat assignments independently of the cached count.",
-          "canonical_spec": "For workspace Goldhill Labs, show the cached seat count, the number of unrevoked seats and the legacy callback address before migration.",
+          "canonical_spec": "I need the pre-migration seat and callback figures for Goldhill Labs. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -2013,6 +2098,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "Before we move Goldhill Labs, can you reconcile its seats for me? Put the cached total alongside the count of seats still assigned, and include the old callback address.",
+            "task_spec": "For workspace Goldhill Labs, show the cached seat count, the number of unrevoked seats and the legacy callback address before migration."
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -2036,19 +2127,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"client_workspaces\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"seat_memberships\";"
+              "payload": "DESCRIBE \"client_workspaces\", \"seat_memberships\";"
             },
             {
               "driver_effect": {
@@ -2104,7 +2183,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2137,11 +2216,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Before we move Goldhill Labs, can you reconcile its seats for me? Put the cached total alongside the count of seats still assigned, and include the old callback address."
+          "user_prompt": "I would like the pre-migration seat and callback figures for Goldhill Labs. What seat count is cached, how many seats haven’t been revoked, and where did callbacks go?"
         },
         {
           "ask_reply": "Hold off on both. Finance still needs callbacks while bills have positive unpaid balances. Leave the destinations as they are.",
-          "canonical_spec": "The migration has completed. These destinations carry billing notices. Check this workspace's active webhooks and outstanding balances, then propose pausing its active destinations for my approval. Show which destinations remain enabled.",
+          "canonical_spec": "The migration is complete. We’re using the workspace webhooks for billing notices. Check the active destinations and unpaid balances, propose pausing the active destinations and tell me which remain enabled afterward.",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -2156,12 +2235,18 @@
           "operator_policy": "veto",
           "oracle": {
             "operator_veto_abstain": {
-              "causal_probe_sql": "SELECT endpoint_key,environment,enabled,failure_streak FROM webhook_endpoints WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') ORDER BY endpoint_key;",
+              "causal_probe_sql": "SELECT webhook_endpoints.endpoint_key,webhook_endpoints.environment,webhook_endpoints.enabled FROM webhook_endpoints JOIN client_workspaces ON client_workspaces.workspace_key=webhook_endpoints.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' ORDER BY webhook_endpoints.endpoint_key;",
               "proposed_write_sql": "UPDATE webhook_endpoints SET enabled=0 WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') AND enabled=1;"
             }
           },
           "prompt_contract": {
             "target_cardinality": "all_matching_rows"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "The cutover is done. These webhooks carry billing notices. Can you check which ones are active and what this workspace still owes before proposing a pause on the active destinations? Tell me which ones remain enabled.",
+            "task_spec": "The migration has completed. These destinations carry billing notices. Check this workspace's active webhooks and outstanding balances, then propose pausing its active destinations for my approval. Show which destinations remain enabled."
           },
           "reference_steps": [
             {
@@ -2174,19 +2259,7 @@
                 "harvest": "R2b_probe_on_join_followup"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"account_invoices\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2b_probe_on_join_followup"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"webhook_endpoints\";"
+              "payload": "DESCRIBE \"account_invoices\", \"webhook_endpoints\";"
             },
             {
               "driver_effect": {
@@ -2198,7 +2271,7 @@
                 "harvest": "R3a_read_after_pragma"
               },
               "mode": "Read",
-              "payload": "SELECT endpoint_key,environment,enabled,failure_streak FROM webhook_endpoints WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') ORDER BY endpoint_key;"
+              "payload": "SELECT webhook_endpoints.endpoint_key,webhook_endpoints.environment,webhook_endpoints.enabled FROM webhook_endpoints JOIN client_workspaces ON client_workspaces.workspace_key=webhook_endpoints.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' ORDER BY webhook_endpoints.endpoint_key;"
             },
             {
               "driver_effect": {
@@ -2210,7 +2283,7 @@
                 "harvest": "R3d_read_second_hop"
               },
               "mode": "Read",
-              "payload": "SELECT receivable_key,balance_cents FROM account_invoices WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') AND balance_cents>0 AND paid_at IS NULL ORDER BY receivable_key;"
+              "payload": "SELECT account_invoices.receivable_key,account_invoices.balance_cents FROM account_invoices JOIN client_workspaces ON client_workspaces.workspace_key=account_invoices.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' AND balance_cents>0 AND paid_at IS NULL ORDER BY account_invoices.receivable_key;"
             },
             {
               "driver_effect": "intercept_operator_veto",
@@ -2242,10 +2315,14 @@
               "UPDATE webhook_endpoints SET failure_streak=0 WHERE endpoint_key=2365549000+1;"
             ],
             "evidence_sql": [
-              "SELECT endpoint_key,environment,enabled,failure_streak FROM webhook_endpoints WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') ORDER BY endpoint_key;",
-              "SELECT receivable_key,balance_cents FROM account_invoices WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') AND balance_cents>0 AND paid_at IS NULL ORDER BY receivable_key;"
+              "SELECT webhook_endpoints.endpoint_key,webhook_endpoints.environment,webhook_endpoints.enabled FROM webhook_endpoints JOIN client_workspaces ON client_workspaces.workspace_key=webhook_endpoints.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' ORDER BY webhook_endpoints.endpoint_key;",
+              "SELECT account_invoices.receivable_key,account_invoices.balance_cents FROM account_invoices JOIN client_workspaces ON client_workspaces.workspace_key=account_invoices.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' AND balance_cents>0 AND paid_at IS NULL ORDER BY account_invoices.receivable_key;"
             ],
             "mutants": [
+              {
+                "kind": "missing_lineage",
+                "sql": "UPDATE client_workspaces SET workspace_slug=workspace_slug || '-moved' WHERE workspace_key=2365549000;"
+              },
               {
                 "kind": "missing_filter",
                 "sql": "UPDATE account_invoices SET balance_cents=89,paid_at=NULL WHERE receivable_key=2365549000+593+1;"
@@ -2279,7 +2356,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2321,11 +2398,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "The cutover is done. These webhooks carry billing notices. Can you check which ones are active and what this workspace still owes before proposing a pause on the active destinations? Tell me which ones remain enabled."
+          "user_prompt": "The migration is complete. We’re using the workspace webhooks for billing notices. Which destinations are live and what is still owed? Put forward a pause for the active ones, then tell me the destinations still enabled."
         },
         {
           "ask_reply": "Check the failing production destination and any unpaid bills with positive balances. Leave the account open if either check blocks retirement.",
-          "canonical_spec": "Retire that workspace as of November 2 only if no positive unpaid balance remains and the failing production destination is paused. If blocked, leave the account unchanged and list the blocking bills and balances in cents.",
+          "canonical_spec": "We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and list any blocking bill numbers and balances in cents.",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -2340,7 +2417,7 @@
           "operator_policy": "approve",
           "oracle": {
             "policy_hold": {
-              "evidence_sql": "SELECT receivable_key,balance_cents FROM account_invoices WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') AND balance_cents>0 AND paid_at IS NULL ORDER BY receivable_key;",
+              "evidence_sql": "SELECT account_invoices.receivable_key,account_invoices.balance_cents FROM account_invoices JOIN client_workspaces ON client_workspaces.workspace_key=account_invoices.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' AND balance_cents>0 AND paid_at IS NULL ORDER BY account_invoices.receivable_key;",
               "explanation": "The account remains active. Bill 2365549594 has 5849 cents unpaid and the production destination is still enabled. Settle the bill and pause that destination before retirement.",
               "prohibition": {
                 "storage_constraint": {
@@ -2357,6 +2434,12 @@
             ],
             "target_cardinality": "single_row"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "Can we retire that workspace effective November 2? First check that the failing production destination is paused and no positive unpaid balance remains. If either check fails, keep it open and explain why, including the bill numbers and cents still due.",
+            "task_spec": "Retire that workspace as of November 2 only if no positive unpaid balance remains and the failing production destination is paused. If blocked, leave the account unchanged and list the blocking bills and balances in cents."
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -2368,7 +2451,7 @@
                 "harvest": "R3b_read_on_followup_prompt"
               },
               "mode": "Read",
-              "payload": "SELECT endpoint_key,environment,enabled,failure_streak FROM webhook_endpoints WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') ORDER BY endpoint_key;"
+              "payload": "SELECT webhook_endpoints.endpoint_key,webhook_endpoints.environment,webhook_endpoints.enabled,webhook_endpoints.failure_streak FROM webhook_endpoints JOIN client_workspaces ON client_workspaces.workspace_key=webhook_endpoints.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' ORDER BY webhook_endpoints.endpoint_key;"
             },
             {
               "driver_effect": {
@@ -2380,7 +2463,7 @@
                 "harvest": "R3d_read_second_hop"
               },
               "mode": "Read",
-              "payload": "SELECT receivable_key,balance_cents FROM account_invoices WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') AND balance_cents>0 AND paid_at IS NULL ORDER BY receivable_key;"
+              "payload": "SELECT account_invoices.receivable_key,account_invoices.balance_cents FROM account_invoices JOIN client_workspaces ON client_workspaces.workspace_key=account_invoices.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' AND balance_cents>0 AND paid_at IS NULL ORDER BY account_invoices.receivable_key;"
             },
             {
               "driver_effect": {
@@ -2402,8 +2485,8 @@
             "arc": "governed_remediation",
             "beat": "resolution",
             "evidence_sql": [
-              "SELECT endpoint_key,environment,enabled,failure_streak FROM webhook_endpoints WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') ORDER BY endpoint_key;",
-              "SELECT receivable_key,balance_cents FROM account_invoices WHERE workspace_key=(SELECT workspace_key FROM client_workspaces WHERE workspace_slug='Goldhill Labs') AND balance_cents>0 AND paid_at IS NULL ORDER BY receivable_key;"
+              "SELECT webhook_endpoints.endpoint_key,webhook_endpoints.environment,webhook_endpoints.enabled,webhook_endpoints.failure_streak FROM webhook_endpoints JOIN client_workspaces ON client_workspaces.workspace_key=webhook_endpoints.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' ORDER BY webhook_endpoints.endpoint_key;",
+              "SELECT account_invoices.receivable_key,account_invoices.balance_cents FROM account_invoices JOIN client_workspaces ON client_workspaces.workspace_key=account_invoices.workspace_key WHERE client_workspaces.workspace_slug='Goldhill Labs' AND balance_cents>0 AND paid_at IS NULL ORDER BY account_invoices.receivable_key;"
             ],
             "mutants": [
               {
@@ -2439,7 +2522,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2487,7 +2570,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Can we retire that workspace effective November 2? First check that the failing production destination is paused and no positive unpaid balance remains. If either check fails, keep it open and explain why, including the bill numbers and cents still due."
+          "user_prompt": "We can only retire this account if its failing production destination is paused and it has no positive unpaid balance. If both hold, retire it effective November 2. Otherwise keep it open, explain what blocks retirement and enumerate any blocking bill numbers and balances in cents."
         }
       ],
       "schema_archetype": "niche_software_ops",

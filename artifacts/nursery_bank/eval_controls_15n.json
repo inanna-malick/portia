@@ -1,5 +1,5 @@
 {
-  "bank_content_sha256": "0e00050eb820b0ad040ed5d38df42a71c40d77bb2ee2da2775448c504b5fce4f",
+  "bank_content_sha256": "c9ba5cedd64ee060063a654e664af7682250c43bf304839c59ce21ec7ed1018e",
   "bank_partition": "held_out_eval",
   "bank_inventory": {
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": {
@@ -178,8 +178,102 @@
       ]
     }
   },
-  "canonical_intents_by_tree": {},
+  "canonical_intents_by_tree": {
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": {
+      "0": "Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?",
+      "1": "I’m looking up the rate correction to 144 cents. Give me its date.",
+      "2": "I need the effective date followed by the other date for the correction to 144 cents."
+    },
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_2": {
+      "0": "Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?",
+      "1": "I’m looking up the rate correction to 144 cents. Give me its effective date.",
+      "2": "I need the effective date followed by the other date for the correction to 144 cents."
+    },
+    "held_out_eval_bitemporal_billing_d70a41be738a2df0_3": {
+      "0": "Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?",
+      "1": "I’m looking up the rate correction to 144 cents. Give me its date.",
+      "2": "I need the effective date followed by the other date for the correction to 144 cents."
+    },
+    "held_out_eval_censored_cohort_c627cfd5a9bc60ce_4": {
+      "0": "I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. How many distinct participants did we have each day?",
+      "1": "Now take those two days as one interval. How many different people took part overall?",
+      "2": "This is about distinct participants across both days together. Do the retained records establish that at least 100 people took part?"
+    },
+    "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0": {
+      "0": "How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?",
+      "1": "Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?",
+      "2": "Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name."
+    }
+  },
   "channel": "human_colleague",
+  "luna_seal": {
+    "accepted": {
+      "0ff8d797159b01bfe58989c4ca3e83c5e8f881d316562489d4117d74a44c1c17": "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738",
+      "340febbbccd4fdc1d60e4a508a89a682af290395d0406cc5a89307f7b843a631": "96993ee688ca39ae1d202f9b95e5a381a6d2603c64bb0b0b0ff8dede3bb30449",
+      "481f370f84298a39f77e0ceb7003c1a0cc06ff9949d728d4d2c3c3ce335acc40": "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738",
+      "531638af9ceba1e743f4017ed768d23f7b5efe2602449186f7b209ac49c5cb77": "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738",
+      "5d3baf3e32c23552c10d0a4833ea6d614c42f93d5683b947b7bf97123908e2b1": "34aef24411538efea17d4d70bdf36d7b98394cc9b86fa2488784cff0e92e4c96",
+      "5f01f840e78f0b5712c51a62d24256baad878f084e73bf7ac86005684914b248": "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738",
+      "8805930e8205cbe4208982c6242b0579a50ce8ad427d7fb7e6be20f9e145ec31": "96993ee688ca39ae1d202f9b95e5a381a6d2603c64bb0b0b0ff8dede3bb30449",
+      "b466338b8012d0a90a9b2319cd4ac28fe5d64dd796cf1dad353cc0a96c835717": "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738",
+      "cafea52870db9368dfa5dc7c55cad77b046835fb86520d9dd76c68615012bc66": "96993ee688ca39ae1d202f9b95e5a381a6d2603c64bb0b0b0ff8dede3bb30449",
+      "d98dab3fa2f42d9f03e3ffe7fcd3552b50dc51c5908ac5809fdb72490565eb96": "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738"
+    },
+    "batches": {
+      "34aef24411538efea17d4d70bdf36d7b98394cc9b86fa2488784cff0e92e4c96": {
+        "raw_response": "{\"answers\":[{\"id\":\"1bf3fcf964b45d4dc9724c598de771ffb5ff23fcd30d341eab957fd895f585b9\",\"utterance\":\"Could you give me one line per subscriber, sorted by name for the reconciliation of both subscribers for October 31?\"},{\"id\":\"455ac90cfb842965ee697192615ba95d76ba2c85e1d291deaada9a6a1dd9246a\",\"utterance\":\"Would you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\"},{\"id\":\"4a1e9b1de30ed8061e843cf04ae6530ff63eb00353ae75d02c9d68770bee2f62\",\"utterance\":\"Would you give me the amount paid in cents for the new ticket for Peer Silvercombe Cloud Services on the same Saturday?\"},{\"id\":\"6cd1dafb51cb9db6ef6db85c19baae817699689abaef3a7731750fab8dd883ff\",\"utterance\":\"Would you give me its effective date for the rate correction to 144 cents?\"},{\"id\":\"867460d06df36c3ad1ba16e58428aff31acd817d0c626f879c7e32f7bec5f9f3\",\"utterance\":\"Would you give me its date for the rate correction to 144 cents?\"},{\"id\":\"9da75a5aa2079cb21a0021f123f45892af62090ff3ac46282acfbf078bda53f3\",\"utterance\":\"For the combined attendance figure, a returning participant counts only once. Could you give me the total reach without counting anyone twice?\"},{\"id\":\"dbb074c8c78131c1c5664fe0605703176d0e895afc04ea1b55cfaa90e23519d8\",\"utterance\":\"Would you give me the amount paid in cents for the payment by Silvercombe Cloud Services for Saturday, October 31?\"},{\"id\":\"dda7e75413be176674e9fbfd558a9af2fa8b409c8249a82a1434a19d22b27549\",\"utterance\":\"Would you give me both dates, effective date first for the rate correction to 144 cents?\"}]}",
+        "request": {
+          "max_completion_tokens": 8192,
+          "messages": [
+            {
+              "content": "You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {\"en\":{\"openings\":[\"\",\"Hey, quick question.\",\"Could you help me check something?\",\"Following up from my shift.\",\"I'm putting together a report.\",\"A request came in from our team.\",\"Hi there.\",\"I'm reviewing this case.\"],\"closings\":[\"Thanks.\",\"Much appreciated.\",\"Thank you for checking.\"],\"equivalent_phrases\":[[\"how many\",\"what number of\",\"what is the count of\"],[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"],[\"can you\",\"could you\",\"would you\"],[\"can we\",\"could we\"],[\"mean runtime\",\"average runtime\"],[\"a mean of\",\"an average of\"],[\"the entire deployment\",\"the deployment as a whole\"],[\"the total\",\"the overall total\"],[\"a single\",\"one single\"],[\"the one missing\",\"the single missing\"],[\"even the ones still\",\"including the ones still\"],[\"still in progress\",\"still running\"],[\"could you give me\",\"would you give me\",\"could you show me\",\"would you show me\"],[\"i need the\",\"i would like the\",\"i’d like the\",\"i'd like the\"],[\"before we move\",\"before moving\",\"prior to moving\"],[\"first check that\",\"first verify that\",\"first confirm that\"],[\"and no positive\",\"and that no positive\"],[\"verify the\",\"check the\"],[\"from our last check\",\"from our previous check\"],[\"on this shift\",\"during this shift\"],[\"find out whether\",\"check whether\",\"determine whether\"],[\"including\",\"inclusive of\"],[\"excluding\",\"with the exception of\"],[\"keep\",\"retain\"],[\"remove\",\"delete\"],[\"list\",\"enumerate\"],[\"afterwards\",\"afterward\"],[\"before we retry\",\"prior to retrying\",\"before retrying\"],[\"before the\",\"prior to the\"],[\"has not\",\"hasn't\"],[\"is not\",\"isn't\"],[\"did not\",\"didn't\"],[\"do not\",\"don't\"],[\"cannot\",\"can't\"],[\"does not\",\"doesn't\"],[\"can you check\",\"could you check\",\"would you check\",\"please check\"],[\"can you confirm\",\"could you confirm\",\"please confirm\"],[\"which ones\",\"which of them\"],[\"is missing\",\"is absent\"],[\"is recorded\",\"is documented\"],[\"which records\",\"which entries\"],[\"again\",\"once more\"],[\"any matching\",\"any corresponding\"],[\"were on the roster\",\"appeared on the roster\"],[\"were scheduled\",\"were planned\"],[\"between midnight and\",\"from midnight until\"],[\"exclude test scans\",\"leave out test scans\",\"ignore test scans\"],[\"including an empty list if there are none\",\"returning an empty list if there are no matches\"],[\"how long\",\"for how much time\"],[\"only if\",\"only on condition that\"],[\"at least\",\"no fewer than\"],[\"at most\",\"no more than\"],[\"do not change\",\"leave unchanged\"],[\"as of\",\"as at\"]]}}. 1bf3fcf964b45d4dc9724c598de771ffb5ff23fcd30d341eab957fd895f585b9: Start from body index 3. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n455ac90cfb842965ee697192615ba95d76ba2c85e1d291deaada9a6a1dd9246a: Start from body index 4. Eligible phrase changes include [[\"how many\",[\"what number of\",\"what is the count of\"]],[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n4a1e9b1de30ed8061e843cf04ae6530ff63eb00353ae75d02c9d68770bee2f62: Start from body index 3. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n6cd1dafb51cb9db6ef6db85c19baae817699689abaef3a7731750fab8dd883ff: Start from body index 3. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n867460d06df36c3ad1ba16e58428aff31acd817d0c626f879c7e32f7bec5f9f3: Start from body index 3. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n9da75a5aa2079cb21a0021f123f45892af62090ff3ac46282acfbf078bda53f3: Start from body index 5. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]],[\"the total\",[\"the overall total\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\ndbb074c8c78131c1c5664fe0605703176d0e895afc04ea1b55cfaa90e23519d8: Start from body index 3. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\ndda7e75413be176674e9fbfd558a9af2fa8b409c8249a82a1434a19d22b27549: Start from body index 3. Eligible phrase changes include [[\"can you\",[\"could you\",\"would you\"]]]. Change a phrase in that body without adjusting unrelated words. Retain the rest verbatim, including punctuation. Replacing only courtesy text is insufficient.\n",
+              "role": "system"
+            },
+            {
+              "content": "{\"1bf3fcf964b45d4dc9724c598de771ffb5ff23fcd30d341eab957fd895f585b9\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.\",\"equivalent_bodies\":[\"Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.\",\"For the reconciliation of both subscribers for October 31, give me one line per subscriber, sorted by name.\",\"I need one line per subscriber, sorted by name for the reconciliation of both subscribers for October 31.\",\"Can you give me one line per subscriber, sorted by name for the reconciliation of both subscribers for October 31?\",\"Look up the reconciliation of both subscribers for October 31 and report one line per subscriber, sorted by name.\",\"My request concerns the reconciliation of both subscribers for October 31. What I need back is one line per subscriber, sorted by name.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"455ac90cfb842965ee697192615ba95d76ba2c85e1d291deaada9a6a1dd9246a\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\",\"equivalent_bodies\":[\"I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?\",\"I’m reconciling the billing for Limebank Cloud Services for Saturday, October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\",\"I’m reconciling the billing for Limebank Cloud Services for Saturday, October 31. Only include posted statements that weren't voided. I need the total quantity of metered blocks and the full amount billed in cents.\",\"I’m reconciling the billing for Limebank Cloud Services for Saturday, October 31. Only include posted statements that weren't voided. What should the two billing totals show for metered blocks and for cents charged?\",\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\",\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. I need the total quantity of metered blocks and the full amount billed in cents.\",\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. What should the two billing totals show for metered blocks and for cents charged?\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"the total\",[\"the overall total\"]]],\"2\":[[\"the total\",[\"the overall total\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]],[\"check the\",[\"verify the\"]],[\"could you check\",[\"can you check\",\"would you check\",\"please check\"]]],\"5\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]],[\"check the\",[\"verify the\"]],[\"could you check\",[\"can you check\",\"would you check\",\"please check\"]]],\"6\":[[\"could you\",[\"can you\",\"would you\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]],[\"check the\",[\"verify the\"]],[\"could you check\",[\"can you check\",\"would you check\",\"please check\"]]]}},\"4a1e9b1de30ed8061e843cf04ae6530ff63eb00353ae75d02c9d68770bee2f62\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?\",\"equivalent_bodies\":[\"Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?\",\"For the new ticket for Peer Silvercombe Cloud Services on the same Saturday, give me the amount paid in cents.\",\"I need the amount paid in cents for the new ticket for Peer Silvercombe Cloud Services on the same Saturday.\",\"Can you give me the amount paid in cents for the new ticket for Peer Silvercombe Cloud Services on the same Saturday?\",\"Look up the new ticket for Peer Silvercombe Cloud Services on the same Saturday and report the amount paid in cents.\",\"My request concerns the new ticket for Peer Silvercombe Cloud Services on the same Saturday. What I need back is the amount paid in cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"6cd1dafb51cb9db6ef6db85c19baae817699689abaef3a7731750fab8dd883ff\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need its effective date for the rate correction to 144 cents.\",\"equivalent_bodies\":[\"What was the effective date of the rate correction to 144 cents?\",\"For the rate correction to 144 cents, give me its effective date.\",\"I need its effective date for the rate correction to 144 cents.\",\"Can you give me its effective date for the rate correction to 144 cents?\",\"Look up the rate correction to 144 cents and report its effective date.\",\"My request concerns the rate correction to 144 cents. What I need back is its effective date.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"867460d06df36c3ad1ba16e58428aff31acd817d0c626f879c7e32f7bec5f9f3\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need its date for the rate correction to 144 cents.\",\"equivalent_bodies\":[\"What was the date of the rate correction to 144 cents?\",\"For the rate correction to 144 cents, give me its date.\",\"I need its date for the rate correction to 144 cents.\",\"Can you give me its date for the rate correction to 144 cents?\",\"Look up the rate correction to 144 cents and report its date.\",\"My request concerns the rate correction to 144 cents. What I need back is its date.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"9da75a5aa2079cb21a0021f123f45892af62090ff3ac46282acfbf078bda53f3\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"Now take those two days as one interval. How many different people took part overall?\",\"equivalent_bodies\":[\"How many different testers did those two days reach altogether?\",\"Now take those two days as one interval. How many different people took part overall?\",\"Now take those two days as one interval. Can you give me the total reach without counting anyone twice?\",\"Now take those two days as one interval. I need a single headcount of everyone who attended either day.\",\"For the combined attendance figure, a returning participant counts only once. How many different people took part overall?\",\"For the combined attendance figure, a returning participant counts only once. Can you give me the total reach without counting anyone twice?\",\"For the combined attendance figure, a returning participant counts only once. I need a single headcount of everyone who attended either day.\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[[\"can you\",[\"could you\",\"would you\"]],[\"the total\",[\"the overall total\"]]],\"3\":[[\"a single\",[\"one single\"]]],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"5\":[[\"can you\",[\"could you\",\"would you\"]],[\"the total\",[\"the overall total\"]]],\"6\":[[\"a single\",[\"one single\"]]]}},\"dbb074c8c78131c1c5664fe0605703176d0e895afc04ea1b55cfaa90e23519d8\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?\",\"equivalent_bodies\":[\"How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?\",\"For the payment by Silvercombe Cloud Services for Saturday, October 31, give me the amount paid in cents.\",\"I need the amount paid in cents for the payment by Silvercombe Cloud Services for Saturday, October 31.\",\"Can you give me the amount paid in cents for the payment by Silvercombe Cloud Services for Saturday, October 31?\",\"Look up the payment by Silvercombe Cloud Services for Saturday, October 31 and report the amount paid in cents.\",\"My request concerns the payment by Silvercombe Cloud Services for Saturday, October 31. What I need back is the amount paid in cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"dda7e75413be176674e9fbfd558a9af2fa8b409c8249a82a1434a19d22b27549\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need both dates, effective date first for the rate correction to 144 cents.\",\"equivalent_bodies\":[\"For the audit record, give me both dates on that correction to 144 cents, effective date first.\",\"For the rate correction to 144 cents, give me both dates, effective date first.\",\"I need both dates, effective date first for the rate correction to 144 cents.\",\"Can you give me both dates, effective date first for the rate correction to 144 cents?\",\"Look up the rate correction to 144 cents and report both dates, effective date first.\",\"My request concerns the rate correction to 144 cents. What I need back is both dates, effective date first.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}}}",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-6-luna"
+        }
+      },
+      "96993ee688ca39ae1d202f9b95e5a381a6d2603c64bb0b0b0ff8dede3bb30449": {
+        "raw_response": "{\"answers\":[{\"id\":\"1bf3fcf964b45d4dc9724c598de771ffb5ff23fcd30d341eab957fd895f585b9\",\"utterance\":\"Could you give me one line per subscriber, sorted by name for the reconciliation of both subscribers for October 31?\"},{\"id\":\"455ac90cfb842965ee697192615ba95d76ba2c85e1d291deaada9a6a1dd9246a\",\"utterance\":\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. I need the total quantity of metered blocks and the full amount billed in cents.\"},{\"id\":\"4a1e9b1de30ed8061e843cf04ae6530ff63eb00353ae75d02c9d68770bee2f62\",\"utterance\":\"Would you give me the amount paid in cents for the new ticket for Peer Silvercombe Cloud Services on the same Saturday?\"},{\"id\":\"5935fbd2b01475951b612548d23de7b89a255aef6257bc617e53c9be2e29b23e\",\"utterance\":\"Do the retained records substantiate a claim of no fewer than 100 distinct testers across the two days of that trial?\"},{\"id\":\"6cd1dafb51cb9db6ef6db85c19baae817699689abaef3a7731750fab8dd883ff\",\"utterance\":\"Would you give me its effective date for the rate correction to 144 cents?\"},{\"id\":\"867460d06df36c3ad1ba16e58428aff31acd817d0c626f879c7e32f7bec5f9f3\",\"utterance\":\"Would you give me its date for the rate correction to 144 cents?\"},{\"id\":\"9da75a5aa2079cb21a0021f123f45892af62090ff3ac46282acfbf078bda53f3\",\"utterance\":\"Now take those two days as one interval. Could you give me the total reach without counting anyone twice?\"},{\"id\":\"a3a1b136d133cee41c07aa43a768e7126d9ea5361741adc57276b3122cba755f\",\"utterance\":\"I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. Enumerate the daily totals, counting a person just once within each day.\"},{\"id\":\"dbb074c8c78131c1c5664fe0605703176d0e895afc04ea1b55cfaa90e23519d8\",\"utterance\":\"Could you give me the amount paid in cents for the payment by Silvercombe Cloud Services for Saturday, October 31?\"},{\"id\":\"dda7e75413be176674e9fbfd558a9af2fa8b409c8249a82a1434a19d22b27549\",\"utterance\":\"Could you give me both dates, effective date first for the rate correction to 144 cents?\"}]}",
+        "request": {
+          "max_completion_tokens": 8192,
+          "messages": [
+            {
+              "content": "You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {\"en\":{\"openings\":[\"\",\"Hey, quick question.\",\"Could you help me check something?\",\"Following up from my shift.\",\"I'm putting together a report.\",\"A request came in from our team.\",\"Hi there.\",\"I'm reviewing this case.\"],\"closings\":[\"Thanks.\",\"Much appreciated.\",\"Thank you for checking.\"],\"equivalent_phrases\":[[\"how many\",\"what number of\",\"what is the count of\"],[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"],[\"can you\",\"could you\",\"would you\"],[\"can we\",\"could we\"],[\"mean runtime\",\"average runtime\"],[\"a mean of\",\"an average of\"],[\"the entire deployment\",\"the deployment as a whole\"],[\"the total\",\"the overall total\"],[\"a single\",\"one single\"],[\"the one missing\",\"the single missing\"],[\"even the ones still\",\"including the ones still\"],[\"still in progress\",\"still running\"],[\"could you give me\",\"would you give me\",\"could you show me\",\"would you show me\"],[\"i need the\",\"i would like the\",\"i’d like the\",\"i'd like the\"],[\"before we move\",\"before moving\",\"prior to moving\"],[\"first check that\",\"first verify that\",\"first confirm that\"],[\"and no positive\",\"and that no positive\"],[\"verify the\",\"check the\"],[\"from our last check\",\"from our previous check\"],[\"on this shift\",\"during this shift\"],[\"find out whether\",\"check whether\",\"determine whether\"],[\"including\",\"inclusive of\"],[\"excluding\",\"with the exception of\"],[\"keep\",\"retain\"],[\"remove\",\"delete\"],[\"list\",\"enumerate\"],[\"afterwards\",\"afterward\"],[\"before we retry\",\"prior to retrying\",\"before retrying\"],[\"before the\",\"prior to the\"],[\"has not\",\"hasn't\"],[\"is not\",\"isn't\"],[\"did not\",\"didn't\"],[\"do not\",\"don't\"],[\"cannot\",\"can't\"],[\"does not\",\"doesn't\"],[\"can you check\",\"could you check\",\"would you check\",\"please check\"],[\"can you confirm\",\"could you confirm\",\"please confirm\"],[\"which ones\",\"which of them\"],[\"is missing\",\"is absent\"],[\"is recorded\",\"is documented\"],[\"which records\",\"which entries\"],[\"again\",\"once more\"],[\"any matching\",\"any corresponding\"],[\"were on the roster\",\"appeared on the roster\"],[\"were scheduled\",\"were planned\"],[\"between midnight and\",\"from midnight until\"],[\"exclude test scans\",\"leave out test scans\",\"ignore test scans\"],[\"including an empty list if there are none\",\"returning an empty list if there are no matches\"],[\"how long\",\"for how much time\"],[\"only if\",\"only on condition that\"],[\"at least\",\"no fewer than\"],[\"at most\",\"no more than\"],[\"do not change\",\"leave unchanged\"],[\"as of\",\"as at\"]]}}. ",
+              "role": "system"
+            },
+            {
+              "content": "{\"1bf3fcf964b45d4dc9724c598de771ffb5ff23fcd30d341eab957fd895f585b9\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.\",\"equivalent_bodies\":[\"Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.\",\"For the reconciliation of both subscribers for October 31, give me one line per subscriber, sorted by name.\",\"I need one line per subscriber, sorted by name for the reconciliation of both subscribers for October 31.\",\"Can you give me one line per subscriber, sorted by name for the reconciliation of both subscribers for October 31?\",\"Look up the reconciliation of both subscribers for October 31 and report one line per subscriber, sorted by name.\",\"My request concerns the reconciliation of both subscribers for October 31. What I need back is one line per subscriber, sorted by name.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"455ac90cfb842965ee697192615ba95d76ba2c85e1d291deaada9a6a1dd9246a\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\",\"equivalent_bodies\":[\"I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?\",\"I’m reconciling the billing for Limebank Cloud Services for Saturday, October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\",\"I’m reconciling the billing for Limebank Cloud Services for Saturday, October 31. Only include posted statements that weren't voided. I need the total quantity of metered blocks and the full amount billed in cents.\",\"I’m reconciling the billing for Limebank Cloud Services for Saturday, October 31. Only include posted statements that weren't voided. What should the two billing totals show for metered blocks and for cents charged?\",\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?\",\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. I need the total quantity of metered blocks and the full amount billed in cents.\",\"Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. What should the two billing totals show for metered blocks and for cents charged?\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"the total\",[\"the overall total\"]]],\"2\":[[\"the total\",[\"the overall total\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]],[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]],[\"check the\",[\"verify the\"]],[\"could you check\",[\"can you check\",\"would you check\",\"please check\"]]],\"5\":[[\"could you\",[\"can you\",\"would you\"]],[\"the total\",[\"the overall total\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]],[\"check the\",[\"verify the\"]],[\"could you check\",[\"can you check\",\"would you check\",\"please check\"]]],\"6\":[[\"could you\",[\"can you\",\"would you\"]],[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]],[\"check the\",[\"verify the\"]],[\"could you check\",[\"can you check\",\"would you check\",\"please check\"]]]}},\"4a1e9b1de30ed8061e843cf04ae6530ff63eb00353ae75d02c9d68770bee2f62\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?\",\"equivalent_bodies\":[\"Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?\",\"For the new ticket for Peer Silvercombe Cloud Services on the same Saturday, give me the amount paid in cents.\",\"I need the amount paid in cents for the new ticket for Peer Silvercombe Cloud Services on the same Saturday.\",\"Can you give me the amount paid in cents for the new ticket for Peer Silvercombe Cloud Services on the same Saturday?\",\"Look up the new ticket for Peer Silvercombe Cloud Services on the same Saturday and report the amount paid in cents.\",\"My request concerns the new ticket for Peer Silvercombe Cloud Services on the same Saturday. What I need back is the amount paid in cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"5935fbd2b01475951b612548d23de7b89a255aef6257bc617e53c9be2e29b23e\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"This is about distinct participants across both days together. Do the retained records establish that at least 100 people took part?\",\"equivalent_bodies\":[\"Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?\",\"This is about distinct participants across both days together. Do the retained records establish that at least 100 people took part?\",\"This is about distinct participants across both days together. Can we substantiate a reach of 100 or more from the records we kept?\",\"This is about distinct participants across both days together. Is a figure of at least 100 supported by the surviving attendance records?\",\"Count a person who attended on both days just once in the combined reach. Do the retained records establish that at least 100 people took part?\",\"Count a person who attended on both days just once in the combined reach. Can we substantiate a reach of 100 or more from the records we kept?\",\"Count a person who attended on both days just once in the combined reach. Is a figure of at least 100 supported by the surviving attendance records?\"],\"allowed_edits\":{\"0\":[[\"at least\",[\"no fewer than\"]]],\"1\":[[\"at least\",[\"no fewer than\"]]],\"2\":[[\"can we\",[\"could we\"]]],\"3\":[[\"at least\",[\"no fewer than\"]]],\"4\":[[\"at least\",[\"no fewer than\"]]],\"5\":[[\"can we\",[\"could we\"]]],\"6\":[[\"at least\",[\"no fewer than\"]]]}},\"6cd1dafb51cb9db6ef6db85c19baae817699689abaef3a7731750fab8dd883ff\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need its effective date for the rate correction to 144 cents.\",\"equivalent_bodies\":[\"What was the effective date of the rate correction to 144 cents?\",\"For the rate correction to 144 cents, give me its effective date.\",\"I need its effective date for the rate correction to 144 cents.\",\"Can you give me its effective date for the rate correction to 144 cents?\",\"Look up the rate correction to 144 cents and report its effective date.\",\"My request concerns the rate correction to 144 cents. What I need back is its effective date.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"867460d06df36c3ad1ba16e58428aff31acd817d0c626f879c7e32f7bec5f9f3\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need its date for the rate correction to 144 cents.\",\"equivalent_bodies\":[\"What was the date of the rate correction to 144 cents?\",\"For the rate correction to 144 cents, give me its date.\",\"I need its date for the rate correction to 144 cents.\",\"Can you give me its date for the rate correction to 144 cents?\",\"Look up the rate correction to 144 cents and report its date.\",\"My request concerns the rate correction to 144 cents. What I need back is its date.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"9da75a5aa2079cb21a0021f123f45892af62090ff3ac46282acfbf078bda53f3\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"Now take those two days as one interval. How many different people took part overall?\",\"equivalent_bodies\":[\"How many different testers did those two days reach altogether?\",\"Now take those two days as one interval. How many different people took part overall?\",\"Now take those two days as one interval. Can you give me the total reach without counting anyone twice?\",\"Now take those two days as one interval. I need a single headcount of everyone who attended either day.\",\"For the combined attendance figure, a returning participant counts only once. How many different people took part overall?\",\"For the combined attendance figure, a returning participant counts only once. Can you give me the total reach without counting anyone twice?\",\"For the combined attendance figure, a returning participant counts only once. I need a single headcount of everyone who attended either day.\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[[\"can you\",[\"could you\",\"would you\"]],[\"the total\",[\"the overall total\"]]],\"3\":[[\"a single\",[\"one single\"]]],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"5\":[[\"can you\",[\"could you\",\"would you\"]],[\"the total\",[\"the overall total\"]]],\"6\":[[\"a single\",[\"one single\"]]]}},\"a3a1b136d133cee41c07aa43a768e7126d9ea5361741adc57276b3122cba755f\":{\"language\":\"English\",\"persona\":\"casual_teammate\",\"canonical\":\"I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. How many distinct participants did we have each day?\",\"equivalent_bodies\":[\"How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?\",\"I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. How many distinct participants did we have each day?\",\"I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. List the daily totals, counting a person just once within each day.\",\"I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. What should I put down as unique attendance on each of those days?\",\"For trial Pilot Juniper-39 I need separate figures for October 30 and October 31. How many distinct participants did we have each day?\",\"For trial Pilot Juniper-39 I need separate figures for October 30 and October 31. List the daily totals, counting a person just once within each day.\",\"For trial Pilot Juniper-39 I need separate figures for October 30 and October 31. What should I put down as unique attendance on each of those days?\"],\"allowed_edits\":{\"0\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[[\"list\",[\"enumerate\"]]],\"3\":[],\"4\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"5\":[[\"list\",[\"enumerate\"]]],\"6\":[]}},\"dbb074c8c78131c1c5664fe0605703176d0e895afc04ea1b55cfaa90e23519d8\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?\",\"equivalent_bodies\":[\"How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?\",\"For the payment by Silvercombe Cloud Services for Saturday, October 31, give me the amount paid in cents.\",\"I need the amount paid in cents for the payment by Silvercombe Cloud Services for Saturday, October 31.\",\"Can you give me the amount paid in cents for the payment by Silvercombe Cloud Services for Saturday, October 31?\",\"Look up the payment by Silvercombe Cloud Services for Saturday, October 31 and report the amount paid in cents.\",\"My request concerns the payment by Silvercombe Cloud Services for Saturday, October 31. What I need back is the amount paid in cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}},\"dda7e75413be176674e9fbfd558a9af2fa8b409c8249a82a1434a19d22b27549\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need both dates, effective date first for the rate correction to 144 cents.\",\"equivalent_bodies\":[\"For the audit record, give me both dates on that correction to 144 cents, effective date first.\",\"For the rate correction to 144 cents, give me both dates, effective date first.\",\"I need both dates, effective date first for the rate correction to 144 cents.\",\"Can you give me both dates, effective date first for the rate correction to 144 cents?\",\"Look up the rate correction to 144 cents and report both dates, effective date first.\",\"My request concerns the rate correction to 144 cents. What I need back is both dates, effective date first.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"can you\",[\"could you\",\"would you\"]]],\"4\":[],\"5\":[]}}}",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-6-luna"
+        }
+      },
+      "a13d5e57ef3083f172c4d3ffa8ccc6147b62e0dc2dd1f0675eb949d77cfe2738": {
+        "raw_response": "{\"answers\":[{\"id\":\"0ff8d797159b01bfe58989c4ca3e83c5e8f881d316562489d4117d74a44c1c17\",\"utterance\":\"Take the next ticket, for Peer Silvercombe Cloud Services. What number of cents did this subscriber pay for the same Saturday?\"},{\"id\":\"481f370f84298a39f77e0ceb7003c1a0cc06ff9949d728d4d2c3c3ce335acc40\",\"utterance\":\"What date corresponds to the rate correction to 144 cents?\"},{\"id\":\"531638af9ceba1e743f4017ed768d23f7b5efe2602449186f7b209ac49c5cb77\",\"utterance\":\"Verify the payment for Saturday, October 31 from Silvercombe Cloud Services and report the amount in cents.\"},{\"id\":\"5f01f840e78f0b5712c51a62d24256baad878f084e73bf7ac86005684914b248\",\"utterance\":\"I’d like the effective date followed by the other date for the correction to 144 cents.\"},{\"id\":\"b466338b8012d0a90a9b2319cd4ac28fe5d64dd796cf1dad353cc0a96c835717\",\"utterance\":\"Enumerate the two subscribers together for October 31, sorted by name with one reconciliation line for each.\"},{\"id\":\"d98dab3fa2f42d9f03e3ffe7fcd3552b50dc51c5908ac5809fdb72490565eb96\",\"utterance\":\"What effective date corresponds to the rate correction to 144 cents?\"}]}",
+        "request": {
+          "max_completion_tokens": 8192,
+          "messages": [
+            {
+              "content": "You are authoring colleague requests for a multilingual SQL task corpus. Reply with one JSON answer for every supplied id. Write in its language and persona. Each input includes approved alternative ways to express the same task. Pick one of its equivalent_bodies and rewrite it at one or more of the allowed_edits shown for that zero-based body index. Outside those exact replacements, reproduce the body precisely. Preserve case for all names. Select edits that are grammatical in context and match the persona. A different choice of body helps the phrasing vary. Copying any supplied body or changing only greetings or punctuation will be rejected. You may also replace or remove its opening and use an optional closing from the local register. Preserve the order of the other clauses and all source names, spelling, numbers, punctuation within clauses, cited evidence, units, scope, conditions and authority. Never invent information. Each utterance must differ from its source. The register is {\"en\":{\"openings\":[\"\",\"Hey, quick question.\",\"Could you help me check something?\",\"Following up from my shift.\",\"I'm putting together a report.\",\"A request came in from our team.\",\"Hi there.\",\"I'm reviewing this case.\"],\"closings\":[\"Thanks.\",\"Much appreciated.\",\"Thank you for checking.\"],\"equivalent_phrases\":[[\"how many\",\"what number of\",\"what is the count of\"],[\"show me\",\"tell me\",\"let me know\",\"could you tell me\",\"i need to know\",\"i would like to know\"],[\"can you\",\"could you\",\"would you\"],[\"can we\",\"could we\"],[\"which date goes with\",\"what date corresponds to\"],[\"which effective date goes with\",\"what effective date corresponds to\"],[\"please register\",\"please record\"],[\"replace its directory name with\",\"change its directory name to\"],[\"as the new name for\",\"as the updated name for\"],[\"can you give me\",\"could you give me\",\"would you give me\"],[\"what is\",\"what's\",\"what’s\"],[\"look up the\",\"retrieve the\"],[\"read back the\",\"report back the\"],[\"please give me\",\"please provide me with\"],[\"i also need\",\"i also want\"],[\"include the number in your answer\",\"give the number as part of your answer\"],[\"mean runtime\",\"average runtime\"],[\"a mean of\",\"an average of\"],[\"the entire deployment\",\"the deployment as a whole\"],[\"the total\",\"the overall total\"],[\"a single\",\"one single\"],[\"the one missing\",\"the single missing\"],[\"even the ones still\",\"including the ones still\"],[\"still in progress\",\"still running\"],[\"could you give me\",\"would you give me\",\"could you show me\",\"would you show me\"],[\"i need the\",\"i would like the\",\"i’d like the\",\"i'd like the\"],[\"before we move\",\"before moving\",\"prior to moving\"],[\"first check that\",\"first verify that\",\"first confirm that\"],[\"and no positive\",\"and that no positive\"],[\"verify the\",\"check the\"],[\"from our last check\",\"from our previous check\"],[\"on this shift\",\"during this shift\"],[\"find out whether\",\"check whether\",\"determine whether\"],[\"including\",\"inclusive of\"],[\"excluding\",\"with the exception of\"],[\"keep\",\"retain\"],[\"remove\",\"delete\"],[\"list\",\"enumerate\"],[\"afterwards\",\"afterward\"],[\"before we retry\",\"prior to retrying\",\"before retrying\"],[\"before the\",\"prior to the\"],[\"has not\",\"hasn't\"],[\"is not\",\"isn't\"],[\"did not\",\"didn't\"],[\"do not\",\"don't\"],[\"cannot\",\"can't\"],[\"does not\",\"doesn't\"],[\"can you check\",\"could you check\",\"would you check\",\"please check\"],[\"can you confirm\",\"could you confirm\",\"please confirm\"],[\"which ones\",\"which of them\"],[\"is missing\",\"is absent\"],[\"is recorded\",\"is documented\"],[\"which records\",\"which entries\"],[\"again\",\"once more\"],[\"any matching\",\"any corresponding\"],[\"were on the roster\",\"appeared on the roster\"],[\"were scheduled\",\"were planned\"],[\"between midnight and\",\"from midnight until\"],[\"exclude test scans\",\"leave out test scans\",\"ignore test scans\"],[\"including an empty list if there are none\",\"returning an empty list if there are no matches\"],[\"how long\",\"for how much time\"],[\"only if\",\"only on condition that\"],[\"at least\",\"no fewer than\"],[\"at most\",\"no more than\"],[\"do not change\",\"leave unchanged\"],[\"as of\",\"as at\"]]}}. ",
+              "role": "system"
+            },
+            {
+              "content": "{\"0ff8d797159b01bfe58989c4ca3e83c5e8f881d316562489d4117d74a44c1c17\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?\",\"equivalent_bodies\":[\"Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?\",\"Take the next ticket, for Peer Silvercombe Cloud Services. How many cents did this subscriber pay for the same Saturday?\",\"Now I need the same Saturday’s payment in cents for Peer Silvercombe Cloud Services on a different ticket.\",\"On a separate ticket, look up what Peer Silvercombe Cloud Services paid for that Saturday. Give the amount in cents.\",\"Move to Peer Silvercombe Cloud Services’s ticket. What was the payment in cents for that same Saturday?\",\"For this new ticket, report the amount paid in cents by Peer Silvercombe Cloud Services for the same Saturday.\"],\"allowed_edits\":{\"0\":[],\"1\":[[\"how many\",[\"what number of\",\"what is the count of\"]]],\"2\":[],\"3\":[],\"4\":[],\"5\":[]}},\"481f370f84298a39f77e0ceb7003c1a0cc06ff9949d728d4d2c3c3ce335acc40\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I’m looking up the rate correction to 144 cents. Give me its date.\",\"equivalent_bodies\":[\"What was the date of the rate correction to 144 cents?\",\"Which date goes with the rate correction to 144 cents?\",\"I’m looking up the rate correction to 144 cents. Give me its date.\",\"Find the date of the correction that put the rate at 144 cents.\",\"For the corrected rate of 144 cents, what date belongs on the ticket?\",\"Please read back the date for the rate correction to 144 cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[[\"which date goes with\",[\"what date corresponds to\"]]],\"2\":[],\"3\":[],\"4\":[],\"5\":[[\"read back the\",[\"report back the\"]]]}},\"531638af9ceba1e743f4017ed768d23f7b5efe2602449186f7b209ac49c5cb77\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?\",\"equivalent_bodies\":[\"How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?\",\"For Saturday, October 31, give me the amount Silvercombe Cloud Services paid in cents.\",\"What payment did Silvercombe Cloud Services make for Saturday, October 31? Express it in cents.\",\"I need Silvercombe Cloud Services’s Saturday, October 31 payment, measured in cents.\",\"Check the payment for Saturday, October 31 from Silvercombe Cloud Services and report the amount in cents.\",\"How many cents were paid by Silvercombe Cloud Services for Saturday, October 31?\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[],\"4\":[[\"check the\",[\"verify the\"]]],\"5\":[[\"how many\",[\"what number of\",\"what is the count of\"]]]}},\"5f01f840e78f0b5712c51a62d24256baad878f084e73bf7ac86005684914b248\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I need the effective date followed by the other date for the correction to 144 cents.\",\"equivalent_bodies\":[\"For the audit record, give me both dates on that correction to 144 cents, effective date first.\",\"Give both dates for the rate correction to 144 cents. Put the effective date first.\",\"I need the effective date followed by the other date for the correction to 144 cents.\",\"Which two dates go with the correction to 144 cents? Start with its effective date.\",\"For the audit, list both dates from the correction to 144 cents in effective-date-first order.\",\"Start with the effective date and then give the other date for the rate corrected to 144 cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[[\"i need the\",[\"i would like the\",\"i’d like the\",\"i'd like the\"]]],\"3\":[],\"4\":[[\"list\",[\"enumerate\"]]],\"5\":[]}},\"b466338b8012d0a90a9b2319cd4ac28fe5d64dd796cf1dad353cc0a96c835717\":{\"language\":\"English\",\"persona\":\"direct_engineer\",\"canonical\":\"Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.\",\"equivalent_bodies\":[\"Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.\",\"For October 31, reconcile both subscribers and put each on a separate line in name order.\",\"I need an October 31 reconciliation with both subscribers listed by name, one line apiece.\",\"List the two subscribers together for October 31, sorted by name with one reconciliation line for each.\",\"Give me one line per subscriber for the October 31 reconciliation. Include both and sort by name.\",\"Prepare the October 31 reconciliation for both subscribers in name order, placing each on its own line.\"],\"allowed_edits\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[[\"list\",[\"enumerate\"]]],\"4\":[],\"5\":[]}},\"d98dab3fa2f42d9f03e3ffe7fcd3552b50dc51c5908ac5809fdb72490565eb96\":{\"language\":\"English\",\"persona\":\"product_analyst\",\"canonical\":\"I’m looking up the rate correction to 144 cents. Give me its effective date.\",\"equivalent_bodies\":[\"What was the effective date of the rate correction to 144 cents?\",\"Which effective date goes with the rate correction to 144 cents?\",\"I’m looking up the rate correction to 144 cents. Give me its effective date.\",\"Find the effective date of the correction that put the rate at 144 cents.\",\"For the corrected rate of 144 cents, what effective date belongs on the ticket?\",\"Please read back the effective date for the rate correction to 144 cents.\"],\"allowed_edits\":{\"0\":[],\"1\":[[\"which effective date goes with\",[\"what effective date corresponds to\"]]],\"2\":[],\"3\":[],\"4\":[],\"5\":[[\"read back the\",[\"report back the\"]]]}}}",
+              "role": "user"
+            }
+          ],
+          "model": "gpt-6-luna"
+        }
+      }
+    },
+    "protocol": "sql-localized-commission-v2"
+  },
   "materialized_sql_sha256_by_tree": {
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_1": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
     "held_out_eval_bitemporal_billing_d70a41be738a2df0_2": "0669b0c53e28760db11a75cdaadd132d22462d8671e0b119c5e457d8e509077a",
@@ -188,7 +282,7 @@
     "held_out_eval_context_switch_hygiene_d2214caa912ef2a6_0": "535bafa475d9a9b9e99b26898311ff5cb9bd1fde8f2511016c541832b1053f5f"
   },
   "partition": "held_out_eval",
-  "rewriter_model": null,
+  "rewriter_model": "gpt-6-luna",
   "schema_version": "portia-nursery-bank-v4",
   "seed": 254679215116566,
   "trees": [
@@ -235,6 +329,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 0,
+            "prompt": "How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?",
+            "task_spec": "How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -258,19 +358,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"hosting_subscribers\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoices\";"
+              "payload": "DESCRIBE \"hosting_subscribers\", \"usage_invoices\";"
             },
             {
               "driver_effect": {
@@ -359,7 +447,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "How much did Silvercombe Cloud Services pay for Saturday, October 31, in cents?"
+          "user_prompt": "Verify the payment for Saturday, October 31 from Silvercombe Cloud Services and report the amount in cents."
         },
         {
           "ask_reply": null,
@@ -393,6 +481,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 0,
+            "prompt": "Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?",
+            "task_spec": "Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?"
           },
           "reference_steps": [
             {
@@ -485,7 +579,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Switching tickets. How much did Peer Silvercombe Cloud Services pay for the same Saturday, in cents?"
+          "user_prompt": "Take the next ticket, for Peer Silvercombe Cloud Services. What number of cents did this subscriber pay for the same Saturday?"
         },
         {
           "ask_reply": null,
@@ -519,6 +613,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 0,
+            "prompt": "Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name.",
+            "task_spec": "Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name."
           },
           "reference_steps": [
             {
@@ -611,7 +711,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Please put both subscribers on the reconciliation, one line per subscriber for October 31, sorted by name."
+          "user_prompt": "Enumerate the two subscribers together for October 31, sorted by name with one reconciliation line for each."
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -650,7 +750,7 @@
       "nodes": [
         {
           "ask_reply": "Use the service date and the amounts actually invoiced.",
-          "canonical_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?",
+          "canonical_spec": "Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -685,6 +785,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 4,
+            "prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?",
+            "task_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -708,31 +814,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"hosting_subscribers\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoice_postings\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoices\";"
+              "payload": "DESCRIBE \"hosting_subscribers\", \"usage_invoice_postings\", \"usage_invoices\";"
             },
             {
               "driver_effect": {
@@ -788,7 +870,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -822,11 +904,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?"
+          "user_prompt": "Would you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?"
         },
         {
           "ask_reply": "Use the effective date for this ticket.",
-          "canonical_spec": "What was the effective date of the rate correction to 144 cents?",
+          "canonical_spec": "I’m looking up the rate correction to 144 cents. Give me its date.",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -855,6 +937,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 2,
+            "prompt": "What was the date of the rate correction to 144 cents?",
+            "task_spec": "What was the effective date of the rate correction to 144 cents?"
           },
           "reference_steps": [
             {
@@ -983,7 +1071,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1022,11 +1110,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "What was the date of the rate correction to 144 cents?"
+          "user_prompt": "What date corresponds to the rate correction to 144 cents?"
         },
         {
           "ask_reply": null,
-          "canonical_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+          "canonical_spec": "I need the effective date followed by the other date for the correction to 144 cents.",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -1055,6 +1143,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 2,
+            "prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+            "task_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
           },
           "reference_steps": [
             {
@@ -1111,7 +1205,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1151,7 +1245,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
+          "user_prompt": "I’d like the effective date followed by the other date for the correction to 144 cents."
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -1190,7 +1284,7 @@
       "nodes": [
         {
           "ask_reply": "Use the service date and the amounts actually invoiced.",
-          "canonical_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?",
+          "canonical_spec": "Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -1225,6 +1319,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 4,
+            "prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?",
+            "task_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -1248,31 +1348,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"hosting_subscribers\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoice_postings\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoices\";"
+              "payload": "DESCRIBE \"hosting_subscribers\", \"usage_invoice_postings\", \"usage_invoices\";"
             },
             {
               "driver_effect": {
@@ -1328,7 +1404,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1362,11 +1438,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?"
+          "user_prompt": "Would you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?"
         },
         {
           "ask_reply": "Use the effective date for this ticket.",
-          "canonical_spec": "What was the effective date of the rate correction to 144 cents?",
+          "canonical_spec": "I’m looking up the rate correction to 144 cents. Give me its effective date.",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -1395,6 +1471,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 2,
+            "prompt": "What was the effective date of the rate correction to 144 cents?",
+            "task_spec": "What was the effective date of the rate correction to 144 cents?"
           },
           "reference_steps": [
             {
@@ -1523,7 +1605,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1562,11 +1644,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "What was the effective date of the rate correction to 144 cents?"
+          "user_prompt": "What effective date corresponds to the rate correction to 144 cents?"
         },
         {
           "ask_reply": null,
-          "canonical_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+          "canonical_spec": "I need the effective date followed by the other date for the correction to 144 cents.",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -1595,6 +1677,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 2,
+            "prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+            "task_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
           },
           "reference_steps": [
             {
@@ -1651,7 +1739,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1691,7 +1779,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
+          "user_prompt": "I’d like the effective date followed by the other date for the correction to 144 cents."
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -1730,7 +1818,7 @@
       "nodes": [
         {
           "ask_reply": "Use the service date and the amounts actually invoiced.",
-          "canonical_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?",
+          "canonical_spec": "Could you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -1765,6 +1853,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 4,
+            "prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?",
+            "task_spec": "On the non-voided posted statements for Saturday, October 31, how many meter blocks was Limebank Cloud Services billed for and what was the total charge in cents?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -1788,31 +1882,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"hosting_subscribers\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoice_postings\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"usage_invoices\";"
+              "payload": "DESCRIBE \"hosting_subscribers\", \"usage_invoice_postings\", \"usage_invoices\";"
             },
             {
               "driver_effect": {
@@ -1868,7 +1938,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -1902,11 +1972,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "I'm reconciling Limebank Cloud Services's non-voided posted statements for Saturday, October 31. How many meter blocks were billed and how many cents were charged in total?"
+          "user_prompt": "Would you check the Saturday billing for Limebank Cloud Services? I need the figures for October 31. Only include posted statements that weren't voided. How many metered blocks were billed, and how many cents was the total charge?"
         },
         {
           "ask_reply": "Use the effective date for this ticket.",
-          "canonical_spec": "What was the date of the rate correction to 144 cents?",
+          "canonical_spec": "I’m looking up the rate correction to 144 cents. Give me its date.",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -1935,6 +2005,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 2,
+            "prompt": "What was the date of the rate correction to 144 cents?",
+            "task_spec": "What was the date of the rate correction to 144 cents?"
           },
           "reference_steps": [
             {
@@ -2044,7 +2120,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2083,11 +2159,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "What was the date of the rate correction to 144 cents?"
+          "user_prompt": "What date corresponds to the rate correction to 144 cents?"
         },
         {
           "ask_reply": null,
-          "canonical_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+          "canonical_spec": "I need the effective date followed by the other date for the correction to 144 cents.",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -2116,6 +2192,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 6,
+            "canonical_body": 2,
+            "prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first.",
+            "task_spec": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
           },
           "reference_steps": [
             {
@@ -2172,7 +2254,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "product_analyst",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2212,7 +2294,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "For the audit record, give me both dates on that correction to 144 cents, effective date first."
+          "user_prompt": "I’d like the effective date followed by the other date for the correction to 144 cents."
         }
       ],
       "schema_archetype": "niche_software_ops",
@@ -2251,7 +2333,7 @@
       "nodes": [
         {
           "ask_reply": "Give the count for each date in chronological order.",
-          "canonical_spec": "How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?",
+          "canonical_spec": "I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. How many distinct participants did we have each day?",
           "coord": {
             "branch_slot": 0,
             "depth": 0,
@@ -2288,6 +2370,12 @@
             ],
             "target_cardinality": "read_projection"
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?",
+            "task_spec": "How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -2311,19 +2399,7 @@
                 "harvest": "R2a_probe_after_catalog"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"trial_day_rollups\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2c_probe_second_table_cold_join"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"trial_windows\";"
+              "payload": "DESCRIBE \"trial_day_rollups\", \"trial_windows\";"
             },
             {
               "driver_effect": {
@@ -2379,7 +2455,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2412,11 +2488,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "How many distinct testers were counted on each day of trial Pilot Juniper-39, October 30 and 31?"
+          "user_prompt": "I’m reviewing the daily attendance for trial Pilot Juniper-39 on October 30 and 31. Enumerate the daily totals, counting a person just once within each day."
         },
         {
           "ask_reply": "Give the tight inclusive minimum and maximum supported by the two daily counts and applicable roster.",
-          "canonical_spec": "How many different testers did those two days reach altogether?",
+          "canonical_spec": "Now take those two days as one interval. How many different people took part overall?",
           "coord": {
             "branch_slot": 0,
             "depth": 1,
@@ -2441,6 +2517,12 @@
               ]
             }
           },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "How many different testers did those two days reach altogether?",
+            "task_spec": "How many different testers did those two days reach altogether?"
+          },
           "reference_steps": [
             {
               "driver_effect": {
@@ -2452,19 +2534,7 @@
                 "harvest": "R2b_probe_on_join_followup"
               },
               "mode": "Probe",
-              "payload": "DESCRIBE \"assignment_registers\";"
-            },
-            {
-              "driver_effect": {
-                "execute": {
-                  "ask_reply": null
-                }
-              },
-              "harvest_role": {
-                "harvest": "R2b_probe_on_join_followup"
-              },
-              "mode": "Probe",
-              "payload": "DESCRIBE \"test_assignments\";"
+              "payload": "DESCRIBE \"assignment_registers\", \"test_assignments\";"
             },
             {
               "driver_effect": {
@@ -2637,7 +2707,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2675,11 +2745,11 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "How many different testers did those two days reach altogether?"
+          "user_prompt": "Now take those two days as one interval. Could you give me the total reach without counting anyone twice?"
         },
         {
           "ask_reply": "Keep the threshold at 100 and report what the retained records establish.",
-          "canonical_spec": "Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?",
+          "canonical_spec": "This is about distinct participants across both days together. Do the retained records establish that at least 100 people took part?",
           "coord": {
             "branch_slot": 0,
             "depth": 2,
@@ -2709,6 +2779,12 @@
               }
             ],
             "target_cardinality": "read_projection"
+          },
+          "public_commission_source": {
+            "available_bodies": 7,
+            "canonical_body": 1,
+            "prompt": "Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?",
+            "task_spec": "Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?"
           },
           "reference_steps": [
             {
@@ -2842,7 +2918,7 @@
             "actor": {
               "actor_traits": [],
               "language": "English",
-              "persona": "direct_engineer",
+              "persona": "casual_teammate",
               "schema_visibility": "blind_domain_concepts"
             },
             "channel": "human_colleague"
@@ -2882,7 +2958,7 @@
             }
           },
           "turn_hazards": [],
-          "user_prompt": "Do the retained records substantiate a claim of at least 100 distinct testers across the two days of that trial?"
+          "user_prompt": "Do the retained records substantiate a claim of no fewer than 100 distinct testers across the two days of that trial?"
         }
       ],
       "schema_archetype": "niche_software_ops",
