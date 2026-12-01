@@ -506,6 +506,14 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
     for (plan, post_think) in [(&post, true), (&base, false)] {
         let routing = plan.lowered().bank_routing.as_ref().unwrap();
         assert_eq!(routing.steered_banks.contains(&CartridgeBank::ThinkingStance), post_think);
+        let measured=plan.native_measurement_duties();
+        for (habit,name) in portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT {
+            assert_eq!(measured.iter().filter(|d|d.name==name && d.mount==portia_core::MountPolicy::DynamicBank(CartridgeBank::ThinkingStance)
+                && d.duty==Some(SqlMeasurementDuty::PrecommitmentHabit{habit})).count(),usize::from(post_think));
+        }
+        for duty in [SqlMeasurementDuty::ColdUninspectedHeadwind,SqlMeasurementDuty::WarmPriorThoughtHeadwind] {
+            assert_eq!(measured.iter().filter(|d|d.duty.as_ref()==Some(&duty) && d.mount==portia_core::MountPolicy::DynamicBank(CartridgeBank::ThinkingStance)).count(),usize::from(post_think));
+        }
         let stance = plan.stance.as_ref().unwrap();
         let card = stance.clipboard.as_ref().unwrap();
         assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));

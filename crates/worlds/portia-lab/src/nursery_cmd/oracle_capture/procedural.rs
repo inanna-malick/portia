@@ -37,7 +37,7 @@ pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
 
 #[derive(Clone, serde::Serialize)]
 pub(super) struct CalibrationWorldFingerprint {
-    world_id: u32,
+    pub(super) world_id: u32,
     pack: portia_nursery::procedural_sql::PhysicalLexiconPack,
     seed: u64,
     episode_index: usize,

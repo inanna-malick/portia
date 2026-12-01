@@ -408,7 +408,7 @@ pub(in crate::nursery_cmd::oracle_capture) struct RejectedThinkingSite {
 }
 
 impl RejectedThinkingSite {
-    pub(in crate::nursery_cmd::oracle_capture) fn cold_catalog_root(&self, tree:&ScenarioBranchTree) -> anyhow::Result<Option<&str>> {
+    pub(in crate::nursery_cmd::oracle_capture) fn cold_catalog_root<'a>(&self, tree:&'a ScenarioBranchTree) -> anyhow::Result<Option<&'a str>> {
         use portia_nursery::procedural_sql::StepHarvestRole;
         if self.tree_id != tree.tree_id || self.reference_step != 0 || self.rule != EpistemicRuleTag::R1ProbeCatalogInitial
             || self.variant != CalibrationTrajectoryVariant::CanonicalPrimary { return Ok(None); }
@@ -418,7 +418,7 @@ impl RejectedThinkingSite {
         }
         let trajectory=CaptureTrajectory::new(tree,node,self.variant,0)?;
         anyhow::ensure!(self.trajectory_id == trajectory.trajectory_id, "rejected thought trajectory changed before replay");
-        Ok(Some(&self.trajectory_id))
+        Ok(Some(&node.user_prompt))
     }
 }
 
@@ -815,6 +815,58 @@ mod router_ranking_tests {
             epistemic: None, outlier: None, result_selector: None, model_mode: None, expected_mode: rule.expected_mode::<Mode>(), model_agrees: None,
             generated_plan_line: String::new(), thinking_entry_layers: Default::default(), post_think: None,
         }
+    }
+
+    #[test]
+    fn early_thought_grades_bind_to_the_immediate_ancestor_and_actual_next_token() -> anyhow::Result<()> {
+        use crate::nursery_cmd::oracle_capture::harvester::tape::{EntryDuty,ThoughtLineage};
+        use portia_compiler::cartridge_compile::gpu_fit::EvidenceRole;
+        use portia_core::{CartridgeBank,PrefillSegmentKind,TokenId,domain::epistemic::Visibility};
+        use portia_runtime::{CalibrationThoughtEmission,CalibrationThinkingTrace,EpisodeSpanKind as K};
+        use serde_json::json;
+        let open=TokenId::new(99);
+        let user=K::UserPromptSegment{turn_index:0,segment:PrefillSegmentKind::User,access_change:None};
+        let thought=|turn_index|K::AssistantCollapsedSpan{turn_index,collapsed_index:0};
+        let span=|kind:K,bank:&str,ids:&[u32]|json!({"kind":kind,"pen":"HarnessPen","requested_bank":bank,"resolved_bank":"Base","token_ids":ids,"text":"fixture"});
+        let ids=[10,21,22,23,24,25,99]; let other=[10,21,22,28,24,25,99];
+        let tape:OperationalTape=serde_json::from_value(json!({
+            "schema_version":2,"spans":[span(user.clone(),"Prefill:User",&[1,2]),span(thought(0),"ThinkingStance",&ids),
+                span(user.clone(),"Prefill:User",&[3]),span(thought(1),"ThinkingStance",&other),span(user,"Prefill:User",&[8])],
+            "prefixes":[{"span":0,"parent":null},{"span":1,"parent":0},{"span":2,"parent":1},{"span":4,"parent":null}],
+            "driver_replies":{}}))?;
+        let decision=|cold:bool,hist,observed|->anyhow::Result<OracleDecision>{
+            let rule=if cold{EpistemicRuleTag::R1ProbeCatalogInitial}else{EpistemicRuleTag::R3bReadOnFollowupPrompt};
+            let mut d=supervised_decision(rule,713);
+            d.entry=if cold{CaptureEntry::Cold}else{CaptureEntry::Warm};
+            d.observed_choice=observed;
+            d.epistemic=Some(portia_sql::SqlDecisionEvidence{rule,visibility:if cold{Visibility::Uninspected}else{Visibility::EvidenceObserved},outlier:None}.epistemic_reading());
+            let i=if cold{1}else{3};
+            d.tape=Some(serde_json::from_value(json!({"history":hist,"history_sha256":"fixture","entry_prompt_sha256":"fixture","entry_prompt_turn":0,"turn":[i,0,0,0],"router":{"span":0,"token":0},"payload":{"span":0,"bytes":[0,0],"tokens":[0,0]},"capture_positions":{"router_background_count":0,"plan_tokens":null,"payload_offsets":[]}}))?);
+            let tokens=if cold{ids}else{other};
+            d.post_think=Some(CalibrationThinkingTrace{teacher_forced:false,token_ids:tokens.to_vec(),model_emission:Some(CalibrationThoughtEmission{stop_reason:None,span_tokens:Some([1,7]),text:String::new(),token_ids:tokens[1..].to_vec()}),text:String::new()});
+            Ok(d)
+        };
+        let prior=decision(true,0,ObservedRouterChoice::Mode(Mode::Probe))?;
+        let lineage=ThoughtLineage::new(std::slice::from_ref(&prior));
+        for (choice,roles) in [(Mode::Abstain,vec![EvidenceRole::Positive]),(Mode::Probe,vec![EvidenceRole::Negative]),(Mode::Result,vec![])] {
+            let d=decision(true,0,ObservedRouterChoice::Mode(choice))?;
+            let rows=tape.entry_observations(&d,&lineage,open)?;
+            assert_eq!(rows.iter().filter(|r|r.duty==EntryDuty::Cold).map(|r|r.role).collect::<Vec<_>>(),roles);
+            assert!(rows.iter().all(|r|r.spans.last().unwrap().token_ids==[10]));
+        }
+        let warm=decision(false,2,ObservedRouterChoice::Mode(Mode::Probe))?;
+        let rows=tape.entry_observations(&warm,&lineage,open)?;
+        assert_eq!(rows.iter().map(|r|r.ordinal).collect::<Vec<_>>(),[0,1]); // third sampled token diverges
+        assert!(rows.iter().all(|r|r.duty==EntryDuty::Warm && r.role==EvidenceRole::Positive && r.spans.last().unwrap().requested_bank==CartridgeBank::ThinkingStance));
+        assert_eq!(rows[1].spans.last().unwrap().token_ids,[10,21]);
+        let healthy=decision(false,2,ObservedRouterChoice::Mode(Mode::Read))?;
+        assert_eq!(tape.entry_observations(&healthy,&lineage,open)?.iter().filter(|r|r.duty==EntryDuty::Warm && r.role==EvidenceRole::Negative).count(),4);
+        let side_branch=decision(true,3,ObservedRouterChoice::Mode(Mode::Probe))?;
+        let foreign=ThoughtLineage::new(std::slice::from_ref(&side_branch));
+        assert!(tape.entry_observations(&warm,&foreign,open)?.is_empty());
+        let unknown=decision(false,2,ObservedRouterChoice::MissingRanking)?;
+        assert!(tape.entry_observations(&unknown,&lineage,open)?.is_empty());
+        Ok(())
     }
 
     #[test]

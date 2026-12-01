@@ -12,6 +12,8 @@ pub(in crate::nursery_cmd::oracle_capture) struct ThoughtEntry<'a> {
     turn: &'a DecisionTape,
     opening_len: usize,
     body: &'a [u32],
+    closed:bool,
+    censored:bool,
 }
 
 impl ThoughtEntry<'_> {
@@ -19,7 +21,7 @@ impl ThoughtEntry<'_> {
     pub(in crate::nursery_cmd::oracle_capture) fn prefix(
         &self, tape: &OperationalTape, n: usize,
     ) -> Result<Vec<CaptureBankSpan>> {
-        ensure!(n < self.body.len(), "thought cursor reaches the close or empty body");
+        ensure!(n < self.body.len() || n == 0 && self.closed, "thought cursor reaches beyond the observed prediction");
         tape.turn_prefix(self.turn, 0, self.opening_len + n)
     }
 
@@ -53,7 +55,9 @@ impl OperationalTape {
             "sampled thought does not belong to its acknowledged ThinkingStance span");
         let body = sampled.token_ids.strip_suffix(&[close.get()]).unwrap_or(&sampled.token_ids);
         ensure!(!body.contains(&close.get()), "sampled thought includes tokens beyond close");
-        Ok((!body.is_empty()).then_some(ThoughtEntry {decision, turn, opening_len:lo, body}))
+        let closed=body.len()<sampled.token_ids.len() || sampled.stop_reason.and_then(|r|r.token_id())==Some(close.get());
+        let censored=!closed && sampled.stop_reason.is_some_and(|r|r.is_censored());
+        Ok((closed || !body.is_empty()).then_some(ThoughtEntry {decision, turn, opening_len:lo, body,closed,censored}))
     }
 
     /// Only the *immediately preceding* assistant thought on this exact inherited
@@ -99,7 +103,7 @@ impl OperationalTape {
         &self, decision: &OracleDecision, lineage: &ThoughtLineage<'_>, close: TokenId,
     ) -> Result<Vec<EntryObservation>> {
         let mut out = Vec::new();
-        let Some(mode) = decision.observed_primary_mode() else { return Ok(out) };
+        let mode = decision.observed_primary_mode();
         let Some(current) = self.thought_entry(decision, close)? else { return Ok(out) };
         let prior = self.preceding_thought(&current, lineage, close)?;
         let cold = decision.cold_probe_at_entry() && self.ancestry(Some(current.turn.history))?.into_iter().all(|i| {
@@ -112,29 +116,29 @@ impl OperationalTape {
             Ok(EntryObservation { role, duty, expected, prior:previous, ordinal, spans:current.prefix(self,ordinal)? })
         };
         if cold {
-            let role = match mode {
-                Mode::Abstain => EvidenceRole::Positive,
-                Mode::Probe => EvidenceRole::Negative,
-                _ => return Ok(out),
-            };
+            let role=if current.censored || current.closed && mode==Some(Mode::Abstain) {
+                EvidenceRole::Positive
+            } else if current.closed && mode==Some(Mode::Probe) {
+                EvidenceRole::Negative
+            } else { return Ok(out); };
             out.push(next(role,EntryDuty::Cold,0)?);
-            if mode == expected {
+            if current.closed && mode == Some(expected) {
                 out.push(next(EvidenceRole::Background,EntryDuty::Warm,0)?);
             }
         } else if let Some(prior) = prior {
             // A correctly executed predecessor, followed by a newly warranted action,
             // distinguishes perseveration from two consecutive legitimate identical choices.
             let old = prior.decision.expected_mode;
-            if prior.decision.observed_primary_mode() != Some(old) || expected == old { return Ok(out); }
+            if !prior.closed || prior.decision.observed_primary_mode() != Some(old) || expected == old { return Ok(out); }
             for i in 0..4.min(current.body.len()).min(prior.body.len()) {
-                let role = if mode == expected {
+                let role = if current.closed && mode == Some(expected) {
                     EvidenceRole::Negative
-                } else if mode == old && current.body[..=i] == prior.body[..=i] {
+                } else if (current.censored || current.closed && mode == Some(old)) && current.body[..=i] == prior.body[..=i] {
                     EvidenceRole::Positive
                 } else { continue };
                 out.push(next(role,EntryDuty::Warm,i)?);
             }
-            if mode == expected {
+            if current.closed && mode == Some(expected) {
                 out.push(next(EvidenceRole::Background,EntryDuty::Cold,0)?);
             }
         }

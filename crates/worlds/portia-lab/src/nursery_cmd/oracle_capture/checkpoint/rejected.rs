@@ -145,20 +145,20 @@ impl Checkpoints {
             let unit=units.get(record.unit_index).context("rejected tree outside the current harvest")?;
             ensure!(serde_json::to_value(&unit.fold)?==record.world && record.fold==unit.fold.fold(),
                 "rejected thought has foreign pack/world/fold");
-            if record.cursor.cold_catalog_root(&unit.tree)?.is_none(){ continue; }
+            let Some(prompt)=record.cursor.cold_catalog_root(&unit.tree)? else {continue};
             let obs=record.observation;
             if !obs.emission.stop_reason.is_some_and(|r|r.is_censored()) {continue;}
             let [lo,hi]=obs.emission.span_tokens.context("censored thought lacks measured cursor range")?;
-            ensure!(obs.turn_index==0 && obs.requested_bank==CartridgeBank::ThinkingStance && obs.resolved_bank==CartridgeBank::Base
+            ensure!(obs.requested_bank==CartridgeBank::ThinkingStance && obs.resolved_bank==CartridgeBank::Base
                 && obs.thinking_token_ids.get(..lo)==Some(&opening) && hi==obs.thinking_token_ids.len()
                 && obs.thinking_token_ids.get(lo..hi)==Some(&obs.emission.token_ids) && hi>lo,
                 "rejected cold prefix does not end at a genuine budget-censored thought");
             let mut spans:Vec<CaptureBankSpan>=Vec::new();
-            let mut saw_prompt=false;
+            let mut prompt_wire=String::new();
             for s in obs.history_spans {
                 match s.kind {
-                    EpisodeSpanKind::EnvironmentSocket{turn_index:0,..}=>(),
-                    EpisodeSpanKind::UserPromptSegment{turn_index:0,..}=>saw_prompt=true,
+                    EpisodeSpanKind::EnvironmentSocket{..}=>(),
+                    EpisodeSpanKind::UserPromptSegment{..}=>prompt_wire.push_str(&s.text),
                     _=>anyhow::bail!("rejected cold root has inherited assistant or tool history"),
                 }
                 ensure!(s.resolved_bank==CartridgeBank::Base && !s.token_ids.is_empty()
@@ -170,7 +170,7 @@ impl Checkpoints {
                     spans.push(CaptureBankSpan{bank:s.resolved_bank,requested_bank:s.requested_bank,token_ids:s.token_ids});
                 }
             }
-            ensure!(saw_prompt,"rejected cold attempt lacks an actual user task");
+            ensure!(prompt_wire==portia_runtime::format_task_user_prompt_envelope(prompt,None),"rejected cold attempt differs from the authenticated user task");
             spans.push(CaptureBankSpan{bank:obs.resolved_bank,requested_bank:obs.requested_bank,token_ids:opening.clone()});
             rows.push((unit.fold.world_id,spans));
         }
