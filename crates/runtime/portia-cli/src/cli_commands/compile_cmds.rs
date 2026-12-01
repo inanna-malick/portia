@@ -98,6 +98,8 @@ pub struct CartridgeFingerprintSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank_release_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrent_shutter_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
 }
 
@@ -146,6 +148,9 @@ pub struct CompileArgs {
     /// Enumerate physical probe sites and causal predecessor allocations before fitting.
     #[arg(long, requires="input_json", conflicts_with_all=["emit_circuit_plan","emit_fit_request","fit_response"])]
     pub emit_placement_request: bool,
+    /// Resolve a RailCapturePlan against the original and producer-installed checkpoints.
+    #[arg(long,requires="input_json",conflicts_with_all=["emit_placement_request","emit_circuit_plan","compilation_mode"])]
+    pub emit_rail_capture_request: bool,
     /// Re-elaborate the current SQL recipe for the captured sites against the original checkpoint.
     #[arg(long, requires_all = ["emit_circuit_plan", "input_json"])]
     pub refresh_sql_recipe: bool,
@@ -158,6 +163,18 @@ pub fn compile_subcommand(args: &CompileArgs) -> Result<()> {
     let t0 = std::time::Instant::now();
     let input = args.input_json.as_deref();
     let out_json = Path::new(&args.out_json);
+    if args.emit_rail_capture_request {
+        let input=input.context("rail request requires a capture plan")?;
+        let base=input.parent().unwrap_or(Path::new("."));
+        let plan=serde_json::from_reader(std::fs::File::open(input)?)?;
+        let request=portia_compiler::export_safetensors::prepare_rail_capture(&plan,base)?;
+        let parent=out_json.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let out=tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(out.as_file(),&request)?;
+        out.as_file().sync_all()?;
+        out.persist_noclobber(out_json)?;
+        return Ok(());
+    }
     let model = args.model.as_deref();
     anyhow::ensure!(
         model.is_none() || (args.emit_circuit_plan && input.is_none()),
@@ -464,6 +481,7 @@ fn fingerprint_with_evidence(
                 manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
                 placement_custody,
                 bank_release_sha256: None,
+                recurrent_shutter_sha256: None,
                 checkpoint_compatibility: provenance.compatibility_key.as_deref().cloned(),
                 provenance,
                 base_intermediate_size: 0,
@@ -487,6 +505,7 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Layer,
                     placement_custody,
+                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
                     bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,
@@ -515,6 +534,7 @@ fn fingerprint_with_evidence(
                 CartridgeFingerprintSummary {
                     manifest_kind: CartridgeManifestTopologyKind::Site,
                     placement_custody,
+                    recurrent_shutter_sha256: explicit_model.filter(|m|m.is_dir()).and(manifest.bank_release.as_ref()).map(|r|r.recurrent_shutter_sha256()).transpose()?.flatten(),
                     bank_release_sha256: explicit_model.filter(|m| m.is_dir()).and(manifest.bank_release.as_ref()).map(|r| r.replay_sha256.clone()),
                     provenance,
                     base_intermediate_size: manifest.base_intermediate_size,

@@ -92,3 +92,4 @@ Native category realization returns typed coefficients, diagnostics and control 
 
 The same installed-rail verifier checks entire checkpoint custody and reads the producer's installed SwiGLU bytes for pre-MLP consumers. Paired cold/warm disarmed matrices have one ordered full-output-vocabulary logit row at each registered probe (up to 256 effective IDs per prefix); the hidden-state rail check covers every effective input ID at each prefix. The static semantic clipboard binds its fitted stages, BF16 coefficients, source substrate and exact native receiver; the stock fixture compares every named tensor to an independently constructed native register.
 
+A dynamic fit targeting an installed recurrent register pins its stock replay request in `FitEvidence.recurrent_shutter_request`. The common publisher replays the measured active and off-phase interventions before sealing banks.

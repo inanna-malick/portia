@@ -124,6 +124,7 @@ pub(in crate::export_safetensors) fn semantic_fixture(
         slots.insert(
             s.id,
             FittedPinSlot {
+                phase_roles:Default::default(),
                 stage_key: stage_key.clone(),
                 controls: [card.write, card.latch, card.read, card.rail],
                 control_sha256: v.control_sha256,

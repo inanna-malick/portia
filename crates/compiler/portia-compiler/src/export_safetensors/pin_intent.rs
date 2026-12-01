@@ -21,7 +21,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-pub use transport::verify_installed_rail_producer;
+pub use transport::{prepare_rail_capture,verify_installed_rail_producer};
 
 fn digest_tensor(checkpoint: &Path, suffix: &str) -> Result<[u8; 32]> {
     let names = ["model.", "model.language_model.", "model.llm."].map(|p| format!("{p}{suffix}"));
@@ -73,6 +73,63 @@ pub(super) fn verify_signals(source: &Path, staged: &Path, specs: &[PinIntentSpe
         "staging changed native clipboard tokenizer"
     );
     Ok(())
+}
+
+/// Record phase-restricted native heads in the actual checkpoint config before
+/// the staged substrate hash is taken. Regular bank overlays never own these
+/// Q/K/V or output weights.
+pub(super) fn install_recurrent_marker(staged:&Path,specs:&[PinIntentSpec],placements:&[ClipboardSlotPlacement],executable:&str)->Result<()> {
+    use portia_arch::wire::deployment::recurrent::{RecurrentHost, RecurrentHostSlot};
+    let mut slots=Vec::new();
+    for spec in specs {
+        let RailInitPolicy::FittedSemantic(fit)=&spec.rail_init else {continue};
+        for (&id,slot) in &fit.slots {
+            if slot.phase_roles.is_empty(){continue;}
+            let pos=placements.iter().find(|p|p.id==id).context("switched slot lacks a physical location")?;
+            slots.push(RecurrentHostSlot{slot:id,layer:pos.layer,key_head:pos.key_head,value_head:pos.value_head,address:pos.address,phase_roles:slot.phase_roles.clone()});
+        }
+    }
+    if slots.is_empty(){return Ok(());}
+    let file=staged.join("config.json");
+    let mut config:serde_json::Value=serde_json::from_reader(File::open(&file)?)?;
+    let parent=config.as_object_mut().context("invalid native checkpoint config")?;
+    if let Some(prior)=parent.get("portia_recurrent_host"){
+        let old:RecurrentHost=serde_json::from_value(prior.clone())?;
+        old.validate()?;
+        slots.extend(old.slots);
+    }
+    slots.sort_by_key(|s|s.slot);
+    let marker=RecurrentHost{pin_executable_sha256:executable.into(),slots};
+    marker.validate()?;
+    parent.insert("portia_recurrent_host".into(),serde_json::to_value(marker)?);
+    let bytes=serde_json::to_vec_pretty(&config)?;
+    // Private staging may share unmodified files. Replace the inode, never
+    // truncate a hardlink to the input checkpoint.
+    use std::io::Write;
+    let mut tmp=tempfile::NamedTempFile::new_in(staged)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(file)?;
+    Ok(())
+}
+
+/// A same-layer MLP executes after the register reads its input. Widening
+/// earlier MLPs with zero tails preserves the incoming mathematical map;
+/// numerical transport still passes the stock BF16 guard.
+fn compatible_edits(plan:&CheckpointPatchPlan,receiver:usize)->bool{
+    use safetensors_surgeon::{RowFill,ColFill,TensorEdit};
+    plan.edits().iter().all(|(name,edit)|{
+        let Some((_,suffix))=name.split_once("layers.") else{return false;};
+        let Some((index,op))=suffix.split_once('.') else{return false;};
+        let Ok(layer)=index.parse::<usize>() else{return false;};
+        if layer>receiver || (layer==receiver && op.starts_with("mlp.")) {return true;}
+        if !op.starts_with("mlp."){return false;}
+        match edit{
+            TensorEdit::AppendRows2D{fill:RowFill::Zeros{..}} | TensorEdit::AppendCols2D{fill:ColFill::Zeros{..}}=>true,
+            TensorEdit::AppendRows2D{fill:RowFill::Values{data,..}} | TensorEdit::AppendCols2D{fill:ColFill::Values{data,..}} =>data.iter().all(|v|*v==0.),
+            _=>false,
+        }
+    })
 }
 
 fn lexical(driver: &PulseDriver) -> Result<&std::collections::BTreeMap<String, u32>> {
@@ -132,7 +189,7 @@ pub(super) fn lower(
                     "semantic native source differs from fitted checkpoint"
                 );
                 ensure!(
-                    plan.edits().is_empty() && specs.iter().all(|s| s.layer.get() >= layer),
+                    compatible_edits(&plan,layer) && specs.iter().all(|s| s.layer.get() >= layer),
                     "semantic receiver predates a concurrent upstream edit"
                 );
                 if let Some(w) = &f.rail {
@@ -154,7 +211,7 @@ pub(super) fn lower(
                 // that write back to the residual. Mount/compose those first and
                 // collect this receiver against that actual precursor.
                 ensure!(
-                    plan.edits().is_empty() && specs.iter().all(|s| s.layer.get() >= layer),
+                    compatible_edits(&plan,layer) && specs.iter().all(|s| s.layer.get() >= layer),
                     "physical consumer capture predates a concurrent upstream edit"
                 );
                 transport::receiver(

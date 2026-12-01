@@ -38,6 +38,9 @@ pub enum PinReadout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FittedPinSlot {
+    /// Nonempty phase roles require separately switched physical upstream slots.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub phase_roles:BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     pub stage_key: String,
     pub controls: [Vec<f32>; 4],
     pub control_sha256: String,
@@ -66,12 +69,12 @@ impl FittedPinReceiver {
         receipt: &super::fitting::CompilationReceipt,
     ) -> Result<(), V2CompilerError> {
         use super::fitting::FitDisposition;
-        let transaction=receipt.numerical.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("semantic PinIntent requires a numerical fit transaction".into()))?;
+        let numerical = receipt.numerical.as_ref().ok_or_else(|| V2CompilerError::WireIntegrity("semantic PinIntent requires a numerical fit transaction".into()))?;
         if self.plan_sha256 != receipt.plan_sha256
             || self.capture_sha256 != receipt.capture_sha256
-            || self.request_sha256 != transaction.request_sha256
-            || self.response_sha256 != transaction.response_sha256
-            || self.coefficients_sha256 != transaction.coefficients_sha256
+            || self.request_sha256 != numerical.request_sha256
+            || self.response_sha256 != numerical.response_sha256
+            || self.coefficients_sha256 != numerical.coefficients_sha256
             || self.slots.values().any(|s| {
                 !matches!(
                     receipt.stages.get(&s.stage_key),
@@ -119,6 +122,7 @@ pub struct PinIntentSpec {
 
 #[derive(Serialize)]
 pub(crate) struct PinWeights<'a> {
+    phase_roles:&'a BTreeMap<portia_core::CartridgeBank,super::deployment::recurrent::ShutterRole>,
     controls: &'a [Vec<f32>; 4],
     readout: &'a [f32],
 }
@@ -149,6 +153,7 @@ impl PinIntentSpec {
                         (
                             id,
                             PinWeights {
+                                phase_roles:&v.phase_roles,
                                 controls: &v.controls,
                                 readout: &v.readout,
                             },

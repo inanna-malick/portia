@@ -29,6 +29,22 @@ class VerifiedBankReleaseTests(unittest.TestCase):
         self.raw = {"bank_release": self.release, "compilation": {"mode": "release_sealed"},
                     "widened_slots": 0, "base_intermediate_size": 8, "banks": {}}
 
+    def test_resident_register_requires_a_verified_shutter_at_every_mount(self):
+        from worker_common.checkpoint.verified_banks import require_recurrent_release
+        host = {"pin_executable_sha256": "c" * 64, "slots": [{"address": 0}]}
+        config = self.checkpoint / "config.json"
+        config.write_text(json.dumps({"portia_recurrent_host": host}))
+        for raw in (None, {}, self.raw):
+            with self.assertRaises(ValueError):
+                require_recurrent_release(raw, self.checkpoint)
+        self.release.update(installed_substrate={"recurrent_host": host}, recurrent_shutters={"request_sha256": "d" * 64})
+        self.assertEqual(require_recurrent_release(self.raw, self.checkpoint), host)
+        with self.assertRaises(ValueError):
+            require_recurrent_release(self.raw, self.checkpoint, SimpleNamespace(portia_recurrent_host={"pin_executable_sha256": "0"*64}))
+        config.write_text("{}")
+        with self.assertRaises(ValueError):
+            require_recurrent_release(self.raw, self.checkpoint)
+
     def stage(self):
         data = json.dumps(self.raw).encode()
         self.path.write_bytes(data)

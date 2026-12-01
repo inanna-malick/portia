@@ -446,6 +446,7 @@ fn qwen3_family_resolution_model_type_conflict_and_r2_19_measured_hello_witness(
         num_key_value_heads: 8,
         head_dim: 128,
         vocab_size: 151_936,
+        resident_pin_sha256: None,
         mounted_banks_sha256: None,
         eos_token_ids: vec![151_645, 151_643],
         capabilities: BTreeSet::from(["generate_raw_tokens".into(), "inspect_bf16_forward".into()]),
