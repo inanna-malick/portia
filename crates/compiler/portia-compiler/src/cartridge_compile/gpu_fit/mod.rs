@@ -6,13 +6,13 @@ mod types;
 pub use types::*;
 impl FitEvidence {
     pub fn is_empty(&self) -> bool {
-        self.native_source.is_none() && self.physical_histories.is_empty() && self.operands.is_none()
+        self.phase_carriers.is_empty() && self.native_source.is_none() && self.physical_histories.is_empty() && self.operands.is_none()
             && self.recurrent_shutter_request.is_none()
             && self.stages.is_empty()
             && self.pin_rails.is_empty()
             && self.stage_replay.is_none()
             && self.installed_substrate_sha256.is_none()
-            && self.paired_midpoints.is_empty()
+            && self.paired_midpoints.is_empty() && self.post_think_readouts.is_empty()
     }
 }
 mod prepare;

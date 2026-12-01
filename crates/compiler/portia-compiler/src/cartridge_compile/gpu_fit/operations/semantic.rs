@@ -60,7 +60,7 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
         matches!(
             (&declared.rail_init, declared.layer.get()),
             (RailInitPolicy::DirectNative, 0) | (RailInitPolicy::Token0SwiGlu, 1..)
-        ) && evidence.pin_rails.contains_key(leaf) == (declared.layer.get() > 0),
+        ) && (declared.layer.get() > 0 || !evidence.pin_rails.contains_key(leaf)),
         "{leaf}: native rail initialization does not match its installed layer or capture"
     );
     let mut joined = WorldFolds::default();
@@ -77,6 +77,8 @@ pub(in crate::cartridge_compile::gpu_fit) fn clipboard_outcome(
             }
         }
     }
+    ensure!(declared.layer.get() == 0 || evidence.pin_rails.contains_key(leaf),
+            "{leaf}: fitted transported clipboard lacks its measured installed rail");
     ensure!(
         evidence.stage_replay.is_some(),
         "semantic clipboard needs physical per-port histories"

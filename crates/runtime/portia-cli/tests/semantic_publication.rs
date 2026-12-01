@@ -411,7 +411,7 @@ fn stock_semantic_clipboard_keeps_both_slots_and_rejects_changed_events() -> Res
         widened_slots: 8,
         placement: None,
         obligations: &[],
-        scoped_hosts: BTreeMap::new(),
+        scoped_gates: Default::default(),
     };
     let prepared = prepare_fit(&source, CompilationMode::WindTunnelRapid, root)?;
     let request = root.join("request.json");

@@ -50,9 +50,89 @@ pub struct RecurrentHostSlot {
     pub address: usize,
     pub phase_roles: BTreeMap<CartridgeBank, ShutterRole>,
 }
+/// Immutable upstream identity written before computing the installed snapshot digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NativeSourceCommitment {
+    Published {
+        source_substrate_sha256: String,
+        source_manifest_sha256: String,
+        compilation_sha256: String,
+        slot_stages_sha256: String,
+    },
+    StageProjection {
+        source_substrate_sha256: String,
+    },
+}
+
+impl NativeSourceCommitment {
+    pub fn published(
+        source_substrate_sha256: String,
+        source_manifest_sha256: String,
+        compilation: &crate::wire::fitting::CompilationReceipt,
+        slot_stages: &BTreeMap<ClipboardSlotId, String>,
+    ) -> Result<Self, V2CompilerError> {
+        if compilation.native_origin.is_some() {
+            return Err(invalid(
+                "a native installation must originate from an original static compilation",
+            ));
+        }
+        compilation.validate()?;
+        let compilation_sha256 =
+            super::hash_record(b"portia.installed.native-compilation.v1", compilation)?;
+        if slot_stages.is_empty()
+            || slot_stages.values().any(|stage| {
+                !matches!(
+                    compilation.stages.get(stage),
+                    Some(crate::wire::fitting::FitDisposition::Fitted { .. })
+                )
+            })
+        {
+            return Err(invalid("native register duty has no original fitted stage"));
+        }
+        let slot_stages_sha256 =
+            super::hash_record(b"portia.installed.native-duties.v1", slot_stages)?;
+        let source = Self::Published {
+            source_substrate_sha256,
+            source_manifest_sha256,
+            compilation_sha256,
+            slot_stages_sha256,
+        };
+        source.validate()?;
+        Ok(source)
+    }
+
+    fn validate(&self) -> Result<(), V2CompilerError> {
+        let valid = match self {
+            Self::Published {
+                source_substrate_sha256,
+                source_manifest_sha256,
+                compilation_sha256,
+                slot_stages_sha256,
+            } => [
+                source_substrate_sha256,
+                source_manifest_sha256,
+                compilation_sha256,
+                slot_stages_sha256,
+            ]
+            .into_iter()
+            .all(|sha| is_valid_sha256_hex(sha)),
+            Self::StageProjection {
+                source_substrate_sha256,
+            } => is_valid_sha256_hex(source_substrate_sha256),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid("invalid installed native source digest"))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecurrentHost {
+    pub native_source: NativeSourceCommitment,
     pub pin_executable_sha256: String,
     pub slots: Vec<RecurrentHostSlot>,
     /// Other private registers installed alongside the shutter remain observable as controls.
@@ -61,6 +141,7 @@ pub struct RecurrentHost {
 }
 impl RecurrentHost {
     pub fn validate(&self) -> Result<(), V2CompilerError> {
+        self.native_source.validate()?;
         if !is_valid_sha256_hex(&self.pin_executable_sha256) || self.slots.is_empty() {
             return Err(invalid("missing recurrent host identity"));
         }

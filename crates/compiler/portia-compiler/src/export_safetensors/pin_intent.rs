@@ -95,6 +95,7 @@ pub(super) fn install_recurrent_marker(
     specs: &[PinIntentSpec],
     placements: &[ClipboardSlotPlacement],
     executable: &str,
+    native_source: Option<portia_arch::wire::deployment::recurrent::NativeSourceCommitment>,
 ) -> Result<()> {
     use portia_arch::wire::deployment::recurrent::{RecurrentHost, RecurrentHostSlot};
     if placements.is_empty() {
@@ -133,17 +134,15 @@ pub(super) fn install_recurrent_marker(
     let parent = config
         .as_object_mut()
         .context("invalid native checkpoint config")?;
-    if let Some(prior) = parent.get("portia_recurrent_host") {
-        let old: RecurrentHost = serde_json::from_value(prior.clone())?;
-        old.validate()?;
-        slots.extend(old.slots);
-        protected_siblings.extend(old.protected_siblings);
-    } else if slots.is_empty() {
+    ensure!(!parent.contains_key("portia_recurrent_host"),
+        "additional native registers on a marked checkpoint require one original compilation covering the complete installation");
+    if slots.is_empty() {
         return Ok(());
     }
     slots.sort_by_key(|s| s.slot);
     protected_siblings.sort_by_key(|p| p.id);
     let marker = RecurrentHost {
+        native_source: native_source.context("missing original input for the switched native register")?,
         pin_executable_sha256: executable.into(),
         slots,
         protected_siblings,
