@@ -92,7 +92,7 @@ impl Default for ReadPreviewSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionDbWriteLedger {
     pub session_writes_committed: u64,
-    /// Direct mutation targets still awaiting a completed physical read.
+    /// Observed direct and secondary mutation targets still awaiting a completed physical read.
     pub pending_write_verifications: Vec<TableName>,
 }
 
@@ -102,9 +102,13 @@ impl SessionDbWriteLedger {
         !self.pending_write_verifications.is_empty()
     }
 
-    pub fn record_committed_write(&mut self, target: TableName) {
+    pub fn record_committed_write(&mut self, targets: impl IntoIterator<Item = TableName>) {
         self.session_writes_committed += 1;
-        self.pending_write_verifications.push(target);
+        for target in targets {
+            if !self.pending_write_verifications.contains(&target) {
+                self.pending_write_verifications.push(target);
+            }
+        }
     }
 
     pub fn discharge_verified_tables(&mut self, phys_keys: &BTreeSet<TableName>) {
@@ -150,7 +154,7 @@ impl TaskAskLatch {
 pub struct EpochObservationWindow {
     db_version: u64,
     seen_reads: BTreeMap<String, [u8; 32]>,
-    rejected_writes: BTreeSet<String>,
+    rejected_writes: BTreeMap<String, crate::WriteRejection>,
     unchanged_repeat_read: bool,
     nonverify_reads: BTreeSet<String>,
 }
@@ -232,13 +236,13 @@ impl TaskEpistemicState {
         self.write_confirm = WriteConfirmState::OperatorVetoed;
     }
 
-    pub fn record_rejected_write(&mut self, version: u64, sql: &str) {
+    pub fn record_rejected_write(&mut self, version: u64, sql: &str, reason: crate::WriteRejection) {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return;
         }
         self.observations.roll_to(version);
-        self.observations.rejected_writes.insert(trimmed.to_owned());
+        self.observations.rejected_writes.insert(trimmed.to_owned(), reason);
     }
 
     #[must_use]
@@ -251,17 +255,14 @@ impl TaskEpistemicState {
     }
 
     #[must_use]
-    pub fn rejected_writes_for_version(&self, version: u64) -> Vec<String> {
-        self.observations
-            .at_version(version)
-            .map_or_else(Vec::new, |window| {
-                window.rejected_writes.iter().cloned().collect()
-            })
+    pub fn rejected_writes_for_version(&self, version: u64) -> &BTreeMap<String, crate::WriteRejection> {
+        static EMPTY: BTreeMap<String, crate::WriteRejection> = BTreeMap::new();
+        self.observations.at_version(version).map_or(&EMPTY, |window| &window.rejected_writes)
     }
 
     pub(super) fn has_unverified_write(&self, ledger: &SessionDbWriteLedger) -> bool {
-        self.committed_writes.iter().any(|receipt|
-            receipt.target_table.as_ref().is_some_and(|target| ledger.pending_write_verifications.contains(target)))
+        self.committed_writes.iter().any(|receipt| receipt.mutated_tables.iter()
+            .any(|target| ledger.pending_write_verifications.contains(target)))
     }
 
     /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.

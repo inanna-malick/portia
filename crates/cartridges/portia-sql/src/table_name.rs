@@ -87,7 +87,7 @@ impl TableName {
         dialect: SqlDialectKind,
     ) -> Self {
         let normalized = match (quote_style, dialect) {
-            (None, SqlDialectKind::Sqlite | SqlDialectKind::Postgres) => value.to_lowercase(),
+            (None, SqlDialectKind::Sqlite | SqlDialectKind::Postgres) => value.to_ascii_lowercase(),
             (None, SqlDialectKind::MySql) | (Some(_), _) => value.to_string(),
         };
         Self {

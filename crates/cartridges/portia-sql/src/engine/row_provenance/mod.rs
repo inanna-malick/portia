@@ -1,5 +1,6 @@
 //! Match read results shown on the model wire to physical primary-key tuples.
 mod counterfactual;
+pub(crate) use origins::server_read_base_tables;
 pub use counterfactual::{probe_mutation, candidate_removal_matches, CandidateRemovalEffect};
 mod origins;
 pub use origins::{

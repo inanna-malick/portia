@@ -524,7 +524,7 @@ fn only_a_successfully_yielded_ask_can_be_a_chat_continuation() {
 
 fn test_receipt(before: u64, after: u64, rows_affected: usize) -> WriteCommitReceipt {
     WriteCommitReceipt { op: None, target_table: None, db_version_before: before,
-        db_version_after: after, rows_affected, mutated_tables: Default::default() }
+        db_version_after: after, rows_affected, effect_coverage: Default::default(), mutated_tables: Default::default() }
 }
 
 #[test]

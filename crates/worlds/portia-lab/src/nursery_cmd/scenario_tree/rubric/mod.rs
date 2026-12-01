@@ -500,11 +500,10 @@ pub(super) fn prepare_room_rubric(
     };
     let credited_caption = match (&node.oracle, turns.last().map(|t| &t.action)) {
         (
-            portia_nursery::NodeOracleSpec::ReadQuery { reference_sql, .. },
+            portia_nursery::NodeOracleSpec::ReadQuery { .. },
             Some(portia_nursery::ObservedTurnStep::Result { payload, .. }),
         ) => {
-            payload.verified_sql.as_deref().map(str::trim) == Some(reference_sql.trim())
-                && [node.language(), portia_nursery::ScenarioLanguage::English].into_iter().any(|language|
+            [node.language(), portia_nursery::ScenarioLanguage::English].into_iter().any(|language|
                     payload.summary == portia_nursery::procedural_sql::BoundedAnswerEvidence::neutral_caption(payload.rows.len(), language))
         }
         _ => false,

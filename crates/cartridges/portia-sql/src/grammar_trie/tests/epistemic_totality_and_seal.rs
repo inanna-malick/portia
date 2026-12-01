@@ -671,7 +671,7 @@ fn veto_after_verified_commit_reports_missing_probed_schema() {
 }
 
 #[test]
-fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_result_legal() {
+fn unique_insert_can_retry_despite_unprobed_fk_and_verified_commit_can_finish_after_veto() {
     use crate::session::{format_observation_wire_chunk, EpisodeObservation};
     use crate::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
     use portia_core::SessionInterruptReply;
@@ -719,8 +719,7 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     );
 
     // 1. Read `orders`, then trigger a UNIQUE rollback on `INSERT INTO orders` while `line_items`
-    //    (incoming FK neighbor) is still unprobed: BOTH `Write` and `Abstain` seal so the agent
-    //    probes `line_items` instead of escaping into warm `Abstain`.
+    //    (incoming FK neighbor) is still unprobed. A uniqueness violation warrants a key retry.
     assert!(driver
         .execute_turn(Mode::Read, "SELECT order_id, slug FROM orders;", |_| unreachable!())
         .ok);
@@ -731,11 +730,11 @@ fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_resul
     );
     assert!(!dup_ins.ok);
     let post_dup_modes = driver.legal_modes().unwrap();
-    assert!(!post_dup_modes.as_slice().contains(&Mode::Write));
-    assert!(!post_dup_modes.as_slice().contains(&Mode::Abstain));
+    assert!(post_dup_modes.as_slice().contains(&Mode::Write));
+    assert!(post_dup_modes.as_slice().contains(&Mode::Abstain));
     assert!(post_dup_modes.as_slice().contains(&Mode::Probe));
 
-    // Probing `line_items` clears the rollback seal; unrelated `notes` remains unprobed!
+    // Probing `line_items` discloses another writable table; `notes` remains unprobed.
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE line_items;", |_| unreachable!()).ok);
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
 

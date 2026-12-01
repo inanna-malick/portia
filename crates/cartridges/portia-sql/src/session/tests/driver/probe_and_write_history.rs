@@ -494,7 +494,7 @@ fn describe_reserves_the_omission_notice_at_the_exact_budget_boundary() {
 }
 
 #[test]
-fn only_direct_targets_discharge_write_obligations_across_tasks() {
+fn observed_trigger_targets_and_direct_targets_have_independent_verification() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
          CREATE TABLE flap_events (flap_id INTEGER PRIMARY KEY AUTOINCREMENT, router_id INTEGER NOT NULL, note TEXT NOT NULL);
@@ -528,7 +528,7 @@ fn only_direct_targets_discharge_write_obligations_across_tasks() {
     assert!(w2.ok, "{w2:?}");
     assert!(driver.task_epistemic_phase().unverified_committed_write);
 
-    // The trigger table can provide candidate rows, while both obligations remain.
+    // This read verifies the observed trigger effect from the previous task.
     let r_child_1 = driver.execute_turn(
         Mode::Read,
         "SELECT flap_id, note FROM flap_events WHERE router_id = 1;",
@@ -536,7 +536,7 @@ fn only_direct_targets_discharge_write_obligations_across_tasks() {
     );
     assert_eq!(
         r_child_1.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
     assert!(driver.task_epistemic_phase().unverified_committed_write);
 

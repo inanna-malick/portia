@@ -210,6 +210,9 @@ fn begin_new_task_resets_read_purpose_and_trigger_touched_versions_advance() {
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
 
+    let side_effect = driver.execute_turn(Mode::Read, "SELECT val FROM b WHERE id = 1", |_| unreachable!());
+    assert_eq!(side_effect.operation, Some(ObservationOperation::SqlRead(ReadPurpose::Verification)));
+
     let w_b = driver.execute_turn(Mode::Write, "UPDATE b SET val = 100 WHERE id = 1", |_| {
         Ok(portia_core::SessionInterruptReply::ApproveWrite)
     });

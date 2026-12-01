@@ -71,6 +71,7 @@ impl<'a> QueryBinder<'a> {
             }
         }
         BoundReadQuery {
+            projected_origins: root_acc.output_origins.into_iter().map(|(_, output)| output.origins).collect(),
             column_refs,
             referenced_tables,
             referenced_qualified_tables,
