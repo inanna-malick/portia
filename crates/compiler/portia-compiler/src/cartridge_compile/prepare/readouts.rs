@@ -62,6 +62,15 @@ impl CompileCartridgeInputSpec {
     /// identity and final RMSNorm against the installed checkpoint when supplied.
     pub fn hydrate_fit_readouts(&mut self, input: &Path, installed: Option<&Path>) -> Result<()> {
         if self.compiler_weight_geometry.is_none() {
+            ensure!(
+                self.fit_evidence.post_think_readouts.is_empty()
+                    && !self
+                        .obligations
+                        .iter()
+                        .flatten()
+                        .any(|ob| ob.readout_contrast.is_some()),
+                "submitted SQL contrasts require captured output-head geometry"
+            );
             return Ok(());
         }
         super::sidecar_hydration::hydrate_sql_sidecar_if_present(self, input)?;
@@ -73,6 +82,20 @@ impl CompileCartridgeInputSpec {
             .map(|path| geometry.verify_installed_readouts(path))
             .transpose()?;
         let modes = geometry.optional_mode_readouts(geometry.rmsnorm_convention)?;
+        for leaf in self.fit_evidence.post_think_readouts.keys() {
+            let contrast = self
+                .fit_evidence
+                .post_think_readout(leaf)?
+                .context("missing registered PostThink contrast")?;
+            let direction = geometry.try_token_readout(&contrast)?;
+            self.fit_evidence.measured_readouts.insert(
+                leaf.clone(),
+                MeasuredSqlReadout {
+                    direction,
+                    contrast: Some(contrast),
+                },
+            );
+        }
         for ob in self.obligations.iter().flatten() {
             let (direction, contrast) = if let Some(raw) = &ob.readout_contrast {
                 let contrast = fit_token_contrast(raw, &self.fit_evidence, &ob.obligation_id)?;
