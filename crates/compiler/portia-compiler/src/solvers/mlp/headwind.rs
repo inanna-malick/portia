@@ -361,6 +361,92 @@ pub(crate) fn verify_conditional_guard(
     })
 }
 
+/// Recompute both signed effects on the actual slot order and native down accumulator.
+pub(crate) fn verify_mounted_conditional(
+    capture: &HeadwindCapture,
+    native: &DownstreamSwigluBlock,
+    axis: &[f64],
+    audit: &mut HeadwindAudit,
+    manifest: &crate::wire::WireCartridgeManifestJson,
+) -> Result<(), V2CompilerError> {
+    use portia_core::{LayerIndex, MountPolicy, WireBankKey};
+    if capture.provenance.wrong_minus_right_sha256 != HeadwindWorldRow::digest(axis) {
+        return Err(invalid("conditional headwind replay changed its signed readout"));
+    }
+    let HeadwindTarget::Conditional { mount, slot_lo } = audit.target else {
+        return Err(invalid("expected a typed conditional brake"));
+    };
+    if audit.layer != native.layer_idx
+        || manifest.base_intermediate_size != native.intermediate_size
+        || manifest
+            .native_slot_replacements
+            .iter()
+            .any(|edit| edit.layer_index == audit.layer)
+    {
+        return Err(invalid(
+            "conditional guard requires the same installed native host MLP",
+        ));
+    }
+    let layer = LayerIndex::new(audit.layer);
+    let lo = slot_lo.get();
+    let hi = lo
+        .checked_add(2)
+        .ok_or_else(|| invalid("conditional headwind slot overflow"))?;
+    let permanent = manifest
+        .permanent_static
+        .get(&layer)
+        .map_or(&[][..], Vec::as_slice);
+    let selected = match mount {
+        MountPolicy::PermanentStatic => permanent,
+        MountPolicy::DynamicBank(bank) => manifest
+            .banks
+            .get(&WireBankKey(bank))
+            .and_then(|ls| ls.get(&layer))
+            .map_or(&[][..], Vec::as_slice),
+    };
+    if selected
+        .iter()
+        .filter(|e| e.slot_lo == lo && e.slot_hi == hi)
+        .count()
+        != 1
+    {
+        return Err(invalid(
+            "conditional headwind pair differs from its recorded mount",
+        ));
+    }
+    let mut worst = f64::INFINITY;
+    let mut collateral = 0.0_f64;
+    let mut measured = audit.clone();
+    let mut check = |bank_rows: &[crate::wire::WireSlotEntryJson]| -> Result<(), V2CompilerError> {
+        let mut rows: Vec<_> = permanent.iter().chain(bank_rows).collect();
+        rows.sort_by_key(|e| e.slot_lo);
+        if rows.windows(2).any(|e| e[0].slot_hi > e[1].slot_lo) {
+            return Err(invalid("physically co-mounted headwind rows overlap"));
+        }
+        verify_conditional_guard(capture, native, axis, &mut measured, lo..hi, &rows)?;
+        worst = worst.min(measured.min_guard_differential_push);
+        collateral = collateral.max(measured.max_background_l2);
+        Ok(())
+    };
+    match mount {
+        MountPolicy::DynamicBank(_) => check(selected)?,
+        MountPolicy::PermanentStatic => {
+            check(&[])?;
+            for rows in manifest
+                .banks
+                .values()
+                .filter_map(|layers| layers.get(&layer))
+            {
+                check(rows)?;
+            }
+        }
+    }
+    measured.min_guard_differential_push = worst;
+    measured.max_background_l2 = collateral;
+    *audit = measured;
+    Ok(())
+}
+
 pub(crate) fn native_delta(
     native: &DownstreamSwigluBlock,
     edit: &WireNativeMlpReplaceSpecJson,
