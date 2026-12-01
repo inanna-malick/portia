@@ -1,0 +1,85 @@
+"""Observe the declared receiver at the last consumed token of a history."""
+from contextlib import ExitStack
+from collections import defaultdict
+
+import torch
+
+from ...model_hooks import _get_layers
+from ...sql_organs.operational_replay import replay_token_spans
+
+
+HOOKS = {
+    "pre_mlp_normalized", "residual_after_attention", "recurrent_input_after_layer_norm",
+    "resid_pre", "resid_post",
+}
+
+
+def _hook(layers, layer, kind, callback):
+    if layer >= len(layers):
+        raise ValueError(f"receiver layer {layer} outside model")
+    block = layers[layer]
+    if kind in {"pre_mlp_normalized", "residual_after_attention"}:
+        module = block.post_attention_layernorm
+    elif kind == "recurrent_input_after_layer_norm":
+        module = getattr(block, "linear_attn", None)
+        if module is None:
+            raise ValueError(f"layer {layer} has no recurrent attention receiver")
+    else:
+        module = block
+    if kind in {"pre_mlp_normalized", "resid_post"}:
+        def observe_result(_module, _args, out):
+            callback(out[0] if isinstance(out, tuple) else out)
+        return module.register_forward_hook(observe_result)
+
+    def observe_input(_module, args, kwargs):
+        callback(args[0] if args else kwargs.get("hidden_states", kwargs.get("x")))
+    return module.register_forward_pre_hook(observe_input, with_kwargs=True)
+
+
+@torch.inference_mode()
+def capture_receivers(model, activate, inputs, histories):
+    """Replay each unique registered history once and collect its requested raw hook rows."""
+    wanted = defaultdict(set)
+    for field in inputs:
+        for index in field["history_indices"]:
+            wanted[index].add((field["layer"], field["hook"]))
+    if set(wanted) != set(range(len(histories))):
+        raise ValueError("every registered history must be referenced by a receiver")
+    layers = _get_layers(model)
+    rows = {}
+    observed_histories = []
+    for index, history in enumerate(histories):
+        recorded = []
+        hooks = wanted[index]
+        latest = {}
+
+        def store(key, value):
+            if not isinstance(value, torch.Tensor) or value.ndim != 3 or value.shape[0] != 1 or value.shape[1] == 0:
+                raise ValueError(f"receiver {key} did not observe a [1, tokens, hidden] activation")
+            if key in latest:
+                raise ValueError(f"receiver {key} fired more than once per forward")
+            latest[key] = value[0, -1].detach().clone()
+
+        def observed(label, bank, tokens, _output):
+            if set(latest) != hooks or bank != label["bank"]:
+                raise ValueError("forward did not consume the registered bank and receiver hooks")
+            recorded.append({"bank": bank, "token_ids": tokens[0].tolist()})
+            if len(recorded) == len(history["spans"]):
+                for key, row in latest.items():
+                    if not row.numel() or not torch.isfinite(row).all().item():
+                        raise ValueError(f"nonfinite or empty receiver {key}")
+                    rows[index, key] = row.to(device="cpu", dtype=torch.float64)
+            latest.clear()
+
+        with ExitStack() as cleanup:
+            for key in hooks:
+                handle = _hook(layers, *key, lambda value, key=key: store(key, value))
+                cleanup.callback(handle.remove)
+            spans = ((span, span["bank"], span["token_ids"]) for span in history["spans"])
+            replay_token_spans(model, spans, activate, observed)
+        observed_histories.append({**history, "spans": recorded})
+    matrices = {
+        field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])
+        for field in inputs
+    }
+    return observed_histories, matrices
