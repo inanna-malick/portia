@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import tempfile
 import unittest
 
-from scripts.tests.mech_interp.fixtures.plan import as_sql_plan
+from scripts.tests.mech_interp.fixtures.plan import as_sql_plan, recorded_turns
 
 import numpy as np
 import torch
@@ -120,6 +120,24 @@ def _synthetic_capture_bundle(
             ),
         ],
     }
+
+
+def record_result_turns(capture, vocab, presences):
+    worlds = capture["row_trajectory_ids"]
+    tokens = [0] * len(worlds)
+    turns = sorted((ob["obligation_id"], ob["expected_mode"], index) for ob in capture["obligations"]
+                   for index in ob["positive_prompt_indices"])
+    selectors = {}
+    rows, empty = [], []
+    for _, _, router in turns:
+        payload = capture["capture_row_banks"].index("ModePayload:Result", router)
+        branch = presences[worlds[router]]
+        token = vocab[" rows" if branch == "non_empty" else " empty"]
+        tokens[payload:payload + 2] = [vocab["RETURN"], token]
+        selectors[router] = (payload + 1, branch, [vocab["RETURN"]], token)
+        (rows if branch == "non_empty" else empty).append(payload + 1)
+    capture.update(oracle_decisions=recorded_turns(turns, worlds, selectors), capture_row_token_ids=tokens,
+                   nonempty_result_fork_rows=rows, empty_result_fork_rows=empty)
 
 
 class TestRustCircuitPlanSeam(unittest.TestCase):
@@ -546,21 +564,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 },
                 "obligations": [
                     {
-                        "obligation_id": "R1_probe_catalog_initial",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Probe",
-                        "layer": 22,
-                        "slot_lo": 3584,
-                        "slot_hi": 3586,
-                        "positive_prompt_indices": [0],
-                        "negative_prompt_indices": [13, 26],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                    {
                         "obligation_id": "R4_result_readonly_answer",
                         "bank_name": "OrientTrunk",
                         "expected_mode": "Result",
@@ -592,6 +595,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                     },
                 ],
             }
+            record_result_turns(bundle, vocab, ["non_empty", "empty", "empty"])
             path.write_text(json.dumps(bundle))
             res = compile_fisher_cartridge_from_captures(path, include_mode_plan=True)
             res_ent = res["manifest"]["banks"]["ModePayload:Result"]["22"][0]
@@ -710,21 +714,6 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 "compiler_weight_geometry": {"norm_weight": [0.05] * d, "named_token_unembeddings": named},
                 "obligations": [
                     {
-                        "obligation_id": "R1_probe_catalog_initial",
-                        "bank_name": "OrientTrunk",
-                        "expected_mode": "Probe",
-                        "layer": 22,
-                        "slot_lo": 3584,
-                        "slot_hi": 3586,
-                        "positive_prompt_indices": [0],
-                        "negative_prompt_indices": [13, 26, 39, 52],
-                        "background_prompt_indices": [],
-                        "v_target": [],
-                        "theta_rad": 0.5,
-                        "gate_target": 3.5,
-                        "gate_neg_target": -8.5,
-                    },
-                    {
                         "obligation_id": "R4_result_readonly_answer",
                         "bank_name": "OrientTrunk",
                         "expected_mode": "Result",
@@ -756,6 +745,7 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                     },
                 ],
             }
+            record_result_turns(bundle, vocab, ["non_empty", "empty", "empty", "empty", "non_empty"])
             cpath = root / "r10_outlier.json"
             cpath.write_text(json.dumps(bundle))
             res = compile_fisher_cartridge_from_captures(cpath, include_mode_plan=True)
