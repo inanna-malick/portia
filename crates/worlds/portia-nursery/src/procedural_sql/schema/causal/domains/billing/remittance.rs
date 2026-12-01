@@ -22,10 +22,13 @@ impl Allocations {
                 "haul_payment_line",
                 "carrier_remittance",
             ),
-            WorldPartition::HeldOutEval => (
-                "subscription_settlements",
-                "allocation_key",
-                "bank_advice_number",
+            WorldPartition::HeldOutEval => world.physical_pack.select(
+                ("subscription_settlements", "allocation_key", "bank_advice_number"),
+                [
+                    ("customer_remittances", "remittance_id", "payment_reference"),
+                    ("meter_payment_allocations", "payment_line_no", "bank_transfer_no"),
+                    ("hosting_receipt_applications", "receipt_application_ref", "deposit_advice_ref"),
+                ],
             ),
         };
         Self {

@@ -24,6 +24,8 @@ fn physical_lexicon_packs_are_disjoint_in_real_sqlite_and_replay() {
         DbProjectionOp::CohortRollup { window_scoped_cap: true },
         DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
         DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
+        DbProjectionOp::BillingRemittance { allocation: crate::procedural_sql::RemittanceAllocation::OneCustomerStatement },
+        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
     ];
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
     let mut reserved = WorldIdentifierInventory::from_sqlite_directory(&examples).unwrap();
@@ -33,17 +35,12 @@ fn physical_lexicon_packs_are_disjoint_in_real_sqlite_and_replay() {
         db.execute_raw_setup(&setup_sql(ddl, rows)).unwrap();
         reserved.extend_from_sqlite(&db).unwrap();
     }
-    let mut calibration = projections.to_vec();
-    calibration.extend([
-        DbProjectionOp::BillingRemittance { allocation: crate::procedural_sql::RemittanceAllocation::OneCustomerStatement },
-        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
-    ]);
     let material = |projection| {
         let mut state = state(projection);
         state.disturbances = crate::procedural_sql::OperationalDisturbances::from_stratum(63).for_projection(projection);
         state
     };
-    for projection in calibration {
+    for projection in projections {
         let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 45, material(projection));
         reserved.extend_from(&world.identifier_inventory());
     }
