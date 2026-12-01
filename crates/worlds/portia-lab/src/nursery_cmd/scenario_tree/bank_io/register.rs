@@ -277,7 +277,6 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 &["ещё раз", "повторно"],
                 &["включая", "в том числе"],
                 &["не учитывайте", "исключите"],
-                &["в среднем", "в среднем выражении"],
                 &["с полуночи", "начиная с полуночи"],
             ],
         },
@@ -343,7 +342,7 @@ pub(super) fn register(language: ScenarioLanguage) -> Register {
                 &["je veux vérifier", "je souhaite vérifier"],
                 &["je voudrais savoir", "j’aimerais savoir"],
                 &["peux-tu", "pourrais-tu"],
-                &["vérifie", "vérifiez"],
+                &["vérifie", "contrôle"],
                 &["indique-moi", "dis-moi"],
                 &["montre-moi", "présente-moi"],
                 &["y compris", "en incluant"],
@@ -589,6 +588,21 @@ mod tests {
             "Compte les rappels, une seule fois par trajet.",
             "Compte les rappels, une fois seulement par trajet.",
             French,
+        ));
+        assert!(same_commission(
+            "Je vérifie la quantité.",
+            "Je contrôle la quantité.",
+            French
+        ));
+        assert!(!same_commission(
+            "Je vérifie la quantité.",
+            "Je vérifiez la quantité.",
+            French
+        ));
+        assert!(!same_commission(
+            "Сколько секунд в среднем?",
+            "Сколько секунд в среднем выражении?",
+            Russian
         ));
         for invalid in [
             "Keep only A if B was reported.",
