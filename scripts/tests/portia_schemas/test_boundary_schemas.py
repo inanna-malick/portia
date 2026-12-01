@@ -1,4 +1,5 @@
 """Cross-language seam tests: Rust emits the plan and the full live nursery receipt."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -145,16 +146,91 @@ class CompilerBoundaryTests(unittest.TestCase):
 
     def test_counterfactual_arms_share_physical_fold(self):
         from scripts.portia_schemas.capture_and_plan import verify_calibration_worlds
-        arm = dict(physical_sha256='a'*64, pair_neutral_sha256='b'*64,
-                   episode_index=3, world_id=77, seed=122)
-        twin = dict(arm, physical_sha256='c'*64, episode_index=4)
-        meta = dict(row_trajectory_ids=[77, 77], calibration_worlds=[arm, twin])
-        verify_calibration_worlds(meta)
-        with self.assertRaisesRegex(ValueError, 'same physical SQL world'):
-            verify_calibration_worlds(dict(meta, row_trajectory_ids=[77, 75],
-                calibration_worlds=[arm, dict(twin, world_id=75, seed=180_122)]))
-        with self.assertRaisesRegex(ValueError, 'row folds'):
-            verify_calibration_worlds(dict(meta, row_trajectory_ids=[75]))
+
+        def arm(seed, episode, physical, neutral):
+            digest = hashlib.sha256(json.dumps(["calibration_train", seed], separators=(",", ":")).encode()).digest()
+            return dict(seed=seed, root_sha256=digest.hex(), world_id=int.from_bytes(digest[:4], "little") | 2**31,
+                        episode_index=episode, pack="original", arc="bitemporal_billing", operational_rows=25,
+                        projection_baseline={"billing": {"retained_history": False}},
+                        physical_sha256=physical * 64, pair_neutral_sha256=neutral * 64)
+
+        def verify(*rows, trajectory_ids=None):
+            verify_calibration_worlds(dict(calibration_worlds=list(rows),
+                                          row_trajectory_ids=trajectory_ids if trajectory_ids is not None else [
+                                              row["world_id"] for row in rows
+                                          ]))
+
+        first = arm(122, 3, "a", "b")
+        self.assertEqual((first["root_sha256"], first["world_id"]),
+                         ("4aca1c693174836979a985d8f858ab893c011360116cbff24a010ed0cfbc4aac", 3910978122))
+        twin = dict(first, physical_sha256="c"*64, episode_index=4)
+        remittance = dict(first, physical_sha256="d"*64, pair_neutral_sha256="e"*64, episode_index=5,
+                          projection_baseline={"billing_remittance": {"allocation": "peer_only"}})
+        verify(first, twin, remittance)
+        verify_calibration_worlds({"row_trajectory_ids": [7, 8]})  # historical input without physical receipts
+        with self.assertRaisesRegex(ValueError, "calibration_worlds.*missing"):
+            verify_calibration_worlds({"row_trajectory_ids": [7], "operational_tape": {"schema_version": 2}})
+        other = arm(731, 6, "f", "0")
+        verify(first, other)
+        for changes, reason in [
+            ({"seed": 7}, "root digest"),
+            ({"world_id": 77}, "trajectory alias"),
+            ({"root_sha256": first["root_sha256"].upper()}, "root digest"),
+            ({"episode_index": first["episode_index"]}, "duplicate calibration episode"),
+            ({"operational_rows": 0}, "nonzero"),
+            ({"operational_rows": 26}, "conflicting pack, arc"),
+            ({"pack": "journal"}, "conflicting pack, arc"),
+            ({"arc": "dispatch_watermark"}, "canonical arc"),
+            ({"projection_baseline": {"billing": {}, "rollup": {}}}, "exactly one enum"),
+            ({"projection_baseline": {"billing": {}}}, "populated projection"),
+            ({"arc": "dispatch_watermark", "projection_baseline": {"dispatch": {"observed_miss": False}}},
+             "conflicting pack, arc"),
+            ({"projection_baseline": {"billing": {"retained_history": True}}}, "projection family"),
+            ({"pair_neutral_sha256": "9"*64}, "projection family"),
+            ({"physical_sha256": "X"*64}, "canonical SHA-256"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                verify(first, dict(twin, **changes))
+        for name, clone in [("physical_sha256", first["physical_sha256"]),
+                            ("pair_neutral_sha256", first["pair_neutral_sha256"]),
+                            ("physical_sha256", first["pair_neutral_sha256"])]:
+            with self.subTest(name=name, clone=clone), self.assertRaisesRegex(ValueError, "same physical SQL world"):
+                verify(first, dict(other, **{name: clone}))
+        with self.assertRaisesRegex(ValueError, "row folds"):
+            verify(first, trajectory_ids=[7])
+        with self.assertRaisesRegex(ValueError, "root_sha256.*missing"):
+            verify({k:v for k,v in first.items() if k != "root_sha256"})
+        # Distinct real roots sharing the 31-bit trajectory alias.
+        collide = [arm(8028, 7, "1", "2"), arm(38445, 8, "3", "4")]
+        self.assertEqual([r["world_id"] for r in collide], [3074061003]*2)
+        with self.assertRaisesRegex(ValueError, "collide"):
+            verify(*collide)
+
+    def test_root_receipt_checked_by_header_and_verified_fisher_sidecar_readers(self):
+        import torch
+        from safetensors.torch import save_file
+        from mech_interp.circuit_gpu_fitter.fisher.capture import load_capture_bundle, _verify_preloaded_bundle_provenance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture.json"
+            sidecar = Path(tmp) / "fixture.safetensors"
+            save_file({"activations.0": torch.tensor([[1., 2.]])}, sidecar)
+            receipt = dict(root_sha256="4aca1c693174836979a985d8f858ab893c011360116cbff24a010ed0cfbc4aac",
+                           world_id=3910978122, seed=122, pack="journal", episode_index=0, operational_rows=4,
+                           arc="bitemporal_billing", projection_baseline={"billing": {"retained_history": False}},
+                           physical_sha256="1"*64, pair_neutral_sha256="2"*64)
+            header = dict(row_trajectory_ids=[receipt["world_id"]], calibration_worlds=[receipt],
+                          activations_safetensors=sidecar.name, activations_safetensors_sha256=hashlib.sha256(sidecar.read_bytes()).hexdigest())
+            capture.write_text(json.dumps(header))
+            bundle = load_capture_bundle(capture)
+            self.assertEqual(CaptureMetadata.from_json_path(capture).row_trajectory_ids, (receipt["world_id"],))
+            _verify_preloaded_bundle_provenance(capture, *bundle)
+            receipt["root_sha256"] = "0"*64
+            capture.write_text(json.dumps(header))
+            for read in (lambda: CaptureMetadata.from_json_path(capture), lambda: load_capture_bundle(capture),
+                         lambda: _verify_preloaded_bundle_provenance(capture, *bundle)):
+                with self.assertRaisesRegex(ValueError, "root_sha256"):
+                    read()
 
     def test_capture_sha_aliases_and_projected_fields(self):
         digest = "a3" * 32
