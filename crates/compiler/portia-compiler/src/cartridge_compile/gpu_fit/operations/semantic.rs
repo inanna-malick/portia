@@ -208,6 +208,7 @@ impl Publication<'_> {
                 slots.insert(
                     *slot,
                     FittedPinSlot {
+                        phase_roles: published.slots[ix].phase_roles.clone(),
                         stage_key: op.key.clone(),
                         controls: [c.write, c.latch, c.read, c.rail],
                         control_sha256: check.control_sha256,
