@@ -387,6 +387,7 @@ fn describe_tensor_edit(edit: &TensorEdit) -> &'static str {
         TensorEdit::AppendCols2D { .. } => "append_cols_2d",
         TensorEdit::AppendVec1D { .. } => "append_vec_1d",
         TensorEdit::AppendExperts3D { .. } => "append_experts_3d",
+        TensorEdit::SpliceAxis0Bands { .. } => "splice_axis_0_bands",
     }
 }
 
