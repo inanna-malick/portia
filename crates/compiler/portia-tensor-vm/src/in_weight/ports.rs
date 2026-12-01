@@ -159,6 +159,27 @@ impl LexicalReceiver {
         Ok(())
     }
 
+    /// Normalize the measured physical phase signal once, then test the
+    /// rounded reader independently on every cold/warm effective-token row.
+    pub fn verify_transported_presence(&self) -> Result<(), TensorVmError> {
+        let ReceiverInput::PostNorm { rail_reader } = &self.input else {
+            return Err(invalid(
+                "phase presence requires the measured post-norm hook",
+            ));
+        };
+        let mut total = 0f64;
+        self.visit(|_, row| {
+            total += f64::from(dot(rail_reader, row));
+            Ok(())
+        })?;
+        let mean = (total / self.rows as f64) as f32;
+        if !mean.is_finite() || mean < 1e-8 {
+            return Err(invalid("no measured positive phase rail"));
+        }
+        let installed: Vec<f32> = rail_reader.iter().map(|x| rounded(x / mean)).collect();
+        self.verify_positive_rail(&installed)
+    }
+
     /// Independently check a deployed positive BF16 reference across every
     /// effective token and every witnessed prefix at its true consumer.
     pub fn verify_positive_rail(&self, rail: &[f32]) -> Result<(), TensorVmError> {
