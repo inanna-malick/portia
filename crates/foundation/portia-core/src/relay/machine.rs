@@ -20,22 +20,6 @@ pub struct RelayMachine<P: WireProtocol = QwenChatMlProtocol> {
     pub(super) state: P::State,
 }
 
-impl<P: WireProtocol> RelayMachine<P> {
-    /// Construct a protocol-generic [`RelayMachine<P>`] initialized with `bank_resolution`.
-    #[must_use]
-    pub fn for_protocol(bank_resolution: BankResolutionPolicy) -> Self {
-        Self {
-            state: P::initial_state(bank_resolution),
-        }
-    }
-}
-
-impl Default for RelayMachine<QwenChatMlProtocol> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RelayMachine<InklingExoIsaProtocol> {
     /// Construct an `InklingExoIsaProtocol` relay bound to `bank_resolution` and `spec`.
     #[must_use]
@@ -64,14 +48,14 @@ impl RelayMachine<InklingExoIsaProtocol> {
 }
 
 impl RelayMachine<QwenChatMlProtocol> {
-    pub fn new() -> Self {
-        Self::with_bank_resolution(BankResolutionPolicy::default())
+    pub fn new(inside_data_literal: fn(&str) -> bool) -> Self {
+        Self::with_bank_resolution(BankResolutionPolicy::default(), inside_data_literal)
     }
 
     /// Construct a [`RelayMachine`] with an explicit [`BankResolutionPolicy`].
     #[must_use]
-    pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy) -> Self {
-        Self::for_protocol(bank_resolution)
+    pub fn with_bank_resolution(bank_resolution: BankResolutionPolicy, inside_data_literal: fn(&str) -> bool) -> Self {
+        Self { state: QwenRelayState::with_bank_resolution(bank_resolution, inside_data_literal) }
     }
 
     /// Construct a [`RelayMachine`] with an explicit [`BankResolutionPolicy`] and [`QwenTurnWireStyle`].
@@ -79,16 +63,18 @@ impl RelayMachine<QwenChatMlProtocol> {
     pub fn with_wire_style(
         bank_resolution: BankResolutionPolicy,
         wire_style: QwenTurnWireStyle,
+        inside_data_literal: fn(&str) -> bool,
     ) -> Self {
-        Self::for_qwen_turn(bank_resolution, wire_style, crate::bpe::QwenThinkingTokens::QWEN35)
+        Self::for_qwen_turn(bank_resolution, wire_style, crate::bpe::QwenThinkingTokens::QWEN35, inside_data_literal)
     }
 
     pub fn for_qwen_turn(
         bank_resolution: BankResolutionPolicy,
         wire_style: QwenTurnWireStyle,
         thinking_tokens: crate::bpe::QwenThinkingTokens,
+        inside_data_literal: fn(&str) -> bool,
     ) -> Self {
-        Self { state: QwenRelayState::with_wire_style(bank_resolution, wire_style, thinking_tokens) }
+        Self { state: QwenRelayState::with_wire_style(bank_resolution, wire_style, thinking_tokens, inside_data_literal) }
     }
 
     /// Return the active [`QwenTurnWireStyle`] bound onto this turn relay.

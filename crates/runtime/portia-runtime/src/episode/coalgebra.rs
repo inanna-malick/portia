@@ -46,13 +46,13 @@ use std::any::Any;
 pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
     type Observation: EpisodeObservation<P>;
 
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         None
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         None
     }
-    fn record_disclosed_access(&mut self, _access: portia_core::SessionAccessMode) {}
+    fn record_disclosed_access(&mut self, _access: portia_sql_types::SessionAccessMode) {}
     fn state_version(&self) -> u64;
 
     fn write_confirm_state(&self) -> WriteConfirmState {
@@ -95,13 +95,13 @@ pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
 impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
     type Observation = T::Observation;
 
-    fn sql_session_socket(&self) -> Option<portia_core::SqlSessionSocket> {
+    fn sql_session_socket(&self) -> Option<portia_sql_types::SqlSessionSocket> {
         CoalgebraDomainEnv::sql_session_socket(self)
     }
-    fn last_disclosed_access(&self) -> Option<portia_core::SessionAccessMode> {
+    fn last_disclosed_access(&self) -> Option<portia_sql_types::SessionAccessMode> {
         CoalgebraDomainEnv::last_disclosed_access(self)
     }
-    fn record_disclosed_access(&mut self, access: portia_core::SessionAccessMode) {
+    fn record_disclosed_access(&mut self, access: portia_sql_types::SessionAccessMode) {
         CoalgebraDomainEnv::record_disclosed_access(self, access);
     }
 

@@ -4,7 +4,7 @@
 pub(in crate::nursery_cmd) mod evidence;
 pub(in crate::nursery_cmd) mod tape;
 use evidence::{DecisionEvidence, TeacherDecision};
-use portia_core::EpistemicRuleTag;
+use portia_sql_types::EpistemicRuleTag;
 use portia_compiler::CaptureRows;
 #[cfg(test)]
 pub use portia_runtime::validate_alternating_chatml_roles;
@@ -181,7 +181,7 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
 ) -> Result<Vec<CalibrationHistoryEntry>> {
     validate_alternating_chatml_roles(prefix_wire)?;
     let (mut socket, prefix_wire) =
-        match portia_core::SqlSessionSocket::strip_system_envelope(prefix_wire) {
+        match portia_sql_types::SqlSessionSocket::strip_system_envelope(prefix_wire) {
             Some((s, rest)) => (Some(s), rest),
             None => (None, prefix_wire),
         };
@@ -201,8 +201,8 @@ pub(in crate::nursery_cmd) fn parse_chatml_history_entries(
             } else if let Some(ref mut current) = socket {
                 let mut prompt = user_body;
                 for access in [
-                    portia_core::SessionAccessMode::ReadOnly,
-                    portia_core::SessionAccessMode::ReadWrite,
+                    portia_sql_types::SessionAccessMode::ReadOnly,
+                    portia_sql_types::SessionAccessMode::ReadWrite,
                 ] {
                     if let Some(text) = prompt.strip_prefix(&format!(
                         "env: access changed to {}.\n",
@@ -472,7 +472,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         payload_body: &str,
         source: Option<TeacherDecision<'_>>,
     ) -> Result<CalibrationHistoryEntry> {
-        let oracle_mode = rule.expected_mode();
+        let oracle_mode = rule.expected_mode::<Mode>();
         let validated_payload = validate_calibration_payload(oracle_mode, payload_body)?;
         let turn_idx = self.turn_counter;
         self.turn_counter += 1;

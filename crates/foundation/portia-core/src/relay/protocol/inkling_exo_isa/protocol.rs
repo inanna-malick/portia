@@ -6,21 +6,16 @@ impl WireProtocol for InklingExoIsaProtocol {
     type Action = ExoIsaTurnAction;
     type TurnSpec = ExoIsaTurnRequestSpec;
     type State = InklingExoRelayState;
+    type PayloadSyntax = ();
+    fn bind_data_syntax(_: fn(&str) -> bool) {}
 
     const DISPATCH_STYLE: RelayDispatchStyle = RelayDispatchStyle::SpanRpcRelay;
-
-    fn initial_state(bank_resolution: BankResolutionPolicy) -> Self::State {
-        InklingExoRelayState {
-            bank_resolution,
-            spec: None,
-            spans: Vec::new(),
-        }
-    }
 
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
         _family: Option<&crate::ModelFamily>,
+        _syntax: (),
     ) -> TurnCoalgebraStep<Self> {
         let resolved_spec = ExoIsaTurnRequestSpec {
             role_stance_bank: bank_resolution.resolve(spec.role_stance_bank),
@@ -53,7 +48,50 @@ impl WireProtocol for InklingExoIsaProtocol {
         }
     }
 
-    fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
+    fn verify_pen_schedule(spans: &[PenSpanRecord], _syntax: ()) -> Result<(), CoreProtocolError> {
+        Self::verify_pen_schedule(spans)
+    }
+
+    fn resume_span_coalgebra(
+        state: Self::State,
+        spec: Self::TurnSpec,
+        reply: GenerateSpanReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        let completed = Self::finalize_span_output(&state.bank_resolution, &spec, reply)?;
+        Ok(TurnCoalgebraStep::Complete(completed))
+    }
+
+    fn current_span_count(state: &Self::State) -> usize {
+        state.spans.len()
+    }
+
+    fn route_as_span_route(route: Self::Route) -> RouteTag {
+        match route {
+            ExoChannel::Respond | ExoChannel::Escalate | ExoChannel::MsgParent => RouteTag::ToInquirer,
+            ExoChannel::Fork
+            | ExoChannel::Bash
+            | ExoChannel::Rewind
+            | ExoChannel::MsgSubagent
+            | ExoChannel::Read
+            | ExoChannel::Rg
+            | ExoChannel::Edit
+            | ExoChannel::Commit
+            | ExoChannel::Fold
+            | ExoChannel::Python => RouteTag::ToDatabase,
+        }
+    }
+}
+
+impl InklingExoIsaProtocol {
+    pub(crate) fn initial_state(bank_resolution: BankResolutionPolicy) -> InklingExoRelayState {
+        InklingExoRelayState {
+            bank_resolution,
+            spec: None,
+            spans: Vec::new(),
+        }
+    }
+
+    pub fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
         if spans.is_empty() {
             return Err(span_violation(0, "empty InklingExoIsaProtocol span schedule"));
         }
@@ -536,32 +574,4 @@ impl WireProtocol for InklingExoIsaProtocol {
         Ok(())
     }
 
-    fn resume_span_coalgebra(
-        state: Self::State,
-        spec: Self::TurnSpec,
-        reply: GenerateSpanReply,
-    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
-        let completed = Self::finalize_span_output(&state.bank_resolution, &spec, reply)?;
-        Ok(TurnCoalgebraStep::Complete(completed))
-    }
-
-    fn current_span_count(state: &Self::State) -> usize {
-        state.spans.len()
-    }
-
-    fn route_as_span_route(route: Self::Route) -> RouteTag {
-        match route {
-            ExoChannel::Respond | ExoChannel::Escalate | ExoChannel::MsgParent => RouteTag::ToInquirer,
-            ExoChannel::Fork
-            | ExoChannel::Bash
-            | ExoChannel::Rewind
-            | ExoChannel::MsgSubagent
-            | ExoChannel::Read
-            | ExoChannel::Rg
-            | ExoChannel::Edit
-            | ExoChannel::Commit
-            | ExoChannel::Fold
-            | ExoChannel::Python => RouteTag::ToDatabase,
-        }
-    }
 }

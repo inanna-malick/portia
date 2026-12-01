@@ -56,7 +56,7 @@ pub struct Cli {
 pub struct SqlSessionPolicyFlags {
     /// Session caller recorded in the SQL environment descriptor.
     #[arg(long, default_value = "colleague")]
-    pub caller: portia_core::InteractionChannel,
+    pub caller: portia_sql_types::InteractionChannel,
     /// Clone a local SQLite database into a disposable `VACUUM INTO` sandbox before running.
     #[arg(long)]
     pub isolate_copy: bool,
