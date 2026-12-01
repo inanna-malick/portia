@@ -19,7 +19,7 @@ mod projection;
 mod read;
 mod tensor;
 
-pub use output::StagedCheckpointPublication;
+pub use output::{publish_checkpoint_dir_no_clobber, StagedCheckpointPublication};
 pub use plan::hybrid::{
     Qwen35AttentionPayload, Qwen35DeltaPayload, Qwen35GeometryWitness, Qwen35GqaPayload,
     Qwen35HybridWidenPlan, Qwen35LayerType,

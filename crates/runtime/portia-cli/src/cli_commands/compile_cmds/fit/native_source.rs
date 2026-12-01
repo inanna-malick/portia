@@ -295,12 +295,9 @@ fn install(
     } else {
         // Each immutable checkpoint is installed once. Racing compilers verify the winning bytes.
         let retained = work.join(format!("native-{installed_sha}"));
-        if !retained.try_exists()? {
-            if let Err(error) = fs::rename(&staged, &retained) {
-                if !retained.try_exists()? {
-                    return Err(error.into());
-                }
-            }
+        match safetensors_surgeon::publish_checkpoint_dir_no_clobber(&staged, &retained) {
+            Ok(()) | Err(safetensors_surgeon::SurgeonError::DestinationAlreadyExists { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
         verify_export(&retained, &physical, independent)?;
         retained.canonicalize()?
