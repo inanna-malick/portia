@@ -6,14 +6,13 @@ use super::*;
 pub fn lower_integer_arithmetic(
     g: &Qwen35GeometryWitness,
     p: DecimalPorts,
-    operand_digits: usize,
+    operand_digits: IntegerOperandWidth,
     lexer: &crate::CompiledLexerTables,
 ) -> Result<Qwen35HybridWidenPlan, TensorVmError> {
-    if !(1..=2).contains(&operand_digits) {
-        return Err(TensorVmError::InvalidConfig(
-            "fixed-width integer microkernel requires one or two operand digits".into(),
-        ));
-    }
+    let operand_digits = match operand_digits {
+        IntegerOperandWidth::OneDigit => 1,
+        IntegerOperandWidth::TwoDigits => 2,
+    };
     check_ports(g, p)?;
     check_digit_emissions(lexer)?;
     let neg_row = lexer
@@ -55,47 +54,53 @@ pub fn lower_integer_arithmetic(
     for (b, &tick) in timing.iter().enumerate() {
         for lhs in 1..=operand_digits {
             for rhs in 1..=operand_digits {
-                let op_pos = b + 1 + rhs;
-                for op in [ADD, SUB, MUL, DIV] {
-                    let mut gate = c.token(b, EQUALS);
-                    gate.extend(c.token(op_pos, op));
-                    for i in 0..lhs {
-                        gate.extend(c.is_digit(op_pos + 1 + i));
+                for gap in 0..=1 {
+                    let rhs_start = b + 1;
+                    let op_pos = rhs_start + rhs + gap;
+                    for op in [ADD, SUB, MUL, DIV] {
+                        let mut gate = c.token(b, EQUALS);
+                        gate.extend(c.token(op_pos, op));
+                        if gap == 1 {
+                            gate.extend(c.token(op_pos - 1, SPACE));
+                        }
+                        for i in 0..lhs {
+                            gate.extend(c.is_digit(op_pos + 1 + i));
+                        }
+                        for i in 0..rhs {
+                            gate.extend(c.is_digit(b + 1 + i));
+                        }
+                        // A longer left operand is a distinct layout.
+                        gate.extend(scaled(c.prior_token_in_expression(op_pos + lhs + 1), -1.0));
+                        gate.extend(c.bias(-((2 + lhs + rhs + gap) as f32) + 0.5));
+                        let mut constant = c.output(active, 1.0);
+                        constant.extend(c.output(tick, 1.0));
+                        if op != DIV {
+                            constant.extend(c.output(d, 1.0));
+                        }
+                        c.relu(gate.clone(), c.bias(1.0), scaled(constant, 2.0));
+                        let a = c.number(op_pos + 1, lhs);
+                        let mut b_sig = c.number(b + 1, rhs);
+                        if op == SUB {
+                            b_sig = scaled(b_sig, -1.0);
+                        }
+                        c.relu(
+                            gate.clone(),
+                            a,
+                            c.output(if op == MUL { mul_l } else { r }, 2.0),
+                        );
+                        c.relu(
+                            gate,
+                            b_sig,
+                            c.output(
+                                match op {
+                                    MUL => mul_r,
+                                    DIV => d,
+                                    _ => r,
+                                },
+                                2.0,
+                            ),
+                        );
                     }
-                    for i in 0..rhs {
-                        gate.extend(c.is_digit(b + 1 + i));
-                    }
-                    // A longer left operand is a distinct layout.
-                    gate.extend(scaled(c.prior_token_in_expression(op_pos + lhs + 1), -1.0));
-                    gate.extend(c.bias(-((2 + lhs + rhs) as f32) + 0.5));
-                    let mut constant = c.output(active, 1.0);
-                    constant.extend(c.output(tick, 1.0));
-                    if op != DIV {
-                        constant.extend(c.output(d, 1.0));
-                    }
-                    c.relu(gate.clone(), c.bias(1.0), scaled(constant, 2.0));
-                    let a = c.number(op_pos + 1, lhs);
-                    let mut b_sig = c.number(b + 1, rhs);
-                    if op == SUB {
-                        b_sig = scaled(b_sig, -1.0);
-                    }
-                    c.relu(
-                        gate.clone(),
-                        a,
-                        c.output(if op == MUL { mul_l } else { r }, 2.0),
-                    );
-                    c.relu(
-                        gate,
-                        b_sig,
-                        c.output(
-                            match op {
-                                MUL => mul_r,
-                                DIV => d,
-                                _ => r,
-                            },
-                            2.0,
-                        ),
-                    );
                 }
             }
         }

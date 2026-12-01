@@ -223,6 +223,8 @@ def prepare_decimal(folder):
         linear_value_head_dim=32, linear_conv_kernel_dim=4, tie_word_embeddings=False, rms_norm_eps=ports["epsilon"],
         eos_token_id=ports["stop"], pad_token_id=ports["stop"])
     model = Qwen3_5ForCausalLM(config).eval()
+    if ports["depth"] == 24:
+        model.save_pretrained(folder / "unprepared")
     # The synthetic base contributes a fixed stop preference. Only the four public
     # readout directions in its unembedding can override it. The full workspace
     # (including every arithmetic intermediate) is in the unembedding's kernel.
@@ -249,6 +251,10 @@ def prepare_decimal(folder):
     merges = [(" ", op) for op in "+-*/=" if " "+op in vocab]
     tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.BPE(vocab, merges)),
         eos_token=ports["pieces"][ports["stop"]], additional_special_tokens=["<|im_start|>", "<|im_end|>"])
+    if ports["depth"] == 24:
+        tok.save_pretrained(folder / "unprepared")
+        model.to(torch.bfloat16).save_pretrained(folder / "bf16_source")
+        tok.save_pretrained(folder / "bf16_source")
     tok.save_pretrained(folder / "base")
 
 
@@ -279,11 +285,48 @@ def verify_decimal(folder):
     assert leak<1e-3, leak
     if "carry" in cases:
         proof=cases["carry"]
-        state=model(torch.tensor([proof["prefix"]]),use_cache=True).cache.get_recurrent_state(proof["layer"])[0,1,0]
-        assert state.argmax().item() in (proof["remainder"],9) and state[proof["remainder"]]>0.6, state
-        assert state[9]>0.6 and state[:9].sum()-state[proof["remainder"]]<1e-3, state
-        wrong=model(torch.tensor([proof["wrong"]])).logits[0,-1].argmax().item()
-        assert wrong==base.config.eos_token_id, (wrong,base.config.eos_token_id)
+        for step in proof["steps"]:
+            cache = model(torch.tensor([step["prefix"]]), use_cache=True).cache
+            state = cache.get_recurrent_state(proof["layer"])[0, 1, 0]
+            if proof.get("ballast"):
+                assert abs(state[4].item() - torch.nn.functional.silu(torch.tensor(1.0)).item()) < 1e-5
+                assert torch.sum(state.square()).item() == state[4].square().item()
+            base_lane = 2 * step["parity"]
+            value = (state[base_lane] - state[base_lane + 1]).item() * proof["sum_gain"]
+            assert abs(round(value) - value) < 0.025 and round(value) % 99 == step["remainder"], (value, step)
+        wrong = model(torch.tensor([proof["wrong"]]), use_cache=True)
+        assert wrong.logits[0,-1].argmax().item() == base.config.eos_token_id
+        assert wrong.cache.get_recurrent_state(proof["invalid_layer"])[0, 1, 0, 0].item() > 0.65
+        # A fresh expression clears both reused native registers in the same KV.
+        prompt = torch.tensor([proof["reset"]])
+        expected = proof["reset_output"] + [model.config.eos_token_id]
+        output = model.generate(prompt, max_new_tokens=len(expected), do_sample=False)
+        assert output[0, prompt.shape[1]:].tolist() == expected
+    # Precision diagnostics are independent of the FP32 backend's export gate.
+    # Check stock lower-precision generation directly, including disarmed logits.
+    import os
+    if diagnostic := os.environ.get("PORTIA_DECIMAL_DIAGNOSTIC_DIR"):
+        dtype = torch.bfloat16
+        low_base = reload(folder / "base", dtype)
+        low_model = reload(folder / "alu", dtype)
+        samples = []
+        for case in cases["valid"]:
+            prompt = tokenizer(case["text"], add_special_tokens=False, return_tensors="pt").input_ids
+            output = low_model.generate(prompt, max_new_tokens=len(case["answer"]) + 1, do_sample=False)
+            got = output[0, prompt.shape[-1]:].tolist()
+            expected = case["answer"] + [low_model.config.eos_token_id]
+            samples.append(dict(text=case["text"], expected=expected, observed=got, matches=expected == got))
+        leaks = [(low_model(torch.tensor([s])).logits - low_base(torch.tensor([s])).logits).abs().max().item()
+                 for s in cases["disarmed"]]
+        kind = "division" if "carry" in cases else "integer"
+        report = dict(dtype="bfloat16", model="synthetic-stock-Qwen3_5ForCausalLM",
+                      device="cpu", fp32_exact_count=len(cases["valid"]), fp32_disarmed_leak=leak,
+                      bf16_exact_count=sum(s["matches"] for s in samples), cases=samples,
+                      bf16_disarmed_leak=max(leaks))
+        root = Path(diagnostic)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / (kind + ".json")).write_text(json.dumps(report, indent=2) + "\n")
+        print(f"{kind} BF16 exact {report['bf16_exact_count']}/{len(samples)}; disarmed leak={max(leaks):g}", flush=True)
     print(f"stock generate {len(cases['valid'])} integer emissions and terminal EOS match ReferenceTensorVm; disarmed leak={leak:g}", flush=True)
 
 
