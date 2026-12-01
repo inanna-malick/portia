@@ -64,3 +64,5 @@ nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-lab"
 Nursery oracle capture builds typed SQL scale plans via `portia_sql::recipes` before serializing the capture. Compile those captures with the same SQL plan validator as the CLI.
 
 Opt-in capture shrinking emits a measured one-cover fail/pass boundary for each eligible failing isobar arm. Both endpoints replay the original prompt, SQL and warrant on the disposable worker. Missing rankings cannot certify either endpoint.
+
+In `oracle_capture/isobar_bridge/access.rs`, a warm permission contrast shares its physical SQLite world, parent KV, displayed task, lookup and returned row. The first differing token must cover the actual access change in the user prefill. The next supervised router decision must agree with both the measured driver access and its checked tool receipt.

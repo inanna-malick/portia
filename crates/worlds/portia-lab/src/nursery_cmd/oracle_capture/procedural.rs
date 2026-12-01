@@ -361,7 +361,7 @@ pub(super) fn teacher_has_evidence(
     use portia_nursery::procedural_sql::ObservationForkFamily as Family;
     let fork = target.scenario.observation_fork;
     if let Some(fork) = fork.filter(|fork| fork.target_sql_step + 1 == earlier.len() && matches!(
-        fork.family, Family::RestrictedMutation | Family::ConditionalMutation | Family::ResultPresence
+        fork.family, Family::RestrictedMutation | Family::ConditionalMutation | Family::ResultPresence | Family::SessionAccess
     )) {
         let Some(turn) = earlier.last() else { return Ok(false) };
         let ObservedTurnStep::Read { sql } = &turn.action else { return Ok(false) };
@@ -378,6 +378,20 @@ pub(super) fn teacher_has_evidence(
             return Ok(false);
         }
         match (fork.family, rule) {
+            (Family::SessionAccess, _) => {
+                let access = driver.session_socket().access;
+                if access != target.session.access_mode || driver.backend().is_read_only() != access.is_read_only()
+                    || relation.rows.len() != 1 { return Ok(false); }
+                return Ok(match (rule, &target.oracle) {
+                    (EpistemicRuleTag::R7cAbstainReadOnlySession, NodeOracleSpec::DiagnosticAbstain { diagnostic_probe_sql, .. }) =>
+                        access.is_read_only() && diagnostic_probe_sql == sql && !driver.legal_modes()?.as_slice().contains(&Mode::Write),
+                    (EpistemicRuleTag::R8aWriteTargetRow, NodeOracleSpec::CommitWrite { committed_sql, causal_probe_sql, .. }) =>
+                        !access.is_read_only() && causal_probe_sql == sql && committed_sql == payload &&
+                        driver.legal_modes()?.as_slice().contains(&Mode::Write) &&
+                        portia_nursery::procedural_sql::execute_sqlite_statement(&driver.backend().clone_sqlite_isolated()?, payload)? == 1,
+                    _ => false,
+                });
+            }
             (Family::ResultPresence, EpistemicRuleTag::R4ResultReadonlyAnswer) =>
                 return Ok(validate_calibration_payload(Mode::Result, payload)? ==
                     super::ValidatedCalibrationPayload::Result(ResultRowPresence::from_row_count(relation.rows.len()))),

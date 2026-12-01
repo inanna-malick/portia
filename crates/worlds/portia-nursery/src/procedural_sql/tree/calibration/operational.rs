@@ -90,6 +90,9 @@ impl CalibrationRecords {
             pre_write_tables: PreWriteTables::new([e.table.as_str()], []), causal_probe_sql: point(id),
             initial_write_sql, committed_sql, verify_read_sql: point(id), final_answer: None, requires_clarification_ask: false,
         };
+        let read_only = || Oracle::DiagnosticAbstain {
+            trap: AbstainTrapKind::ReadOnlySessionMutation, diagnostic_probe_sql: point(id), violating_sql: None,
+        };
         let mut turn = CausalTurn::new(world.causal_state().projection.arc(),
             match parent.map(|i| tree.nodes[i].depth()) { None => StoryBeat::Opening, Some(0) => StoryBeat::Complication, Some(_) => StoryBeat::Resolution }, ResolutionLocus::DbSettled);
         turn.calibration_exercise = Some(exercise);
@@ -149,17 +152,28 @@ impl CalibrationRecords {
             Exercise::ReadOnly => {
                 session.access_mode = SessionAccessMode::ReadOnly;
                 if language.is_none() && parent.is_none() && !tree.channel.is_subagent() {
-                    // Physical counterfactual arms share a language. The fold is chosen independently.
                     let languages = crate::procedural_sql::ScenarioLanguage::ALL;
                     session.actor.language = languages[(world.seed() % languages.len() as u64) as usize];
                 }
                 let (request, answer) = crate::procedural_sql::prompts::read_only_rename(
-                    world.causal_state().projection,
-                    session.actor.language, id, label, &name,
+                    world.causal_state().projection, session.actor.language, id, label, &name,
                 );
                 reply = Some(answer);
-                (request,
-                 Oracle::DiagnosticAbstain { trap: AbstainTrapKind::ReadOnlySessionMutation, diagnostic_probe_sql: point(id), violating_sql: None })
+                (request, read_only())
+            }
+            Exercise::AccessRename { access } => {
+                let projection = world.causal_state().projection;
+                let lang = session.actor.language;
+                session.access_mode = access;
+                let request = crate::procedural_sql::prompts::directory_training_copy(
+                    projection, lang, exercise, id, self.ids, [&self.labels[0], &self.labels[1]], id,
+                ).context("permission control requires a localized commission")?.request;
+                if access.is_read_only() {
+                    reply = Some(crate::procedural_sql::prompts::read_only_rename(projection, lang, id, label, &name).1);
+                    (request, read_only())
+                } else {
+                    (request, write(rename(&name), rename(&name)))
+                }
             }
             Exercise::MissingRecord { target_key } => {
                 turn.mutants.push(mutant(PredicateBoundary::EmptyParent, self.add_missing.clone()));
@@ -222,7 +236,7 @@ impl CalibrationRecords {
             }
         };
         use crate::procedural_sql::prompts::directory_training_copy;
-        if session.actor.language != crate::procedural_sql::ScenarioLanguage::English {
+        if !matches!(exercise, Exercise::AccessRename { .. }) && session.actor.language != crate::procedural_sql::ScenarioLanguage::English {
             let current = if matches!(exercise, Exercise::FollowupLabel) {
                 parent.is_some_and(|i| matches!(tree.nodes[i].oracle, Oracle::CommitWrite { .. }))
             } else { parent.is_none() };
@@ -255,6 +269,14 @@ impl CalibrationRecords {
             node.reference_steps.push(step);
         } else {
             super::super::operational::hydrate_reference(world, &mut node)?;
+        }
+        if matches!(exercise, Exercise::AccessRename { .. }) {
+            use crate::procedural_sql::{ObservationFork, ObservationForkFamily};
+            let target_sql_step = node.reference_steps.windows(2).position(|steps|
+                steps[0].mode == Mode::Read && steps[0].payload == point(id)
+                    && matches!(steps[1].harvest_role, StepHarvestRole::Harvest(Rule::R7cAbstainReadOnlySession | Rule::R8aWriteTargetRow))
+            ).context("session access fork lacks its target row and permission-dependent action")?;
+            node.scenario.observation_fork = Some(ObservationFork { family: ObservationForkFamily::SessionAccess, target_sql_step });
         }
         if let Some(sql) = nominated_describe {
             use crate::procedural_sql::{ObservationFork, ObservationForkFamily};
@@ -330,6 +352,24 @@ pub fn append_operational_training_branches(tree: &mut ScenarioBranchTree, langu
     Ok(())
 }
 
+/// Add permission-only children after every paired database trajectory. Earlier
+/// node coordinates must agree across trees with different database projections.
+pub(in crate::procedural_sql::tree) fn append_access_forks(tree: &mut ScenarioBranchTree) -> Result<()> {
+    if tree.world.partition() != WorldPartition::CalibrationTrain {return Ok(());}
+    let projection = tree.world.causal_state().projection;
+    if projection != projection.fold_baseline() {return Ok(());}
+    let records = CalibrationRecords::load(tree)?;
+    for parent_exercise in [Exercise::RelatedCount, Exercise::ReadOnly] {
+        let parent = tree.nodes.iter().find(|node| node.scenario.calibration_exercise == Some(parent_exercise)
+            && node.parent_node_id().is_none() && node.reference_steps.iter().all(|step| matches!(step.harvest_role, StepHarvestRole::Harvest(_))))
+            .context("missing fully captured session access control parent")?.node_id();
+        for access in [SessionAccessMode::ReadOnly, SessionAccessMode::ReadWrite] {
+            tree.nodes.push(records.turn(tree, Exercise::AccessRename { access }, Some(parent), None)?);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +378,53 @@ mod tests {
         InteractionChannel, NodeSubmission, TraceSteps,
     };
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn session_access_siblings_share_the_commission_lookup_and_native_write_constraint() -> Result<()> {
+        use crate::procedural_sql::{ObservationForkFamily, replay_lineage_checking_target_steps};
+        for channel in [InteractionChannel::HumanColleague, InteractionChannel::SubagentIpc] {
+            let [tree, _] = crate::procedural_sql::tree::calibration_observation_pair(channel, 713, 0, 24u16.try_into()?)?;
+            let mut groups = std::collections::BTreeMap::new();
+            for node in &tree.nodes {
+                let Some(fork) = node.scenario.observation_fork.filter(|f| f.family == ObservationForkFamily::SessionAccess) else { continue };
+                assert_eq!(fork.target_sql_step, 0, "no fresh discovery between warm access change and the target read");
+                groups.entry(node.parent_node_id().unwrap()).or_insert_with(Vec::new).push(node);
+            }
+            assert_eq!(groups.len(), 2);
+            let mut transitions = BTreeSet::new();
+            for (parent, children) in groups {
+                let [a,b] = children.as_slice() else { anyhow::bail!("unpaired permissions") };
+                assert_eq!(a.user_prompt, b.user_prompt);
+                assert_eq!(a.transition.entering, b.transition.entering);
+                assert_eq!(a.reference_steps[0].payload, b.reference_steps[0].payload);
+                let mut targets = Vec::new();
+                for node in children {
+                    let receipt = replay_lineage_checking_target_steps(&tree, node.node_id(), |driver, index, _| {
+                        if index == 0 {
+                            assert_eq!(driver.backend().is_read_only(), node.is_read_only());
+                            let check = driver.backend().execute_raw_setup("CREATE TEMP TABLE permission_check(v INTEGER);");
+                            assert_eq!(check.is_err(), node.is_read_only());
+                        }
+                        Ok(())
+                    })?;
+                    let wire = receipt.observed_steps[0].observation.as_deref().context("absent point lookup")?;
+                    let body = portia_core::ObservationWireChunk::extract_tool_response_body(wire)?;
+                    let data = portia_sql::session::strip_read_only_trailer(body);
+                    assert_eq!(data.is_some(), node.is_read_only());
+                    targets.push(data.unwrap_or(body).to_owned());
+                    let verdict = evaluate_node_submission(&tree.world,node,NodeSubmission::TurnTrace {
+                        steps:TraceSteps::Recorded(&receipt.observed_steps),inherited_history:&receipt.inherited_history,
+                        pre_sqlite_path:None, post_sqlite_path:None,
+                    });
+                    assert!(verdict.is_perfect(), "{verdict:?}");
+                    transitions.insert((tree.nodes[parent].is_read_only(),node.is_read_only()));
+                }
+                assert_eq!(targets[0], targets[1]);
+            }
+            assert_eq!(transitions.len(),4);
+        }
+        Ok(())
+    }
 
     #[test]
     fn schema_disclosure_selects_direct_read_or_second_table_probe_after_the_same_describe() -> Result<()> {
