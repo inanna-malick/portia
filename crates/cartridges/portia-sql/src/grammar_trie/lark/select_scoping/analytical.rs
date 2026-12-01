@@ -8,6 +8,8 @@ use super::expr_family::{emit_full_scoped_select_exprs, emit_scoped_expr_family}
 use super::mealy_heads::{emit_bounded_comma_tail, emit_single_head_mealy_select, emit_wildcard_gated_mealy_select};
 use super::{CompiledReadRelationSpec, ScopedColumnTyping, SqlDialectKind, TableSchema, MAX_SELECT_PROJECTION_COLS};
 
+const MAX_JOIN_HOPS: usize = 6;
+
 /// A bounded projection list containing at least one item with the indicated
 /// property. The tail starts at the position of that item, preserving the cap.
 fn emit_marked_projection(out: &mut String, prefix: &str, ordinary: &str, marker: &str, any: &str) {
@@ -76,7 +78,10 @@ fn emit_distinct_aliased_source(out: &mut String, relations: &[CompiledReadRelat
     // Enter the optional hop after applying the mask. llguidance cannot
     // inline an EBNF optional called with a nonidentity parameter.
     out.push_str("aj_more::_: aj_hop::_? %if le(_, 0xffffffffffffffff)\n");
-    out.push_str("aj_hop::_: JOIN_OP aj_on::_ | CROSS_JOIN aj_cross::_\naj_needs_alias_hop::_: JOIN_OP aj_needs_alias_on::_ | CROSS_JOIN aj_needs_alias_cross::_\n");
+    // Each previous distinct table sets one bit; the first source is not a hop.
+    for (entry, branch) in [("aj_hop", "aj"), ("aj_needs_alias_hop", "aj_needs_alias")] {
+        let _ = writeln!(out, "{entry}::_: ( JOIN_OP {branch}_on::_ | CROSS_JOIN {branch}_cross::_ ) %if bit_count_le(_, {MAX_JOIN_HOPS})");
+    }
 }
 
 /// With a repeated physical source only qualified references are safe. When a
@@ -145,9 +150,16 @@ fn emit_aliased_physical_join(
                 r#"aq_hop: JOIN_OP anal_base_rel aq_constraint | CROSS_JOIN anal_base_rel
 aq_bare_hop: JOIN_OP table_name aq_constraint | CROSS_JOIN table_name
 aq_first_alias: JOIN_OP anal_aliased_rel aq_constraint | CROSS_JOIN anal_aliased_rel
-aq_source: K_FROM ( anal_aliased_rel aq_hop+ | table_name aq_bare_hop* aq_first_alias aq_hop* )
 "#,
             );
+            // Count the hops before and after the first alias together.
+            let _ = writeln!(out, "aq_source: K_FROM ( anal_aliased_rel aq_hop{{1,{MAX_JOIN_HOPS}}} | table_name aq_needs_alias_1 )");
+            for used in 1..MAX_JOIN_HOPS {
+                let left = MAX_JOIN_HOPS - used;
+                let next = used + 1;
+                let _ = writeln!(out, "aq_needs_alias_{used}: aq_first_alias aq_hop{{0,{left}}} | aq_bare_hop aq_needs_alias_{next}");
+            }
+            let _ = writeln!(out, "aq_needs_alias_{MAX_JOIN_HOPS}: aq_first_alias");
         }
         let _ = writeln!(
             out,
@@ -327,7 +339,7 @@ pub(super) fn emit_analytical_select(
         out.push_str(concat!(
             "anal_inner_head: K_SELECT SELECT_MODIFIER?\n",
             "anal_inner_item: anal_inner_value | \"*\" | qualifier_dot \"*\"\n",
-            "anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_source JOIN_OP (anal_base_rel | anal_derived_rel) ( K_ON anal_inner_pred | anal_using ) | table_name JOIN_OP anal_aliased_rel ( K_ON anal_inner_pred | anal_using )\n",
+            "anal_inner_hop: JOIN_OP ( anal_base_rel | anal_derived_rel ) ( K_ON anal_inner_pred | anal_using )\n",
             "anal_inner_pred: anal_inner_term ( BOOL_LOGIC_OP anal_inner_term )*\n",
             "anal_inner_term: K_NOT? ( anal_inner_cmp | EXISTS_OPEN anal_inner_exists \")\" | \"(\" anal_inner_pred \")\" )\n",
 
@@ -339,6 +351,8 @@ pub(super) fn emit_analytical_select(
             "anal_inner_order: K_ORDER K_BY anal_inner_key ( \",\" anal_inner_key )*\n",
             "anal_inner_key: anal_inner_value_key | anal_inner_agg_key\n",
         ));
+        let remaining = MAX_JOIN_HOPS - 1;
+        let _ = writeln!(out, "anal_inner_source: ( anal_aliased_rel | anal_derived_rel ) anal_inner_hop{{0,{MAX_JOIN_HOPS}}} | table_name JOIN_OP anal_aliased_rel ( K_ON anal_inner_pred | anal_using ) anal_inner_hop{{0,{remaining}}}");
         let aggregates = super::super::scalar_args::dialect_aggregates(dialect, "anal_inner_value", "anal_inner_value");
         let _ = writeln!(out, r#"anal_inner_agg: count_open ( "*" | K_DISTINCT? anal_inner_value ) ")" | agg_open K_DISTINCT? anal_inner_value ")"{aggregates} | coalesce_open anal_inner_agg ( "," anal_inner_value )+ ")""#);
         // In a catalog-only outer query, an unaliased inner source must use the
@@ -430,7 +444,7 @@ pub(super) fn emit_analytical_select(
         let optional_joins = if scope == "base" {
             String::new()
         } else {
-            let _ = writeln!(out, "{prefix}joins: ({joined}) | {prefix}joins ({joined})");
+            let _ = writeln!(out, "{prefix}joins: ( {joined} ){{1,{MAX_JOIN_HOPS}}}");
             format!("({prefix}joins)? ")
         };
         let _ = writeln!(out, "{prefix}any: K_FROM {relation} {prefix}tail");

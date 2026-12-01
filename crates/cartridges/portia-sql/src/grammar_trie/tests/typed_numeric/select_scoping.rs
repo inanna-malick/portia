@@ -397,12 +397,13 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
 }
 
 #[test]
-fn long_analytical_join_chains_complete_under_default_row_limit() {
+fn analytical_join_hops_are_bounded_per_select_scope() {
     use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
     use std::fmt::Write;
 
+    let schemas = fermentation_schema();
     let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
-        &fermentation_schema(),
+        &schemas,
         "start: select_stmt \";\"",
         Mode::Read,
         SqlDialectKind::Sqlite,
@@ -410,14 +411,22 @@ fn long_analytical_join_chains_complete_under_default_row_limit() {
         None,
         ReadGrammarTier::AnalyticalWithCteAndAliases,
     ));
-    let mut from = String::from(" FROM t AS root");
-    for index in 0..2050 {
-        write!(from, " JOIN t AS j{index} ON 1 = 1").unwrap();
-    }
-    for projection in ["root.record_id", "COUNT(*)"] {
-        let sql = format!("SELECT {projection}{from};");
-        let verdict = verifier.verify_string_greedy(&sql).unwrap();
-        assert!(verdict.is_accepted(), "{projection}: {verdict:?}");
+    let mut from = String::from("FROM t AS x");
+    for count in 1..=7 {
+        write!(from, " JOIN t AS j{count} ON 1=1").unwrap();
+        if !matches!(count, 1 | 6 | 7) {
+            continue;
+        }
+        for stmt in [
+            format!("SELECT x.record_id {from};"),
+            format!("SELECT COUNT(*) {from};"),
+            format!("WITH q(k) AS (SELECT x.record_id {from}) SELECT q.k FROM q;"),
+            format!("SELECT x.record_id FROM t AS x WHERE EXISTS (SELECT j1.record_id {from});"),
+        ] {
+            assert!(crate::bind_sql_for_dialect(&stmt, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), "{stmt}");
+            let verdict = verifier.verify_string_greedy(&stmt).unwrap();
+            assert_eq!(verdict.is_accepted(), count <= 6, "{stmt}: {verdict:?}");
+        }
     }
 }
 
