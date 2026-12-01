@@ -51,7 +51,7 @@ fn atomic(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<TokenId, V2Co
     Ok(TokenId::new(row))
 }
 
-const SPAN_CLOSE: u64 = 10_020;
+const TASK_BOUNDARY: u64 = 10_020;
 const READ_ONLY: u64 = 10_000;
 const FK_RESTRICT: u64 = 10_010;
 const THINKING: u64 = 10_100;
@@ -63,10 +63,17 @@ fn clipboard_slot(id: u64) -> PinIntentSlot {
     let mut phase_roles = BTreeMap::from([
         (CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs), ShutterRole::WriteOnly),
         (CartridgeBank::OrientTrunk, ShutterRole::ReadOnly),
+        (
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+            ShutterRole::ClearOnly,
+        ),
     ]);
-    // The last payload cursor precedes the token that detaches the payload.
-    // Its semantic close pulse clears the slot while the shutter can still write.
-    phase_roles.extend(Mode::ALL.map(|mode| (CartridgeBank::ModePayload(mode), ShutterRole::ClearOnly)));
+    // The last terminal payload cursor precedes detaching its mounted bank.
+    // Nonterminal tool/assistant turns retain the task memory.
+    phase_roles.extend(
+        [Mode::Result, Mode::Abstain]
+            .map(|mode| (CartridgeBank::ModePayload(mode), ShutterRole::ClearOnly)),
+    );
     PinIntentSlot {
         phase_roles,
         id: portia_arch::ir_id::ClipboardSlotId::sql_recipe(NonZeroU64::new(id).unwrap()),
@@ -122,7 +129,7 @@ impl SqlStanceRecipe {
                     layer: LayerIndex::new(layer),
                     rail_init: RailInitPolicy::Token0SwiGlu,
                     span_close: PulseDriver::SemanticTwinDiode {
-                        locus: locus_id(SPAN_CLOSE),
+                        locus: locus_id(TASK_BOUNDARY),
                     },
                     slots: vec![clipboard_slot(READ_ONLY), clipboard_slot(FK_RESTRICT)],
                 })
@@ -186,7 +193,7 @@ impl SqlStanceRecipe {
                 || card.slots != [clipboard_slot(READ_ONLY), clipboard_slot(FK_RESTRICT)]
                 || card.span_close
                     != (PulseDriver::SemanticTwinDiode {
-                        locus: locus_id(SPAN_CLOSE),
+                        locus: locus_id(TASK_BOUNDARY),
                     })
             {
                 return Err(invalid(
@@ -262,9 +269,9 @@ impl SqlStanceRecipe {
 
     pub(super) fn memory(&self) -> Option<Circuit> {
         let card = self.clipboard.as_ref()?;
-        // Clear at the final cursor owned by the assistant payload bank. The ToolObs
-        // turn delimiter provides a hold control before the observation boundary write.
-        let mut sensors = vec![self.reader(SPAN_CLOSE, "assistant_payload_close")];
+        // The terminal payload and the next operator turn discharge the obligation.
+        // Tool use keeps the same task and may update individual slots at observation.
+        let mut sensors = vec![self.reader(TASK_BOUNDARY, "task_boundary_discharge")];
         for (id, name) in [(READ_ONLY, "read_only"), (FK_RESTRICT, "fk_restrict")] {
             for (offset, command) in ["latch", "discharge", "read"].into_iter().enumerate() {
                 let span = if offset == 2 {

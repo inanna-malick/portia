@@ -495,14 +495,52 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
         let card = stance.clipboard.as_ref().unwrap();
         assert!(matches!(card.span_close,portia_arch::wire::PulseDriver::SemanticTwinDiode{..}));
         assert_eq!(card.slots.len(),2);
-        let probes=plan.circuit.placement_measurement_requests(stance.sensor_band.topology,256,None).unwrap();
-        let sensors:Vec<_>=probes.probes.iter().filter(|probe|probe.role==OrganRole::Readability).collect();
-        let motors:Vec<_>=probes.probes.iter().filter(|probe|probe.role==OrganRole::ActuatorTransmission).collect();
-        assert!(sensors.iter().any(|p|p.rule.ends_with("read_only_latch")));
-        assert!(sensors.iter().any(|p|p.rule.ends_with("fk_restrict_read")));
-        assert!(sensors.iter().any(|p|p.rule.ends_with("assistant_payload_close")));
-        assert!(motors.iter().any(|p|p.rule.ends_with("turn_1") && !p.predecessor_groups.is_empty()));
-        assert_eq!(motors.iter().any(|p|p.rule.contains("emit_think_close")),post_think);
-        assert_eq!(sensors.iter().any(|p|p.rule.contains("recognize_completed_thought")),post_think);
+        for slot in &card.slots {
+            use portia_arch::wire::deployment::recurrent::ShutterRole;
+            let user = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User);
+            assert_eq!(slot.phase_roles.get(&user), Some(&ShutterRole::ClearOnly));
+            assert_eq!(
+                slot.phase_roles
+                    .get(&CartridgeBank::ModePayload(Mode::Result)),
+                Some(&ShutterRole::ClearOnly)
+            );
+            assert_eq!(
+                slot.phase_roles
+                    .get(&CartridgeBank::ModePayload(Mode::Read)),
+                None
+            );
+        }
+        let probes = plan
+            .circuit
+            .placement_measurement_requests(stance.sensor_band.topology, 256, None)
+            .unwrap();
+        let sensors: Vec<_> = probes
+            .probes
+            .iter()
+            .filter(|probe| probe.role == OrganRole::Readability)
+            .collect();
+        let motors: Vec<_> = probes
+            .probes
+            .iter()
+            .filter(|probe| probe.role == OrganRole::ActuatorTransmission)
+            .collect();
+        assert!(sensors.iter().any(|p| p.rule.ends_with("read_only_latch")));
+        assert!(sensors.iter().any(|p| p.rule.ends_with("fk_restrict_read")));
+        assert!(sensors
+            .iter()
+            .any(|p| p.rule.ends_with("task_boundary_discharge")));
+        assert!(motors
+            .iter()
+            .any(|p| p.rule.ends_with("turn_1") && !p.predecessor_groups.is_empty()));
+        assert_eq!(
+            motors.iter().any(|p| p.rule.contains("emit_think_close")),
+            post_think
+        );
+        assert_eq!(
+            sensors
+                .iter()
+                .any(|p| p.rule.contains("recognize_completed_thought")),
+            post_think
+        );
     }
 }

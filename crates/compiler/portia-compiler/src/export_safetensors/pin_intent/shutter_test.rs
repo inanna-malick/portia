@@ -239,11 +239,98 @@ pub(in crate::export_safetensors) fn physical(
         WireBankKey(CartridgeBank::ThinkingStance),
         leaking.banks[&WireBankKey(active)].clone(),
     );
-    let mut negative = request;
+    let mut negative = request.clone();
     negative["bank_payloads_sha256"] = json!(leaking.physical_executable_sha256().unwrap());
     let err = measure("wrong-thinking-bank", &leaking, &negative).unwrap_err();
     assert!(
         format!("{err:#}").contains("activity or containment"),
         "{err:#}"
     );
+    // Register a task lifetime on the same fitted head. The user and terminal
+    // banks admit the clear event; the tool continuation preserves the state.
+    let user = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::User);
+    let terminal = CartridgeBank::ModePayload(Mode::Abstain);
+    let result = CartridgeBank::ModePayload(Mode::Result);
+    let scoped = &mut fitted.pin_intents[0];
+    for phase in [user, terminal, result] {
+        scoped.slots[0]
+            .phase_roles
+            .insert(phase, ShutterRole::ClearOnly);
+    }
+    let RailInitPolicy::FittedSemantic(f) = &mut scoped.rail_init else {
+        unreachable!()
+    };
+    f.slots.get_mut(&id).unwrap().phase_roles = scoped.slots[0].phase_roles.clone();
+    fitted.compilation.as_mut().unwrap().executable_sha256 =
+        fitted.physical_executable_sha256().unwrap();
+    install(&fitted, "task-host");
+    let task_host = dir.join("task-host");
+    let mut anchored = manifest.clone();
+    let low = phase_carrier_entry(&source, 96..160, &phase, 32, 0.25e-5).unwrap();
+    for b in [user, terminal, result] {
+        anchored
+            .banks
+            .insert(WireBankKey(b), BTreeMap::from([(layer, vec![low.clone()])]));
+    }
+    let steered = BTreeSet::from([user, terminal, result, active]);
+    let task_routes = BankRoutingPlan {
+        protocol: routing.protocol,
+        declared_base_passthrough_banks: routes.difference(&steered).copied().collect(),
+        steered_banks: steered,
+    };
+    let task_req = |m: &WireCartridgeManifestJson| {
+        let mut task = request.clone();
+        task["bank_payloads_sha256"] = json!(m.physical_executable_sha256().unwrap());
+        task["installed_substrate_sha256"] =
+            json!(InstalledSubstrate::read(&task_host).unwrap().sha256);
+        task["turn_anchors"] = json!([{"slot":id,"body":"status","terminal_bodies":{"Abstain":"unavailable","Result":"RETURN empty\nSummary: unavailable"}}]);
+        for c in task["cases"].as_array_mut().unwrap() {
+            for key in ["prime_open", "prime_clear"] {
+                let spans = c[key].as_array_mut().unwrap();
+                spans[1]["tokens"] = json!([15, 16, 54, 58, 57, 54]);
+                spans[7] =
+                    json!({"bank":"Prefill:ToolObs","tokens":[15,16,54,55,54,58,54,56,57,54]});
+            }
+            let b: CartridgeBank = serde_json::from_value(c["bank"].clone()).unwrap();
+            if [user, terminal, result].contains(&b) {
+                let entry = &m.banks[&WireBankKey(b)][&layer][0];
+                c["driver"] = json!(ShutterDriver {
+                    role: ShutterRole::ClearOnly,
+                    layer,
+                    slot_lo: entry.slot_lo,
+                    slot_hi: entry.slot_hi,
+                    coefficients_sha256: shutter_driver_sha256(b, layer, entry).unwrap()
+                });
+                c["clear"] = json!([if b == user { 15 } else { 60 }]);
+            }
+        }
+        task
+    };
+    let mut run_task = |name: &str, m: &WireCartridgeManifestJson| {
+        let registration = task_req(m);
+        let path = dir.join(format!("{name}.json"));
+        let data = serde_json::to_vec(&registration).unwrap();
+        let sum = format!("{:x}", sha2::Sha256::digest(&data));
+        std::fs::write(&path, data).unwrap();
+        shutter_probe::replay_with_stock(&task_host, m, &task_routes, &path, &sum, |args| {
+            stock.action("replay_shutter", &args);
+            Ok(())
+        })
+    };
+    let proof = run_task("registered-anchors", &anchored).unwrap();
+    let a = &proof.turn_anchors[&id];
+    eprintln!("stock task anchor signed state/read {:.7}/{:.7}, tool/sibling drift {:.8}/{:.8}, muted logits {:.8}",
+        a.signed_state_floor.get(),a.signed_read_floor.get(),a.retained_state_drift.get(),a.sibling_max_abs.get(),a.muted_logits_max_abs.get());
+    let mut stale = anchored.clone();
+    stale
+        .banks
+        .get_mut(&WireBankKey(user))
+        .unwrap()
+        .get_mut(&layer)
+        .unwrap()[0]
+        .w_down
+        .iter_mut()
+        .flatten()
+        .for_each(|x| *x = 0.);
+    assert!(run_task("missed-user-reset", &stale).is_err());
 }

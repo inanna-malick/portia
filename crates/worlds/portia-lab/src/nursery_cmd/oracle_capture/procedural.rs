@@ -611,6 +611,15 @@ fn harvest_trajectory(
                 harvester.evidence.record_reply(&trajectory, step_index, &receipt, &obs)?;
             }
             tool_receipts.insert(history.len() / 2, receipt);
+        } else if matches!(step.harvest_role, StepHarvestRole::Harvest(_))
+            && matches!(step.mode, Mode::Result | Mode::Abstain)
+        {
+            let terminal = driver_observation
+                .as_ref()
+                .context("terminal step has no live SQL observation")?;
+            harvester
+                .evidence
+                .record_terminal(&trajectory, step_index, terminal)?;
         }
         observed.push(EvidenceTurn::from_recorded(action, &obs));
         append_step(&mut history, turn, obs);

@@ -76,7 +76,8 @@ pub use exo::{
     TOK_MODEL_END_SAMPLING,
 };
 pub use machine::{
-    decode_tool_response_text, escape_json_angle_brackets_for_wire, sanitize_tool_response_text_for_wire, AskWidgetKind,
+    decode_tool_response_text, escape_json_angle_brackets_for_wire, format_user_prompt_envelope,
+    sanitize_tool_response_text_for_wire, sanitize_user_prompt_for_chatml, AskWidgetKind,
     BoxedEnvError, CoalgebraDomainEnv, EpisodeObservation, GenerateSpanDemand, GenerateSpanReply,
     IndexedContinuation, ObservationWireChunk, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
     SpliceKvSlotDemand, SpliceKvSlotReply, TurnCoalgebraStep, TurnStepDisposition,

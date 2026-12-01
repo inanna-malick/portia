@@ -136,9 +136,17 @@ def prepare_pin(
     names += [f"ordinary_{i}" for i in range(len(names), config.vocab_size)]
     if shutter:
         names[15:21] = ["<|im_start|>", "user", "<think>", "carry", "scratch", "</sql>"]
-    Tokenizer(models.BPE({s: i for i, s in enumerate(names)}, [])).save(
-        str(base / "tokenizer.json")
-    )
+    if shutter:
+        names[54:64] = ["\n", "<tool_response>", "</tool_response>", "<|im_end|>", "status", "</to_user>", "unavailable", "RETURN empty", "Summary: ", "</result>"]
+    tok = Tokenizer(models.BPE({s: i for i, s in enumerate(names)}, []))
+    if shutter:
+        from tokenizers import AddedToken, decoders
+        tok.decoder = decoders.Fuse()
+        tok.add_special_tokens([AddedToken(s, normalized=False, special=True) for s in
+                                ("<|im_start|>", "<|im_end|>")])
+        tok.add_tokens([AddedToken(s, normalized=False) for s in
+                        ("user", "\n", "<tool_response>", "</tool_response>", "status", "</to_user>", "unavailable", "RETURN empty", "Summary: ", "</result>")])
+    tok.save(str(base / "tokenizer.json"))
     directions = [
         (embed[a].float() - embed[b].float()).tolist() for a, b in [(10, 11), (12, 13)]
     ]
@@ -309,6 +317,12 @@ def teardown_capture(root, producer, output):
     from mech_interp.circuit_gpu_fitter.rail_capture import capture_rail
     capture_rail(root / "request.json", root / output, baseline=root / "base",
                  producer=root / producer, device="cpu")
+    from safetensors.torch import load_file
+    witness = json.loads((root / output).read_text())
+    raw = load_file(root / witness["capture_file"])
+    drift = (raw["producer_guard_logits"].float() - raw["base_guard_logits"].float()).abs()
+    print(json.dumps({"checkpoint": producer, "stock_max_logit_drift": drift.max().item(),
+                      "output_cells": drift.numel()}))
 
 
 def measure_teardown(root):

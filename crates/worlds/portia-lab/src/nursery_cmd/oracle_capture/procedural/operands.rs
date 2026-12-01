@@ -170,8 +170,19 @@ pub(super) fn record_native_origins(
             }
             let i = intern(e.role, e.spans)?;
             for d in labels {
-                if matches!(&d.duty,Some(SqlMeasurementDuty::Clipboard{..}|SqlMeasurementDuty::AssistantPayloadClose)) {
-                    events.entry(decision.router_row).or_default().entry(d.scoped.clone()).or_default().push(i);
+                if matches!(
+                    &d.duty,
+                    Some(
+                        SqlMeasurementDuty::Clipboard { .. }
+                            | SqlMeasurementDuty::TaskBoundaryDischarge
+                    )
+                ) {
+                    events
+                        .entry(decision.router_row)
+                        .or_default()
+                        .entry(d.scoped.clone())
+                        .or_default()
+                        .push(i);
                 }
                 let ids = physical.native_cursors.entry(d.scoped.clone()).or_default();
                 if !ids.contains(&i) {

@@ -100,3 +100,5 @@ The driver accepts an explicit session write policy when opening a typed databas
 `recipes/elaborate/fit.rs` binds each transported dark-ribbon column to its source and destination rotation. The SQL NoPE fit consumes a separate signed DDL-key/SELECT-query pair in the MLP preceding the selected GQA.
 
 `SqlRecipe::native_measurement_duties` in `recipes/elaborate/measure.rs` maps concrete scoped native leaves to their mounted phase, rule/clipboard obligation or decision event for calibration capture.
+
+The scoped obligation clipboard reserves ClearOnly on the operator-prefill and terminal output banks. A Read/Write/Ask/Probe payload close keeps the active task's evidence. `TaskBoundaryDischarge` is supervised only at recorded task entries and physically accepted terminal completions.

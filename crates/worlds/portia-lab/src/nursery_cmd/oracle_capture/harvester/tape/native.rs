@@ -128,11 +128,41 @@ impl OperationalTape {
             "physical SQL payload has wrong requested bank"
         );
         let final_payload = self.turn_prefix(turn, 2, body.token_ids.len())?;
-        event(D::AssistantPayloadClose, Pos, final_payload.clone());
+        if let Some(reply) = &turn.driver_reply {
+            let boundary = match reply {
+                super::RecordedDriverReply::Completed { .. } => Pos,
+                super::RecordedDriverReply::Tool(_) => Neg,
+            };
+            event(D::TaskBoundaryDischarge, boundary, final_payload.clone());
+        }
+        // The actual operator and tool both speak the ChatML user role. The
+        // recorded origin and requested mount distinguish their first token.
+        if let Some((i, user)) = self
+            .ancestry(Some(turn.history))?
+            .into_iter()
+            .rev()
+            .find_map(|i| {
+                let span = &self.spans[self.prefixes[i].span];
+                matches!(
+                    span.kind,
+                    portia_runtime::EpisodeSpanKind::UserPromptSegment {
+                        segment: PrefillSegmentKind::User,
+                        ..
+                    }
+                )
+                .then_some((i, span))
+            })
+        {
+            ensure!(
+                user.pen == portia_core::PenOwner::HarnessPen && !user.token_ids.is_empty(),
+                "task anchor requires a consumed operator prefill"
+            );
+            event(D::TaskBoundaryDischarge, Pos, self.history_prefix(i, 1)?);
+        }
         let [lo, hi] = turn.payload.tokens;
         if hi > lo + 1 {
             event(
-                D::AssistantPayloadClose,
+                D::TaskBoundaryDischarge,
                 Bg,
                 self.turn_prefix(turn, 2, lo + (hi - lo) / 2)?,
             );
@@ -148,6 +178,18 @@ impl OperationalTape {
                 tool.requested_bank == CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
                 "public observation is outside ToolObs"
             );
+            ensure!(
+                matches!(
+                    tool.kind,
+                    portia_runtime::EpisodeSpanKind::ToolObservation { .. }
+                ) && tool.pen == portia_core::PenOwner::HarnessPen,
+                "tool continuation has no harness observation origin"
+            );
+            event(
+                D::TaskBoundaryDischarge,
+                Neg,
+                self.history_prefix(turn.history, 1)?,
+            );
             let end = self.history_prefix(turn.history, tool.token_ids.len())?;
             let prior_read_only = self.ancestry(prev.parent)?.into_iter().rev().find_map(|i| {
                 self.prefixes[i]
@@ -156,7 +198,11 @@ impl OperationalTape {
                     .and_then(|o| o.session_read_only())
             });
             if let Some(marker) = self.tool_closer_ends.get(prev.span).copied().flatten() {
-                event(D::AssistantPayloadClose, Neg, self.history_prefix(turn.history, marker)?);
+                event(
+                    D::TaskBoundaryDischarge,
+                    Neg,
+                    self.history_prefix(turn.history, marker)?,
+                );
             }
             event(
                 D::ToolObservationBoundary,

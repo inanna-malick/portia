@@ -174,17 +174,44 @@ fn record_pair(
         }
     }
     for (i, events) in arms.iter().enumerate() {
-        if let (Some(a), Some(b)) = (
-            ordinal(events, src.close, source, Some(EvidenceRole::Positive))?,
-            ordinal(events, src.close, source, Some(EvidenceRole::Negative))?,
-        ) {
-            add_sensor(source, out, src.close, a, b)?;
-            add_twin(
-                source,
-                out,
-                format!("{key}/close/{i}"),
-                [(a, vec![src.close]), (b, vec![src.close])],
-            )?;
+        let rows = events.get(src.close).map(Vec::as_slice).unwrap_or(&[]);
+        let collect = |role| {
+            rows.iter()
+                .copied()
+                .filter(|&r| source.tapes[r].role == role)
+                .collect::<Vec<_>>()
+        };
+        let positives = collect(EvidenceRole::Positive);
+        let negatives = collect(EvidenceRole::Negative);
+        // Each scored twin consumes distinct physical cursors. Prefer matching the
+        // first-token operator and tool arms when both exist, then payload closes.
+        for &a in &positives {
+            let user = source.tapes[a].spans.last().is_some_and(|s| {
+                s.requested_bank
+                    == portia_core::CartridgeBank::PrefillSegment(
+                        portia_core::PrefillSegmentKind::User,
+                    )
+            });
+            let mut controls = negatives.clone();
+            controls.sort_by_key(|b| {
+                let at_tool = source.tapes[*b].spans.last().is_some_and(|s| {
+                    s.requested_bank
+                        == portia_core::CartridgeBank::PrefillSegment(
+                            portia_core::PrefillSegmentKind::ToolObs,
+                        )
+                        && s.token_ids.len() == 1
+                });
+                at_tool != user
+            });
+            for b in controls {
+                add_sensor(source, out, src.close, a, b)?;
+                add_twin(
+                    source,
+                    out,
+                    format!("{key}/boundary/{i}/{a}/{b}"),
+                    [(a, vec![src.close]), (b, vec![src.close])],
+                )?;
+            }
         }
     }
     Ok(())
@@ -202,7 +229,7 @@ pub(super) fn register(
     let leaves = plan.native_measurement_duties();
     let Some(close) = leaves
         .iter()
-        .find(|l| l.duty == Some(SqlMeasurementDuty::AssistantPayloadClose))
+        .find(|l| l.duty == Some(SqlMeasurementDuty::TaskBoundaryDischarge))
     else {
         return Ok(());
     };

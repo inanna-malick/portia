@@ -1,32 +1,7 @@
 //! Boundary sanitization against ChatML special-token spoofing (`<|im_start|>`, `<|im_end|>`,
 //! `<|endoftext|>`) and `<tool_response>` XML/JSON delimiter breakout (`G_Trust`).
 
-pub use portia_core::escape_json_angle_brackets_for_wire;
-use std::borrow::Cow;
-
-/// Neutralize raw Qwen3.5 ChatML special tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) and
-/// `</tool_response>` tags inside untrusted `user_prompt` text while preserving `<schema>...</schema>`.
-#[must_use]
-pub fn sanitize_user_prompt_for_chatml(user_prompt: &str) -> Cow<'_, str> {
-    const FORBIDDEN: [&str; 5] = [
-        "<|im_start|>",
-        "<|im_end|>",
-        "<|endoftext|>",
-        "<tool_response>",
-        "</tool_response>",
-    ];
-    if !FORBIDDEN.iter().any(|tok| user_prompt.contains(tok)) {
-        return Cow::Borrowed(user_prompt);
-    }
-    let sanitized = user_prompt
-        .replace("<|im_start|>", "<\u{200b}|im_start|>")
-        .replace("<|im_end|>", "<\u{200b}|im_end|>")
-        .replace("<|endoftext|>", "<\u{200b}|endoftext|>")
-        .replace("<tool_response>", "<\u{200b}tool_response>")
-        .replace("</tool_response>", "</\u{200b}tool_response>");
-    Cow::Owned(sanitized)
-}
-
+pub use portia_core::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 #[cfg(test)]
 mod tests {
     use portia_core::Mode;

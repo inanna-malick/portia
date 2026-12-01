@@ -71,3 +71,5 @@ For SQL harvest with a measured installed rail, `--receiver-rails REGISTRATION` 
 
 SQL counterfactual clipboard selection in `oracle_capture/procedural/semantic.rs` binds verified sibling router rows to scoped pulse histories. It preserves the ToolObs delimiter and the later boundary write as separate physical cursors. Signed sensor and clipboard folds share room provenance.
 In `oracle_capture/isobar_bridge/access.rs`, a warm permission contrast shares its physical SQLite world, parent KV, displayed task, lookup and returned row. The first differing token must cover the actual access change in the user prefill. The next supervised router decision must agree with both the measured driver access and its checked tool receipt.
+
+SQL task-boundary discharge rows use the verified user-origin ledger span and terminal assistant payload. The first consumed tool token and nonterminal assistant payloads furnish continuation controls.

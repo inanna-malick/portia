@@ -288,6 +288,7 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     let zero = ShutterMetric::try_from(0.).unwrap();
     let gain = ShutterMetric::try_from(1.).unwrap();
     let proof = VerifiedShutterReplay {
+        turn_anchors: Default::default(),
         installed_substrate_sha256: installed.sha256.clone(),
         pin_executable_sha256: host.pin_executable_sha256.clone(),
         bank_payloads_sha256: cart.physical_executable_sha256().unwrap(),

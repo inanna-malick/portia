@@ -104,6 +104,7 @@ fn seal(dir: &Path, weight: f32, source_sha: &str) -> WireCartridgeManifestJson 
         let zero = ShutterMetric::try_from(0.).unwrap();
         let gain = ShutterMetric::try_from(1.).unwrap();
         VerifiedShutterReplay {
+            turn_anchors: Default::default(),
             installed_substrate_sha256: installed.sha256.clone(),
             pin_executable_sha256: host.pin_executable_sha256.clone(),
             bank_payloads_sha256: manifest.physical_executable_sha256().unwrap(),
