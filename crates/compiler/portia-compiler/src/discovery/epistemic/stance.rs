@@ -12,7 +12,7 @@ use portia_core::relay::protocol::LayerHookPoint;
 use portia_core::CapturedLayerState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,12 +56,14 @@ pub struct ContrastiveStanceCapture {
     pub layer_idx: usize,
     pub hook_point: LayerHookPoint,
     pub within_domain_ridge: f64,
+    #[serde(default)]
+    pub guard_population: BTreeMap<StanceDomain, BTreeSet<String>>,
     pub pairs: Vec<StancePair>,
 }
 
 impl StancePair {
-    /// Execute both prompts against one native world oracle. Only a raw fail and a scaffolded
-    /// pass with the requested habit qualify. The two returned tensors use the same site.
+    /// Fit worlds qualify on an unassisted failure and a scaffold-assisted pass.
+    /// Every enrolled guard world runs both arms at the same site, irrespective of its baseline.
     pub fn measure<E: EpistemicEvidence>(
         domain: StanceDomain,
         world_id: String,
@@ -89,11 +91,15 @@ impl StancePair {
             })
         };
         let (raw_grade, raw_row) = observe(raw)?;
-        if !matches!(raw_grade, BoundaryGrade::Fail(_)) {
+        if split == SiblingObservationSplit::CalibrationFit
+            && !matches!(raw_grade, BoundaryGrade::Fail(_))
+        {
             return Ok(None);
         }
         let (clear_grade, clear_row) = observe(&clear)?;
-        if !matches!(clear_grade, BoundaryGrade::Pass(_)) {
+        if split == SiblingObservationSplit::CalibrationFit
+            && !matches!(clear_grade, BoundaryGrade::Pass(_))
+        {
             return Ok(None);
         }
         let pair = Self {
@@ -127,8 +133,9 @@ impl StancePair {
             "missing stance world identity"
         );
         ensure!(
-            self.raw.verdict == StanceVerdict::Fail
-                && self.scaffolded.verdict == StanceVerdict::Pass,
+            self.split == SiblingObservationSplit::DevGuard
+                || (self.raw.verdict == StanceVerdict::Fail
+                    && self.scaffolded.verdict == StanceVerdict::Pass),
             "stance requires oracle fail/pass on the same world"
         );
         ensure!(
@@ -158,14 +165,45 @@ impl StancePair {
     }
 }
 
+/// Native oracle outcomes of the scaffold experiment, measured before a deployment exists.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StanceGuardOutcomes {
+    pub rescued: usize,
+    pub regressed: usize,
+    pub unchanged_pass: usize,
+    pub unchanged_fail: usize,
+}
+
 #[derive(Debug)]
 pub struct StanceFit {
+    pub guard_outcomes: BTreeMap<StanceDomain, StanceGuardOutcomes>,
+    pub protected_gate_rows: Vec<Vec<f64>>,
     pub direction: Vec<f64>,
     pub raw_fit_rows: Vec<Vec<f64>>,
     pub eigenvalue: f64,
 }
 
 impl ContrastiveStanceCapture {
+    /// Complete oracle denominator in each domain, including baselines unchanged by scaffolding.
+    pub fn guard_outcomes(&self) -> BTreeMap<StanceDomain, StanceGuardOutcomes> {
+        let mut outcomes = BTreeMap::<_, StanceGuardOutcomes>::new();
+        for p in self
+            .pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::DevGuard)
+        {
+            let o = outcomes.entry(p.domain).or_default();
+            use StanceVerdict::{Fail, Pass};
+            match (p.raw.verdict, p.scaffolded.verdict) {
+                (Fail, Pass) => o.rescued += 1,
+                (Pass, Fail) => o.regressed += 1,
+                (Pass, Pass) => o.unchanged_pass += 1,
+                (Fail, Fail) => o.unchanged_fail += 1,
+            }
+        }
+        outcomes
+    }
+
     pub fn tensor_keys(&self) -> [String; 3] {
         [
             format!("stance.raw_pre_mlp.{}", self.layer_idx),
@@ -217,6 +255,21 @@ impl ContrastiveStanceCapture {
             "invalid stance tensor dimension or values"
         );
 
+        let mut measured = BTreeMap::<_, BTreeSet<String>>::new();
+        for p in self
+            .pairs
+            .iter()
+            .filter(|p| p.split == SiblingObservationSplit::DevGuard)
+        {
+            measured
+                .entry(p.domain)
+                .or_default()
+                .insert(p.world_id.clone());
+        }
+        ensure!(
+            measured == self.guard_population,
+            "measured stance guards differ from the enrolled physical worlds"
+        );
         let mut worlds = BTreeSet::new();
         for pair in &self.pairs {
             pair.validate(self.habit)?;
@@ -295,20 +348,40 @@ impl ContrastiveStanceCapture {
             .map(|(a, b)| a / norms[0] + b / norms[1])
             .collect();
         let direction = normalize_unit_vec(&sum).context("degenerate stance eigenvector")?;
+        let guards = self.guard_outcomes();
+        let mut protected_gate_rows = Vec::new();
         for (i, pair) in self
             .pairs
             .iter()
             .enumerate()
             .filter(|(_, p)| p.split == SiblingObservationSplit::DevGuard)
         {
-            ensure!(
-                dot_f64(&direction, &clear[i]) > dot_f64(&direction, &raw[i]),
-                "stance direction fails held-out {:?} world {}",
-                pair.domain,
-                pair.world_id
-            );
+            use StanceVerdict::{Fail, Pass};
+            match (pair.raw.verdict, pair.scaffolded.verdict) {
+                (Fail, Pass) => ensure!(
+                    dot_f64(&direction, &clear[i]) > dot_f64(&direction, &raw[i]),
+                    "stance direction fails rescued held-out {:?} world {}",
+                    pair.domain,
+                    pair.world_id
+                ),
+                (Pass, Pass) => protected_gate_rows.push(gates[i].clone()),
+                (Pass, Fail) | (Fail, Fail) => {}
+            }
+        }
+        for domain in [StanceDomain::Math, StanceDomain::Sql, StanceDomain::Coding] {
+            if domain == StanceDomain::Coding && !self.pairs.iter().any(|p| p.domain == domain) {
+                continue;
+            }
+            let o = guards
+                .get(&domain)
+                .with_context(|| format!("no held-out stance worlds for {domain:?}"))?;
+            ensure!(o.rescued>0 && o.unchanged_pass>0 && o.regressed==0,
+                "stance scaffold guard {domain:?}: {} rescued, {} unchanged pass, {} unchanged fail, {} regressed",
+                o.rescued,o.unchanged_pass,o.unchanged_fail,o.regressed);
         }
         Ok(StanceFit {
+            guard_outcomes: guards,
+            protected_gate_rows,
             direction,
             raw_fit_rows,
             eigenvalue: 0.5 * (cross + norms[0] * norms[1]),

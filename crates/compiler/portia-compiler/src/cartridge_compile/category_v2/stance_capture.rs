@@ -1,7 +1,9 @@
 //! Content-bound sidecars from the normal SQL and quantitative calibration drivers.
 use super::spec::write_json_atomic;
 use crate::discovery::{
-    epistemic::stance::{ContrastiveStanceCapture, StanceDomain, StanceFit, StancePair},
+    epistemic::stance::{
+        ContrastiveStanceCapture, StanceDomain, StanceFit, StanceGuardOutcomes, StancePair,
+    },
     sibling_cov::SiblingObservationSplit,
 };
 use crate::ir::lowered_plan::{
@@ -50,6 +52,7 @@ impl StanceProbeConfig {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fragment {
+    guard_outcomes: BTreeMap<StanceDomain, StanceGuardOutcomes>,
     capture: ContrastiveStanceCapture,
     sidecar: SidecarBindingReceipt,
 }
@@ -79,6 +82,7 @@ impl StanceCollector {
             layer_idx: layer,
             hook_point: LayerHookPoint::PreMlpNormalized,
             within_domain_ridge: spec.within_domain_ridge,
+            guard_population: BTreeMap::new(),
             pairs: Vec::new(),
         };
         let rows = capture.tensor_keys().map(|k| (k, Vec::new())).into();
@@ -101,6 +105,16 @@ impl StanceCollector {
         task: &str,
         observe: impl FnMut(&str) -> Result<(BoundaryGrade<E>, CapturedLayerState)>,
     ) -> Result<bool> {
+        if split == SiblingObservationSplit::DevGuard {
+            ensure!(
+                self.capture
+                    .guard_population
+                    .entry(self.domain)
+                    .or_default()
+                    .insert(world.clone()),
+                "duplicate enrolled stance guard world"
+            );
+        }
         if let Some((pair, raw, clear)) = StancePair::measure(
             self.domain,
             world,
@@ -161,6 +175,7 @@ impl StanceCollector {
         write_json_atomic(
             &self.spec.out_json,
             &serde_json::to_value(Fragment {
+                guard_outcomes: self.capture.guard_outcomes(),
                 capture: self.capture,
                 sidecar,
             })?,
@@ -228,7 +243,15 @@ impl StanceCaptureInput {
                     )?;
                     let capture = fragment.capture;
                     ensure!(
-                        capture.layer_idx == layer
+                        capture.guard_population.keys().all(|d| *d == domain),
+                        "stance fragment contains another domain's enrolled worlds"
+                    );
+                    ensure!(
+                        capture.guard_outcomes() == fragment.guard_outcomes,
+                        "stance fragment guard denominator disagrees with its graded arms"
+                    );
+                    ensure!(
+                        !capture.pairs.is_empty() && capture.layer_idx == layer
                             && capture.checkpoint_revision == revision
                             && capture.pairs.iter().all(|p| p.domain == domain),
                         "stance fragment domain, revision or layer mismatch"
@@ -253,6 +276,7 @@ impl StanceCaptureInput {
                                     && m.within_domain_ridge == capture.within_domain_ridge,
                                 "incompatible stance calibration fragments"
                             );
+                            m.guard_population.extend(capture.guard_population);
                             m.pairs.extend(capture.pairs);
                         }
                     }

@@ -257,10 +257,10 @@ impl OracleDecision {
             rule: self.rule,
             visibility: reading.coords.visibility,
         };
-        let grade = if self.model_agrees? {
-            portia_core::domain::epistemic::BoundaryGrade::Pass(evidence)
-        } else {
-            portia_core::domain::epistemic::BoundaryGrade::Fail(evidence)
+        let grade = match self.model_agrees {
+            Some(true) => portia_core::domain::epistemic::BoundaryGrade::Pass(evidence),
+            Some(false) => portia_core::domain::epistemic::BoundaryGrade::Fail(evidence),
+            None => portia_core::domain::epistemic::BoundaryGrade::Inapplicable,
         };
         Some((
             StanceCursor {

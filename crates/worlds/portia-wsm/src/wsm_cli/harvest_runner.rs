@@ -208,7 +208,8 @@ pub(super) fn run_wsm_harvest(config: WsmHarvestConfig<'_>) -> Result<WsmHarvest
             .map(|(_, pair, _, _)| pair),
         stance.as_mut(),
     )?;
-    if let Some(stance) = stance {
+    if let Some(mut stance) = stance {
+        capture.collect_stance_guards(&mut worker, roots, &mut stance)?;
         stance.finish()?;
     }
     let supervision_source = if !rows.pos_rows.is_empty() {
