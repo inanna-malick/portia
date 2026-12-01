@@ -203,10 +203,14 @@ fn scoped_sensor_target_roundtrips_mounted_archive_and_rejects_a_relabelled_duty
         vec![vec![2.]]
     );
     let source_sha = &witness[&format!("fit.{}.sensor.source_sha256", sensor.label)][0];
-    assert_eq!(source_sha.len(), 32);
-    assert!(source_sha
-        .iter()
-        .all(|b| (0.0..=255.0).contains(b) && b.fract() == 0.));
+    // Independently encoded from the four physical histories, their exact f64 rows,
+    // and the canonical stage sidecar at this allocated hook.
+    let expected: [u8; 32] = [
+        0x1b, 0xb8, 0xdf, 0x2a, 0x6d, 0x45, 0xa3, 0x23, 0xe4, 0xa3, 0x63, 0x22, 0x04, 0x78, 0x05,
+        0x26, 0x98, 0x3c, 0x63, 0xdb, 0x06, 0xf3, 0x5f, 0x87, 0x90, 0x38, 0xbd, 0x70, 0x00, 0xb7,
+        0x0f, 0x60,
+    ];
+    assert_eq!(source_sha, &expected.map(f64::from));
     captured
         .measured_targets
         .insert(sensor.label.clone(), vec![0., 1.]);
