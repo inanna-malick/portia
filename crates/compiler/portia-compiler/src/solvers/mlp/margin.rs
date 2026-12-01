@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarginAssistCapture {
     pub native_margin_readout: Vec<f64>,
+    /// Producer identity and measured consumer prefixes for a homogeneous threshold.
+    /// The normal binder verifies the installed producer and gain-compensated reader.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub homogeneous_rail: Option<Box<portia_arch::wire::RailConsumerWitness>>,
     pub unit_bias_readout: Vec<f64>,
     pub commitment_readout: Vec<f64>,
     pub target_margin: f64,
@@ -156,16 +160,28 @@ impl MarginAssistCapture {
 
         for i in 0..pivot.nrows() {
             let row = pivot.row(i);
-            if (dot_f64(&self.unit_bias_readout, row) - 1.).abs() > 0.01
-                || (dot_f64(&self.commitment_readout, row) - 1.).abs() > 0.01
-            {
-                return Err(invalid(
-                    "calibrated readout omits the commitment or affine unit",
-                ));
+            let reference=dot_f64(&self.unit_bias_readout,row);
+            let commitment=dot_f64(&self.commitment_readout,row);
+            let native=dot_f64(&self.native_margin_readout,row);
+            if !reference.is_finite() || !commitment.is_finite() || !native.is_finite() || reference <= 0.0 {
+                return Err(invalid("missing positive reference at the measured pre-MLP pivot"));
             }
-            let deficit = ((self.target_margin - dot_f64(&self.native_margin_readout, row))
-                / self.saturation_deficit)
-                .clamp(0., 1.);
+            let (deficit, amplitude) = if self.homogeneous_rail.is_some() {
+                // The two SiLU hinges compare m against tau*r and (tau-s)*r.
+                // Both margin and rail use the same RMS denominator. The deployed
+                // saturation is proportional to r*commitment, which the BF16
+                // audit requires to remain within the declared small-turn band.
+                let gain=reference*commitment;
+                if !(3.0_f64.to_radians()..=5.0_f64.to_radians()).contains(&(angle.tan()*gain).atan()) {
+                    return Err(invalid("homogeneous saturation leaves the calibrated 3–5 degree band"));
+                }
+                (((self.target_margin-native/reference)/self.saturation_deficit).clamp(0.,1.), gain)
+            } else {
+                if (reference-1.).abs()>0.01 || (commitment-1.).abs()>0.01 {
+                    return Err(invalid("calibrated readout omits the commitment or affine unit"));
+                }
+                (((self.target_margin-native)/self.saturation_deficit).clamp(0.,1.),1.)
+            };
             if deficit == 0. {
                 clear += 1;
             }
@@ -173,7 +189,7 @@ impl MarginAssistCapture {
             let error: Vec<_> = delta
                 .iter()
                 .zip(axis)
-                .map(|(&v, &u)| v - strength * deficit * u)
+                .map(|(&v, &u)| v - strength * amplitude * deficit * u)
                 .collect();
             max_error = max_error.max(l2_norm(&error) / strength);
             if max_error > 0.02 {
@@ -189,6 +205,10 @@ impl MarginAssistCapture {
         }
         for i in 0..released.nrows() {
             let row = released.row(i);
+            if self.homogeneous_rail.is_some() {
+                let rail=dot_f64(&self.unit_bias_readout,row);
+                if !rail.is_finite() || rail<=0. {return Err(invalid("unobserved homogeneous rail at a release control"));}
+            }
             let commitment = dot_f64(&self.commitment_readout, row);
             if !commitment.is_finite() || commitment.abs() > 0.01 {
                 return Err(invalid(
@@ -256,6 +276,7 @@ mod tests {
             layer,
             MarginAssistCapture {
                 native_margin_readout: vec![0., 1., 0., 0.],
+                homogeneous_rail: None,
                 unit_bias_readout: vec![1., 0., 0., 0.],
                 commitment_readout: vec![0., 0., 1., 0.],
                 target_margin: 1.,
@@ -276,7 +297,9 @@ mod tests {
         assert!(compile_circuit(&program, &registry, &geom).unwrap_err().to_string().contains("missing or inconsistent measured target"));
         registry.bind_target_direction("margin",layer,vec![0.,0.,0.,1.]).unwrap();
         assert!(registry.bind_target_direction("margin",layer,vec![0.,0.,0.,-1.]).is_err());
-        let out = compile_circuit(&program, &registry, &geom).unwrap();
+        assert!(compile_circuit(&program, &registry, &geom).unwrap_err().to_string().contains("installed homogeneous rail"));
+        let fixed = pivot.drives(Organ::MarginAssist {layer, angle:ChordalAngleRad::new(4.0_f64.to_radians()),target_dir:vec![0.,0.,0.,1.]}).named("margin");
+        let out = compile_circuit(&fixed, &registry, &geom).unwrap();
         let slot = &out.manifest.permanent_static[&layer][0];
         let saturated = slot.eval_delta_h(on.row(0)).unwrap()[3];
         let half = slot.eval_delta_h(on.row(1)).unwrap()[3];
@@ -292,4 +315,27 @@ mod tests {
             .unwrap()
             .bisimulation_holds());
     }
+
+    #[test]
+    fn homogeneous_threshold_survives_rms_changes_and_requires_positive_held_out_rail() {
+        use portia_arch::wire::{DarkReadoutClaim,OmegaDarkFrame,RailConsumerWitness};
+        let reference=RailConsumerWitness{frame:OmegaDarkFrame{claim:DarkReadoutClaim::CheckedLowLeakage,
+            rail:vec![1.,0.,0.,0.],wires:vec![]}, producer_slot_lo:2,probe_count:1,amplitude:1.,consumer_prefixes:vec![],source_files:Default::default(),capture_file:String::new(),capture_sha256:String::new()};
+        let envelope=MarginAssistCapture{homogeneous_rail:Some(Box::new(reference)),unit_bias_readout:vec![1.,0.,0.,0.],
+            native_margin_readout:vec![0.,1.,0.,0.],commitment_readout:vec![0.,0.,1.,0.],target_margin:1.,saturation_deficit:1.};
+        let rows=|name,input:&[[f64;4]]| StateMatrix::from_rows(name,&input.iter().map(|x|x.to_vec()).collect::<Vec<_>>()).unwrap();
+        // Both deficient rows have native margin / rail = 1/2. Their
+        // compensated commitment readings keep the saturated turn at four degrees.
+        let on=rows("homogeneous pivots",&[[0.5,0.25,2.,0.],[2.,1.,0.5,0.],[2.,3.,0.5,0.]]);
+        let off=rows("homogeneous holds",&[[0.5,0.25,0.,0.],[2.,3.,0.,0.]]);
+        let residual=rows("physical residuals",&[[1.,0.,0.,0.];3]);
+        let cap=RuleCaptureData::standard_positive(on.clone(),residual,off.clone(),Default::default());
+        let axis=[0.,0.,0.,1.];
+        let angle=4.0_f64.to_radians();
+        let (entry,audit,_)=envelope.compile(&cap,&off,&axis,angle,8,0).unwrap();
+        assert_eq!((audit.deficient_pivots,audit.clear_pivots),(2,1));
+        assert!((entry.eval_delta_h(on.row(0)).unwrap()[3]-entry.eval_delta_h(on.row(1)).unwrap()[3]).abs()<1e-3);
+        assert!(envelope.audit(8,&on,&rows("missing rail",&[[0.,0.,0.,0.]]),&axis,angle,angle.tan(),|x|entry.eval_delta_h(x)).is_err());
+    }
+
 }

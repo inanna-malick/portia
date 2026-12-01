@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Linker table binding `(TriggerHandle, LayerIndex) -> RuleCaptureData` and `(KeySpanLocus, GQA) -> KeySpanCapture`.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegistry {
+    checked_margin_rails: BTreeSet<(TriggerHandle, LayerIndex)>,
     measured_directions: BTreeMap<(String, LayerIndex), Vec<f64>>,
     pub(crate) headwind: BTreeMap<(TriggerHandle, LayerIndex), crate::solvers::mlp::headwind::HeadwindCapture>,
     pub(crate) margin_assists:
@@ -79,9 +80,36 @@ impl CaptureRegistry {
         layer: LayerIndex,
         envelope: crate::solvers::mlp::margin::MarginAssistCapture,
     ) -> &mut Self {
+        self.checked_margin_rails.remove(&(trigger, layer));
         self.margin_assists.insert((trigger, layer), envelope);
         self
     }
+
+    /// Bind the actual installed native rail, then confirm the readout at this
+    /// exact pre-MLP consumer. An inline affine readout is sufficient only for
+    /// explicitly calibrated programs which make no installed-rail claim.
+    pub fn bind_installed_margin_assist(&mut self, trigger: TriggerHandle, layer: LayerIndex, envelope: crate::solvers::mlp::margin::MarginAssistCapture, checkpoint: &std::path::Path) -> Result<(), V2CompilerError> {
+        let witness=envelope.homogeneous_rail.as_ref().ok_or_else(||V2CompilerError::WireIntegrity("missing homogeneous rail witness".into()))?;
+        crate::export_safetensors::verify_installed_rail_producer(checkpoint,witness).map_err(|err|V2CompilerError::WireIntegrity(format!("installed margin rail: {err:#}")))?;
+        if layer.get()==0 {return Err(V2CompilerError::WireIntegrity("pre-MLP margin reader must follow the native rail producer".into()));}
+        let (shape,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(checkpoint,&format!("model.layers.{}.post_attention_layernorm.weight",layer.get()))?;
+        if shape != [witness.frame.rail.len()] {return Err(V2CompilerError::WireIntegrity("margin rail consumer norm width disagrees with frame".into()));}
+        let reader=witness.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>())?;
+        if reader.len()!=envelope.unit_bias_readout.len() || reader.iter().zip(&envelope.unit_bias_readout).any(|(&actual,&given)|f64::from(actual)!=given) {
+            return Err(V2CompilerError::WireIntegrity("margin readout differs from the installed gain-compensated rail at its pre-MLP consumer".into()));
+        }
+        self.bind_margin_assist(trigger,layer,envelope);
+        self.checked_margin_rails.insert((trigger,layer));
+        Ok(())
+    }
+
+    pub(crate) fn bind_model_margin_assist(&mut self, trigger:TriggerHandle, layer:LayerIndex, envelope:crate::solvers::mlp::margin::MarginAssistCapture, family:Option<&str>) -> Result<(),V2CompilerError> {
+        if envelope.homogeneous_rail.is_none(){self.bind_margin_assist(trigger,layer,envelope);return Ok(());}
+        let dir=family.and_then(|f|portia_arch::hf_cache::resolve_cached_snapshot_with(f,|dir|dir.join("config.json").is_file())).ok_or_else(||V2CompilerError::WireIntegrity("an installed homogeneous rail requires the local checkpoint".into()))?;
+        self.bind_installed_margin_assist(trigger,layer,envelope,&dir)
+    }
+
+    pub(crate) fn checked_margin_rail(&self, trigger:TriggerHandle,layer:LayerIndex)->bool {self.checked_margin_rails.contains(&(trigger,layer))}
 
     pub fn bind_locus(&mut self, locus: Locus, capture: LocusCapture) -> &mut Self {
         let n = capture.on_cursor_pre_mlp.nrows();

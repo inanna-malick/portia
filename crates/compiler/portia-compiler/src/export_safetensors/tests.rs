@@ -961,6 +961,23 @@ fn transported_token_zero_rail_binds_stock_consumer_and_rejects_false_exact_null
     stock_pin("capture_rail", dir);
     let original: RailConsumerWitness =
         serde_json::from_slice(&std::fs::read(dir.join("consumer.json")).unwrap()).unwrap();
+    // The downstream MLP applies its own norm after attention. The Delta input
+    // reader is not interchangeable with its gain-compensated margin projection.
+    let consumer=portia_core::LayerIndex::new(1);
+    let checkpoint=dir.join("producer");
+    let (_,gamma)=crate::numerics::checkpoint::io::load_safetensor_f64(&checkpoint,
+        "model.layers.1.post_attention_layernorm.weight").unwrap();
+    let row=original.frame.rail_reader(&gamma.iter().map(|&g|g as f32).collect::<Vec<_>>()).unwrap();
+    let mut env=crate::solvers::mlp::margin::MarginAssistCapture{homogeneous_rail:Some(Box::new(original.clone())),
+        unit_bias_readout:row.into_iter().map(f64::from).collect(),native_margin_readout:vec![0.;gamma.len()],
+        commitment_readout:vec![0.;gamma.len()],target_margin:1.,saturation_deficit:1.};
+    let mut registry=crate::lowering::CaptureRegistry::new();
+    let trigger=crate::ir::Locus::new().into();
+    registry.bind_installed_margin_assist(trigger,consumer,env.clone(),&checkpoint).unwrap();
+    assert!(registry.bind_installed_margin_assist(trigger,consumer,env.clone(),&dir.join("base")).is_err());
+    env.unit_bias_readout[0]+=0.5;
+    assert!(registry.bind_installed_margin_assist(trigger,consumer,env,&checkpoint).is_err());
+
     let mut spec = fixture_with_measured_readouts(dir);
     spec.layer = portia_core::LayerIndex::new(1);
     let event = |name: &str, id| portia_arch::wire::PulseDriver::Layer0Lexical {
