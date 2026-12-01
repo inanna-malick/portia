@@ -1,3 +1,4 @@
+use crate::ir_id::ClipboardSlotId;
 use crate::wire as wire_api;
 #[path = "../../../tests/support/recurrent_origin.rs"]
 mod recurrent_origin;
@@ -241,7 +242,13 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
     let old = cart.bank_release.take().unwrap();
     let slot = crate::ir_id::ClipboardSlotId::new_local();
     let host = RecurrentHost {
-        protected_siblings:Vec::new(),
+        native_source: recurrent_origin::registration(
+            cart.compilation.as_ref().unwrap(),
+            &old.installed_substrate.sha256,
+            &"c".repeat(64),
+            slot,
+        ),
+        protected_siblings: Vec::new(),
         pin_executable_sha256: "c".repeat(64),
         slots: vec![RecurrentHostSlot {
             slot,
@@ -362,19 +369,30 @@ fn marked_substrate_requires_exhaustive_shutters_bound_to_actual_phase_rows() {
         .source_manifest_sha256 = "e".repeat(64);
     assert!(changed_source.verify_dynamic_bank_release().is_err());
     let previous = changed_source.bank_release.take().unwrap();
-    changed_source
+    assert!(changed_source
         .bind_dynamic_bank_release_with_shutters(
             &previous.routing,
             previous.installed_substrate.clone(),
-            previous.recurrent_shutters.clone(),
+            previous.recurrent_shutters.clone()
         )
+        .is_err());
+    let mut changed_folds = cart.clone();
+    let original = changed_folds
+        .compilation
+        .as_mut()
+        .unwrap()
+        .native_origin
+        .as_mut()
         .unwrap();
-    let replacement = changed_source.bank_release.as_ref().unwrap();
-    assert_eq!(
-        replacement.recurrent_shutter_sha256().unwrap(),
-        ready.recurrent_shutter_sha256().unwrap()
-    );
-    assert_ne!(replacement.replay_sha256, ready.replay_sha256);
+    original.compilation.capture_sha256 = "1".repeat(64);
+    changed_folds.bank_release = None;
+    assert!(changed_folds
+        .bind_dynamic_bank_release_with_shutters(
+            &previous.routing,
+            previous.installed_substrate.clone(),
+            previous.recurrent_shutters.clone()
+        )
+        .is_err());
     let mut unratified = cart.clone();
     unratified.bank_release = None;
     assert!(unratified.verify_dynamic_bank_release().is_err());

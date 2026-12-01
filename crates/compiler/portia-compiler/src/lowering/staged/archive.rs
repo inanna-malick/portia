@@ -21,6 +21,8 @@ use std::path::{Component, Path};
 
 type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
 
+type CalibrationBinder<'a> = dyn FnMut(&mut CaptureRegistry) -> Result<(), V2CompilerError> + 'a;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageEvidenceArchive {

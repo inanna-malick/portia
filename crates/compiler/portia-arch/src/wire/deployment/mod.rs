@@ -205,6 +205,21 @@ impl DynamicBankRelease {
     pub fn verify_commitment(&self) -> Result<(), V2CompilerError> {
         self.routing.validate()?;
         self.installed_substrate.validate()?;
+        if self
+            .installed_substrate
+            .recurrent_host
+            .as_ref()
+            .is_some_and(|host| {
+                matches!(
+                    host.native_source,
+                    recurrent::NativeSourceCommitment::StageProjection { .. }
+                )
+            })
+        {
+            return Err(invalid(
+                "a private staged projection cannot authorize a bank release",
+            ));
+        }
         match (
             &self.installed_substrate.recurrent_host,
             &self.recurrent_shutters,

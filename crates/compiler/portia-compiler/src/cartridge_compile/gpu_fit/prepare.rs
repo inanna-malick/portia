@@ -271,6 +271,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
                 let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
+                probe.check_registration(k,source.evidence,&source_dir)?;
                 let tensors=probe.read(k,archive,&stage_dir,substrate,&allocation)?;
                 for (name,matrix) in tensors {ensure!(supplemental.insert(name,matrix).is_none(),"two numerical kernels claim the same joined operand");}
             }
@@ -315,8 +316,9 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         if let Some(result) = super::operations::semantic::clipboard_outcome(
             wire, &key, &allocation, &measured_kernels, &outcomes, source.evidence, by_native,
         )? {
-            super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
-            if !matches!(result, FitDisposition::Fitted { .. }) {
+            if matches!(result, FitDisposition::Fitted { .. }) {
+                super::operations::semantic::check_placement(wire, &plan.placement, plan.bank_routing.as_ref(), active_groups.is_some())?;
+            } else {
                 for k in &measured_kernels {
                     if k.receivers.iter().any(|r| matches!(r,FitReceiver::Clipboard {leaf,..} if leaf==&key)) {
                         stages.retain(|s| s.key!=k.key);
@@ -441,7 +443,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let scoped = geometry.contains_key(&format!("{evidence_key}.positive_activations"));
         if scoped && (histories.is_none() || source.evidence.stage_replay.is_none()) {
             ensure!(
-                source.scoped_gates.matches(evidence_key.as_str(), wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
+                source.scoped_gates.matches(evidence_key, wire.host_mlp_layer, &binding.raw_safetensors_sha256, wire.wire.organ()),
                 "{key}: scoped evidence does not belong to the resolved physical layer"
             );
         }
@@ -467,7 +469,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         let mut seen_rows = BTreeMap::new();
         for (ordinal,r) in rows.iter().enumerate() {
             let registered=histories.map(|tapes|tapes[ordinal]);
-            let physical_sibling = scoped && source.scoped_gates.observed_sibling(&key, r)?;
+            let physical_sibling = scoped && source.scoped_gates.observed_sibling(evidence_key, r)?;
             ensure!(!physical_sibling || registered.is_some(), "{key}: missing replay classification for a measured sibling");
             if registered == Some(None) {
                 ensure!(mode == CompilationMode::WindTunnelRapid,

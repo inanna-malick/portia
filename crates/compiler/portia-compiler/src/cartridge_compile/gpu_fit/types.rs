@@ -167,6 +167,18 @@ pub struct EvidenceRow {
     pub role: EvidenceRole,
     pub row: usize,
 }
+/// Actual last sampled token of a censored own-thought, kept with its complete consumed history.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostThinkReadout {
+    pub close: portia_core::TokenId,
+    pub polarity: PostThinkPolarity,
+    pub continuation_histories: BTreeSet<usize>,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum PostThinkPolarity { CloseOverContinuation, ContinuationOverClose }
+
 /// Catalog-witnessed matching identifier and same-declaration controls. Indices
 /// refer to complete token histories, never to synthetic hidden-state rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,9 +252,21 @@ pub struct NativeFitSource {
 #[serde(deny_unknown_fields)]
 pub struct NativeNumericalFiles {pub request:TensorFile,pub response:TensorFile}
 
+/// Stock preview of one registered phase's token-zero emitter, relative to the capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseCarrierMeasurement {
+    pub preview_checkpoint: PathBuf,
+    pub rail: portia_arch::wire::RailConsumerWitness,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitEvidence {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub post_think_readouts: BTreeMap<String,PostThinkReadout>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phase_carriers: BTreeMap<String, PhaseCarrierMeasurement>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub native_source:Option<NativeFitSource>,
     /// Cold/warm capture of the installed token-zero producer, keyed by the allocated clipboard leaf.
@@ -265,6 +289,31 @@ pub struct FitEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operands: Option<TensorFile>,
 }
+impl FitEvidence {
+    pub fn post_think_readout(&self,scoped_leaf:&str) -> anyhow::Result<Option<crate::cartridge_compile::TokenReadoutContrastSpec>> {
+        use anyhow::{ensure,Context};
+        use portia_core::{TokenId,CartridgeBank};
+        let Some(entry)=self.post_think_readouts.get(scoped_leaf) else{return Ok(None)};
+        ensure!(!entry.continuation_histories.is_empty(),"empty PostThink contrast registration");
+        let mut continued=BTreeSet::new();
+        for &i in &entry.continuation_histories {
+            let h=self.physical_histories.tapes.get(i).context("unregistered PostThink sample")?;
+            let span=h.spans.last().context("empty PostThink sample")?;
+            let token=TokenId::new(*span.token_ids.last().context("missing executed continuation token")?);
+            ensure!(h.fold==EvidenceFold::Fit && h.role==EvidenceRole::Positive &&
+                span.requested_bank==CartridgeBank::ThinkingStance && token!=entry.close,
+                "PostThink direction requires fit-only censored native continuations");
+            h.verify_effective_banks(&BTreeSet::new())?;
+            continued.insert(token);
+        }
+        let (promote_token_ids,suppress_token_ids)=match entry.polarity {
+            PostThinkPolarity::CloseOverContinuation=>(vec![entry.close],continued.into_iter().collect()),
+            PostThinkPolarity::ContinuationOverClose=>(continued.into_iter().collect(),vec![entry.close])
+        };
+        Ok(Some(crate::cartridge_compile::TokenReadoutContrastSpec{promote_token_ids,suppress_token_ids,competitor_by_row:Default::default(),suppress_weight:1.}))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FitStage {
     pub key: String,
