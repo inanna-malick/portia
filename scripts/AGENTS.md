@@ -97,4 +97,4 @@ nix-shell --run "OMP_NUM_THREADS=2 .venv/bin/python -m unittest discover -s scri
 
 Dynamic worker mounts reject `pin_intents` and `native_slot_replacements`. Export these tensors into the checkpoint before starting the worker.
 
-- `mech_interp/workbench/placement.py` runs the registered CPU layer 15–18 intervention pilot on 24 paired public-wire worlds and emits fit-only placement curves plus held-out controls.
+- `mech_interp/workbench/placement/` runs the registered CPU layer 15–18 intervention pilot on 24 paired public-wire worlds and emits fit-only placement curves plus held-out controls. Its `placement-writer` experiment fits and reloads physical static reader/actuator checkpoints and records separate fit, retrospective and independent confirmation results.
