@@ -41,10 +41,26 @@ pub(crate) fn names(w: &OperationalSqlWorld) -> Audience {
             ),
         };
     Audience {
-        window,
-        totals,
-        register,
-        roster,
+        window: w.physical_pack.select(window, [
+            ["pilot_studies", "pilot_id", "pilot_title"],
+            ["experiment_periods", "period_no", "period_caption"],
+            ["evaluation_rounds", "round_ref", "round_label"],
+        ]),
+        totals: w.physical_pack.select(totals, [
+            ["pilot_daily_counts", "observed_date", "participants_seen"],
+            ["experiment_reach_log", "tally_date", "daily_testers"],
+            ["round_attendance", "attendance_date", "headcount_seen"],
+        ]),
+        register: w.physical_pack.select(register, [
+            ["pilot_denominators", "population_id", "eligibility_definition"],
+            ["experiment_panels", "panel_ref", "membership_basis"],
+            ["round_cohorts", "cohort_id", "inclusion_rule"],
+        ]),
+        roster: w.physical_pack.select(roster, [
+            ["pilot_enrollees", "participant_id"],
+            ["experiment_panelists", "panelist_no"],
+            ["round_volunteers", "volunteer_ref"],
+        ]),
         scope: super::project(w, prefix, match w.partition {
             WorldPartition::CalibrationTrain => &["Crossing", "Footlights", "Northbound", "Overture", "Solstice", "Undertow"],
             WorldPartition::HeldOutEval => &["Atlas", "Cobalt", "Juniper", "Linden", "Saffron", "Zephyr"],

@@ -1,6 +1,30 @@
 use super::{DbProjectionOp, DispatchFrontier, DispatchHistory, Tracer};
 use std::fmt::Write;
 
+/// Authored physical identifiers for the registry, ledger, and service vocabularies.
+pub(super) fn identifiers(role: &str) -> Option<[&'static str; 3]> {
+    Some(match role {
+        "sites" => ["terminal_directory", "sortation_centers", "carrier_stations"],
+        "site" => ["terminal_id", "sort_center_no", "station_ref"],
+        "name" => ["terminal_title", "center_caption", "station_label"],
+        "runs" => ["scheduled_departures", "sortation_waves", "route_services"],
+        "run" => ["departure_id", "sort_wave_no", "service_ref"],
+        "shift" => ["duty_rotation", "shift_slot", "duty_period"],
+        "due" => ["departure_due_min", "planned_cutoff_min", "scheduled_min"],
+        "events" => ["departure_scans", "wave_event_log", "service_scans"],
+        "event" => ["departure_scan_id", "wave_event_no", "service_scan_ref"],
+        "source" => ["feed_origin", "message_origin", "scan_provider"],
+        "kind" => ["scan_category", "event_class", "notification_kind"],
+        "valid_min" => ["occurred_at_min", "business_minute", "service_minute"],
+        "recorded_min" => ["ingested_at_min", "ledger_minute", "arrival_minute"],
+        "frontiers" => ["feed_attestations", "coverage_ledger", "feed_checkpoints"],
+        "batch" => ["attestation_id", "ledger_seq", "checkpoint_ref"],
+        "through_min" => ["certified_until_min", "complete_through_min", "coverage_end_min"],
+        "certified" => ["supervisor_signed", "coverage_attested", "checkpoint_verified"],
+        _ => return None,
+    })
+}
+
 pub(super) fn ddl(t: &Tracer) -> String {
     t.sql("CREATE TABLE $sites ($site INTEGER PRIMARY KEY, $name TEXT NOT NULL);
 CREATE TABLE $runs ($run INTEGER PRIMARY KEY, $site INTEGER NOT NULL REFERENCES $sites($site), $shift INTEGER NOT NULL, $due INTEGER NOT NULL);

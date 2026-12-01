@@ -18,7 +18,7 @@ pub(super) fn domain_node(
     session: &SessionEnvelope, entering: &NodeWorldState,
 ) -> ScenarioBranchNode {
     use crate::procedural_sql::tasks::causal;
-    if let Some(crate::procedural_sql::OperationalWorldPurpose::Control(control)) = world.operational().map(|w| w.purpose) {
+    if let Some(control) = world.operational().and_then(|w| w.control_script()) {
         return causal::controls::node(world, control, beat, coord, session, entering);
     }
     match world.causal_state().expect("operational world").projection {

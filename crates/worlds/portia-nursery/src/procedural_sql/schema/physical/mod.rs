@@ -40,6 +40,44 @@ impl OperationalWorldPurpose {
     }
 }
 
+/// A complete table and column vocabulary. Historic seeds use the original partition lexicon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalLexiconPack {
+    #[default]
+    Original,
+    Registry,
+    Ledger,
+    Service,
+}
+
+impl PhysicalLexiconPack {
+    pub(crate) const ALL: [Self; 4] = [Self::Original, Self::Registry, Self::Ledger, Self::Service];
+    fn is_original(&self) -> bool { *self == Self::Original }
+
+    pub(crate) fn select<T>(self, original: T, [registry, ledger, service]: [T; 3]) -> T {
+        match self {
+            Self::Original => original,
+            Self::Registry => registry,
+            Self::Ledger => ledger,
+            Self::Service => service,
+        }
+    }
+}
+
+/// A second legitimate commission against the same retained billing records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BillingInquiry {
+    #[default]
+    Reconciliation,
+    CorrectionDate,
+}
+
+impl BillingInquiry {
+    fn is_default(&self) -> bool { *self == Self::Reconciliation }
+}
+
 /// Omitted by original signed banks, whose SQLite values include the decimal seed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,9 +100,22 @@ pub struct OperationalSqlWorld {
     pub state: CausalWorldState,
     #[serde(default, skip_serializing_if = "PublicLabelScheme::is_legacy")]
     public_labels: PublicLabelScheme,
+    #[serde(default, skip_serializing_if = "PhysicalLexiconPack::is_original")]
+    pub physical_pack: PhysicalLexiconPack,
+    #[serde(default, skip_serializing_if = "BillingInquiry::is_default")]
+    billing_inquiry: BillingInquiry,
 }
 
 impl OperationalSqlWorld {
+    pub(crate) fn control_script(&self) -> Option<ScenarioControl> {
+        match self.purpose {
+            OperationalWorldPurpose::Control(control) => Some(control),
+            OperationalWorldPurpose::Standard if self.billing_inquiry == BillingInquiry::CorrectionDate =>
+                Some(ScenarioControl::HumanIntentChoice),
+            _ => None,
+        }
+    }
+
     pub(crate) fn uses_business_names(&self) -> bool { self.public_labels == PublicLabelScheme::BusinessNamesV1 }
 
     pub(crate) fn public_label(&self, old_prefix: &str, separator: char, generate: impl FnOnce(u64) -> String) -> String {
@@ -249,11 +300,16 @@ impl ProceduralSqlWorld {
     }
 
     pub fn for_purpose(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState) -> Result<Self> {
+        Self::sampled(purpose, seed, state, PhysicalLexiconPack::Original, BillingInquiry::Reconciliation)
+    }
+
+    pub(crate) fn sampled(purpose: OperationalWorldPurpose, seed: u64, state: CausalWorldState,
+        physical_pack: PhysicalLexiconPack, billing_inquiry: BillingInquiry) -> Result<Self> {
         let public_labels = match state.projection {
             DbProjectionOp::Dispatch { .. } | DbProjectionOp::Transfer { .. } => PublicLabelScheme::DecimalSeed,
             _ => PublicLabelScheme::BusinessNamesV1,
         };
-        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels }))
+        with_sqlite(|| Self::hydrate(OperationalSqlWorld { partition: purpose.partition(), purpose, seed, state, public_labels, physical_pack, billing_inquiry }))
     }
 
     /// Keep the recorded materialization scheme and case identity during counterfactual replay.
@@ -266,7 +322,11 @@ impl ProceduralSqlWorld {
     fn hydrate(operational: OperationalSqlWorld) -> Result<Self> {
         ensure!(operational.purpose.partition() == operational.partition,
             "operational purpose and lexical partition disagree");
-        if let OperationalWorldPurpose::Control(control) = operational.purpose {
+        ensure!(operational.physical_pack.is_original() || operational.purpose == OperationalWorldPurpose::Standard,
+            "alternate vocabularies belong to the standard held-out stratum");
+        ensure!(operational.billing_inquiry.is_default() || operational.purpose == OperationalWorldPurpose::Standard,
+            "sampled billing commissions belong to standard worlds");
+        if let Some(control) = operational.control_script() {
             let projection = match control {
                 ScenarioControl::AudienceClaimSupport => DbProjectionOp::CohortRollup { window_scoped_cap: false },
                 ScenarioControl::ContextSwitchHygiene | ScenarioControl::FlaggedSpecDefect

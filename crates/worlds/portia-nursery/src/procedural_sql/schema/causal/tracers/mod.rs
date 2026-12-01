@@ -1,6 +1,6 @@
 //! Partitioned physical projections of two operational event histories.
 use crate::procedural_sql::{
-    DbProjectionOp, DispatchFrontier, OperationalSqlWorld, ReceiptEvidence, WorldPartition,
+    DbProjectionOp, DispatchFrontier, OperationalSqlWorld, PhysicalLexiconPack, ReceiptEvidence, WorldPartition,
 };
 
 mod certificate;
@@ -37,6 +37,7 @@ pub(crate) struct Tracer {
     pub site: u32,
     peer_site: u32,
     prefix: &'static str,
+    pack: PhysicalLexiconPack,
     hidden_upper: bool,
     pub dispatch_policy: DispatchReportPolicy,
 }
@@ -62,6 +63,7 @@ impl Tracer {
             tracer.site = first_bay + offset;
             tracer.peer_site = first_bay + (offset + 1) % 24;
         }
+        tracer.pack = world.physical_pack;
         tracer.disturbances = state.disturbances;
         tracer
     }
@@ -98,14 +100,35 @@ impl Tracer {
             hidden_upper: seed & 1 != 0,
             dispatch_policy: DispatchReportPolicy::from_seed(seed),
             prefix,
+            pack: PhysicalLexiconPack::Original,
         }
     }
 
     pub fn sql(&self, template: &str) -> String {
-        template.replace('$', self.prefix)
+        if self.pack == PhysicalLexiconPack::Original {
+            return template.replace('$', self.prefix);
+        }
+        let mut parts = template.split('$');
+        let mut sql = String::from(parts.next().unwrap_or_default());
+        for part in parts {
+            let end = part.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(part.len());
+            sql.push_str(&self.name(&part[..end]));
+            sql.push_str(&part[end..]);
+        }
+        sql
     }
     pub fn name(&self, suffix: &str) -> String {
-        format!("{}{suffix}", self.prefix)
+        let names = match self.projection {
+            DbProjectionOp::Dispatch { .. } => dispatch::identifiers(suffix),
+            DbProjectionOp::Receiving { .. } => receiving::identifiers(suffix),
+            _ => unreachable!("tracer projection"),
+        };
+        let original = format!("{}{suffix}", self.prefix);
+        // Public event codes and case labels are data shared by all four schema vocabularies.
+        match names {
+            Some(alternatives) => self.pack.select(original.as_str(), alternatives).to_owned(),
+            None => original,
+        }
     }
     pub fn peer(&self) -> u32 {
         self.peer_site

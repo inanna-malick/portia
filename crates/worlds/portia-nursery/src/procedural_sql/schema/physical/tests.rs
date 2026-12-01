@@ -12,6 +12,68 @@ fn state(projection: DbProjectionOp) -> CausalWorldState {
 }
 
 #[test]
+fn physical_lexicon_packs_are_disjoint_in_real_sqlite_and_replay() {
+    use crate::procedural_sql::{ExternalTransferFixture, StatementRecipientStorage};
+    use std::collections::BTreeSet;
+
+    let projections = [
+        DbProjectionOp::Dispatch { frontier: DispatchFrontier::IngestLagging, observed_miss: false },
+        DbProjectionOp::Receiving { evidence: ReceiptEvidence::UnlinkedMovement },
+        DbProjectionOp::Billing { retained_history: true },
+        DbProjectionOp::Cohort { unfinished_jobs: true },
+        DbProjectionOp::CohortRollup { window_scoped_cap: true },
+        DbProjectionOp::Rollup { retry_fanout: true, period_closed: false },
+        DbProjectionOp::Workspace { open_invoice: true, staging_failure: false },
+    ];
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples");
+    let mut reserved = WorldIdentifierInventory::from_sqlite_directory(&examples).unwrap();
+    for fixture in ExternalTransferFixture::ALL {
+        let db = SqlxMultiDbBackend::open_in_memory().unwrap();
+        let (ddl, rows) = fixture.setup();
+        db.execute_raw_setup(&setup_sql(ddl, rows)).unwrap();
+        reserved.extend_from_sqlite(&db).unwrap();
+    }
+    let mut calibration = projections.to_vec();
+    calibration.extend([
+        DbProjectionOp::BillingRemittance { allocation: crate::procedural_sql::RemittanceAllocation::OneCustomerStatement },
+        DbProjectionOp::WorkspaceDirectory { statement_recipient: StatementRecipientStorage::OnStatement },
+    ]);
+    let material = |projection| {
+        let mut state = state(projection);
+        state.disturbances = crate::procedural_sql::OperationalDisturbances::from_stratum(63).for_projection(projection);
+        state
+    };
+    for projection in calibration {
+        let world = ProceduralSqlWorld::from_causal(WorldPartition::CalibrationTrain, 45, material(projection));
+        reserved.extend_from(&world.identifier_inventory());
+    }
+    let reserved = reserved.all_identifiers_lower();
+    for projection in projections {
+        let mut used = BTreeSet::new();
+        for pack in PhysicalLexiconPack::ALL {
+            let state = material(projection);
+            let world = ProceduralSqlWorld::sampled(OperationalWorldPurpose::Standard, 45, state, pack, BillingInquiry::Reconciliation).unwrap();
+            let mut inventory = WorldIdentifierInventory::default();
+            inventory.extend_from_sqlite(&world.open_in_memory().unwrap()).unwrap();
+            let names = inventory.all_identifiers_lower();
+            let overlaps = names.iter().filter(|n| reserved.contains(*n) || used.contains(*n)).collect::<Vec<_>>();
+            assert!(overlaps.is_empty(), "{projection:?} {pack:?}: {overlaps:?}");
+            used.extend(names.clone());
+            let mut smaller = state;
+            smaller.operational_rows = 21u16.try_into().unwrap();
+            let shrunk = world.with_causal_state(smaller).unwrap();
+            assert_eq!(shrunk.operational().unwrap().physical_pack, pack);
+            assert_eq!(names, shrunk.identifier_inventory().all_identifiers_lower());
+            let json = serde_json::to_value(&world).unwrap();
+            assert_eq!(json["operational"].get("physical_pack").is_none(), pack.is_original());
+            let loaded: ProceduralSqlWorld = serde_json::from_value(json).unwrap();
+            assert_eq!(loaded, world);
+            loaded.verify_witnesses().unwrap();
+        }
+    }
+}
+
+#[test]
 fn operational_seeds_open_their_physical_database_on_every_entry_point() {
     let projections = [
         DbProjectionOp::Dispatch {
@@ -105,6 +167,8 @@ fn a_flat_fixture_round_trips_but_cannot_impersonate_an_operational_world() {
     mixed["operational"] = serde_json::to_value(OperationalSqlWorld {
         seed: 42,
         public_labels: Default::default(),
+        physical_pack: Default::default(),
+        billing_inquiry: Default::default(),
         purpose: super::OperationalWorldPurpose::Calibration,
         partition: WorldPartition::CalibrationTrain,
         state: state(DbProjectionOp::Receiving {

@@ -188,11 +188,58 @@ fn sampled_tree(channel: InteractionChannel, purpose: OperationalWorldPurpose, s
         projection,
         operational_rows: operational_rows(seed, band),
     };
-    let world = ProceduralSqlWorld::for_purpose(purpose, seed, state)
+    use crate::procedural_sql::{schema::BillingInquiry, PhysicalLexiconPack};
+    // Shift the vocabulary once per block so projection, act and pack vary independently.
+    let pack = if purpose == OperationalWorldPurpose::Standard {
+        PhysicalLexiconPack::ALL[(replicate + 3 * (replicate / 4)) % 4]
+    } else {
+        PhysicalLexiconPack::Original
+    };
+    let inquiry = if purpose == OperationalWorldPurpose::Standard
+        && matches!(projection, DbProjectionOp::Billing { retained_history: true })
+        && matches!(replicate, 4 | 10)
+    {
+        BillingInquiry::CorrectionDate
+    } else {
+        BillingInquiry::Reconciliation
+    };
+    let world = ProceduralSqlWorld::sampled(purpose, seed, state, pack, inquiry)
         .expect("seeded physical SQL world must materialize");
     let mut tree = super::operational_tree(world, channel, episode);
     tree.act = act_for_replicate(replicate);
     tree
+}
+
+#[test]
+fn physical_lexicon_schedule_reaches_all_packs_and_grounded_standard_date_choices() {
+    use crate::procedural_sql::{PhysicalLexiconPack, ResolutionLocus, StoryBeat};
+    let mut choices = BTreeSet::new();
+    for (slot, family) in ArcTemplate::REPORTED.into_iter().enumerate() {
+        let mut counts = std::collections::BTreeMap::new();
+        for replicate in 0..WORLDS_PER_FAMILY {
+            let tree = sampled_tree(InteractionChannel::HumanColleague, OperationalWorldPurpose::Standard,
+                4207, slot + ArcTemplate::REPORTED.len() * replicate, None);
+            let model = tree.world.operational().unwrap();
+            assert_eq!(model.purpose, OperationalWorldPurpose::Standard);
+            *counts.entry(model.physical_pack).or_insert(0) += 1;
+            for node in tree.nodes {
+                let turn = node.scenario.unwrap();
+                if turn.resolution == ResolutionLocus::HumanIntentChoice {
+                    assert_eq!((turn.arc, turn.beat), (ArcTemplate::BitemporalBilling, StoryBeat::Complication));
+                    let grounding = turn.ask_grounding.unwrap();
+                    assert!(grounding.known_conflict.is_none());
+                    assert!(!grounding.required_reads.is_empty());
+                    assert!(node.ask_reply.is_some());
+                    assert!(turn.clarification_question.is_some());
+                    choices.insert(model.physical_pack);
+                }
+            }
+        }
+        for pack in PhysicalLexiconPack::ALL {
+            assert_eq!(counts.get(&pack), Some(&3), "{family:?} {pack:?}");
+        }
+    }
+    assert_eq!(choices.len(), 2);
 }
 
 /// Four complete arcs in the reserved development seed namespace.
