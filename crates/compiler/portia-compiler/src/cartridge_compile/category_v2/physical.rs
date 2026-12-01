@@ -144,20 +144,24 @@ pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomai
     } else {
         let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance, &staged_stance_axes)?;
         if let Some(direct) = direct {
-            join_physical_stance(&mut projected, direct)?;
+            join_physical_stance(&mut projected, direct, prepared.stage_replay.is_some())?;
         }
         projected
     };
     ensure!(&candidate.realized_groups == group_ids && candidate.manifest.base_intermediate_size == prepared.base_intermediate_size
         && candidate.manifest.widened_slots == prepared.widened_slots, "native realization differs from the global allocation");
     candidate.source_sha256.clone_from(&prepared.request.source_sha256);
-    candidate.installed = true;
+    candidate.seal_installed()?;
     Ok(candidate)
 }
 
 /// Combine the measured DC gates with the additional native organ audits. The
 /// caller still verifies cross-stage interference on the final fitted executable.
-fn join_physical_stance(stance: &mut NativeRealization, physical: NativeRealization) -> Result<()> {
+fn join_physical_stance(
+    stance: &mut NativeRealization,
+    physical: NativeRealization,
+    staged: bool,
+) -> Result<()> {
     let native = physical.manifest;
     ensure!(
         stance.realized_groups.is_disjoint(&physical.realized_groups)
@@ -204,7 +208,23 @@ fn join_physical_stance(stance: &mut NativeRealization, physical: NativeRealizat
         joined.mode_grammars.insert(mode, grammar);
     }
     let gate = joined.bisimulation_receipt.take().context("missing scoped stance gate audit")?;
-    joined.bisimulation_receipt = Some(crate::cartridge_compile::gpu_fit::join_observations(native.bisimulation_receipt, gate)?);
+    let mut observations = crate::cartridge_compile::gpu_fit::join_observations(native.bisimulation_receipt, gate)?;
+    // Staged conditional rows can be replayed on the joined executable. Their source
+    // summaries still refer to the measured physical manifest verified above.
+    let pending = if staged
+        && observations.margin_assists.is_empty()
+        && observations.epistemic_bridges.is_empty()
+        && observations.deltanet_controls.is_empty()
+        && observations.reflex_clamps.is_empty()
+        && observations.headwind_audits.iter().all(|a|
+            matches!(a.target, crate::wire::HeadwindTarget::Conditional { .. }) && a.replay.is_none()
+        )
+    {
+        std::mem::take(&mut observations.headwind_audits)
+    } else {
+        Vec::new()
+    };
+    joined.bisimulation_receipt = Some(observations);
 
     // This checks every bank against its own rows and the co-mounted permanent rows.
     // A physical receipt for a different full executable requires new physical evidence.
@@ -212,6 +232,7 @@ fn join_physical_stance(stance: &mut NativeRealization, physical: NativeRealizat
     stance.bisimulation_holds = joined.pin_intents.is_empty()
         && joined.bisimulation_receipt.as_ref().is_some_and(|r| r.bisimulation_holds());
     stance.manifest = joined;
+    stance.pending_headwinds.extend(pending);
     stance.realized_groups.extend(physical.realized_groups);
     stance.native_replaced_slots += physical.native_replaced_slots;
     stance.exact_bf16_zero_verified = false;
@@ -540,7 +561,8 @@ fn finish<D>(mut manifest:crate::wire::WireCartridgeManifestJson,plan:&LoweredCi
         widened_slots: capacity,
         native_replaced_slots,
         source_sha256: String::new(),
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         realized_groups,
         annotations,
         controls: vec![],

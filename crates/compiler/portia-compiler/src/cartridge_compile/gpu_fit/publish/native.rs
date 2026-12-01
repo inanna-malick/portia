@@ -1,6 +1,6 @@
 //! Stage native controls before publishing the verified positive manifest.
 use crate::cartridge_compile::category_v2::{NativeControlArtifact, NativeRealization};
-use crate::wire::WireCartridgeManifestJson;
+use crate::wire::{HeadwindTarget, WireCartridgeManifestJson};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
@@ -45,10 +45,7 @@ impl NativeRealization {
 
     /// Publish the release produced by the verified compiler. All artifacts must have fresh paths.
     pub(super) fn publish_verified(&self, out: &Path, manifest: &WireCartridgeManifestJson) -> Result<()> {
-        ensure!(
-            self.installed,
-            "a native fixture cannot be published as a verified fit"
-        );
+        self.verify_installed()?;
         let receipt = manifest
             .compilation
             .as_ref()
@@ -58,6 +55,7 @@ impl NativeRealization {
             "native realization and receipt cover different inputs"
         );
         manifest.verify_schema_integrity_allowing_identity()?;
+        self.verify_published_headwinds(manifest)?;
         if self.controls.is_empty() && !self.realized_groups.is_empty() {
             for (layer, entries) in &self.manifest.permanent_static {
                 ensure!(
@@ -103,20 +101,10 @@ impl NativeRealization {
                     .bisimulation_receipt
                     .as_ref()
                     .context("joined native audits missing")?;
-                for mut a in audits.headwind_audits.clone() {
-                    a.executable_sha256.clone_from(&receipt.executable_sha256);
-                    ensure!(
-                        joined.headwind_audits.contains(&a),
-                        "joined fit dropped signed native damping evidence"
-                    );
-                }
-                for mut a in audits.margin_assists.clone() {
-                    a.executable_sha256.clone_from(&receipt.executable_sha256);
-                    ensure!(
-                        joined.margin_assists.contains(&a),
-                        "joined fit dropped signed native margin evidence"
-                    );
-                }
+                ensure!(
+                    audits.margin_assists.iter().all(|audit| joined.margin_assists.contains(audit)),
+                    "joined fit dropped signed native margin evidence"
+                );
             }
         } else {
             ensure!(
@@ -127,6 +115,43 @@ impl NativeRealization {
         }
         let active = self.annotated_manifest(manifest)?;
         publish_documents(out, &active, &self.controls)
+    }
+
+    /// The manifest validator has already authenticated the executable, replay group and
+    /// deployed inputs. Only the native producer can authenticate the replay's origin.
+    fn verify_published_headwinds(&self, manifest: &WireCartridgeManifestJson) -> Result<()> {
+        let joined = manifest.bisimulation_receipt.as_ref()
+            .map_or(&[][..], |r| r.headwind_audits.as_slice());
+        ensure!(joined.len() == self.headwind_sources().count(), "joined fit changed the native headwind count");
+        for native in self.headwind_sources() {
+            let audit = joined.iter().find(|a| a.layer == native.layer && a.target == native.target
+                    && a.channels == native.channels)
+                .context("joined fit dropped a native headwind target")?;
+            if let Some(replay) = &audit.replay {
+                ensure!(
+                    matches!(native.target, HeadwindTarget::Conditional { .. })
+                        && native.replay.is_none()
+                        && replay.native_executable_sha256 == native.executable_sha256
+                        && replay.native_evidence_sha256 == native.evidence_sha256
+                        && self.realized_groups.contains(&replay.group_id),
+                    "headwind replay differs from its measured native source or deployed stage"
+                );
+                // Replaying the same enrolled worlds can change their activations and
+                // measured extrema. The allocated target and the original fit stay fixed.
+                ensure!(
+                    audit.twin_count == native.twin_count
+                        && audit.background_count == native.background_count
+                        && audit.guard_twin_count == native.guard_twin_count
+                        && audit.guard_background_count == native.guard_background_count
+                        && audit.differential_push == native.differential_push
+                        && audit.epsilon_bg == native.epsilon_bg,
+                    "headwind replay changed native fit facts or world counts"
+                );
+            } else {
+                ensure!(native == audit, "joined fit changed a native headwind without deployed replay");
+            }
+        }
+        Ok(())
     }
 }
 

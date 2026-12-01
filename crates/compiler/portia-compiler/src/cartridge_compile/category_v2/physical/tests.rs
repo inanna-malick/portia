@@ -125,7 +125,7 @@ fn mixed_native_selection_keeps_displaced_margin_slots_and_excludes_fisher() {
     let original = stance.clone();
     let mut audited = candidate(1, None, 1, 10, 2.);
     audited.manifest = native.clone();
-    let err = super::join_physical_stance(&mut stance, audited).unwrap_err();
+    let err = super::join_physical_stance(&mut stance, audited, true).unwrap_err();
     assert!(
         err.to_string()
             .contains("differs from its measured receipt"),
@@ -240,7 +240,8 @@ fn candidate(
         dev_neg_max_gate_bf16: None,
         dev_neg_exact_zero_fraction: None,
         manifest,
-        installed: false,
+        installed_sha256: None,
+        pending_headwinds: Vec::new(),
         source_sha256: String::new(),
         realized_groups: BTreeSet::from([group]),
     }
@@ -255,12 +256,12 @@ fn joined_bank_ranges_preserve_rows_reuse_disjoint_banks_and_merge_audits() {
     let mut joined = candidate(0, Some(thinking), 1, 10, 1.);
     let physical = candidate(1, Some(thinking), 1, 8, 2.);
     let row = physical.manifest.banks[&WireBankKey(thinking)][&layer][0].clone();
-    super::join_physical_stance(&mut joined, physical).unwrap();
+    super::join_physical_stance(&mut joined, physical, false).unwrap();
     let slots = &joined.manifest.banks[&WireBankKey(thinking)][&layer];
     assert_eq!(slots[0], row);
     assert_eq!((slots[1].slot_lo, slots[1].w_gate[0][0]), (10, 1.));
-    super::join_physical_stance(&mut joined, candidate(2, Some(read), 1, 8, 3.)).unwrap();
-    super::join_physical_stance(&mut joined, candidate(3, Some(thinking), 2, 10, 4.)).unwrap();
+    super::join_physical_stance(&mut joined, candidate(2, Some(read), 1, 8, 3.), false).unwrap();
+    super::join_physical_stance(&mut joined, candidate(3, Some(thinking), 2, 10, 4.), false).unwrap();
     assert_eq!(
         joined.manifest.banks[&WireBankKey(read)][&layer][0].w_down[0][0],
         3.
@@ -288,7 +289,7 @@ fn joined_bank_ranges_preserve_rows_reuse_disjoint_banks_and_merge_audits() {
     for mount in [Some(thinking), None] {
         let before = joined.clone();
         let err =
-            super::join_physical_stance(&mut joined, candidate(4, mount, 1, 10, 5.)).unwrap_err();
+            super::join_physical_stance(&mut joined, candidate(4, mount, 1, 10, 5.), false).unwrap_err();
         assert!(err.to_string().contains("collision"), "{err}");
         assert_eq!(joined, before);
     }
