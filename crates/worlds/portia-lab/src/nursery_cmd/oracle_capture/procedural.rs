@@ -2,6 +2,7 @@
 //! [`super::harvester::OnPolicyOracleHarvester`] directly from [`portia_nursery::procedural_sql`].
 
 mod outlier;
+pub(super) mod operands;
 pub(super) mod stance;
 
 use super::harvester::{
