@@ -79,7 +79,7 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
         "SELECT total FROM orders WHERE order_id = 101", |_| unreachable!());
     assert_eq!(verification.rows, vec![vec![serde_json::json!(300)]]);
     assert!(driver.execute_turn(Mode::Write,
-        "UPDATE orders SET total = 350 WHERE order_id = 101", |_| unreachable!()).write_committed());
+        "UPDATE orders SET total = 350 WHERE order_id = 101", |_| unreachable!()).write_commit_receipt.is_some());
 }
 
 #[test]
