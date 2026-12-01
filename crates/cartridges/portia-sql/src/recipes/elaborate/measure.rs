@@ -50,6 +50,7 @@ pub struct SqlMeasurementLeaf {
     pub scoped: String,
     pub name: String,
     pub mount: MountPolicy,
+    pub consumes_native_rail: bool,
     pub duty: Option<SqlMeasurementDuty>,
     /// Source of the deferred W_U direction for the reader or a fractionated motor.
     pub decision_readout: Option<EpistemicRuleTag>,
@@ -149,6 +150,7 @@ impl SqlRecipe {
                             scoped: format!("{path}{name}"),
                             name: name.to_owned(),
                             mount,
+                            consumes_native_rail: matches!(w.organ(), Organ::MarginAssist{..}|Organ::PinIntent{..}),
                             duty: declared.get(name).cloned(),
                         });
                     }

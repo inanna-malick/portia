@@ -31,6 +31,15 @@ use std::{
 
 #[test]
 fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -> Result<()> {
+    relational_publication(false)
+}
+
+#[test]
+fn physically_forwards_separate_banks_on_one_installed_precursor() -> Result<()> {
+    relational_publication(true)
+}
+
+fn relational_publication(online: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -38,6 +47,7 @@ fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -
         Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()))
             .arg(crate_dir.join("tests/fit_fixtures/relational.py"))
             .arg(root)
+            .env("PORTIA_TEST_JOINED_BANKS", if online { "1" } else { "0" })
             .env("PYTHONPATH", crate_dir.join("../../../scripts"))
             .env("OMP_NUM_THREADS", "1")
             .env("MKL_NUM_THREADS", "1")
@@ -165,7 +175,7 @@ fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -
             });
         }
     }
-    let evidence = FitEvidence {
+    let mut evidence = FitEvidence {
         stages: BTreeMap::from([("relation".into(), rows)]),
         installed_substrate_sha256: Some(InstalledSubstrate::read(&checkpoint)?.sha256),
         operands: Some(TensorFile {
@@ -177,6 +187,9 @@ fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -
         }),
         ..Default::default()
     };
+    if online {
+        add_joined_cursors(root, &mut evidence, key_bank, query_bank)?;
+    }
     let input = root.join("input.json");
     fs::write(
         &input,
@@ -230,6 +243,31 @@ fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -
             manifest.banks[&WireBankKey(bank)][&LayerIndex::new(0)].len(),
             3
         );
+    }
+    if online {
+        let fit_dir = fs::read_dir(root.join("manifest.json.fit"))?
+            .next()
+            .context("missing fit")??
+            .path();
+        let blob = fs::read_to_string(fit_dir.join("stage-evidence.json"))?;
+        let archive: portia_compiler::lowering::StageEvidenceArchive = serde_json::from_str(&blob)?;
+        let proofs: Vec<_> = archive
+            .stages
+            .iter()
+            .filter_map(|s| s.predecessor.relational.get("relation"))
+            .collect();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].inputs.len(), 9);
+        assert!(proofs[0].executable_sha256.is_none() && proofs[0].mounted_groups.is_empty());
+        assert!(proofs[0]
+            .histories
+            .iter()
+            .any(|h| h.spans.last().unwrap().requested_bank == key_bank));
+        assert!(proofs[0]
+            .histories
+            .iter()
+            .any(|h| h.spans.last().unwrap().requested_bank == query_bank));
+        return Ok(());
     }
     let independent =
         Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()))
@@ -301,5 +339,112 @@ fn rust_replays_signed_bf16_qk_margins_and_rejects_a_redigested_readout_leak() -
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!rejected.exists());
+    Ok(())
+}
+
+fn add_joined_cursors(
+    dir: &Path,
+    evidence: &mut FitEvidence,
+    key_bank: CartridgeBank,
+    query_bank: CartridgeBank,
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::RelationalCursors;
+    use portia_compiler::lowering::{CaptureBankSpan, CaptureHistory};
+    #[derive(serde::Deserialize)]
+    struct Tokens {
+        key: u32,
+        query: u32,
+        decoys: Vec<u32>,
+        key_off: u32,
+        query_off: u32,
+        key_background: u32,
+        background: u32,
+    }
+    let pairs: Vec<Tokens> = serde_json::from_slice(&fs::read(dir.join("tokens.json"))?)?;
+    let mut keys = Vec::new();
+    let mut queries = Vec::new();
+    let mut rows = Vec::new();
+    let mut edges = Vec::new();
+    for (i, p) in pairs.into_iter().enumerate() {
+        let prefix = vec![p.key_background, p.key_off, p.key];
+        let full_key = prefix.iter().chain(&p.decoys).copied().collect::<Vec<_>>();
+        let fold = if i < 6 {
+            EvidenceFold::Fit
+        } else {
+            EvidenceFold::Guard
+        };
+        let world = format!("edge-{i}");
+        let mut intern = |role, ddl: &[u32], query: &[u32]| {
+            let mut spans = vec![CaptureBankSpan {
+                requested_bank: key_bank,
+                bank: CartridgeBank::Base,
+                token_ids: ddl.to_vec(),
+            }];
+            if !query.is_empty() {
+                spans.push(CaptureBankSpan {
+                    requested_bank: query_bank,
+                    bank: CartridgeBank::Base,
+                    token_ids: query.to_vec(),
+                });
+            }
+            let h = CaptureHistory {
+                world_id: world.clone(),
+                pack: "edges".into(),
+                fold,
+                role,
+                spans,
+            };
+            let id = evidence.physical_histories.tapes.len();
+            evidence.physical_histories.tapes.push(h);
+            id
+        };
+        use EvidenceRole::*;
+        let key = intern(Positive, &prefix, &[]);
+        let query = intern(Positive, &full_key, &[p.background, p.query_off, p.query]);
+        let key_off = intern(Negative, &prefix[..2], &[]);
+        let query_off = intern(Negative, &full_key, &[p.background, p.query_off]);
+        let key_background = intern(Background, &prefix[..1], &[]);
+        let background = intern(Background, &full_key, &[p.background]);
+        let decoys = (1..=p.decoys.len())
+            .map(|n| intern(Negative, &full_key[..prefix.len() + n], &[]))
+            .collect();
+        edges.push(RelationalCursors {
+            table: format!("table_{i}"),
+            column: format!("field_{i}"),
+            key,
+            query,
+            decoys,
+            key_off,
+            query_off,
+            key_background,
+            background,
+        });
+        for (role, k, q) in [
+            (Positive, key, query),
+            (Negative, key_off, query_off),
+            (Background, key_background, background),
+        ] {
+            keys.push(Some(k));
+            queries.push(Some(q));
+            rows.push(EvidenceRow {
+                world_id: world.clone(),
+                pack: "edges".into(),
+                fold,
+                role,
+                row: i,
+            });
+        }
+    }
+    evidence
+        .physical_histories
+        .relational
+        .insert("relation".into(), edges);
+    for n in 0..3 {
+        for (leaf, ids) in [(format!("stamp{n}"), &keys), (format!("read{n}"), &queries)] {
+            evidence.stages.insert(leaf.clone(), rows.clone());
+            evidence.physical_histories.rows.insert(leaf, ids.clone());
+        }
+    }
+    evidence.stages.insert("relation".into(), rows);
     Ok(())
 }

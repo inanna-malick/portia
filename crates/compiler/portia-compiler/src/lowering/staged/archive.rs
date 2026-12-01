@@ -485,17 +485,12 @@ impl StageEvidenceArchive {
         base_dir.canonicalize().map_err(|e| invalid(e.to_string()))
     }
 
-    /// Read the same stage's isolated precursor operands used by the final physical interference check.
-    /// Publication additionally verifies the precursor's executable digest against the fitted coefficients.
-    pub fn predecessor_fit_rows(
-        &self,
-        circuit: &Circuit,
-        allocation: &RegisterAllocationPlan,
-        group_id: usize,
-        base_dir: &Path,
-        expected_plan_sha256: &str,
-        expected_checkpoint_sha256: &str,
-    ) -> Result<StagedFitRows, V2CompilerError> {
+    /// Restore the exact measured ancestor pass on the original allocation. The
+    /// fitted executable is independently checked against this digest at publication.
+    pub fn predecessor_registry(
+        &self,circuit:&Circuit,allocation:&RegisterAllocationPlan,group_id:usize,base_dir:&Path,
+        expected_plan_sha256:&str,expected_checkpoint_sha256:&str,
+    )->Result<(CaptureRegistry,CaptureStageSpec,&ArchivedStagePass),V2CompilerError>{
         let dir = self.bound_directory(
             allocation,
             base_dir,
@@ -575,6 +570,21 @@ impl StageEvidenceArchive {
             &plan.stages,
             allocation,
         )?;
+        Ok((registry,stage.clone(),arm))
+    }
+
+    /// Read the same stage's isolated precursor operands used by the final physical interference check.
+    /// Publication additionally verifies the precursor's executable digest against the fitted coefficients.
+    pub fn predecessor_fit_rows(
+        &self,
+        circuit: &Circuit,
+        allocation: &RegisterAllocationPlan,
+        group_id: usize,
+        base_dir: &Path,
+        expected_plan_sha256: &str,
+        expected_checkpoint_sha256: &str,
+    ) -> Result<StagedFitRows, V2CompilerError> {
+        let (registry,stage,arm)=self.predecessor_registry(circuit,allocation,group_id,base_dir,expected_plan_sha256,expected_checkpoint_sha256)?;
         let group = &allocation.coalesced_groups[group_id];
         let trigger = group.trigger;
         let layer = portia_core::LayerIndex::new(group.host_mlp_layer);
@@ -619,6 +629,8 @@ impl StageEvidenceArchive {
         for &key in &order {
             let applies = match key {
                 ReceiverInput::Pin(p) => p.group == group_id,
+                ReceiverInput::On(t,l) => l==layer && group.member_wire_indices.iter().any(|&i|
+                    matches!(allocation.allocated_wires[i].wire.organ(),crate::ir::Organ::DampHeadwind{passed_twin,..} if TriggerHandle::from(*passed_twin)==t)),
                 ReceiverInput::HeadwindGuard(t, l, _) => t == trigger && l == layer,
                 _ => false,
             };

@@ -194,6 +194,10 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
         );
     }
     let allocation = allocate_neural_registers(&physical, source.widened_slots)?;
+    let mut registered_native=native_leaves.clone();
+    registered_native.extend(allocation.allocated_wires.iter().filter(|w|
+        crate::cartridge_compile::category_v2::registered_leaf(source.evidence,w)).map(|w|w.label.clone()));
+    let native_leaves=&registered_native;
     if let Some(receipt) = &profile {
         crate::ir::placement::verify_selected_allocation(receipt, &allocation)?;
     }
@@ -275,6 +279,7 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
             if let Some(probe)=crate::lowering::online::relational::RelationalProbe::resolve(k,&allocation,&source.evidence.physical_histories)? {
                 let archive=source.evidence.stage_replay.as_ref().context("joint relational forward requires a physical stage archive")?;
                 let substrate=source.evidence.installed_substrate_sha256.as_deref().context("relational forward lacks installed substrate witness")?;
+                probe.check_registration(k,source.evidence,&source_dir)?;
                 let tensors=probe.read(k,archive,&stage_dir,substrate,&allocation)?;
                 for (name,matrix) in tensors {ensure!(supplemental.insert(name,matrix).is_none(),"two numerical kernels claim the same joined operand");}
             }
@@ -374,7 +379,21 @@ pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:Compi
                     }
                 }
                 let mut registered=Vec::new();
-                for row in rows {
+                for (ordinal,row) in rows.iter().enumerate() {
+                    if let Some(origins)=source.evidence.physical_histories.rows.get(evidence_key) {
+                        ensure!(origins.len()==rows.len(),"native rows and history registration differ in length");
+                        let id=origins[ordinal].context("unregistered native source sample")?;
+                        let origin=source.evidence.physical_histories.tapes.get(id).context("native sample outside source corpus")?;
+                        ensure!(origin.world_id==row.world_id && origin.fold==row.fold && origin.pack==row.pack && origin.role==row.role,"native observation changed its physical supervision");
+                        ensure!(staged.on.iter().chain(&staged.off).map(|r|r.history_index).chain(staged.native.values().flatten().map(|r|r.history_index))
+                            .any(|n| archive.histories[n].same_requested_cursor(origin)), "native physical source was not present in the mounted predecessor pass");
+                        if is_carrier {
+                            let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
+                            let found=table.iter().find(|r|archive.histories[r.history_index].same_requested_cursor(origin)).context("carrier lacks its scoped physical pivot or released cursor")?;
+                            registered.push((found,&archive.histories[found.history_index]));
+                        }
+                        continue;
+                    }
                     let table=if row.role==EvidenceRole::Positive{&staged.on}else{&staged.off};
                     let id=table.get(row.row).context("native evidence selector exceeds the receiver matrix")?;
                     ensure!(id.world_id==row.world_id && id.pack==row.pack && id.fold==row.fold && id.role==row.role, "{key}: native fit evidence disagrees with measured receiver history");
