@@ -351,7 +351,7 @@ pub fn realize_fitted_coefficients(
         if matches!(stage.kernel, FitKernel::LaminarTransport { .. }) {
             measurements.insert(
                 op.key.clone(),
-                super::transport::verify(op, stage, &orig, &archive, &mut obligations)?,
+                super::transport::verify(op, stage, &orig, &archive, &mut obligations,prepared.partial)?,
             );
         }
         if let FitKernel::NopeRelationalBridge { .. } = stage.kernel {
@@ -373,6 +373,12 @@ pub fn realize_fitted_coefficients(
                 ));
             }
             measurements.insert(op.key.clone(), audit);
+        }
+    }
+    for stage in &request.stages {
+        if let Some(ob)=obligations.get(&stage.key) {
+            let results=super::operations::guard::fisher(prepared,stage,ob,&manifest)?;
+            if !results.is_empty(){measurements.insert(stage.key.clone(),results);}
         }
     }
     if !obligations.is_empty() {

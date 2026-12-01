@@ -1,5 +1,6 @@
 //! Rust owns both ends of the numerical request. Offline and synchronous callers use the same verifier.
 pub(super) mod pin_projection;
+mod staged;
 use anyhow::{ensure, Context, Result};
 use portia_compiler::cartridge_compile::category_v2::CategoryV2CompileInputSpec;
 use portia_compiler::cartridge_compile::gpu_fit::{
@@ -265,6 +266,9 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 .prefix("run-")
                 .tempdir_in(work)?
                 .keep();
+            if let Some(layout)=staged::layout(input,category.as_ref())? {
+                return staged::run(input,mode.into(),&saved,category.as_ref(),args,out,layout);
+            }
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
             let prepared = prepare_for_stage(input, mode.into(), &saved, category.as_ref(),None,None,args.installed_checkpoint.as_deref())?;
