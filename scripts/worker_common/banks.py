@@ -170,24 +170,34 @@ def validate_mlp_slot_ownership(banks, permanent):
                 raise ValueError(f'Permanent static and dynamic slots overlap on layer {layer}')
 
 
-def require_dynamic_mountable(raw: dict[str, Any]) -> None:
+def requires_placement_evidence(raw: dict[str, Any]) -> bool:
     profile = raw.get("placement_profile") or {}
-    measured = profile.get("source") is not None or any(
+    return raw.get("placement_study") is not None or profile.get("source") is not None or any(
         leaf["requested"]["kind"] != "fixed" for leaf in profile.get("leaves", ())
     )
-    if raw.get("placement_study") is not None or measured:
-        raise ValueError("Measured placement requires verification for a dynamically mounted cartridge; only static export is supported")
+
+
+def require_dynamic_mountable(raw: dict[str, Any], verified_release=None) -> None:
+    if verified_release is not None and verified_release.manifest is not raw:
+        raise ValueError("Physical verification refers to a different manifest")
+    if verified_release is None:
+        if requires_placement_evidence(raw):
+            raise ValueError("Measured placement requires verification for a dynamically mounted cartridge")
+        if raw.get("compilation") is not None or raw.get("bank_release") is not None:
+            raise ValueError("A fitted dynamic cartridge requires an exhaustive verified bank release")
     for name in ("pin_intents", "native_slot_replacements"):
         if raw.get(name, []) != []:
             raise ValueError(f"{name} requires a physically exported checkpoint; run export-safetensors")
 
 
-def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
+def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int, verified_release=None) -> None:
     """Validate every mounted MLP slot entry's dimensions, bounds, non-overlap, and finite weights."""
-    require_dynamic_mountable(raw)
+    require_dynamic_mountable(raw, verified_release)
     cartridge_family(raw)
     capacity = raw.get("widened_slots")
-    if not isinstance(capacity, int) or isinstance(capacity, bool) or not 1 <= capacity <= 128:
+    passthrough = verified_release is not None and not verified_release.steered
+    minimum = 0 if passthrough else 1
+    if not isinstance(capacity, int) or isinstance(capacity, bool) or not minimum <= capacity <= 128:
         raise ValueError("Invalid widened_slots: expected 1..128")
     hdr = raw.get("header") or {}
     if raw.get("base_intermediate_size", base_m) != base_m or hdr.get("base_intermediate_size", base_m) != base_m:
@@ -231,7 +241,7 @@ def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: in
                         raise ValueError(f"Invalid dimensions for {key}")
                     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for r in vals for v in r):
                         raise ValueError(f"Nonfinite or invalid weight in {key}")
-    if not entry_count:
+    if not entry_count and not passthrough:
         raise ValueError("Empty executable cartridge")
     validate_mlp_slot_ownership(bank_map, permanent)
 
@@ -405,14 +415,24 @@ def canonical_manifest_bank(name: object) -> str:
     raise ValueError(f"Unsupported cartridge bank {name!r}")
 
 
+def bind_replay_prefix(pairs_sha256: str, release) -> str:
+    """Bind the ordered effective bank/token digest to the installed release."""
+    if release is None:
+        return pairs_sha256
+    material = b"portia.kv_prefix.v1\0" + release.replay_sha256.encode("ascii") + pairs_sha256.encode("ascii")
+    return hashlib.sha256(material).hexdigest()
+
+
 def token_pair_wire_bytes(bank: Any, token_id: int) -> bytes:
     """Canonical digest framing shared by Qwen and Inkling KV receipts."""
     return f"{canonical_manifest_bank(bank)}\t{int(token_id)}\n".encode("utf-8")
 
 
-def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
+def resolve_fallback_bank_key(bank: Any, available_banks: Any, release=None) -> str:
     """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `BASE_BANK`."""
     bank_key = canonical_manifest_bank(bank)
+    if release is not None:
+        return release.resolve(bank_key, available_banks)
     return bank_key if bank_key != BASE_BANK and bank_key in available_banks else BASE_BANK
 
 

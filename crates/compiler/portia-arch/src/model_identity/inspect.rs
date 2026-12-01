@@ -42,6 +42,14 @@ pub enum InspectedCartridge {
 }
 
 impl InspectedCartridge {
+    pub fn bank_release(&self) -> Option<&crate::wire::deployment::DynamicBankRelease> {
+        match self {
+            Self::UnpatchedBase { .. } => None,
+            Self::Layer { manifest, .. } => manifest.bank_release.as_ref(),
+            Self::Site { manifest, .. } => manifest.bank_release.as_ref(),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn provenance(&self) -> &RuntimeProvenance {
@@ -78,6 +86,18 @@ pub fn inspect_cartridge(
     cartridge: Option<&Path>,
     options: &super::WorkerLaunchOptions,
 ) -> Result<InspectedCartridge> {
+    inspect_cartridge_inner(model, cartridge, options, false)
+}
+
+/// Read and validate archive declarations without selecting a checkpoint. The worker
+/// handshake compares the pinned result against its measured checkpoint and mount.
+pub fn inspect_cartridge_declarations(path: &Path) -> Result<InspectedCartridge> {
+    inspect_cartridge_inner("unverified", Some(path), &super::WorkerLaunchOptions {
+        allow_cartridge_model_mismatch: true, ..Default::default()
+    }, true)
+}
+
+fn inspect_cartridge_inner(model: &str, cartridge: Option<&Path>, options: &super::WorkerLaunchOptions, declarations_only: bool) -> Result<InspectedCartridge> {
     let family = resolve_model_family(model, options.model_family.as_deref())?;
     let model_path = Path::new(model);
     let local_revision = infer_snapshot_revision(model_path);
@@ -158,7 +178,8 @@ pub fn inspect_cartridge(
         ParsedManifestKind::Site(cart) => cart.bank_release.as_ref(),
     };
     if let Some(release) = release {
-        if options.allow_cartridge_model_mismatch {
+        result.bank_release = Some(Box::new(release.clone()));
+        if options.allow_cartridge_model_mismatch && !declarations_only {
             bail!("dynamic release cannot override its installed checkpoint identity");
         }
         if model_path.is_dir() {

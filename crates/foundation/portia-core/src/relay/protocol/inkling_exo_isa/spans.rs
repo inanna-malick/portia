@@ -75,6 +75,8 @@ fn bank_matches_resolution(
     match policy {
         BankResolutionPolicy::UnpatchedBaseTrunk => observed == CartridgeBank::Base,
         BankResolutionPolicy::ManifestMounted(_) => observed == resolved,
+        BankResolutionPolicy::Released { steered, base_passthrough, .. } =>
+            (steered.contains(&requested) || base_passthrough.contains(&requested)) && observed == resolved,
         BankResolutionPolicy::AllRequestedMounted => observed == resolved || observed == CartridgeBank::Base,
     }
 }

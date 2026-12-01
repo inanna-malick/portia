@@ -23,14 +23,7 @@ impl ResolvedWorkerCartridge {
 
     #[must_use]
     pub fn mounted_cartridge_state(&self) -> MountedCartridgeState {
-        match &self.inspected {
-            InspectedCartridge::UnpatchedBase { .. } => MountedCartridgeState::UnpatchedBaseTrunk,
-            InspectedCartridge::Layer { .. } | InspectedCartridge::Site { .. } => {
-                MountedCartridgeState::LoadedManifest {
-                    available_banks: self.available_banks.clone(),
-                }
-            }
-        }
+        MountedCartridgeState::from_inspected(&self.inspected)
     }
 
     #[must_use]
@@ -71,7 +64,7 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
             provenance,
             manifest,
         } => {
-            let mounted = !manifest.banks.is_empty() || !manifest.permanent_static.is_empty();
+            let mounted = manifest.bank_release.is_some() || !manifest.banks.is_empty() || !manifest.permanent_static.is_empty();
             provenance.cartridge_mounted = mounted;
             let sha = provenance.cartridge_sha256.clone();
             let banks = manifest
@@ -86,7 +79,7 @@ pub(super) fn resolve_and_inspect_worker_cartridge_with_roots(
             provenance,
             manifest,
         } => {
-            let mounted = !manifest.banks.is_empty()
+            let mounted = manifest.bank_release.is_some() || !manifest.banks.is_empty()
                 || !manifest.permanent_static.is_empty()
                 || !manifest.vocab_patches.is_empty();
             provenance.cartridge_mounted = mounted;

@@ -202,9 +202,13 @@ class _SlotOperations:
 
         prev_dst_override = prev_dst.sidecar_override if (prev_dst is not None and src_id != dst_id) else None
 
+        release = getattr(eff_sb, "verified_release", None)
+        if release is not None and src is not None and src.session_token_ids and src.compiled_overlay_sha != release.replay_sha256:
+            raise ValueError("snapshot_prefix_sha256_mismatch: bank release changed")
+
         def _slot_prefix_sha(tids: list[int], banks: list[str], n_len: int) -> str:
             eff_b = banks if len(banks) == len(tids) else [_pkg.BASE_BANK] * len(tids)
-            return _pkg.compute_token_pair_prefix_sha256(list(zip(eff_b[:n_len], tids[:n_len])))
+            return _pkg.compute_token_pair_prefix_sha256(list(zip(eff_b[:n_len], tids[:n_len])), release)
 
         # S4-1: Check missing `src` slot BEFORE mutating or wiping `dst`!
         if src is None and not reprefill_spans:
@@ -400,7 +404,7 @@ class _SlotOperations:
                 "seq_len": 0,
             }
             if existed:
-                out_empty["prefix_sha256"] = _pkg.compute_token_pair_prefix_sha256([])
+                out_empty["prefix_sha256"] = _pkg.compute_token_pair_prefix_sha256([], release)
             return out_empty
 
         dst.cache = _pkg.create_inkling_loop_cache(self.text_config, device=self.device)

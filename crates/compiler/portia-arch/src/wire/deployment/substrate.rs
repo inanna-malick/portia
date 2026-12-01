@@ -20,8 +20,35 @@ impl InstalledSubstrate {
     /// The configured expert width on Inkling and the dense width on Qwen address
     /// different physical MLPs.
     pub fn read(dir: &Path) -> Result<Self, V2CompilerError> {
+        Self::inspect(dir, None)
+    }
+
+    /// Take the already streamed shard hashes from the surgeon while the staging directory is private.
+    pub fn from_staged(
+        dir: &Path,
+        patch: &safetensors_surgeon::PatchReceipt,
+    ) -> Result<Self, V2CompilerError> {
+        let hashes = patch
+            .shards
+            .iter()
+            .map(|s| (s.filename.clone(), s.sha256.clone()))
+            .collect();
+        Self::inspect(dir, Some(hashes))
+    }
+
+    fn inspect(
+        dir: &Path,
+        shard_hashes: Option<BTreeMap<String, String>>,
+    ) -> Result<Self, V2CompilerError> {
         let discovered = safetensors_surgeon::discover_checkpoint_shards(dir).map_err(invalid)?;
         let mut names = discovered.shard_filenames;
+        if let Some(hashes) = &shard_hashes {
+            if !names.iter().eq(hashes.keys()) {
+                return Err(invalid(
+                    "surgeon receipt does not cover installed checkpoint shards",
+                ));
+            }
+        }
         names.extend(["config.json".to_owned(), "tokenizer.json".to_owned()]);
         if discovered.index_json.is_some() {
             names.insert("model.safetensors.index.json".to_owned());
@@ -39,6 +66,10 @@ impl InstalledSubstrate {
         }
         let mut files = BTreeMap::new();
         for name in names {
+            if let Some(digest) = shard_hashes.as_ref().and_then(|hashes| hashes.get(&name)) {
+                files.insert(name, digest.clone());
+                continue;
+            }
             let path = dir.join(&name);
             let mut input =
                 File::open(&path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;

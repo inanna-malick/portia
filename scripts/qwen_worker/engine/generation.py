@@ -24,9 +24,9 @@ class _TokenGeneration:
             return []
         carts = getattr(self, "cartridges", {})
         eff_banks = (
-            [_pkg.resolve_fallback_bank_key(b_raw, carts) for b_raw in raw_banks]
+            [_pkg.resolve_fallback_bank_key(b_raw, carts, getattr(self, "_verified_release", None)) for b_raw in raw_banks]
             if len(raw_banks) == len(token_ids)
-            else [_pkg.resolve_fallback_bank_key(default_bank, carts)] * len(token_ids)
+            else [_pkg.resolve_fallback_bank_key(default_bank, carts, getattr(self, "_verified_release", None))] * len(token_ids)
         )
         coalesced: list[tuple[str, list[int]]] = []
         for eff_b, tid in zip(eff_banks, token_ids):
@@ -293,7 +293,7 @@ class _TokenGeneration:
             )
         )
         has_recorded_banks = len(getattr(slot, "session_token_banks", ())) == kv_len
-        target_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+        target_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
         try:
             if (
                 pkv is None
@@ -384,7 +384,7 @@ class _TokenGeneration:
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
-        resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}))
+        resolved_bank = _pkg.resolve_fallback_bank_key(bank, getattr(self, "cartridges", {}), getattr(self, "_verified_release", None))
         bank_key = _pkg.canonical_manifest_bank(bank)
         cur_span_key = (bank_key, str(phase))
         is_new_span = cur_span_key != slot.active_grammar_span_key

@@ -296,7 +296,11 @@ fn verify_placement<K: ManifestCoordKey>(
         "placement confirmation must cover every selected physical probe"
     );
     let tokenizer =
-        portia_arch::bpe_encoder::HfPlainBpeEncoder::from_file(&checkpoint.join("tokenizer.json"))?;
+        portia_arch::model_identity::EffectiveTokenizer::read(&checkpoint.join("tokenizer.json"))?;
+    let vocab = tokenizer.effective_vocab_size();
+    let encoder = tokenizer.encoder()?;
+    let mut covered = BTreeSet::new();
+    let mut fit_stages = BTreeSet::new();
     for &i in selected.probes.iter().flatten() {
         let observation = &profile.measurements.observations[i];
         let probe = &observation.probe;
@@ -308,6 +312,10 @@ fn verify_placement<K: ManifestCoordKey>(
             bail!("{} has no fitted stage in the sealed receipt", probe.rule);
         };
         ensure!(
+            fit_stages.insert(&stage.fit_stage_key),
+            "multiple placement rules claim the same fitted stage"
+        );
+        ensure!(
             stage.role == probe.role,
             "registration differs from the selected physical role"
         );
@@ -316,8 +324,13 @@ fn verify_placement<K: ManifestCoordKey>(
             !rows.is_empty() && rows.keys().eq(stage_worlds.guard.iter()),
             "physical confirmation does not cover the fitted stage's guard fold"
         );
-        stage.verify(rows, &tokenizer)?;
+        covered.extend(rows.keys().cloned());
+        stage.verify(rows, &encoder, vocab)?;
     }
+    ensure!(
+        covered == guard,
+        "physical confirmation does not cover every registered guard world"
+    );
     Ok(PlacementCustody::VerifiedPlacement {
         candidate_sha256: candidate.into(),
         confirmation_sha256: expected.into(),
