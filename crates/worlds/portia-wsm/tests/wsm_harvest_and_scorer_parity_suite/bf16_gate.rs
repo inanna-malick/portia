@@ -161,7 +161,7 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
     )
     .expect("write silent_cart.json");
 
-    let prefixes = default_live_bf16_background_prefixes(16, 151_936);
+    let prefixes = default_live_bf16_background_prefixes(16, 151_936, Some(151_644));
     let thresholds = Bf16SilenceGateThresholds::default();
     let spawn_mode = |mode: &str| -> StdioQwenWorkerClient {
         StdioQwenWorkerClient::spawn_shell(&format!(

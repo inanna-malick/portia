@@ -30,18 +30,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
         )
     })?;
 
-    // `HfPlainBpeEncoder` enforces `< INKLING_NATURAL_VOCAB_LIMIT (199_998)` and strips `special: true`
-    // added tokens `>= 199_998`. For wider-vocabulary checkpoints (`Phi-4-mini-instruct` `200_064`,
-    // `Qwen3.5` `248_320`), delegate tokenization via `prompts_text` so special tokens stay intact.
-    let allow_plain_bpe = worker
-        .measured_hello()
-        .is_none_or(|mh| mh.vocab_size <= INKLING_NATURAL_VOCAB_LIMIT as usize);
-    let local_bpe = if allow_plain_bpe {
-        HfPlainBpeEncoder::from_model_or_cache(&model_str).ok()
-    } else {
-        None
-    };
-
+    let (stops, local_bpe) = crate::wsm_cli::worker_tokenizer(&mut worker, &model_str, true)?;
     let include_turn_open_stop = matches!(
         preflight.suite,
         WsmSuiteKind::IfEvalOdd299
@@ -49,19 +38,7 @@ pub(in crate::wsm_cmd::custody_runner) fn generate_sealed_row_a2_mux_predictions
             | WsmSuiteKind::TopicFenceMath
             | WsmSuiteKind::TopicFenceMl
     );
-    let resolved_family_hint = worker
-        .provenance
-        .resolved_model_family
-        .as_ref()
-        .map(portia_core::ModelFamily::canonical_id)
-        .or_else(|| model_family.map(str::to_owned));
-    let stop_token_ids = resolve_row_a2_stop_token_ids(
-        worker.measured_hello(),
-        resolved_family_hint.as_deref(),
-        checkpoint_dir,
-        local_bpe.as_ref(),
-        include_turn_open_stop,
-    );
+    let stop_token_ids = stops.stop_ids(include_turn_open_stop);
 
     let mut can_batch = batch_size > 1;
     let arm_dir = &preflight.isolated_arm_dir;

@@ -41,10 +41,10 @@ use portia_runtime::{StdioQwenWorkerClient, WorkerRequest, WorkerResponse};
 use portia_worlds_extra::category::{
     generate_discourse_twin_pair, generate_reduction_twin_pair, generate_word_shell_twin_from_tapes,
     generate_word_shell_twin_in_profile, CategoryDomainKind, CategoryGrader, CategoryPartition,
-    DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, ModelObservation, ObservedStopReason,
+    DiscourseTwinRecipe, GenerationTokenBudget, LatentRootId, ChatMlStopTokens,
     PrimaryCategoryRenderer, ReductionTwinRecipe, Scoreability, StandardCategoryGrader,
     ToolCreditPolicy, TwinPair, TwinTargetSide, WordShellMagnitudeProfile, WordShellTwinRecipe,
-    WorldRenderer, QWEN3_ENDOFTEXT_TOKEN_ID, QWEN3_IM_END_TOKEN_ID, QWEN3_IM_START_TOKEN_ID,
+    WorldRenderer,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 
 struct HarvestCapture<'a> {
     model: &'a str,
+    stop_tokens: &'a ChatMlStopTokens,
     family: Option<&'a str>,
     inspect_layer: usize,
     seed: u64,
@@ -222,7 +223,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         .or_else(|| worker.provenance.resolved_model_family.clone())
         .map(String::from)
         .or_else(|| model_family.map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| "Qwen/Qwen3-0.6B-Base".to_string());
+        .unwrap_or_else(|| model.to_owned());
     let topo = build_harvest_topology_witness(ckpt_dir, &resolved_family, effective_dtype)?;
     let norm_vec = load_required_harvest_norm_weight(ckpt_dir)?;
     let checkpoint_revision = worker
@@ -231,14 +232,12 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| infer_snapshot_revision_from_dir(ckpt_dir));
-    let local_bpe = ckpt_dir
-        .to_str()
-        .and_then(|s| HfPlainBpeEncoder::from_model_or_cache(s).ok())
-        .or_else(|| HfPlainBpeEncoder::from_model_or_cache(model).ok());
+    let (stop_tokens, local_bpe) = super::worker_tokenizer(worker, model, true)?;
     let tmp_sc_dir = tempfile::tempdir().context("failed creating harvest sidecar tempdir")?;
 
     let capture = HarvestCapture {
         model,
+        stop_tokens: &stop_tokens,
         family: model_family.or(Some(&resolved_family)),
         inspect_layer,
         seed,
@@ -281,6 +280,7 @@ pub fn run_wsm_harvest_with_worker_and_harvest_flags(
             inspect_layer,
             d,
             num_background_prefixes,
+            stop_tokens.im_start.first().copied(),
             tmp_sc_dir.path(),
         )?;
         (cap.prefixes_captured, cap.rows)

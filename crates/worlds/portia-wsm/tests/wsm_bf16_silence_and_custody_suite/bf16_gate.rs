@@ -144,7 +144,7 @@ fn test_b_wsm_bf16_gate_native_emulated_and_missing_dtype_qualification() {
     )
     .expect("write silent_cart.json");
 
-    let prefixes = default_live_bf16_background_prefixes(16, 151_936);
+    let prefixes = default_live_bf16_background_prefixes(16, 151_936, Some(151_644));
     let thresholds = Bf16SilenceGateThresholds::default();
 
     let spawn_mode = |mode: &str| -> StdioQwenWorkerClient {

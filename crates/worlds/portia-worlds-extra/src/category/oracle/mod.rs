@@ -44,43 +44,122 @@ pub enum ObservedStopReason {
     MessageEndToken { token_id: TokenId },
     EndOfTextToken { token_id: TokenId },
     NextRoleTurnLeak { token_id: TokenId },
+    /// A complete checkpoint role delimiter appeared in the decoded continuation.
+    NextRoleTurnText,
     MaxTokensCap { cap: GenerationTokenBudget },
     OtherStopToken { token_id: TokenId },
     TextOnlyUnspecified,
 }
 
-impl ObservedStopReason {
-    /// Classify an observed token when the source only records the token ID.
+/// Semantic boundaries of one loaded tokenizer. A model can declare several EOS or
+/// role tokens (for example Phi has separate user, assistant and system openers).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatMlStopTokens {
+    pub endoftext: Vec<u32>,
+    pub im_start: Vec<u32>,
+    pub im_end: Vec<u32>,
+    pub text_role_markers: Vec<String>,
+    pub tool_call_open: Option<u32>,
+    pub tool_call_close: Option<u32>,
+}
+
+impl ChatMlStopTokens {
     #[must_use]
-    pub const fn from_qwen_stop_token(token_id: TokenId) -> Self {
-        match token_id.get() {
-            QWEN3_IM_END_TOKEN_ID => Self::MessageEndToken { token_id },
-            QWEN3_ENDOFTEXT_TOKEN_ID => Self::EndOfTextToken { token_id },
-            QWEN3_IM_START_TOKEN_ID => Self::NextRoleTurnLeak { token_id },
-            _ => Self::OtherStopToken { token_id },
+    pub fn stop_ids(&self, include_turn_open: bool) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for &id in self
+            .endoftext
+            .iter()
+            .chain(&self.im_end)
+            .chain(self.im_start.iter().filter(|_| include_turn_open))
+        {
+            if !ids.contains(&id) && (include_turn_open || !self.im_start.contains(&id)) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    #[must_use]
+    pub fn classify(&self, token_id: TokenId) -> ObservedStopReason {
+        let id = token_id.get();
+        if self.im_start.contains(&id) {
+            ObservedStopReason::NextRoleTurnLeak { token_id }
+        } else if self.im_end.contains(&id) {
+            ObservedStopReason::MessageEndToken { token_id }
+        } else if self.endoftext.contains(&id) {
+            ObservedStopReason::EndOfTextToken { token_id }
+        } else {
+            ObservedStopReason::OtherStopToken { token_id }
         }
     }
 
-    /// Retain the worker's termination reason even when it consumed the stop token.
     #[must_use]
-    pub fn from_qwen_worker_stop(
-        stop_reason: QwenStopReason,
-        raw_stop_token_id: Option<TokenId>,
-        budget: GenerationTokenBudget,
-    ) -> Self {
-        match stop_reason {
-            QwenStopReason::ImEnd151645 => Self::MessageEndToken {
-                token_id: raw_stop_token_id.unwrap_or(TokenId(QWEN3_IM_END_TOKEN_ID)),
-            },
-            QwenStopReason::EndOfText151643 => Self::EndOfTextToken {
-                token_id: raw_stop_token_id.unwrap_or(TokenId(QWEN3_ENDOFTEXT_TOKEN_ID)),
-            },
-            QwenStopReason::ImStart151644 => Self::NextRoleTurnLeak {
-                token_id: raw_stop_token_id.unwrap_or(TokenId(QWEN3_IM_START_TOKEN_ID)),
-            },
-            QwenStopReason::OtherStopToken => raw_stop_token_id
-                .map_or(Self::TextOnlyUnspecified, Self::from_qwen_stop_token),
-            QwenStopReason::LengthCapCensored => Self::MaxTokensCap { cap: budget },
+    pub fn worker_stop(
+        &self,
+        reason: QwenStopReason,
+        raw_id: Option<TokenId>,
+        cap: GenerationTokenBudget,
+    ) -> ObservedStopReason {
+        // These legacy wire variants attest a particular *number*. Its meaning
+        // still comes from the loaded tokenizer, including when the worker strips it.
+        let legacy = match reason {
+            QwenStopReason::ImEnd151645 => Some(QWEN3_IM_END_TOKEN_ID),
+            QwenStopReason::EndOfText151643 => Some(QWEN3_ENDOFTEXT_TOKEN_ID),
+            QwenStopReason::ImStart151644 => Some(QWEN3_IM_START_TOKEN_ID),
+            QwenStopReason::OtherStopToken => None,
+            QwenStopReason::LengthCapCensored => return ObservedStopReason::MaxTokensCap { cap },
+        };
+        raw_id
+            .or_else(|| legacy.map(TokenId::new))
+            .map_or(ObservedStopReason::TextOnlyUnspecified, |id| {
+                self.classify(id)
+            })
+    }
+
+    /// Normalize tokenizer-specific evidence before storing or grading the
+    /// continuation. The worker may omit the terminal ID from its emitted span.
+    #[must_use]
+    pub fn observe(
+        &self,
+        response_text: String,
+        emitted_token_ids: Vec<u32>,
+        reason: QwenStopReason,
+        raw_id: Option<u32>,
+        cap: GenerationTokenBudget,
+    ) -> ModelObservation {
+        let stop_reason = if let Some(&id) = emitted_token_ids
+            .iter()
+            .find(|id| self.im_start.contains(id))
+        {
+            ObservedStopReason::NextRoleTurnLeak {
+                token_id: id.into(),
+            }
+        } else if self
+            .text_role_markers
+            .iter()
+            .any(|marker| response_text.contains(marker))
+        {
+            ObservedStopReason::NextRoleTurnText
+        } else {
+            self.worker_stop(reason, raw_id.map(TokenId::new), cap)
+        };
+        // Some workers strip the stop ID and some include it in the span.
+        let stripped = raw_id.filter(|id| emitted_token_ids.last() != Some(id));
+        let count = |marker: Option<u32>| {
+            marker.map_or(0, |marker| {
+                emitted_token_ids.iter().filter(|&&id| id == marker).count()
+                    + usize::from(stripped == Some(marker))
+            })
+        };
+        let observed_tool_calls =
+            u16::try_from(count(self.tool_call_open).max(count(self.tool_call_close)))
+                .unwrap_or(u16::MAX);
+        ModelObservation {
+            response_text,
+            emitted_token_ids,
+            stop_reason,
+            observed_tool_calls,
         }
     }
 }
@@ -98,35 +177,13 @@ impl ModelObservation {
     #[must_use]
     pub fn emitted_any_tool_call(&self) -> bool {
         self.observed_tool_calls > 0
-            || matches!(
-                self.stop_reason,
-                ObservedStopReason::OtherStopToken {
-                    token_id: TokenId(QWEN3_TOOL_CALL_OPEN_TOKEN_ID | QWEN3_TOOL_CALL_CLOSE_TOKEN_ID)
-                }
-            )
-            || self.emitted_token_ids.iter().any(|&tid| {
-                tid == QWEN3_TOOL_CALL_OPEN_TOKEN_ID || tid == QWEN3_TOOL_CALL_CLOSE_TOKEN_ID
-            })
             || self.response_text.contains("<tool_call>")
             || self.response_text.contains("</tool_call>")
     }
 
     #[must_use]
     pub fn emitted_role_turn_leak(&self) -> bool {
-        matches!(
-            self.stop_reason,
-            ObservedStopReason::NextRoleTurnLeak { .. }
-                | ObservedStopReason::OtherStopToken {
-                    token_id: TokenId(QWEN3_IM_START_TOKEN_ID)
-                }
-                | ObservedStopReason::MessageEndToken {
-                    token_id: TokenId(QWEN3_IM_START_TOKEN_ID)
-                }
-                | ObservedStopReason::EndOfTextToken {
-                    token_id: TokenId(QWEN3_IM_START_TOKEN_ID)
-                }
-        ) || self.emitted_token_ids.contains(&QWEN3_IM_START_TOKEN_ID)
-            || self.response_text.contains("<|im_start|>")
+        matches!(self.stop_reason, ObservedStopReason::NextRoleTurnLeak { .. } | ObservedStopReason::NextRoleTurnText)
     }
 }
 

@@ -552,6 +552,7 @@ for line in sys.stdin:
     elif op == "generate_deflated_siblings":
         gen_call_idx += 1
         qt = req["qwen_turn"]
+        assert qt["stop_token_ids"] == [2], qt["stop_token_ids"]
         k = int(req["k_siblings"])
         lid = int(req["intervention_site"]["layer"])
         ptoks = qt.get("prompt_token_ids", [])
@@ -578,8 +579,8 @@ for line in sys.stdin:
                 "is_unperturbed_reference": False,
                 "emitted_token_ids": emitted,
                 "text": txt,
-                "stop_reason": "im_end_151645",
-                "raw_stop_token_id": 151645,
+                "stop_reason": "other_stop_token",
+                "raw_stop_token_id": 2,
                 "stem_token_count": len(emitted),
             })
 
@@ -628,8 +629,8 @@ for line in sys.stdin:
                         "lane_index": 0,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_a,
-                        "stop_reason": "im_end_151645",
-                        "raw_stop_token_id": 151645,
+                        "stop_reason": "other_stop_token",
+                        "raw_stop_token_id": 2,
                         "mean_feature_by_layer": {str(lid): post_pos_sentinel},
                         "sidecar_row_range": [row_a_post_idx, row_a_post_idx + 1],
                     },
@@ -637,8 +638,8 @@ for line in sys.stdin:
                         "lane_index": b_i,
                         "start_emitted_offset": k_div,
                         "token_ids": tok_b,
-                        "stop_reason": "im_end_151645",
-                        "raw_stop_token_id": 151645,
+                        "stop_reason": "other_stop_token",
+                        "raw_stop_token_id": 2,
                         "mean_feature_by_layer": {str(lid): post_neg_sentinel},
                         "sidecar_row_range": [row_b_post_idx, row_b_post_idx + 1],
                     },

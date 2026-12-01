@@ -34,6 +34,8 @@ pub use cue_and_fit_bank::{
     run_export_fit_bank_cmd, run_export_fit_bank_with_options, WsmCueFalsifierOutputReport,
     WsmExportedFitBank, WsmExportedFitTwinRecord,
 };
+pub(crate) use epoch_executor::checkpoint_stop_tokens;
+pub(crate) use epoch_executor::worker_tokenizer;
 pub use epoch_executor::LiveQwenEpochExecutor;
 pub use harvest_runner::{
     run_wsm_harvest_with_worker, run_wsm_harvest_with_worker_and_options,
@@ -54,7 +56,7 @@ pub enum WsmSubcommand {
         run_dir: PathBuf,
         #[arg(long, default_value_t = 20261126)]
         seed: u64,
-        #[arg(long, default_value = "Qwen/Qwen3-0.6B-Base")]
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         model: String,
         #[arg(long)]
         model_family: Option<String>,
@@ -97,7 +99,7 @@ pub enum WsmSubcommand {
     },
     /// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` -> `restore_sidecar_path`) gate.
     Bf16Gate {
-        #[arg(long, default_value = "Qwen/Qwen3-0.6B-Base")]
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         model: String,
         #[arg(long)]
         model_family: Option<String>,
@@ -114,7 +116,7 @@ pub enum WsmSubcommand {
     },
     /// Harvest same-world multi-lane `CalibrationFit` sibling continuations into a `CategoryV2CompileInputSpec` + `.safetensors` sidecar.
     Harvest {
-        #[arg(long, default_value = "Qwen/Qwen3-0.6B-Base")]
+        #[arg(long, default_value = "Qwen/Qwen3.5-0.8B-Base")]
         model: String,
         #[arg(long)]
         model_family: Option<String>,
@@ -526,12 +528,10 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
                 &launch_opts,
             )
             .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
-            let vocab_rows = worker
-                .provenance
-                .measured_hello
-                .as_ref()
-                .map_or(151_936_u32, |h| h.vocab_size as u32);
-            let prefix_batches = default_live_bf16_background_prefixes(num_prefixes, vocab_rows);
+            let snapshot = harvest_support::resolve_effective_harvest_ckpt_dir(&worker, &model);
+            let vocab_rows = harvest_support::background_vocab_rows(&worker, snapshot.as_deref())?;
+            let (stops, _) = worker_tokenizer(&mut worker, &model, false)?;
+            let prefix_batches = default_live_bf16_background_prefixes(num_prefixes, vocab_rows, stops.im_start.first().copied());
             let thresholds = Bf16SilenceGateThresholds::default();
             let report = run_live_worker_bf16_silence_gate_with_model_and_options(
                 &mut worker,

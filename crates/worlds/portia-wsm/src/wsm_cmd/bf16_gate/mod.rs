@@ -7,7 +7,6 @@ mod physical_gate;
 #[cfg(test)]
 mod tests;
 
-use portia_core::bpe::QWEN3_IM_START;
 use portia_core::CartridgeBank;
 use serde::{Deserialize, Serialize};
 
@@ -149,13 +148,33 @@ pub struct Bf16SilenceGateReport {
     pub gate_holds: bool,
 }
 
-/// Synthesize deterministic natural-vocabulary background token prefixes (`>= 16` batches,
-/// explicitly covering `QWEN3_IM_START` `151644` at `pos == 0` and mid-context when inside vocab).
+/// Four deterministic prefixes shared by physical checkpoint evaluation and harvest.
+pub(crate) fn static_silent_background_prefixes(
+    vocab_rows: u32,
+    role_start: Option<u32>,
+) -> Vec<Vec<u32>> {
+    let mut prefixes: Vec<Vec<u32>> = (0..NUM_SILENT_PREFIXES)
+        .map(|p| {
+            (0..SILENT_PREFIX_LEN)
+                .map(|t| (p * 7 + t * 3 + 1) as u32 % vocab_rows.max(1))
+                .collect()
+        })
+        .collect();
+    if let Some(start) = role_start.filter(|&id| id < vocab_rows) {
+        prefixes[0][0] = start;
+    }
+    prefixes
+}
+
+/// Include the checkpoint's role opener at alternating initial and mid-context positions.
 #[must_use]
-pub fn default_live_bf16_background_prefixes(count: usize, vocab_rows: u32) -> Vec<Vec<u32>> {
+pub fn default_live_bf16_background_prefixes(
+    count: usize,
+    vocab_rows: u32,
+    role_start: Option<u32>,
+) -> Vec<Vec<u32>> {
     let n = count.max(MIN_LIVE_BF16_SILENCE_PREFIXES);
-    let safe_vocab = vocab_rows.clamp(16, 151_600);
-    let span = (safe_vocab - 1).max(1);
+    let span = vocab_rows.min(151_600).saturating_sub(1);
     let mut state = 0x2026_1126_02C5_BF16_u64;
     let mut next_u64 = || -> u64 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -164,17 +183,17 @@ pub fn default_live_bf16_background_prefixes(count: usize, vocab_rows: u32) -> V
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
-    let has_im_start = vocab_rows > QWEN3_IM_START;
+    let role_start = role_start.filter(|&id| id < vocab_rows);
     (0..n)
         .map(|idx| {
             let mut seq: Vec<u32> = (0..DEFAULT_LIVE_SILENT_PREFIX_LEN)
-                .map(|_| 1 + (next_u64() % u64::from(span)) as u32)
+                .map(|_| if span == 0 { 0 } else { 1 + (next_u64() % u64::from(span)) as u32 })
                 .collect();
-            if has_im_start && !seq.is_empty() {
+            if let Some(start) = role_start {
                 if idx % 2 == 0 {
-                    seq[0] = QWEN3_IM_START;
+                    seq[0] = start;
                 } else if idx % 4 == 1 && seq.len() > 4 {
-                    seq[4] = QWEN3_IM_START;
+                    seq[4] = start;
                 }
             }
             seq

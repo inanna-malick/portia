@@ -7,7 +7,7 @@ use super::physical_forward::{
 };
 use super::{
     Bf16PhysicalGateArmReceipt, Bf16PhysicalGateReport, ACTIVE_SILENT_MAX_LOGIT_TOL,
-    NUM_SILENT_PREFIXES, POS0_TOL_1E5, PROTECTED_PROJ_FROB_TOL, SILENT_PREFIX_LEN,
+    static_silent_background_prefixes, POS0_TOL_1E5, PROTECTED_PROJ_FROB_TOL,
     WU_STREAM_CHUNK_ROWS, ZERO_WIDEN_MAX_LOGIT_TOL,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -20,7 +20,6 @@ use portia_compiler::{
     load_exact_selective_bf16_rows, resolve_checkpoint_layout, Qwen35CheckpointConfig,
     ResolvedCheckpointLayout,
 };
-use portia_core::bpe::QWEN3_IM_START;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
@@ -88,22 +87,6 @@ fn verify_optional_export_receipt(
         }
     }
     Ok(Some(receipt))
-}
-
-fn build_silent_prefixes(vocab_rows: usize) -> Vec<Vec<usize>> {
-    let usable = vocab_rows.max(1);
-    let mut prefixes: Vec<Vec<usize>> = (0..NUM_SILENT_PREFIXES)
-        .map(|p| {
-            (0..SILENT_PREFIX_LEN)
-                .map(|t| (p * 7 + t * 3 + 1) % usable)
-                .collect()
-        })
-        .collect();
-    let im_start = QWEN3_IM_START as usize;
-    if vocab_rows > im_start && !prefixes.is_empty() && !prefixes[0].is_empty() {
-        prefixes[0][0] = im_start;
-    }
-    prefixes
 }
 
 fn load_prefix_embeddings(
@@ -521,7 +504,10 @@ pub(super) fn run_bf16_physical_gate_with_sha_fraction(
     let (vocab_rows, _) =
         inspect_exact_safetensor_matrix_2d_shape(stock_dir, &stock_layout.embed_tensor_key)?;
     ensure!(vocab_rows > 0, "stock checkpoint embedding table has 0 rows");
-    let prefixes = build_silent_prefixes(vocab_rows);
+    let stops = crate::wsm_cli::checkpoint_stop_tokens(Some(stock_dir), None, None)?;
+    let prefixes: Vec<Vec<usize>> = static_silent_background_prefixes(
+        u32::try_from(vocab_rows)?, stops.im_start.first().copied(),
+    ).into_iter().map(|row| row.into_iter().map(|id| id as usize).collect()).collect();
 
     let zw_cfg = Qwen35CheckpointConfig::from_checkpoint_dir(zero_widen_dir)?;
     let zw_layout = resolve_checkpoint_layout(zero_widen_dir, &zw_cfg)?;

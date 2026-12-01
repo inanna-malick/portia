@@ -82,11 +82,7 @@ impl HarvestCapture<'_> {
                     top_p: 0.95,
                     min_p: 0.0,
                     seed: call_seed,
-                    stop_token_ids: vec![
-                        QWEN3_IM_END_TOKEN_ID,
-                        QWEN3_ENDOFTEXT_TOKEN_ID,
-                        QWEN3_IM_START_TOKEN_ID,
-                    ],
+                    stop_token_ids: self.stop_tokens.stop_ids(true),
                     bank: CartridgeBank::Base,
                     kv_slot: None,
                     capture_layers: vec![inspect_layer],

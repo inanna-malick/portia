@@ -14,4 +14,6 @@
 
 In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-wsm` and inspect `cargo tree -p portia-wsm` after dependency changes.
 
+Epoch, harvest, custody and BF16 role probes resolve their boundary IDs from the loaded tokenizer. An advertised worker tokenizer takes precedence over checkpoint files. Never infer role IDs from the model name or padded vocabulary width.
+
 Epoch and custody workers use `portia_core::NormalizedWireChunk` for wire input; preserve its transparent string representation.
