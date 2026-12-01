@@ -447,5 +447,5 @@ pub fn realize_sql_native_groups(input:&Path, prepared:&portia_compiler::cartrid
         model_family:spec.model_family,base_intermediate_size:spec.base_intermediate_size,widened_slots:spec.widened_slots,
         activations_safetensors:spec.activations_safetensors,activations_safetensors_sha256:spec.activations_safetensors_sha256,
         ..Default::default()};
-    realize_bound_native_groups(input,&source,plan.lowered(),None,&options,prepared,groups,installed)
+    realize_bound_native_groups(input,&source,plan.lowered(),&options,prepared,groups,installed)
 }

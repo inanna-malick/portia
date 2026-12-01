@@ -1,4 +1,6 @@
 //! Bind named, checksummed activation tensors to the actual circuit before physical lowering.
+mod calibration;
+pub use calibration::bind_stage_calibration;
 use super::native_replace::hydrate_native_blocks_and_base_inter;
 use super::spec::{
     BoundCapture, NativeRealization, CategoryCompileOptions,
@@ -68,16 +70,16 @@ pub fn realize_native_groups(input: &Path, prepared: &PreparedFit, group_ids: &B
     let source = std::fs::read_to_string(input)?;
     ensure!(format!("{:x}", Sha256::digest(source.as_bytes())) == prepared.request.source_sha256, "native and numerical inputs differ");
     let spec: super::CategoryV2CompileInputSpec = serde_json::from_str(&source)?;
-    realize_bound_native_groups(input,&source,spec.plan.lowered(),Some(&spec.plan.lowered().domain_spec),&spec.options,prepared,group_ids,installed)
+    realize_bound_native_groups(input,&source,spec.plan.lowered(),&spec.options,prepared,group_ids,installed)
 }
 
 /// Domain-independent physical realization, using the exact allocation computed
 /// by the numerical frontend and the archive bound by the same signed plan.
 #[allow(clippy::too_many_arguments)]
-pub fn realize_bound_native_groups<D:Clone>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,category_domain:Option<&crate::ir::CircuitDomainSpec>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
+pub fn realize_bound_native_groups<D: Clone + crate::ir::lowered_plan::PlanDomain>(input:&Path,source:&str,plan:&LoweredCircuitPlan<D>,options:&CategoryCompileOptions,prepared:&PreparedFit,group_ids:&BTreeSet<usize>,installed:&Path)->Result<NativeRealization>{
     ensure!(format!("{:x}",Sha256::digest(source.as_bytes()))==prepared.request.source_sha256,"native source differs from the fitting request");
     let mut plan=plan.clone();
-    ensure!(super::verify_installed_category(options, &plan, installed)?==prepared.base_intermediate_size,"native checkpoint width differs from allocation");
+    ensure!(super::verify_installed_category(options, &plan, installed)? == prepared.base_intermediate_size, "mixed native checkpoint width differs from allocated bank geometry");
     let topology = plan.topology.as_ref().context("missing checkpoint topology")?;
     ensure!(topology.compatibility == prepared.request.checkpoint.compatibility
         && options.checkpoint_revision.as_ref() == Some(&prepared.request.checkpoint.revision),
@@ -110,12 +112,12 @@ pub fn realize_bound_native_groups<D:Clone>(input:&Path,source:&str,plan:&Lowere
         }
     }
     let mut direct = if physical.is_empty() { None } else {
-        Some(emit(&source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, &physical,installed)))?)
+        Some(emit(source, &plan, options, Some(&capture), None, model_family, Some((&prepared.allocation, &physical,installed)))?)
     };
     let mut candidate = if stance.is_empty() {
         direct.take().context("missing physical realization")?
     } else {
-        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, category_domain.context("contrastive stance requires a declared category domain")?,options, &mut capture, prepared, &stance)?;
+        let mut projected = super::stance_capture::realize_allocated_stances(input, &plan, options, &mut capture, prepared, &stance)?;
         if let Some(direct) = direct {
             join_physical_stance(&mut projected, direct)?;
         }
@@ -333,13 +335,7 @@ pub(super) fn emit<D>(
             "physical tensor rows/widths differ for {}",
             leaf.rule
         );
-        if let Some(name) = &ev.target_direction {
-            ensure!(matches!(alloc.wire.organ(), Organ::ResidualRotation {..} | Organ::MarginAssist {..} | Organ::DampHeadwind {..}),
-                "unexpected delegated direction for {}",leaf.rule);
-            let target = matrix(name)?;
-            ensure!(target.nrows()==1 && target.hidden_dim()==d,"physical direction for {} must be a single checkpoint-width row",leaf.rule);
-            registry.bind_target_direction(&alloc.label,layer,target.row(0).to_vec())?;
-        }
+        calibration::bind_direction(&mut registry,alloc,ev,&bound.matrices,d)?;
         let expected_stage = stages.stages.iter()
             .find(|stage| stage.triggers.contains(&(alloc.wire.trigger(), layer)))
             .context("missing physical circuit capture stage")?;

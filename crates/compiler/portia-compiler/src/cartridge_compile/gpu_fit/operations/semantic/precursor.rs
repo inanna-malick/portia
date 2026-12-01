@@ -15,6 +15,7 @@ pub struct PinProjectionSource {
     pub mode: CompilationMode,
     pub active_groups: Option<BTreeSet<usize>>,
     pub stage_replay: Option<crate::lowering::StageEvidenceArchive>,
+    pub stage_directory: PathBuf,
     pub numerical_files: Option<(PathBuf, PathBuf)>,
 }
 
@@ -97,6 +98,7 @@ pub fn check_pin_projection(
             mode: p.request.compilation_mode,
             active_groups: p.active_groups.clone(),
             stage_replay: p.stage_replay.clone(),
+            stage_directory: p.stage_directory.clone(),
             numerical_files: c
                 .numerical_files()
                 .map(|(r, s)| (r.to_owned(), s.to_owned())),

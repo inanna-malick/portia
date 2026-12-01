@@ -12,7 +12,7 @@ use crate::{
     cartridge_compile::gpu_fit::PreparedFit,
     ir::{
         lowered_plan::{
-            CircuitDomainSpec, CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
+            CircuitPlacementKind, LoweredCircuitPlan, StaticPlacementMode,
             CIRCUIT_PLAN_V2_SCHEMA_VERSION,
         },
         regalloc::{AllocatedCoalescedGroup, RegisterAllocationPlan},
@@ -142,10 +142,9 @@ fn allocated_stance_entry(
     )?)
 }
 
-pub(in super::super) fn realize_allocated_stances<D>(
+pub(in super::super) fn realize_allocated_stances<D: crate::ir::lowered_plan::PlanDomain>(
     input: &Path,
     plan: &LoweredCircuitPlan<D>,
-    domain:&CircuitDomainSpec,
     options: &CategoryCompileOptions,
     capture: &mut BoundCapture,
     prepared: &PreparedFit,
@@ -160,17 +159,8 @@ pub(in super::super) fn realize_allocated_stances<D>(
     ensure!(widened_slots == prepared.widened_slots && options.widened_slots.is_none_or(|w| w == widened_slots)
         && options.emit_sham_c1_out.is_none() && options.emit_label_permuted_out.is_none() && options.emit_slot_ablations_dir.is_none()
         && options.vocab_patches.is_empty(), "mixed stance requires its allocated width and cannot realize standalone controls or vocabulary edits");
-    let (stratum, dom_exact_zero) = match domain {
-        CircuitDomainSpec::CategoryDiscourse {
-            stratum_filter,
-            require_exact_bf16_zero,
-        }
-        | CircuitDomainSpec::CategoryReduction {
-            stratum_filter,
-            require_exact_bf16_zero,
-        } => (stratum_filter.as_ref(), *require_exact_bf16_zero),
-        CircuitDomainSpec::Custom { .. } => (None, false),
-    };
+    let stratum = plan.domain_spec.required_stratum();
+    let dom_exact_zero = plan.domain_spec.requires_exact_bf16_zero();
     let (ids, mut obligations): (Vec<_>, Vec<_>) =
         selected_obligations(plan, options, &prepared.allocation, groups)?
             .into_iter()
@@ -178,7 +168,7 @@ pub(in super::super) fn realize_allocated_stances<D>(
     ensure!(
         obligations
             .iter()
-            .all(|ob| stratum.is_none() || ob.stratum.as_ref() == stratum),
+            .all(|ob| stratum.is_none() || ob.stratum.as_deref() == stratum),
         "allocated stance outside requested category stratum"
     );
     let guards = resolve_stance_obligations(input, options, Some(capture), &mut obligations)?;

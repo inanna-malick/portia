@@ -1,5 +1,5 @@
 //! Independent native readback for a private recurrent checkpoint used by staged collection.
-use super::{prepare, realize_native};
+use super::{prepare_for_stage, realize_native};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::{
@@ -40,13 +40,16 @@ fn reopen(
             std::fs::create_dir(&own)?;
             &own
         };
-        let prepared = prepare(
+        let prepared = prepare_for_stage(
             &s.capture,
             s.mode,
             dir,
             category.as_ref(),
-            s.stage_replay.as_ref(),
+            s.stage_replay
+                .as_ref()
+                .map(|archive| (archive, s.stage_directory.as_path())),
             s.active_groups.as_ref(),
+            Some(source),
         )?;
         let native = realize_native(&s.capture, &prepared, Some(source))?;
         let files = s

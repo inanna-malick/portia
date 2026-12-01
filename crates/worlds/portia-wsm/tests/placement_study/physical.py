@@ -99,9 +99,7 @@ def compile_slots(args, name, rules, norms, topology, sham=False):
         },
         "topology": topology,
         "domain_spec": {
-            "domain": "custom",
-            "domain_name": "sql_public_wire_compiled_writer",
-            "metadata": {},
+            "domain":"domain_independent"
         },
         "placement_study": "static_writer",
         "model_family": model_family,

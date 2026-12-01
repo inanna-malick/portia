@@ -63,18 +63,19 @@ pub fn project_stage_manifest(
                         && p.slots == canonical.slots
                         && p.span_close == canonical.span_close
                         && (p.rail_init == canonical.rail_init
-                            || match (&canonical.rail_init, &p.rail_init) {
-                                (Rail::Token0SwiGlu, Rail::CapturedToken0SwiGlu(_)) => true,
-                                (Rail::DirectNative, Rail::FittedSemantic(real)) => {
-                                    real.rail.is_none()
+                            || match (&canonical.rail_init, &p.rail_init, canonical.layer.get()) {
+                                (Rail::Token0SwiGlu, Rail::CapturedToken0SwiGlu(_), 1..) => true,
+                                (Rail::DirectNative, Rail::FittedSemantic(real), 0) => {
+                                    g.mount_policy == MountPolicy::PermanentStatic && real.rail.is_none()
                                 }
-                                (Rail::Token0SwiGlu, Rail::FittedSemantic(real)) => {
-                                    real.rail.is_some()
+                                (Rail::Token0SwiGlu, Rail::FittedSemantic(real), 1..) => {
+                                    g.mount_policy == MountPolicy::PermanentStatic && real.rail.is_some()
                                 }
                                 (
                                     Rail::CapturedToken0SwiGlu(original),
                                     Rail::FittedSemantic(real),
-                                ) => real.rail.as_ref() == Some(original),
+                                    1..,
+                                ) => g.mount_policy == MountPolicy::PermanentStatic && real.rail.as_ref() == Some(original),
                                 _ => false,
                             })
                 });

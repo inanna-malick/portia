@@ -158,6 +158,7 @@ fn analytical_read_rust_specialization_budget() {
             *sample = started.elapsed();
             assert!(matches!(grammar, GrammarCartridgeSpec::LarkGrammar(_)));
         }
+        eprintln!("{tier:?} cold Rust specializations in call order: {samples:?}");
         samples.sort_unstable();
         assert!(
             samples[2] < Duration::from_millis(budget_ms),
@@ -334,18 +335,20 @@ fn analytical_read_postgres_checks_resolved_alias_and_window_types() {
         assert!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
         assert!(matches!(bind_sql_for_dialect(sql, pg, Some(&schemas)), Ok(BoundSqlStatement::Read(_))), "{sql}");
     }
-    for (sql, context) in [
-        ("SELECT SUM(a.is_active) OVER () FROM accounts a;", "SUM"),
-        ("SELECT DATE_TRUNC('day', a.is_active) FROM accounts a;", "DATE_TRUNC"),
-        ("SELECT a.acct_id FROM accounts a WHERE a.acct_id;", "WHERE"),
-        ("WITH q AS (SELECT a.is_active AS flag FROM accounts a) SELECT AVG(q.flag) FROM q;", "AVG"),
-        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN TRUE ELSE FALSE END AS flag FROM accounts a) SELECT SUM(q.flag) OVER () FROM q;", "SUM"),
-        ("WITH q AS (SELECT LAG(a.is_active) OVER (ORDER BY a.acct_id) AS flag FROM accounts a) SELECT DATE(q.flag) FROM q;", "DATE"),
-        ("WITH q AS (SELECT COUNT(*) AS n FROM accounts) SELECT q.n FROM q WHERE q.n;", "WHERE"),
-        ("SELECT a.acct_id FROM accounts a WHERE a.is_active = a.acct_id;", "="),
-        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN a.is_active ELSE 0 END AS flag FROM accounts a) SELECT q.flag FROM q;", "CASE result"),
+    // Direct alias operands retain their disclosed catalog types. Computed CTE
+    // outputs and predicate result kinds are resolved by the AST binder.
+    for (sql, context, mask_accepts) in [
+        ("SELECT SUM(a.is_active) OVER () FROM accounts a;", "SUM", false),
+        ("SELECT DATE_TRUNC('day', a.is_active) FROM accounts a;", "DATE_TRUNC", false),
+        ("SELECT a.acct_id FROM accounts a WHERE a.acct_id;", "WHERE", true),
+        ("WITH q AS (SELECT a.is_active AS flag FROM accounts a) SELECT AVG(q.flag) FROM q;", "AVG", true),
+        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN TRUE ELSE FALSE END AS flag FROM accounts a) SELECT SUM(q.flag) OVER () FROM q;", "SUM", true),
+        ("WITH q AS (SELECT LAG(a.is_active) OVER (ORDER BY a.acct_id) AS flag FROM accounts a) SELECT DATE(q.flag) FROM q;", "DATE", true),
+        ("WITH q AS (SELECT COUNT(*) AS n FROM accounts) SELECT q.n FROM q WHERE q.n;", "WHERE", true),
+        ("SELECT a.acct_id FROM accounts a WHERE a.is_active = a.acct_id;", "=", false),
+        ("WITH q AS (SELECT CASE WHEN a.acct_id > 0 THEN a.is_active ELSE 0 END AS flag FROM accounts a) SELECT q.flag FROM q;", "CASE result", true),
     ] {
-        assert!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), "{sql}");
+        assert_eq!(analytical.verify_string_greedy(sql).unwrap().is_accepted(), mask_accepts, "{sql}");
         let err = bind_sql_for_dialect(sql, pg, Some(&schemas)).unwrap_err();
         assert!(matches!(err, portia_sql::SqlBindError::Schema(ref msg) if msg.contains(context) && msg.contains("BOOLEAN")), "{sql}: {err}");
     }

@@ -169,19 +169,20 @@ def compute_installed_substrate(snapshot_dir: Path | str) -> dict:
     if files["config.json"] != _pkg.hashlib.sha256(cfg_bytes).hexdigest():
         raise ValueError("checkpoint config changed during substrate inspection")
     domain = b"portia.installed_substrate.v2\0"
-    parts = [width, files, compute_framed_tokenizer_sha256(root)]
+    tokenizer_sha = compute_framed_tokenizer_sha256(root)
+    identity = {"base_intermediate_size": width, "files": files, "worker_tokenizer_sha256": tokenizer_sha}
+    parts = [width, files, tokenizer_sha]
     if "portia_recurrent_host" in cfg:
         marker = cfg["portia_recurrent_host"]
         pin = marker.get("pin_executable_sha256") if isinstance(marker, dict) else None
         if not isinstance(pin, str) or len(pin) != 64 or any(ch not in "0123456789abcdef" for ch in pin):
             raise ValueError("recurrent host requires a lowercase pin_executable_sha256")
+        identity["recurrent_host"] = marker
         parts.append(pin)
         domain = b"portia.installed_substrate.recurrent.v1\0"
     record = _pkg.json.dumps(parts, separators=(",", ":"), ensure_ascii=False).encode()
-    result = {"base_intermediate_size": width, "files": files, "worker_tokenizer_sha256": parts[2], "sha256": _pkg.hashlib.sha256(domain + record).hexdigest()}
-    if len(parts) == 4:
-        result["recurrent_host"] = {"pin_executable_sha256": parts[3]}
-    return result
+    identity["sha256"] = _pkg.hashlib.sha256(domain + record).hexdigest()
+    return identity
 
 
 def compute_installed_substrate_sha256(snapshot_dir: Path | str) -> str:

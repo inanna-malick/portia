@@ -42,7 +42,7 @@ class StageForwardTests(unittest.TestCase):
         (self.ckpt / "tokenizer.json").write_text("{}")
         self.histories = [
             history("a", [("OrientTrunk", [2, 3]), ("Base", [4])]),
-            history("b", [("Base", [2, 3]), ("Base", [4])]),
+            history("b", [("Base", [2, 3, 4])]),
             history("c", [("Base", [4])]),
         ]
         self.inputs = [receiver(f"receiver.{i}", 1, hook, [0, 1, 2]) for i, hook in enumerate(
@@ -117,6 +117,32 @@ class StageForwardTests(unittest.TestCase):
         expected = model.model.layers[0].input_layernorm(model.get_input_embeddings()(torch.tensor([4]))).double()
         torch.testing.assert_close(rows["recurrent"], expected, atol=0, rtol=0)
 
+    def test_stock_sql_fixture_carries_earlier_observations_to_both_mode_hosts(self):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        installed = self.root / "post-think"
+        metadata = write_sql_checkpoint(installed)
+        model = AutoModelForCausalLM.from_pretrained(installed, local_files_only=True, dtype=torch.bfloat16).eval()
+        tok = AutoTokenizer.from_pretrained(installed, local_files_only=True)
+        encode = lambda text: tok.encode(text, add_special_tokens=False)
+        seed = ("Base", encode("<|im_start|>user\nInspect the database.<|im_end|>\n"))
+        thinking = ("ThinkingStance", encode("<|im_start|>assistant\n<think>\n.</think>"))
+        cursor = ("Base", encode("\n\n[MODE:"))
+        observations = {
+            "catalog": "CREATE TABLE registered (value INTEGER)",
+            "nonempty": "value\n-----\n42\n(1 row)",
+        }
+        test_rows = [history(name, [seed, ("Prefill:ToolObs", encode("<tool_response>" + obs + "</tool_response>")), thinking, cursor])
+                     for name, obs in observations.items()]
+        fields = [receiver(str(i), i, "pre_mlp_normalized", [0, 1]) for i in metadata["candidate_layers"]]
+        replayed, states = capture_receivers(model, lambda bank: bank, fields, test_rows)
+        self.assertEqual(replayed, test_rows)
+        catalog = metadata["observation_features"]["CREATE TABLE"]
+        nonempty = metadata["observation_features"][" row)"]
+        for rows in states.values():
+            self.assertGreater(rows[0, catalog], rows[1, catalog])
+            self.assertGreater(rows[1, nonempty], rows[0, nonempty])
+
     @unittest.skipUnless(os.environ.get("PORTIA_STAGE_FORWARD_E2E") == "1", "requires the stage fingerprint CLI")
     def test_public_module_runs_with_rust_physical_readback(self):
         proof = _fingerprint(self.ckpt, self.manifest, None)
@@ -125,3 +151,183 @@ class StageForwardTests(unittest.TestCase):
         subprocess.run([sys.executable, "-m", "mech_interp.circuit_gpu_fitter", "--stage-forward", str(src),
                         "--response", str(dest), "--checkpoint", str(self.ckpt), "--device", "cpu"], check=True)
         self.assert_observations(json.loads(dest.read_text()))
+
+
+def write_sql_checkpoint(path, tokenizer_snapshot=None):
+    """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import AddedToken, PreTrainedTokenizerFast
+
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if any(path.iterdir()):
+        raise ValueError("checkpoint fixture needs an empty output directory")
+    modes = [" ABSTAIN]", " ASK]", " PROBE]", " READ]", " RESULT]", " WRITE]"]
+    observations = ["SHOW TABLES", "DESCRIBE", "CREATE TABLE", "SELECT", " rows)", " row)", "0 rows)", "RETURN"]
+    user = "user"
+    # ByteLevel's reversible 256-symbol mapping remains the lexical fallback for
+    # arbitrary generated database names, quoted identifiers and multilingual text.
+    ordinary_markers = ["<think>", "</think>", "<tool_response>", "</tool_response>", "<tool_call>", "</tool_call>"]
+    if tokenizer_snapshot is not None:
+        from shutil import copy2, copytree
+        from transformers import AutoTokenizer
+
+        source = Path(tokenizer_snapshot)
+        for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+                     "merges.txt", "vocab.json", "chat_template.jinja"):
+            if (source / name).is_file():
+                copy2(source / name, path / name)
+        if (source / "chat_templates").is_dir():
+            copytree(source / "chat_templates", path / "chat_templates")
+        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+        for literal, expected in [("<|im_start|>", 248045), ("<|im_end|>", 248046), ("</think>", 248069)]:
+            if tokenizer.encode(literal, add_special_tokens=False) != [expected]:
+                raise ValueError(f"SQL runtime requires the registered Qwen3.5 token for {literal}")
+    else:
+        vocab = {s: i for i, s in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+        pre = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+        merges = []
+        for literal in modes + observations + [user, "[MODE:"]:
+            spelling, = [text for text, _ in pre.pre_tokenize_str(literal)]
+            symbols = list(spelling)
+            while len(symbols) > 1:
+                pairs = list(zip(symbols, symbols[1:]))
+                ranked = [(merges.index(pair), i) for i, pair in enumerate(pairs) if pair in merges]
+                index = min(ranked)[1] if ranked else 0
+                pair = pairs[index]
+                if pair not in merges:
+                    merges.append(pair)
+                token = "".join(pair)
+                vocab.setdefault(token, len(vocab))
+                symbols[index:index + 2] = [token]
+        backend = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+        backend.pre_tokenizer = pre
+        backend.decoder = decoders.ByteLevel()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend, eos_token="<|im_end|>", pad_token="<|endoftext|>",
+            additional_special_tokens=["<|im_start|>"],
+        )
+        tokenizer.add_tokens([AddedToken(s, normalized=False, special=False) for s in ordinary_markers])
+        tokenizer.chat_template = (
+            "{% for m in messages %}{{ '<|im_start|>' ~ m.role ~ '\n' ~ m.content ~ '<|im_end|>\n' }}{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n<think>\n' }}{% endif %}"
+        )
+        # All tokenized text, including protocol delimiters, remains independently decodable.
+        tokenizer.save_pretrained(path)
+    ids = {s: tokenizer.encode(s, add_special_tokens=False) for s in
+           [*modes, *observations, user, "[MODE:", "<|im_start|>", "<|im_end|>", *ordinary_markers]}
+    for text, tokens in ids.items():
+        if not tokens or (tokenizer_snapshot is None and len(tokens) != 1) or tokenizer.decode(tokens, skip_special_tokens=False) != text:
+            raise ValueError(f"fixture BPE failed to round-trip {text!r}: {tokens}")
+    assert tokenizer.decode(tokenizer.encode("Élodie ⚖️ 表", add_special_tokens=False)) == "Élodie ⚖️ 表"
+    hidden = 32
+    cfg = Qwen3_5TextConfig(
+        vocab_size=len(tokenizer), hidden_size=hidden, intermediate_size=64, num_hidden_layers=3,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
+        layer_types=["full_attention"] * 3, dtype="bfloat16", tie_word_embeddings=False,
+        eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
+    )
+    torch.manual_seed(23)
+    model = Qwen3_5ForCausalLM(cfg).to(torch.bfloat16).eval()
+    markers = [user, "<tool_response>", *observations]
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        emb = model.get_input_embeddings().weight
+        emb[:, 0] = 1.
+        # Different public observations produce distinct V directions. The common mode cursor
+        # reads those cached directions even though its last consumed tokens are identical.
+        for i, marker in enumerate(markers):
+            tokens = {ids[marker][0]}
+            if not marker.startswith("<"):
+                tokens.add(tokenizer.encode(" " + marker, add_special_tokens=False)[0])
+            for token in tokens:
+                emb[token, 1] = 1.
+                emb[token, i + 2] = 2.
+        attn = model.model.layers[0].self_attn
+        attn.q_norm.weight[7] = 3.
+        attn.k_norm.weight[7] = 3.
+        for q_head in range(4):
+            attn.q_proj.weight[q_head * 16 + 7, 0] = 2.
+        for kv_head in range(2):
+            attn.k_proj.weight[kv_head * 8 + 7, 1] = 2.
+        for i in range(len(markers)):
+            kv_head, column = divmod(i, 8)
+            attn.v_proj.weight[kv_head * 8 + column, i + 2] = 1.
+            attn.o_proj.weight[14 + i, 2 * kv_head * 8 + column] = 1.
+        # Give the stock model a deterministic thinking delimiter, then separate mode reads.
+        model.lm_head.weight[ids["</think>"][0], 0] = 20.
+        newline, = tokenizer.encode("\n", add_special_tokens=False)
+        period, = tokenizer.encode(".", add_special_tokens=False)
+        emb[newline, 30] = 2.
+        model.lm_head.weight[period, 30] = 32.
+        for mode, marker in [(" PROBE]", user), (" READ]", "CREATE TABLE"), (" RESULT]", " rows)"),
+                             (" ASK]", "0 rows)"), (" WRITE]", "SELECT"), (" ABSTAIN]", "DESCRIBE")]:
+            model.lm_head.weight[ids[mode][0], 14 + markers.index(marker)] = 4.
+    model.save_pretrained(path)
+    record = {
+        "family": "Qwen/Qwen3.5-0.8B", "revision": "tiny-stage-fixture",
+        "hidden_size": hidden, "base_intermediate_size": 64, "candidate_layers": [1, 2],
+        "wire_style": "post_think_direct", "compute_dtype": "bfloat16",
+        "token_ids": ids, "registered_qwen_tokenizer": tokenizer_snapshot is not None,
+        "observation_features": {s: 14 + i for i, s in enumerate(markers)},
+        "compatibility": {"canonical_model_family": "Qwen/Qwen3.5-0.8B", "compute_dtype": "bfloat16",
+                          "checkpoint_config_sha256": compute_rust_parity_checkpoint_config_sha256(path),
+                          "tokenizer_sha256": compute_framed_tokenizer_sha256(path)},
+    }
+    (path / "stage_fixture.json").write_text(json.dumps(record, indent=2) + "\n")
+    return record
+
+
+def verify_worker_history(checkpoint, cartridge, history_path):
+    """Run a supplied physical history through the normal released Qwen bank resolver and KV slot."""
+    from qwen_worker.engine import LiveQwen35Engine
+    from qwen_worker.protocol import handle_worker_request
+
+    history = json.loads(Path(history_path).read_bytes())
+    engine = LiveQwen35Engine(str(checkpoint), str(cartridge), model_family="Qwen/Qwen3.5-0.8B")
+    try:
+        release = engine._verified_release
+        if release is None or "ThinkingStance" not in release.steered:
+            raise ValueError("fixture requires a verified steered ThinkingStance")
+        expected_ids, expected_banks = [], []
+        for i, span in enumerate(history["spans"]):
+            bank, tokens = span["bank"], span["token_ids"]
+            if not tokens:
+                raise ValueError("empty registered span")
+            reply = handle_worker_request(engine, {
+                "op": "prefill", "bank": bank, "pen": "HarnessPen", "token_batches": [tokens], "reset_kv": i == 0,
+            })
+            if reply["token_ids"] != tokens:
+                raise ValueError("worker consumed different tokens")
+            expected_ids.extend(tokens)
+            expected_banks.extend([bank] * len(tokens))
+        slot = engine._current_slot()
+        if (list(slot.session_token_ids) != expected_ids or list(slot.session_token_banks) != expected_banks
+                or "ThinkingStance" not in expected_banks or slot.past_key_values is None):
+            raise ValueError("live KV differs from the registered ThinkingStance history")
+        return {"world_id": history["world_id"], "verified_bank_release_sha256": release.replay_sha256,
+                "token_ids": list(slot.session_token_ids), "effective_banks": list(slot.session_token_banks)}
+    finally:
+        engine.close()
+
+
+if __name__ == "__main__":
+    if "--write-checkpoint" in sys.argv:
+        from argparse import ArgumentParser
+        parser = ArgumentParser()
+        parser.add_argument("--write-checkpoint", type=Path, required=True)
+        parser.add_argument("--tokenizer-snapshot", type=Path)
+        options = parser.parse_args()
+        print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot), sort_keys=True))
+    elif "--verify-history" in sys.argv:
+        from argparse import ArgumentParser
+        parser = ArgumentParser()
+        parser.add_argument("--verify-history", type=Path, required=True)
+        parser.add_argument("--checkpoint", type=Path, required=True)
+        parser.add_argument("--cartridge", type=Path, required=True)
+        options = parser.parse_args()
+        print(json.dumps(verify_worker_history(options.checkpoint, options.cartridge, options.verify_history)))
+    else:
+        unittest.main()

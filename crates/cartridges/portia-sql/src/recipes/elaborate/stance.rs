@@ -59,8 +59,16 @@ const ROUTER: u64 = 10_200;
 
 fn clipboard_slot(id: u64) -> PinIntentSlot {
     let sensor = |i| PulseDriver::SemanticTwinDiode { locus: locus_id(i) };
+    use portia_arch::wire::deployment::recurrent::ShutterRole;
+    let mut phase_roles = BTreeMap::from([
+        (CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs), ShutterRole::WriteOnly),
+        (CartridgeBank::OrientTrunk, ShutterRole::ReadOnly),
+    ]);
+    // The last payload cursor precedes the token that detaches the payload.
+    // Its semantic close pulse clears the slot while the shutter can still write.
+    phase_roles.extend(Mode::ALL.map(|mode| (CartridgeBank::ModePayload(mode), ShutterRole::WriteOnly)));
     PinIntentSlot {
-        phase_roles:Default::default(),
+        phase_roles,
         id: portia_arch::ir_id::ClipboardSlotId::sql_recipe(NonZeroU64::new(id).unwrap()),
         latch: sensor(id),
         discharge: sensor(id + 1),

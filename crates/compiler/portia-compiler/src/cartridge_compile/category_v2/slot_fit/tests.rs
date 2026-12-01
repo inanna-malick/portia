@@ -562,10 +562,7 @@ fn stock_pass_stem_protection_and_norm_gram_whitening_eliminate_elblocked_outlie
             placement: CircuitPlacementKind::StaticHfSafetensors {
                 static_mode: StaticPlacementMode::WidenedMlp { widened_slots: 1 },
             },
-            domain_spec: CircuitDomainSpec::Custom {
-                domain_name: "wave_b_test".into(),
-                metadata: std::collections::BTreeMap::new(),
-            },
+            domain_spec: CircuitDomainSpec::DomainIndependent,
             topology: None,
             circuit: None,
             capture_stages: Vec::new(),

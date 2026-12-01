@@ -61,9 +61,13 @@ def _read_request(path):
         spans = list(h.get("spans").items())
         if not spans:
             h.fail("empty consumed history")
+        previous = None
         for s in spans:
             members(s, {"bank", "token_ids"})
-            canonical_manifest_bank(s.get("bank").text())
+            bank = canonical_manifest_bank(s.get("bank").text())
+            if bank == previous:
+                s.fail("adjacent spans for the same effective bank must be coalesced")
+            previous = bank
             if not [i.uint(2**32 - 1) for i in s.get("token_ids").items()]:
                 s.fail("empty token span")
     count = len(req.get("histories").value)

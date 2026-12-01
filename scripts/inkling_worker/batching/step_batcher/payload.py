@@ -7,6 +7,7 @@ from collections import deque
 from typing import Any
 
 from worker_common.utf8_stream import IncrementalUtf8Decoder
+from .lookahead import _sample_markdown_token
 
 
 class _OptionCPayload:
@@ -15,7 +16,12 @@ class _OptionCPayload:
         from ...engine import TOK_END_MESSAGE, TOK_MESSAGE_MODEL
 
         tentative_gear = self.tentative_branch.plan_gear_shift
-        if tentative_gear is not None and self.open_thinking_envelope and self.tip_ckpt is not None:
+        # Budget exhaustion can leave a partial heading, fence or UTF-8 sequence.
+        # Such a prefix keeps its truncation receipt and cannot take a plan header.
+        if (
+            tentative_gear is not None and self.open_thinking_envelope and self.tip_ckpt is not None
+            and self.thinking_matcher.is_accepting()
+        ):
             self.executed_plan_gear = tentative_gear
             _pkg.crop_tip_exact(self.slot, 2, self.tip_ckpt, topology=self.eng.topology)
             if self.clause_mass_acc is not None and self.pre_lookahead_clause_mass is not None:
@@ -28,6 +34,8 @@ class _OptionCPayload:
 
             self.plan_hdr_token_ids = self.eng.plain_codec.encode_plain(self.executed_plan_gear.section_header_markdown)
             if self.plan_hdr_token_ids:
+                if not self.thinking_matcher.consume_tokens(self.plan_hdr_token_ids):
+                    raise ValueError("plan header is not a legal continuation of MarkdownDoc")
                 _, anc_plan_hdr = yield from self._forward_chunk_on_slot(
                     self.resolved_plan_bank,
                     self.plan_hdr_token_ids,
@@ -41,14 +49,9 @@ class _OptionCPayload:
             saw_end_plan = self.executed_plan_gear.max_plan_tokens == 0
             for _ in range(self.executed_plan_gear.max_plan_tokens):
                 p_logits = self.slot.last_logits.detach().float().clone()
-                self.eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
-                    p_logits,
-                    allow_stop=True,
-                    legal_stop_token_ids=(TOK_END_MESSAGE,),
-                    slot_idx=self.slot.bitmask_slot_idx,
-                )
-                pl_tid = self.eng._sample_from_logits(
-                    p_logits, temperature=self.temperature, min_p=self.min_p, generator=self.generator
+                pl_tid = _sample_markdown_token(
+                    self.eng, self.thinking_matcher, p_logits, self.slot.bitmask_slot_idx,
+                    self.generator, self.temperature, self.min_p, TOK_END_MESSAGE,
                 )
                 if pl_tid == TOK_END_MESSAGE:
                     saw_end_plan = True
@@ -275,6 +278,7 @@ class _SiblingsPayload:
             k
             for k in range(self.k_siblings)
             if self.open_thinking_envelope and self.tentative_branches[k].plan_gear_shift is not None
+            and self.thinking_matchers[k].is_accepting()
         ]
         if gear_sibs:
             for k in gear_sibs:
@@ -286,6 +290,8 @@ class _SiblingsPayload:
                 self.executed_plan_gears[k] = gear_k
                 self.resolved_plan_bank_per_sib[k] = self.eff_sb.resolve_bank_key(gear_k.plan_bank)
                 self.plan_hdr_tokens_per_sib[k] = self.eng.plain_codec.encode_plain(gear_k.section_header_markdown)
+                if not self.thinking_matchers[k].consume_tokens(self.plan_hdr_tokens_per_sib[k]):
+                    raise ValueError("plan header is not a legal continuation of MarkdownDoc")
                 if gear_k.arm_visit41_deflator:
                     self.steppers[k].max_tokens = max(self.steppers[k].max_tokens, gear_k.max_plan_tokens)
                     self.steppers[k].arm(reset_window_budget=True)
@@ -340,17 +346,9 @@ class _SiblingsPayload:
                 fwd_p_tids: list[int] = []
                 for k in act_plan:
                     p_logits = self.cur_logits[k].clone()
-                    self.eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
-                        p_logits,
-                        allow_stop=True,
-                        legal_stop_token_ids=(TOK_END_MESSAGE,),
-                        slot_idx=k,
-                    )
-                    pl_tid = self.eng._sample_from_logits(
-                        p_logits,
-                        temperature=self.temperature,
-                        min_p=self.min_p,
-                        generator=self.generators[k],
+                    pl_tid = _sample_markdown_token(
+                        self.eng, self.thinking_matchers[k], p_logits, k,
+                        self.generators[k], self.temperature, self.min_p, TOK_END_MESSAGE,
                     )
                     if pl_tid == TOK_END_MESSAGE:
                         saw_end_plan[k] = True

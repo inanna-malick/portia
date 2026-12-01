@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .. import step_batcher as _pkg
 
+from importlib.resources import files
 from typing import Any
 
 import torch
@@ -12,6 +13,26 @@ from .batch_loop import BatchStepResult
 from .capture import _CapturedAnchorPayload
 from worker_common.banks import LoopSiteKey
 from worker_common.utf8_stream import IncrementalUtf8Decoder
+
+
+MARKDOWN_DOC_LARK = files("inkling_worker").joinpath("markdown_doc.lark").read_text(encoding="utf-8")
+
+
+def _sample_markdown_token(
+    engine: Any, matcher: Any, logits: torch.Tensor, slot_idx: int,
+    generator: torch.Generator | None, temperature: float, min_p: float | None, end_token: int,
+) -> int:
+    """Sample one natural token or a legal ISA close, advancing just this lane's document."""
+    engine.bitmask_buffer.apply_matcher_mask_inplace(
+        matcher, logits, legal_stop_token_ids=(end_token,), slot_idx=slot_idx
+    )
+    token = engine._sample_from_logits(logits, temperature=temperature, min_p=min_p, generator=generator)
+    if token == end_token:
+        if not matcher.is_accepting():
+            raise RuntimeError("MarkdownDoc ended before its current construct was complete")
+    elif not matcher.consume_token(token):
+        raise RuntimeError(f"MarkdownDoc rejected thinking token {token}: {matcher.get_error()}")
+    return token
 
 
 def _make_seeded_generator(seed_u64: int, device: torch.device) -> torch.Generator:
@@ -255,20 +276,16 @@ class _OptionCOrient:
                 if want_digest_anchor:
                     self.captured_anchors_by_kind[_pkg.AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
+            self.thinking_matcher = self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK)
             think_utf8 = _pkg.IncrementalUtf8Decoder()
             think_pieces: list[str] = []
             saw_end_orient = self.max_orient_tokens == 0
             want_mid_anchor = self.need_anchors and "cot_mid_realization" in self.parsed_anchor_kinds
             for _ in range(self.max_orient_tokens):
                 t_logits = self.slot.last_logits.detach().float().clone()
-                self.eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
-                    t_logits,
-                    allow_stop=True,
-                    legal_stop_token_ids=(TOK_END_MESSAGE,),
-                    slot_idx=self.slot.bitmask_slot_idx,
-                )
-                t_tid = self.eng._sample_from_logits(
-                    t_logits, temperature=self.temperature, min_p=self.min_p, generator=self.generator
+                t_tid = _sample_markdown_token(
+                    self.eng, self.thinking_matcher, t_logits, self.slot.bitmask_slot_idx,
+                    self.generator, self.temperature, self.min_p, TOK_END_MESSAGE,
                 )
                 if t_tid == TOK_END_MESSAGE:
                     saw_end_orient = True
@@ -392,6 +409,7 @@ class _SiblingsOrient:
 
         # ── Stage A (`0..stem_tokens` Sequential Orthogonal Stems on `SharedPrefixRadixBranchCache`) ──
         if self.open_thinking_envelope:
+            self.thinking_matchers = [self.eng.grammar_cache.acquire_matcher(MARKDOWN_DOC_LARK) for _ in self.all_sibs]
             # Forward `TOK_MESSAGE_MODEL` once across all `K` siblings (`[K, 1, D]`):
             self._step_radix_1tok(
                 self.all_sibs,
@@ -460,17 +478,9 @@ class _SiblingsOrient:
 
                 for _ in range(eff_stem):
                     t_logits = self.cur_logits[k].clone()
-                    self.eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
-                        t_logits,
-                        allow_stop=True,
-                        legal_stop_token_ids=(TOK_END_MESSAGE,),
-                        slot_idx=k,
-                    )
-                    t_tid = self.eng._sample_from_logits(
-                        t_logits,
-                        temperature=self.temperature,
-                        min_p=self.min_p,
-                        generator=self.generators[k],
+                    t_tid = _sample_markdown_token(
+                        self.eng, self.thinking_matchers[k], t_logits, k,
+                        self.generators[k], self.temperature, self.min_p, TOK_END_MESSAGE,
                     )
                     if t_tid == TOK_END_MESSAGE:
                         saw_end_orient[k] = True
@@ -514,17 +524,9 @@ class _SiblingsOrient:
                 fwd_tids: list[int] = []
                 for k in active_orient:
                     t_logits = self.cur_logits[k].clone()
-                    self.eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
-                        t_logits,
-                        allow_stop=True,
-                        legal_stop_token_ids=(TOK_END_MESSAGE,),
-                        slot_idx=k,
-                    )
-                    t_tid = self.eng._sample_from_logits(
-                        t_logits,
-                        temperature=self.temperature,
-                        min_p=self.min_p,
-                        generator=self.generators[k],
+                    t_tid = _sample_markdown_token(
+                        self.eng, self.thinking_matchers[k], t_logits, k,
+                        self.generators[k], self.temperature, self.min_p, TOK_END_MESSAGE,
                     )
                     if t_tid == TOK_END_MESSAGE:
                         saw_end_orient[k] = True
