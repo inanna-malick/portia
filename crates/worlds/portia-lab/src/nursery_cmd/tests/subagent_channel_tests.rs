@@ -7,7 +7,7 @@
 use super::bank_distribution::assert_bank_distribution;
 use crate::nursery_cmd::scenario_tree::bank_io::BankSchemaRequest;
 use super::oracle_capture_tests::fixture::{
-    write_procedural_oracle_mock_worker_cmd_for_channel, write_synthetic_oracle_checkpoint_dir,
+    write_procedural_oracle_worker_for_trees, write_synthetic_oracle_checkpoint_dir,
 };
 use super::*;
 use crate::{execute_lab_command, LabCli};
@@ -506,20 +506,11 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
     let ckpt_dir = temp_dir.path().join("synth_qwen35_ckpt");
     write_synthetic_oracle_checkpoint_dir(&ckpt_dir);
 
-    let cmd = write_procedural_oracle_mock_worker_cmd_for_channel(
-        InteractionChannel::SubagentIpc,
-        &temp_dir.path().join("mock_subagent_w"),
-        &ckpt_dir,
-        2,
-        DEFAULT_ORACLE_CAPTURE_SEED,
-    );
-    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock worker");
-
     let capture_json_path = temp_dir.path().join("subagent_captures.json");
 
     let cfg = OracleCaptureHarvestConfig {
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-        checkpoint_dir: Some(ckpt_dir),
+        checkpoint_dir: Some(ckpt_dir.clone()),
         episodes: 2,
         channel: InteractionChannel::SubagentIpc,
         seed: DEFAULT_ORACLE_CAPTURE_SEED,
@@ -529,6 +520,13 @@ fn subagent_ipc_oracle_capture_harvest_records_warranted_rules_and_ask_payload()
         jobs: 1,
         ..OracleCaptureHarvestConfig::default()
     };
+    let trees = build_calibration_scenario_bank_for_channel(
+        cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None, cfg.luna_concurrency, cfg.blind_schema,
+    ).expect("authored IPC calibration trees").trees;
+    let cmd = write_procedural_oracle_worker_for_trees(
+        &temp_dir.path().join("mock_subagent_w"), &ckpt_dir, &trees,
+    );
+    let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock worker");
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
         .expect("SubagentIpc oracle_capture harvest");
 

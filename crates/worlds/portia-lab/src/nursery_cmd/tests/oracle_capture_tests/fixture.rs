@@ -7,7 +7,7 @@ use portia_sql_types::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    calibration_corpus_for_channel, replay_lineage_on_live_driver, InteractionChannel,
+    replay_lineage_on_live_driver,
     ScenarioBranchNode, ScenarioBranchTree, StepHarvestRole,
 };
 use serde_json::json;
@@ -167,29 +167,11 @@ fn classify_dml_verb_dim(payload: &str) -> usize {
 
 /// Build a mock stdio worker command backed by an exact `(normalized_prefix_wire -> (rule_idx, write_verb_dim))`
 /// table derived directly from `portia_nursery::procedural_sql::replay_lineage_on_live_driver`.
-pub(super) fn write_procedural_oracle_mock_worker_cmd(
+pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_worker_for_trees(
     dir: &Path,
     checkpoint: &Path,
-    max_episodes: usize,
-    seed: u64,
+    trees: &[ScenarioBranchTree],
 ) -> String {
-    write_procedural_oracle_mock_worker_cmd_for_channel(
-        InteractionChannel::HumanColleague,
-        dir,
-        checkpoint,
-        max_episodes,
-        seed,
-    )
-}
-
-pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for_channel(
-    channel: InteractionChannel,
-    dir: &Path,
-    checkpoint: &Path,
-    max_episodes: usize,
-    seed: u64,
-) -> String {
-    let trees = calibration_corpus_for_channel(channel, None, max_episodes, seed, None);
     let rooms = trees.iter().flat_map(|tree| tree.nodes.iter().map(move |node| (tree, node)));
     write_procedural_oracle_worker_for_rooms(dir, checkpoint, rooms)
 }
@@ -351,21 +333,26 @@ for mode, close in zip(MODES, ("sql", "sql", "to_user", "sql", "result", "to_use
     fixture_payload(mode, "\n</" + close + ">")
 
 if len(sys.argv) == 3:
-    # HF ByteLevel maps otherwise invisible bytes into Unicode scalars starting at U+0100.
-    direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
-    chars = {byte: chr(byte) for byte in direct}
-    chars.update({byte: chr(256 + index) for index, byte in enumerate(b for b in range(256) if b not in direct)})
-    vocab = {(raw.decode() if len(raw) > 1 else chars[raw[0]]): tid for tid, raw in pieces.items()}
+    from llguidance import LLTokenizer
+    # Literal UTF-8 chunks and arbitrary singleton bytes share the worker's physical IDs.
+    vocab = {(raw.decode() if len(raw) > 1 else f"<0x{raw[0]:02X}>"): tid for tid, raw in pieces.items()}
     vocab.update({f"fixture-unused-{i}": i for i in range(38000) if i not in pieces and i != 4})
     vocab["<eos>"] = 4
-    with open(sys.argv[2], "w", encoding="utf-8") as f:
-        json.dump(dict(version="1.0", decoder=dict(type="ByteLevel", add_prefix_space=False, trim_offsets=False, use_regex=True),
-                       pre_tokenizer=dict(type="ByteLevel", add_prefix_space=False, trim_offsets=False, use_regex=True),
-                       added_tokens=[dict(id=tid, content=raw.decode(), single_word=False, lstrip=False, rstrip=False,
-                                          normalized=False, special=False) for tid, raw in pieces.items()
-                                     if len(raw) > 1]
-                                     + [dict(id=4, content="<eos>", single_word=False, lstrip=False, rstrip=False,
-                                          normalized=False, special=True)], model=dict(type="BPE", vocab=vocab, merges=[])), f)
+    added = [dict(id=tid, content=raw.decode(), single_word=False, lstrip=False, rstrip=False,
+                  normalized=False, special=False) for tid, raw in pieces.items() if len(raw) > 1]
+    added.append(dict(id=4, content="<eos>", single_word=False, lstrip=False, rstrip=False,
+                      normalized=False, special=True))
+    backend = json.dumps(dict(version="1.0", decoder=dict(type="ByteFallback"), added_tokens=added,
+                              model=dict(type="BPE", byte_fallback=True, vocab=vocab, merges=[])))
+    native = LLTokenizer(backend)
+    for tid, raw in pieces.items():
+        if raw == b"\xff":  # llguidance reserves this non-UTF-8 byte for special tokens.
+            assert native.is_special_token(tid)
+        else:
+            assert native.decode_bytes([tid]) == raw, (tid, raw)
+    for _, payload in payloads:
+        assert native.decode_bytes(native.tokenize_str(payload, parse_special=True)) == payload.encode(), payload
+    Path(sys.argv[2]).write_text(backend, encoding="utf-8")
     sys.exit(0)
 
 def normalize_plan_lines(wire):

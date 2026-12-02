@@ -718,7 +718,7 @@ mod tests {
         writable_pre()?.execute_raw_setup(&format!("DROP TRIGGER guard_{archived}"))?;
         let before = digests()?;
         let error = capture().unwrap_err();
-        assert!(error.to_string().contains("did not violate a SQLite constraint"), "{error:#}");
+        assert_eq!(error.to_string(), "prohibited write did not violate a constraint (1 rows affected)");
         assert_eq!(before, digests()?);
         assert_eq!(query_sqlite_relation(&writable_pre()?, &format!("SELECT {cents} FROM {bills} WHERE {id}={invoice}"))?.rows, [vec![SqlScalar::Int(recorded)]]);
         Ok(())

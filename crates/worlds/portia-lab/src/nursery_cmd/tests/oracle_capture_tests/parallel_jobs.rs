@@ -1,7 +1,7 @@
 //! Recover a real partial capture, then compare its output with a fresh parallel capture.
 use portia_sql_types::EpistemicRuleTag;
 use super::fixture::{
-    write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
+    write_procedural_oracle_worker_for_trees, write_synthetic_oracle_checkpoint_dir,
 };
 use crate::nursery_cmd::oracle_capture::{
     run_oracle_capture_harvest_with_factory, OracleCaptureHarvestReceipt,
@@ -110,8 +110,8 @@ fn rejected_thinking_persists_only_the_bound_worker_attempt() -> anyhow::Result<
     write_synthetic_oracle_checkpoint_dir(&ckpt);
     let worker = tmp.path().join("worker");
     let seed = DEFAULT_ORACLE_CAPTURE_SEED;
-    let cmd = write_procedural_oracle_mock_worker_cmd(&worker, &ckpt, 1, seed);
     let trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 1, seed, None);
+    let cmd = write_procedural_oracle_worker_for_trees(&worker, &ckpt, &trees);
     let tree_id = trees[0].tree_id.clone();
     let cfg = OracleCaptureHarvestConfig {
         model_family: "Qwen/Qwen3.5-0.8B".into(),
@@ -227,12 +227,8 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     write_synthetic_oracle_checkpoint_dir(&ckpt_dir);
 
     let worker_dir = temp_dir.path().join("mock_w");
-    let cmd = write_procedural_oracle_mock_worker_cmd(
-        &worker_dir,
-        &ckpt_dir,
-        3,
-        DEFAULT_ORACLE_CAPTURE_SEED,
-    );
+    let trees = calibration_corpus_for_channel(InteractionChannel::HumanColleague, None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None);
+    let cmd = write_procedural_oracle_worker_for_trees(&worker_dir, &ckpt_dir, &trees);
 
     let resumed = temp_dir.path().join("resumed");
     let fresh = temp_dir.path().join("fresh");
@@ -244,9 +240,7 @@ fn parallel_jobs_3_produces_byte_identical_operational_capture_as_jobs_1() {
     let cfg_j1 = OracleCaptureHarvestConfig {
         model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
         checkpoint_dir: Some(ckpt_dir),
-        load_bank_trees: Some(calibration_corpus_for_channel(
-            InteractionChannel::HumanColleague, None, 3, DEFAULT_ORACLE_CAPTURE_SEED, None,
-        )),
+        load_bank_trees: Some(trees),
         episodes: 3,
         seed: DEFAULT_ORACLE_CAPTURE_SEED,
         target_layer: Some(22),

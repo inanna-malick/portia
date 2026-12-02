@@ -1,6 +1,6 @@
 //! Capture the operational nursery through its normal entry point and check its compiler input.
 use super::fixture::{
-    write_procedural_oracle_mock_worker_cmd, write_synthetic_oracle_checkpoint_dir,
+    write_procedural_oracle_worker_for_trees, write_synthetic_oracle_checkpoint_dir,
 };
 use crate::nursery_cmd::tests::*;
 use portia_compiler::cartridge_compile::{
@@ -25,15 +25,33 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let ckpt_dir = temp_dir.path().join("synth_qwen35_ckpt");
     write_synthetic_oracle_checkpoint_dir(&ckpt_dir);
 
-    let cmd =
-        write_procedural_oracle_mock_worker_cmd(&temp_dir.path().join("mock_w"), &ckpt_dir, 2, DEFAULT_ORACLE_CAPTURE_SEED);
     let scaffold = "offline stance fixture";
-    std::fs::write(temp_dir.path().join("mock_w/stance-test-marker"), scaffold).unwrap();
     let probe = temp_dir.path().join("stance-config.json");
     std::fs::write(&probe, serde_json::to_vec(&serde_json::json!({
         "habit":"inspect_before_committing", "scaffold":scaffold,
         "within_domain_ridge":0.1, "out_json":"stance.json"
     })).unwrap()).unwrap();
+    let cfg = OracleCaptureHarvestConfig {
+        stance_probe: Some(probe),
+        receiver_rails: None,
+        rollout_reports: Vec::new(),
+        reference_bank_sha256: None,
+        model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
+        checkpoint_dir: Some(ckpt_dir.clone()),
+        episodes: 2,
+        seed: DEFAULT_ORACLE_CAPTURE_SEED,
+        target_layer: Some(22),
+        max_plan_tokens: 32,
+        widened_slots: 128,
+        jobs: 1,
+        ..OracleCaptureHarvestConfig::default()
+    };
+    let source_trees = build_calibration_scenario_bank_for_channel(
+        cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None, cfg.luna_concurrency, cfg.blind_schema,
+    ).expect("authored calibration trees for the reference worker").trees;
+    let worker_dir = temp_dir.path().join("mock_w");
+    let cmd = write_procedural_oracle_worker_for_trees(&worker_dir, &ckpt_dir, &source_trees);
+    std::fs::write(worker_dir.join("stance-test-marker"), scaffold).unwrap();
     let mut worker = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn mock stdio worker");
 
     let capture_json_path = temp_dir.path().join("on_policy_captures.json");
@@ -48,21 +66,6 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
         "episodes > 26 must be rejected"
     );
 
-    let cfg = OracleCaptureHarvestConfig {
-        stance_probe: Some(probe),
-        receiver_rails: None,
-        rollout_reports: Vec::new(),
-        reference_bank_sha256: None,
-        model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-        checkpoint_dir: Some(ckpt_dir),
-        episodes: 2,
-        seed: DEFAULT_ORACLE_CAPTURE_SEED,
-        target_layer: Some(22),
-        max_plan_tokens: 32,
-        widened_slots: 128,
-        jobs: 1,
-        ..OracleCaptureHarvestConfig::default()
-    };
     let receipt = run_oracle_capture_harvest(&mut worker, &cfg, &capture_json_path)
         .expect("run_oracle_capture_harvest must succeed over procedural counterfactual trees");
 
@@ -156,9 +159,6 @@ fn procedural_oracle_capture_harvest_records_warranted_rules_and_rejects_undersi
     let mut executed_replies = std::collections::BTreeSet::new();
     let mut seen_ddl = false;
     let mut accepted_terminal_count = 0;
-    let source_trees = portia_nursery::procedural_sql::calibration_corpus_for_channel(
-        cfg.channel, cfg.scale_band, cfg.episodes, cfg.seed, None,
-    );
     let source_languages: std::collections::BTreeMap<_, _> = source_trees.iter().flat_map(|tree|
         tree.nodes.iter().map(move |node|
             ((tree.tree_id.as_str(), node.node_id()), node.language().iso_code())
