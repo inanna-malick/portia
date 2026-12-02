@@ -711,7 +711,7 @@ fn emit_using_from(
             );
             for (i, grade) in grades.iter().enumerate() {
                 let tag = (i as u64) << GROUP_SHIFT;
-                let enter = format!("{owner}_{i}");
+                let enter = format!("{owner}_grade_{i}");
                 let _ = writeln!(out, "{enter}::_: {owner}::_ %if le(_, 0xffffffffffffffff)");
                 if inner {
                     nested
