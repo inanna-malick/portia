@@ -78,12 +78,15 @@ pub trait IrTag: Copy + Eq + Ord + std::hash::Hash + fmt::Debug {
 }
 
 macro_rules! tags {
-    ($(($tag:ident, $alias:ident, $prefix:literal)),+) => {$(
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum $tag {}
-        impl IrTag for $tag { const PREFIX: &'static str = $prefix; }
-        pub type $alias = ScopedIrId<$tag>;
-    )+};
+    ($(($tag:ident, $alias:ident, $prefix:literal)),+) => {
+        const KNOWN_TAG_PREFIXES: &[&str] = &[$($prefix),+];
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            pub enum $tag {}
+            impl IrTag for $tag { const PREFIX: &'static str = $prefix; }
+            pub type $alias = ScopedIrId<$tag>;
+        )+
+    };
 }
 tags!(
     (LocusTag, LocusId, "locus"),
@@ -149,7 +152,7 @@ impl<Tag: IrTag> ScopedIrId<Tag> {
             return Ok(alias());
         };
         if kind != Tag::PREFIX {
-            if ["locus", "axis", "bus", "keyspan", "clipboard"].contains(&kind) {
+            if KNOWN_TAG_PREFIXES.contains(&kind) {
                 return Err(format!("expected {} identifier, found {kind}", Tag::PREFIX));
             }
             return Ok(alias());
@@ -234,6 +237,22 @@ mod tests {
         assert_ne!(
             LocusId::from_wire_name(&format!("locus#0{}", u64::MAX)).unwrap(),
             published
+        );
+    }
+
+    #[test]
+    fn sequence_tag_roundtrips_and_rejects_cross_tag_reinterpretation() {
+        let seq = ConsecutiveGroupId::local(IrScope::DOCUMENT, NonZeroU64::MIN);
+        let wire = seq.to_string();
+        assert_eq!(wire, "sequence#local:1");
+        assert_eq!(ConsecutiveGroupId::from_wire_name(&wire).unwrap(), seq);
+        assert_eq!(
+            LocusId::from_wire_name(&wire),
+            Err("expected locus identifier, found sequence".to_string())
+        );
+        assert_eq!(
+            ConsecutiveGroupId::from_wire_name("locus#1"),
+            Err("expected sequence identifier, found locus".to_string())
         );
     }
 }

@@ -52,7 +52,7 @@ def psql_read_count(lines, *, archived=False):
     elif limited:
         count = int(limited[1])
         total = int(limited[2]) if limited[2] is not None else None
-        if total is not None and total <= count or ((total or count) == 1) != (limited[3] == "row"):
+        if total is not None and total <= count or (total is None and count == 1) != (limited[3] == "row"):
             return None
         truncated = True
     else:

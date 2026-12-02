@@ -1696,3 +1696,51 @@ fn physical_using_keys_at_the_discovery_limit() {
         );
     }
 }
+
+#[test]
+fn analytical_inner_scalar_coalesce_rejects_ungrouped_column_fallback() {
+    let schemas = vec![
+        TableSchema::new(
+            "parent",
+            vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT")],
+        ),
+        TableSchema::new(
+            "junction",
+            vec![col_pk("id", "INTEGER"), col_nn("pid", "INTEGER")],
+        ),
+    ];
+    for dialect in [SqlDialectKind::Sqlite, SqlDialectKind::Postgres] {
+        let suite = GrammarAuditSuite {
+            name: format!("anal_inner_scalar_coalesce_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(extract_lark(
+                compile_portable_lark_grammar_for_schemas_for_dialect(&schemas, Mode::Read, dialect),
+            )),
+            must_accept: vec![
+                "SELECT (SELECT COALESCE(SUM(j.pid), 0) FROM junction j) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(j.pid), 0) FROM junction j WHERE j.pid = p.id) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(pid), 0) FROM junction WHERE pid = p.id) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(j.pid), COUNT(*)) FROM junction j WHERE j.pid = p.id) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(j.pid), j.id) FROM junction j WHERE j.pid = p.id GROUP BY j.id LIMIT 1) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(pid), id) FROM junction WHERE pid = p.id GROUP BY id LIMIT 1) FROM parent p;".into(),
+                "SELECT id FROM parent WHERE id IN (SELECT COALESCE(SUM(j.pid), 0) FROM junction j);".into(),
+                "SELECT id FROM parent WHERE id IN (SELECT COALESCE(SUM(j.pid), j.id) FROM junction j GROUP BY j.id);".into(),
+            ],
+            must_reject: vec![
+                "SELECT COALESCE(SUM(j.pid), j.id) FROM junction j;".into(),
+                "SELECT (SELECT COALESCE(SUM(j.pid), j.id) FROM junction j) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(j.pid), j.id) FROM junction j WHERE j.pid = p.id) FROM parent p;".into(),
+                "SELECT p.id, (SELECT COALESCE(SUM(pid), id) FROM junction WHERE pid = p.id) FROM parent p;".into(),
+                "SELECT id FROM parent WHERE id IN (SELECT COALESCE(SUM(j.pid), j.id) FROM junction j);".into(),
+            ],
+            max_step_micros_budget: 250_000,
+        };
+        if dialect == SqlDialectKind::Sqlite {
+            verify_suite_on_synthetic_and_qwen35(&suite);
+        } else {
+            GrammarVerifier::new(synthetic_sql_tokenizer(), suite.grammar.clone())
+                .unwrap()
+                .verify_batch_suite(&suite)
+                .unwrap();
+        }
+    }
+}

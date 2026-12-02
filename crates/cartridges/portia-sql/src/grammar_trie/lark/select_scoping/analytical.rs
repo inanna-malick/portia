@@ -357,13 +357,14 @@ pub(super) fn emit_analytical_select(
             .emit(out, "anal_inner_joined", relations);
         out.push_str("anal_inner_source: anal_aliased_rel | anal_derived_rel | anal_inner_joined\n");
         let aggregates = super::super::scalar_args::dialect_aggregates(dialect, "anal_inner_value", "anal_inner_value");
-        let _ = writeln!(out, r#"anal_inner_agg: count_open ( "*" | K_DISTINCT? anal_inner_value ) ")" | agg_open K_DISTINCT? anal_inner_value ")"{aggregates} | coalesce_open anal_inner_agg ( "," anal_inner_value )+ ")""#);
+        let _ = writeln!(out, r#"anal_inner_agg: count_open ( "*" | K_DISTINCT? anal_inner_value ) ")" | agg_open K_DISTINCT? anal_inner_value ")"{aggregates} | coalesce_open anal_inner_agg ( "," ( literal_value | anal_inner_agg ) )+ ")""#);
+        out.push_str("anal_inner_group_agg: coalesce_open anal_inner_agg ( \",\" anal_inner_value )+ \")\"\n");
         // In a catalog-only outer query, an unaliased inner source must use the
         // typed catalog branch. An aliased outer relation may also be referenced
         // by an inner query that leaves its own relation unaliased.
         for (scope, source) in [("anal_inner", "( table_name | anal_inner_source )"), ("anal_alias_inner", "anal_inner_source")] {
             let _ = writeln!(out, "{scope}_from: K_FROM {source} ( K_WHERE anal_inner_pred )?");
-            let _ = writeln!(out, "{scope}_scalar: anal_inner_head ( anal_inner_value col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? ) limit_tail?");
+            let _ = writeln!(out, "{scope}_scalar: anal_inner_head ( anal_inner_value col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_value_order )? | anal_inner_agg col_alias_opt {scope}_from ( anal_inner_group anal_inner_order? | anal_inner_agg_order )? | anal_inner_group_agg col_alias_opt {scope}_from anal_inner_group anal_inner_order? ) limit_tail?");
             let _ = writeln!(out, "{scope}_exists: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){{0,5}} {scope}_from");
         }
         out.push_str("anal_inner_cmp: anal_inner_value ( cmp_op anal_inner_value | IS_PRED | LIKE_OP anal_inner_value | BETWEEN_OP anal_inner_value K_AND anal_inner_value | IN_OP ( anal_inner_scalar | anal_inner_value ( \",\" anal_inner_value )* ) \")\" )?\n");

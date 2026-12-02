@@ -98,6 +98,29 @@ class WireTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SQLSTATE"):
             _verify_observation(packet, dict(receipt, null_elimination="no_null_seen"))
 
+    def test_psql_read_count_zero_of_one_truncated_footer_parity(self):
+        from mech_interp.sql_organs.wire_templates import psql_read_count
+
+        self.assertEqual(
+            psql_read_count(["-- (showing 0 of 1 rows, truncated)"]),
+            (0, 1, True),
+        )
+        self.assertIsNone(psql_read_count(["-- (showing 0 of 1 row, truncated)"]))
+        self.assertEqual(
+            psql_read_count([" id ", "----", "(showing 0 of 1 rows, truncated)"]),
+            (0, 1, True),
+        )
+        self.assertIsNone(
+            psql_read_count([" id ", "----", "(showing 0 of 1 row, truncated)"])
+        )
+        self.assertEqual(
+            psql_read_count([" id ", "----", " 1 ", "(showing 1 row, truncated)"]),
+            (1, None, True),
+        )
+        self.assertIsNone(
+            psql_read_count([" id ", "----", " 1 ", "(showing 1 rows, truncated)"])
+        )
+
     def test_real_wire_byte_spelling(self):
         for value, literal in [(-0.0, b'0.0'), (0.0, b'0.0'), (-1.5, b'-1.5'), (12.5, b'12.5'), (1000000., b'1000000.0')]:
             self.assertEqual(wire.psql_rows(('v',), [(value,)]).encode(), b' v \n---\n ' + literal + b' \n(1 rows)')
