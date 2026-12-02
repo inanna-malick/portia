@@ -322,6 +322,7 @@ impl ResultPayload {
                 "summary_tail: \",\\\"summary\\\":\\\"\" SUMMARY_STR \"\\\"}}\"\n",
                 "SUMMARY_STR: /{head}(?:[^\\x00-\\x1f\"\\\\<>]|\\\\[\"\\\\\\/bfnrt]){{0,399}}/\n",
                 "// llguidance-slice: {plain}{{1,10}}\n",
+                "// llguidance-slice: {plain}{{1,30}}\n",
                 "// llguidance-slice: {head}{plain}{{0,28}}\n",
                 "row_obj: \"{{\" row_kv (\",\" row_kv)* \"}}\"\n",
                 "row_kv: ROW_KEY \":\" row_scalar\n",

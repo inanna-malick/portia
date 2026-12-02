@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 4809fa1ccfcbfd61be431b61b8298d25f78747aaea08075cb0efa9da82a08dd2 # shrinks to rows = [], seed = 402285
+cc 8834ef5bcd40b848c58b6c8903529c496c3edbc6f8ec147be2a4f6745b08f583 # shrinks to rows = [(211, None)], seed = 3054833103997196710
