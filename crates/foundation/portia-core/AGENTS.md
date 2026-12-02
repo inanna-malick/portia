@@ -1,59 +1,34 @@
-# `portia-core` — Agent Map (`crates/foundation/portia-core/AGENTS.md`)
+# portia-core
 
-`portia-core` is the zero-IO foundation crate defining Portia's shared domain vocabulary, `(LayerIndex, VisitIndex)` loop coordinates, `15`-token Parent-Hub `Exo` Special-Token ISA & `tml_v0` wire framing witnesses, provenance keys, BPE boundary healing, indexed-continuation coalgebra primitives, and the generic `RelayMachine<P: WireProtocol>` turn automaton. Every other `portia-*` crate depends on `portia-core`; keep it small, deterministic, `thiserror` v2 typed, and free of database, network, or solver dependencies. See [`../../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../../docs/EXO_ARCHITECTURE_DECISIONS.md) (`ADR-01` .. `ADR-15`).
+This crate owns the pure protocol and domain types shared by the worker, runtime and compiler. Keep database calls, filesystem access, model execution and solver work in their owning crates.
 
----
+## Module map
 
-`RelayMachine::payload_token_schedule` plans checkpoint-tokenized teacher payloads through the live route-close and bank transitions.
+| Task | Open first |
+| --- | --- |
+| Change mode, route, public result payload or session policy | `src/lib.rs`, `src/domain/` and the `portia-sql-types` result-wire re-exports |
+| Change checkpoint token coordinates or BPE healing | `src/bpe.rs` and `src/coords/` |
+| Change bank names, mount targets or who owns a span | `src/mount_policy.rs` and `src/relay/types.rs` |
+| Change the Qwen or Inkling wire schedule | `src/relay/machine.rs`, `src/relay/machine_steps.rs` and `src/relay/protocol/` |
+| Add a typed effect or continuation | `src/machine.rs` and `src/relay/protocol/mod.rs` |
+| Change model identity or measured compatibility | `src/provenance/{model_source,model_witness,attestation}.rs` |
+| Change Inkling ISA framing, topology or resource contracts | `src/exo/`, `src/coords/loop_topology.rs` and `src/relay/protocol/inkling_exo_isa/` |
 
-Result parsing passes the untrimmed relay payload to `ResultPayload::parse_wire_commit`: an empty `Summary: ` line is invalid for both cursor kinds.
+## Qwen schedule and physical identity
 
-## Module Map (`<= 8` `.rs` Files per Directory)
+`QwenTurnWireStyle::PreThinkWithPlan` opens the mode fork on `OrientTrunk`, emits the model-owned mode label, then uses the selected mode's plan and payload banks. `PostThinkDirect` opens and generates thinking on `ThinkingStance`, hands the mode-opening frame to `OrientTrunk` and continues into the selected payload. The complete closing BPE detaches the consumer to Base. Keep pen ownership, producer bank, requested consumer bank and `WireProtocol::verify_pen_schedule` consistent when changing a phase. SQL supplies the lexical boundary check for close tags inside quoted data.
 
-- `provenance/model_source.rs` owns model identity, source parsing and the SQL cartridge filename lookup (`ShippedOnly` or `IncludeUserInstalled`); `attestation.rs` owns compatibility keys and artifact records. Both expose their types through `provenance`.
-- `coords` owns the canonical layer/site map serde. `provenance` owns `WireCartridgeHeader` and `TOTAL_RESERVED_SLOTS`, also exported at the crate root.
+`RelayMachine::mode_label_grammar` derives the legal label literals. `RelayMachine::payload_token_schedule` follows the same close boundary for teacher-forced payloads. `PenSpanRecord` records who produced a span and the bank that consumed it. `BankResolutionPolicy` resolves optional requested banks on the installed substrate. A stock run can consume a requested thinking or prefill span on Base. A released mount binds the effective bank/token prefix used for KV replay. Persist bank keys using `CartridgeBank::wire_key` and `WireBankKey`.
 
-- `src/lib.rs` — `Mode` (`Mode::ALL`: `Probe`, `Read`, `Ask`, `Write`, `Result`, `Abstain`), `RouteTag` (`ToDatabase` = `<sql>..</sql>`, `ToInquirer` = `<to_user>..</to_user>`, `Result` = `<result>..</result>`), Qwen3.5 `[MODE:` BPE token IDs, `RouterSlotPair`, `CoreProtocolError`, and crate-root re-exports.
-- `src/machine.rs` — Generic indexed-continuation coalgebra building blocks (`IndexedContinuation<Reply>`, `CoalgebraDomainEnv<P>`, `EpisodeObservation<P>`, `ObservationWireChunk`, `TurnCoalgebraStep<P>`, `PrefillDemand`, `SampleTokenDemand`, `ConsumeTokenDemand`, `GenerateSpanDemand`, `SpliceKvSlotDemand` / `SpliceKvSlotReply`, `ReplayFromSnapshotDemand`, `ADR-05`, `ADR-08`, `ADR-11`).
-- `src/language.rs` — Eight scenario languages shared by the SQL nursery and Rust fixtures (ISO codes, CLI parsing, localized task preambles).
-- `src/coords/` (`6` files: `mod.rs`, `episode_coords.rs`, `slot_types.rs`, `loop_topology.rs`, `site_map.rs`, `wire_layer.rs`) — Strongly-typed coordinates (`LayerIndex`, `TokenId`, `BaseIntermediateSize`, `RelativeSlotOffset`, `PhysicalSlotIndex`, `PhysicalSlotSpan`, `VisitIndex`, `VisitStepIndex`, `LoopSiteCoord`, `GlobalStep`, `AnchorId`, `AnchorParent`, `TokenOffset`, `TokenSpan`, `ExpertIndex`, `ExoPatchableTokenId`, `GitCommitSha`, `JjOpId`, `JjChangeId`, `ContainerId`, `RecurrentLoopTopology::INKLING_2_MINI_3PASS` `0..48` bijection + `visit_to_cache_idx`), `CaptureValues` / `CapturedLayerState`, parametric `ManifestCoordKey` + canonical `"23"` / `"17@2"` `LayerMap` & `SiteMap` serde (`keyed_by_coord`, `banks_keyed_by_coord`, `keyed_by_layer`, `keyed_by_site`, rejecting `"17@0"` fail-closed, `ADR-03`).
-- `src/coords/proptest_support/` — `mod.rs` provides shared leaf strategies and re-exports the `exo_wire.rs` turn, sibling, and splice generators and `manifests.rs` capture and patch-eval generators. `tests.rs` checks domain invariants and wire round-trips. The `proptest-support` API exposes composable domain & wire strategies (`arb_loop_site_coord`, `arb_hostile_tml_string`, `arb_cartridge_bank`, `arb_non_base_cartridge_bank`, `arb_wire_bank_key`, `arb_exo_*`, `arb_d1_*`, `arb_route_score_domain`, `arb_plain_bpe_tokens`, `arb_framed_wire_tokens`, `arb_capture_spec_manifest`, `arb_patch_eval_spec_manifest`, `ADR-15`).
-- `src/bpe.rs` — `NaturalVocabulary` seals checkpoint-natural `PlainBpeTokens` against the authenticated effective row width and reserved holes. At the Exo ingress, `InklingPlainBpeTokens` separately enforces the fixed tml_v0 physical boundary.
-- `src/exo/` (`5` files: `mod.rs`, `tml_v0.rs`, `lab_bridge.rs`, `resource_profile.rs`, `flight_types.rs`) — `15`-token Parent-Hub Special-Token ISA (`13` outbound `ExoChannel` opcodes `200_039..200_057` + `2` cloned inbound `ExoRoleEnvelope` tokens `Child=200_042`, `Parent=200_044`; `200_054` reserved as `TOK_IMAGE_PLACEHOLDER`, `ADR-01`), `INKLING_2_MINI_HIDDEN_SIZE = 2_304`, Byte-0 `EXO_TOOL_DECLARE_XML` & `DEFAULT_EXO_KERNEL_CARD`, `ExoForkKind`, `ExoSpliceRegime`, `Collar4SpliceWireSpec`, `ExoSpliceReceipt`, `MilliScalar` `TmlReasoningEffort` (default `XHigh099`), `KvSlotId`, `ExoSamplingParams`, `Visit41DeflationWireSpec` + `DeflationBasisSource` & `SidecarExportTarget`, `RunResourceProfile` & `FlightBreakpointPolicy`, `CartridgeRequestSpec`, `WorkerEndpointSpec`, `FlightTurnSelector`, `DeflateSelector`, `DeflateTurnResolution`, `PatchExportOrigin` & `ExportedWorkspacePatch`, `PostExecYieldPolicy`, `SnapshotId` & `ReplaySuffixSpan` (`ADR-08`), sealed `InklingPlainBpeTokens` (`< 199_998`) / `FramedWireTokens` witness newtypes (`ADR-12`), and strict `#[serde(deny_unknown_fields)]` `lab_bridge` couplers (`ExoAnchorKind`, `D1AnchorKind`, `D1ExperimentArm`, `RouteScoreDomain` including `PostSigmoid128` & `"exo_isa_13"` alias, `AnchorExecVerdict`, `NamedTokenSpan::try_new`, `ParquetSafetensorsBundlePaths`, `CaptureSpecItem`, `CaptureSpecManifest`, `PatchEvalSpecManifest`, `HippocraticPreflightReport`).
-- `src/mount_policy.rs` — `CartridgeBank` (`Base`, `OrientTrunk`, `ThinkingStance`, `ModePlan(Mode)`, `ModePayload(Mode)`, `ExoPlan(ExoChannel)`, `ExoPayload(ExoChannel)`, `ExoRole(ExoRoleStance)`, `PrefillSegment(PrefillSegmentKind)`), `NonBaseCartridgeBank`, `ExoRoleStance` (`Coordinator`, `SpecTester`, `Implementer`, `Reviewer`), `MountPolicy`, `PenOwner`, and persisted `WireBankKey` (`Display` + `FromStr` + serde).
-- `src/domain/` — Domain-independent coordinates, cognitive habits and oracle-graded one-cover boundary mining live in `epistemic/`. SQL decision rules and physical session types live in `portia-sql-types`. Shared scale bands, policy and confirmation remain here. Catalog types belong to `portia-sql`; terminal output values belong to `portia-sql-types`.
-- `src/relay/` (`7` `.rs` files in `src/relay/` + `4` `.rs` files in `src/relay/protocol/` + `src/relay/tests/`):
-  - `protocol/` (`mod.rs`, `qwen_chatml.rs`, `inkling_exo_isa/` (turn, siblings, spans, protocol), `sibling_deflation/` (Qwen types, envelopes, raw generation)) — `WireProtocol` trait (`TokenSteppedRelay` vs. `SpanRpcRelay`), `QwenChatMlProtocol` (`QwenTurnGrammarSpec` & `QwenRelayState` parameterized over `QwenTurnWireStyle::{PreThinkWithPlan, PostThinkDirect}`), Option C `InklingExoIsaProtocol` (`ExoIsaTurnRequestSpec` with `emit_states_blob`, `ExoIsaTurnOutput` with `pre_plan_channel`, `payload_truncated`, `states_blob_sha256`, & `opcode_logits_13`, `ExoIsaTurnAction` with `payload_truncated`, retained thinking spans until an explicit Fold, `ExoDeflatedSiblingsRequest` with `emit_basis_blob`, `ExoDeflatedSiblingsReply` with `basis_vectors` & `basis_blob_sha256`), shared `DeflatedSiblingsWireRequest` / `DeflatedSiblingsWireReply` (`"base_turn"` Inkling vs. `"qwen_turn"` `QwenDeflatedSiblingsRequest` with `WhitenerArtifactRef`, `QwenDeflationArm`, `PreDivergenceCursor`, `PostDivergenceBranchSpan`, `partition_qwen_sibling_tokens`, `GenerateRawTokensRequest`, `GenerateRawTokensBatchRequest` / `GenerateRawTokensBatchReply`, and `InspectBf16ForwardRequest`), and `verify_protocol_pen_schedule<P>` (`ADR-01`, `ADR-06`).
-  - `mod.rs`, `wire_spec.rs`, `types.rs`, `machine.rs`, `machine_steps.rs`, `typestate.rs`, `scanners.rs` — `RelayMachine<P = QwenChatMlProtocol>` (`RelayMachine::with_wire_style`, `step_thinking_body_span`), `QwenTurnWireStyle` (`PreThinkWithPlan` vs. `PostThinkDirect`), `CompletedRelayTurn<P>`, `GrammarCartridgeSpec`, `SpanCartridge`, `NormalizedWireChunk`, dual-DFA `verify_single_pen_schedule`, test-only Qwen `TurnAt*` typestate builders, and balanced SQL/wire quote scanners.
-- `src/bpe.rs` — Qwen3 (`151,936`-vocab ChatML stop IDs, non-contiguous tool IDs `151657, 151658, 151665, 151666`, protected FIM range `151659..=151664`) and Qwen3.5 (`248,320`-vocab ChatML/delimiter) BPE token constants plus straddled BPE boundary healing (`heal_delimiter_crossing`, `heal_mode_label_buffer`).
-- `src/provenance/` (`4` files: `mod.rs`, `model_witness.rs`, `model_source.rs`, `attestation.rs`) — `CanonicalClientPath`, `ModelFamily` (`Qwen3` `0.6B..32B`, `Qwen3_5` `0.8B..27B` preserving unprefixed `"0.8b-base"/"2b-base"/"4b-base"` SQL shorthands, `Inkling2Mini`, `CustomRepo`), `ModelSourceSpec` (`CatalogFamily | HfRepo | LocalCheckpointDir`), 4-axis `CheckpointCompatibilityKey`, `ArtifactProvenanceRecord`, `RmsNormWeightConvention` (`DirectWeight`, `OnePlusOffset`), `QueryLayout` (`Plain`, `InterleavedOutputGate`), `LayerAttentionKind` (`FullGqa`, `GatedDeltaNet`), `OutputHeadBinding` (`TiedToEmbed`, `Untied`), `QwenToolTokenWitness`, and `MeasuredWorkerHello` (`R2-19`).
-- `src/hylo.rs` — Rose-tree unfold-then-fold combinators (`expand_and_collapse`, `try_expand_and_collapse`, `RoseFrame`, `RoseTree`, `FallibleFrame`) over `recursion`.
-- `tests/proptest_coords_and_wire/` (`coordinates`, `relay`, `exo_wire`) — Offline `proptest` & invariant suite covering the `48`-step `RecurrentLoopTopology::INKLING_2_MINI_3PASS` bijection, byte-exact `LayerMap` <-> `SiteMap` round-trips across shipped `artifacts/portia_v3_unified_cartridge_{08b,2b,4b}_base.json`, `InklingPlainBpeTokens` / `FramedWireTokens` witness security (`ADR-12`), and `QwenChatMlProtocol` / `InklingExoIsaProtocol` turn coalgebras.
+`WireProtocol` describes protocol-specific framing and replay operations. `QwenChatMlProtocol` replays a Post thinking block from its original token IDs, display text and closing boundary. `InklingExoIsaProtocol` supplies the native Exo schedule. The runtime interprets their typed requests. `GenerationStopReason` represents how raw generation finished. The stop-token variant carries the observed ID.
 
----
-
-## Trunk-Grafting Guidance & Invariants
-
-- **Pure Logic, Typed Errors, & Tidy Rooms:** Keep `portia-core` free of I/O, `tokio`, `sqlx`, or untyped error crates, and keep every directory at `<= 8` `.rs` files.
-- **Persisted `CartridgeBank::wire_key` & `SiteMap` Keys:** Shipped `artifacts/*.json` index banks by string keys (`"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Write"`, `"ExoRole:coordinator"`, `"ExoPayload:edit"`) and layers/sites by `"22"` (`visit == 0`) or `"17@2"` (`visit >= 1`). Never alter shipped wire key formats.
-- **4-Site Phase -> Bank -> Pen Lockstep:** Any change to phase/bank/pen routing must update `active_pen`, `active_requested_cartridge_bank`, `PenSpanRecord`, and `WireProtocol::verify_pen_schedule` together.
-
-SQL-facing drivers supply the lexical check to the relay at turn entry and to offline schedule verification. The normal dependency tree of this crate is parser-free.
-
-`GenerationStopReason` is the shared tagged raw-generation termination reason. Only its stop-token arm carries a token ID.
+`coords/` owns layer and visit coordinates, capture maps and canonical serde keys. `LayerMap` uses layer numbers and `SiteMap` adds a visit suffix at nonzero visits. Keep checkpoint-relative `PlainBpeTokens` distinct from framed control-token sequences. `ObservationWireChunk` and the user-envelope formatter preserve the provenance of operator and tool data. SQL access and caller vocabulary is shared through `portia-sql-types`. Signed world generation belongs in the nursery.
 
 ## Verification
 
-```bash
-nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-core && CARGO_BUILD_JOBS=2 cargo clippy -p portia-core --all-targets -- -D warnings"
+```sh
+nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-core'
+nix-shell --run 'CARGO_BUILD_JOBS=2 cargo clippy -p portia-core --all-targets -- -D warnings'
 ```
 
-`tests/workspace_tier_dag_and_hygiene_suite.rs` checks normal dependencies against the five tiers and three runtime roles. `portia-runtime`, `portia-rpc`, and `portia-tui` cannot dev-depend on `portia-compiler`. Separate `cargo tree --edges no-dev` resolutions check normal and build dependencies for solver-free libraries, shells and Tensor VM, WSM and extra-worlds isolation, and a worlds-free production CLI. The same suite caps Rust/Python source directories at eight files per language, skipping hidden directories, `target`, and `__pycache__`.
-
-Bank keys everywhere use the exact spelling from `CartridgeBank::wire_key`. Manifest mount policies serialize as `"PermanentStatic"` or an object containing one `DynamicBank` key with a canonical bank string. Role fields use bare snake-case `ExoRoleStance` labels.
-
-`RelayMachine::mode_label_grammar` supplies the exact literal set for both the live routing cursor and archived pre-action SQL grammar evidence.
-
-`BankResolutionPolicy::Released` resolves the declared phase bank and binds the ordered effective-bank/token prefix digest to the installed release for KV replay.
-
-The core user-envelope formatter and ObservationWireChunk are shared by actual turn prefill and stock recurrent task-boundary verification. They preserve the operator/tool distinction even where the ChatML role token is identical.
+`tests/proptest_coords_and_wire/` exercises protocol schedules and coordinate round trips. `tests/workspace_tier_dag_and_hygiene_suite.rs` checks dependency boundaries and source layout. See [the Exo architecture decisions](../../../docs/EXO_ARCHITECTURE_DECISIONS.md) for the Inkling ISA and continuation contracts.

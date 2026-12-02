@@ -9,7 +9,7 @@ This library implements the `gym`, `flight` and `trace` commands exposed by `por
 - `gym_cmd/trace_deck/`: SQLite episode store, first-unforced loci, sibling receipts/mining, D1 bundles and phenomenon vault publication.
 - `src/flight_cmd/session/`: persisted state, session boot/resume and scheduler stepping. Flight checkpoints preserve observed Git and Jujutsu IDs as strings, missing coordinates as null, and malformed historical IDs as `{"invalid_raw": "..."}`. Rewinds require a usable operation ID. `actions/` implements status cards, fork, deflation, X-ray and shutdown. Keep RAII cleanup intact; never remove Docker images.
 - `src/lab_cli/`: flight commands, fault-isolated gym ledgers/resume, trace queries, attempt selection and Jujutsu replay/bisect.
-- `src/worker_pool.rs`: one shared lab runtime and worker pool, also used by the nursery.
+- `src/worker_pool.rs` shares the lab runtime and worker pool with the nursery. Inkling flights enter `src/flight_cmd/session/stepping.rs`, where `ActorScheduler` advances a single turn or a batch of runnable siblings. The scheduler sends native `generate_span` or `generate_span_batch_settled` through `portia_runtime::WorkerTransport`, carrying each actor's Inkling turn specification and sampling parameters. SQL Base/Post routing and its rapid decode preset belong to the Qwen runtime.
 - `tests/`: gym verification, partition/trace properties, flight microscope and non-Nix Docker end-to-end tests. Router parsing checks exercise the real `portia-lab` facade.
 
 In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab`. The Docker trajectory requires its DeepSWE image; compilation alone is not a live result.

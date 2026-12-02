@@ -1,30 +1,26 @@
-# `portia-worlds-extra` — category and Rust AST worlds
+# portia-worlds-extra
 
-This crate owns both implementations. Keep it independent of `portia-nursery`, `portia-sql` and `sqlx` (including test dependencies).
-`portia-nursery::category` re-exports the category world; Rust AST callers use `portia_worlds_extra::rust_ast` directly.
+The public modules are `category` and `rust_ast`. `portia-nursery::category` re-exports the former. This crate uses the shared runtime and tabular result types and stays independent of SQL database drivers and the SQL nursery.
 
-## Category worlds (`src/category/`)
+## Category generation and grading
 
-- `tape.rs`: partitioned `LatentRootId` and label-keyed `ChoiceTape` replay. Preserve draw labels, order, and fork paths.
-- `world/` (`mod.rs`, `values.rs`, `bank.rs`), `lexicon.rs`: typed values (`RationalValue`, `SemanticValue`), scenario bank (`CategoryScenarioBankJson`), and disjoint `CalibrationFit`, `InternalDev`, `InternalFresh` inventories. Never fit on `InternalFresh`.
-- `morphism.rs`, `shrink.rs`: Hamming-1 twins, held-constant digests, and container-before-leaf shrinking.
-- `discourse/`: discourse frames, output contracts, and the primary renderer. `generate/` builds worlds, paired recipes (`twins.rs`), witnesses and reference responses (`witness.rs`).
-- `reduction/`: typed premise DAGs (`dag.rs`), exact algebraic certificates (`algebra/`), and the primary renderer (`render_primary.rs`). `generate/` separates algebra-specific premise builders, option construction, upstream stages and twin transformations.
-- `reduction/quantitative/` generates exact rational reductions for four Fit and four Dev ontologies. The seed pins the domain, language, framing, narrative register (reconciliation or shift handover), computation and four intervention coordinates. `dag.rs` lowers unit-normalized postings, `render/` supplies the matching six-language narratives, and `twins.rs` verifies each recorded pair against both seed tapes. `evidence.rs` retains the exact result, intermediate balance and distractor witness with the shared epistemic projection. Its quantitative precommitment trials use solved one-premise reductions for underdetermination and contradiction, and single-coordinate DAG twins for distractors and verified outliers. The paired control must lack the target warrant. `shrinking.rs` preserves the original generator and one-axis intervention during minimization. Fresh has no quantitative inventory and fails closed.
-- `oracle/mod.rs`: observation and verdict types and the `CategoryGrader` contract. Use `ModelObservation::from_generation` with the checkpoint’s `ResolvedStopProfile` before grading or storing an observation. Grade the semantic stop reason. Never pass rendered prompts to the grader.
-- `oracle/evaluate.rs` combines discourse witness/termination checks (`discourse.rs`), committed choices (`options.rs`), conclusion parsing (`anchors.rs`), and semantic matching (`semantic.rs`).
+| Work | Entry point |
+| --- | --- |
+| Reproduce a generated world or pair | `src/category/tape.rs` defines `LatentRootId` and `ChoiceTape`. Preserve the draw labels, their order and fork paths. `category/morphism.rs` records the change between arms. `category/shrink.rs` minimizes a failing case. |
+| Read or validate a bank | `category/world/bank.rs` defines `CategoryWorldSpec` and `CategoryScenarioBankJson`. Use `validate_fit_bank` for `CalibrationFit`, `validate_for_dev_eval_export` for `InternalDev`, or `validate_partition_bank` to check a bank and the partition membership of its worlds and twins. |
+| Change a discourse or reduction world | `category/discourse/` owns frames, output contracts, witnesses and the primary renderer. `category/reduction/` owns premise DAGs, algebraic certificates, options and the primary reduction renderer. Keep rendering choices separate from witnesses used for grading. |
+| Change a quantitative intervention | `category/reduction/quantitative/seed.rs` replays `QuantitativeSeed` through the choice tape. `dag.rs` defines the underlying arithmetic, `render/` realizes the language and narrative register, `twins.rs` regenerates the pair, and `evidence.rs` supplies measured-duty definitions and matched habit controls. Quantitative domains have separate Fit and Dev inventories. |
+| Grade model output | `category/oracle/mod.rs::ModelObservation::from_generation` takes the emitted BPE IDs, text, worker stop reason, token budget and the loaded `ResolvedStopProfile`. `StandardCategoryGrader` checks the typed world and observation for routing, content, contract and termination. |
 
-The native DAG uses language-independent domain entity slugs. Narrative register, report/question order, and language affect rendering only. Targeted boundary mining removes non-target nuisance axes while the original failure reproduces, then accepts the single authored family flip.
+## Rust typed-hole worlds
 
-## Rust typed holes (`src/rust_ast/`)
-
-- `spec/`: fixture generation and rustc verification with explicit compile-only, Docker, or trusted in-tree isolation.
-- `rust_ast_lens/`: tree-sitter/syn hole discovery, grammar synthesis, splicing and structural sandbox checks.
-- `rust_driver/`: interactive editing, dialogic affordances and operator consent through `EpistemicDomainEnv`.
-- `offline_sweep/`: deterministic or worker-backed transcript stepping and divergence receipts.
+`src/rust_ast/spec/` defines `CleanroomRustHyloSpec` and the `RustVerifyIsolation` policy. `rust_ast_lens/` uses tree-sitter and syn for hole coordinates, grammar construction and splice checks. `rust_driver/` implements `LiveRustAstDailyDriver`, including the interactive edit and approval path. Start at `rust_ast/offline_sweep/mod.rs` for recorded turns, worker-backed episodes and counterexample receipts.
 
 ## Verification
 
-`cargo test -p portia-worlds-extra` runs the category suites, Rust AST unit/proptests and worker bridge. Use the repository's Nix build shell.
+The category partition and twin tests check provenance through the normal generators and graders. The Rust bridge suite exercises the worker protocol and the transcript-stepper suite checks the oracle boundary.
 
-The Rust AST result grammar uses shared tabular output from `portia-sql-types`; do not link SQL catalog, database or compiler code here.
+```bash
+nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-worlds-extra --test category_partition_firewall_suite --test category_twin_recipes_and_oracle_suite'
+nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-worlds-extra --test rust_ast_worker_bridge --test proptest_transcript_stepper_and_oracle_seam'
+```

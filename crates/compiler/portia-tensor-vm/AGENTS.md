@@ -1,34 +1,25 @@
-# `portia-tensor-vm` — Tensor-register VM
+# portia-tensor-vm
 
-This crate compiles tokenizer byte pieces and a `TensorVmConfig` into the fixed
-tables consumed by `ReferenceTensorVm` and the Python `TorchTensorVm`.
-The in-weight backend lowers native head payloads through safetensors-surgeon. The crate remains independent of weight solvers and the lab CLI.
+This crate has two consumers. A worker loads fixed token tables into a batched VM. The physical cartridge compiler uses `in_weight` to construct native Qwen3.5 register heads. Public types and `TensorVmError` are exported by `src/lib.rs`.
 
-- `src/lib.rs`: public configuration, manifest types, and `TensorVmError`.
-- `src/lexer/`: `mod.rs` defines token rows; `vocabulary.rs` uses the validated effective checkpoint tokenizer (including the sibling decoder) to decode tokenizer
-  JSON and builds example vocabularies; `compile.rs` maps bytes to micro-ops and emission rows.
-- `src/alu/`: `mod.rs` owns shared lane state, stack RAM, and dispatch;
-  `base1000.rs` owns fixed-point operations and formatting. `arith_guards.rs`, `arithmetic.rs`, and
-  `symbolic.rs` execute lexical/unit/percentage pre-guards and the arithmetic and Boolean/Dyck/sort instructions.
-- `src/automaton/`: `mod.rs` defines the table schema and constraint constants;
-  `mask_and_rescue.rs` evaluates state-exact `[vocab_size]` masks and EOS-rescue drains.
-  `layout_and_kw.rs` compiles layout and keyword profiles; `structure_and_turn.rs`
-  and `prompt_latch.rs` define byte transitions. `tables.rs` assembles the bundle's Mealy tables.
-- `src/in_weight/` lowers categorical address and value ports into native Qwen3.5 DeltaNet head weights. The stock Hugging Face oracle lives on the real compiler export path in `portia-compiler::export_safetensors::tests` and `safetensors-surgeon/tests/hf_dark_pin.py`.
-- `src/bundle.rs`: compile, serialize, and verify the manifest and safetensors payload.
-- `src/vm/`: `mod.rs` executes batched reference steps; `decode_guards.rs` builds
-  decode masks, EOS-rescue drains, and residual/logit writes; `prompt_capture.rs`
-  and `prompt_rules.rs` update prompt word/letter captures and rule-latch hits.
+## Token-table bundles
 
-Token IDs, class order, tensor names/shapes, and serialized bytes are part of the
-Rust/Python contract. Preserve the compiler's `tensor_vm` re-export for callers.
-Run `cargo test -p portia-tensor-vm` in the project nix-shell. The integration suite
-keeps its independent oracles in `tests/suite/`. Keep the fixture exporters at
-the integration test root: `scripts/tests/tensor_vm/` invokes them by exact name.
-`tests/compile_budget.rs` runs the timed 65k-token builds apart from the property tests.
+- Start with `TensorVmConfig` and `compile_tensor_vm_from_tokenizer_json` in `src/bundle.rs`. Use `compile_tensor_vm_bundle` when the caller already holds vocabulary entries. `TensorVmBundle::save_to_dir` writes `manifest.json` and `tables.safetensors`. `load_from_dir` checks the schema version and verifies the payload against the manifest.
+- `src/lexer/vocabulary.rs` reads the effective tokenizer. `lexer/compile.rs` maps the actual byte pieces to token-indexed instructions and emission rows. Keep token IDs, table names, dimensions and column order in sync with the worker.
+- `src/alu/` implements the reference arithmetic, Boolean, Dyck and sequence-sort operations. `src/automaton/` builds the Mealy layout, keyword and prompt-latch tables. `src/vm/` steps `ReferenceTensorVm`, applies the decode mask and executes EOS recovery. The Python counterpart is `worker_common.tensor_vm.TorchTensorVm`.
+- The existing operator command is `portia-wsm compile-tensor-vm`. Its options are defined in `crates/worlds/portia-wsm/src/wsm_cli/mod.rs`.
 
-The native lexical receiver streams every effective BF16 embedding row. It resolves a positive homogeneous reference and signed read/write projections at the real first-layer input RMSNorm. The native card parks dormant keys at the last, unqueried address, calibrates each read channel against its checkpoint gain, and checks staged operand and tokenizer identity. The stock oracle compares tied BF16 logits, FP32-cloned cache drift after 1,000 cached and chunked holds, and stock greedy token recovery.
+## Native register heads
 
-`in_weight/semantic.rs` independently checks fitted write/state/read/rail controls against BF16 post-input-RMSNorm pairs, split IDs and the observed frame, before the native heads consume the returned directions. The native value code duplicates a signed one-hot pair in private ballast channels. Positive and negative symbols permute the same code at equal magnitude. Bounded BF16 write-amplitude error and 1,000-step state drift are measured separately. The two output channels share the checkpoint-rounded gate `32 * read - rail`, and certify its signed margin at the actual consumer.
+`src/in_weight/mod.rs` exposes `RamHeadWeights`. Construct it with the checkpoint's `Qwen35GeometryWitness`; its `pin_intent`, `teardown_rail` and `into_payload` methods create the value/state controls and the `Qwen35DeltaPayload` consumed by `safetensors-surgeon`. Physical placement, fitting, export and publication belong to `portia-compiler`.
 
-The optional reference teardown installs one additional private head at the last native DeltaNet layer after the registered interior consumers. It reads the positive compensated reference using the measured stock gain and emits its opposite residual. BF16 readout drift is measured on the complete corrected checkpoint.
+`src/in_weight/ports.rs` binds a `LexicalReceiver` to the checkpoint's actual embedding and normalization data, or to measured consumer captures. `in_weight/semantic.rs::certify_semantic_controls` verifies fitted controls against post-normalization measurements and independent folds. Preserve both polarities of each register port and the distinction between producer and consumer measurement sites.
+
+## Verification
+
+`tests/tensor_vm_proptest_suite.rs` exercises the token tables and reference VM. The Python parity suites in `scripts/tests/tensor_vm/` invoke named fixture exporters from this Rust test target. `tests/compile_budget.rs` measures compilation with a large vocabulary. Native clipboard forward tests run through the compiler's checkpoint exporter and the generated `safetensors-surgeon/tests/hf_dark_pin.py` fixture.
+
+```bash
+nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-tensor-vm --test tensor_vm_proptest_suite'
+nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-tensor-vm --test compile_budget'
+```

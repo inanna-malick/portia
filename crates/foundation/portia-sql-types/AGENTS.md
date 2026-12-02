@@ -1,15 +1,13 @@
 # portia-sql-types
 
-This is the shared tabular result wire contract, not a database driver. Keep it independent of `portia-core`, `portia-sql`, and the compiler.
+This solver-free crate owns the SQL session facts, rule names, result values and wire contracts shared by the relay, SQL driver and recorded histories. Catalog relations, key constraints and backend execution live in `portia-sql`.
 
-- `src/result/mod.rs`: ordered rows, duplicate-key rejection, result JSON schema, bounded Lark grammar, and terminal payload parsing. Generated SQL commits use `RETURN rows` or `RETURN empty` followed by `\nSummary: ` and validated prose. Parsing accepts legacy unanchored prose and returns only the summary body. Resolved cursor results may serialize `verified_sql` as driver provenance. Explicit model JSON must be an object with only `rows` and `summary` (never a positional array); answer equality compares those two fields.
-- `scalar.rs` and `relation.rs`: canonical SQL scalars, blob display, and typed projection comparison.
-- `prose.rs`: terminal prose validation shared with the relay; `tests.rs` checks grammar/parser agreement.
-- Keep table catalog and foreign-key definitions in `portia-sql/src/schema/`.
+## Modules
 
-- `src/session.rs` owns SQL dialect, access, interaction channel and physical session socket. New cold sessions disclose the connected SQL tool. Readers accept both byte-exact socket forms in recorded histories.
-- `src/rule.rs` owns the signed SQL rule inventory and its action interpretation. `portia-core::Mode` implements `SqlRuleModes`.
-- The optional `sql-parser` feature exposes `lexer` for dialect parsing, literal-aware relay delimiters and SELECT calibration byte offsets. Solver-free consumers can use session and result types independently.
+- `src/session.rs` defines `SqlDialectKind`, `SessionAccessMode`, `InteractionChannel` and `SqlSessionSocket`. The cold socket identifies dialect, database access and caller, and discloses the connected SQL tool while keeping the schema undisclosed. `strip_system_envelope` recognizes both historical and current socket spellings and returns the unconsumed wire. For recorded observations, `SessionAccessMode::deserialize_observed` recovers typed read-only/read-write evidence and the historical true flag. An absent field or historical false flag means access was unobserved.
+- `src/rule.rs` defines `EpistemicRuleTag`, its signed wire inventory, and the `SqlRuleModes` trait. `portia-core::Mode` implements the trait so these shared values can remain independent of the relay.
+- The optional `sql-parser` feature enables `src/lexer.rs`. It maps each SQL dialect to its parser and exposes literal-aware wire delimiter checks and the source byte offsets of a SELECT projection used by calibration.
+- `src/result/mod.rs` defines ordered row objects, duplicate-key checks, `ResultWireCommit` and `ResultPayload`. A cursor commit uses `RETURN rows` or `RETURN empty` followed by a newline, the literal prefix `Summary: ` and safe prose. The SQL driver resolves the rows from its cursor. A self-contained explicit answer is an object containing only `rows` and `summary`. Resolved results may store driver-supplied `verified_sql`. `ResultPayload::selector_byte` identifies the first differing byte of the two cursor directives for checkpoint and tape alignment.
+- `src/result/scalar.rs`, `relation.rs` and `prose.rs` own canonical SQL scalars and blob displays, typed projection comparison, and terminal prose validation respectively. `src/result/tests.rs` checks row ordering, cursor bounds, reserved framing and grammar/parser agreement.
 
-
-`ResultPayload::selector_byte` locates the first differing byte of a cursor-based RETURN directive so the runtime and saved tape can project the physical checkpoint token. Explicit JSON rows use the separate JSON wire grammar.
+Run `nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-sql-types --all-features"` when changing shared wire or SQL tokenization semantics.

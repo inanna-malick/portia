@@ -2,7 +2,7 @@
 
 `portia-rpc` provides Portia's newline-delimited `JSON-RPC 2.0` session daemon (`--stdio` and `tokio` Unix domain sockets) and client. It multiplexes stateful SQL coroutine sessions (`ManagedSqlSession`) over a shared `kv_slot`-aware worker pool (`SharedWorkerPool`).
 
-SQL write receipts are the shared `portia_sql::WriteCommitReceipt`; `op` and `target_table` are optional on older serialized turns.
+SQL write receipts use `portia_sql::WriteCommitReceipt`. The pooled daemon opens turns in `src/session/coroutine.rs`. Interactive CLI and TUI turns enter through `src/session_driver.rs::drive_sql_session`. Both pass the worker's measured protocol family and warm-KV state into `EpisodeConfig` and use the runtime's default `TurnDecodePolicy`. The shared relay handles the Base plan and Post thinking schedules. RPC traces retain requested banks alongside the banks actually mounted.
 
 ---
 
