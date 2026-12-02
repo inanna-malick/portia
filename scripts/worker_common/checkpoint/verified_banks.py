@@ -8,8 +8,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from worker_common.banks import (requires_placement_evidence, resolve_declared_bank, resolve_fallback_bank_key,
-                                 validate_mlp_bundle_tensors)
+from worker_common.banks import (compute_mounted_qwen_banks_sha256, requires_placement_evidence, resolve_declared_bank,
+                                 resolve_fallback_bank_key, validate_mlp_bundle_tensors)
 
 from .cli_binary import resolve_portia_cli_binary
 
@@ -62,14 +62,24 @@ def inspect_bank_release(raw, checkpoint, path, manifest_sha, *, inkling=False, 
                                  compute_dtype=compute_dtype, allow_rapid=os.environ.get("PORTIA_ALLOW_WIND_TUNNEL") == "1")
 
 
-def inspect_recorded_qwen_banks(raw, checkpoint, path, manifest_sha, compute_dtype, text_config):
+def inspect_recorded_qwen_banks(raw, checkpoint, path, manifest_sha, mounted_sha, compute_dtype, text_config):
     """Authenticate the source of historical tokens and return only its bank resolver."""
     release = _inspect_bank_release(raw, checkpoint, path, manifest_sha, inkling=False, allow_mismatch=False,
                                     compute_dtype=compute_dtype, allow_rapid=True)
     validate_mlp_bundle_tensors(raw, d_model=text_config["hidden_size"], base_m=text_config["intermediate_size"],
                                 num_layers=text_config["num_hidden_layers"], verified_release=release)
     # Live Qwen stages a bank key when its validated map contains at least one layer.
-    available = {bank for bank, layers in raw.get("banks", {}).items() if layers}
+    available = {bank: layers for bank, layers in raw.get("banks", {}).items() if layers}
+    if release is None:
+        import torch
+        # The hello digest canonicalizes single entries and lists, casts through the actual
+        # load dtype, and includes permanent rows even if every requested bank fell back to Base.
+        observed = compute_mounted_qwen_banks_sha256(available, raw.get("permanent_static", {}),
+                                                     torch_mod=torch, compute_dtype=getattr(torch, compute_dtype))
+    else:
+        observed = release.replay_sha256
+    if observed != mounted_sha:
+        raise ValueError("Verified acquisition differs from the worker's measured mounted bank digest")
     return lambda requested: resolve_fallback_bank_key(requested, available, release)
 
 

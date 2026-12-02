@@ -82,7 +82,7 @@ def acquisition_resolver(request: Field, checkpoint_path: Path | None):
     origin = request.get("acquisition")
     kind = origin.get("kind").one_of({"stock", "mounted"})
     fields = {"kind", "installed_substrate_sha256"}
-    members(origin, fields if kind == "stock" else fields | {"manifest_json", "manifest_sha256"})
+    members(origin, fields if kind == "stock" else fields | {"manifest_json", "manifest_sha256", "mounted_banks_sha256"})
     if sha256(origin.get("installed_substrate_sha256")) != request.get("installed_substrate_sha256").value:
         origin.fail("acquisition was recorded on a different installed substrate")
     if checkpoint_path is None:
@@ -106,7 +106,7 @@ def acquisition_resolver(request: Field, checkpoint_path: Path | None):
     with TemporaryDirectory(prefix="portia-acquisition-") as tmp:
         path = Path(tmp) / "manifest.json"
         path.write_bytes(raw)
-        return inspect_recorded_qwen_banks(manifest, checkpoint_path, path, digest,
+        return inspect_recorded_qwen_banks(manifest, checkpoint_path, path, digest, sha256(origin.get("mounted_banks_sha256")),
                                            compat.get("compute_dtype").text(), config.get("text_config", config))
 
 

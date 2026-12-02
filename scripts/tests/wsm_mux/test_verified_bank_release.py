@@ -127,10 +127,15 @@ class VerifiedBankReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "explicit diagnostic"):
                 inspect_bank_release(self.raw, self.checkpoint, self.path, self.sha, compute_dtype="bfloat16")
             config = {"hidden_size": 2, "intermediate_size": 8, "num_hidden_layers": 1}
-            resolve = inspect_recorded_qwen_banks(self.raw, self.checkpoint, self.path, self.sha, "bfloat16", config)
+            def inspect(mounted):
+                return inspect_recorded_qwen_banks(self.raw, self.checkpoint, self.path, self.sha, mounted, "bfloat16", config)
+
+            resolve = inspect(self.release["replay_sha256"])
             self.assertEqual(resolve("OrientTrunk"), "Base")
             with self.assertRaisesRegex(ValueError, "unreachable"):
                 resolve("ThinkingStance")
+            with self.assertRaisesRegex(ValueError, "mounted bank digest"):
+                inspect("b" * 64)
             result.stdout = json.dumps({**fp, "bank_release_sha256": "a" * 64})
             with self.assertRaisesRegex(ValueError, "fingerprint"):
-                inspect_recorded_qwen_banks(self.raw, self.checkpoint, self.path, self.sha, "bfloat16", config)
+                inspect(self.release["replay_sha256"])
