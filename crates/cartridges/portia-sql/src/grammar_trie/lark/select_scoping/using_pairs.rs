@@ -394,6 +394,190 @@ pub(super) fn emit_subquery_join_clause(
     );
 }
 
+fn emit_using_tails(out: &mut String, p: &str, source: Option<&str>) {
+    emit_from_tails_ord_and_core(
+        out,
+        p,
+        source,
+        &format!("{p}sc_expr"),
+        &format!("{p}sc_proj_expr"),
+        &format!("{p}having_expr"),
+        &format!("{p}agg_having_expr"),
+        &format!("{p}sc_ordering_term"),
+        &format!("{p}agg_ordering_term"),
+        &format!("{p}ordering_term"),
+        false,
+    );
+}
+
+// The source word has a full 64-name form above this range. At smaller
+// widths, the high nibble selects one of up to 16 coalesced key signatures.
+// A seventeenth signature keeps its explicit family.
+const GROUP_SHIFT: usize = 60;
+const GROUPS: usize = 1 << (64 - GROUP_SHIFT);
+const GROUP_FAMILY: &str = "uc_post_";
+
+fn emit_post_exprs(out: &mut String, p: &str, post: &ScopedColumnTyping, compact: bool) {
+    let mut template = String::new();
+    emit_full_scoped_select_exprs(&mut template, p, &format!("{p}sc_"), post, r#""*""#, false);
+    emit_using_tails(&mut template, p, None);
+    // Nested query frames only inherit actual physical relation bits.
+    if compact {
+        let raw = std::mem::take(&mut template);
+        for line in raw.lines() {
+            super::super::scoped_rules::atoms(line, |word, atom| {
+                if atom && word.starts_with("pne_nested_") {
+                    template.push_str("uc_");
+                }
+                template.push_str(word);
+            });
+            template.push('\n');
+        }
+    }
+    super::super::scoped_rules::inherit_parameter(
+        out,
+        &template,
+        p,
+        |name| {
+            name.starts_with("pne_leaf_")
+                || name.starts_with("pne_nested_")
+                || name.starts_with("uc_pne_nested_")
+                || name.starts_with("uc_leaf_")
+        },
+        |name| {
+            name.starts_with(&format!("{p}f_"))
+                || name == format!("{p}sc_expr")
+                || name == format!("{p}sc_d0_expr")
+                || name == format!("{p}sc_d1_expr")
+        },
+    );
+    let _ = writeln!(
+        out,
+        "{p}on::_: K_ON {p}sc_expr::_ %if le(_, 0xffffffffffffffff)"
+    );
+    for budget in SubqueryBudget::ALL {
+        let depth = budget.prefix();
+        let name = format!("{p}{depth}nested_");
+        super::nested::emit_wide_endings(out, &name, &p, budget);
+        let _ = writeln!(
+            out,
+            "wide_{name}on::_: K_ON {p}sc_{}::_ %if le(_, 0xffffffffffffffff)",
+            budget.predicate()
+        );
+    }
+}
+
+fn apply_word(out: &mut String, rule: &str, target: &str, op: &str) {
+    let _ = writeln!(out, "{rule}::_: {rule}_apply::{op} %if le(_, 0xffffffffffffffff)\n{rule}_apply::_: {target}::_ %if le(_, 0xffffffffffffffff)");
+}
+
+fn emit_group_entries(out: &mut String, p: &str, tag: usize) {
+    let tag = format!("bit_or({:#x})", (tag as u64) << GROUP_SHIFT);
+    let mut entry = |suffix: &str, wide: &str| {
+        apply_word(
+            out,
+            &format!("{wide}{p}{suffix}"),
+            &format!("{wide}{GROUP_FAMILY}{suffix}"),
+            &tag,
+        );
+    };
+    entry("on", "");
+    for budget in SubqueryBudget::ALL {
+        let depth = budget.prefix();
+        entry(&format!("{depth}nested_on"), "wide_");
+        for kind in ["sc", "agg", "grp"] {
+            entry(&format!("{depth}nested_end_{kind}"), "");
+        }
+    }
+    for kind in ["sc", "agg", "grp"] {
+        for end in ["core", "ord"] {
+            entry(&format!("f_{kind}_{end}"), "");
+        }
+    }
+}
+
+struct SharedPost {
+    empty: ScopedColumnTyping,
+    keys: Vec<[Option<String>; 4]>,
+    mask: u64,
+}
+
+impl SharedPost {
+    fn new(dialect: SqlDialectKind, width: usize) -> Self {
+        Self {
+            empty: ScopedColumnTyping {
+                dialect,
+                physical_scope: Some(super::PhysicalScope::WideFrame),
+                num_col_ref_rhs: None,
+                non_num_col_ref_rhs: None,
+                text_col_ref_rhs: None,
+                bool_col_ref_rhs: None,
+            },
+            keys: Vec::new(),
+            mask: (1_u64 << width) - 1,
+        }
+    }
+
+    fn register(&mut self, terms: ScopedColumnTyping) -> Option<usize> {
+        let columns = [
+            terms.num_col_ref_rhs,
+            terms.non_num_col_ref_rhs,
+            terms.text_col_ref_rhs,
+            terms.bool_col_ref_rhs,
+        ];
+        if let Some(tag) = self.keys.iter().position(|known| known == &columns) {
+            return Some(tag);
+        }
+        let tag = self.keys.len();
+        if tag == GROUPS {
+            return None;
+        }
+        self.keys.push(columns);
+        Some(tag)
+    }
+
+    fn emit(self, out: &mut String, base: &ScopedColumnTyping) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mask = format!("bit_and({:#x})", self.mask);
+        let mut columns = base.clone();
+        for (kind, (field, label)) in [
+            (&mut columns.num_col_ref_rhs, "num"),
+            (&mut columns.non_num_col_ref_rhs, "other"),
+            (&mut columns.text_col_ref_rhs, "text"),
+            (&mut columns.bool_col_ref_rhs, "bool"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("uc_leaf_{label}");
+            let mut choices = Vec::new();
+            if let Some(physical) = field.take() {
+                let actual = format!("{name}_physical");
+                apply_word(out, &actual, &physical, &mask);
+                choices.push(format!("{actual}::_ %if le(_, 0xffffffffffffffff)"));
+            }
+            for (tag, keys) in self.keys.iter().enumerate() {
+                if let Some(terms) = &keys[kind] {
+                    choices.push(format!("( {terms} ) %if eq([{GROUP_SHIFT}:64], {tag})"));
+                }
+            }
+            if !choices.is_empty() {
+                let _ = writeln!(out, "{name}::_: {}", choices.join(" | "));
+                *field = Some(name);
+            }
+        }
+        for budget in SubqueryBudget::ALL {
+            for kind in ["scalar", "exists"] {
+                let actual = format!("pne_nested_{}{kind}", budget.prefix());
+                apply_word(out, &format!("uc_{actual}"), &actual, &mask);
+            }
+        }
+        emit_post_exprs(out, GROUP_FAMILY, &columns, true);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_lazy_using_scope(
     out: &mut String,
@@ -409,6 +593,7 @@ fn emit_lazy_using_scope(
     chain_handoffs: &[(String, String)],
     wide_typing: Option<&ScopedColumnTyping>,
     top: bool,
+    compact: &mut Option<SharedPost>,
     nested: &mut BTreeMap<String, Vec<String>>,
     mut scoped_sources: impl FnMut(&mut String, &str, &str, Option<SubqueryBudget>) -> Vec<String>,
 ) {
@@ -423,65 +608,35 @@ fn emit_lazy_using_scope(
         &pairs_slice,
         dialect,
     );
-    let emit_tails = |out: &mut String, p: &str, source: Option<&str>| {
-        emit_from_tails_ord_and_core(
-            out,
-            p,
-            source,
-            &format!("{p}sc_expr"),
-            &format!("{p}sc_proj_expr"),
-            &format!("{p}having_expr"),
-            &format!("{p}agg_having_expr"),
-            &format!("{p}sc_ordering_term"),
-            &format!("{p}agg_ordering_term"),
-            &format!("{p}ordering_term"),
-            false,
-        );
-    };
     if let Some(wide) = wide_typing {
         let p = format!("{up}post_");
-        let (post, _, _) = extend_typing_with_using_terms(
-            wide,
-            partition,
-            involved_schemas,
-            &pairs_slice,
-            dialect,
-        );
-        let mut template = String::new();
-        emit_full_scoped_select_exprs(
-            &mut template,
-            &p,
-            &format!("{p}sc_"),
-            &post,
-            r#""*""#,
-            false,
-        );
-        emit_tails(&mut template, &p, None);
-        super::super::scoped_rules::inherit_parameter(
-            out,
-            &template,
-            &p,
-            |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
-            |name| {
-                name.starts_with(&format!("{p}f_"))
-                    || name == format!("{p}sc_expr")
-                    || name == format!("{p}sc_d0_expr")
-                    || name == format!("{p}sc_d1_expr")
-            },
-        );
-        let _ = writeln!(
-            out,
-            "{p}on::_: K_ON {p}sc_expr::_ %if le(_, 0xffffffffffffffff)"
-        );
+        let tag = compact.as_mut().and_then(|pool| {
+            let (extra, _, _) = extend_typing_with_using_terms(
+                &pool.empty,
+                partition,
+                involved_schemas,
+                &pairs_slice,
+                dialect,
+            );
+            pool.register(extra)
+        });
+        if let Some(tag) = tag {
+            // These private boundaries are the only callers that apply a
+            // group tag. Their recursive expression callees use identity.
+            emit_group_entries(out, &p, tag);
+        } else {
+            let (post, _, _) = extend_typing_with_using_terms(
+                wide,
+                partition,
+                involved_schemas,
+                &pairs_slice,
+                dialect,
+            );
+            emit_post_exprs(out, &p, &post, false);
+        }
         for budget in SubqueryBudget::ALL {
             let depth = budget.prefix();
             let name = format!("{p}{depth}nested_");
-            super::nested::emit_wide_endings(out, &name, &p, budget);
-            let _ = writeln!(
-                out,
-                "wide_{name}on::_: K_ON {p}sc_{}::_ %if le(_, 0xffffffffffffffff)",
-                budget.predicate()
-            );
             for kind in ["sc", "agg", "grp"] {
                 let source = format!("{name}source_{kind}");
                 let arms = scoped_sources(out, &source, &format!("{name}end_{kind}"), Some(budget));
@@ -509,7 +664,7 @@ fn emit_lazy_using_scope(
             }
         }
     } else {
-        emit_tails(out, up, Some(clause_nt));
+        emit_using_tails(out, up, Some(clause_nt));
     }
     let up_sc = format!("{up}sc_");
     emit_full_scoped_select_exprs(out, up, &up_sc, &u_typing, wildcard_qual, false);
@@ -593,6 +748,11 @@ pub(super) fn emit_shared_using_pair_rules(
 
     let require_unread =
         rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
+    let multiple_groups = pairs.first().is_some_and(|first| {
+        all_shared.is_some() || pairs.iter().any(|pair| pair.group_idx != first.group_idx)
+    });
+    let mut compact = (wide_typing.is_some() && multiple_groups && rel_specs.len() <= GROUP_SHIFT)
+        .then(|| SharedPost::new(dialect, rel_specs.len()));
     let mut nested = BTreeMap::new();
     let mut group_clauses: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut group_meta: BTreeMap<usize, (Vec<&TableSchema>, Vec<DiscoveredUsingCol>)> =
@@ -735,6 +895,7 @@ pub(super) fn emit_shared_using_pair_rules(
             &[],
             wide_typing,
             top,
+            &mut compact,
             &mut nested,
             |out, source, ending, budget| {
                 let finish = format!("{source}_chain_end");
@@ -800,6 +961,7 @@ pub(super) fn emit_shared_using_pair_rules(
             &[],
             wide_typing,
             true,
+            &mut compact,
             &mut nested,
             |out, f, ending, budget| {
                 if let Some(budget) = budget {
@@ -890,6 +1052,7 @@ pub(super) fn emit_shared_using_pair_rules(
             &handoffs,
             wide_typing,
             top,
+            &mut compact,
             &mut nested,
             |out, f, ending, budget| {
                 let mut branches = Vec::new();
@@ -922,6 +1085,9 @@ pub(super) fn emit_shared_using_pair_rules(
         if top {
             head_prefixes.push(up);
         }
+    }
+    if let (Some(compact), Some(base)) = (compact, wide_typing) {
+        compact.emit(out, base);
     }
     for (name, arms) in nested {
         let _ = writeln!(
