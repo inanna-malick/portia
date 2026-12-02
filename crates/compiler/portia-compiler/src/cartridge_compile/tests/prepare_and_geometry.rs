@@ -271,6 +271,16 @@ fn measured_sql_readouts_use_fit_competitors_and_preserve_independent_nonzero_mo
     assert!(measured["PROBE"].direction.is_none());
     assert_eq!(measured["READ"].direction,Some(vec![-1.,0.]));
     assert_eq!(serde_json::to_vec(&source).unwrap(),original);
+    let mut extra: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
+    let mut straddled = template.clone();
+    straddled.obligation_id = "payload_read_close_0_441".into();
+    extra.obligations.as_mut().unwrap().push(straddled);
+    let recorded = serde_json::to_vec(&extra).unwrap();
+    extra.hydrate_fit_readouts_for(std::path::Path::new("in-memory.json"), None,
+        |name| name != "payload_read_close_0_441").unwrap();
+    assert_eq!(extra.fit_evidence.measured_readouts["payload_left"], measured["payload_left"]);
+    assert!(!extra.fit_evidence.measured_readouts.contains_key("payload_read_close_0_441"));
+    assert_eq!(serde_json::to_vec(&extra).unwrap(), recorded);
     let mut guard_only: CompileCartridgeInputSpec = serde_json::from_slice(&original).unwrap();
     guard_only.fit_evidence.stages.get_mut("payload_left").unwrap()[0].fold=EvidenceFold::Guard;
     assert!(guard_only.hydrate_fit_readouts(std::path::Path::new("in-memory.json"),None).unwrap_err().to_string().contains("no fit-world competitor"));
