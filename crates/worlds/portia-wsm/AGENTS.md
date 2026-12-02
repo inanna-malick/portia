@@ -16,7 +16,7 @@
 
 ## Measurement contracts
 
-- Harvest draws fit roots from `CalibrationFit`. `--guard-roots` adds independent `InternalDev` roots. `--world-source quantitative` accepts `standard`, `gsm-hard` and `mixed` magnitude bands. Quantitative generation uses the Fit and Dev inventories.
+- Harvest draws fit roots from `CalibrationFit`. `--guard-roots` adds independent `InternalDev` roots. For `--world-source quantitative`, select `standard`, `gsm-hard` or `mixed` with `--magnitude-band`. Quantitative generation uses the Fit and Dev inventories.
 - `harvest_runner/boundary.rs` acquires the passing and failing endpoints of an observed quantitative intervention. Keep the latent root, prefix, grade and activation row together. `stance.rs` measures a configured habit and its same-family control. `--precommitment-files` binds registered cross-domain fragments to their declared duties.
 - Signed correction directions derive from fit measurements. Keep normalized MLP input, incoming residual and post-block outputs at their recorded token and hook. Downstream actuators require a fresh forward under their actual mounted predecessors. Preserve source hashes, intervention receipts, requested and resolved banks, and per-root fit/guard identities in the compiler input.
 - Epoch, BF16 and custody workers resolve lexical and stop boundaries through the loaded checkpoint tokenizer and stop profile. The padded output width and model name do not establish token eligibility. Use `src/wsm_cli/prompt.rs` for the checkpoint's prompt template and `src/wsm_cmd/register_mux.rs` for bank selection.

@@ -114,7 +114,7 @@ Staged physical histories in `lowering/staged/deflation.rs` carry the measured u
 
 The staged forward planner in `lowering/staged/online/relational.rs` binds both ends of a joint attention fit to the same physical precursor, checkpoint and registered token histories. It checks the staged activation sidecar again during fit preparation.
 
-`portia-cli compile --emit-rail-capture-request --materialize-rail-preview-width N` can create the requested producer checkpoint at an unused path. Rust independently rebuilds that allocated static preview before admitting a switched phase carrier.
+Given a `RailCapturePlan`, `portia-cli compile --input-json "$rail_plan" --emit-rail-capture-request --materialize-rail-preview-width "$slots" --out-json "$request"` creates the producer checkpoint at the unused path declared in the plan. Rust independently rebuilds the allocated static preview before admitting a switched phase carrier.
 
 `export_safetensors/pin_intent/phase.rs` derives a routed phase carrier from the installed layer-zero RMSNorm gain and the allocator’s exact `2 * probe_count` SwiGLU range. `verify_phase_carrier` independently reconstructs its preview from the installed checkpoint and checks the measured cold/warm physical receiver.
 
