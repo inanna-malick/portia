@@ -512,7 +512,8 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
             let payload = portia_core::MountPolicy::DynamicBank(CartridgeBank::ModePayload(mode));
             let repetition = SqlMeasurementDuty::ProseRepeatHeadwind { mode };
             let leaves: Vec<_> = measured.iter().filter(|leaf| leaf.duty.as_ref() == Some(&repetition)).collect();
-            if matches!(mode, Mode::Ask | Mode::Abstain | Mode::Result) {
+            let terminal = matches!(mode, Mode::Ask | Mode::Abstain | Mode::Result);
+            if terminal {
                 assert_eq!(leaves.len(), 1);
                 assert_eq!(leaves[0].mount, payload);
             } else {
@@ -520,7 +521,7 @@ fn bounded_placement_follows_scoped_twin_readers_and_bank_specific_motors() {
             }
             let plan_close = PayloadCorrectionDuty::PlanClose(mode);
             let leaf = measured.iter().find(|leaf| leaf.name == plan_close.leaf_name());
-            assert_eq!(leaf.map(|leaf| leaf.mount), (!post_think).then_some(
+            assert_eq!(leaf.map(|leaf| leaf.mount), (terminal && !post_think).then_some(
                 portia_core::MountPolicy::DynamicBank(CartridgeBank::ModePlan(mode))));
         }
         for (habit,name) in portia_core::domain::epistemic::CognitiveHabit::PRECOMMITMENT {
