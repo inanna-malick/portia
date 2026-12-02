@@ -412,7 +412,7 @@ pub(super) fn emit_analytical_select(
         let mut seen_names = Vec::new();
         let case = if dialect == SqlDialectKind::MySql { "-u" } else { "i-u" };
         let _ = writeln!(out, "anal_shadow_projection: K_SELECT SELECT_MODIFIER? anal_sc_res_col ( \",\" anal_sc_res_col ){{0,{}}} K_FROM", MAX_SELECT_PROJECTION_COLS - 1);
-        for rel in relations.iter().filter(|rel| rel.unscoped_wildcard_seen) {
+        for (ordinal, rel) in relations.iter().enumerate().filter(|(_, rel)| rel.unscoped_wildcard_seen) {
             let index = rel.schema_idx;
             let name = schemas[index].table_name.as_str();
             if name.is_empty() || !name.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
@@ -427,7 +427,7 @@ pub(super) fn emit_analytical_select(
             let later = format!("{ident} anal_cte_body");
             let _ = writeln!(out, "anal_declares_{index}: {first} ( \",\" anal_cte ){{0,2}} | anal_first_cte \",\" ( {later} ( \",\" anal_cte )? | anal_cte \",\" {later} )");
             let ending = if wide_read {
-                format!("( {ident} | {} ) ( aw_end::{:#x} | aw_shadow_alias_end )", rel.tbl_term_name, 1u64 << index)
+                format!("( {ident} | {} ) ( aw_end::{:#x} | aw_shadow_alias_end )", rel.tbl_term_name, 1u64 << ordinal)
             } else {
                 format!("({ident} | {}) anal_alias? anal_body_end", rel.tbl_term_name)
             };

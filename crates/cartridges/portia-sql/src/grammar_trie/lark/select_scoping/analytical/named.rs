@@ -123,6 +123,10 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
     // Each projection class returns to the clause tail inside its actual FROM
     // frame. Inner alias/derived scopes inherit the outer names for correlation.
     use super::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources};
+    let packed = relations.len() <= HOPS_BIT as usize;
+    if packed {
+        emit_compact_hops(out, relations);
+    }
     for (key, first_bare, first_other, first_decl, later_other, later_decl, max, required, alias, inherit, ends) in [
         ("bare", true, None, None, None, None, 0, 0, RequiredAlias::None, false, &["so", "ao"][..]),
         ("one", true, Some("aw_aliased"), Some("table_name"), None, None, 0, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
@@ -143,7 +147,11 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
         let decl = ScopedDeclarations { first: first_decl, later: later_decl, inherit_outer: inherit };
         for &end in ends {
             let entry = format!("aw_{key}_{end}");
-            chain.emit_scoped(out, &entry, relations, prefix, Some(&format!("aw_{end}")), decl);
+            if packed {
+                emit_compact_entry(out, &entry, key, end, max);
+            } else {
+                chain.emit_scoped(out, &entry, relations, prefix, Some(&format!("aw_{end}")), decl);
+            }
         }
     }
     out.push_str("wide_anal_on::_: aw_on::_ %if le(_, 0xffffffffffffffff)\n");
@@ -180,4 +188,76 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
         let _ = writeln!(out, "aw_alias_wild: {}\naw_body_wild: {}", base.join(" | "), body.join(" | "));
     }
     out.push_str("wide_anal_alias_inner_scalar::_: anal_inner_head ( anal_inner_value col_alias_opt K_FROM aw_inner_s::_ | anal_inner_agg col_alias_opt K_FROM aw_inner_a::_ | anal_inner_group_agg col_alias_opt K_FROM aw_inner_g::_ ) %if le(_, 0xffffffffffffffff)\nwide_anal_alias_inner_exists::_: anal_inner_head anal_inner_item ( \",\" anal_inner_item ){0,5} K_FROM aw_inner_where_only::_ %if le(_, 0xffffffffffffffff)\n");
+}
+
+// Up to 53 visible names fit beside a three-bit remaining-hop count, a
+// clause ending, a relation namespace and three flags. A larger catalog
+// uses Chain's explicit control states and all 64 native bits for names.
+const HOPS_BIT: u32 = 53;
+const END_BIT: u32 = 56;
+const SOURCE_BIT: u32 = 59;
+const NEED_ALIAS: u32 = 61;
+const NEED_JOIN: u32 = 62;
+const WITH_ON: u32 = 63;
+const ENDINGS: [&str; 8] = ["s", "a", "g", "w", "so", "ao", "where_only", "end"];
+
+fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: usize) {
+    let end = ENDINGS.iter().position(|&e| e == end).expect("analytical ending");
+    let (source, first, needs_alias, needs_join) = match key {
+        "bare" => (0, "bare", false, false),
+        "alias" => (0, "alias", false, false),
+        "one" | "phys" => (0, "physical", false, false),
+        "body" | "ctesingle" => (1, "body", false, false),
+        "derived" => (2, "derived", false, false),
+        "joined" => (0, "physical", true, true),
+        "inner" => (3, "inner", true, false),
+        _ => unreachable!("analytical source shape"),
+    };
+    let control = ((max as u64) << HOPS_BIT) | ((end as u64) << END_BIT)
+        | (source << SOURCE_BIT) | ((needs_alias as u64) << NEED_ALIAS)
+        | ((needs_join as u64) << NEED_JOIN);
+    if key == "inner" {
+        let _ = writeln!(out, "{name}::_: aw_first_{first}::bit_or({control:#x}) %if le(_, 0xffffffffffffffff)");
+    } else {
+        let _ = writeln!(out, "{name}: aw_first_{first}::{control:#x}");
+    }
+}
+
+fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
+    let fields = (1u64 << relations.len()) - 1;
+    let all = "le(_, 0xffffffffffffffff)";
+    let mut first = Vec::new();
+    let mut next = Vec::new();
+    let mut declared = Vec::new();
+    for (i, rel) in relations.iter().enumerate() {
+        let consumed = format!("{} aw_after::set_bit({i})", rel.tbl_term_name);
+        first.push(format!("( {consumed} ) %if {all}"));
+        next.push(format!("( {consumed} ) %if bit_clear({i})"));
+        declared.push(format!("( wide_alias_decl_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
+    }
+    let _ = writeln!(out, "aw_first_bare::_: {}\naw_next_bare::_: {}\naw_declare::_: {}",
+        first.join(" | "), next.join(" | "), declared.join(" | "));
+    for (name, body) in [
+        ("alias", "aw_aliased aw_after_alias::_ | table_name aw_declare::_"),
+        ("cte", "aw_cte aw_after_alias::_ | ANAL_OPEN_CTE aw_declare::_"),
+        ("derived", "aw_derived aw_after_alias::_ | aw_derived_query aw_declare::_"),
+        ("physical", "aw_first_bare::_ | aw_first_alias::_"),
+        ("body", "aw_first_physical::_ | aw_first_cte::_"),
+        ("inner", "aw_first_physical::_ | aw_first_derived::_"),
+    ] {
+        let _ = writeln!(out, "aw_first_{name}::_: ( {body} ) %if {all}");
+    }
+    // If the first correlated source is bare, its second source must have
+    // an alias. Other physical joins may defer the first alias to a later hop.
+    let _ = writeln!(out, "aw_next_source::_: aw_first_alias::_ %if {all} | aw_next_bare::_ %if or(ne([{SOURCE_BIT}:{NEED_ALIAS}], 3), bit_clear({NEED_ALIAS})) | aw_first_cte::_ %if eq([{SOURCE_BIT}:{NEED_ALIAS}], 1) | aw_first_derived::_ %if ge([{SOURCE_BIT}:{NEED_ALIAS}], 2)");
+    let _ = writeln!(out, "aw_join_op::_: ( JOIN_OP aw_next_source::set_bit({WITH_ON}) ) %if {all} | ( CROSS_JOIN aw_next_source::clear_bit({WITH_ON}) ) %if ne([{SOURCE_BIT}:{NEED_ALIAS}], 3)");
+    let _ = writeln!(out, "aw_after_alias::_: aw_after::clear_bit({NEED_ALIAS}) %if {all}\naw_after::_: ( wide_anal_on::bit_and({fields:#x}) aw_resume::_ ) %if bit_set({WITH_ON}) | aw_resume::_ %if bit_clear({WITH_ON})");
+    let mut resume = vec![format!("aw_join_op::decr([{HOPS_BIT}:{END_BIT}]) %if gt([{HOPS_BIT}:{END_BIT}], 0)")];
+    for (i, ending) in ENDINGS.iter().enumerate() {
+        resume.push(format!("aw_{ending}::bit_and({fields:#x}) %if and(eq([{END_BIT}:{SOURCE_BIT}], {i}), and(bit_clear({NEED_ALIAS}), or(bit_clear({NEED_JOIN}), lt([{HOPS_BIT}:{END_BIT}], {}))))", super::MAX_JOIN_HOPS));
+    }
+    let _ = writeln!(out, "aw_resume::_: {}", resume.join(" | "));
+    let wildcard_join = ((super::MAX_JOIN_HOPS as u64) << HOPS_BIT)
+        | (1u64 << SOURCE_BIT) | (1u64 << NEED_JOIN);
+    let _ = writeln!(out, "aw_body_s_1::_: aw_resume::bit_or({wildcard_join:#x}) %if {all}");
 }
