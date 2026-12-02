@@ -372,6 +372,10 @@ impl StageDriver for FileStageDriver<'_> {
             native.as_ref(),
         )?;
         let manifest = fitted.manifest.clone();
+        self.archive.fit_batches.push(portia_compiler::lowering::FrozenFitBatch {
+            receiver_groups: groups.clone(),
+            executable_sha256: manifest.physical_executable_sha256()?,
+        });
         self.completed.push((prepared, fitted));
         Ok(manifest)
     }
@@ -406,6 +410,7 @@ pub(super) fn run(
         layout: &layout,
     };
     let archive = StageEvidenceArchive {
+        fit_batches: Vec::new(),
         retained_groups: traversal.sparse_selection().cloned(),
         plan_sha256: layout.plan_sha256.clone(),
         checkpoint_config_sha256: layout

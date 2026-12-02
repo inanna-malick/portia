@@ -401,6 +401,7 @@ impl Sources {
             });
         }
         Ok(StageEvidenceArchive {
+            fit_batches: Vec::new(),
             retained_groups: None,
             plan_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(plan)?)),
             checkpoint_config_sha256: checkpoint.into(),

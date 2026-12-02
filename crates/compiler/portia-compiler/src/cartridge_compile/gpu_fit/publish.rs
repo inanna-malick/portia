@@ -224,6 +224,16 @@ pub fn realize_fitted_coefficients(
     prepared: &PreparedFit, files: Option<(&Path,&Path)>, installed: Option<&Path>,
     native: Option<&crate::cartridge_compile::category_v2::NativeRealization>,
 ) -> Result<FittedCandidate> {
+    let restore_order = |manifest:&mut WireCartridgeManifestJson| -> Result<()> {
+        if !prepared.partial {
+            if let Some(archive) = &prepared.stage_replay {
+                if let Some(frozen) = archive.frozen_candidate(&prepared.allocation, manifest)? {
+                    *manifest = frozen;
+                }
+            }
+        }
+        Ok(())
+    };
     let mut obligations=prepared.obligations.clone();
     let request=&prepared.request;
     let identity=&request.checkpoint.compatibility;
@@ -249,6 +259,7 @@ pub fn realize_fitted_coefficients(
     super::operations::phase::install(prepared,installed,&mut manifest)?;
     let Some((request_file,response_file))=files else {
         ensure!(request.stages.is_empty() && (native.is_some() || !prepared.phase_carriers.is_empty()),"missing numerical fit artifacts");
+        restore_order(&mut manifest)?;
         let interference = headwind::certify(prepared, native, installed, &mut manifest, &obligations, &mut BTreeMap::new())?;
         manifest.seal_physical_executable()?;
         return Ok(FittedCandidate{interference,verified_sha256:FittedCandidate::transaction_digest(request,&manifest,None)?,manifest,measurements:BTreeMap::new(),numerical:None});
@@ -393,6 +404,7 @@ pub fn realize_fitted_coefficients(
             installed:installed.context("semantic controls require the measured installed substrate")?,
         }.install(&mut manifest,&mut measurements)?;
     }
+    restore_order(&mut manifest)?;
     for op in &prepared.measured_kernels {
         let Some(stage) = request.stages.iter().find(|s| s.key == op.key) else {
             continue;
