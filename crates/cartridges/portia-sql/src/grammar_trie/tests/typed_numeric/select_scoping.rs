@@ -40,23 +40,23 @@ fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
                 lark_bpe_proptest::worker_parser_limits(),
             )
             .unwrap();
-            for (sql, valid) in [
-                ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", true),
-                ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id;", false),
-                ("SELECT shipments.id FROM shipments JOIN dispatches ON shipments.id = dispatches.id WHERE freight_bins.weight = 2;", false),
-                ("SELECT shipments.id FROM shipments JOIN dispatches ON freight_bins.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", false),
-                ("SELECT freight_bins.weight FROM shipments;", false),
-                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", true),
-                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments;", false),
-                ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id JOIN freight_bins ON dispatches.id=freight_bins.id;", true),
-                ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", false),
-                ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false),
-                ("SELECT s.id FROM shipments s JOIN dispatches d ON s.id = d.id WHERE \"FREIGHT_BINS\".weight = 2;", false),
+            for (sql, binds, accepted) in [
+                ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", true, true),
+                ("SELECT freight_bins.weight FROM shipments JOIN dispatches ON shipments.id = dispatches.id;", false, false),
+                ("SELECT shipments.id FROM shipments JOIN dispatches ON shipments.id = dispatches.id WHERE freight_bins.weight = 2;", false, false),
+                ("SELECT shipments.id FROM shipments JOIN dispatches ON freight_bins.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", false, false),
+                ("SELECT freight_bins.weight FROM shipments;", false, false),
+                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", true, true),
+                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments;", false, false),
+                ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id JOIN freight_bins ON dispatches.id=freight_bins.id;", true, true),
+                ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", false, true),
+                ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false, false),
+                ("SELECT s.id FROM shipments s JOIN dispatches d ON s.id = d.id WHERE \"FREIGHT_BINS\".weight = 2;", false, false),
             ] {
-                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
+                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds, "{sql}");
                 let verdict = verifier.verify_str_with_item_ceiling(sql, lark_bpe_proptest::worker_parser_limits().step_max_items).unwrap_or_else(|err| panic!("{tier:?} {sql}: {err}"));
                 eprintln!("{tier:?} {sql}: {verdict:?}");
-                assert_eq!(verdict.is_accepted(), valid, "{tier:?} {sql}");
+                assert_eq!(verdict.is_accepted(), accepted, "{tier:?} {sql}");
             }
         }
     }
@@ -77,6 +77,59 @@ fn physical_qualifiers_follow_the_visible_from_frame_under_qwen_masks() {
             std::env::var_os("PORTIA_REQUIRE_QWEN_TOKENIZER").is_none(),
             "Qwen tokenizer fixture required"
         );
+    }
+}
+
+/// Keep the fifth disclosure from narrowing valid SQL. Source checks for a
+/// complex projected expression move to the binder on this boundary.
+#[test]
+fn fifth_disclosure_keeps_direct_owners_and_binds_arithmetic_before_execution() {
+    let missing = "SELECT SUM(t1.v*t3.v) FROM t1 JOIN t2 ON t1.id=t2.id;";
+    let late_join = "SELECT SUM(t1.v*t3.v) FROM t1 JOIN t2 ON t1.id=t2.id JOIN t3 ON t2.id=t3.id;";
+    let (_, closing) = portia_core::relay::format_assistant_turn_payload_framing("", Mode::Read, "");
+
+    for count in [4, 5] {
+        let ddl = (1..=count)
+            .map(|i| format!(
+                "CREATE TABLE t{i}(id INTEGER PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO t{i} VALUES(1,{i});"
+            ))
+            .collect::<String>();
+        let mut driver = crate::LiveSqlSessionDriver::from_setup_sql(
+            &ddl, portia_core::SessionWritePolicy::ConfirmWrites,
+        ).unwrap();
+        driver.mark_all_tables_probed().unwrap();
+        let (_, schemas) = driver.inspect_epistemic_schema_state().unwrap();
+        assert_eq!(schemas.len(), count);
+        let source = extract_lark(driver.payload_grammar_spec(Mode::Read).unwrap());
+        let limits = lark_bpe_proptest::worker_parser_limits();
+        let verifier = GrammarVerifier::with_limits(
+            synthetic_sql_tokenizer(), GrammarUnderTest::Lark(source), limits.clone(),
+        ).unwrap();
+        for (sql, accepted) in [
+            (missing, count == 5),
+            (late_join, true),
+            ("SELECT t3.v FROM t1 JOIN t2 ON t1.id=t2.id;", false),
+            ("SELECT t1.v,t3.v FROM t1 JOIN t2 ON t1.id=t2.id;", false),
+            ("SELECT t3.v,t1.v FROM t1 JOIN t2 ON t1.id=t2.id;", false),
+            ("SELECT t1.v,t3.v FROM t1 JOIN t2 ON t1.id=t2.id JOIN t3 ON t2.id=t3.id;", true),
+            ("SELECT t3.* FROM t1 JOIN t2 ON t1.id=t2.id;", false),
+            ("SELECT SUM(t1.v*t3.unknown_field) FROM t1 JOIN t3 ON t1.id=t3.id;", false),
+            ("SELECT t1.v FROM t1 JOIN t2 ON t3.id=t2.id JOIN t3 ON t2.id=t3.id;", false),
+        ] {
+            let body = format!("{sql}{closing}");
+            let verdict = verifier.verify_str_with_item_ceiling(&body, limits.step_max_items).unwrap();
+            assert_eq!(verdict.is_accepted(), accepted, "tables={count} {sql}: {verdict:?}");
+        }
+        assert!(crate::bind_sql_for_dialect(missing, SqlDialectKind::Sqlite, Some(&schemas)).is_err());
+        let rejected = driver.execute_turn(Mode::Read, missing, |_| unreachable!());
+        assert!(!rejected.ok);
+        assert!(rejected.error.unwrap().starts_with("GrammarTrieValidationError:"));
+        assert_eq!(driver.task_db_reads_executed(), 0);
+
+        let accepted = driver.execute_turn(Mode::Read, late_join, |_| unreachable!());
+        assert!(accepted.ok, "{accepted:?}");
+        assert_eq!(driver.task_db_reads_executed(), 1);
+        assert_eq!(driver.session_last_read_rows(), &[vec![serde_json::json!(3)]]);
     }
 }
 
@@ -265,7 +318,7 @@ fn multi_operand_physical_projection_qwen_masks() {
                 "missing",
                 "SELECT SUM(t1.a*t3.b) FROM t1 JOIN t2 ON t1.id=t2.id;",
                 false,
-                false,
+                true,
             ),
             (
                 "late_join",
