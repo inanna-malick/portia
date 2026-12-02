@@ -170,6 +170,7 @@ def _resolve_token_spans(
     tok_spans: List[Tuple[str, str, List[int]]] = []
     decoder = IncrementalUtf8Decoder()
     piece = None
+    thinking_close = None
 
     previous_phase = None
     for sp in raw_spans:
@@ -186,7 +187,15 @@ def _resolve_token_spans(
             else:
                 if piece is None:
                     piece = _checkpoint_pieces(tokenizer)
-                decoded = decoder.decode(b"".join(map(piece, ids)))
+                    thinking_close = tokenizer.get_added_vocab().get("</think>")
+                if phase == "ThinkingBody" and thinking_close in ids:
+                    if ids[-1] != thinking_close or thinking_close in ids[:-1]:
+                        raise ValueError("recorded SQL thinking tokens follow the native close")
+                    decoded = decoder.decode(b"".join(map(piece, ids[:-1])))
+                    decoder.reset()
+                    decoded += decoder.decode(piece(thinking_close))
+                else:
+                    decoded = decoder.decode(b"".join(map(piece, ids)))
             if decoded != sp.text:
                 raise ValueError("recorded SQL span bytes disagree with the checkpoint token IDs")
         previous_phase = phase

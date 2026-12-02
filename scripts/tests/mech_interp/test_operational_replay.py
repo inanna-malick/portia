@@ -28,6 +28,13 @@ class ByteTokenizer:
         return b"".join(reverse[i] if i in reverse else bytes([i]) for i in ids).decode()
 
 
+class PostTokenizer(ByteTokenizer):
+    special = {**ByteTokenizer.special, '</think>': 259}
+
+    def __len__(self):
+        return 260
+
+
 def native_capture(post):
     prompt = '<|im_start|>user\nデータ<|im_end|>\n'
     thought = '<|im_start|>assistant\n<think>\n確認\n</think>'
@@ -135,12 +142,6 @@ def observation_capture(post):
 
 class OperationalReplayTests(unittest.TestCase):
     def test_budget_forced_thought_owns_the_last_incomplete_utf8_bpe(self):
-        class PostTokenizer(ByteTokenizer):
-            special = {**ByteTokenizer.special, '</think>': 259}
-
-            def __len__(self):
-                return 260
-
         meta = native_capture(True)
         opener = '<|im_start|>assistant\n<think>\n'
         ids = [*opener.encode(), 0xC3, 259]
@@ -161,6 +162,24 @@ class OperationalReplayTests(unittest.TestCase):
         emission.update(token_ids=[], span_tokens=[len(opener), len(opener)])
         with self.assertRaisesRegex(ValueError, 'forced Post closer'):
             load_operational_tapes(meta, PostTokenizer())
+
+    def test_xray_preserves_open_thinking_bpe_before_the_native_close(self):
+        from mech_interp.branch_tree_xray import BranchWireSpan, _resolve_token_spans
+
+        source = BranchWireSpan('ThinkingStance', 'Base', 'x', 'current:think', (120, 0xC3), 'ThinkingBody')
+        close = source._replace(text='</think>', token_ids=(259,))
+        prefill = source._replace(text='[MODE:', token_ids=tuple(b'[MODE:'), recorded_phase='PostThinkingPrefill')
+        def resolve(spans):
+            return _resolve_token_spans(PostTokenizer(), '', spans, max_tokens=0)
+
+        self.assertEqual([r[-1] for r in resolve([source, close, prefill])], [[120, 0xC3], [259], list(b'[MODE:')])
+        grouped = close._replace(text='x</think>', token_ids=(120, 0xC3, 259))
+        self.assertEqual(resolve([grouped])[0][-1], [120, 0xC3, 259])
+        for bad in (source._replace(token_ids=(0xC3, 120)), close._replace(token_ids=(259, 0xC3))):
+            with self.assertRaises(ValueError):
+                resolve([bad, close])
+        with self.assertRaisesRegex(ValueError, 'unfinished UTF-8'):
+            resolve([source, prefill])
 
     def test_exact_bpe_and_distinct_english_ledge_scopes(self):
         for post in (False, True):
