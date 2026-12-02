@@ -176,9 +176,9 @@ def compute_layer_by_token_patchscope_grid(
             if bank != active:
                 mounter.mount(bank)
                 active = bank
-            out = model(input_ids=_pkg.torch.tensor([token_ids], device=device), past_key_values=past,
+            out = model(input_ids=_pkg.torch.tensor([token_ids], device=device), cache=past,
                         use_cache=True, logits_to_keep=1)
-            past = out.past_key_values
+            past = out.cache
         out_logits = out.logits[0, -1].detach().float()
     ids_tail = [tid for span in spans for tid in span.token_ids][-tail_tokens:]
     tok_labels = [repr(tokenizer.decode([tid]))[1:-1] for tid in ids_tail]
@@ -252,7 +252,6 @@ def render_3way_patchscope_and_dla_card(
             g["diff_grid"],
             ax=ax_hm,
             cmap="RdBu_r",
-            center=0.0,
             vmin=-12.0,
             vmax=12.0,
             annot=annot_arr,

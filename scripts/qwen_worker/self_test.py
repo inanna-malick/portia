@@ -57,16 +57,16 @@ def run_self_test() -> dict[str, Any]:
             self.model = type("Inner", (), {"layers": [_mk_layer() for _ in range(4)]})()
 
         def __call__(
-            self, input_ids: Any, past_key_values: Any = None, use_cache: bool = True, logits_to_keep: int = 1
+            self, input_ids: Any, cache: Any = None, use_cache: bool = True, logits_to_keep: int = 1
         ) -> Any:
-            del past_key_values, logits_to_keep
+            del cache, logits_to_keep
             flat = [int(x) for x in input_ids[0].tolist()]
             for idx, lyr in enumerate(self.model.layers):
                 lyr.post_attention_layernorm(torch.full((1, max(1, len(flat)), 8), float(idx + 1), dtype=torch.float32))
             self.calls.append({"input_ids": flat, "bank": self.ref.active_bank_name})
             logits = torch.full((1, 1, logits_vocab), -10.0, dtype=torch.float32)
             logits[0, 0, 11], logits[0, 0, 22] = 5.0, 3.0
-            return type("Out", (), {"past_key_values": {"ids": flat} if use_cache else None, "logits": logits})()
+            return type("Out", (), {"cache": {"ids": flat} if use_cache else None, "logits": logits})()
 
     w = QwenStdioWorker.__new__(QwenStdioWorker)
     w.__dict__.update(

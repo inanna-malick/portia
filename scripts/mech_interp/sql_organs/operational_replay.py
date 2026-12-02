@@ -5,6 +5,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from hashlib import sha256
+from inspect import signature
 import json
 import re
 
@@ -661,6 +662,8 @@ def replay_token_spans(model, spans, mount, observed, *, logits_at=None):
     past = None
     output = None
     device = next(model.parameters()).device
+    parameters = signature(model.forward).parameters
+    cache_key = "past_key_values" if "past_key_values" in parameters and "cache" not in parameters else "cache"
     for label, bank, ids in spans:
         if not len(ids):
             raise ValueError("cannot replay an empty token span")
@@ -668,10 +671,10 @@ def replay_token_spans(model, spans, mount, observed, *, logits_at=None):
         tokens = torch.tensor([ids], dtype=torch.long, device=device)
         consumed += len(ids)
         if decoder is not None and consumed not in logits_at:
-            output = decoder(input_ids=tokens, past_key_values=past, use_cache=True)
+            output = decoder(input_ids=tokens, cache=past, use_cache=True)
         else:
-            output = model(input_ids=tokens, past_key_values=past, use_cache=True, logits_to_keep=1)
-        past = output.past_key_values
+            output = model(input_ids=tokens, **{cache_key: past}, use_cache=True, logits_to_keep=1)
+        past = getattr(output, cache_key)
         if past is None:
             raise ValueError(f"checkpoint returned no recurrent cache on {actual_bank}")
         observed(label, actual_bank, tokens, output)

@@ -311,11 +311,11 @@ class _KvSlotLifecycle:
                     with self.torch.no_grad():
                         out = self.model(
                             input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
-                            past_key_values=pkv_acc,
+                            cache=pkv_acc,
                             use_cache=True,
                             logits_to_keep=1,
                         )
-                    pkv_acc = out.past_key_values
+                    pkv_acc = out.cache
                     logits_acc = out.logits[0, -1, :]
                     last_b = self.active_bank
                     staged_reprefill.record_tokens(chunk_ids, b_key)

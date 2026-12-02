@@ -52,11 +52,11 @@ class _TokenGeneration:
             with self.torch.no_grad():
                 out = self.model(
                     input_ids=self.torch.tensor([chunk_ids], dtype=self.torch.long, device=self.device),
-                    past_key_values=pkv_acc,
+                    cache=pkv_acc,
                     use_cache=True,
                     logits_to_keep=1,
                 )
-            pkv_acc = out.past_key_values
+            pkv_acc = out.cache
             last_logits = out.logits[0, -1, :]
         return pkv_acc, last_logits
 
@@ -124,11 +124,11 @@ class _TokenGeneration:
             with self.torch.no_grad():
                 out = self.model(
                     input_ids=self.torch.tensor([forward_ids], dtype=self.torch.long, device=self.device),
-                    past_key_values=pkv_base,
+                    cache=pkv_base,
                     use_cache=True,
                     logits_to_keep=1,
                 )
-            slot.past_key_values, slot.last_logits = out.past_key_values, out.logits[0, -1, :]
+            slot.past_key_values, slot.last_logits = out.cache, out.logits[0, -1, :]
             slot.last_captured_layers.clear()
             slot.last_logits_bank = self.active_bank
             slot.kv_banks_sha256 = getattr(self, "_mounted_banks_sha256", None)
@@ -346,11 +346,11 @@ class _TokenGeneration:
             with self.torch.no_grad():
                 out = self.model(
                     input_ids=self.torch.tensor([[final_tid]], dtype=self.torch.long, device=self.device),
-                    past_key_values=pkv_prefix,
+                    cache=pkv_prefix,
                     use_cache=True,
                     logits_to_keep=1,
                 )
-            slot.past_key_values = out.past_key_values
+            slot.past_key_values = out.cache
             slot.last_logits = out.logits[0, -1, :]
             slot.last_captured_layers.clear()
             eff_label = effective_logits_bank if effective_logits_bank is not None else self.active_bank

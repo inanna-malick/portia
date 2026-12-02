@@ -173,7 +173,6 @@ def render_deltanet_householder_erasure_vs_gqa_card(
         mat_d,
         ax=ax_d,
         cmap="RdBu_r",
-        center=0.0,
         vmin=-vmax_d,
         vmax=vmax_d,
         annot=annot_d,

@@ -261,7 +261,6 @@ def render_deltanet_state_dynamics_figure(
         _pkg.np.clip(mat_d, -0.45, 0.45),
         ax=ax_d,
         cmap="RdBu_r",
-        center=0.0,
         vmin=-0.38,
         vmax=0.38,
         annot=annot_d,

@@ -434,7 +434,6 @@ def render_payload_bpe_divergence_card(
             g["diff_grid"],
             ax=ax_hm,
             cmap="RdBu_r",
-            center=0.0,
             vmin=-10.0,
             vmax=10.0,
             annot=_pkg.np.array(g["top1_grid"], dtype=object),

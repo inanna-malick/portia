@@ -278,10 +278,10 @@ class _ToyVLMWrappedQwen35(nn.Module):
         input_ids: torch.Tensor,
         output_hidden_states: bool = False,
         use_cache: bool = False,
-        past_key_values: object = None,
+        cache: object = None,
         logits_to_keep: int | None = None,
     ) -> SimpleNamespace:
-        del use_cache, past_key_values
+        del use_cache, cache
         lm = self.model.language_model
         h = lm.embed_tokens(input_ids)
         hs = [h] if output_hidden_states else None
@@ -296,7 +296,7 @@ class _ToyVLMWrappedQwen35(nn.Module):
         return SimpleNamespace(
             logits=logits,
             hidden_states=tuple(hs) if hs is not None else None,
-            past_key_values=None,
+            cache=None,
         )
 
 

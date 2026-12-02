@@ -443,7 +443,7 @@ def _cached_replay(model, mounter, manifest, ids, spans, *, fixture, observe=Non
     pending = iter(spans)
     def after_span(_, args, output):
         span = next(pending)
-        cache = getattr(output, 'past_key_values', None)
+        cache = getattr(output, 'cache', None)
         if cache is None:
             raise Machine1ReplayError(f'{fixture}: {span.bank} {span.role} tokens [{span.start}, {span.stop}) '
                                       'requires a recurrent cache')

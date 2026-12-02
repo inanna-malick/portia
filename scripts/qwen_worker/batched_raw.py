@@ -500,14 +500,14 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
                 input_ids=inp_prefill,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=None,
+                cache=None,
                 use_cache=max_new_tokens > 0,
                 logits_to_keep=1,
             )
             cur_logits = pre_out.logits[:, -1, :]
             if mux is not None and not bool(torch.isfinite(cur_logits).all()):
                 raise RuntimeError("Enabled mux bank produced non-finite prefill logits")
-            pkv = pre_out.past_key_values
+            pkv = pre_out.cache
 
             cur_emit_act: torch.Tensor | None = None
             cur_cmask: torch.Tensor | None = None
@@ -637,11 +637,11 @@ def generate_raw_tokens_batch_qwen(engine: Any, req: dict[str, Any]) -> dict[str
                     input_ids=inp_step,
                     attention_mask=attention_mask,
                     position_ids=cur_pos,
-                    past_key_values=pkv,
+                    cache=pkv,
                     use_cache=True,
                     logits_to_keep=1,
                 )
-                pkv = step_out.past_key_values
+                pkv = step_out.cache
                 cur_logits = step_out.logits[:, -1, :]
                 if mux is not None and not bool(torch.isfinite(cur_logits[torch.tensor(alive_list, device=dev)]).all()):
                     raise RuntimeError("Enabled mux bank produced non-finite decode logits")
