@@ -152,6 +152,7 @@ pub(super) fn verify_entry(
 pub(super) struct Turn<'a> {
     pub payload: String,
     pub fork: usize,
+    pub plan_spans: Option<std::ops::Range<usize>>,
     pub payload_spans: std::ops::Range<usize>,
     pub next: usize,
     pub observation: Option<&'a EpisodeWireSpan>,
@@ -332,6 +333,10 @@ pub(super) fn verify_turn<'a>(
     Ok(Turn {
         payload,
         fork: start + fork,
+        plan_spans: records.iter().position(|s| s.phase == RelayPhase::PlanBody).map(|first| {
+            let len = records[first..].iter().take_while(|s| s.phase == RelayPhase::PlanBody).count();
+            start + first..start + first + len
+        }),
         payload_spans: start + opening_payload..start + closing_payload + 1,
         next: idx,
         observation,

@@ -429,6 +429,34 @@ fn process_room(
                     &correction, &report, None)?;
             }
         }
+        if let Some(prose::ProseCorrection { subspan, first_repeat_byte,
+            reference_payload: Some(reference_payload), property }) = prose::observe(
+                &mut rows.prose, tree, node, &driver, &pre, &history, &earlier, t, &turn.payload,
+                &spans, idx..turn.next, tokenizer, h.wire_style, h.active_trajectory_id,
+                sha, &room.transcript_sha256,
+            )?
+        {
+            let correction = RolloutCorrection { reference_payload, property: property.into() };
+            let (duty, section, grammar, observed) = match subspan {
+                prose::ProseSpan::Plan => (
+                    PayloadCorrectionDuty::PlanClose(mode),
+                    turn.plan_spans.clone().context("prose teacher nominated a missing Base plan")?,
+                    portia_core::GrammarCartridgeSpec::lark(portia_core::relay::PLAN_BODY_SINGLE_LINE_LARK),
+                    format!(" {}", t.plan),
+                ),
+                prose::ProseSpan::Payload => {
+                    let duty = match mode {
+                        Mode::Ask => PayloadCorrectionDuty::AskClose,
+                        Mode::Result => PayloadCorrectionDuty::ResultClose,
+                        Mode::Abstain => PayloadCorrectionDuty::AbstainClose,
+                        Mode::Probe | Mode::Read | Mode::Write => anyhow::bail!("prose teacher outside terminal bank"),
+                    };
+                    (duty, turn.payload_spans.clone(), driver.payload_grammar_spec(mode)?, turn.payload.clone())
+                }
+            };
+            rows.payload.record(h, tokenizer, &driver, duty, grammar, &spans, section, &observed,
+                &correction, &report, Some(first_repeat_byte))?;
+        }
         replay::execute(&mut driver, t, &turn.payload, ui, turn.observation, node)?;
         if i + 1 < rec.turns.len() {
             ensure!(
