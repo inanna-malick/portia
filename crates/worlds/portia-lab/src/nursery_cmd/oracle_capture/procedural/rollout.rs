@@ -10,7 +10,7 @@ use crate::nursery_cmd::scenario_tree::{
     self, ProceduralTreeSweepReport, RecordedSqlSource, ReportSchemaVersion, ScenarioNodeReceipt,
 };
 use anyhow::{ensure, Context, Result};
-use portia_compiler::{cartridge_compile::gpu_fit::{RolloutRowSource, SqlRolloutGate}, lowering::CaptureBankSpan};
+use portia_compiler::{cartridge_compile::gpu_fit::{AcquisitionMount, RolloutRowSource, SqlRolloutGate}, lowering::CaptureBankSpan};
 use portia_core::{CartridgeBank, Mode, WireBankKey};
 use portia_nursery::procedural_sql::{
     EvidenceTurn, ObservedTurnStep, PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree,
@@ -78,6 +78,7 @@ pub(super) struct RolloutCorrection {
 
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct Rows {
+    pub(super) acquisition: Option<AcquisitionMount>,
     pub(in crate::nursery_cmd::oracle_capture) payload: payload::PayloadRows,
     pub(super) prose: prose::Rows,
     pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
@@ -162,6 +163,7 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
     setup: &super::super::HarvestGeometrySetup,
     units: &[ProceduralHarvestWorkUnit],
     reports: &RegisteredReports,
+    cartridge: &portia_core::CartridgeRequestSpec,
 ) -> Result<Rows> {
     let mut rows = Rows::default();
     if reports.reports.is_empty() { return Ok(rows); }
@@ -171,11 +173,35 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         .as_ref()
         .context("rollout import requires original worker")?;
     let source = RecordedSqlSource::measure(&worker.provenance, &installed)?;
+    let provenance = &worker.provenance;
+    let mounted_sha = provenance.cartridge_sha256.clone();
+    let measured = provenance.measured_hello.as_ref().context("missing original worker hello")?;
+    let acquisition = match (&mounted_sha, provenance.cartridge_mounted) {
+        (None, false) => {
+            ensure!(measured.mounted_banks_sha256.is_none() && provenance.bank_release.is_none()
+                && provenance.cartridge_path.as_deref().is_none_or(portia_core::CartridgeRequestSpec::is_unpatched_sentinel),
+                "stock rollout source reported a mounted cartridge or physical bank fingerprint");
+            AcquisitionMount::stock(installed.sha256)?
+        }
+        (Some(sha), true) => {
+            let path = match cartridge {
+                portia_core::CartridgeRequestSpec::ExplicitFile(path) => Some(path.as_path()),
+                _ => provenance.cartridge_path.as_deref().map(Path::new),
+            }.with_context(|| format!("mounted rollout requires the original source manifest {sha}; supply its local copy with --cartridge"))?;
+            let manifest = std::fs::read_to_string(path).with_context(|| format!(
+                "source manifest {sha} unavailable at {}; supply the exact local acquisition manifest with --cartridge", path.display()))?;
+            AcquisitionMount::mounted(installed.sha256, sha.clone(), measured.mounted_banks_sha256.clone()
+                .context("mounted rollout lacks the original worker's physical bank fingerprint")?, manifest)?
+        }
+        _ => anyhow::bail!("inconsistent original worker mount flag and acquisition manifest fingerprint"),
+    };
+    rows.acquisition = Some(acquisition);
     let mut trees = BTreeMap::new();
     for unit in units {
         ensure!(trees.insert(unit.tree.tree_id.as_str(), unit).is_none(), "duplicate rollout world binding");
     }
     for (sha, registered) in &reports.reports {
+        ensure!(registered.report.cartridge_sha256 == mounted_sha, "rollout report and original worker have different acquisition manifests");
         collect_report(harvester, setup, &trees, sha, registered, &source, &mut rows)?;
         rows.reports.insert(sha.clone(), registered.bank_sha256.clone());
     }

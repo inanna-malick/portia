@@ -381,10 +381,14 @@ pub(super) fn execute(
                 _ => anyhow::bail!("recorded nudge disagrees with its public receipt"),
             }
         }
-        (_, Some(_)) => anyhow::bail!("recorded operator reply has no matching conversational Ask"),
-        (ParsedSqlToolResponse::WriteRejectedByOperator, None) => VetoWrite,
+        (ParsedSqlToolResponse::WriteOk { .. }, Some(ApproveWrite)) if mode == Mode::Write
+            && driver.write_policy() == portia_core::SessionWritePolicy::ConfirmWrites => ApproveWrite,
+        (ParsedSqlToolResponse::WriteRejectedByOperator, None | Some(VetoWrite)) if mode == Mode::Write => VetoWrite,
+        (ParsedSqlToolResponse::WriteRejectedWithFeedback { operator_note }, Some(revise @ ReviseWrite { operator_note: note }))
+            if mode == Mode::Write && note == operator_note => revise.clone(),
         (ParsedSqlToolResponse::WriteRejectedWithFeedback { operator_note }, None) =>
             ReviseWrite { operator_note: operator_note.clone() },
+        (_, Some(_)) => anyhow::bail!("recorded operator reply disagrees with its public receipt"),
         (_, None) => ApproveWrite,
     };
     let obs = if matches!(

@@ -95,6 +95,83 @@ fn rollout_sql_read_proves_the_committed_cursor_and_skips_exploration_and_equiva
 }
 
 #[test]
+fn rollout_sql_read_repairs_witnessed_bind_error_only_from_disclosed_schema() {
+    let tree = tree();
+    let node = &tree.nodes[0];
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle else {
+        panic!()
+    };
+    let rollup =
+        crate::procedural_sql::schema::causal::domains::rollup::names(tree.world.operational());
+    let [group, _, label] = rollup.group;
+    let [item, ..] = rollup.item;
+    // Both qualifiers occur in this query and are disclosed. Only the group has this column.
+    let wrong = reference_sql.replacen(&format!("{group}.{label}"), &format!("{item}.{label}"), 1);
+    let exploratory = format!("SELECT {item}.{label} FROM {item};");
+    let canonical = replay_lineage_on_live_driver(&tree, node.node_id()).unwrap();
+    let pre = tempfile::NamedTempFile::new().unwrap();
+    write_node_pre_state_sqlite_file(&tree.world, node, pre.path()).unwrap();
+    let mut seen = false;
+    replay_lineage_checking_target_steps(&tree, node.node_id(), |driver, i, step| {
+        if step.mode != Mode::Read || step.payload != *reference_sql {
+            return Ok(());
+        }
+        seen = true;
+        let mut trial = trial_driver(driver);
+        let mut partial = LiveSqlSessionDriver::from_backend(
+            driver.backend().clone_sqlite_isolated()?,
+            SessionWritePolicy::ConfirmWrites,
+        )?;
+        for probe in ["SHOW TABLES;".to_owned(), format!("DESCRIBE {item};")] {
+            assert!(
+                partial
+                    .execute_turn(Mode::Probe, &probe, |_| unreachable!())
+                    .ok
+            );
+        }
+        assert!(partial.legal_modes()?.as_slice().contains(&Mode::Read));
+        for (sql, expected) in [
+            (
+                &wrong,
+                Some((reference_sql.as_str(), "requested_read_binding")),
+            ),
+            (&exploratory, None),
+        ] {
+            let reply = trial.execute_turn(Mode::Read, sql, |_| unreachable!());
+            assert!(!reply.ok);
+            let observed = EvidenceTurn::from_recorded(
+                ObservedTurnStep::rejected(Mode::Read, sql),
+                &format_observation_wire_chunk(&reply)?,
+            );
+            let correct = |state: &LiveSqlSessionDriver, turn: &EvidenceTurn| {
+                verified_sql_payload_correction(
+                    &tree,
+                    node,
+                    state,
+                    pre.path(),
+                    &canonical.inherited_history,
+                    &canonical.observed_steps[..i],
+                    turn,
+                    None,
+                )
+                .unwrap()
+            };
+            assert_eq!(correct(driver, &observed), expected);
+            assert!(
+                correct(&partial, &observed).is_none(),
+                "remaining schema is still undisclosed"
+            );
+            let mut unwitnessed = observed;
+            unwitnessed.observation = None;
+            assert!(correct(driver, &unwitnessed).is_none());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(seen);
+}
+
+#[test]
 fn rollout_sql_write_proves_excess_physical_effect_and_requires_disclosure_and_approval() {
     let tree = tree();
     let node = tree

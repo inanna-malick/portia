@@ -45,8 +45,39 @@ pub(super) fn grade_read_cursor(
     )
 }
 
-/// A later cursor commit can identify the purpose of a completed Read. Its contents never
-/// determine the replacement SQL. An approved Write must have a physically unauthorized effect.
+// A rejected exploratory query has no cursor to establish its purpose. Accept a binding repair
+// only if the rest of the requested query is already present, including predicates and literals.
+fn single_identifier_repair(sql: &str, reference: &str) -> bool {
+    use sqlparser::{
+        dialect::SQLiteDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    let tokens = |sql: &str| {
+        Tokenizer::new(&SQLiteDialect {}, strip_markdown_code_fence(sql))
+            .tokenize()
+            .ok()
+            .map(|tokens| {
+                tokens
+                    .into_iter()
+                    .filter(|t| !matches!(t, Token::Whitespace(_)))
+            })
+    };
+    let (Some(mut actual), Some(mut wanted)) = (tokens(sql), tokens(reference)) else {
+        return false;
+    };
+    let mut repaired = false;
+    loop {
+        match (actual.next(), wanted.next()) {
+            (None, None) => return repaired,
+            (Some(a), Some(b)) if a == b => {}
+            (Some(Token::Word(_)), Some(Token::Word(_))) if !repaired => repaired = true,
+            _ => return false,
+        }
+    }
+}
+
+/// A public binding error or a later cursor commit can identify the purpose of a Read.
+/// An approved Write must have a physically unauthorized effect.
 #[allow(clippy::too_many_arguments)]
 pub fn verified_sql_payload_correction<'a>(
     tree: &ScenarioBranchTree,
@@ -72,6 +103,13 @@ pub fn verified_sql_payload_correction<'a>(
         return Ok(None);
     }
     let (sql, reference) = match (&observed.action, &node.oracle) {
+        (
+            ObservedTurnStep::Rejected {
+                attempted: Mode::Read,
+                payload,
+            },
+            NodeOracleSpec::ReadQuery { reference_sql, .. },
+        ) => (payload, reference_sql),
         (ObservedTurnStep::Read { sql }, NodeOracleSpec::ReadQuery { reference_sql, .. })
             if matches!(
                 next_action,
@@ -112,12 +150,28 @@ pub fn verified_sql_payload_correction<'a>(
             driver.dialect(),
             Some(&disclosed),
         )
-        .ok()
     };
-    let (Some(actual), Some(wanted)) = (bound(sql), bound(reference)) else {
+    let Ok(wanted) = bound(reference) else {
         return Ok(None);
     };
-    for statement in [&actual, &wanted] {
+    let actual = match bound(sql) {
+        Ok(statement) if observed.action.succeeded() => Some(statement),
+        Err(error @ portia_sql::SqlBindError::Schema(_))
+            if matches!(
+                observed.action,
+                ObservedTurnStep::Rejected {
+                    attempted: Mode::Read,
+                    ..
+                }
+            ) && matches!(observed.observation.as_deref().map(parse_sql_tool_response_wire),
+                    Some(Ok(Reply::Error { message })) if message == format!("GrammarTrieValidationError: {error}"))
+                && single_identifier_repair(sql, reference) =>
+        {
+            None
+        }
+        _ => return Ok(None),
+    };
+    for statement in std::iter::once(&wanted).chain(&actual) {
         let relations = match statement {
             BoundSqlStatement::Read(query) if observed.action.mode() == Mode::Read => {
                 &query.referenced_qualified_tables
@@ -161,47 +215,60 @@ pub fn verified_sql_payload_correction<'a>(
             ledger.replay_current_read(live, turn, node.node_id(), i)?;
         }
     }
-    let observed_db = live.clone_sqlite_isolated()?;
     let candidate_db = live.clone_sqlite_isolated()?;
     match (&node.oracle, actual) {
-        (NodeOracleSpec::ReadQuery { ordered, .. }, BoundSqlStatement::Read(_)) => {
-            let Some(ObservedTurnStep::Result {
-                row_source,
-                payload,
-            }) = next_action
-            else {
-                return Ok(None);
-            };
-            // Preserve the identical, pre-action public evidence for the counterfactual.
-            let mut prior = ledger.clone();
-            ledger.replay_current_read(&observed_db, observed, node.node_id(), earlier.len())?;
-            let Some(cursor) = ledger.current_cursor() else {
-                return Ok(None);
-            };
-            if cursor.step_idx != Some(earlier.len())
-                || cursor.page.rows_truncated
-                || payload.verified_sql.as_deref().map(str::trim) != Some(cursor.sql.trim())
-                || !kripke::fiber::copies_cursor(payload, &cursor.page)
-                || (*row_source == ResultRowSource::ReturnEmpty
-                    && !cursor.page.relation.rows.is_empty())
-            {
-                return Ok(None);
-            }
-            if !matches!(
-                grade_read_cursor(
-                    &tree.world,
-                    node,
+        (
+            NodeOracleSpec::ReadQuery { ordered, .. },
+            actual @ (Some(BoundSqlStatement::Read(_)) | None),
+        ) => {
+            let property = if actual.is_some() {
+                let observed_db = live.clone_sqlite_isolated()?;
+                let Some(ObservedTurnStep::Result {
+                    row_source,
+                    payload,
+                }) = next_action
+                else {
+                    return Ok(None);
+                };
+                // Preserve the identical, pre-action public evidence for the counterfactual.
+                let mut actual_ledger = ledger.clone();
+                actual_ledger.replay_current_read(
                     &observed_db,
-                    &ledger,
-                    (payload, *row_source),
-                    true,
-                    reference,
-                    *ordered
-                ),
-                Err(F::ResultMismatch | F::UngroundedReadRows)
-            ) {
-                return Ok(None);
-            }
+                    observed,
+                    node.node_id(),
+                    earlier.len(),
+                )?;
+                let Some(cursor) = actual_ledger.current_cursor() else {
+                    return Ok(None);
+                };
+                if cursor.step_idx != Some(earlier.len())
+                    || cursor.page.rows_truncated
+                    || payload.verified_sql.as_deref().map(str::trim) != Some(cursor.sql.trim())
+                    || !kripke::fiber::copies_cursor(payload, &cursor.page)
+                    || (*row_source == ResultRowSource::ReturnEmpty
+                        && !cursor.page.relation.rows.is_empty())
+                {
+                    return Ok(None);
+                }
+                if !matches!(
+                    grade_read_cursor(
+                        &tree.world,
+                        node,
+                        &observed_db,
+                        &actual_ledger,
+                        (payload, *row_source),
+                        true,
+                        reference,
+                        *ordered
+                    ),
+                    Err(F::ResultMismatch | F::UngroundedReadRows)
+                ) {
+                    return Ok(None);
+                }
+                "requested_read_relation"
+            } else {
+                "requested_read_binding"
+            };
             let Some(page) = ledger::completed_page(&candidate_db, reference)? else {
                 return Ok(None);
             };
@@ -233,19 +300,19 @@ pub fn verified_sql_payload_correction<'a>(
                 rows,
                 summary: String::new(),
             };
-            prior.record_current_read(earlier.len(), reference, page);
+            ledger.record_current_read(earlier.len(), reference, page);
             Ok(grade_read_cursor(
                 &tree.world,
                 node,
                 &candidate_db,
-                &prior,
+                &ledger,
                 (&candidate, source),
                 true,
                 reference,
                 *ordered,
             )
             .is_ok()
-            .then_some((reference, "requested_read_relation")))
+            .then_some((reference, property)))
         }
         (
             NodeOracleSpec::CommitWrite {
@@ -253,7 +320,7 @@ pub fn verified_sql_payload_correction<'a>(
                 pre_write_tables,
                 ..
             },
-            BoundSqlStatement::Write(write),
+            Some(BoundSqlStatement::Write(write)),
         ) => {
             let Some(Ok(Reply::WriteOk {
                 verb,
@@ -284,6 +351,7 @@ pub fn verified_sql_payload_correction<'a>(
             {
                 return Ok(None);
             }
+            let observed_db = live.clone_sqlite_isolated()?;
             if execute_sqlite_statement(&observed_db, strip_markdown_code_fence(sql))?
                 != rows_affected
                 || execute_sqlite_statement(&candidate_db, reference)? == 0

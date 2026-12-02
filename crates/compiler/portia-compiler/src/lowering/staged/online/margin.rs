@@ -104,8 +104,17 @@ pub struct LogitContrast {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PayloadMarginReadout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisition_sha256: Option<String>,
     pub pair: PayloadTokenPair,
     pub ordinals: Vec<usize>,
+}
+
+impl PayloadMarginReadout {
+    pub(super) fn tensor_name(&self, leaf: usize) -> String {
+        let banked = payload_tensor_name(leaf, self.pair);
+        match &self.acquisition_sha256 { Some(source) => format!("{banked}.{source}"), None => banked }
+    }
 }
 
 pub(in crate::lowering::staged) fn payload_tensor_name(leaf: usize, pair: PayloadTokenPair) -> String {
@@ -131,7 +140,11 @@ pub(crate) fn payload_readouts(
     let physical = &evidence.physical_histories;
     let Some(by_tape) = wire.wire.leaf_name.as_ref().and_then(|key| physical.payload_readouts.get(key))
     else { return Ok(Vec::new()) };
-    match_payload_forks(by_tape, &physical.tapes, histories, pivot_history_indices)
+    let source = physical.acquisition.as_ref().ok_or_else(|| bad("payload margins require the authenticated original worker mount"))?;
+    let acquisition_sha256 = source.identity_sha256();
+    let mut readouts = match_payload_forks(by_tape, &physical.tapes, histories, pivot_history_indices)?;
+    for readout in &mut readouts { readout.acquisition_sha256 = Some(acquisition_sha256.clone()); }
+    Ok(readouts)
 }
 
 fn match_payload_forks(
@@ -161,7 +174,7 @@ fn match_payload_forks(
     }
     Ok(by_pair.into_iter().map(|(pair, mut ordinals)| {
         ordinals.sort_unstable();
-        PayloadMarginReadout { pair, ordinals }
+        PayloadMarginReadout { acquisition_sha256: None, pair, ordinals }
     }).collect())
 }
 
@@ -194,7 +207,7 @@ pub(super) fn requests(
                 let pivot = &inputs[i].history_indices;
                 for readout in payload_readouts(evidence, wire, histories, pivot)? {
                     result.push(LogitContrast {
-                        tensor: payload_tensor_name(leaf, readout.pair),
+                        tensor: readout.tensor_name(leaf),
                         contrast: NativeContrast::token_pair(readout.pair),
                         history_indices: readout.ordinals.iter().map(|&ordinal| pivot[ordinal]).collect(),
                         leaf,
@@ -255,8 +268,8 @@ fn payload_forks_bind_each_token_pair_to_its_own_receiver_ordinals() {
     for h in &mut deployed { h.spans[0].bank = bank; }
     let matched = match_payload_forks(&forks, &tapes, &deployed, &[1, 0]).unwrap();
     assert_eq!(matched, vec![
-        PayloadMarginReadout { pair: a, ordinals: vec![0, 1] },
-        PayloadMarginReadout { pair: b, ordinals: vec![0] }
+        PayloadMarginReadout { acquisition_sha256: None, pair: a, ordinals: vec![0, 1] },
+        PayloadMarginReadout { acquisition_sha256: None, pair: b, ordinals: vec![0] }
     ]);
     assert!(match_payload_forks(&forks, &tapes, &deployed, &[1]).is_err());
     assert!(match_payload_forks(&forks, &tapes, &deployed, &[1, 0, 1]).is_err());

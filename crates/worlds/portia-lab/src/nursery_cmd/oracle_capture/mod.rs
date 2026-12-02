@@ -187,6 +187,14 @@ pub(super) fn prepare_harvest_geometry<'a>(
         ensure!(compute_dtype(&active.provenance)? == worker_dtype &&
             active.provenance.checkpoint_revision == checkpoint_revision,
             "capture worker {slot} has different checkpoint revision or compute dtype");
+        if !config.rollout_reports.is_empty() {
+            let p = &active.provenance;
+            let first = &worker.provenance;
+            ensure!(p.cartridge_mounted == first.cartridge_mounted && p.cartridge_sha256 == first.cartridge_sha256
+                && p.measured_hello.as_ref().and_then(|h| h.mounted_banks_sha256.as_ref())
+                    == first.measured_hello.as_ref().and_then(|h| h.mounted_banks_sha256.as_ref()),
+                "capture worker {slot} has a different original acquisition cartridge");
+        }
         if let Some(expected) = active.provenance.compatibility_key.as_deref() {
             ensure!(expected.checkpoint_config_sha256() == compatibility.checkpoint_config_sha256()
                 && expected.tokenizer_sha256() == compatibility.tokenizer_sha256()
@@ -354,7 +362,7 @@ fn finalize_oracle_capture_harvest(
     checkpoints: &checkpoint::Checkpoints,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let output_path = &checkpoints.output;
-    let rollout_rows = procedural::rollout::collect(&mut harvester, setup, units, &checkpoints.rollout_reports)?;
+    let rollout_rows = procedural::rollout::collect(&mut harvester, setup, units, &checkpoints.rollout_reports, &config.cartridge)?;
     let total_rows = harvester.pre_rows.len();
     anyhow::ensure!(
         harvester.row_token_ids.len() == total_rows,
@@ -498,6 +506,9 @@ fn finalize_oracle_capture_harvest(
     if plan.lowered().bank_routing.is_some(){
         fit_evidence.installed_substrate_sha256=Some(portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?.sha256);
     }
+    let acquisition_provenance = harvester.worker.as_ref().map(|w| &w.provenance);
+    let cartridge_path = acquisition_provenance.and_then(|p| p.cartridge_path.clone());
+    let cartridge_sha256 = acquisition_provenance.and_then(|p| p.cartridge_sha256.clone());
     let bundle_json = OracleCaptureBundleJson {
         tokenizer,
         room_counts_by_depth,
@@ -550,8 +561,8 @@ fn finalize_oracle_capture_harvest(
         status: OracleCaptureHarvestStatus::Ok,
         channel: config.channel,
         model_family: setup.model_family.clone(),
-        cartridge_path: None,
-        cartridge_sha256: None,
+        cartridge_path,
+        cartridge_sha256,
         target_layer: setup.resolved_layer,
         base_intermediate_size: setup.base_intermediate_size,
         widened_slots: config.widened_slots,
