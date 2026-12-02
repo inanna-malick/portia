@@ -8,7 +8,7 @@ use crate::wire::EpisodeWireSpan;
 use portia_core::bpe::QwenThinkingTokens;
 use portia_core::coords::{LayerMap, SiteMap};
 use portia_core::relay::{
-    CompletedRelayTurn, GenerateRawTokensRequest, QwenTurnWireStyle, RelayMachine, RelayPhase,
+    CompletedRelayTurn, GenerateRawTokensRequest, PenSpanRecord, QwenTurnWireStyle, RelayMachine, RelayPhase,
     RelayStreamEvent,
 };
 use portia_core::{
@@ -58,12 +58,25 @@ pub fn drive_single_relay_turn_with_style<W, G>(
     grammar: &G,
     capture: &CaptureRequest,
     cancel_requested: Option<&AtomicBool>,
-    mut on_event: impl FnMut(&RelayStreamEvent),
+    on_event: impl FnMut(&RelayStreamEvent),
 ) -> Result<(CompletedRelayTurn, Vec<EpisodeWireSpan>)>
 where
     W: WorkerTransport + ?Sized,
     G: PayloadGrammarAutomaton + ?Sized,
 {
+    let mut spans = Vec::new();
+    let turn = record_relay_turn(worker, turn_index, decode_policy, wire_style, grammar, capture,
+        cancel_requested, &mut spans, on_event)?;
+    Ok((turn, spans))
+}
+
+/// Append each acknowledged span as it happens, including the prefix of an interrupted turn.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_relay_turn<W: WorkerTransport + ?Sized, G: PayloadGrammarAutomaton + ?Sized>(
+    worker: &mut W, turn_index: usize, decode_policy: super::TurnDecodePolicy, wire_style: QwenTurnWireStyle,
+    grammar: &G, capture: &CaptureRequest, cancel_requested: Option<&AtomicBool>,
+    spans: &mut Vec<EpisodeWireSpan>, mut on_event: impl FnMut(&RelayStreamEvent),
+) -> Result<CompletedRelayTurn> {
     let family = worker.provenance().protocol_family();
     let thinking_tokens = QwenThinkingTokens::for_family(family.as_ref());
     let mut relay = RelayMachine::for_qwen_turn(
@@ -73,9 +86,12 @@ where
     );
     let mut counts = super::TurnTokenCounts::default();
     let mut partial_text = String::new();
-    let mut requested_banks = Vec::new();
-    let mut step_captures: Vec<(LayerMap<CapturedLayerState>, SiteMap<CapturedLayerState>)> =
-        Vec::new();
+    let mut record = |span: &PenSpanRecord, mode: Option<portia_core::Mode>, requested,
+                      layers: LayerMap<CapturedLayerState>, sites: SiteMap<CapturedLayerState>| {
+        let mut wire = EpisodeWireSpan::from_relay_pen_span(turn_index, span.step_index, mode, span, requested, layers);
+        wire.captured_sites = sites;
+        spans.push(wire);
+    };
     let mut grammar_mounted_for_phase: Option<RelayPhase> = None;
     let mut raw_thinking_unsupported = false;
 
@@ -120,8 +136,7 @@ where
                 return Err(e);
             }
             if let Some(span) = maybe_span {
-                requested_banks.push(requested_bank);
-                step_captures.push((captured, captured_sites));
+                record(&span, selected_mode, requested_bank, captured, captured_sites);
                 on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
             }
         } else {
@@ -136,8 +151,7 @@ where
                         return Err(WorkerFatalError::ProtocolMismatch("worker did not acknowledge the native forced thinking closer".into()).into());
                     }
                     partial_text.push_str(&span.text);
-                    requested_banks.push(CartridgeBank::ThinkingStance);
-                    step_captures.push((out.captured_layers, out.captured_sites));
+                    record(&span, None, CartridgeBank::ThinkingStance, out.captured_layers, out.captured_sites);
                     on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
                     continue;
                 }
@@ -225,8 +239,7 @@ where
                         };
                         counts.add(phase, total);
                         partial_text.push_str(&span.text);
-                        requested_banks.push(CartridgeBank::ThinkingStance);
-                        step_captures.push(captures);
+                        record(&span, None, CartridgeBank::ThinkingStance, captures.0, captures.1);
                         on_event(&RelayStreamEvent::TrunkTokenStepped {
                             phase_after: relay.phase(),
                             selected_mode: relay.selected_mode(),
@@ -284,8 +297,10 @@ where
             partial_text.push_str(&planned.span.text);
             let consumed =
                 worker.consume_token(planned.consume_bank, planned.span.pen, consume_tid, capture)?;
-            requested_banks.push(planned.requested_consume_bank);
-            step_captures.push((consumed.captured_layers, consumed.captured_sites));
+            if consumed.token_ids != planned.span.token_ids {
+                return Err(WorkerFatalError::ProtocolMismatch("worker acknowledged different sampled tokens".into()).into());
+            }
+            record(&planned.span, relay.selected_mode(), planned.requested_consume_bank, consumed.captured_layers, consumed.captured_sites);
             let piece = planned.span.text.clone();
             on_event(&RelayStreamEvent::TrunkTokenStepped {
                 phase_after: planned.phase_after,
@@ -326,28 +341,9 @@ where
     if let Some(e) = close_err {
         return Err(e);
     }
-    requested_banks.push(portia_core::CartridgeBank::Base);
-    step_captures.push((close_capture, close_sites));
     if let Some(close_span) = completed.spans.last().cloned() {
+        record(&close_span, selected_mode, CartridgeBank::Base, close_capture, close_sites);
         on_event(&RelayStreamEvent::HarnessPrefillSpan { span: close_span });
     }
-    let wire_spans = completed
-        .spans
-        .iter()
-        .enumerate()
-        .map(|(idx, span)| {
-            let (cap_layers, cap_sites) = step_captures.get(idx).cloned().unwrap_or_default();
-            let mut wire_span = EpisodeWireSpan::from_relay_pen_span(
-                turn_index,
-                idx,
-                completed.mode,
-                span,
-                requested_banks[idx],
-                cap_layers,
-            );
-            wire_span.captured_sites = cap_sites;
-            wire_span
-        })
-        .collect();
-    Ok((completed, wire_spans))
+    Ok(completed)
 }

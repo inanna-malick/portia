@@ -671,6 +671,32 @@ fn first_relay_turn_always_thinks_across_kv_policies() {
 }
 
 #[test]
+fn forced_close_survives_a_later_payload_budget_abort_in_the_measured_transcript() {
+    let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::UnpatchedBaseTrunk,
+        RawMode::Reply(GenerateRawTokensReply {
+            emitted_token_ids: vec![808], text: "Inspect".into(),
+            stop_reason: GenerationStopReason::LengthCapCensored, seq_len_after: 3,
+            final_mux_state: None, tensor_vm_any_active: None,
+        }));
+    worker.sampled_queue.extend([
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
+        (RelayPhase::ModeLabel, 11261, "BE".into()),
+        (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
+    ]);
+    let mut machine = EpisodeMachine::new("Inspect.", EpisodeConfig {
+        decode_policy: portia_runtime::TurnDecodePolicy { max_thinking_tokens: 1, max_payload_tokens: 3, ..Default::default() },
+        ..Default::default()
+    });
+    let err = machine.poll_step(&mut common::MockDomainEnv::default(), &mut worker).unwrap_err();
+    assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded {
+        token_budget: 3, phase_at_exhaustion, .. }) if phase_at_exhaustion == "PayloadBody"));
+    let forced: Vec<_> = machine.spans().iter().filter(|s| s.thinking_budget_forced).collect();
+    assert_eq!(forced.len(), 1);
+    assert_eq!(forced[0].token_ids, [TOKEN_THINK_CLOSE]);
+    assert!(machine.events().is_empty());
+}
+
+#[test]
 fn cold_framing_leaves_first_token_for_thinking() {
     let mut worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,

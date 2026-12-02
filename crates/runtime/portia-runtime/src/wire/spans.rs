@@ -117,7 +117,7 @@ impl EpisodeWireSpan {
     pub fn from_relay_pen_span(
         turn_index: usize,
         span_index: usize,
-        turn_mode: Mode,
+        turn_mode: impl Into<Option<Mode>>,
         span: &PenSpanRecord,
         requested_bank: CartridgeBank,
         captured_layers: LayerMap<CapturedLayerState>,
@@ -131,7 +131,7 @@ impl EpisodeWireSpan {
             | RelayPhase::PlanBody
             | RelayPhase::PostPlanPrefill
             | RelayPhase::PayloadBody
-            | RelayPhase::TurnComplete => Some(turn_mode),
+            | RelayPhase::TurnComplete => turn_mode.into(),
         };
         Self {
             thinking_budget_forced: span.thinking_budget_forced,

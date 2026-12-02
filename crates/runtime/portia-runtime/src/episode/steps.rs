@@ -4,7 +4,7 @@ use super::cycle::{
     summarize_session_outcome, RunCompletionState, SessionEvent, SessionRunError,
     SessionSummaryReceipt,
 };
-use super::relay_driver::drive_single_relay_turn_with_style;
+use super::relay_driver::record_relay_turn;
 use super::types::{EpisodeStreamEvent, EpisodeYield, SessionResetPolicy};
 use super::{EpisodeMachine, EpisodePhase};
 use crate::env::{
@@ -121,7 +121,8 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
         });
         let grammar = CachedTurnGrammar::new(env)?;
         let wire_style = worker.provenance().qwen_turn_wire_style();
-        let (completed, relay_spans) = match drive_single_relay_turn_with_style(
+        let first_relay_span = self.spans.len();
+        let completed = match record_relay_turn(
             worker,
             ui_turn_idx,
             self.config.decode_policy,
@@ -129,6 +130,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             &grammar,
             &self.config.capture,
             cancel_requested,
+            &mut self.spans,
             |ev| {
                 on_event(EpisodeStreamEvent::RelayEvent {
                     turn_index: turn_idx,
@@ -137,7 +139,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 })
             },
         ) {
-            Ok(pair) => pair,
+            Ok(turn) => turn,
             Err(err) => {
                 self.phase = EpisodePhase::Finished {
                     completion: RunCompletionState::Errored,
@@ -145,8 +147,6 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 return Err(err);
             }
         };
-        let first_relay_span = self.spans.len();
-        self.spans.extend(relay_spans);
         on_event(EpisodeStreamEvent::TurnGenerated {
             turn_index: turn_idx,
             ui_turn_index: ui_turn_idx,
