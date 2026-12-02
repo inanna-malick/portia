@@ -24,6 +24,8 @@ For PostgreSQL, `oracle/references.rs::ScenarioBranchTree::for_dialect` projects
 
 ## Grade a trajectory
 
+The grader distinguishes direct submissions, synthetic traces and recorded turns. A trace may carry its frozen starting room. Recorded turns supply their actual evidence to diagnostic and write grading.
+
 - The live scheduler and offline regrader enter through `src/procedural_sql/oracle/grading/mod.rs::evaluate_node_submission_with_reviewed_asks`. Supply the ordered ancestors, the authenticated per-turn Ask rulings, and `NodeSubmission::TurnTrace` with `TraceSteps::Recorded` for observed actions and replies. The ancestry-only wrapper supplies an empty review map. `TraceSteps::Synthetic` exercises the reference actions on a shadow database. The recorded path uses the actual tool observation, including truncation, aborted reads and operator replies.
 - `oracle/grading/ledger.rs` reconstructs catalog disclosure, read cursors and earlier evidence. `grading/evidence/relations/` proves facts from visible relations. `grading/kripke/fiber.rs` checks submitted SQL and column bindings on the issuing database and its declared predicate mutants. `grading/kripke/transaction.rs` runs relation and post-write proofs in native rollback-only transactions. Extend the corresponding proof when adding a new permitted derivation.
 - `oracle/grading/ask.rs` checks whether the public evidence supports a clarification. `grading/commit_and_veto/timeline.rs` inspects intermediate writes and their effects, including trigger changes. Keep approval, revision and veto attached to the observed proposal and database state.

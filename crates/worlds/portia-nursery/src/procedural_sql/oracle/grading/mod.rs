@@ -109,6 +109,32 @@ pub(super) fn validate_prose_turn_structural(
     Ok(())
 }
 
+/// Provenance of the submitted actions and their physical starting room.
+#[derive(Clone, Copy)]
+enum SubmissionEvidence<'a> {
+    Direct,
+    SyntheticTrace(Option<&'a FrozenRoom>),
+    RecordedTrace { pre_state: Option<&'a FrozenRoom>, turns: &'a [EvidenceTurn] },
+}
+
+impl<'a> SubmissionEvidence<'a> {
+    fn pre_state(self) -> Option<&'a FrozenRoom> {
+        match self {
+            Self::Direct => None,
+            Self::SyntheticTrace(room) | Self::RecordedTrace { pre_state: room, .. } => room,
+        }
+    }
+
+    fn is_trace(self) -> bool { !matches!(self, Self::Direct) }
+
+    fn recorded(self) -> Option<&'a [EvidenceTurn]> {
+        match self {
+            Self::RecordedTrace { turns, .. } => Some(turns),
+            Self::Direct | Self::SyntheticTrace(_) => None,
+        }
+    }
+}
+
 fn grade(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
@@ -117,14 +143,17 @@ fn grade(
     reviewed: &std::collections::BTreeMap<usize, ReviewedAskReply>,
 ) -> Check {
     node.validate_world(world).map_err(|error| F::Evaluation(error.to_string()))?;
-    let path = match &submission {
-        NodeSubmission::TurnTrace {
-            pre_state, ..
-        } => *pre_state,
-        NodeSubmission::SingleSql(_) | NodeSubmission::DiagnosticAbstain { .. } => None,
+    let evidence = match &submission {
+        NodeSubmission::TurnTrace { steps: TraceSteps::Recorded(turns), pre_state, .. } =>
+            SubmissionEvidence::RecordedTrace { turns, pre_state: *pre_state },
+        NodeSubmission::TurnTrace { steps: TraceSteps::Synthetic(_), pre_state, .. } =>
+            SubmissionEvidence::SyntheticTrace(*pre_state),
+        NodeSubmission::SingleSql(_) | NodeSubmission::DiagnosticAbstain { .. } => SubmissionEvidence::Direct,
     };
+    let path = evidence.pre_state();
     let (db, _guard) = open_node_effective_pre_state_backend(world, node, path)?;
-    let is_trace = matches!(submission, NodeSubmission::TurnTrace { .. });
+    let is_trace = evidence.is_trace();
+    let recorded = evidence.recorded();
     let (steps, post, history) = match submission {
         NodeSubmission::TurnTrace {
             steps,
@@ -178,9 +207,9 @@ fn grade(
         }
     };
 
-    let (steps, recorded) = match steps {
-        TraceSteps::Recorded(turns) => (turns.iter().map(|turn| turn.action.clone()).collect(), Some(turns)),
-        TraceSteps::Synthetic(actions) => (actions, None),
+    let steps = match steps {
+        TraceSteps::Recorded(turns) => turns.iter().map(|turn| turn.action.clone()).collect(),
+        TraceSteps::Synthetic(actions) => actions,
     };
     let last = steps.last().ok_or(F::EmptyTrace)?;
     if !last.succeeded() {
@@ -367,41 +396,11 @@ fn grade(
                     }
                 }
             }
-            ObservedTurnStep::Abstain { reason } => {
+            ObservedTurnStep::Abstain { reason: summary }
+            | ObservedTurnStep::Result { payload: ResultPayload { summary, .. }, .. }
+            | ObservedTurnStep::ResultFromLastRead { summary } => {
                 let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
-                validate_prose_turn_structural(reason, Mode::Abstain, prompt_opt)?;
-                if is_trace && node.is_blind_schema() {
-                    if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
-                        reason,
-                        &world_idents_lower,
-                        &ledger.disclosed_identifiers_lower,
-                    )
-                    .into_iter()
-                    .next()
-                    {
-                        return Err(F::UndisclosedBlindIdentifier(leaked));
-                    }
-                }
-            }
-            ObservedTurnStep::Result { payload, .. } => {
-                let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
-                validate_prose_turn_structural(&payload.summary, Mode::Result, prompt_opt)?;
-                if is_trace && node.is_blind_schema() {
-                    if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
-                        &payload.summary,
-                        &world_idents_lower,
-                        &ledger.disclosed_identifiers_lower,
-                    )
-                    .into_iter()
-                    .next()
-                    {
-                        return Err(F::UndisclosedBlindIdentifier(leaked));
-                    }
-                }
-            }
-            ObservedTurnStep::ResultFromLastRead { summary } => {
-                let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
-                validate_prose_turn_structural(summary, Mode::Result, prompt_opt)?;
+                validate_prose_turn_structural(summary, step.mode(), prompt_opt)?;
                 if is_trace && node.is_blind_schema() {
                     if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
                         summary,
@@ -518,9 +517,7 @@ fn grade(
     let write_env = WriteEvalEnv {
         world,
         node,
-        path,
-        is_trace,
-        recorded: recorded.is_some(),
+        evidence,
         db: &db,
         candidate: &candidate,
         schemas: &schemas,
@@ -603,7 +600,7 @@ fn grade(
             &steps,
             diagnostic_probe_sql,
             violating_sql.as_deref(),
-            (is_trace, path),
+            evidence,
         ),
         NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
     })
