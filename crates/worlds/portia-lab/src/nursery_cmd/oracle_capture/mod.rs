@@ -63,6 +63,8 @@ pub(super) struct HarvestGeometrySetup {
     pub(super) wire_style: portia_core::QwenTurnWireStyle,
     pub(super) checkpoint_revision: Option<String>,
     pub(super) checkpoint_dir: PathBuf,
+    rollout_acquisition: Option<(portia_arch::wire::deployment::InstalledSubstrate,
+        BTreeMap<u32, super::scenario_tree::RecordedSqlSource>)>,
     tokenizer: checkpoint::CaptureTokenizer,
     plan: portia_sql::recipes::LoweredSqlCircuitPlan,
     pub(super) aux_layer: Option<usize>,
@@ -182,6 +184,24 @@ pub(super) fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
     let wire_style = worker.qwen_turn_wire_style();
     let checkpoint_revision = worker.checkpoint_revision.clone();
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
+    let rollout_acquisition = if config.rollout_reports.is_empty() { None } else {
+        use portia_arch::wire::deployment::InstalledSubstrate;
+        let path = checkpoint_dir.canonicalize()?;
+        let target = InstalledSubstrate::read(&path)?;
+        let mut checkpoints = BTreeMap::from([(path, target.clone())]);
+        let mut processes = BTreeMap::new();
+        for lane in &mut workers {
+            lane.with_physical(|worker| -> Result<()> {
+                if let std::collections::btree_map::Entry::Vacant(entry) = processes.entry(worker.worker_pid()) {
+                    let (source, actual) = super::scenario_tree::RecordedSqlSource::acquire(worker, &mut checkpoints)?;
+                    ensure!(actual == target, "capture checkpoint shards differ from the installed weights on original rollout worker {}", worker.worker_pid());
+                    entry.insert(source);
+                }
+                Ok(())
+            })?;
+        }
+        Some((target, processes))
+    };
     let qwen_cfg = QwenCheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
         .with_context(|| format!("failed reading Qwen checkpoint config from {checkpoint_dir:?}"))?;
     let resolved_layer = qwen_cfg.resolve_router_layer(config.target_layer)?;
@@ -228,6 +248,7 @@ pub(super) fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
         &backend, &topology, (&qwen_cfg).into(), None, resolved_layer, None, wire_style,
     ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
+        rollout_acquisition,
         aux_layer: plan.aux_layer,
         plan,
         tokenizer,
@@ -527,8 +548,11 @@ fn finalize_oracle_capture_harvest(
         logical_capture_sha256,
     })?;
     let tokenizer = setup.tokenizer.publish(output_path)?;
-    if plan.lowered().bank_routing.is_some(){
-        fit_evidence.installed_substrate_sha256=Some(portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?.sha256);
+    if plan.lowered().bank_routing.is_some() || setup.rollout_acquisition.is_some() {
+        let published = portia_arch::wire::deployment::InstalledSubstrate::read(&setup.checkpoint_dir)?;
+        ensure!(setup.rollout_acquisition.as_ref().is_none_or(|(acquired, _)| *acquired == published),
+            "checkpoint weights changed between the original acquisition and capture publication");
+        fit_evidence.installed_substrate_sha256 = Some(published.sha256);
     }
     let acquisition_provenance = harvester.worker.as_ref().map(|w| w.provenance());
     let cartridge_path = acquisition_provenance.as_ref().and_then(|p| p.cartridge_path.clone());

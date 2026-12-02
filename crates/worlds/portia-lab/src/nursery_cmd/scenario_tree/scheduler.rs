@@ -389,19 +389,18 @@ pub fn run_procedural_nursery_tree_sweep(
             let mut rollout_sources = BTreeMap::new();
             if exec_cfg.record_calibration_rollout {
                 let mut checkpoints = BTreeMap::new();
-                for (slot, worker) in &workers {
-                    let worker = worker.as_ref().context("missing live rollout worker")?;
-                    let provenance = worker.provenance();
-                    let path = provenance.resolved_model_path.as_deref().context("rollout worker lacks a loaded checkpoint path")?;
-                    let path = std::fs::canonicalize(path).with_context(|| format!("opening rollout worker checkpoint {path}"))?;
-                    let installed = match checkpoints.entry(path) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let installed = portia_arch::wire::deployment::InstalledSubstrate::read(entry.key())?;
-                            entry.insert(installed)
-                        }
-                    };
-                    rollout_sources.insert(*slot, super::RecordedSqlSource::measure(&provenance, installed)?);
+                let mut processes = BTreeMap::<u32, super::RecordedSqlSource>::new();
+                for (slot, lane) in &workers {
+                    let lane = lane.as_ref().context("missing live rollout worker")?;
+                    let source = lane.with_physical(|worker| -> Result<_> {
+                        let entry = match processes.entry(worker.worker_pid()) {
+                            std::collections::btree_map::Entry::Occupied(entry) => return Ok(entry.get().clone()),
+                            std::collections::btree_map::Entry::Vacant(entry) => entry,
+                        };
+                        let (source, _) = super::RecordedSqlSource::acquire(worker, &mut checkpoints)?;
+                        Ok(entry.insert(source).clone())
+                    })?;
+                    rollout_sources.insert(*slot, source);
                 }
             }
             let provenance = workers
