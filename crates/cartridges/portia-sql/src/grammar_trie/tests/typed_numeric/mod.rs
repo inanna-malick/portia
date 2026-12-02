@@ -1219,3 +1219,25 @@ fn wide_post_from_physical_aliases_retain_the_column_type_partition() {
     let verdict = verifier.verify_string_greedy(sql).unwrap();
     assert!(!verdict.is_accepted(), "{sql}: {verdict:?}");
 }
+
+#[test]
+fn wide_all_shared_using_keeps_nested_prefixes_distinct_from_clause_grades() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let schemas: Vec<_> = (0..7).map(|i| TableSchema::new(format!("src{i}"), vec![
+        col_pk("id", "INTEGER"), col_nn(&format!("value{i}"), "INTEGER"),
+    ])).collect();
+    let grammar = specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None,
+        ReadGrammarTier::StrictContextFree,
+    );
+    let verifier = build_sql_verifier(grammar);
+    for (sql, accepted) in [
+        ("SELECT id FROM src0 JOIN src1 USING (id) JOIN src2 USING (id) WHERE src2.value2=id;", true),
+        ("SELECT value0 FROM src0 WHERE EXISTS (SELECT 1 FROM src1 JOIN src2 USING (id) JOIN src3 USING (id) WHERE id=src0.id);", true),
+        ("SELECT value0 FROM src0 WHERE EXISTS (SELECT 1 FROM src1 JOIN src2 USING (id) JOIN src3 USING (id) WHERE id=src6.id);", false),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), accepted, "{sql}");
+        let result = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(result.is_accepted(), accepted, "{sql}: {result:?}");
+    }
+}
