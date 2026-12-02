@@ -1868,14 +1868,21 @@ fn wide_post_from_uses_the_final_native_bit_and_retains_the_65_table_fallback() 
         let present = format!("SELECT t00.v00 FROM t00 JOIN t{last:02} ON t00.v00=t{last:02}.v{last:02} ORDER BY t{last:02}.v{last:02};");
         let absent = format!("SELECT t00.v00 FROM t00 JOIN t01 ON t00.v00=t01.v01 WHERE t{last:02}.v{last:02}=1;");
         let nested = format!("SELECT t{last:02}.v{last:02} FROM t{last:02} WHERE EXISTS (SELECT t01.v01,t00.v00 FROM t00 JOIN t01 ON t00.v00=t01.v01 WHERE t{last:02}.v{last:02}=t00.v00);");
-        let grammar = specialize_portable_lark_for_schemas_with_tier(
-            &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, ReadGrammarTier::StrictContextFree,
-        );
-        let verifier = build_sql_verifier(grammar);
-        for (sql, binds, accepted) in [(present, true, true), (nested, true, true), (absent, false, count == 65)] {
-            assert_eq!(crate::bind_sql_for_dialect(&sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds);
-            let verdict = verifier.verify_string_greedy(&sql).unwrap();
-            assert_eq!(verdict.is_accepted(), accepted, "{sql}: {verdict:?}");
+        let tiers: &[ReadGrammarTier] = if count == 63 {
+            &[ReadGrammarTier::StrictContextFree]
+        } else {
+            &[ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases]
+        };
+        for &tier in tiers {
+            let grammar = specialize_portable_lark_for_schemas_with_tier(
+                &schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier,
+            );
+            let verifier = build_sql_verifier(grammar);
+            for (sql, binds, accepted) in [(&present, true, true), (&nested, true, true), (&absent, false, count == 65)] {
+                assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), binds);
+                let verdict = verifier.verify_string_greedy(sql).unwrap();
+                assert_eq!(verdict.is_accepted(), accepted, "{tier:?} {sql}: {verdict:?}");
+            }
         }
     }
 }
