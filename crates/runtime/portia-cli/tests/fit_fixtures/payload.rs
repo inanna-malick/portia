@@ -207,7 +207,11 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
     let duty = PayloadCorrectionDuty::Read;
     let name = duty.leaf_name();
     ensure!(physical.rollout_reports.keys().eq(reports.keys()));
-    let readouts = physical.payload_readouts.get(name).with_context(|| {
+    let (scoped, labels) = source
+        .fit_evidence
+        .sql_stage(name)?
+        .context("missing registered Read rows")?;
+    let readouts = physical.payload_readouts.get(scoped).with_context(|| {
         format!(
             "no SQLite-warranted legal Read fork from recorded rooms in {}",
             dir.display()
@@ -233,10 +237,6 @@ fn two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver() -> 
         }
     }
     let (history, witness, fork) = guard.context("no held-out payload fork")?;
-    let (_, labels) = source
-        .fit_evidence
-        .sql_stage(name)?
-        .context("missing registered Read rows")?;
     for fold in [EvidenceFold::Fit, EvidenceFold::Guard] {
         let positive = labels
             .iter()
