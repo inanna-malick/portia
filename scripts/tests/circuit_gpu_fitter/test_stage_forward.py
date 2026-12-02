@@ -639,7 +639,7 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
     path = Path(path)
     extra_lexemes = ()
     if payload_read_tables is not None:
-        from tests.circuit_gpu_fitter.payload_read import configure_payload_read, payload_lexemes
+        from tests.hf_release.payload_read import configure_payload_read, payload_lexemes
         if tokenizer_snapshot is not None or separable_router:
             raise ValueError("the payload read fixture requires its generated tokenizer and untied output head")
         extra_lexemes = payload_lexemes(payload_read_tables)
@@ -938,7 +938,7 @@ if __name__ == "__main__":
             parser.error("--payload-read-fork and --bank-lexicon must be supplied together")
         tables = None
         if options.payload_read_fork:
-            from tests.circuit_gpu_fitter.payload_read import public_tables
+            from tests.hf_release.payload_read import public_tables
             tables = public_tables(options.bank_lexicon)
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
                                               clipboard_host=options.clipboard_host, separable_router=options.separable_router,
