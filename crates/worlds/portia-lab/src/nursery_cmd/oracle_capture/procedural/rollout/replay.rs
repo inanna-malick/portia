@@ -224,20 +224,14 @@ pub(super) fn verify_turn<'a>(
         |s| matches!(s.kind,EpisodeSpanKind::ToolObservation{turn_index:ui,..} if ui==turn_index),
     );
     if let Some(obs) = observation {
-        let raw = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
-        let bank = policy.resolve(raw);
-        let requested = if bank == raw {
-            raw
-        } else {
-            CartridgeBank::Base
-        };
+        let requested = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
         ensure!(
             matches!(obs.kind, EpisodeSpanKind::ToolObservation { route, .. } if route==mode.route_tag())
                 && obs.text == turn.observation
                 && obs.requested_bank == requested
                 && obs.producer_bank.is_none()
                 && obs.inferred_mode == Some(mode)
-                && obs.resolved_bank == bank
+                && obs.resolved_bank == policy.resolve(requested)
                 && obs.pen == PenOwner::HarnessPen,
             "history contains a different tool observation"
         );

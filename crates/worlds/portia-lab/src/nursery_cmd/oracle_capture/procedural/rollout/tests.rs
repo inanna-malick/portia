@@ -167,6 +167,66 @@ fn measured_rollout_reopens_exact_stock_post_thinking_and_multitoken_close() -> 
     Ok(())
 }
 
+fn recorded_observation(
+    tokenizer: &TokenizerHarness,
+    policy: &BankResolutionPolicy,
+    turn_index: usize,
+    event_id: String,
+    mode: Mode,
+    text: String,
+) -> EpisodeWireSpan {
+    let requested_bank = CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::ToolObs);
+    EpisodeWireSpan {
+        kind: EpisodeSpanKind::ToolObservation {
+            turn_index,
+            event_id,
+            route: mode.route_tag(),
+        },
+        pen: PenOwner::HarnessPen,
+        requested_bank,
+        resolved_bank: policy.resolve(requested_bank),
+        producer_bank: None,
+        inferred_mode: Some(mode),
+        token_ids: tokenizer.tokenize_str(&text),
+        text,
+        captured_layers: Default::default(),
+        captured_sites: Default::default(),
+    }
+}
+
+#[test]
+fn measured_rollout_preserves_tool_observation_origin_when_resolved_to_base() -> Result<()> {
+    let tokenizer = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>")?;
+    let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
+    let style = QwenTurnWireStyle::PostThinkDirect;
+    let mode = Mode::Probe;
+    let sql = "SHOW TABLES;";
+    let mut spans = recorded_turn(&tokenizer, &policy, 0, style, mode, sql);
+    let receipt = CompactNodeTranscriptTurn {
+        plan: ".".into(),
+        action: ObservedTurnStep::Probe { sql: sql.into() },
+        observation: portia_core::ObservationWireChunk::from_tool_response_text(mode, "items")
+            .into_string(),
+    };
+    let index = spans.len();
+    spans.push(recorded_observation(
+        &tokenizer,
+        &policy,
+        0,
+        "probe-0".into(),
+        mode,
+        receipt.observation.clone(),
+    ));
+    assert_eq!(spans[index].resolved_bank, CartridgeBank::Base);
+    let verified = replay::verify_turn(&spans, 0, 0, &receipt, style, &policy)?;
+    assert_eq!(verified.observation, Some(&spans[index]));
+    assert_eq!(verified.next, spans.len());
+
+    spans[index].requested_bank = CartridgeBank::Base;
+    assert!(replay::verify_turn(&spans, 0, 0, &receipt, style, &policy).is_err());
+    Ok(())
+}
+
 #[test]
 fn measured_rollout_merges_prospective_spin_and_rejection_into_separate_router_groups() -> Result<()>
 {
@@ -294,25 +354,14 @@ for line in sys.stdin:
             mode,
             sql,
         ));
-        let tool = policy.resolve(CartridgeBank::PrefillSegment(
-            portia_core::PrefillSegmentKind::ToolObs,
+        spans.push(recorded_observation(
+            &tokenizer,
+            &policy,
+            index,
+            obs.event_id.clone(),
+            mode,
+            wire,
         ));
-        spans.push(EpisodeWireSpan {
-            kind: EpisodeSpanKind::ToolObservation {
-                turn_index: index,
-                event_id: obs.event_id.clone(),
-                route: mode.route_tag(),
-            },
-            pen: PenOwner::HarnessPen,
-            requested_bank: tool,
-            resolved_bank: tool,
-            producer_bank: None,
-            inferred_mode: Some(mode),
-            text: wire.clone(),
-            token_ids: tokenizer.tokenize_str(&wire),
-            captured_layers: Default::default(),
-            captured_sites: Default::default(),
-        });
         Ok(())
     };
     for s in node
