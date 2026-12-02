@@ -2,6 +2,8 @@
 //! columns, globally unambiguous names and coalesced USING keys.
 #[path = "projection/first.rs"]
 pub(super) mod first;
+#[path = "projection/catalog.rs"]
+pub(super) mod catalog;
 
 use super::{self_aliases, Frame, Sources};
 use crate::grammar_trie::lark::{
@@ -13,7 +15,7 @@ use crate::{schema::TableSchema, SqlDialectKind};
 use std::fmt::Write;
 
 /// Projected fields, aggregate arguments and windows use the same bounded
-/// scalar grammar. Each speculative FROM frame keeps distinct native symbols.
+/// scalar grammar. Exact projection frames use distinct native symbols.
 pub(super) fn fields(
     out: &mut String,
     ns: &str,
@@ -21,6 +23,7 @@ pub(super) fn fields(
     typing: &super::ScopedColumnTyping,
     wildcard: &str,
     generic: Option<&str>,
+    catalog: bool,
 ) {
     for (name, rhs) in [
         ("num_col_ref", &typing.num_col_ref_rhs),
@@ -35,7 +38,7 @@ pub(super) fn fields(
     if let Some(body) = generic {
         let _ = writeln!(out, "{sc}col_ref: {body}");
     }
-    crate::grammar_trie::lark::scalar_args::emit_projection_args(out, sc, typing);
+    crate::grammar_trie::lark::scalar_args::emit_projection_args(out, sc, typing, catalog);
     let nested = typing.nested_query("subquery_stmt", "scalar");
     let _=writeln!(out,"{sc}expr: {sc}arg2_value\n{sc}proj_expr: {sc}arg2_projection\n{sc}non_bool_val: {sc}arg2_num\n{sc}query_scalar: \"(\" {nested} \")\"");
     super::super::super::expr_family::emit_agg_expr_rules(out, ns, sc, typing);

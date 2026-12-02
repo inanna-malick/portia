@@ -19,6 +19,11 @@ use std::fmt::Write as _;
 const USING_OFFSET: usize = 2 * MAX_SCOPED_QUALIFIER_RELATIONS;
 const MAX_USING_KEYS: usize = u64::BITS as usize - USING_OFFSET;
 
+// Pre-FROM expressions are specialized for every reachable source frame up
+// to this size. Larger catalogs share computed fields and bind their owners
+// once the full SQL statement is available.
+const MAX_EXACT_PROJECTION_RELATIONS: usize = 4;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct TableIdx(u8);
 
@@ -282,6 +287,10 @@ impl Sources<'_> {
         if shared_post {
             emit_post(out, &frames, &operands, dialect);
         }
+        if relations.len() > MAX_EXACT_PROJECTION_RELATIONS {
+            projection::catalog::emit(out, self, &operands, relations, dialect, analytical);
+            return;
+        }
         let scopes: Vec<_> = frames
             .into_iter()
             .map(|frame| {
@@ -343,7 +352,7 @@ impl Sources<'_> {
             }
             let wildcard = format!(r#"( {} ) "." "*""#, tables.join(" | "));
             if shared_post {
-                projection::fields(out, &prefix, &scalar, typing, &wildcard, generic.as_deref());
+                projection::fields(out, &prefix, &scalar, typing, &wildcard, generic.as_deref(), false);
             } else {
                 emit_full_scoped_select_exprs(out, &prefix, &scalar, typing, &wildcard, false);
             }
