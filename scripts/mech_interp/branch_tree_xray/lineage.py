@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
+from .span_forward import BranchWireSpan, resolve_mode_token_ids, resolve_target_token_id
 
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -79,95 +80,6 @@ def resolve_qwen35_header(tokenizer: Any, mode: str) -> List[int]:
 def has_gated_deltanet_layers(model: torch.nn.Module) -> bool:
     """Return `True` iff `model` contains at least one `Gated-DeltaNet` (`linear_attn`) decoder block."""
     return any(hasattr(blk, "linear_attn") for blk in _pkg._get_layers(model))
-
-
-def resolve_mode_token_ids(tokenizer: Any, vocab_len: int) -> Dict[str, int]:
-    """Resolve `[MODE: <MODE>]` continuation token IDs dynamically across `Qwen3`, `Qwen3.5`, and mock vocabs."""
-    resolved: Dict[str, int] = {}
-    canonical_modes = ("Probe", "Read", "Ask", "Write", "Result", "Abstain")
-    for mode_name in canonical_modes:
-        tid_cand: Optional[int] = None
-        upper_m = mode_name.upper()
-        for probe in (f" {upper_m}]", f" {upper_m}", f" {mode_name}", mode_name):
-            enc = tokenizer.encode(probe, add_special_tokens=False)
-            if enc and 0 <= int(enc[0]) < vocab_len:
-                dec = tokenizer.decode([int(enc[0])]).strip()
-                if len(dec) >= 2 and (
-                    upper_m.startswith(dec.upper()) or dec.lower().startswith(mode_name[:3].lower())
-                ):
-                    tid_cand = int(enc[0])
-                    break
-        default_tid = _pkg.MODE_TOKEN_IDS_QWEN35.get(mode_name)
-        if tid_cand is None and default_tid is not None and 0 <= default_tid < vocab_len and vocab_len <= 1024:
-            tid_cand = int(default_tid)
-        if tid_cand is None:
-            enc_fallback = tokenizer.encode(f" {upper_m}", add_special_tokens=False) or tokenizer.encode(
-                mode_name, add_special_tokens=False
-            )
-            if enc_fallback and 0 <= int(enc_fallback[0]) < vocab_len:
-                tid_cand = int(enc_fallback[0])
-        if tid_cand is not None:
-            resolved[mode_name] = tid_cand
-    return resolved
-
-
-def resolve_target_token_id(
-    tokenizer: Any,
-    target: str | int,
-    vocab_len: int,
-    *,
-    cursor_is_mode_fork: bool = False,
-    leading_space: bool = False,
-) -> int:
-    """Resolve a mode name, category answer/route token string, `'tok:<id>'`, or integer token ID dynamically."""
-    if isinstance(target, int) and not isinstance(target, bool):
-        if 0 <= target < vocab_len:
-            return int(target)
-        raise ValueError(f"Target token ID {target} out of range for vocab_len={vocab_len}")
-
-    raw = str(target)
-    stripped = raw.strip()
-    if stripped.startswith("tok:") and stripped[4:].isdigit():
-        tid_explicit = int(stripped[4:])
-        if 0 <= tid_explicit < vocab_len:
-            return tid_explicit
-        raise ValueError(f"Explicit token ID {tid_explicit} out of range for vocab_len={vocab_len}")
-
-    if cursor_is_mode_fork:
-        canon_m = _pkg.MODE_CANONICAL.get(stripped.lower())
-        if canon_m is not None:
-            modes_map = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
-            if canon_m in modes_map:
-                return int(modes_map[canon_m])
-
-    vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else {}
-    if isinstance(vocab, dict):
-        if raw in vocab and 0 <= int(vocab[raw]) < vocab_len:
-            return int(vocab[raw])
-        if stripped.startswith("<") and stripped.endswith(">") and stripped in vocab and 0 <= int(vocab[stripped]) < vocab_len:
-            return int(vocab[stripped])
-
-    probes = (f" {stripped}", stripped, raw) if leading_space else (raw, stripped, f" {stripped}")
-    for cand in probes:
-        if not cand:
-            continue
-        enc = tokenizer.encode(cand, add_special_tokens=False)
-        if enc and 0 <= int(enc[0]) < vocab_len:
-            return int(enc[0])
-
-    modes_fallback = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
-    if stripped.capitalize() in modes_fallback:
-        return int(modes_fallback[stripped.capitalize()])
-    raise ValueError(f"Cannot resolve target token {target!r} within vocab_len={vocab_len}")
-
-
-class BranchWireSpan(NamedTuple):
-    requested_bank: str
-    resolved_bank: str
-    text: str
-    span_role: str  # e.g. "ancestor_room", "user_prompt", "probe_obs", "read_obs", "write_obs", "orient", "plan", "payload"
-    token_ids: Optional[Tuple[int, ...]] = None
-    recorded_phase: Optional[str] = None
 
 
 def _is_terminal_yield_turn(canon_mode: str, action: Dict[str, Any], is_last_turn: bool) -> bool:

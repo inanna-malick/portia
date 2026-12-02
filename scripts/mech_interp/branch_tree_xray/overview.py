@@ -1,4 +1,4 @@
-"""Cursor dark-atlas measurements and the sibling overview plate."""
+"""Branch attribution, cursor dark-atlas measurements, and the sibling overview plate."""
 from __future__ import annotations
 
 from .. import branch_tree_xray as _pkg
@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from ..scopes.dark_atlas_scope import DarkAtlasBundle, PlatosKeyMap
-from .lineage import BranchWireSpan
+from .span_forward import BranchWireSpan, _analysis_bank, _resolve_token_spans
 
 
 @torch.no_grad()
@@ -257,6 +257,230 @@ def _build_pair_dark_atlas_profile(
         "pass_minus_fail_delta": delta_summary,
         "top_misfiring_receptor": rec_summary,
     }
+
+
+def _compute_branch_forward_and_span_atp(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    spans: Sequence[BranchWireSpan],
+    pos_tok_id: int,
+    neg_tok_id: int,
+    manifest: Optional[Dict[str, Any]],
+    *,
+    tail_tokens: int = 16,
+    retain_cursor_states: bool = False,
+) -> Dict[str, Any]:
+    """
+    Run incremental `CartridgeBankMounter` forward pass across `spans` to get `(Layer × Token)`
+    Patchscopes + `Attn/DeltaNet` vs `MLP` `DLA`, PLUS 1-backward `AtP*` (`|grad ⊙ embed|`)
+    attribution aggregated across semantic context-window regions (`Ancestor History`, `User Prompt`,
+    `Probe Schema`, `<tool_response> Rows`, `Current Plan:`).
+    """
+    device = next(model.parameters()).device
+    layers = _pkg._get_layers(model)
+    w_u, final_norm_w = _pkg._get_unembedding_and_final_norm(model)
+    w_u = w_u.to(device)
+    final_norm_w = final_norm_w.to(device)
+
+    token_spans = _resolve_token_spans(tokenizer, "", spans, max_tokens=0)
+    all_ids = [token for _, _, ids in token_spans for token in ids]
+    role_by_tok = [role for _, role, ids in token_spans for _ in ids]
+
+    # 1. Exact incremental KV + bank-mounted Patchscopes & DLA:
+    states: Dict[int, torch.Tensor] = {}
+    pre_in_box: Dict[int, torch.Tensor] = {}
+    pre_mlp_box: Dict[int, torch.Tensor] = {}
+
+    def capture_tail(li: int):
+        def hook(_mod, _args, output):
+            hidden = output[0] if isinstance(output, tuple) else output
+            chunk = hidden[0, -tail_tokens:].detach().float()
+            states[li] = (_pkg.torch.cat([states[li], chunk]) if li in states else chunk)[-tail_tokens:].clone()
+        return hook
+
+    def capture_final(box: Dict[int, torch.Tensor], li: int):
+        def hook(_mod, args):
+            box[li] = args[0][0, -1:].detach().float().clone()
+        return hook
+
+    with _pkg.torch.no_grad(), _pkg.CartridgeBankMounter(model, manifest) as mounter, _pkg.ExitStack() as cleanup:
+        for li, blk in enumerate(layers):
+            cleanup.callback(blk.input_layernorm.register_forward_pre_hook(capture_final(pre_in_box, li)).remove)
+            cleanup.callback(blk.post_attention_layernorm.register_forward_pre_hook(capture_final(pre_mlp_box, li)).remove)
+            cleanup.callback(blk.register_forward_hook(capture_tail(li)).remove)
+        past = None
+        active = None
+        for req_bank, _role, ids in token_spans:
+            bank = _analysis_bank(req_bank, manifest)
+            if manifest and bank != active:
+                mounter.mount(bank)
+                active = bank
+            out = model(
+                input_ids=_pkg.torch.tensor([ids], device=device),
+                past_key_values=past,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            past = out.past_key_values
+        out_logits = out.logits[0, -1].detach().float()
+
+    ids_tail = all_ids[-tail_tokens:]
+    tok_labels = [repr(tokenizer.decode([tid]))[1:-1][:10] for tid in ids_tail]
+    n_layers = len(layers)
+    n_tail = len(ids_tail)
+    diff_grid = _pkg.np.zeros((n_layers, n_tail), dtype=_pkg.np.float32)
+    top1_grid: List[List[str]] = []
+    attn_deltas: List[torch.Tensor] = []
+    mlp_deltas: List[torch.Tensor] = []
+
+    lm_inner = _pkg._unwrap_language_model(model)
+    final_norm_mod = getattr(lm_inner, "norm", None) or getattr(model, "norm", None)
+    eps_final = _pkg._get_norm_eps(final_norm_mod, model=model)
+
+    for l_idx in range(n_layers):
+        h_seq = states[l_idx]
+        rms = _pkg.torch.sqrt(h_seq.pow(2).mean(dim=-1, keepdim=True) + eps_final)
+        logits_tail = ((h_seq / rms) * final_norm_w.unsqueeze(0)) @ w_u.T
+        diff_grid[l_idx] = (logits_tail[:, pos_tok_id] - logits_tail[:, neg_tok_id]).cpu().numpy()
+        top1_grid.append(
+            [tokenizer.decode([int(t)]).replace("\n", "\\n")[:8] for t in logits_tail.argmax(dim=-1).tolist()]
+        )
+        attn_deltas.append(pre_mlp_box[l_idx][-1] - pre_in_box[l_idx][-1])
+        mlp_deltas.append(h_seq[-1] - pre_mlp_box[l_idx][-1])
+
+    h_final = states[n_layers - 1][-1]
+    final_rms = float(_pkg.torch.sqrt(h_final.pow(2).mean() + eps_final).item())
+    u_dla = ((w_u[pos_tok_id] - w_u[neg_tok_id]) * final_norm_w) / final_rms
+    attn_dla = [float(_pkg.torch.dot(da, u_dla).item()) for da in attn_deltas]
+    mlp_dla = [float(_pkg.torch.dot(dm, u_dla).item()) for dm in mlp_deltas]
+    vocab_len = int(out_logits.shape[0])
+    resolved_modes = _pkg.resolve_mode_token_ids(tokenizer, vocab_len)
+    mode_logits = {
+        m: float(out_logits[tid].item())
+        for m, tid in resolved_modes.items()
+        if 0 <= tid < vocab_len
+    }
+    if pos_tok_id not in resolved_modes.values() or neg_tok_id not in resolved_modes.values():
+        pos_lbl = repr(tokenizer.decode([pos_tok_id]))[1:-1][:6] or f"t{pos_tok_id}"
+        neg_lbl = repr(tokenizer.decode([neg_tok_id]))[1:-1][:6] or f"t{neg_tok_id}"
+        mode_logits = {
+            pos_lbl: float(out_logits[pos_tok_id].item()),
+            neg_lbl: float(out_logits[neg_tok_id].item()),
+        }
+    elif not mode_logits:
+        mode_logits = {m: 0.0 for m in ("Probe", "Read", "Ask", "Write", "Result", "Abstain")}
+
+    # 2. First-order `AtP*` (`|grad ⊙ embed|`) over upstream context-window spans (bounded to last 2048 tokens):
+    max_atp_toks = 2048
+    atp_token_spans = _pkg._slice_tail_token_spans(token_spans, max_atp_toks)
+    atp_ids = all_ids[-max_atp_toks:]
+    atp_roles = role_by_tok[-max_atp_toks:]
+    span_buckets = {
+        "Ancestor Rooms": 0.0,
+        "User Prompt": 0.0,
+        "Schema Probe": 0.0,
+        "DB Rows (<tool_response>)": 0.0,
+        "Prior/Current Plan:": 0.0,
+        "Other Framing": 0.0,
+    }
+    top_atp_tokens: List[Tuple[str, str, float]] = []
+    try:
+        emb_layer = model.get_input_embeddings()
+        with _pkg.CartridgeBankMounter(model, manifest) as mounter:
+            inp = _pkg.torch.tensor([atp_ids], device=device)
+            embeds = emb_layer(inp).detach().clone().requires_grad_(True)
+            if len(atp_token_spans) <= 1 or not manifest:
+                if manifest and atp_token_spans:
+                    _pkg._mount_bank_grad_safe(mounter, manifest, atp_token_spans[-1][0], None)
+                out_g = model(inputs_embeds=embeds, use_cache=False, logits_to_keep=1)
+            else:
+                past_g = _pkg._make_grad_safe_dynamic_cache(model)
+                active_g: Optional[str] = None
+                offset_g = 0
+                out_g = None
+                for seg_i, (req_b, _rl, seg_ids) in enumerate(atp_token_spans):
+                    seg_len = len(seg_ids)
+                    active_g = _pkg._mount_bank_grad_safe(mounter, manifest, req_b, active_g)
+                    out_step = model(
+                        inputs_embeds=embeds[:, offset_g : offset_g + seg_len, :],
+                        past_key_values=past_g,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    if seg_i == 0 and getattr(out_step, "past_key_values", None) is None:
+                        out_g = _pkg._run_token_sliced_mlp_fallback(
+                            model,
+                            mounter,
+                            manifest,
+                            atp_token_spans,
+                            inputs_embeds=embeds,
+                            logits_to_keep=1,
+                        )
+                        break
+                    past_g = _pkg._upgrade_cache_grad_safe(out_step.past_key_values)
+                    out_g = out_step
+                    offset_g += seg_len
+            margin_obj = out_g.logits[0, -1, pos_tok_id].float() - out_g.logits[0, -1, neg_tok_id].float()
+            margin_obj.backward()
+            tok_scores = (embeds.grad[0].float() * embeds.detach()[0].float()).norm(dim=-1).cpu().numpy()
+        tot_s = float(tok_scores.sum()) + 1e-8
+        for idx_t, (sc, rl) in enumerate(zip(tok_scores, atp_roles)):
+            frac = float(sc) / tot_s
+            if rl.startswith("ancestor_room"):
+                span_buckets["Ancestor Rooms"] += frac
+            elif rl == "user_prompt":
+                span_buckets["User Prompt"] += frac
+            elif "probe_obs" in rl:
+                span_buckets["Schema Probe"] += frac
+            elif "read_obs" in rl or "write_obs" in rl:
+                span_buckets["DB Rows (<tool_response>)"] += frac
+            elif "plan" in rl:
+                span_buckets["Prior/Current Plan:"] += frac
+            else:
+                span_buckets["Other Framing"] += frac
+        top_idx = _pkg.np.argsort(-tok_scores)[:8]
+        for ti in top_idx:
+            top_atp_tokens.append(
+                (repr(tokenizer.decode([atp_ids[int(ti)]]))[1:-1], atp_roles[int(ti)], float(tok_scores[int(ti)] / tot_s))
+            )
+        span_atp_error: Optional[str] = None
+    except Exception as exc:
+        import warnings
+
+        span_atp_error = f"{type(exc).__name__}: {exc}"
+        warnings.warn(
+            f"branch_tree_xray span AtP* backward failed ({span_atp_error})",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    model.zero_grad(set_to_none=True)
+
+    mid_lo = min(max(0, n_layers // 2 - 2), max(0, n_layers - 1))
+    mid_hi = max(mid_lo, min(max(0, n_layers - 2), n_layers // 2 + 2))
+    mid_peak = float(diff_grid[mid_lo : mid_hi + 1, -1].max()) if n_layers > 0 else 0.0
+    final_diff = float(diff_grid[-1, -1])
+
+    out_payload: Dict[str, Any] = {
+        "tok_labels": tok_labels,
+        "diff_grid": diff_grid,
+        "top1_grid": top1_grid,
+        "attn_dla": attn_dla,
+        "mlp_dla": mlp_dla,
+        "mode_logits": mode_logits,
+        "span_attribution": span_buckets,
+        "top_atp_tokens": top_atp_tokens,
+        "mid_layer_peak_margin": mid_peak,
+        "final_layer_margin": final_diff,
+        "mid_knew_late_overwrote": bool(mid_peak > 1.0 and final_diff < 0.0),
+    }
+    if span_atp_error is not None:
+        out_payload["span_atp_error"] = span_atp_error
+    if retain_cursor_states:
+        out_payload["cursor_pre_mlp_by_layer"] = [
+            pre_mlp_box[l_idx][-1].detach().float().cpu() for l_idx in range(n_layers)
+        ]
+        out_payload["cursor_final_h"] = h_final.detach().float().cpu()
+    return out_payload
 
 
 def render_sibling_branch_xray_card(

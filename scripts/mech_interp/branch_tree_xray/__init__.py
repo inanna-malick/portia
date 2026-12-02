@@ -83,7 +83,6 @@ from .harvest import (
 from .lineage import (
     MissingTurnFraming,
     ALL_XRAY_LENSES,
-    BranchWireSpan,
     MISSING_FAILURE_PROMPT_TOKENS_MSG,
     MODE_ROUTE_TAGS,
     MODE_TOKEN_IDS_QWEN35,
@@ -97,13 +96,12 @@ from .lineage import (
     has_gated_deltanet_layers,
     parse_requested_lenses,
     reconstruct_node_lineage_spans,
-    resolve_mode_token_ids,
-    resolve_target_token_id,
     spot_check_eval_report_context_windows,
 )
 from .overview import (
     _build_pair_dark_atlas_profile,
     _capture_cursor_pre_mlp_states,
+    _compute_branch_forward_and_span_atp,
     render_sibling_branch_xray_card,
 )
 from .receptor_plates import (
@@ -118,10 +116,12 @@ from .receptor_plates import (
     render_neuron_atp_and_multitoken_patchscopes_card,
 )
 from .span_forward import (
+    BranchWireSpan,
+    resolve_mode_token_ids,
+    resolve_target_token_id,
     _analysis_bank,
     _IncrementalSpanScheduledModelProxy,
     _TURN_BLOCK_RE,
-    _compute_branch_forward_and_span_atp,
     _make_grad_safe_dynamic_cache,
     _mount_bank_grad_safe,
     _resolve_token_spans,
