@@ -48,6 +48,7 @@ pub(super) fn build_pen_span_windows(spans: &[PenSpanRecord]) -> Vec<PenSpanWind
         cursor = hi;
         out.push(PenSpanWindow {
             step_index: span.step_index,
+            thinking_budget_forced: span.thinking_budget_forced,
             phase: span.phase,
             pen: span.pen,
             producer_bank: span.producer_bank,
@@ -137,6 +138,10 @@ pub(super) fn build_turn_record_for_completed(
         pre_turn_snapshot,
         post_turn_snapshot,
         retained_thinking_md,
+        thinking_budget_forced: completed
+            .spans
+            .iter()
+            .any(|span| span.thinking_budget_forced),
         raw_payload,
         call,
         action_wire_text,
@@ -455,6 +460,7 @@ pub(super) fn format_recoverable_fork_error(err: &SchedulerError) -> String {
         | SchedulerError::DeadlockedActors { .. }
         | SchedulerError::IntegrationConflict { .. }
         | SchedulerError::Harness(_)
+        | SchedulerError::ThinkingBudgetAborted { .. }
         | SchedulerError::Runtime(_) => err.to_string(),
     }
 }

@@ -342,6 +342,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     };
 
     let mut child_state = state.clone();
+    child_state.aborted_attempts.clear();
     child_state.flight_id.clone_from(&branch_id);
     child_state.run_dir.clone_from(&branch_run_dir);
     child_state.kv_slot_prefix = child_kv_prefix;

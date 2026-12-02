@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ..step_batcher import ThinkingBudgetAborted
+
 from .. import http_daemon as _pkg
 from . import Any, ThreadFuture, _QueuedSpanRequest
 
@@ -125,7 +127,10 @@ class _RequestDispatch:
                     self._sched_cond.notify_all()
 
         if op == "generate_span" and self._can_schedule_continuously():
-            return self._enqueue_span(req).result()
+            try:
+                return self._enqueue_span(req).result()
+            except ThinkingBudgetAborted as aborted:
+                return aborted.wire("status")
 
         if op == "generate_span_batch" and self._can_schedule_continuously():
             specs = req.get("specs") if req.get("specs") is not None else req.get("branches")
@@ -176,6 +181,9 @@ class _RequestDispatch:
                             "output": clean_out,
                         }
                     )
+                except ThinkingBudgetAborted as aborted:
+                    any_failed = True
+                    outcomes.append(aborted.wire("outcome"))
                 except BaseException as exc:  # noqa: BLE001
                     any_failed = True
                     outcomes.append(

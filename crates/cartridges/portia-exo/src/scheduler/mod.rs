@@ -23,7 +23,7 @@ pub use bpe_encoder::{
 pub use engine::{
     build_deflation_wire_spec_safetensors, derive_turn_rng_seed,
     persist_deflation_basis_safetensors, replay_episode_tape_on_cpu, top5_opcode_logits_from_map,
-    ActorNodeState, ActorRunStatus, ActorScheduler, ActorTurnStreamRecord, CheckpointPauseReason,
+    ActorNodeState, ActorRunStatus, ActorScheduler, AbortedActorTurn, ActorTurnStreamRecord, CheckpointPauseReason,
     ExoTurnAnchorTelemetry, PenSpanWindow, PersistedActorNodeState, PersistedSchedulerState,
     SchedulerRunReceipt,
 };
@@ -176,6 +176,10 @@ pub struct ActorSchedulerConfig {
     pub hard_fold_context_tokens: usize,
     #[serde(default)]
     pub resource_profile: RunResourceProfile,
+    #[serde(default)]
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+    #[serde(default)]
+    pub sampling: portia_core::exo::ExoSamplingParams,
     /// Optional Byte-0 tool declaration for fresh slots. It must describe the selected
     /// `ExoWireProfile`; replacing the legend does not change the active Read grammar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,11 +206,70 @@ impl ActorSchedulerConfig {
             soft_fold_context_tokens: profile.soft_fold_context_tokens,
             hard_fold_context_tokens: profile.hard_fold_context_tokens,
             resource_profile: profile,
+            wire_profile: Default::default(),
+            sampling: Default::default(),
             custom_byte0_tool_legend: None,
             kv_slot_prefix: None,
             capture_bundle_dir: None,
             capture_anchor_kinds: Vec::new(),
         }
+    }
+
+    pub(crate) fn byte0_legend(&self) -> String {
+        self.custom_byte0_tool_legend
+            .clone()
+            .unwrap_or_else(|| crate::render_byte0_legend_for_profile(self.wire_profile))
+    }
+
+    /// Check the decoded actor configuration and physical Byte-0 frame before restoring KV.
+    pub(crate) fn validate_resume(
+        &self,
+        state: &crate::ExoEpisodeState,
+        encoder: &dyn PlainBpeEncoder,
+    ) -> Result<(), HarnessInternalError> {
+        if state.wire_profile != self.wire_profile
+            || state.sampling != self.sampling
+            || state.thinking_budget_policy != self.resource_profile.thinking_budget_policy
+        {
+            return Err(HarnessInternalError::InvalidStateTransition {
+                detail: "persisted actor wire, sampling or budget policy differs from the live configuration".into(),
+            });
+        }
+        let expected = crate::ExoEpisodeState::frame_effort_system_tokens(state.effort, |body| {
+            crate::scheduler::boot::encode_plain_internal(encoder, body)
+        })?;
+        let children = &state.context_tree.children;
+        let has_effort = children.first().is_some_and(|first| {
+            let crate::ContextNode::Byte0System { tokens, .. } = &first.label else {
+                return false;
+            };
+            let opener = [portia_core::exo::TOK_MESSAGE_SYSTEM, portia_core::exo::TOK_CONTENT_TEXT];
+            let ids = tokens.as_slice();
+            ids.ends_with(expected.as_slice())
+                && ids.windows(opener.len()).filter(|pair| *pair == opener).count() == 1
+        });
+        if !has_effort || children.iter().skip(1).any(|node| {
+            matches!(node.label, crate::ContextNode::Byte0System { .. })
+        }) {
+            return Err(HarnessInternalError::InvalidStateTransition {
+                detail: "persisted Byte-0 declaration differs from the actor's thinking effort"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Bind the actor's live generation settings for scheduling and deterministic replay.
+    pub fn configure_actor(
+        &self,
+        state: &mut crate::ExoEpisodeState,
+        actor: &crate::ActorId,
+        seed: u64,
+    ) {
+        state.apply_resource_profile(&self.resource_profile);
+        state.wire_profile = self.wire_profile;
+        state.sampling = self.sampling.clone();
+        state.sampling_seed_source = Some((actor.clone(), self.sampling.seed.unwrap_or(seed)));
     }
 
     /// Resolve the isolated worker `KvSlotId` for `id`, prepending `kv_slot_prefix` (`job{slot}_{actor}`)
@@ -235,6 +298,8 @@ impl Default for ActorSchedulerConfig {
             soft_fold_context_tokens: DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
             hard_fold_context_tokens: DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
             resource_profile: profile,
+            wire_profile: Default::default(),
+            sampling: Default::default(),
             custom_byte0_tool_legend: None,
             kv_slot_prefix: None,
             capture_bundle_dir: None,
@@ -246,6 +311,12 @@ impl Default for ActorSchedulerConfig {
 /// Typed `thiserror` v2 error hierarchy for the recursive `jj` `ActorScheduler`.
 #[derive(Debug, Error)]
 pub enum SchedulerError {
+    #[error("actor {actor} exhausted its {phase:?} budget of {budget} tokens",
+        actor = .attempt.actor_id, phase = .attempt.phase, budget = .attempt.budget)]
+    ThinkingBudgetAborted {
+        attempt: Box<AbortedActorTurn>,
+        additional_attempts: Vec<AbortedActorTurn>,
+    },
     #[error("unknown actor node `{actor}`")]
     UnknownActor { actor: ActorNodeId },
     #[error("duplicate actor node `{actor}`")]

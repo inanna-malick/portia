@@ -175,48 +175,7 @@ impl GymTraceDeck {
                 .execute(&pool)
                 .await?;
 
-                sqlx::query(
-                    r#"
-                    CREATE TABLE IF NOT EXISTS exo_turns (
-                        episode_id TEXT NOT NULL,
-                        global_step INTEGER NOT NULL,
-                        actor_id TEXT NOT NULL,
-                        parent_actor_id TEXT,
-                        turn_id INTEGER NOT NULL,
-                        role_stance TEXT NOT NULL,
-                        channel TEXT NOT NULL,
-                        bank_spans_json TEXT NOT NULL,
-                        pre_turn_jj_op_id TEXT NOT NULL,
-                        jj_op_id TEXT NOT NULL,
-                        jj_commit_id TEXT NOT NULL,
-                        rng_seed TEXT NOT NULL,
-                        posture_after TEXT NOT NULL,
-                        outcome_ok INTEGER NOT NULL,
-                        deflation_spec_sha16 TEXT,
-                        visit41_anchor_id INTEGER,
-                        v41_whitened_max_lag4_cos REAL,
-                        l23_clause_attn_mass_json TEXT NOT NULL DEFAULT '[]',
-                        opcode_logits_13_json TEXT NOT NULL DEFAULT '{}',
-                        anchor_telemetry_json TEXT,
-                        PRIMARY KEY (episode_id, global_step),
-                        FOREIGN KEY (episode_id) REFERENCES exo_episodes(episode_id)
-                    );
-                    "#,
-                )
-                .execute(&pool)
-                .await?;
-
-                for alter_sql in [
-                    "ALTER TABLE exo_turns ADD COLUMN parent_actor_id TEXT;",
-                    "ALTER TABLE exo_turns ADD COLUMN deflation_spec_sha16 TEXT;",
-                    "ALTER TABLE exo_turns ADD COLUMN visit41_anchor_id INTEGER;",
-                    "ALTER TABLE exo_turns ADD COLUMN v41_whitened_max_lag4_cos REAL;",
-                    "ALTER TABLE exo_turns ADD COLUMN l23_clause_attn_mass_json TEXT NOT NULL DEFAULT '[]';",
-                    "ALTER TABLE exo_turns ADD COLUMN opcode_logits_13_json TEXT NOT NULL DEFAULT '{}';",
-                    "ALTER TABLE exo_turns ADD COLUMN anchor_telemetry_json TEXT;",
-                ] {
-                    let _ = sqlx::query(alter_sql).execute(&pool).await;
-                }
+                schema::migrate_turns(&pool).await?;
 
                 Some(pool)
             }
@@ -276,23 +235,7 @@ impl GymTraceDeck {
         episode_id: &str,
         rec: &ActorTurnStreamRecord,
     ) -> Result<(), GymError> {
-        if let Some(writer_mtx) = &self.jsonl_writer {
-            #[derive(Serialize)]
-            struct JsonlEnvelope<'a> {
-                episode_id: &'a str,
-                #[serde(flatten)]
-                turn: &'a ActorTurnStreamRecord,
-            }
-            let line = serde_json::to_string(&JsonlEnvelope {
-                episode_id,
-                turn: rec,
-            })?;
-            let mut guard = writer_mtx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            writeln!(guard, "{line}")?;
-            guard.flush()?;
-        }
+        self.append_stream(episode_id, rec)?;
 
         if let Some(pool) = &self.sqlite_pool {
             let spans_json = serde_json::to_string(&rec.bank_spans)?;
@@ -321,8 +264,8 @@ impl GymTraceDeck {
                     channel, bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
                     rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
                     visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json,
-                    opcode_logits_13_json, anchor_telemetry_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    opcode_logits_13_json, anchor_telemetry_json, thinking_budget_forced, termination, wire_profile, capture_provenance
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 "#,
             )
             .bind(episode_id)
@@ -345,8 +288,52 @@ impl GymTraceDeck {
             .bind(clause_mass_json)
             .bind(opcode_logits_13_json)
             .bind(anchor_telemetry_json)
+            .bind(rec.thinking_budget_forced)
+            .bind(serde_json::to_value(rec.termination)?.as_str())
+            .bind(serde_json::to_value(rec.wire_profile)?.as_str())
+            .bind(rec.capture_provenance.as_ref().map(serde_json::to_string).transpose()?)
             .execute(pool)
             .await?;
+        }
+        Ok(())
+    }
+
+    fn append_stream<T: Serialize>(&self, episode_id: &str, rec: &T) -> Result<(), GymError> {
+        if let Some(writer_mtx) = &self.jsonl_writer {
+            #[derive(Serialize)]
+            struct JsonlEnvelope<'a, T> {
+                episode_id: &'a str,
+                #[serde(flatten)]
+                turn: &'a T,
+            }
+            let line = serde_json::to_string(&JsonlEnvelope {
+                episode_id,
+                turn: rec,
+            })?;
+            let mut guard = writer_mtx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writeln!(guard, "{line}")?;
+            guard.flush()?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn record_abort(&self, episode_id: &str, attempt: &portia_exo::scheduler::AbortedActorTurn) -> Result<(), GymError> {
+        self.append_stream(episode_id, attempt)?;
+        if let Some(pool) = &self.sqlite_pool {
+            sqlx::query("INSERT OR REPLACE INTO exo_turns (episode_id, global_step, actor_id, parent_actor_id, turn_id, role_stance, rng_seed, wire_profile, termination, aborted_attempt_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'thinking_budget_aborted', ?)")
+                .bind(episode_id)
+                .bind(i64::from(attempt.global_step))
+                .bind(attempt.actor_id.as_str())
+                .bind(attempt.parent_actor_id.as_ref().map(ActorId::as_str))
+                .bind(i64::from(attempt.turn_id.0))
+                .bind(serde_json::to_value(attempt.role_stance)?.as_str())
+                .bind(attempt.rng_seed.to_string())
+                .bind(serde_json::to_value(attempt.wire_profile)?.as_str())
+                .bind(serde_json::to_string(attempt)?)
+                .execute(pool).await?;
         }
         Ok(())
     }
@@ -488,9 +475,9 @@ impl GymTraceDeck {
                    bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
                    rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
                    visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json,
-                   opcode_logits_13_json, anchor_telemetry_json
+                   opcode_logits_13_json, anchor_telemetry_json, thinking_budget_forced, termination, wire_profile, capture_provenance
             FROM exo_turns
-            WHERE episode_id = ?1
+            WHERE episode_id = ?1 AND channel IS NOT NULL
             ORDER BY global_step ASC
             "#,
         )
@@ -552,7 +539,13 @@ impl GymTraceDeck {
                 .filter(|s| !s.trim().is_empty())
                 .and_then(|s| serde_json::from_str(&s).ok());
 
+            let capture_provenance = row.try_get::<Option<String>, _>("capture_provenance")?
+                .map(|raw| serde_json::from_str(&raw)).transpose()?;
             out.push(ActorTurnStreamRecord {
+                thinking_budget_forced: row.try_get("thinking_budget_forced")?,
+                termination: serde_json::from_value(row.try_get::<String, _>("termination")?.into())?,
+                wire_profile: serde_json::from_value(row.try_get::<String, _>("wire_profile")?.into())?,
+                capture_provenance,
                 global_step,
                 actor_id,
                 parent_actor_id,
@@ -578,6 +571,7 @@ impl GymTraceDeck {
     }
 }
 
+mod schema;
 mod loci;
 pub use loci::{
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,

@@ -219,6 +219,8 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
                         "op": "generate_span",
                         "orient_bank": "OrientTrunk",
                         "open_thinking_envelope": True,
+                        "effort": 990,
+                        "thinking_budget_policy": "force_close_at_budget",
                         "max_orient_thinking_tokens": 0,
                         "sampling": {"temperature": 0.0, "seed": 19},
                         "branches": [{"channel": "rg", "payload_bank": "ExoPayload:rg", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"pat\":\"bug\"}"'}, "max_payload_tokens": 24}],

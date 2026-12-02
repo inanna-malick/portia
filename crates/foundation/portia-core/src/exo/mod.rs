@@ -46,6 +46,46 @@ use crate::CartridgeBank;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Encoding selected for the Byte-0 tool declarations, branch grammars and strict decoders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExoWireProfile {
+    #[default]
+    #[serde(alias = "legacy_json", alias = "legacy-json")]
+    LegacyJson,
+    #[serde(alias = "native_sympathetic", alias = "native-sympathetic")]
+    NativeSympathetic,
+}
+
+impl std::str::FromStr for ExoWireProfile {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "legacy-json" => Ok(Self::LegacyJson),
+            "native-sympathetic" => Ok(Self::NativeSympathetic),
+            _ => Err("expected legacy-json or native-sympathetic"),
+        }
+    }
+}
+
+/// Sampled phase at which the worker exhausted its thinking budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExoThinkingPhase {
+    ThinkingBody,
+    PlanBody,
+}
+
+/// Terminal decoding and parsing result for an Exo turn attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExoTurnTerminationKind {
+    Clean,
+    ThinkingBudgetForced,
+    ThinkingBudgetAborted,
+    PayloadTruncated,
+    MalformedPayload,
+}
+
 /// Static Byte-0 `<|message_system|>tool_declare<|content_xml|>...<|end_message|>` JSON declaration
 /// covering all `13` `ExoChannel` opcodes once per session (`0` KV-cache churn across state transitions;
 /// byte-identical to `portia_exo::schema::render_exo_tool_declare_json()`).

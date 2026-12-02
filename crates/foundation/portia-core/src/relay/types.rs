@@ -4,6 +4,28 @@ use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Action at the thinking sample limit. Payload exhaustion always aborts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingBudgetPolicy {
+    /// Also the behavior of recorded policies that predate this setting.
+    #[default]
+    AbortOnBudget,
+    ForceCloseAtBudget,
+}
+
+impl std::str::FromStr for ThinkingBudgetPolicy {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "abort-on-budget" => Ok(Self::AbortOnBudget),
+            "force-close-at-budget" => Ok(Self::ForceCloseAtBudget),
+            _ => Err("expected abort-on-budget or force-close-at-budget"),
+        }
+    }
+}
+
 /// Authoritative bank-availability and fallback resolution policy bound onto [`super::RelayMachine`].
 ///
 /// Ensures [`super::RelayMachine`], `StdioQwenWorkerClient`, [`PenSpanRecord`] traces, and
@@ -371,4 +393,10 @@ pub struct CompletedRelayTurn<
     pub action: P::Action,
     pub full_wire_text: String,
     pub spans: Vec<PenSpanRecord>,
+}
+
+impl<P: super::protocol::WireProtocol> CompletedRelayTurn<P> {
+    pub fn thinking_budget_forced(&self) -> bool {
+        self.spans.iter().any(|span| span.thinking_budget_forced)
+    }
 }

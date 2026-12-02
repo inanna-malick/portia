@@ -234,12 +234,34 @@ pub struct PenSpanWindow {
     pub consumer_bank: CartridgeBank,
     pub token_lo: usize,
     pub token_hi: usize,
+    #[serde(default)]
+    pub thinking_budget_forced: bool,
 }
 
 // v1 SQLite trace rows use empty text for an unrecorded coordinate. Also accept
 // null and omitted fields in historical JSON and preserve every nonempty string.
 fn raw_vcs_coordinate<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(de)?.unwrap_or_default())
+}
+
+/// Attempt that exhausted a deliberation budget before a channel was selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "termination", rename = "thinking_budget_aborted")]
+pub struct AbortedActorTurn {
+    pub global_step: u32,
+    pub actor_id: ActorId,
+    pub parent_actor_id: Option<ActorId>,
+    pub turn_id: TurnId,
+    pub role_stance: ExoRoleStance,
+    pub phase: portia_core::exo::ExoThinkingPhase,
+    pub budget: usize,
+    pub rng_seed: u64,
+    pub effort: portia_core::TmlReasoningEffort,
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+}
+
+const fn legacy_termination() -> portia_core::exo::ExoTurnTerminationKind {
+    portia_core::exo::ExoTurnTerminationKind::Clean
 }
 
 /// Streaming per-turn telemetry record emitted by [`super::ActorScheduler`] into `turns_stream.jsonl` and
@@ -263,6 +285,14 @@ pub struct ActorTurnStreamRecord {
     pub rng_seed: u64,
     pub posture_after: WorktreePosture,
     pub outcome_ok: bool,
+    #[serde(default)]
+    pub thinking_budget_forced: bool,
+    #[serde(default)]
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_provenance: Option<portia_core::exo::lab_bridge::D1CaptureProvenance>,
+    #[serde(default = "legacy_termination")]
+    pub termination: portia_core::exo::ExoTurnTerminationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deflation_spec_sha16: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

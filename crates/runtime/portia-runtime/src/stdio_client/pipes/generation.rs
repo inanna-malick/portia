@@ -129,22 +129,7 @@ impl SharedStdioWorkerHandle {
         capture: &CaptureRequest,
     ) -> Result<Vec<GeneratedSpanOutcome>> {
         let outcomes = self.generate_span_batch_settled(specs, capture)?;
-        let mut outputs = Vec::with_capacity(outcomes.len());
-        let mut first_err: Option<String> = None;
-        for item in outcomes {
-            match item {
-                SpanBatchMemberOutcome::Committed { output, .. } => outputs.push(*output),
-                SpanBatchMemberOutcome::Failed { slot_id, error } => {
-                    if first_err.is_none() {
-                        first_err = Some(format!("slot {slot_id:?}: {error}"));
-                    }
-                }
-            }
-        }
-        if let Some(message) = first_err {
-            return Err(WorkerFatalError::RemoteWorkerError { message }.into());
-        }
-        Ok(outputs)
+        outcomes.into_iter().map(SpanBatchMemberOutcome::into_output).collect()
     }
 
     pub(super) fn rpc_generate_deflated_siblings(

@@ -107,8 +107,13 @@ impl InklingExoIsaProtocol {
         let mut all_tokens: Vec<u32> = Vec::new();
 
         for (idx, span) in spans.iter().enumerate() {
-            if span.thinking_budget_forced {
-                return Err(span_violation(idx, "Qwen forced thinking close on Inkling wire"));
+            if span.thinking_budget_forced
+                && (span.phase != RelayPhase::PostThinkingPrefill
+                    || !opened_thinking
+                    || closed_thinking
+                    || span.token_ids != [TOK_END_MESSAGE, TOK_MESSAGE_MODEL])
+            {
+                return Err(span_violation(idx, "invalid Inkling forced thinking close"));
             }
             if span.step_index != idx {
                 return Err(span_violation(

@@ -299,6 +299,7 @@ impl SurgicalMockWorker {
         let captured_sites = Self::build_sites_map(&spec.capture_sites, f64::from(v41_cos));
         let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
         ExoIsaTurnOutput {
+            thinking_budget_forced: false,
             channel,
             pre_plan_channel: None,
             orient_thinking_md: thinking_md,

@@ -136,8 +136,8 @@ where
         .collect();
 
     let (parsed_call_opt, tool_outcome_opt) =
-        match parse_channel_payload(completed.mode, &completed.action.raw_payload) {
-            Ok(call) => match execute_exo_tool_call(sandbox, turn_id, &call).await {
+        match parse_channel_payload(spec.wire_profile, completed.mode, &completed.action.raw_payload) {
+            Ok(call) if !completed.action.payload_truncated => match execute_exo_tool_call(sandbox, turn_id, &call).await {
                 Ok(Ok(ok_out)) => (Some(call), Some(ok_out)),
                 Ok(Err(model_err)) => (
                     Some(call),
@@ -151,7 +151,7 @@ where
                     return Err(GymError::ExoHarness(harness_err));
                 }
             },
-            Err(_) => (None, None),
+            Ok(_) | Err(_) => (None, None),
         };
 
     let passed = match evaluate_sibling(

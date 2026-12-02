@@ -155,6 +155,17 @@ class _OptionCOrient:
         if self.slot.cache is None:
             self.slot.cache = _pkg.create_inkling_loop_cache(self.eng.text_config, device=self.eng.device)
         self.seq_len_before = int(self.slot.cache.get_seq_length())
+        if self.open_thinking_envelope and self.budget_policy is _pkg.ThinkingBudgetPolicy.ABORT:
+            gear_width = max((
+                len(self.eng.plain_codec.encode_plain(g.section_header_markdown)) + g.max_plan_tokens
+                for branch in self.branches if (g := branch.plan_gear_shift) is not None
+            ), default=0)
+            self.pre_turn_role = self.slot.role_bank
+            self.pre_turn_matcher = self.slot.active_ll_matcher
+            self.pre_turn_span_key = self.slot.active_grammar_span_key
+            self.abort_checkpoint = _pkg.capture_tip_crop_checkpoint(
+                self.slot, max_crop_tokens=4 + self.max_orient_tokens + gear_width, topology=self.eng.topology
+            )
         has_prior_tool_msg = any(
             int(t) == TOK_MESSAGE_TOOL for t in self.slot.session_token_ids[:self.seq_len_before]
         )
@@ -314,13 +325,20 @@ class _OptionCOrient:
                 ]
             orient_anchor_snapshots.clear()
 
-            think_pieces.append(think_utf8.push_token_bytes(b"", final=True))
+            tail = think_utf8.push_token_bytes(b"", final=True)
+            if saw_end_orient:
+                think_pieces.append(tail)
             self.orient_thinking_md = "".join(think_pieces)
             self.orient_truncated = (not saw_end_orient) and (self.max_orient_tokens > 0)
-            self.thinking_truncated = self.orient_truncated
+            self.thinking_truncated = self.budget_policy.close(
+                self.orient_truncated, "ThinkingBody", self.max_orient_tokens, self.slot_id
+            )
 
             # Beat 2 (Lookahead Opcode Latch): checkpoint tip, forward `[200010, 200001]`, sample legal `ExoChannel`
-            self.tip_ckpt = _pkg.capture_tip_crop_checkpoint(self.slot, max_crop_tokens=2, topology=self.eng.topology)
+            self.tip_ckpt = (
+                _pkg.capture_tip_crop_checkpoint(self.slot, max_crop_tokens=2, topology=self.eng.topology)
+                if not self.orient_truncated else None
+            )
             self.pre_lookahead_clause_mass = self.clause_mass_acc.clone() if self.clause_mass_acc is not None else None
             post_think = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL]
             cs_orient, anc_handoff = yield from self._forward_chunk_on_slot(
@@ -559,10 +577,15 @@ class _SiblingsOrient:
                         len(snaps_k) // 2
                     ]
                 self.orient_mid_snaps_per_sib[k].clear()
-                think_pieces[k].append(think_utf8s[k].push_token_bytes(b"", final=True))
+                tail = think_utf8s[k].push_token_bytes(b"", final=True)
+                if saw_end_orient[k]:
+                    think_pieces[k].append(tail)
                 self.orient_thinking_md[k] = "".join(think_pieces[k])
                 self.orient_truncated_per_sib[k] = (not saw_end_orient[k]) and (self.max_orient_tokens > 0)
-                self.thinking_truncated[k] = self.orient_truncated_per_sib[k]
+                self.thinking_truncated[k] = self.budget_policy.close(
+                    self.orient_truncated_per_sib[k], "ThinkingBody", self.max_orient_tokens,
+                    self.target_kv_slots[k] if self.target_kv_slots else self.slot_id,
+                )
 
             self.pre_lookahead_clause_mass: list[torch.Tensor] | None = (
                 [self.clause_mass_per_sib[k].clone() for k in range(self.k_siblings)]

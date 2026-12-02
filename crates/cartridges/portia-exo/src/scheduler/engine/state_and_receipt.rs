@@ -165,7 +165,13 @@ pub fn replay_episode_tape_on_cpu(
     let recorded_turns = replay_tape
         .0
         .iter()
-        .filter(|eff| matches!(eff, RecordedEffectReply::GenerateSpan(_)))
+        .filter(|eff| {
+            matches!(
+                eff,
+                RecordedEffectReply::GenerateSpan(_)
+                    | RecordedEffectReply::BoundGenerateSpan { .. }
+            )
+        })
         .count();
     let ep_cfg = EpisodeConfig {
         max_turns: recorded_turns,
@@ -194,6 +200,7 @@ pub struct SchedulerRunReceipt {
     pub final_root_context_tree: ContextTree,
     pub total_turns_executed: u32,
     pub turn_records: Vec<ActorTurnStreamRecord>,
+    pub aborted_attempts: Vec<super::AbortedActorTurn>,
     pub exhausted_turn_budget: bool,
     pub paused_at_checkpoint: Option<CheckpointPauseReason>,
     pub last_turn_pre_state: Option<ExoEpisodeState>,

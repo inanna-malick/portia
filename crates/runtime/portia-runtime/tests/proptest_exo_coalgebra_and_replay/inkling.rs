@@ -208,6 +208,8 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
         Ok(ExoIsaTurnRequestSpec {
             role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             orient_bank: CartridgeBank::OrientTrunk,
+            thinking_budget_policy: portia_core::ThinkingBudgetPolicy::ForceCloseAtBudget,
+            wire_profile: portia_core::exo::ExoWireProfile::LegacyJson,
             effort: self.effort,
             max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
             branches,

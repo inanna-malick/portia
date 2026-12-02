@@ -168,6 +168,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             persisted_scheduler_state,
             persisted_jj_checkpoints,
             turn_records: Vec::new(),
+            aborted_attempts: Vec::new(),
             turn_checkpoints: Vec::new(),
             branches: Vec::new(),
             pending_operator_directive: None,
@@ -466,6 +467,9 @@ impl<P: GuestExecPort> FlightSession<P> {
         worker: &mut W,
         step_limit: Option<u32>,
     ) -> Result<FlightPauseReason, GymError> {
+        if let Some(attempt) = self.state.aborted_attempts.first() {
+            return Ok(FlightPauseReason::ThinkingBudgetAborted { global_step: GlobalStep::new(attempt.global_step) });
+        }
         self.state.status = FlightStatusKind::Running;
         let bundle_dir = self.state.bundle_dir();
         let task_id = self.state.target.task_id().to_string();
@@ -491,8 +495,10 @@ impl<P: GuestExecPort> FlightSession<P> {
             Some(&bundle_dir),
             &prior_history,
         )
-        .await?;
-
+        .await;
+        let slice = slice?;
+        let aborted = !slice.receipt.aborted_attempts.is_empty();
+        self.state.aborted_attempts.extend(slice.receipt.aborted_attempts.iter().cloned());
         if slice.receipt.turn_records.len() > prev_sched_turns {
             self.state
                 .turn_records
@@ -510,7 +516,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         self.state.persisted_scheduler_state = Some(self.scheduler.export_persisted_state());
         self.state.persisted_jj_checkpoints = self.scheduler.sandbox().checkpoints().clone();
         self.state.last_pause_reason = Some(slice.pause_reason.clone());
-        self.state.status = if self.scheduler.is_root_terminal() && !self.state.keep_warm {
+        self.state.status = if aborted || (self.scheduler.is_root_terminal() && !self.state.keep_warm) {
             FlightStatusKind::Stopped
         } else {
             FlightStatusKind::Paused

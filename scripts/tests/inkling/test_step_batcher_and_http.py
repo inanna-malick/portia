@@ -181,6 +181,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     "kv_slot": f"{pfx}_0",
                     "role_stance_bank": "Base",
                     "orient_bank": "OrientTrunk",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 3,
                     "clause_token_spans": [[0, 4]],
                     "capture_sites": ["12@1", "17@2"],
@@ -191,6 +193,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     "kv_slot": f"{pfx}_1",
                     "role_stance_bank": "ExoRole:coordinator",
                     "orient_bank": "OrientTrunk",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 3,
                     "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 202},
                     "branches": [
@@ -208,6 +212,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     "kv_slot": f"{pfx}_2",
                     "role_stance_bank": "Base",
                     "orient_bank": "OrientTrunk",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 4,
                     "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 303},
                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 20}],
@@ -252,6 +258,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                 {
                     "op": "generate_span",
                     "kv_slot": f"bf_s_{idx}",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 2,
                     "sampling": {"temperature": 0.0, "seed": 19},
                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"q\":\"ok\"}"'}}],
@@ -264,6 +272,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                 "specs": [
                     {
                         "kv_slot": f"bf_b_{idx}",
+                        "effort": 990,
+                        "thinking_budget_policy": "force_close_at_budget",
                         "max_orient_thinking_tokens": 2,
                         "sampling": {"temperature": 0.0, "seed": 19},
                         "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"q\":\"ok\"}"'}}],
@@ -298,6 +308,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             {
                 "op": "generate_span",
                 "kv_slot": "iso_b",
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
                 "max_orient_thinking_tokens": 6,
                 "sampling": {"temperature": 0.0, "seed": 42},
                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 24}],
@@ -323,6 +335,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     {
                         "op": "generate_span",
                         "kv_slot": "slot_b",
+                        "effort": 990,
+                        "thinking_budget_policy": "force_close_at_budget",
                         "max_orient_thinking_tokens": 6,
                         "sampling": {"temperature": 0.0, "seed": 42},
                         "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 24}],
@@ -387,6 +401,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                         {
                             "op": "generate_span",
                             "kv_slot": f"con_{idx}",
+                            "effort": 990,
+                            "thinking_budget_policy": "force_close_at_budget",
                             "max_orient_thinking_tokens": 5,
                             "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 500 + idx},
                             "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 16}],
@@ -428,6 +444,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     idem_req = {
                         "op": "generate_span",
                         "kv_slot": "con_0",
+                        "effort": 990,
+                        "thinking_budget_policy": "force_close_at_budget",
                         "max_orient_thinking_tokens": 2,
                         "sampling": {"temperature": 0.0, "seed": 77},
                         "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 16}],
@@ -449,6 +467,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                         json={
                             "op": "generate_span",
                             "kv_slot": "con_1",
+                            "effort": 990,
+                            "thinking_budget_policy": "force_close_at_budget",
                             "max_orient_thinking_tokens": 2,
                             "emit_states_blob": True,
                             "visit41_deflator": {"safetensors_blob_sha256": w_sha, "gamma": 1.0},
@@ -468,6 +488,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                                 "whitener_spec": {"safetensors_blob_sha256": w_sha},
                                 "base_turn": {
                                     "kv_slot": "con_1",
+                                    "effort": 990,
+                                    "thinking_budget_policy": "force_close_at_budget",
                                     "max_orient_thinking_tokens": 2,
                                     "sampling": {"temperature": 0.8, "seed": 19},
                                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 16}],
@@ -499,6 +521,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                                 json={
                                     "op": "generate_span",
                                     "kv_slot": "ep42/root",
+                                    "effort": 990,
+                                    "thinking_budget_policy": "force_close_at_budget",
                                     "max_orient_thinking_tokens": 80,
                                     "sampling": {"temperature": 1.0, "seed": 11},
                                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
@@ -607,7 +631,7 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                             "arm_blobs": {"sham": put_blob_checked(client, sham_f.read_bytes()), "patch": put_blob_checked(client, patch_f.read_bytes())},
                             "spec": {
                                 "arms": {"stock": {"weights": {"kind": "unpatched_stock"}}, "sham": {"weights": {"kind": "safetensors_overlay", "is_delta": True}}, "patch": {"weights": {"kind": "safetensors_overlay", "is_delta": True}}},
-                                "tasks_or_prompts": {"kind": "prompts", "prompts": [{"item_id": "p1", "habitat": "Python", "prompt_wire": "x = 1", "max_new_tokens": 2}]},
+                                "tasks_or_prompts": {"kind": "prompts", "prompts": [{"effort": 990, "item_id": "p1", "habitat": "Python", "prompt_wire": "x = 1", "max_new_tokens": 2}]},
                                 "seed": 21,
                                 "anchor_kinds": ["turn_open_think", "cot_end_handoff"],
                             },
@@ -824,6 +848,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     "kv_slot": sid,
                     "open_thinking_envelope": False,
                     "sampling": {"temperature": 0.0, "seed": 11 + idx},
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "branches": [
                         {
                             "channel": "rg",
@@ -857,6 +883,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     "op": "generate_span",
                     "kv_slot": "batch_a",
                     "open_thinking_envelope": False,
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
                 },
                 {
@@ -910,6 +938,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                             "kv_slot": sid,
                             "open_thinking_envelope": False,
                             "sampling": {"temperature": 0.0, "seed": 7},
+                            "effort": 990,
+                            "thinking_budget_policy": "force_close_at_budget",
                             "branches": [
                                 {
                                     "channel": "rg",
@@ -991,6 +1021,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                         "kv_slot": "http_b",
                         "open_thinking_envelope": False,
                         "sampling": {"temperature": 0.0, "seed": 9},
+                        "effort": 990,
+                        "thinking_budget_policy": "force_close_at_budget",
                         "branches": [
                             {
                                 "channel": "rg",
@@ -1118,6 +1150,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             engine.prefill("Base", slot_id="coro_midturn", token_batches=[short_prompt], reset_kv=True)
             coro = engine.step_batcher._drive_option_c_turn_coroutine(
                 {
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 4,
                     "sampling": {"temperature": 0.0, "seed": 3},
                     "branches": [
@@ -1184,6 +1218,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                             {
                                 "op": "generate_span",
                                 "kv_slot": "f-1234/active",
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "max_orient_thinking_tokens": 16,
                                 "sampling": {"temperature": 1.0, "seed": 21},
                                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
@@ -1198,6 +1234,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                             {
                                 "op": "generate_span",
                                 "kv_slot": "f-1234/pending",
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "max_orient_thinking_tokens": 4,
                                 "sampling": {"temperature": 0.0, "seed": 22},
                                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
@@ -1237,6 +1275,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                                 "op": "generate_span",
                                 "kv_slot": "f-1234/child_span",
                                 "open_thinking_envelope": False,
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
                             },
                             {
@@ -1245,6 +1285,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                                     {
                                         "kv_slot": "f-1234/child_batch",
                                         "open_thinking_envelope": False,
+                                        "effort": 990,
+                                        "thinking_budget_policy": "force_close_at_budget",
                                         "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
                                     }
                                 ],
@@ -1320,6 +1362,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                             {
                                 "op": "generate_span",
                                 "kv_slot": "stuck/ep1",
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "max_orient_thinking_tokens": 12,
                                 "sampling": {"temperature": 1.0, "seed": 31},
                                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
@@ -1368,6 +1412,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                                 "kv_slot": "pg_active",
                                 "open_thinking_envelope": False,
                                 "sampling": {"temperature": 0.0, "seed": 41},
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 4}],
                             },
                         )
@@ -1470,6 +1516,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                         "specs": [
                             {
                                 "kv_slot": "grp_x_1",
+                                "effort": 990,
+                                "thinking_budget_policy": "force_close_at_budget",
                                 "max_orient_thinking_tokens": 1,
                                 "sampling": {"temperature": 0.0, "seed": 3},
                                 "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"q\":\"ok\"}"'}}],

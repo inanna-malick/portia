@@ -13,6 +13,7 @@ from ..gpu_deflator import GpuVisit41DeflationStepper
 def _build_option_c_span_records(
     *,
     open_thinking_envelope: bool,
+    thinking_budget_forced: bool,
     resolved_role_bank: str,
     resolved_orient_bank: str,
     resolved_plan_bank: str,
@@ -48,6 +49,7 @@ def _build_option_c_span_records(
         spans.append(
             {
                 "step_index": len(spans),
+                "thinking_budget_forced": phase == "PostThinkingPrefill" and thinking_budget_forced,
                 "phase": phase,
                 "pen": pen,
                 "producer_bank": prod_bank,
@@ -315,6 +317,7 @@ class _SiblingsReceipts:
         k_div_by_sib: dict[int, int] = {}
         for k in range(self.k_siblings):
             spans_k = _pkg._build_option_c_span_records(
+                thinking_budget_forced=self.thinking_truncated[k],
                 open_thinking_envelope=self.open_thinking_envelope,
                 resolved_role_bank=self.resolved_role_bank,
                 resolved_orient_bank=self.resolved_orient_bank,
@@ -612,6 +615,7 @@ class _SiblingsReceipts:
                 "channel": self.chosen_branches[k].channel,
                 "orient_thinking_md": self.orient_thinking_md[k],
                 "raw_payload": self.raw_payloads[k],
+                "thinking_budget_forced": self.thinking_truncated[k],
                 "thinking_truncated": self.thinking_truncated[k],
                 "payload_truncated": self.payload_truncated_per_sib[k],
                 "spans": spans_k,

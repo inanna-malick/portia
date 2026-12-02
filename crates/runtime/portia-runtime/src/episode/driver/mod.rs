@@ -38,7 +38,12 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     },
     SampleToken(SampleTokenReply),
     ConsumeToken(ConsumeTokenReply),
+    /// Historical tapes carried only the worker reply.
     GenerateSpan(GenerateSpanReply),
+    BoundGenerateSpan {
+        binding: ExoGenerationBinding,
+        reply: GenerateSpanReply,
+    },
     ReplayFromSnapshot(ReplayFromSnapshotReply),
     SpliceKvSlot(SpliceKvSlotReply),
     ExecAction {
@@ -55,6 +60,39 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     },
     /// Historical tapes stored only the operator's reply.
     Interrupt(SessionInterruptReply),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoGenerationBinding {
+    effort: portia_core::exo::TmlReasoningEffort,
+    sampling: portia_core::exo::ExoSamplingParams,
+    wire_profile: portia_core::exo::ExoWireProfile,
+    thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
+    orient_budget: usize,
+    branch_budgets: BTreeMap<ExoChannel, (Option<usize>, usize)>,
+}
+
+impl ExoGenerationBinding {
+    fn for_reply(req: &GenerateSpanDemand, reply: &GenerateSpanReply) -> Self {
+        // Sibling completion can remove a dormant opcode from the live action set
+        // between two turns on this actor's tape. Bind both executed channels
+        // when a plan pivots to a different payload.
+        let branch_budgets = req.branches.iter()
+            .filter(|branch| branch.channel == reply.channel || Some(branch.channel) == reply.pre_plan_channel)
+            .map(|branch| {
+                let plan = branch.plan_gear_shift.as_ref().map(|gear| gear.max_plan_tokens);
+                (branch.channel, (plan, branch.max_payload_tokens))
+            })
+            .collect();
+        Self {
+            effort: req.effort,
+            sampling: req.sampling.clone(),
+            wire_profile: req.wire_profile,
+            thinking_budget_policy: req.thinking_budget_policy,
+            orient_budget: req.max_orient_thinking_tokens,
+            branch_budgets,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +150,11 @@ impl ActionWitness {
 pub struct EpisodeReplayTape<Obs, EnvState>(pub Vec<RecordedEffectReply<Obs, EnvState>>);
 
 impl<Obs, EnvState> EpisodeReplayTape<Obs, EnvState> {
+    pub fn record_generate_span(&mut self, req: &GenerateSpanDemand, reply: GenerateSpanReply) {
+        let binding = ExoGenerationBinding::for_reply(req, &reply);
+        self.0.push(RecordedEffectReply::BoundGenerateSpan { binding, reply });
+    }
+
     pub fn record_exec_action<P: WireProtocol>(
         &mut self,
         ui_turn_index: usize,

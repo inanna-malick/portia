@@ -37,6 +37,10 @@ pub struct GymEpisodeForensicPacket {
         BTreeMap<ActorId, EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actor_turn_records: Vec<ActorTurnStreamRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aborted_attempts: Vec<portia_exo::scheduler::AbortedActorTurn>,
+    #[serde(default)]
+    pub termination_counts: BTreeMap<portia_core::exo::ExoTurnTerminationKind, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sibling_mining: Option<SiblingMiningReceipt>,
 }
@@ -185,6 +189,17 @@ mod replay_tapes {
 }
 
 impl GymEpisodeForensicPacket {
+    pub(crate) fn record_attempts(&mut self, turns: Vec<ActorTurnStreamRecord>, aborted: Vec<portia_exo::scheduler::AbortedActorTurn>) {
+        let mut counts = BTreeMap::new();
+        for kind in turns.iter().map(|r| r.termination).chain(
+            aborted.iter().map(|_| portia_core::exo::ExoTurnTerminationKind::ThinkingBudgetAborted)) {
+            *counts.entry(kind).or_default() += 1;
+        }
+        self.actor_turn_records = turns;
+        self.aborted_attempts = aborted;
+        self.termination_counts = counts;
+    }
+
     pub(crate) fn validate_task_id(&self, expected: Option<&str>) -> Result<(), String> {
         validate_packet_task_ids(
             &self.task_id,
@@ -244,6 +259,8 @@ pub fn build_gym_forensic_packet(
         initial_root_episode_state: None,
         episode_replay_tapes: BTreeMap::new(),
         actor_turn_records: Vec::new(),
+        termination_counts: BTreeMap::new(),
+        aborted_attempts: Vec::new(),
         sibling_mining: None,
     }
 }

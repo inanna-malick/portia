@@ -1,5 +1,6 @@
 //! Deterministic episode, replay and HUD regressions for the Exo automaton.
 
+use portia_core::exo::ExoWireProfile::LegacyJson;
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens, InklingPlainBpeTokens, SnapshotId,
     TmlReasoningEffort, Visit41DeflationWireSpec, INKLING_COLLAR_TOKENS,
@@ -64,15 +65,15 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     assert!(!legal_syn_t0.contains(ExoChannel::Respond));
 
     assert_eq!(
-        ExoEpisodeState::effort_system_body(TmlReasoningEffort::NONE),
+        TmlReasoningEffort::NONE.system_body(),
         "Thinking effort level: 0"
     );
     assert_eq!(
-        ExoEpisodeState::effort_system_body(TmlReasoningEffort::HIGH),
+        TmlReasoningEffort::HIGH.system_body(),
         "Thinking effort level: 0.9"
     );
     assert_eq!(
-        ExoEpisodeState::effort_system_body(TmlReasoningEffort::XHigh099),
+        TmlReasoningEffort::XHigh099.system_body(),
         "Thinking effort level: 0.99"
     );
     let framed_eff =
@@ -189,6 +190,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
                 turn_id: portia_exo::TurnId(0),
                 pre_turn_snapshot: Some(SnapshotId::new("pre_t0")),
                 post_turn_snapshot: Some(SnapshotId::new("post_t0")),
+                thinking_budget_forced: false,
                 retained_thinking_md: None,
                 raw_payload: "{\"path\":\"a.py\"}".to_string(),
                 call: Some(portia_exo::ExoToolCall::Read(portia_exo::ReadRequest {
@@ -342,6 +344,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
                     turn_id: portia_exo::TurnId(0),
                     pre_turn_snapshot: Some(SnapshotId::new("snap_0")),
                     post_turn_snapshot: Some(SnapshotId::new("snap_1")),
+                    thinking_budget_forced: false,
                     retained_thinking_md: None,
                     raw_payload: "{\"edits\":[]}".to_string(),
                     call: Some(ExoToolCall::Edit(EditRequest {
@@ -392,7 +395,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     );
 
     // Initially clean HUD (`0` `dirty@` suffix).
-    let clean_hud = format_fold_kv_hud(Some(&ep.context_tree), 1, 1, &[], None);
+    let clean_hud = format_fold_kv_hud(portia_exo::FoldHudTelemetry { context_tree: Some(&ep.context_tree), turns_elapsed: 1, collapsible_turns: 1, ..Default::default() });
     assert!(!clean_hud.contains("dirty@"), "clean HUD must omit dirty@: {clean_hud}");
 
     // 1. `Edit` on `src/parser.rs` records `dirty@a1b2c3d4=[src/parser.rs]`.
@@ -462,7 +465,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     );
 
     // 3. `open_turn_spec` injects `dirty@a1b2c3d4=[src/lexer.rs, src/parser.rs]` into `Fold` HUD,
-    //    and `parse_channel_payload(ExoChannel::Fold, ...)` strips the nested brackets cleanly!
+    //    and `parse_channel_payload(LegacyJson, ExoChannel::Fold, ...)` strips the nested brackets cleanly!
     let spec = ep.open_turn_spec(1).expect("open_turn_spec");
     let fold_hud = spec
         .branches
@@ -478,7 +481,8 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
         "{fold_hud}ctx.keep_goal().h2(\"WIP\", \"parser + lexer in progress\").keep_last_turns(0).build()"
     );
     let ExoToolCall::Fold(parsed_fold_req) =
-        parse_channel_payload(ExoChannel::Fold, &raw_fold_with_hud).expect("strip nested dirty HUD")
+        parse_channel_payload(LegacyJson, ExoChannel::Fold, &raw_fold_with_hud)
+            .expect("strip nested dirty HUD")
     else {
         panic!("expected Fold call");
     };

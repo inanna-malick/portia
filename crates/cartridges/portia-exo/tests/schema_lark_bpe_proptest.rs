@@ -5,6 +5,7 @@
 //! - `L(FoldFluentLark) == L(parse_fold_program)` across single/double quotes, `\b`/`\f` escapes, `#` comments, trailing commas, and bracket slice syntax,
 //! - Strict negative rejection (duplicate keys, missing required, unknown/XOR keys, lone UTF-16 surrogates, NUL, `old == new`, `lo > hi`, path traversal).
 
+use portia_core::exo::ExoWireProfile::LegacyJson;
 use lark_bpe_proptest::strategies::arb_token_partition_for_bytes;
 use lark_bpe_proptest::{
     shannon_entropy_weighted_kl_from_logits, GrammarAuditSuite, GrammarUnderTest, GrammarVerifier,
@@ -188,7 +189,8 @@ fn exo_declare_json_and_three_way_schema_parity_invariants_hold() {
             verifier.verify_string_greedy(wire).unwrap().is_accepted(),
             "Lark rejected valid {ch} wire: {wire}"
         );
-        let decoded = parse_channel_payload(ch, wire).expect("strict decode must match Lark");
+        let decoded =
+            parse_channel_payload(LegacyJson, ch, wire).expect("strict decode must match Lark");
         match (check, decoded) {
             (1, ExoToolCall::Rg(req)) => assert_eq!(req.path.as_str(), "src/sub"),
             (2, ExoToolCall::Read(req)) => {
@@ -219,7 +221,8 @@ fn exo_declare_json_and_three_way_schema_parity_invariants_hold() {
     // `Python` raw dict literal `{...}` without `"source"` is preserved verbatim as Python source!
     let raw_py_dict = r#"{"alpha": 1, "beta": [2, 3]}"#;
     assert_eq!(
-        parse_channel_payload(ExoChannel::Python, raw_py_dict).expect("python raw dict"),
+        parse_channel_payload(LegacyJson, ExoChannel::Python, raw_py_dict)
+            .expect("python raw dict"),
         ExoToolCall::Python(PythonRequest {
             source: raw_py_dict.to_string(),
             timeout_ms: None,
@@ -227,6 +230,7 @@ fn exo_declare_json_and_three_way_schema_parity_invariants_hold() {
     );
     assert_eq!(
         parse_channel_payload(
+            LegacyJson,
             ExoChannel::Python,
             r#"{"source":"x = 42","timeout_ms":null}"#
         )
@@ -287,7 +291,8 @@ fn fold_fluent_kleene_star_lark_and_first_unforced_locus_hold() {
     fold_verifier.verify_batch_suite(&fold_suite).unwrap();
 
     for valid in &must_accept {
-        let call = parse_channel_payload(ExoChannel::Fold, valid).expect("fold channel payload");
+        let call = parse_channel_payload(LegacyJson, ExoChannel::Fold, valid)
+            .expect("fold channel payload");
         let ExoToolCall::Fold(req) = call else {
             panic!("expected ExoToolCall::Fold");
         };
@@ -298,7 +303,9 @@ fn fold_fluent_kleene_star_lark_and_first_unforced_locus_hold() {
         );
     }
     for invalid in &must_reject {
-        if let Ok(ExoToolCall::Fold(req)) = parse_channel_payload(ExoChannel::Fold, invalid) {
+        if let Ok(ExoToolCall::Fold(req)) =
+            parse_channel_payload(LegacyJson, ExoChannel::Fold, invalid)
+        {
             assert!(
                 parse_fold_program(&req.script).is_err(),
                 "invalid FoldFluentLark string must also fail parse_fold_program: {invalid}"
@@ -306,6 +313,7 @@ fn fold_fluent_kleene_star_lark_and_first_unforced_locus_hold() {
         }
     }
     let json_fold = parse_channel_payload(
+        LegacyJson,
         ExoChannel::Fold,
         r#"{"script":"ctx.keep_goal().keep_last_turns(0).build()"}"#,
     )
@@ -463,7 +471,7 @@ fn exhaustive_rg_7_factorial_5040_key_permutations_accept_and_decode() {
                     let body: Vec<&str> = perm.iter().map(|&i| atoms_ref[i]).collect();
                     let wire = format!("{{{}}}", body.join(","));
                     let parsed =
-                        parse_channel_payload(ExoChannel::Rg, &wire).expect("parse_channel_payload");
+                        parse_channel_payload(LegacyJson, ExoChannel::Rg, &wire).expect("parse_channel_payload");
                     assert_eq!(&parsed, expected_ref);
                     verified += 1;
                 }
@@ -516,7 +524,7 @@ fn fold_pins_round_trip_through_mounted_read_grammar_and_parser() {
             .verify_string_greedy(&invoke)
             .unwrap()
             .is_accepted();
-        let parsed = parse_channel_payload(ExoChannel::Read, &invoke);
+        let parsed = parse_channel_payload(LegacyJson, ExoChannel::Read, &invoke);
         assert_eq!(grammar_ok, accepted, "Read grammar: {invoke}");
         assert_eq!(parsed.is_ok(), accepted, "Read parser: {invoke}");
         assert_eq!(program.is_ok(), accepted, "Fold parser: {input}");
@@ -660,11 +668,12 @@ fn negative_rejection_covers_duplicates_missing_unknown_surrogates_and_noop_edit
         r#"{"path":"a.py","lo":0}"#,
     ] {
         assert!(!read_verifier.verify_string_greedy(bad_read).unwrap().is_accepted());
-        assert!(parse_channel_payload(ExoChannel::Read, bad_read).is_err());
+        assert!(parse_channel_payload(LegacyJson, ExoChannel::Read, bad_read).is_err());
     }
 
     assert!(matches!(
         parse_channel_payload(
+            LegacyJson,
             ExoChannel::Edit,
             r#"{"path":"src/lib.rs","old":"same","new":"same"}"#
         ),
@@ -681,7 +690,7 @@ fn negative_rejection_covers_duplicates_missing_unknown_surrogates_and_noop_edit
         (ExoChannel::Python, r#"{"source":"x = 1","unknown":2}"#),
     ] {
         assert!(
-            parse_channel_payload(ch, bad_wire).is_err(),
+            parse_channel_payload(LegacyJson, ch, bad_wire).is_err(),
             "expected strict rejection on ({ch}, {bad_wire})"
         );
     }
@@ -747,7 +756,7 @@ proptest! {
             verdict
         );
 
-        let decoded = parse_channel_payload(channel, &outbound_wire)
+        let decoded = parse_channel_payload(LegacyJson, channel, &outbound_wire)
             .map_err(|e| TestCaseError::fail(format!("decode failed on {outbound_wire}: {e}")))?;
         prop_assert_eq!(decoded.channel(), channel);
     }
@@ -847,7 +856,7 @@ proptest! {
             verdict
         );
 
-        let decoded = parse_channel_payload(ExoChannel::Fold, &fold_wire)
+        let decoded = parse_channel_payload(LegacyJson, ExoChannel::Fold, &fold_wire)
             .map_err(|e| TestCaseError::fail(format!("fold payload decode failed: {e}")))?;
         let ExoToolCall::Fold(req) = decoded else {
             return Err(TestCaseError::fail("expected ExoToolCall::Fold"));

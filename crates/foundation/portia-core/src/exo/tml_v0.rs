@@ -125,6 +125,20 @@ impl TmlReasoningEffort {
     }
 
     #[must_use]
+    pub fn system_body(self) -> String {
+        if self == Self::NONE {
+            "Thinking effort level: 0".into()
+        } else {
+            format!("Thinking effort level: {self}")
+        }
+    }
+
+    #[must_use]
+    pub fn system_wire(self) -> String {
+        format!("<|message_system|><|content_text|>{}<|end_message|>", self.system_body())
+    }
+
+    #[must_use]
     pub fn parse_preset_or_decimal(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::NONE),

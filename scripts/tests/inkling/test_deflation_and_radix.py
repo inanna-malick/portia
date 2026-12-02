@@ -173,6 +173,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                 {
                     "op": "generate_span",
                     "kv_slot": "lru_a",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 38,
                     "sampling": {"temperature": 0.0, "seed": 7},
                     "visit41_deflator": {"gamma": 1.0, "safetensors_path": str(st_basis), "spec_sha16": "cafebabe12345678", "rut_cosine_threshold": None},
@@ -188,6 +190,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                 {
                     "op": "generate_span",
                     "kv_slot": "lru_b",
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "max_orient_thinking_tokens": 38,
                     "sampling": {"temperature": 0.0, "seed": 7},
                     "visit41_deflator": {"gamma": 1.0, "safetensors_path": str(st_basis), "spec_sha16": "cafebabe12345678", "rut_cosine_threshold": None},
@@ -203,6 +207,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             {
                 "op": "generate_span",
                 "kv_slot": "rut_ep",
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
                 "max_orient_thinking_tokens": 3,
                 "sampling": {"temperature": 0.0, "seed": 5},
                 "save_pre_turn_snapshot": "pre_edit",
@@ -216,6 +222,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             {
                 "op": "generate_span",
                 "kv_slot": "rut_ep",
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
                 "max_orient_thinking_tokens": 3,
                 "sampling": {"temperature": 0.0, "seed": 5},
                 "branches": [{"channel": "bash", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"c\":\"ls\"}"'}}],
@@ -232,6 +240,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             {
                 "op": "generate_span",
                 "kv_slot": "rut_ep",
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
                 "max_orient_thinking_tokens": 3,
                 "sampling": {"temperature": 0.0, "seed": 5},
                 "branches": [{"channel": "edit", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"f\":\"a\"}"'}}],
@@ -332,10 +342,16 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             # so the five-token budget cannot end halfway through a UTF-8 character.
             letters = [engine.plain_codec.encode_plain(c)[0] for c in "abcdefgh"]
 
+            thinking_draws: dict[int, int] = {}
+
             def _sib_branch_sample(logits_1d: torch.Tensor, **kwargs: object) -> int:
                 if torch.isfinite(logits_1d[tok_edit]) and torch.isfinite(logits_1d[tok_rg]) and not torch.isfinite(logits_1d[40]):
                     return next(branch_decisions)
                 if torch.isfinite(logits_1d[letters]).all():
+                    lane = kwargs["generator"].initial_seed()
+                    thinking_draws[lane] = thinking_draws.get(lane, 0) + 1
+                    if thinking_draws[lane] == 5:
+                        return TOK_END_MESSAGE
                     return letters[orig_sample(logits_1d[letters], **kwargs)]
                 return orig_sample(logits_1d, **kwargs)
 
@@ -354,6 +370,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                             "save_pre_turn_snapshot": "pre_sib_snap",
                             "role_stance_bank": "Base",
                             "orient_bank": "OrientTrunk",
+                            "effort": 990,
+                            "thinking_budget_policy": "force_close_at_budget",
                             "max_orient_thinking_tokens": 5,
                             "sampling": {"temperature": 1.0, "min_p": 0.02},
                             "capture_sites": ["17@2"],
@@ -757,6 +775,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             {
                 "op": "generate_span",
                 "kv_slot": "b1_base_run",
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
                 "max_orient_thinking_tokens": 3,
                 "clause_token_spans": [[0, len(prompt_ids)]],
                 "anchor_kinds": ["turn_open_think", "cot_end_handoff"],
@@ -793,6 +813,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                         "baseline_turn_spans": baseline_replay_spans,
                         "base_turn": {
                             "kv_slot": "b1_parent",
+                            "effort": 990,
+                            "thinking_budget_policy": "force_close_at_budget",
                             "max_orient_thinking_tokens": 3,
                             "capture_sites": all_48_sites,
                             "capture_residual": True,

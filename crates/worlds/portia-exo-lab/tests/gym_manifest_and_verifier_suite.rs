@@ -832,6 +832,10 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
     }
 
     let turn_records = vec![ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::new("impl/probe").expect("child actor"),
         parent_actor_id: Some(ActorId::root()),
@@ -1300,6 +1304,10 @@ async fn finalizer_exports_only_root_changes_against_base_and_skips_binary_files
 
     // ── Case (d): Post-verifier `--mine-siblings` subagent `kv_slot` guard ──
     let mk_turn = |actor_id: ActorId, channel: ExoChannel| ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 4,
         actor_id,
         parent_actor_id: None,

@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from enum import Enum
 
 import torch
 
@@ -68,45 +69,55 @@ _TURN_EFFORT_PRESETS: dict[str, float] = {
     "high": 0.9,
     "xhigh": 0.99,
     "xhigh099": 0.99,
+    "max": 0.99,
 }
 
 
-def _parse_optional_turn_effort(raw_effort: Any) -> float | None:
-    """Parse optional `req['effort']` (`MilliScalar` `0..999` or float `0.0..0.999`, `S3 P0-3`)."""
-    if raw_effort is None:
-        return None
-    if isinstance(raw_effort, bool):
-        raise ValueError(f"Invalid boolean effort {raw_effort!r}")
-    if isinstance(raw_effort, dict):
-        if "milli" in raw_effort:
-            raw_effort = raw_effort["milli"]
-        elif "value" in raw_effort:
-            raw_effort = raw_effort["value"]
-    if isinstance(raw_effort, int):
-        if 0 <= raw_effort <= 999:
-            return float(raw_effort) / 1000.0
-        raise ValueError(f"MilliScalar integer effort {raw_effort} out of 0..999")
-    if isinstance(raw_effort, float):
-        if not _pkg.math.isfinite(raw_effort):
-            raise ValueError(f"Non-finite effort {raw_effort!r}")
-        if 0.0 <= raw_effort < 1.0:
-            return float(raw_effort)
-        if 1.0 <= raw_effort <= 999.0 and raw_effort.is_integer():
-            return float(raw_effort) / 1000.0
-        raise ValueError(f"Float effort {raw_effort} must lie in [0.0, 1.0)")
-    if isinstance(raw_effort, str):
-        key = raw_effort.strip().lower()
-        if key in _pkg._TURN_EFFORT_PRESETS:
-            return _pkg._TURN_EFFORT_PRESETS[key]
-        if key.isdigit():
-            iv = int(key)
-            if 0 <= iv <= 999:
-                return float(iv) / 1000.0
-        fv = float(key)
-        if not _pkg.math.isfinite(fv) or not 0.0 <= fv < 1.0:
-            raise ValueError(f"String effort {raw_effort!r} must parse into [0.0, 1.0)")
-        return fv
-    raise ValueError(f"Unsupported effort value {raw_effort!r}")
+class ThinkingBudgetAborted(Exception):
+    def __init__(self, phase: str, budget: int, slot_id: str):
+        super().__init__(f"{phase} exhausted its {budget}-token budget on {slot_id}")
+        self.phase = phase
+        self.budget = budget
+        self.slot_id = slot_id
+
+    def wire(self, tag: str) -> dict[str, Any]:
+        return {tag: "thinking_budget_aborted", "phase": self.phase, "budget": self.budget, "slot_id": self.slot_id}
+
+
+class ThinkingBudgetPolicy(Enum):
+    ABORT = "abort_on_budget"
+    FORCE_CLOSE = "force_close_at_budget"
+
+    def close(self, exhausted: bool, phase: str, budget: int, slot_id: str) -> bool:
+        if exhausted and self is ThinkingBudgetPolicy.ABORT:
+            raise ThinkingBudgetAborted(phase, budget, slot_id)
+        return exhausted
+
+
+def parse_tml_effort(raw: Any, presets: dict[str, float] = _TURN_EFFORT_PRESETS) -> float:
+    """Parse the explicit milliscalar carried by a turn or capture."""
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("tml_v0 turn requires explicit effort in [0,1)")
+    if isinstance(raw, dict):
+        if set(raw) == {"milli"}:
+            raw = raw["milli"]
+        elif set(raw) == {"value"}:
+            raw = raw["value"]
+    if isinstance(raw, str):
+        raw = raw.strip().lower()
+        if raw in presets:
+            raw = presets[raw]
+        else:
+            raw = float(raw)
+    if type(raw) is int:
+        milli = raw
+    elif type(raw) is float and _pkg.math.isfinite(raw) and 0.0 <= raw < 1.0:
+        milli = _pkg.math.floor(raw * 1000 + 0.5)
+    else:
+        raise ValueError(f"invalid tml_v0 effort {raw!r}")
+    if not 0 <= milli < 1000:
+        raise ValueError(f"tml_v0 effort {milli} outside 0..999 milliscalars")
+    return milli / 1000
 
 
 @contextmanager

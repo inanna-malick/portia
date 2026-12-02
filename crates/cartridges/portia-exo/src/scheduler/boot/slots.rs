@@ -2,11 +2,10 @@ use super::*;
 
 fn frame_byte0_system(
     effort: TmlReasoningEffort,
-    custom_legend: Option<&str>,
+    legend: &str,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<(String, FramedWireTokens, String), HarnessInternalError> {
-    let legend = custom_legend.unwrap_or(EXO_TOOL_DECLARE_XML);
-    let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
+    let effort_wire = effort.system_wire();
     let sys_wire = format!("{legend}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
         &encode_plain_internal(bpe_encoder, "tool_declare")?,
@@ -17,10 +16,9 @@ fn frame_byte0_system(
         &encode_plain_internal(bpe_encoder, "exo_kernel")?,
         &encode_plain_internal(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
     ))
-    .concat_framed(&FramedWireTokens::frame_role_text(
-        ExoRoleEnvelope::System,
-        &encode_plain_internal(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
-    ));
+    .concat_framed(&ExoEpisodeState::frame_effort_system_tokens(effort, |body| {
+        encode_plain_internal(bpe_encoder, body)
+    })?);
     let fallback_legend = legend.replace("<|", "<\u{200b}|");
     let fallback = format!(
         "<|message_system|>tool_declare<|content_xml|>{fallback_legend}<|end_message|>\
@@ -39,11 +37,11 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     effort: TmlReasoningEffort,
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
-    custom_legend: Option<&str>,
+    legend: &str,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
     let (sys_wire, sys_tokens, fallback_system) =
-        frame_byte0_system(effort, custom_legend, bpe_encoder)?;
+        frame_byte0_system(effort, legend, bpe_encoder)?;
     let goal_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::User,
         &encode_plain_internal(bpe_encoder, goal_markdown)?,
@@ -103,22 +101,22 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     Ok(state)
 }
 
-/// Boot a `DoorwayFresh` child actor from the same Byte-0 declaration + `effort = 0.99` +
+/// Boot a `DoorwayFresh` child actor from the same Byte-0 declaration + parental effort +
 /// `<|message_parent|>` (`200_044`) `Charter`.
 #[allow(clippy::too_many_arguments)]
 pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     child_slot: &KvSlotId,
     charter: &DoorwayCharter,
+    effort: TmlReasoningEffort,
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
-    custom_legend: Option<&str>,
+    legend: &str,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
-    let effort = TmlReasoningEffort::XHigh099;
     let (sys_wire, sys_tokens, fallback_system) =
-        frame_byte0_system(effort, custom_legend, bpe_encoder)?;
+        frame_byte0_system(effort, legend, bpe_encoder)?;
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
@@ -280,6 +278,7 @@ pub async fn boot_cached_clone_child<W, P>(
     sandbox: &mut JjSandbox<P>,
     parent_slot: &KvSlotId,
     parent_role_stance: ExoRoleStance,
+    parent_effort: TmlReasoningEffort,
     parent_clause_token_spans: &[(usize, usize)],
     parent_pre_fork_snapshot: Option<&SnapshotId>,
     child_id: &ActorNodeId,
@@ -414,7 +413,7 @@ where
         ..ExoEpistemicState::default()
     };
     let mut state = ExoEpisodeState::new(epistemic, cloned_tree);
-    state.effort = TmlReasoningEffort::XHigh099;
+    state.effort = parent_effort;
     state.clause_token_spans = parent_clause_token_spans.to_vec();
 
     Ok(ChildCloneBootOutcome { state, lineage })

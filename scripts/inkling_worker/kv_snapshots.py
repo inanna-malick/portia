@@ -207,7 +207,7 @@ def crop_tip_exact(
             layer.cumulative_length = int(prev_cum_len)
             if is_init and layer.keys is not None and layer.values is not None:
                 max_ring = max(1, int(layer.sliding_window) - 1)
-                actual_evicted = max(0, prev_ring_len + k_rem - max_ring)
+                actual_evicted = min(prev_ring_len, max(0, prev_ring_len + k_rem - max_ring))
                 surviving = prev_ring_len - actual_evicted
                 k_surv = layer.keys[:, :, :surviving, :]
                 v_surv = layer.values[:, :, :surviving, :]

@@ -184,6 +184,7 @@ fn build_mock_turn_output(
     }
     let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
     ExoIsaTurnOutput {
+        thinking_budget_forced: false,
         channel,
         pre_plan_channel: None,
         orient_thinking_md: thinking_md,
@@ -1121,6 +1122,10 @@ async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_
         deck.record_turn(
             "ep-80-turn-deflation",
             &ActorTurnStreamRecord {
+                thinking_budget_forced: false,
+                termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+                wire_profile: Default::default(),
+                capture_provenance: None,
                 global_step: turn_idx,
                 actor_id: ActorId::root(),
                 parent_actor_id: None,
@@ -1990,6 +1995,10 @@ fn b12_trace_bisect_keys_sqlite_jsonl_and_archives_by_attempt_id_and_rejects_amb
                     let _ = sb.finalize_to_git_head().await.expect("finalize git");
                     let dig = sb.tracked_tree_digest().await.expect("post_op");
                     recs.push(ActorTurnStreamRecord {
+                        thinking_budget_forced: false,
+                        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+                        wire_profile: Default::default(),
+                        capture_provenance: None,
                         global_step: step,
                         actor_id: ActorId::root(),
                         parent_actor_id: None,
@@ -2321,6 +2330,10 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
     .unwrap();
     write_states_safetensors_atomic(&st0, &stage0.join("states.safetensors")).unwrap();
     let mut t0_vec = vec![ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,
@@ -2423,6 +2436,10 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         }],
     };
     let rec1 = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,
@@ -2643,3 +2660,6 @@ async fn b2_b4_b12_per_anchor_telemetry_sqlite_d1_roundtrip_distinct_kdiv_guard_
         "unexpected error: {dup_err}"
     );
 }
+
+#[path = "gym_partition_trace_and_bisect_proptest/live_closure.rs"]
+mod live_closure;

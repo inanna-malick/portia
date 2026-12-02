@@ -283,6 +283,8 @@ pub struct FlightSessionState {
     pub persisted_jj_checkpoints: BTreeMap<TurnId, SealedCheckpoint>,
     #[serde(default)]
     pub turn_records: Vec<ActorTurnStreamRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aborted_attempts: Vec<portia_exo::scheduler::AbortedActorTurn>,
     #[serde(default)]
     pub turn_checkpoints: Vec<FlightTurnCheckpoint>,
     #[serde(default)]

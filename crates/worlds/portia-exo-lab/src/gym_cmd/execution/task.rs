@@ -260,7 +260,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         let mut sibling_mining: Option<SiblingMiningReceipt> = None;
         let mut pre_computed_verifier: Option<(GymVerifierReceipt, String)> = None;
 
-        if cfg.mine_siblings_k > 0 {
+        if cfg.mine_siblings_k > 0 && receipt.aborted_attempts.is_empty() {
             let _ =
                 tokio::time::timeout(Duration::from_secs(20), sb.extract_git_patch_against_base())
                     .await;
@@ -511,7 +511,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     packet.episode_id = Some(episode_id);
     packet.initial_root_episode_state = Some(receipt.initial_root_episode_state);
     packet.episode_replay_tapes = receipt.episode_replay_tapes;
-    packet.actor_turn_records = receipt.turn_records;
+    packet.record_attempts(receipt.turn_records, receipt.aborted_attempts);
     packet.sibling_mining = sibling_mining;
     Ok(packet)
 }

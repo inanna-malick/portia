@@ -262,6 +262,8 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
             // Deliberately request unmounted `ExoRole:implementer` to verify fallback -> `Base`!
             role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             orient_bank: CartridgeBank::OrientTrunk,
+            thinking_budget_policy: portia_core::ThinkingBudgetPolicy::ForceCloseAtBudget,
+            wire_profile: portia_core::exo::ExoWireProfile::LegacyJson,
             effort: TmlReasoningEffort::XHigh099,
             max_orient_thinking_tokens: 4,
             branches,
@@ -903,7 +905,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         .0
         .iter()
         .filter_map(|eff| match eff {
-            RecordedEffectReply::GenerateSpan(r) => Some(r),
+            RecordedEffectReply::GenerateSpan(r) | RecordedEffectReply::BoundGenerateSpan { reply: r, .. } => Some(r),
             _ => None,
         })
         .collect();

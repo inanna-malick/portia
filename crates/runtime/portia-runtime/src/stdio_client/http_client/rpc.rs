@@ -187,6 +187,9 @@ impl HttpInklingWorkerClient {
         if let Ok(WorkerResponse::Error { error_kind: Some(crate::WorkerErrorKind::SlotPoisoned), message }) = response {
             return Err(crate::RuntimeError::SlotPoisoned { message });
         }
+        if let Ok(WorkerResponse::ThinkingBudgetAborted { phase, budget, slot_id }) = response {
+            return Err(crate::RuntimeError::ThinkingBudgetAborted { phase, budget, slot_id });
+        }
         if !(200..300).contains(&http_status) {
             if let Ok(WorkerResponse::Error { message, .. }) = response {
                 return Err(WorkerFatalError::RemoteWorkerError { message }.into());

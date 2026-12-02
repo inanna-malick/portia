@@ -53,9 +53,10 @@ pub(super) fn execute_worker_prefill<W: WorkerTransport + ?Sized>(
 
 pub(super) fn execute_worker_generate_span<W: WorkerTransport + ?Sized>(
     worker: &mut W,
-    mut req: GenerateSpanDemand,
+    req: &GenerateSpanDemand,
     fallback_capture: &CaptureRequest,
 ) -> Result<GenerateSpanReply> {
+    let mut req = req.clone();
     let explicit_capture = if req.capture_sites.is_empty() {
         if !fallback_capture.sites.is_empty() {
             req.capture_sites = fallback_capture.sites.clone();
@@ -215,19 +216,10 @@ pub(super) fn reconstruct_span_reply_from_wire(
         }
     }
     let pre_plan_channel = observed_plan_channel.filter(|&pre_ch| pre_ch != channel);
-    let effective_payload = if saw_hud && !hud_buf.is_empty() && raw_payload.starts_with(&hud_buf) {
-        &raw_payload[hud_buf.len()..]
-    } else {
-        raw_payload.as_str()
-    };
-    let payload_malformed_or_empty = if channel.uses_json_payload() {
-        portia_core::exo::decode_strict_json_object(effective_payload).is_err()
-    } else {
-        effective_payload.trim().is_empty()
-    };
-    let payload_truncated = payload_malformed_or_empty
-        && branch.max_payload_tokens > 0
-        && payload_plain_tokens >= branch.max_payload_tokens;
+    let payload_truncated = branch.max_payload_tokens > 0
+        && payload_plain_tokens >= branch.max_payload_tokens
+        && !spans.iter().any(|s| s.phase == RelayPhase::PayloadBody
+            && s.token_ids.last() == Some(&TOK_END_MESSAGE));
     let exhausted = |phase, budget| {
         if budget == 0 {
             return false;
@@ -257,6 +249,7 @@ pub(super) fn reconstruct_span_reply_from_wire(
         raw_payload,
         injected_hud: saw_hud.then_some(hud_buf),
         thinking_truncated,
+        thinking_budget_forced: spans.iter().any(|span| span.thinking_budget_forced),
         payload_truncated,
         spans,
         seq_len_after,

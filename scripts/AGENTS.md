@@ -36,6 +36,10 @@ portia-cli compile --input-json "$capture" --installed-checkpoint "$checkpoint" 
   --compilation-mode wind-tunnel-rapid --enable OrientTrunk --out-json "$output"
 ```
 
+## Inkling thinking budgets
+
+A budget-forced orient retains every sampled token ID and closes the thinking envelope before the opcode. An already-entered plan keeps its header and sampled plan tokens on forced closure. The worker marks the closing handoff span. An abort restores the slot's pre-turn KV, ShortConv state and logits so other batch members can finish and the slot can retry. [Step batcher](inkling_worker/batching/step_batcher/) · [Slot rollback tests](tests/inkling/test_option_c_and_snapshots.py)
+
 ## SQL wire and X-rays
 
 `branch-xray` checks the cartridge file against the recorded `cartridge_sha256` before loading the model. Use `--cartridge "$relocated_manifest"` for a byte-identical copy. To replay the recorded tokens under different weights, use `--counterfactual-cartridge "$other_manifest"` or `--counterfactual-cartridge none`. Figure headers identify the comparison, and `branch_xray_summary.json` records the source and analyzed identities. A legacy named cartridge without a recorded digest carries `LegacyUnverified`; keep the original manifest with its report. [Replay identity](mech_interp/branch_tree_xray/harvest.py) · [CLI arguments](mech_interp/workbench/__init__.py)

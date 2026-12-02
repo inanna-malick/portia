@@ -113,6 +113,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             parent_posture,
             parent_turns_elapsed,
             parent_role_stance,
+            parent_effort,
             parent_clause_spans,
             parent_tree,
             parent_dirty_paths,
@@ -131,6 +132,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 parent.episode.epistemic.posture,
                 parent.episode.epistemic.turns_elapsed,
                 parent.episode.epistemic.role_stance,
+                parent.episode.effort,
                 parent.episode.clause_token_spans.clone(),
                 parent.episode.context_tree.clone(),
                 parent.episode.uncommitted_dirty_paths.clone(),
@@ -300,10 +302,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         worker,
                         &child_slot,
                         &charter,
+                        parent_effort,
                         subtask.role_stance,
                         access_mode,
                         initial_posture,
-                        self.config.custom_byte0_tool_legend.as_deref(),
+                        &self.config.byte0_legend(),
                         self.bpe_encoder.as_ref(),
                     )?;
                     (ep, None)
@@ -315,6 +318,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &mut self.sandbox,
                         &parent_slot,
                         parent_role_stance,
+                        parent_effort,
                         &parent_clause_spans,
                         parent_pre_fork_snapshot,
                         &child_id,
@@ -334,7 +338,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             };
             child_episode.epistemic.child_fork_kind = Some(fork_req.kind);
             child_episode.epistemic.has_writable_paths = child_lease.has_writable_paths();
-            child_episode.apply_resource_profile(&self.config.resource_profile);
+            self.config
+                .configure_actor(&mut child_episode, child_id.actor_id(), self.base_seed);
             let _ = rut_cos_threshold;
             if subtask.role_stance == ExoRoleStance::Reviewer && !parent_dirty_paths.is_empty() {
                 child_episode.uncommitted_dirty_paths = parent_dirty_paths.clone();

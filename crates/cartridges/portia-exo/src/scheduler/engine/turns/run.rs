@@ -32,7 +32,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         self.touch_gpu_slots(worker, std::slice::from_ref(&prepared.kv_slot))?;
         worker.select_kv_slot(prepared.kv_slot.as_str());
         let raw_span_out =
-            worker.generate_span(prepared.turn_spec.clone(), &self.capture_request)?;
+            match worker.generate_span(prepared.turn_spec.clone(), &self.capture_request) {
+                Ok(output) => output,
+                Err(RuntimeError::ThinkingBudgetAborted { phase, budget, .. }) => {
+                    return Err(self.abort_error(&prepared, phase, budget));
+                }
+                Err(err) => return Err(err.into()),
+            };
         let outcome = self
             .finish_actor_turn_output(worker, prepared, raw_span_out)
             .await?;
@@ -92,6 +98,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     p.turn_spec.role_stance_bank == first.turn_spec.role_stance_bank
                         && p.turn_spec.orient_bank == first.turn_spec.orient_bank
                         && p.turn_spec.effort == first.turn_spec.effort
+                        && p.turn_spec.wire_profile == first.turn_spec.wire_profile
+                        && p.turn_spec.thinking_budget_policy
+                            == first.turn_spec.thinking_budget_policy
+                        && p.turn_spec.max_orient_thinking_tokens
+                            == first.turn_spec.max_orient_thinking_tokens
+                        && p.turn_spec.sampling.temperature == first.turn_spec.sampling.temperature
+                        && p.turn_spec.sampling.min_p == first.turn_spec.sampling.min_p
                         && p.turn_spec.branches == first.turn_spec.branches
                         && flatten_token_tape(&p.pre_turn_episode_state.context_tree).spans
                             == first_prefix
@@ -122,7 +135,23 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 baseline_turn_spans: Vec::new(),
             };
             worker.select_kv_slot(prepared_batch[0].kv_slot.as_str());
-            let reply = worker.generate_deflated_siblings(deflated_req)?;
+            let reply = match worker.generate_deflated_siblings(deflated_req) {
+                Ok(reply) => reply,
+                Err(RuntimeError::ThinkingBudgetAborted {
+                    phase,
+                    budget,
+                    slot_id: Some(slot),
+                }) => {
+                    let lane = prepared_batch
+                        .iter()
+                        .find(|p| p.kv_slot.as_str() == slot)
+                        .ok_or_else(|| HarnessInternalError::InvalidStateTransition {
+                            detail: format!("worker aborted an unrequested sibling slot {slot}"),
+                        })?;
+                    return Err(self.abort_error(lane, phase, budget));
+                }
+                Err(err) => return Err(err.into()),
+            };
             if reply.siblings.len() != prepared_batch.len() {
                 return Err(SchedulerError::Harness(
                     HarnessInternalError::InvalidStateTransition {
@@ -195,8 +224,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     } else {
                         prepared.turn_spec.visit41_deflator = None;
                     }
-                } else if let Some(eff_seed) = raw_out.effective_seed {
-                    prepared.turn_spec.sampling.seed = Some(eff_seed);
                 }
 
                 if let Some(ref tmpl) = pooled_template {
@@ -292,6 +319,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         }
 
         let mut outcomes = Vec::with_capacity(prepared_batch.len());
+        let mut aborts = Vec::new();
         let mut first_failed_member: Option<(String, String)> = None;
         for (prepared, member_outcome) in prepared_batch.into_iter().zip(settled) {
             match member_outcome {
@@ -308,6 +336,21 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         .await?;
                     outcomes.push(out);
                 }
+                SpanBatchMemberOutcome::ThinkingBudgetAborted {
+                    slot_id,
+                    phase,
+                    budget,
+                } => {
+                    if prepared.kv_slot.as_str() != slot_id {
+                        return Err(HarnessInternalError::InvalidStateTransition {
+                            detail: format!(
+                                "out-of-order thinking budget abort for slot {slot_id}"
+                            ),
+                        }
+                        .into());
+                    }
+                    aborts.push(self.aborted_turn(&prepared, phase, budget));
+                }
                 SpanBatchMemberOutcome::Failed { slot_id, error } => {
                     if first_failed_member.is_none() {
                         first_failed_member = Some((slot_id, error));
@@ -317,6 +360,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         }
 
         let _ = self.sandbox.select_actor(self.root_id.actor_id());
+        let mut aborts = aborts.into_iter();
+        if let Some(attempt) = aborts.next() {
+            return Err(SchedulerError::ThinkingBudgetAborted {
+                attempt: Box::new(attempt),
+                additional_attempts: aborts.collect(),
+            });
+        }
         if let Some((slot_id, error)) = first_failed_member {
             return Err(RuntimeError::WorkerFatal(WorkerFatalError::RemoteWorkerError {
                 message: format!(
@@ -327,6 +377,40 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             .into());
         }
         Ok(outcomes)
+    }
+
+    fn aborted_turn(
+        &mut self,
+        prepared: &PreparedActorTurn,
+        phase: portia_core::exo::ExoThinkingPhase,
+        budget: usize,
+    ) -> AbortedActorTurn {
+        let global_step = self.total_turns_executed;
+        self.total_turns_executed = global_step.saturating_add(1);
+        AbortedActorTurn {
+            global_step,
+            actor_id: prepared.actor_id.actor_id().clone(),
+            parent_actor_id: prepared.parent_actor_id.clone(),
+            turn_id: TurnId(prepared.turn_idx_u32),
+            role_stance: prepared.role_stance,
+            phase,
+            budget,
+            rng_seed: prepared.turn_spec.sampling.seed.unwrap_or(self.base_seed),
+            effort: prepared.turn_spec.effort,
+            wire_profile: prepared.turn_spec.wire_profile,
+        }
+    }
+
+    fn abort_error(
+        &mut self,
+        prepared: &PreparedActorTurn,
+        phase: portia_core::exo::ExoThinkingPhase,
+        budget: usize,
+    ) -> SchedulerError {
+        SchedulerError::ThinkingBudgetAborted {
+            attempt: Box::new(self.aborted_turn(prepared, phase, budget)),
+            additional_attempts: Vec::new(),
+        }
     }
 
     /// Drop all actor `kv_slot` caches owned by this scheduler instance on `worker`.
@@ -368,6 +452,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             final_root_context_tree: root_node.episode.context_tree.clone(),
             total_turns_executed: self.total_turns_executed,
             turn_records: self.turn_records.clone(),
+            aborted_attempts: Vec::new(),
             exhausted_turn_budget,
             paused_at_checkpoint: self.last_checkpoint_pause.clone(),
             last_turn_pre_state: self.last_turn_pre_state.clone(),

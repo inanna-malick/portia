@@ -39,6 +39,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             SchedulerError::Harness(HarnessInternalError::InvalidStateTransition { detail })
         })?;
 
+        config.validate_resume(&persisted_state, bpe_encoder.as_ref())?;
         let root_actor = sandbox.lease().actor_id.clone();
         let root_id = ActorNodeId(root_actor.clone());
         let root_slot = config.resolve_actor_kv_slot(&root_id);
@@ -71,7 +72,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         persisted_state.epistemic.sealed_checkpoints_available =
             sandbox.rewindable_checkpoints_count();
         infer_goal_clause_spans_if_empty(&mut persisted_state, bpe_encoder.as_ref());
-        persisted_state.apply_resource_profile(&config.resource_profile);
+        config.configure_actor(&mut persisted_state, root_id.actor_id(), base_seed);
 
         let mut lru_gpu_slots = vec![root_slot.clone()];
         let max_gpu = config.max_concurrent_gpu_slots.max(1);

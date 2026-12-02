@@ -179,6 +179,8 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
                 "op": "generate_span",
                 "open_thinking_envelope": False,
                 "sampling": {"temperature": 0.0, "seed": 5},
+                "effort": 990,
+                "thinking_budget_policy": "force_close_at_budget",
                 "branches": [
                     {
                         "channel": "edit",
@@ -208,6 +210,8 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
             unpatched_eng.generate_span(
                 {
                     "open_thinking_envelope": False,
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "branches": [{"channel": "rg", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{}"'}}],
                 }
             )
@@ -216,6 +220,8 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
                 {
                     "open_thinking_envelope": False,
                     "allow_unpatched_exo_isa": True,
+                    "effort": 990,
+                    "thinking_budget_policy": "force_close_at_budget",
                     "branches": [{"channel": "rg", "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{}"'}}],
                 }
             )["channel"],

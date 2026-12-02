@@ -904,6 +904,10 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
         "l23_clause_attn_mass": [0.01, 0.25]
     });
     let _ = ActorTurnStreamRecord {
+        thinking_budget_forced: false,
+        termination: portia_core::exo::ExoTurnTerminationKind::Clean,
+        wire_profile: Default::default(),
+        capture_provenance: None,
         global_step: 0,
         actor_id: ActorId::root(),
         parent_actor_id: None,

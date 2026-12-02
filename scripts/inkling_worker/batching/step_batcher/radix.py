@@ -211,11 +211,12 @@ class _SiblingsRequest:
             self.base_turn.get("orient_bank", _pkg.ORIENT_TRUNK_BANK)
         )
 
-        parsed_effort = _pkg._parse_optional_turn_effort(
+        self.budget_policy = _pkg.ThinkingBudgetPolicy(self.base_turn.get("thinking_budget_policy", "abort_on_budget"))
+        parsed_effort = _pkg.parse_tml_effort(
             self.base_turn.get("effort", self.inner.get("effort", self.req.get("effort")))
         )
         raw_open_env = self.base_turn.get("open_thinking_envelope")
-        if parsed_effort is not None and parsed_effort == 0.0:
+        if parsed_effort == 0.0:
             self.max_orient_tokens = 0
             self.open_thinking_envelope = False
         elif raw_open_env is False:

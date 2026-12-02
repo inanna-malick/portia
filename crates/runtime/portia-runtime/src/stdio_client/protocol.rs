@@ -384,6 +384,12 @@ pub enum WorkerErrorKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WorkerResponse {
+    ThinkingBudgetAborted {
+        phase: portia_core::exo::ExoThinkingPhase,
+        budget: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot_id: Option<String>,
+    },
     EffectiveTokenizerChunk {
         total_bytes: usize,
         hex: String,

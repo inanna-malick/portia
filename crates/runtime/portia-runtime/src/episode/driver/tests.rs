@@ -39,6 +39,8 @@ fn reconstruct_span_reply_uses_sampled_tokens_and_executed_plan_budget() {
     let mut req = GenerateSpanDemand {
         role_stance_bank: role_bank,
         orient_bank: CartridgeBank::OrientTrunk,
+        thinking_budget_policy: portia_core::ThinkingBudgetPolicy::ForceCloseAtBudget,
+        wire_profile: portia_core::exo::ExoWireProfile::LegacyJson,
         effort: TmlReasoningEffort::XHigh099,
         max_orient_thinking_tokens: 2,
         branches: vec![ExoIsaBranchSpec {

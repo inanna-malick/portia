@@ -71,7 +71,9 @@ from .batch_loop import (
     _BatchLoop,
     _CANONICAL_ANCHOR_KINDS,
     _TURN_EFFORT_PRESETS,
-    _parse_optional_turn_effort,
+    parse_tml_effort,
+    ThinkingBudgetAborted,
+    ThinkingBudgetPolicy,
     _sample_branch_from_logits,
     _slot_lease_guard,
     compute_lane_basis_sha256,
@@ -171,9 +173,10 @@ class _OptionCRequest:
         self.generator = _make_seeded_generator(int(seed), self.eng.device) if seed is not None else None
         self.lookahead_generator = _make_lookahead_generator(seed, self.eng.device)
 
-        parsed_effort = _parse_optional_turn_effort(self.req.get("effort"))
+        self.budget_policy = ThinkingBudgetPolicy(self.req.get("thinking_budget_policy", "abort_on_budget"))
+        parsed_effort = parse_tml_effort(self.req.get("effort"))
         raw_open_env = self.req.get("open_thinking_envelope")
-        if parsed_effort is not None and parsed_effort == 0.0:
+        if parsed_effort == 0.0:
             self.max_orient_tokens = 0
             self.open_thinking_envelope = False
         elif raw_open_env is False:
@@ -310,6 +313,7 @@ class _OptionCReceipt:
                 )
 
         spans = _build_option_c_span_records(
+            thinking_budget_forced=self.thinking_truncated,
             open_thinking_envelope=self.open_thinking_envelope,
             resolved_role_bank=self.resolved_role_bank,
             resolved_orient_bank=self.resolved_orient_bank,
@@ -351,6 +355,7 @@ class _OptionCReceipt:
             "channel": self.chosen_branch.channel,
             "orient_thinking_md": self.orient_thinking_md,
             "raw_payload": self.raw_payload,
+            "thinking_budget_forced": self.thinking_truncated,
             "thinking_truncated": self.thinking_truncated,
             "payload_truncated": self.payload_truncated,
             "spans": spans,
@@ -417,9 +422,20 @@ class ContinuousStepBatcher(_BatchLoop):
         turn.slot_id = slot_id
         turn.prepare()
         try:
-            yield from turn.orient()
-            yield from turn.decode()
+            try:
+                yield from turn.orient()
+                yield from turn.decode()
+            except ThinkingBudgetAborted:
+                removed = len(turn.slot.session_token_ids) - turn.abort_checkpoint.token_len
+                crop_tip_exact(turn.slot, removed, turn.abort_checkpoint, topology=turn.eng.topology)
+                turn.slot.role_bank = turn.pre_turn_role
+                turn.slot.active_ll_matcher = turn.pre_turn_matcher
+                turn.slot.active_grammar_span_key = turn.pre_turn_span_key
+                turn.eng._commit_slot_lease(turn.slot, slot_id)
+                raise
             return (yield from turn.finish())
+        except ThinkingBudgetAborted:
+            raise
         except BaseException as exc:
             reason = (
                 f"generate_span aborted ({type(exc).__name__}: {exc})"
@@ -447,6 +463,8 @@ class ContinuousStepBatcher(_BatchLoop):
                 demand = coro.send(res)
         except StopIteration as stop:
             return {"status": "generated_span", **stop.value}
+        except ThinkingBudgetAborted as aborted:
+            return aborted.wire("status")
         finally:
             with suppress(Exception):
                 coro.close()
@@ -488,6 +506,7 @@ class ContinuousStepBatcher(_BatchLoop):
         prev_active_slot = self.engine._active_kv_slot_id
         b_total = len(specs)
         outputs: list[dict[str, Any] | None] = [None] * b_total
+        aborted_members: dict[int, dict[str, Any]] = {}
         active_coros: list[tuple[int, Generator[BatchStepCursor, BatchStepResult, dict[str, Any]], BatchStepCursor]] = []
 
         try:
@@ -498,6 +517,8 @@ class ContinuousStepBatcher(_BatchLoop):
                     active_coros.append((idx, coro, first_demand))
                 except StopIteration as stop:
                     outputs[idx] = stop.value
+                except ThinkingBudgetAborted as aborted:
+                    aborted_members[idx] = aborted.wire("outcome")
 
             while active_coros:
                 batch_demands = [item[2] for item in active_coros]
@@ -511,6 +532,8 @@ class ContinuousStepBatcher(_BatchLoop):
                         next_active.append((idx, coro, next_demand))
                     except StopIteration as stop:
                         outputs[idx] = stop.value
+                    except ThinkingBudgetAborted as aborted:
+                        aborted_members[idx] = aborted.wire("outcome")
                     except BaseException:
                         for _, rem_coro, _ in next_active:
                             with suppress(Exception):
@@ -527,6 +550,13 @@ class ContinuousStepBatcher(_BatchLoop):
                     rem_coro.close()
             self.engine._active_kv_slot_id = prev_active_slot
 
+        if aborted_members:
+            outcomes = [
+                aborted_members[idx] if idx in aborted_members else
+                {"outcome": "committed", "slot_id": slot_ids[idx], "output": out}
+                for idx, out in enumerate(outputs)
+            ]
+            return {"status": "generated_span_batch_partial", "outcomes": outcomes}
         final_outputs: list[dict[str, Any]] = []
         for idx, item_out in enumerate(outputs):
             if item_out is None:
@@ -555,6 +585,9 @@ class ContinuousStepBatcher(_BatchLoop):
         turn.prepare()
         with _slot_lease_guard(turn.eng, turn.slot, turn.slot_id, op_name="generate_deflated_siblings"), torch.no_grad():
             turn.open_radix()
-            turn.orient()
-            turn.decode()
+            try:
+                turn.orient()
+                turn.decode()
+            except ThinkingBudgetAborted as aborted:
+                return aborted.wire("status")
             return turn.finish()

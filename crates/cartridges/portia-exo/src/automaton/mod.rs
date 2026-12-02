@@ -7,8 +7,8 @@ pub mod exo_isa_wire;
 
 pub use coalgebra::{advance, legal_channels, outcome_to_transition_event};
 pub use exo_isa_wire::{
-    build_exo_isa_branches, build_exo_isa_branches_with_budgets, build_exo_isa_branches_with_hud,
-    format_fold_kv_hud, format_fold_kv_hud_with_clauses, parse_channel_payload, FoldHudTelemetry,
+    build_exo_isa_branches, ExoBranchOptions,
+    format_fold_kv_hud, parse_channel_payload, FoldHudTelemetry,
     DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 
@@ -263,6 +263,14 @@ pub struct ExoEpisodeState {
     pub context_tree: ContextTree,
     #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default)]
+    pub wire_profile: portia_core::exo::ExoWireProfile,
+    #[serde(default)]
+    pub sampling: ExoSamplingParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_seed_source: Option<(crate::ActorId, u64)>,
+    #[serde(default)]
+    pub thinking_budget_policy: portia_core::ThinkingBudgetPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_deflator_template: Option<Visit41DeflationWireSpec>,
     #[serde(default)]
@@ -342,6 +350,10 @@ impl ExoEpisodeState {
             epistemic,
             context_tree,
             effort: TmlReasoningEffort::XHigh099,
+            wire_profile: Default::default(),
+            sampling: ExoSamplingParams::default(),
+            sampling_seed_source: None,
+            thinking_budget_policy: portia_core::ThinkingBudgetPolicy::ForceCloseAtBudget,
             visit41_deflator_template: None,
             force_visit41_deflator: false,
             clause_token_spans: Vec::new(),
@@ -359,6 +371,7 @@ impl ExoEpisodeState {
     /// Bind hardware-scaled per-span token budgets and `Visit-41` rut threshold from
     /// [`portia_core::exo::RunResourceProfile`].
     pub fn apply_resource_profile(&mut self, profile: &portia_core::exo::RunResourceProfile) {
+        self.thinking_budget_policy = profile.thinking_budget_policy;
         self.rut_v41_cos_threshold = profile.breakpoints.rut_v41_cos_threshold;
         self.max_orient_thinking_tokens = profile.max_orient_thinking_tokens.max(1);
         self.max_plan_gear_tokens = profile.max_plan_gear_tokens.max(1);
@@ -389,32 +402,12 @@ impl ExoEpisodeState {
         Ok(plan)
     }
 
-    /// Canonical `tml_v0` Byte-0 thinking-effort system message body (`0` when `effort == 0`,
-    /// exact decimal otherwise).
-    #[must_use]
-    pub fn effort_system_body(effort: TmlReasoningEffort) -> String {
-        if effort.milli().get_milli() == 0 {
-            "Thinking effort level: 0".to_string()
-        } else {
-            format!("Thinking effort level: {effort}")
-        }
-    }
-
-    /// Canonical `tml_v0` Byte-0 thinking-effort system message wire text.
-    #[must_use]
-    pub fn format_effort_system_wire(effort: TmlReasoningEffort) -> String {
-        format!(
-            "<|message_system|><|content_text|>{}<|end_message|>",
-            Self::effort_system_body(effort)
-        )
-    }
-
     /// Frame the canonical Byte-0 thinking-effort system message into [`FramedWireTokens`].
-    pub fn frame_effort_system_tokens(
+    pub fn frame_effort_system_tokens<E>(
         effort: TmlReasoningEffort,
-        mut encode_plain: impl FnMut(&str) -> Result<InklingPlainBpeTokens, ModelVisibleToolError>,
-    ) -> Result<FramedWireTokens, ModelVisibleToolError> {
-        let body_bpe = encode_plain(&Self::effort_system_body(effort))?;
+        mut encode_plain: impl FnMut(&str) -> Result<InklingPlainBpeTokens, E>,
+    ) -> Result<FramedWireTokens, E> {
+        let body_bpe = encode_plain(&effort.system_body())?;
         Ok(FramedWireTokens::frame_role_text(
             ExoRoleEnvelope::System,
             &body_bpe,
@@ -514,10 +507,9 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         let arm_visit41 = self.epistemic.consecutive_check_failures >= 2
             || self.force_visit41_deflator
             || v41_rut;
-        let branches = build_exo_isa_branches_with_budgets(
+        let branches = build_exo_isa_branches(
             &legal,
-            arm_visit41,
-            Some(FoldHudTelemetry {
+            ExoBranchOptions { profile: self.wire_profile, arm_visit41_deflator: arm_visit41, fold_hud: Some(FoldHudTelemetry {
                 context_tree: Some(&self.context_tree),
                 turns_elapsed: self.epistemic.turns_elapsed,
                 collapsible_turns: self.epistemic.collapsible_turns,
@@ -525,8 +517,9 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
                 dirty_base_rev_short: self.dirty_base_rev_short.as_deref(),
                 neglected_clause_indices: &self.neglected_clause_indices,
             }),
-            self.max_plan_gear_tokens,
-            self.max_tool_payload_tokens,
+            max_plan_tokens: self.max_plan_gear_tokens,
+            max_payload_tokens: self.max_tool_payload_tokens,
+            },
         )?;
         let visit41_deflator = arm_visit41.then(|| {
             let mut spec = self
@@ -547,10 +540,17 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             role_stance_bank: CartridgeBank::ExoRole(self.epistemic.role_stance),
             orient_bank: CartridgeBank::OrientTrunk,
             effort: self.effort,
+            wire_profile: self.wire_profile,
+            thinking_budget_policy: self.thinking_budget_policy,
             max_orient_thinking_tokens,
             branches,
             visit41_deflator,
-            sampling: ExoSamplingParams::default(),
+            sampling: ExoSamplingParams {
+                seed: self.sampling_seed_source.as_ref().map_or(self.sampling.seed, |(actor, seed)| {
+                    Some(crate::scheduler::derive_turn_rng_seed(*seed, actor, crate::TurnId(self.epistemic.turns_elapsed)))
+                }),
+                ..self.sampling.clone()
+            },
             kv_slot: None,
             save_pre_turn_snapshot: Some(SnapshotId::new(format!("pre_t{turn_index}"))),
             save_post_turn_snapshot: None,

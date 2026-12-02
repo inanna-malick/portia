@@ -111,6 +111,13 @@ pub struct OptionCPlanSpanInput<'a> {
     pub body_tokens: &'a [u32],
 }
 
+/// Provenance for the two end-message delimiters in the canonical span builder.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OptionCSpanEndings {
+    pub thinking_budget_forced: bool,
+    pub harness_detach_end_message: bool,
+}
+
 impl InklingExoIsaProtocol {
     /// Construct canonical Option C `4`-beat `PenSpanRecord`s across both paths:
     /// - **Workhorse fast-path (`plan_section == None`):**
@@ -133,7 +140,7 @@ impl InklingExoIsaProtocol {
         injected_hud: Option<(&str, &[u32])>,
         raw_payload: &str,
         payload_plain_tokens: &[u32],
-        harness_detach_end_message: bool,
+        endings: OptionCSpanEndings,
     ) -> Result<Vec<PenSpanRecord>, CoreProtocolError> {
         let mut spans = Vec::with_capacity(9);
         spans.push(PenSpanRecord {
@@ -183,7 +190,7 @@ impl InklingExoIsaProtocol {
             }
         }
         spans.push(PenSpanRecord {
-            thinking_budget_forced: false,
+            thinking_budget_forced: endings.thinking_budget_forced,
             step_index: spans.len(),
             phase: RelayPhase::PostThinkingPrefill,
             pen: PenOwner::HarnessPen,
@@ -216,7 +223,7 @@ impl InklingExoIsaProtocol {
                 });
             }
         }
-        if harness_detach_end_message {
+        if endings.harness_detach_end_message {
             spans.push(PenSpanRecord {
                 thinking_budget_forced: false,
                 step_index: spans.len(),
@@ -323,6 +330,13 @@ impl InklingExoIsaProtocol {
 
         for (idx, span) in output.spans.iter().enumerate() {
             match span.phase {
+                RelayPhase::PostThinkingPrefill => {
+                    if !spec.effort.opens_thinking_envelope()
+                        || !bank_matches_resolution(span.consumer_bank, spec.orient_bank, bank_resolution)
+                    {
+                        return Err(span_violation(idx, "thinking close requires an open thinking envelope and the resolved orient bank"));
+                    }
+                }
                 RelayPhase::ThinkingBody => {
                     let plain_n = match span.token_ids.last().copied() {
                         Some(TOK_END_MESSAGE) => span.token_ids.len() - 1,
@@ -449,7 +463,7 @@ impl InklingExoIsaProtocol {
                     };
                     payload_plain_tokens += plain_n;
                 }
-                RelayPhase::TurnOpenPrefill | RelayPhase::PostThinkingPrefill | RelayPhase::TurnComplete => {}
+                RelayPhase::TurnOpenPrefill | RelayPhase::TurnComplete => {}
             }
         }
 
@@ -462,14 +476,14 @@ impl InklingExoIsaProtocol {
             )));
         }
 
-        if spec.max_orient_thinking_tokens > 0 && orient_cot_tokens > spec.max_orient_thinking_tokens {
+        if orient_cot_tokens > spec.max_orient_thinking_tokens {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "ThinkingBody token count {orient_cot_tokens} exceeds max_orient_thinking_tokens {}",
                 spec.max_orient_thinking_tokens
             )));
         }
         if let Some(gear) = &plan_branch.plan_gear_shift {
-            if gear.max_plan_tokens > 0 && plan_cot_tokens > gear.max_plan_tokens {
+            if plan_cot_tokens > gear.max_plan_tokens {
                 return Err(CoreProtocolError::BoundaryViolation(format!(
                     "PlanBody token count {plan_cot_tokens} exceeds max_plan_tokens {}",
                     gear.max_plan_tokens
@@ -489,24 +503,35 @@ impl InklingExoIsaProtocol {
             )));
         }
 
-        let effective_payload = match &output.injected_hud {
-            Some(hud) if !hud.is_empty() && output.raw_payload.starts_with(hud.as_str()) => {
-                &output.raw_payload[hud.len()..]
-            }
-            _ => output.raw_payload.as_str(),
-        };
-
-        if !output.payload_truncated {
-            if output.channel.uses_json_payload() {
-                let _ = decode_strict_json_object(effective_payload)?;
-            } else if effective_payload.trim().is_empty() {
-                return Err(CoreProtocolError::BoundaryViolation(format!(
-                    "empty text payload on ExoChannel {:?}",
-                    output.channel
-                )));
-            }
+        // The worker commits the tentative lookahead only after either a natural
+        // termination draw or exhaustion. A natural stop costs one sample, so
+        // exactly budget plain tokens prove exhaustion of the active phase.
+        let has_plan_header = output.spans.iter().any(|span| span.phase == RelayPhase::PostModePrefill);
+        let has_plan_body = output.spans.iter().any(|span| span.phase == RelayPhase::PlanBody);
+        if has_plan_body && !has_plan_header && plan_branch.plan_gear_shift.as_ref().is_some_and(|gear|
+            !gear.section_header_markdown.is_empty()
+        ) {
+            return Err(span_violation(0, "missing requested plan header before PlanBody"));
+        }
+        let took_plan = has_plan_header || has_plan_body;
+        let orient_exhausted = spec.max_orient_thinking_tokens > 0
+            && orient_cot_tokens == spec.max_orient_thinking_tokens;
+        let plan_exhausted = took_plan && plan_branch.plan_gear_shift.as_ref().is_some_and(|gear|
+            gear.max_plan_tokens > 0 && plan_cot_tokens == gear.max_plan_tokens
+        );
+        if took_plan && orient_exhausted {
+            return Err(span_violation(0, "plan gear shift after orient budget exhaustion"));
+        }
+        let forced = output.spans.iter().any(|span| span.thinking_budget_forced);
+        if forced != output.thinking_budget_forced || forced != output.thinking_truncated
+            || forced != (orient_exhausted || plan_exhausted)
+            || (forced && spec.thinking_budget_policy != crate::ThinkingBudgetPolicy::ForceCloseAtBudget)
+        {
+            return Err(span_violation(0, "thinking close disagrees with budget, policy or worker receipt"));
         }
 
+        // The selected Exo profile owns strict payload decoding. The relay
+        // preserves a well-framed malformed invocation for model-visible feedback.
         let combined_plan = match &output.plan_section_md {
             Some(plan_sec) if !plan_sec.is_empty() => {
                 if output.orient_thinking_md.is_empty() {

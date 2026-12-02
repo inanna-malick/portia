@@ -20,7 +20,7 @@ class _OptionCPayload:
         # Such a prefix keeps its truncation receipt and cannot take a plan header.
         if (
             tentative_gear is not None and self.open_thinking_envelope and self.tip_ckpt is not None
-            and self.thinking_matcher.is_accepting()
+            and not self.orient_truncated and self.thinking_matcher.is_accepting()
         ):
             self.executed_plan_gear = tentative_gear
             _pkg.crop_tip_exact(self.slot, 2, self.tip_ckpt, topology=self.eng.topology)
@@ -70,10 +70,14 @@ class _OptionCPayload:
                     clause_mass_acc=self.clause_mass_acc,
                 )
 
-            plan_pieces.append(plan_utf8.push_token_bytes(b"", final=True))
+            tail = plan_utf8.push_token_bytes(b"", final=True)
+            if saw_end_plan:
+                plan_pieces.append(tail)
             plan_body_text = "".join(plan_pieces)
             plan_truncated = (not saw_end_plan) and (self.executed_plan_gear.max_plan_tokens > 0)
-            self.thinking_truncated = self.orient_truncated or plan_truncated
+            self.thinking_truncated = self.budget_policy.close(
+                plan_truncated, "PlanBody", self.executed_plan_gear.max_plan_tokens, self.slot_id
+            )
             if self.plan_hdr_token_ids or self.plan_body_token_ids:
                 self.plan_section_md = self.executed_plan_gear.section_header_markdown + plan_body_text
 
@@ -278,7 +282,7 @@ class _SiblingsPayload:
             k
             for k in range(self.k_siblings)
             if self.open_thinking_envelope and self.tentative_branches[k].plan_gear_shift is not None
-            and self.thinking_matchers[k].is_accepting()
+            and not self.orient_truncated_per_sib[k] and self.thinking_matchers[k].is_accepting()
         ]
         if gear_sibs:
             for k in gear_sibs:
@@ -378,10 +382,15 @@ class _SiblingsPayload:
             for k in gear_sibs:
                 gear_k = self.executed_plan_gears[k]
                 assert gear_k is not None
-                plan_pieces_map[k].append(plan_utf8s[k].push_token_bytes(b"", final=True))
+                tail = plan_utf8s[k].push_token_bytes(b"", final=True)
+                if saw_end_plan[k]:
+                    plan_pieces_map[k].append(tail)
                 plan_body_txt = "".join(plan_pieces_map[k])
                 plan_trunc_k = (not saw_end_plan[k]) and (gear_k.max_plan_tokens > 0)
-                self.thinking_truncated[k] = self.orient_truncated_per_sib[k] or plan_trunc_k
+                self.thinking_truncated[k] = self.budget_policy.close(
+                    plan_trunc_k, "PlanBody", gear_k.max_plan_tokens,
+                    self.target_kv_slots[k] if self.target_kv_slots else self.slot_id,
+                )
                 if self.plan_hdr_tokens_per_sib[k] or self.plan_body_tokens_per_sib[k]:
                     self.plan_section_md_per_sib[k] = gear_k.section_header_markdown + plan_body_txt
 

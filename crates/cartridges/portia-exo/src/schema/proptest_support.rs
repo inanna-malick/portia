@@ -102,7 +102,7 @@ mod tests {
             )
         ) {
             prop_assert!(
-                parse_channel_payload(channel, &wire).is_ok(),
+                parse_channel_payload(portia_core::exo::ExoWireProfile::LegacyJson, channel, &wire).is_ok(),
                 "rejected wire on {channel}: {wire}"
             );
         }

@@ -8,6 +8,7 @@
 //!   `classify_turn`, `take_pending_snapshot_replay` idempotence, and `0.99` effort conditioning).
 
 use portia_core::exo::ExoChannel;
+use portia_core::exo::ExoWireProfile::LegacyJson;
 use portia_core::hylo::RoseTree;
 use portia_core::{CartridgeBank, ExoRoleStance, GrammarCartridgeSpec};
 use portia_exo::{
@@ -234,7 +235,7 @@ proptest! {
 
             let arm_failures = state.consecutive_check_failures >= 2;
             let branches =
-                build_exo_isa_branches(&legal, arm_failures)
+                build_exo_isa_branches(&legal, portia_exo::ExoBranchOptions { arm_visit41_deflator: arm_failures, ..Default::default() })
                     .expect("build_exo_isa_branches");
             let unique_chs: std::collections::BTreeSet<ExoChannel> =
                 branches.iter().map(|b| b.channel).collect();
@@ -694,17 +695,18 @@ proptest! {
             prop_assert_eq!(&ep.uncommitted_dirty_paths, &expected_vec);
             prop_assert_eq!(&ep.dirty_base_rev_short, &shadow_rev);
 
-            let hud = format_fold_kv_hud(
-                Some(&ep.context_tree),
-                1,
-                1,
-                &ep.uncommitted_dirty_paths,
-                ep.dirty_base_rev_short.as_deref(),
-            );
+            let hud = format_fold_kv_hud(portia_exo::FoldHudTelemetry {
+                context_tree: Some(&ep.context_tree),
+                turns_elapsed: 1,
+                collapsible_turns: 1,
+                uncommitted_dirty_paths: &ep.uncommitted_dirty_paths,
+                dirty_base_rev_short: ep.dirty_base_rev_short.as_deref(),
+                ..Default::default()
+            });
             prop_assert_eq!(hud.contains("dirty@"), !expected_vec.is_empty());
             let payload_with_hud =
                 format!("{hud}ctx.keep_goal().h2(\"S\", \"ok\").keep_last_turns(0).build()");
-            prop_assert!(parse_channel_payload(ExoChannel::Fold, &payload_with_hud).is_ok());
+            prop_assert!(parse_channel_payload(LegacyJson, ExoChannel::Fold, &payload_with_hud).is_ok());
         }
     }
 }

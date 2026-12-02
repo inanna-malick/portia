@@ -1,4 +1,5 @@
 use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+use portia_core::exo::ExoWireProfile::LegacyJson;
 use portia_core::GrammarCartridgeSpec;
 use portia_exo::schema::wire_codec::ToolsetHList;
 use portia_exo::*;
@@ -20,7 +21,7 @@ fn verifiers<B: ToolsetHList>(profile: ExoWireProfile) -> Verifiers {
     B::collect_compiled_wires(&mut wires).unwrap();
     assert_eq!(wires.len(), 13);
     let legal = LegalExoChannelSet::new(ExoChannel::ALL);
-    build_exo_isa_branches_for_profile(profile, &legal, false)
+    build_exo_isa_branches(&legal, ExoBranchOptions { profile, ..Default::default() })
         .unwrap()
         .into_iter()
         .filter_map(|branch| {
@@ -125,7 +126,7 @@ fn check<B: ToolsetHList>(call: &ExoToolCall, profile: ExoWireProfile, verifiers
     }
     assert_eq!(&B::decode_exo_call(channel, &wire).unwrap(), call);
     assert_eq!(
-        &parse_channel_payload_for_profile(profile, channel, &wire).unwrap(),
+        &parse_channel_payload(profile, channel, &wire).unwrap(),
         call
     );
 }
@@ -237,7 +238,7 @@ fn fluent_fold_validates_the_mounted_language_without_losing_script_bytes() {
             ExoWireProfile::NativeSympathetic,
         ] {
             assert_eq!(
-                parse_channel_payload_for_profile(profile, Fold, script).unwrap(),
+                parse_channel_payload(profile, Fold, script).unwrap(),
                 fold(script)
             );
         }
@@ -271,7 +272,10 @@ fn fluent_fold_validates_the_mounted_language_without_losing_script_bytes() {
     );
     assert!(NativeCodingToolset::encode_exo_call(&fold(&banner)).is_err());
     let wrapper = serde_json::json!({"script":script}).to_string();
-    assert_eq!(parse_channel_payload(Fold, &wrapper).unwrap(), fold(script));
+    assert_eq!(
+        parse_channel_payload(LegacyJson, Fold, &wrapper).unwrap(),
+        fold(script)
+    );
     assert!(NativeCodingToolset::decode_exo_call(Fold, &wrapper).is_err());
 }
 
@@ -469,7 +473,7 @@ fn fold_selectors_honor_turn_bounds_and_decoded_unicode_whitespace() {
                 valid,
                 "{script}"
             );
-            let result = parse_channel_payload_for_profile(profile, Fold, script);
+            let result = parse_channel_payload(profile, Fold, script);
             if valid {
                 assert_eq!(
                     result.unwrap(),
@@ -498,14 +502,16 @@ fn branch_produced_fold_hud_handles_delimiters_and_legacy_wrapper() {
         &brackets,
     ]
     .map(|path| WorkspaceRelPath::new(path).unwrap());
-    let branch = build_exo_isa_branches_with_hud(
+    let branch = build_exo_isa_branches(
         &LegalExoChannelSet::new([Fold]),
-        false,
-        Some(FoldHudTelemetry {
-            uncommitted_dirty_paths: &paths,
-            dirty_base_rev_short: Some("rev\0"),
+        ExoBranchOptions {
+            fold_hud: Some(FoldHudTelemetry {
+                uncommitted_dirty_paths: &paths,
+                dirty_base_rev_short: Some("rev\0"),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
+        },
     )
     .unwrap()
     .pop()
@@ -535,22 +541,33 @@ fn branch_produced_fold_hud_handles_delimiters_and_legacy_wrapper() {
         for prefix in ["", &hud] {
             let wire = format!("{prefix}{encoded}");
             assert!(verifiers[&Fold].verify_string_greedy(&wire).unwrap().is_accepted());
-            assert_eq!(parse_channel_payload_for_profile(profile, Fold, &wire).unwrap(), req);
+            assert_eq!(parse_channel_payload(profile, Fold, &wire).unwrap(), req);
         }
     }
     let wrapper = format!("{hud}{}", serde_json::json!({"script": script}));
-    assert_eq!(parse_channel_payload(Fold, &wrapper).unwrap(), req);
+    assert_eq!(
+        parse_channel_payload(LegacyJson, Fold, &wrapper).unwrap(),
+        req
+    );
     rejects(Fold, &wrapper);
     let commented = format!(
         "# before HUD\n{hud}\n  # between HUD and wrapper\n{}",
         serde_json::json!({"script":script})
     );
-    assert_eq!(parse_channel_payload(Fold, &commented).unwrap(), req);
+    assert_eq!(
+        parse_channel_payload(LegacyJson, Fold, &commented).unwrap(),
+        req
+    );
     assert!(!legacy()[&Fold]
         .verify_string_greedy(&wrapper)
         .unwrap()
         .is_accepted());
-    assert!(parse_channel_payload(Fold, "[kv=12]\n{\"script\":\"ctx.not_a_method()\"}").is_err());
+    assert!(parse_channel_payload(
+        LegacyJson,
+        Fold,
+        "[kv=12]\n{\"script\":\"ctx.not_a_method()\"}"
+    )
+    .is_err());
     for prefix in [
         "[kv=]",
         "[kv=12\n34]",
@@ -560,9 +577,12 @@ fn branch_produced_fold_hud_handles_delimiters_and_legacy_wrapper() {
     ] {
         let raw = format!("{prefix}\n{script}");
         rejects(Fold, &raw);
-        assert!(parse_channel_payload(Fold, &raw).is_err());
+        assert!(parse_channel_payload(LegacyJson, Fold, &raw).is_err());
         let wrapped = format!("{prefix}\n{}", serde_json::json!({"script":script}));
-        assert!(parse_channel_payload(Fold, &wrapped).is_err(), "{wrapped}");
+        assert!(
+            parse_channel_payload(LegacyJson, Fold, &wrapped).is_err(),
+            "{wrapped}"
+        );
     }
 }
 
@@ -706,7 +726,7 @@ fn fold_slice_trivia_and_path_segment_spaces_match_the_parser() {
             ExoWireProfile::LegacyJson,
             ExoWireProfile::NativeSympathetic,
         ] {
-            let decoded = parse_channel_payload_for_profile(profile, Fold, script);
+            let decoded = parse_channel_payload(profile, Fold, script);
             if valid {
                 assert_eq!(
                     decoded.unwrap(),
@@ -736,7 +756,7 @@ fn native_read_preserves_quoted_edges_but_legacy_paths_and_fold_reject_them() {
         let literal = serde_json::to_string(wire_path).unwrap();
         let read = format!("{literal}:1-2");
         assert!(accepts(Read, &read));
-        let call = parse_channel_payload_for_profile(profile, Read, &read).unwrap();
+        let call = parse_channel_payload(profile, Read, &read).unwrap();
         let ExoToolCall::Read(req) = &call else {
             panic!()
         };
@@ -746,13 +766,13 @@ fn native_read_preserves_quoted_edges_but_legacy_paths_and_fold_reject_them() {
         assert!(LegacyJsonToolset::encode_exo_call(&call).is_err());
         let json = format!(r#"{{"path":{literal}}}"#);
         assert!(!legacy()[&Read].verify_string_greedy(&json).unwrap().is_accepted());
-        assert!(parse_channel_payload(Read, &json).is_err());
+        assert!(parse_channel_payload(LegacyJson, Read, &json).is_err());
         let script =
             format!("ctx.pin_file({literal}, 1, 2).build(); ctx.t1[{literal}].slice(1, 2)");
         rejects(Fold, &script);
-        assert!(parse_channel_payload(Fold, &script).is_err());
+        assert!(parse_channel_payload(LegacyJson, Fold, &script).is_err());
         let wrapper = serde_json::json!({"script": script}).to_string();
-        assert!(parse_channel_payload(Fold, &wrapper).is_err());
+        assert!(parse_channel_payload(LegacyJson, Fold, &wrapper).is_err());
         let fold = ExoToolCall::Fold(FoldRequest { script });
         assert!(LegacyJsonToolset::encode_exo_call(&fold).is_err());
         assert!(NativeCodingToolset::encode_exo_call(&fold).is_err());
@@ -762,7 +782,7 @@ fn native_read_preserves_quoted_edges_but_legacy_paths_and_fold_reject_them() {
         let fold = format!("ctx.pin_file({literal}, 1, 2).build()");
         for (channel, wire) in [(Read, read), (Fold, fold)] {
             assert!(legacy()[&channel].verify_string_greedy(&wire).unwrap().is_accepted(), "{wire}");
-            let call = parse_channel_payload(channel, &wire).unwrap();
+            let call = parse_channel_payload(LegacyJson, channel, &wire).unwrap();
             check::<LegacyJsonToolset>(&call, ExoWireProfile::LegacyJson, legacy());
         }
     }
@@ -779,10 +799,10 @@ fn coordination_headers_require_bare_typed_values() {
     ] {
         let bare = format!("# @exo {key}: {value}\nbody");
         assert!(accepts(channel, &bare));
-        assert!(parse_channel_payload_for_profile(profile, channel, &bare).is_ok());
+        assert!(parse_channel_payload(profile, channel, &bare).is_ok());
         let quoted = format!("# @exo {key}: \"{value}\"\nbody");
         rejects(channel, &quoted);
-        assert!(parse_channel_payload_for_profile(profile, channel, &quoted).is_err());
+        assert!(parse_channel_payload(profile, channel, &quoted).is_err());
     }
 }
 
@@ -794,7 +814,12 @@ fn fold_range_order_and_method_errors_are_parser_diagnostics() {
         script: spaced.into(),
     });
     assert_eq!(
-        parse_channel_payload(Fold, &serde_json::json!({"script":spaced}).to_string()).unwrap(),
+        parse_channel_payload(
+            LegacyJson,
+            Fold,
+            &serde_json::json!({"script":spaced}).to_string()
+        )
+        .unwrap(),
         expected
     );
     for (profile, verifiers) in [
@@ -809,7 +834,7 @@ fn fold_range_order_and_method_errors_are_parser_diagnostics() {
         };
         assert!(verify(spaced));
         assert_eq!(
-            parse_channel_payload_for_profile(profile, Fold, spaced).unwrap(),
+            parse_channel_payload(profile, Fold, spaced).unwrap(),
             expected
         );
         for (script, syntax_ok, diagnostic) in [
@@ -826,7 +851,7 @@ fn fold_range_order_and_method_errors_are_parser_diagnostics() {
             ),
         ] {
             assert_eq!(verify(script), syntax_ok);
-            let err = parse_channel_payload_for_profile(profile, Fold, script).unwrap_err();
+            let err = parse_channel_payload(profile, Fold, script).unwrap_err();
             assert!(err.to_string().contains(diagnostic), "{err}");
         }
     }
@@ -961,7 +986,7 @@ fn fences_use_the_smallest_noncolliding_width_and_match_at_every_boundary() {
 fn native_fork_rejects_a_mixed_trim_batch_before_dispatch() {
     let batch = "# fork: subtasks\n## first | reviewer | cached_clone | prefixes\n# boot_trim_script: ctx.keep_goal().build()\n~~~\nreview\n~~~\n## second | reviewer | cached_clone | prefixes\n# boot_trim_script: ctx.not_a_method()\n~~~\nreview\n~~~";
     let profile = ExoWireProfile::NativeSympathetic;
-    assert!(parse_channel_payload_for_profile(profile, ExoChannel::Fork, batch).is_err());
+    assert!(parse_channel_payload(profile, ExoChannel::Fork, batch).is_err());
     for script in [
         "[kv=]\ndel ctx.t1",
         "[kv=12]\ndel ctx.t1",
@@ -970,7 +995,7 @@ fn native_fork_rejects_a_mixed_trim_batch_before_dispatch() {
     ] {
         let header = serde_json::to_string(script).unwrap();
         assert!(
-            parse_channel_payload_for_profile(
+            parse_channel_payload(
                 profile,
                 ExoChannel::Fork,
                 &batch.replace("ctx.not_a_method()", &header)
@@ -983,7 +1008,7 @@ fn native_fork_rejects_a_mixed_trim_batch_before_dispatch() {
         }
     }
     let good = batch.replace("ctx.not_a_method()", "del ctx.t3");
-    let call = parse_channel_payload_for_profile(profile, ExoChannel::Fork, &good).unwrap();
+    let call = parse_channel_payload(profile, ExoChannel::Fork, &good).unwrap();
     check::<NativeCodingToolset>(&call, profile, native());
 }
 
@@ -992,11 +1017,18 @@ fn profiles_and_reviewer_mount_the_expected_tools() {
     let legal = LegalExoChannelSet::new(ExoChannel::ALL);
     assert_eq!(ExoWireProfile::default(), ExoWireProfile::LegacyJson);
     assert_eq!(
-        build_exo_isa_branches_for_profile(ExoWireProfile::default(), &legal, false).unwrap(),
-        build_exo_isa_branches(&legal, false).unwrap()
+        build_exo_isa_branches(
+            &legal,
+            ExoBranchOptions {
+                profile: ExoWireProfile::LegacyJson,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        build_exo_isa_branches(&legal, ExoBranchOptions::default()).unwrap()
     );
     for branch in
-        build_exo_isa_branches_for_profile(ExoWireProfile::NativeSympathetic, &legal, false)
+        build_exo_isa_branches(&legal, ExoBranchOptions { profile: ExoWireProfile::NativeSympathetic, ..Default::default() })
             .unwrap()
     {
         assert!(matches!(
