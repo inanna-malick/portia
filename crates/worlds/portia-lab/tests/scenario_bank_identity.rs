@@ -1,6 +1,7 @@
 //! Exercise the publication, self-check and archived regrade command paths without a model.
 use clap::Parser;
 use portia_lab::{execute_lab_command, LabCli};
+use portia_nursery::procedural_sql::WorldPartition;
 use serde_json::Value;
 use std::{fs, path::Path};
 
@@ -126,7 +127,11 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
     let mut downgraded = bank.clone();
     downgraded["schema_version"] = "portia-nursery-bank-v3".into();
     write(dir, "input.json", &downgraded);
-    rejected(dir, &regrade, "current publication format");
+    rejected(
+        dir,
+        &regrade,
+        r#"unsupported scenario bank version "portia-nursery-bank-v3""#,
+    );
     let mut stale_projection = bank.clone();
     let tree_id = bank["trees"][0]["tree_id"].as_str().unwrap();
     stale_projection["materialized_sql_sha256_by_tree"][tree_id] = "0".repeat(64).into();
@@ -155,21 +160,19 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
         ],
     );
     rejected(dir, &regrade, "does not match supplied scenario bank");
-    pass(
-        dir,
-        &[
-            "--bank-only",
-            "--build-calibration-bank",
-            "--seed",
-            "463",
-            "--episodes",
-            "1",
-            "--scale-band",
-            "sweet-spot",
-            "--save-bank-json",
-            "input.json",
-        ],
+    let (calibration, _) = physical_dispatch_bank(WorldPartition::CalibrationTrain, 463);
+    portia_lab::save_verified_scenario_bank_json(&calibration, &dir.join("input.json")).unwrap();
+    // Even a matching digest and inventory cannot authorize regrade under another partition.
+    let calibration = read(dir, "input.json");
+    let mut wrong_partition = report.clone();
+    for key in ["bank_content_sha256", "bank_inventory", "bank_surface"] {
+        wrong_partition[key] = calibration[key].clone();
+    }
+    assert_ne!(
+        wrong_partition["bank_partition"],
+        calibration["bank_partition"]
     );
+    write(dir, "report.json", &wrong_partition);
     rejected(dir, &regrade, "does not match supplied scenario bank");
     write(dir, "input.json", &bank);
     let mut duplicate = report.clone();
@@ -208,19 +211,16 @@ fn materialized_bank_binds_filtered_replay_and_preserves_archived_evidence() {
     assert_eq!(fs::read(dir.join("out.json")).unwrap(), good_output);
 }
 
-#[test]
-fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
-    use portia_lab::{
-        load_scenario_bank_json, save_verified_scenario_bank_json, NurseryScenarioBankJson,
-        NURSERY_SCENARIO_BANK_SCHEMA_V4,
-    };
+fn physical_dispatch_bank(
+    partition: WorldPartition,
+    seed: u64,
+) -> (portia_lab::NurseryScenarioBankJson, String) {
+    use portia_lab::{NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V4};
     use portia_nursery::procedural_sql::{
         tree::try_operational_tree, CausalWorldState, DbProjectionOp, DispatchFrontier,
-        InteractionChannel, ProceduralSqlWorld, WorldPartition,
+        InteractionChannel, ProceduralSqlWorld,
     };
     use sha2::{Digest, Sha256};
-    let seed = 72;
-    let partition = WorldPartition::HeldOutEval;
     let channel = InteractionChannel::HumanColleague;
     let world = ProceduralSqlWorld::try_from_causal(
         partition,
@@ -240,17 +240,26 @@ fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
         Sha256::digest(serde_json::to_vec(&(world.ddl_sql(), world.seed_sql())).unwrap())
     );
     let tree = try_operational_tree(world, channel, 0).unwrap();
-    let tree_id = tree.tree_id.clone();
     let bank = NurseryScenarioBankJson {
         surface: None,
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V4.into(),
         partition,
         channel,
         seed,
-        luna_seal: None, selected_prompt_surface: None, rewriter_model: None,
+        luna_seal: None,
+        selected_prompt_surface: None,
+        rewriter_model: None,
         trees: vec![tree],
         canonical_intents_by_tree: Default::default(),
     };
+    (bank, expected)
+}
+
+#[test]
+fn physical_bank_save_load_and_replay_bind_the_database_the_worker_opens() {
+    use portia_lab::{load_scenario_bank_json, save_verified_scenario_bank_json};
+    let (bank, expected) = physical_dispatch_bank(WorldPartition::HeldOutEval, 72);
+    let tree_id = bank.trees[0].tree_id.clone();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let path = dir.join("bank.json");
