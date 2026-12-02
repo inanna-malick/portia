@@ -14,7 +14,7 @@ pub use audit::chordal::min_positive_chordal_push_cosine;
 pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use extract::coalesce::build_union_forbidden_subspace;
 pub use staged::{StageDriver, StageObservation, StageResident, StageTraversal, project_stage_manifest, HeadwindGuard, PinReceiver, PinCaptureHook, PinCapturePort, FrozenFitBatch, ArchivedStage, ArchivedStagePass, ArchivedReceiverRows, StagedFitRows, StagedFitRow, StagedNativeRow, StageEvidenceArchive, verify_stage_interference, CapturedStageInputs, compile_circuit_staged, compile_circuit_staged_with_profile, CaptureBankSpan, CaptureHistory, DeflationBasis, RecordedDeflation, SiblingForward, InputHistories,
-    ReceiverInput, StagePass, StageReplay, StageCaptureRequest, StageInterferenceReceipt, StageInterferenceReport};
+    ReceiverInput, StagePass, StageReplay, StageCaptureRequest, StageInterferenceReceipt, StageInterferenceReport, StageRefitEvidence, FrozenStageFit, FrozenNumerical};
 pub use tables::{
     AxisCapture, CaptureRegistry, CaptureStageProvenance, CompiledCircuit, CompiledProgramV2,
     KeySpanCapture, LocusCapture, ModelGeometryTables, RuleCaptureData,
@@ -367,7 +367,8 @@ fn compile_circuit_with_leak_ceiling(
         .iter()
         .map(|(&ly, g)| (ly, g.kv_group_size()))
         .collect();
-    let (physical, receipt) = circuit.physical_for_compile(registry.placement.as_ref(),geom.widened_slot_capacity,Some(&kv_groups))?;
+    let (physical, receipt) = circuit.physical_for_compile(crate::ir::placement::CompilePlacement::captured(
+        registry.placement.as_ref(), geom.widened_slot_capacity, Some(&kv_groups)))?;
     if receipt.is_some() && registry.selected_placement.is_some() {
         return Err(V2CompilerError::WireIntegrity("a selected placement cannot override a placement computed from measurements".into()));
     }

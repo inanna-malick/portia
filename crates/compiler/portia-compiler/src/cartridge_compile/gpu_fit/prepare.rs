@@ -153,11 +153,13 @@ pub fn prepare_fit_with_native<D: PlanDomain + Serialize>(
 pub fn prepare_fit_at<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:CompilationMode,request_dir:&Path,
     native_leaves:&BTreeSet<String>,active_groups:Option<&BTreeSet<usize>>,stage_directory:Option<&Path>
 )->Result<PreparedFit>{
-    prepare_fit_at_with_knobs(source, mode, request_dir, native_leaves, active_groups, stage_directory, &FitKnobs::default())
+    prepare_fit_at_with_knobs(source, mode, request_dir, native_leaves, active_groups, stage_directory, &FitKnobs::default(), None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>,mode:CompilationMode,request_dir:&Path,
     native_leaves:&BTreeSet<String>,active_groups:Option<&BTreeSet<usize>>,stage_directory:Option<&Path>,knobs:&FitKnobs,
+    layout: Option<&crate::lowering::online::OnlineLayout>,
 )->Result<PreparedFit>{
     ensure!(knobs.is_empty() || mode == CompilationMode::WindTunnelRapid, "fit knobs require WindTunnelRapid");
     ensure!(active_groups.is_none() || mode == CompilationMode::WindTunnelRapid, "a partial allocation cannot seal a release");
@@ -204,8 +206,15 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         .as_ref()
         .or_else(|| plan.domain_spec.embedded_circuit())
         .context("tensor fitting requires the declared circuit")?;
-    let (physical, profile) =
-        circuit.physical_for_compile(source.placement, source.widened_slots, None)?;
+    let plan_sha256 = digest(&serde_json::to_vec(plan)?);
+    let (physical, profile) = match layout {
+        Some(layout) => {
+            ensure!(layout.widened_slots == source.widened_slots && layout.checkpoint.revision == source.checkpoint_revision,
+                "stage placement budget or checkpoint differs from the capture");
+            layout.fit_binding(circuit, source.placement, &plan_sha256, active_groups.is_some())?
+        }
+        None => circuit.physical_for_compile(crate::ir::placement::CompilePlacement::captured(source.placement, source.widened_slots, None))?,
+    };
     let schedule = physical.capture_plan()?;
     if !plan.capture_stages.is_empty() {
         ensure!(
@@ -235,7 +244,6 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         .context("missing capture parent")?
         .to_owned();
     let stage_dir=stage_directory.unwrap_or(&source_dir).canonicalize()?;
-    let plan_sha256 = digest(&serde_json::to_vec(plan)?);
     let mut outcomes = BTreeMap::new();
     let mut stages = Vec::new();
     let mut allocated = BTreeMap::new();
@@ -280,6 +288,13 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
         || allocation.allocated_wires.iter().any(|w| sensors.uninhabited(&w.label, &evidence.physical_histories.tapes)) {
         evidence.uninhabited_groups(program, &physical, &allocation, mode, &selection)?
     } else {BTreeMap::new()};
+    if let Some(profile) = &profile {
+        if !profile.omitted_leaves.is_empty() {
+            ensure!(mode == CompilationMode::WindTunnelRapid && allocation.allocated_wires.iter().enumerate().all(|(i, w)|
+                profile.omitted_leaves.contains(&i) == unavailable.contains_key(&w.coalesce_group_id)),
+                "placement selection differs from the verified Rapid receiver census");
+        }
+    }
     if !unavailable.is_empty() && unavailable.len() == allocation.coalesced_groups.len() {
         bail!("no valid retained physical receivers: {unavailable:?}");
     }
@@ -979,6 +994,7 @@ pub fn prepare_fit_at_with_knobs<D:PlanDomain+Serialize>(source:&FitSource<'_,D>
     ensure!(evidence.native_source.is_none() || (plan.bank_routing.is_some() && evidence.installed_substrate_sha256.is_some() && evidence.recurrent_shutter_request.is_some()),
         "native source requires a new independently captured routed overlay with a registered shutter replay");
     Ok(PreparedFit {
+        frozen_numerical: None,
         rapid_selection: selection.publication_receipt(&allocation, program, &unavailable)?,
         stance_fragments: evidence.physical_histories.precommitment.values().flat_map(|domains| domains.values().cloned()).collect(),
         margin_floors: evidence.margin_floors.clone(),

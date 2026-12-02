@@ -48,6 +48,8 @@ To trace a missing quantitative duty, follow the observed one-edit PASS/FAIL pai
 
 The quantitative boundary fixture drives a mock worker through measured PASS/FAIL acquisition and checks the fit rows. For stream and custody changes, select the corresponding integration target. [Boundary fixture](src/wsm_cli/harvest_runner/boundary.rs) · [Stream suite](tests/wsm_stream_resume_and_coverage_suite/) · [Custody suite](tests/wsm_custody_and_reducer_suite/)
 
+The WSM integration suites share a small harvest checkpoint, paired prompt lookup and dense Qwen3 tokenizer. Each suite declares its own model family, norm, added tokens and ordinary vocabulary overrides. [Shared fixtures](tests/fixtures/)
+
 ```sh
 nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --lib quantitative_greedy_checkpoint_cover'
 nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-wsm --test wsm_stream_resume_and_coverage_suite'

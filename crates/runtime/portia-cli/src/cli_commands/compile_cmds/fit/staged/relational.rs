@@ -43,27 +43,11 @@ pub(super) fn observe(
             .iter()
             .find(|s| !s.receiver_groups.is_disjoint(&probe.groups))
             .context("no physical peer stage")?;
-        let original = run
-            .original_stages
-            .iter()
-            .find(|s| s.stage_index == peer.stage_index)
-            .context("missing original stage")?;
         let name = format!("joint-{}-{ordinal}", peer.stage_index);
         let dir = run.work.join(&name);
         std::fs::create_dir(&dir)?;
         let (mount, _installation) = run.mount(&probe.predecessors, manifest, &dir, completed)?;
-        let mut request = StageForwardRequest::new(
-            &run.layout.plan_sha256,
-            &run.layout.checkpoint,
-            run.substrate,
-            &run.layout.allocation,
-            peer,
-            original,
-            StagePass::Predecessors,
-            mount,
-            &run.layout.evidence,
-            run.layout.bank_routing.as_ref().into(),
-        )?;
+        let mut request = run.request(peer, StagePass::Predecessors, mount)?;
         probe.select(&mut request)?;
         let (response, digest) = run.invoke(worker, &mut request, &dir)?;
         let (mut binding, _) = request.verify_observation(&response, &digest, &dir)?;

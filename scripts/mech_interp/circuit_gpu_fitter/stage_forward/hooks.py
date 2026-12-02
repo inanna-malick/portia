@@ -4,6 +4,7 @@ from collections import defaultdict
 
 import torch
 
+from qwen_worker.siblings.common import _register_site_hook
 from ...model_hooks import _get_layers
 from .intervention import replay_history
 from ...sql_organs.operational_replay import replay_token_spans
@@ -38,7 +39,8 @@ def _hook(layers, layer, kind, callback):
 
 
 @torch.inference_mode()
-def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None, logit_contrasts=()):
+def capture_receivers(model, activate, inputs, histories, *, bases=None, family=None, logit_contrasts=(),
+                      residual_turn=None):
     """Replay each unique registered history once and collect its requested raw hook rows."""
     wanted = defaultdict(set)
     for field in inputs:
@@ -97,9 +99,25 @@ def capture_receivers(model, activate, inputs, histories, *, bases=None, family=
             for key in hooks:
                 handle = _hook(layers, *key, lambda value, key=key: store(key, value))
                 cleanup.callback(handle.remove)
+            if residual_turn is not None:
+                layer, rotate = residual_turn
+                applied = 0
+
+                def turn_at_cursor(state):
+                    nonlocal applied
+                    if consumed + state.shape[1] != total_tokens:
+                        return state
+                    applied += 1
+                    result = state.clone()
+                    result[0, -1] = rotate(state[0, -1])
+                    return result
+
+                cleanup.enter_context(_register_site_hook(layers[layer], "resid_post", turn_at_cursor))
             with replay_history(layers, history, bases or {}, family) as spans:
                 logits_at = (total_tokens,) if contrasts[index] else ()
                 replay_token_spans(model, spans, activate, observed, logits_at=logits_at)
+            if residual_turn is not None and applied != 1:
+                raise ValueError("placement turn must execute once at the registered cursor")
         observed_histories.append({**history, "spans": recorded})
     matrices = {
         field["tensor"]: torch.stack([rows[i, (field["layer"], field["hook"])] for i in field["history_indices"]])

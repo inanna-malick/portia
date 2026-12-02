@@ -274,7 +274,10 @@ pub fn realize_fitted_coefficients(
     };
     ensure!(!request.stages.is_empty(),"native-only realization does not consume numerical artifacts");
     let request_bytes = std::fs::read(request_file)?;
-    let incoming: serde_json::Value = serde_json::from_slice(&request_bytes)?;
+    let mut incoming: serde_json::Value = serde_json::from_slice(&request_bytes)?;
+    if let Some(frozen) = &prepared.frozen_numerical {
+        frozen.relocate(&mut incoming, &prepared.request)?;
+    }
     ensure!(
         incoming == serde_json::to_value(&prepared.request)?,
         "archived fitter request differs from replayed native lowering"
@@ -327,6 +330,8 @@ pub fn realize_fitted_coefficients(
     let numerical=crate::wire::fitting::NumericalFitTransaction {
         request_sha256:response.request_sha256.clone(),response_sha256:digest(&response_bytes),coefficients_sha256:coeff_sha,
     };
+    ensure!(prepared.frozen_numerical.as_ref().is_none_or(|f| f.receipt == numerical),
+        "frozen numerical transaction differs from the published fit");
     let mut measurements = BTreeMap::new();
     let mut verified_companions = BTreeSet::new();
     for (layer,entries) in &manifest.permanent_static {

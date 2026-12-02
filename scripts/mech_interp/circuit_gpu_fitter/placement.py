@@ -61,10 +61,23 @@ def _hash_string(value):
     return value
 
 
-def _sensor(pos, neg, fit_index, world_ids):
-    if pos.shape != neg.shape:
+def _direction_digest(direction):
+    return _digest(direction.cpu().numpy().astype("<f8").tobytes())
+
+
+def _signed_unembedding(table, promote, suppress):
+    if promote == suppress or any(type(i) is not int or not 0 <= i < table.shape[0] for i in (promote, suppress)):
+        raise ValueError("invalid signed token contrast on the installed checkpoint")
+    direction = table[promote].detach().double() - table[suppress].detach().double()
+    norm = direction.norm()
+    if not torch.isfinite(norm) or norm <= 0:
+        raise ValueError("physical unembedding contrast is degenerate")
+    return direction / norm
+
+
+def _sensor(fit_pos, fit_neg, pos, neg, world_ids):
+    if pos.shape != neg.shape or fit_pos.shape[1] != fit_neg.shape[1] or pos.shape[1] != fit_pos.shape[1]:
         raise ValueError("paired sensor captures do not share a residual width")
-    fit_pos, fit_neg = pos[fit_index], neg[fit_index]
     mean_pos, mean_neg = fit_pos.mean(0), fit_neg.mean(0)
     center = torch.cat((fit_pos - mean_pos, fit_neg - mean_neg))
     # The pseudoinverse of the fit-only within-class covariance acts in its measured row span.
@@ -83,7 +96,7 @@ def _sensor(pos, neg, fit_index, world_ids):
     positive, negative = (pos @ readout).tolist(), (neg @ readout).tolist()
     return {
         "kind": "readability",
-        "readout_sha256": _digest(readout.cpu().numpy().astype("<f8").tobytes()),
+        "readout_sha256": _direction_digest(readout),
         "worlds": {
             w: {"positive_projection": p, "negative_projection": n}
             for w, p, n in zip(world_ids, positive, negative, strict=True)
@@ -94,12 +107,11 @@ def _sensor(pos, neg, fit_index, world_ids):
 def _motor(root, tensors, captured, world_ids, device, unembedding):
     angle = captured["angle_rad"]
     promote, suppress = captured["promote_token"], captured["suppress_token"]
-    if (
-        not math.isclose(angle, math.radians(4), rel_tol=0, abs_tol=1e-8)
-        or any(type(i) is not int or i < 0 for i in (promote, suppress))
-        or promote == suppress
-    ):
-        raise ValueError("invalid physical actuator angle or signed token contrast")
+    if not math.isclose(angle, math.radians(4), rel_tol=0, abs_tol=1e-8):
+        raise ValueError("invalid physical actuator angle")
+    readout_sha = _direction_digest(_signed_unembedding(unembedding, promote, suppress))
+    if readout_sha != captured["readout_sha256"]:
+        raise ValueError("compiled actuator targets a different signed checkpoint readout")
     outputs = {}
     artifacts = set()
     cursors = None
@@ -128,24 +140,7 @@ def _motor(root, tensors, captured, world_ids, device, unembedding):
             raise ValueError(
                 "captured logits differ from the installed word table width"
             )
-        if max(promote, suppress) >= logits.shape[1]:
-            raise ValueError("signed output token exceeds the checkpoint logits")
         outputs[arm + "_margin"] = (logits[:, promote] - logits[:, suppress]).tolist()
-    if max(promote, suppress) >= unembedding.shape[0]:
-        raise ValueError(
-            "registered contrast lies outside the measured checkpoint word table"
-        )
-    direction = (
-        unembedding[promote].detach().double() - unembedding[suppress].detach().double()
-    )
-    norm = direction.norm()
-    if not torch.isfinite(norm) or norm <= 0:
-        raise ValueError("physical unembedding contrast is degenerate")
-    readout_sha = _digest((direction / norm).cpu().numpy().astype("<f8").tobytes())
-    if readout_sha != captured["readout_sha256"]:
-        raise ValueError(
-            "compiled actuator targets a different signed checkpoint readout"
-        )
     return {
         "kind": "actuator_transmission",
         "angle_rad": angle,
@@ -277,7 +272,8 @@ def measure_placement(
                 for key in ("positive", "negative")
             )
             index = {world: i for i, world in enumerate(ids)}
-            measured = _sensor(pos, neg, [index[w] for w in fit], ids)
+            fit_indices = [index[w] for w in fit]
+            measured = _sensor(pos[fit_indices], neg[fit_indices], pos, neg, ids)
         elif (
             probe["role"] == "actuator_transmission"
             and data["kind"] == "actuator_transmission"

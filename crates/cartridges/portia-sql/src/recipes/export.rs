@@ -72,6 +72,59 @@ pub fn read_sql_fit_capture(
     Ok(spec)
 }
 
+/// A headwind twin uses one failed and one completed thought from the same world.
+/// Its off-cursor controls come from independent worlds, including on older captures
+/// which registered every interior token of both twins as a possible control.
+fn register_headwind_twins(
+    name: &str,
+    evidence: &mut portia_compiler::cartridge_compile::gpu_fit::FitEvidence,
+) -> Result<()> {
+    use portia_compiler::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole};
+    use std::collections::BTreeMap;
+    let Some(ids) = evidence.physical_histories.rows.get(name) else { return Ok(()) };
+    let labels = evidence.stages.get(name).context("missing SQL headwind row registration")?;
+    ensure!(labels.len() == ids.len(), "SQL headwind row and tape counts disagree");
+    let mut worlds = BTreeMap::new();
+    for (i, (label, id)) in labels.iter().zip(ids).enumerate() {
+        let (fold, pack, rows) = worlds.entry(&label.world_id)
+            .or_insert_with(|| (label.fold, &label.pack, BTreeMap::new()));
+        ensure!(*fold == label.fold && *pack == &label.pack, "SQL headwind world crosses folds or packs");
+        let Some(id) = id else { continue };
+        let tape = evidence.physical_histories.tapes.get(*id).context("unknown SQL headwind tape")?;
+        ensure!(label.world_id == tape.world_id && label.pack == tape.pack && label.fold == tape.fold
+            && label.role == tape.role, "SQL headwind tape disagrees with its registered row");
+        evidence.physical_histories.verify_source_history(tape)?;
+        rows.entry(label.role).or_insert(i);
+    }
+    use EvidenceRole::{Background, Negative, Positive};
+    let mut chosen = Vec::new();
+    for fold in [EvidenceFold::Fit, EvidenceFold::Guard] {
+        let members = worlds.iter().filter(|(_, (f, _, _))| *f == fold).map(|(world, (_, _, rows))| (world, rows));
+        let paired = |rows: &BTreeMap<_, _>| rows.contains_key(&Positive) && rows.contains_key(&Negative);
+        let control = members.clone().filter(|(_, r)| r.contains_key(&Background))
+            .min_by_key(|(_, r)| paired(r)).map(|(world, _)| world);
+        let mut twins = Vec::new();
+        let mut backgrounds = Vec::new();
+        for (world, rows) in members {
+            if paired(rows) && Some(world) != control {
+                twins.push([rows[&Positive], rows[&Negative]]);
+            } else if let Some(&bg) = rows.get(&Background) {
+                backgrounds.push(bg);
+            }
+        }
+        // Preserve the registered receiver order on captures that already had valid twins.
+        twins.sort_unstable();
+        backgrounds.sort_unstable();
+        chosen.extend(twins.into_iter().flatten());
+        chosen.extend(backgrounds);
+    }
+    let selected = chosen.iter().map(|&i| labels[i].clone()).collect();
+    let tapes = chosen.iter().map(|&i| ids[i]).collect();
+    evidence.stages.insert(name.into(), selected);
+    evidence.physical_histories.rows.insert(name.into(), tapes);
+    Ok(())
+}
+
 pub(super) fn project_decision_readouts(
     plan: &LoweredSqlCircuitPlan,
     evidence: &mut portia_compiler::cartridge_compile::gpu_fit::FitEvidence,
@@ -112,6 +165,9 @@ pub(super) fn project_decision_readouts(
                 "PostThink close token or polarity differs from {}",
                 leaf.scoped
             );
+            if polarity == PostThinkPolarity::ContinuationOverClose {
+                register_headwind_twins(&leaf.scoped, evidence)?;
+            }
             post.insert(leaf.scoped);
         }
     }

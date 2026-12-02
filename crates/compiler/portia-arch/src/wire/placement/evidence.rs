@@ -17,7 +17,7 @@ pub struct PlacementMeasurementSource {
 }
 
 impl PlacementMeasurementSource {
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         let worlds = self.fit_worlds.iter().chain(&self.guard_worlds);
         if self.checkpoint_revision.trim().is_empty()
             || !is_valid_sha256_hex(&self.registration_sha256)
@@ -185,9 +185,8 @@ impl PlacementObservation {
 
 impl PlacementProfileReceipt {
     pub fn uses_measured_sites(&self) -> bool {
-        self.leaves
-            .iter()
-            .any(|leaf| matches!(leaf.requested, StagePlacement::ProfileGuided { .. }))
+        self.leaves.iter().enumerate().any(|(i, leaf)| !self.omitted_leaves.contains(&i)
+            && matches!(leaf.requested, StagePlacement::ProfileGuided { .. }))
     }
 
     pub fn verify_upstream(
@@ -226,6 +225,7 @@ impl PlacementProfileReceipt {
         m.source.validate()?;
         let mut names = BTreeSet::new();
         if self.leaves.is_empty()
+            || self.omitted_leaves.last().is_some_and(|&i| i >= self.leaves.len())
             || self
                 .leaves
                 .iter()
@@ -280,7 +280,7 @@ impl PlacementProfileReceipt {
             let mut seq = BTreeMap::new();
             let mut sensors = BTreeMap::new();
             let mut upstream = BTreeMap::new();
-            for ((leaf, &site), &id) in self.leaves.iter().zip(&a.sites).zip(&a.probes) {
+            for (i, ((leaf, &site), &id)) in self.leaves.iter().zip(&a.sites).zip(&a.probes).enumerate() {
                 let step = m
                     .topology
                     .site_to_step(site)
@@ -289,18 +289,11 @@ impl PlacementProfileReceipt {
                 steps.push(step);
                 match (leaf.requested, id) {
                     (StagePlacement::Fixed { site: fixed }, None) if fixed == site => (),
-                    (StagePlacement::ProfileGuided { role, constraint }, Some(id))
+                    (StagePlacement::ProfileGuided { role, constraint }, id)
                         if constraint.topology == m.topology
-                            && constraint.steps().contains(&step) =>
+                            && constraint.steps().contains(&step)
+                            && id.is_none() == self.omitted_leaves.contains(&i) =>
                     {
-                        let o = m
-                            .observations
-                            .get(id)
-                            .ok_or("placement probe index outside measurement table")?;
-                        if o.probe.rule != leaf.rule || o.probe.role != role || o.probe.site != site
-                        {
-                            return Err("placement observation belongs to a different leaf, site or physical role".into());
-                        }
                         if let Some(anchor) = constraint.sensor_anchor {
                             if sensors.insert(anchor, site).is_some_and(|old| old != site) {
                                 return Err(
@@ -318,6 +311,11 @@ impl PlacementProfileReceipt {
                             if e.0 != start || e.1 != pos.length || !e.2.insert(pos.offset) {
                                 return Err("inconsistent consecutive placement".into());
                             }
+                        }
+                        let Some(id) = id else { continue };
+                        let o = m.observations.get(id).ok_or("placement probe index outside measurement table")?;
+                        if o.probe.rule != leaf.rule || o.probe.role != role || o.probe.site != site {
+                            return Err("placement observation belongs to a different leaf, site or physical role".into());
                         }
                         if upstream
                             .insert(&o.probe.predecessor_groups, &o.upstream_executable_sha256)

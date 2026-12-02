@@ -40,6 +40,8 @@ pub struct StageObservation {
     pub replay: StageReplay,
 }
 
+type FittedGroups = BTreeMap<usize, (usize, Arc<WireCartridgeManifestJson>)>;
+
 /// The driver owns tensor acquisition, storage and solving. The compiler alone chooses
 /// which groups to fit, the substrate on which to observe them and when to publish them.
 pub trait StageDriver {
@@ -84,6 +86,7 @@ impl<'a> StageTraversal<'a> {
         resident: super::online::SubstrateMount,
         selection: &crate::cartridge_compile::gpu_fit::FitSelection,
     ) -> anyhow::Result<Self> {
+        layout.ensure_bound()?;
         anyhow::ensure!(
             layout.evidence.installed_substrate_sha256.as_deref() == Some(resident.sha256()),
             "installed checkpoint differs from capture"
@@ -190,13 +193,54 @@ impl<'a> StageTraversal<'a> {
         Ok(observed)
     }
 
-    pub fn execute<D: StageDriver>(
+    fn predecessor_request<'s>(&'s self, stage: &'s CaptureStageSpec) -> StageCaptureRequest<'s> {
+        StageCaptureRequest {
+            resident: &self.resident,
+            pass: StagePass::Predecessors,
+            stage,
+            allocation: self.allocation,
+            mounted_groups: &stage.predecessor_groups,
+            replay_histories: None,
+        }
+    }
+
+    /// Measure receivers at their candidate sites under their fitted causal ancestors.
+    pub fn visit_placement<D: StageDriver>(
         &self,
         driver: &mut D,
-    ) -> Result<(WireCartridgeManifestJson, StageInterferenceReport), D::Error> {
+        groups: &BTreeSet<usize>,
+        mut observe: impl FnMut(
+            &mut D,
+            &StageCaptureRequest<'_>,
+            Option<&WireCartridgeManifestJson>,
+        ) -> Result<(), D::Error>,
+    ) -> Result<(), D::Error> {
+        if !groups.is_subset(&self.retained) {
+            return Err(invalid("placement requested an omitted physical receiver").into());
+        }
+        let stages: Vec<_> = self.stages.iter()
+            .filter(|stage| !stage.receiver_groups.is_disjoint(groups))
+            .collect();
+        let ancestors = stages.iter()
+            .flat_map(|stage| &stage.predecessor_groups)
+            .copied()
+            .collect();
+        let fitted = self.fit_groups(driver, &ancestors, |_, _| Ok(()))?;
+        for stage in stages {
+            let projection = self.project(&fitted, &stage.predecessor_groups)?;
+            observe(driver, &self.predecessor_request(stage), projection.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn fit_groups<D: StageDriver>(
+        &self,
+        driver: &mut D,
+        groups: &BTreeSet<usize>,
+        mut record: impl FnMut(&CaptureStageSpec, &StageObservation) -> Result<(), V2CompilerError>,
+    ) -> Result<FittedGroups, D::Error> {
         let by_index: BTreeMap<_, _> = self.stages.iter().map(|s| (s.stage_index, s)).collect();
         let mut fitted = BTreeMap::new();
-        let mut references = BTreeMap::new();
         use portia_arch::wire::stage_replay::{CausalFitSchedule, PhysicalStageBatch};
         let batches = self
             .batches
@@ -227,7 +271,16 @@ impl<'a> StageTraversal<'a> {
                 })
             })
             .collect::<Result<Vec<_>, V2CompilerError>>()?;
+        let mut needed = groups.clone();
+        for batch in batches.iter().rev() {
+            if !batch.receivers.is_disjoint(&needed) {
+                needed.extend(&batch.predecessors);
+            }
+        }
         CausalFitSchedule::new(batches)?.execute(|batch_index, batch, predecessors, groups| {
+            if groups.is_disjoint(&needed) {
+                return Ok(());
+            }
             let precursor = self.project(&fitted, predecessors)?;
             let digest = precursor
                 .as_ref()
@@ -246,28 +299,9 @@ impl<'a> StageTraversal<'a> {
                         }
                     }
                 }
-                let request = StageCaptureRequest {
-                    resident: &self.resident,
-                    pass: StagePass::Predecessors,
-                    stage,
-                    allocation: self.allocation,
-                    mounted_groups: predecessors,
-                    replay_histories: None,
-                };
+                let request = self.predecessor_request(stage);
                 let observed = self.capture(driver, &request, precursor.as_ref(), None)?;
-                references.insert(
-                    *i,
-                    (
-                        replay::receiver_inputs_digest(
-                            stage,
-                            self.allocation,
-                            &observed.registry,
-                            &observed.replay,
-                        )?,
-                        observed.replay.clone(),
-                        observed.registry.calibration_operands(),
-                    ),
-                );
+                record(stage, &observed)?;
                 driver.retain(stage, request.pass, observed)?;
             }
             let output = driver.fit(batch, groups, precursor.as_ref())?;
@@ -297,6 +331,22 @@ impl<'a> StageTraversal<'a> {
                 }
             }
             Ok::<_, D::Error>(())
+        })?;
+        Ok(fitted)
+    }
+
+    pub fn execute<D: StageDriver>(
+        &self,
+        driver: &mut D,
+    ) -> Result<(WireCartridgeManifestJson, StageInterferenceReport), D::Error> {
+        let mut references = BTreeMap::new();
+        let fitted = self.fit_groups(driver, &self.retained, |stage, observed| {
+            let inputs = replay::receiver_inputs_digest(
+                stage, self.allocation, &observed.registry, &observed.replay,
+            )?;
+            let calibration = observed.registry.calibration_operands();
+            references.insert(stage.stage_index, (inputs, observed.replay.clone(), calibration));
+            Ok(())
         })?;
         let candidate = self
             .project(&fitted, &self.retained)?
@@ -379,7 +429,7 @@ impl<'a> StageTraversal<'a> {
 
     fn project(
         &self,
-        fitted: &BTreeMap<usize, (usize, Arc<WireCartridgeManifestJson>)>,
+        fitted: &FittedGroups,
         groups: &BTreeSet<usize>,
     ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
         super::verify::project_registered_groups(&self.initial, self.allocation, groups, |id| {

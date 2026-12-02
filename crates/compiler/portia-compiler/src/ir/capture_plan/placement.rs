@@ -27,6 +27,17 @@ pub struct CandidateCapture {
     pub sites: Vec<LoopSiteCoord>,
 }
 
+pub(crate) enum CompilePlacement<'a> {
+    Capture { source: &'a PlacementMeasurements, capacity: usize, kv_groups: Option<&'a BTreeMap<usize, usize>> },
+    Registered { source: &'a PlacementMeasurements, candidates: PlacementMeasurementPlan, omitted: BTreeSet<usize> },
+}
+
+impl<'a> CompilePlacement<'a> {
+    pub(crate) fn captured(source: Option<&'a PlacementMeasurements>, capacity: usize, kv_groups: Option<&'a BTreeMap<usize, usize>>) -> Option<Self> {
+        source.map(|source| Self::Capture { source, capacity, kv_groups })
+    }
+}
+
 pub(crate) fn candidates(
     w: &WireLeaf,
     topology: Option<RecurrentLoopTopology>,
@@ -272,16 +283,20 @@ fn assignments(
 
 fn physical_probe(
     alloc: &RegisterAllocationPlan,
-    group_id: usize,
+    leaf: usize,
     sites: &[LoopSiteCoord],
     topology: RecurrentLoopTopology,
     rule: &str,
-    site: LoopSiteCoord,
     role: crate::ir::OrganRole,
+    omitted: &BTreeSet<usize>,
 ) -> Result<PlacementProbe, V2CompilerError> {
     use sha2::{Digest, Sha256};
+    let group_id = alloc.allocated_wires[leaf].coalesce_group_id;
     let group = &alloc.coalesced_groups[group_id];
-    let mut required = group.predecessor_groups.clone();
+    let predecessor_groups: BTreeSet<_> = group.predecessor_groups.iter().copied()
+        .filter(|&id| !omitted.contains(&alloc.coalesced_groups[id].member_wire_indices[0]))
+        .collect();
+    let mut required = predecessor_groups.clone();
     required.insert(group_id);
     let visit_context: Vec<_> = required
         .iter()
@@ -295,10 +310,10 @@ fn physical_probe(
         .map_err(|e| error(e.to_string()))?;
     Ok(PlacementProbe {
         rule: rule.to_owned(),
-        site,
+        site: sites[leaf],
         role,
         allocation_sha256: format!("{:x}", hash.finalize()),
-        predecessor_groups: group.predecessor_groups.clone(),
+        predecessor_groups,
     })
 }
 
@@ -314,13 +329,15 @@ pub(crate) fn verify_selected_allocation(
     {
         return Err(error("compiled allocation differs from measured placement"));
     }
-    for ((leaf, id), w) in receipt
+    for (i, ((leaf, id), w)) in receipt
         .leaves
         .iter()
         .zip(&chosen.probes)
         .zip(&alloc.allocated_wires)
+        .enumerate()
     {
-        if w.host_mlp_layer != leaf.chosen.layer.get()
+        if receipt.omitted_leaves.contains(&i) != receipt.omitted_leaves.contains(&alloc.coalesced_groups[w.coalesce_group_id].member_wire_indices[0])
+            || w.host_mlp_layer != leaf.chosen.layer.get()
             || leaf.chosen.visit.get() != 0
             || w.wire.leaf_name().is_some() && leaf.rule != w.label
         {
@@ -332,12 +349,12 @@ pub(crate) fn verify_selected_allocation(
         if let (StagePlacement::ProfileGuided { role, .. }, Some(id)) = (leaf.requested, *id) {
             let probe = physical_probe(
                 alloc,
-                w.coalesce_group_id,
+                i,
                 &chosen.sites,
                 receipt.measurements.topology,
                 &leaf.rule,
-                leaf.chosen,
                 role,
+                &receipt.omitted_leaves,
             )?;
             if receipt.measurements.observations[id].probe != probe {
                 return Err(error(format!(
@@ -354,9 +371,7 @@ impl Circuit {
     /// Bind a measured program, or remap explicit fixed sites without calibration.
     pub(crate) fn physical_for_compile(
         &self,
-        measurements: Option<&PlacementMeasurements>,
-        widened_slot_capacity: usize,
-        kv_groups: Option<&BTreeMap<usize, usize>>,
+        placement: Option<CompilePlacement<'_>>,
     ) -> Result<
         (
             std::borrow::Cow<'_, Circuit>,
@@ -365,9 +380,11 @@ impl Circuit {
         V2CompilerError,
     > {
         use std::borrow::Cow;
-        if let Some(m) = measurements {
-            let (bound, receipt) =
-                self.place_with_resources(m, widened_slot_capacity, kv_groups)?;
+        if let Some(measured) = placement {
+            let (bound, receipt) = match measured {
+                CompilePlacement::Capture { source, capacity, kv_groups } => self.place_with_resources(source, capacity, kv_groups)?,
+                CompilePlacement::Registered { source, candidates, omitted } => self.place_measured(source, candidates, omitted)?,
+            };
             return Ok((Cow::Owned(bound.into_physical()?), Some(receipt)));
         }
         if self.has_canonical_hosts() {
@@ -395,7 +412,7 @@ impl Circuit {
         Ok((Cow::Owned(physical), None))
     }
 
-    fn has_canonical_hosts(&self) -> bool {
+    pub(crate) fn has_canonical_hosts(&self) -> bool {
         match self {
             Circuit::Wire(w) => w.placement == StagePlacement::from(w.organ.host_mlp_layer()),
             Circuit::Parallel(a, b) | Circuit::Seq(a, b) | Circuit::Inhibit { high: a, low: b } => {
@@ -407,7 +424,7 @@ impl Circuit {
         }
     }
 
-    fn bind_sites(
+    pub(crate) fn bind_sites(
         &self,
         sites: &[LoopSiteCoord],
     ) -> Result<Circuit<LoopSiteCoord>, V2CompilerError> {
@@ -434,26 +451,16 @@ impl Circuit {
             }))
     }
 
-    /// Enumerate exact legal placements and emit only the distinct physical measurement requests.
-    pub fn placement_measurement_requests(
-        &self,
+    fn allocations<'a>(
+        &'a self,
+        leaves: &[CandidateCapture],
         topology: RecurrentLoopTopology,
         widened_slot_capacity: usize,
-        kv_groups: Option<&BTreeMap<usize, usize>>,
-    ) -> Result<PlacementMeasurementPlan, V2CompilerError> {
+        kv_groups: Option<&'a BTreeMap<usize, usize>>,
+    ) -> Result<impl Iterator<Item = Result<(Vec<LoopSiteCoord>, RegisterAllocationPlan), V2CompilerError>> + 'a, V2CompilerError> {
         use crate::ir::regalloc::allocate_neural_registers_with_kv_groups;
-        let leaves = capture(self, Some(topology))?;
-        let states = assignments(
-            self,
-            MountPolicy::PermanentStatic,
-            &leaves,
-            &mut 0,
-            topology,
-        )?;
-        let mut probes = Vec::new();
-        let mut index = BTreeMap::new();
-        let mut feasible = Vec::new();
-        for state in states {
+        let states = assignments(self, MountPolicy::PermanentStatic, leaves, &mut 0, topology)?;
+        Ok(states.into_iter().map(move |state| {
             let sites: Vec<_> = state
                 .steps
                 .into_iter()
@@ -484,24 +491,55 @@ impl Circuit {
                 Err(
                     V2CompilerError::SlotCapacityExhausted { .. }
                     | V2CompilerError::NativeHeadwindHostOccupied { .. },
-                ) => continue,
+                ) => return Ok(None),
                 Err(e) => return Err(e),
             };
+            Ok(Some((sites, alloc)))
+        }).filter_map(Result::transpose))
+    }
 
+    pub(crate) fn first_placement(
+        &self, topology: RecurrentLoopTopology, capacity: usize,
+    ) -> Result<Circuit, V2CompilerError> {
+        let leaves = capture(self, Some(topology))?;
+        let (sites, _) = self.allocations(&leaves, topology, capacity, None)?.next().transpose()?
+            .ok_or_else(|| error("no capacity-feasible assignment for circuit constraints"))?;
+        self.bind_sites(&sites)?.into_physical()
+    }
+
+    /// Enumerate exact legal placements and emit only the distinct physical measurement requests.
+    pub fn placement_measurement_requests(
+        &self, topology: RecurrentLoopTopology, capacity: usize, kv_groups: Option<&BTreeMap<usize, usize>>,
+    ) -> Result<PlacementMeasurementPlan, V2CompilerError> {
+        self.scoped_placement_requests(topology, capacity, kv_groups, &BTreeSet::new())
+    }
+
+    pub(crate) fn scoped_placement_requests(
+        &self, topology: RecurrentLoopTopology, capacity: usize, kv_groups: Option<&BTreeMap<usize, usize>>, omitted: &BTreeSet<usize>,
+    ) -> Result<PlacementMeasurementPlan, V2CompilerError> {
+        let leaves = capture(self, Some(topology))?;
+        let mut probes = Vec::new();
+        let mut index = BTreeMap::new();
+        let mut feasible = Vec::new();
+        for allocated in self.allocations(&leaves, topology, capacity, kv_groups)? {
+            let (sites, alloc) = allocated?;
+            // A physical group is indivisible. Keep only assignments realizing the same receiver selection.
+            if alloc.coalesced_groups.iter().any(|g| g.member_wire_indices.iter().any(|i|
+                omitted.contains(i) != omitted.contains(&g.member_wire_indices[0]))) { continue }
             let mut references = Vec::with_capacity(leaves.len());
-            for ((leaf, &site), wire) in leaves.iter().zip(&sites).zip(&alloc.allocated_wires) {
-                let StagePlacement::ProfileGuided { role, .. } = leaf.requested else {
+            for (i, leaf) in leaves.iter().enumerate() {
+                let (StagePlacement::ProfileGuided { role, .. }, false) = (leaf.requested, omitted.contains(&i)) else {
                     references.push(None);
                     continue;
                 };
                 let probe = physical_probe(
                     &alloc,
-                    wire.coalesce_group_id,
+                    i,
                     &sites,
                     topology,
                     &leaf.rule,
-                    site,
                     role,
+                    omitted,
                 )?;
                 let id = *index.entry(probe.clone()).or_insert_with(|| {
                     probes.push(probe);
@@ -531,6 +569,12 @@ impl Circuit {
     ) -> Result<(Circuit<LoopSiteCoord>, PlacementProfileReceipt), V2CompilerError> {
         let plan =
             self.placement_measurement_requests(m.topology, widened_slot_capacity, kv_groups)?;
+        self.place_measured(m, plan, BTreeSet::new())
+    }
+
+    pub(crate) fn place_measured(
+        &self, m: &PlacementMeasurements, plan: PlacementMeasurementPlan, omitted_leaves: BTreeSet<usize>,
+    ) -> Result<(Circuit<LoopSiteCoord>, PlacementProfileReceipt), V2CompilerError> {
         let by_probe: BTreeMap<_, _> = m.observations.iter().map(|o| (&o.probe, o)).collect();
         if by_probe.len() != m.observations.len() || by_probe.len() != plan.probes.len() {
             return Err(error(
@@ -558,6 +602,7 @@ impl Circuit {
             })
             .collect();
         let mut receipt = PlacementProfileReceipt {
+            omitted_leaves,
             measurements: PlacementMeasurements {
                 source: m.source.clone(),
                 topology: m.topology,
@@ -588,8 +633,8 @@ impl Circuit {
         widened_slot_capacity: usize,
         kv_groups: Option<&BTreeMap<usize, usize>>,
     ) -> Result<(), V2CompilerError> {
-        let (_, replayed) =
-            self.place_with_resources(&receipt.measurements, widened_slot_capacity, kv_groups)?;
+        let plan = self.scoped_placement_requests(receipt.measurements.topology, widened_slot_capacity, kv_groups, &receipt.omitted_leaves)?;
+        let (_, replayed) = self.place_measured(&receipt.measurements, plan, receipt.omitted_leaves.clone())?;
         if &replayed != receipt {
             return Err(error(
                 "placement receipt disagrees with circuit allocation or measurements",

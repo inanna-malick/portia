@@ -57,6 +57,8 @@ The default `compiler-bridge` feature exposes `src/recipes/` and `src/v2_pointer
 
 `payload::two_live_stock_read_forks_fit_and_reload_the_warranted_payload_receiver` in the portia-cli `postthink_staged` integration suite exercises a bounded Read receiver. Two procedural stock calibration worlds supply one Fit and one Guard cursor. The fixture calls the public capture and compile paths and reloads the installed bank to compare its native margin with the receipt. For the source-report, checkpoint and tokenizer requirements, see [portia-lab](../../worlds/portia-lab/AGENTS.md).
 
+The SQL fit reader selects one censored/completed thought pair per world for the native runaway headwind. Independent worlds supply background controls in both folds. Rapid can still fit the thought reader and close actuators when the capture has too few worlds for the native brake. The six-layer `placement::six_layer_post_capture_places_retained_stages` test reopens both bank selections on a fresh worker.
+
 ## Verification
 
 Run these selectors in `nix-shell` from the workspace root. Use the project lockfile and an offline CPU environment.

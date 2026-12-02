@@ -20,11 +20,17 @@ from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
 from .mount import (InstalledNative, Overlay, Substrate, acquisition_resolver, checked_exported_stage_mount,
                     checked_stage_mount, read_mount)
+from .placement import measure_probe
 
 
-def _read_request(path, checkpoint_path=None):
+def _read_request(path, checkpoint_path=None, *, placement_probe=False):
     raw = path.read_bytes()
-    req = Field(parse_json(raw, path))
+    document = Field(parse_json(raw, path))
+    if placement_probe:
+        document.get("schema_version").one_of({"portia-stage-placement-probe-v1"})
+        req = document.get("forward")
+    else:
+        req = document
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
                   "installed_substrate_sha256", "stage_index", "pass", "mount", "placement",
                   "histories", "inputs", "checkpoint"}, {"acquisition", "deflation_bases", "logit_contrasts"})
@@ -95,7 +101,7 @@ def _read_request(path, checkpoint_path=None):
             tokens.update(ids)
     if not names:
         req.fail("no stage outputs")
-    return hashlib.sha256(raw).hexdigest(), req.obj(), mount, resolve_bank
+    return hashlib.sha256(raw).hexdigest(), document.obj(), mount, resolve_bank
 
 
 def _projected_resolver(manifest, placement: Field):
@@ -174,12 +180,13 @@ def _observed_mount(receipt, mount: Substrate | Overlay, source_sha: str, source
             "installed_substrate_sha256": observed}
 
 
-def measure_stage(request_path, response_path, *, checkpoint_path, device=None, resident=None):
+def measure_stage(request_path, response_path, *, checkpoint_path, device=None, resident=None, placement_probe=False):
     request_path, response_path = Path(request_path).resolve(), Path(response_path).resolve()
     if checkpoint_path is None:
         raise ValueError("stage measurement requires a local checkpoint")
     checkpoint_path = Path(checkpoint_path).resolve(strict=True)
-    digest, request, mount, resolve = _read_request(request_path, checkpoint_path)
+    digest, document, mount, resolve = _read_request(request_path, checkpoint_path, placement_probe=placement_probe)
+    request = document["forward"] if placement_probe else document
     manifest = mount.manifest if isinstance(mount, Overlay) else None
     realization = mount.realization if isinstance(mount, Overlay) else None
     native_path = realization.path.resolve(strict=True) if isinstance(realization, InstalledNative) else None
@@ -195,20 +202,27 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None, 
     apply_mount = checked_exported_stage_mount if native_path is not None else checked_stage_mount
     with torch.inference_mode(), apply_mount(model, manifest) as (activate, readback):
         bases = load_bases(request, model.get_input_embeddings().weight.shape[1])
-        histories, rows = capture_receivers(model, lambda bank: activate(resolve(bank)), request["inputs"],
-                                           request["histories"], bases=bases,
-                                           family=request["checkpoint"]["compatibility"]["canonical_model_family"],
-                                           logit_contrasts=request.get("logit_contrasts", []))
+        def mounted(bank):
+            return activate(resolve(bank))
+
+        if placement_probe:
+            histories, observation = measure_probe(Field(document), model, mounted, request, bases, observed)
+        else:
+            histories, rows = capture_receivers(model, mounted, request["inputs"], request["histories"], bases=bases,
+                                               family=request["checkpoint"]["compatibility"]["canonical_model_family"],
+                                               logit_contrasts=request.get("logit_contrasts", []))
         installed = _fingerprint(checkpoint_path, readback, native_path)
         observed_mount = _observed_mount(installed, mount, expected_source, checkpoint_path)
-    encoded = save(rows)
-    sidecar_sha = hashlib.sha256(encoded).hexdigest()
-    sidecar = response_path.with_name(f"{sidecar_sha}.stage.safetensors")
-    if sidecar in {request_path, response_path, *basis_paths}:
-        raise ValueError("receiver sidecar aliases the request or response")
-    result = dict(schema_version="portia-stage-forward-result-v2", request_sha256=digest,
-                  mount=observed_mount, histories=histories,
-                  sidecar={"path": sidecar.name, "sha256": sidecar_sha})
-    _atomic_write(sidecar, encoded)
+    result = dict(request_sha256=digest, mount=observed_mount, histories=histories)
+    if placement_probe:
+        result.update(schema_version="portia-stage-placement-result-v1", observation=observation)
+    else:
+        encoded = save(rows)
+        sidecar_sha = hashlib.sha256(encoded).hexdigest()
+        sidecar = response_path.with_name(f"{sidecar_sha}.stage.safetensors")
+        if sidecar in {request_path, response_path, *basis_paths}:
+            raise ValueError("receiver sidecar aliases the request or response")
+        _atomic_write(sidecar, encoded)
+        result.update(schema_version="portia-stage-forward-result-v2", sidecar={"path": sidecar.name, "sha256": sidecar_sha})
     _atomic_write(response_path, json.dumps(result, allow_nan=False).encode())
     return result

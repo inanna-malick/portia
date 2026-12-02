@@ -29,11 +29,22 @@ mod refit;
 #[path = "fit_fixtures/payload.rs"]
 mod payload;
 
+#[cfg(unix)]
+#[path = "fit_fixtures/placement.rs"]
+mod placement;
+
 #[path = "fit_fixtures/precommitment.rs"]
 mod precommitment;
 
 fn json_file(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn stage_fixture(scripts: &Path, cli: &Path) -> Command {
+    let mut cmd = Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
+    cmd.env("PYTHONPATH", scripts).env("PORTIA_CLI_BIN", cli)
+        .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"));
+    cmd
 }
 
 fn run_cpu(cmd: &mut Command) -> Result<std::process::Output> {
@@ -510,7 +521,7 @@ fn write_calibration_roots(repo: &Path, bank_writer: &str, bank: &Path, lexicon:
     Ok(())
 }
 
-fn live_nursery(repo: &Path, lab: &Path, checkpoint: &Path, cartridge: &Path) -> Command {
+fn live_nursery(repo: &Path, lab: &Path, checkpoint: &Path, cartridge: &Path, target_layer: usize) -> Command {
     let scripts = repo.join("scripts");
     let py = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
     let worker = format!(
@@ -536,7 +547,9 @@ fn live_nursery(repo: &Path, lab: &Path, checkpoint: &Path, cartridge: &Path) ->
             "--model-family",
             "Qwen/Qwen3.5-0.8B",
             "--target-layer",
-            "1",
+        ])
+        .arg(target_layer.to_string())
+        .args([
             "--jobs",
             "1",
             "--worker-cmd",
@@ -545,8 +558,8 @@ fn live_nursery(repo: &Path, lab: &Path, checkpoint: &Path, cartridge: &Path) ->
     cmd
 }
 
-fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path) -> Command {
-    let mut cmd = live_nursery(repo, lab, checkpoint, Path::new("none"));
+fn stock_nursery(repo: &Path, lab: &Path, checkpoint: &Path, bank: &Path, target_layer: usize) -> Command {
+    let mut cmd = live_nursery(repo, lab, checkpoint, Path::new("none"), target_layer);
     cmd.arg("--load-bank-json").arg(bank).args(["--episodes", "2"]);
     cmd
 }
@@ -561,7 +574,7 @@ fn harvest_sql_roots(
     let lab = lab_executable(repo, cli)?;
     let bank = capture.with_extension("rooms.json");
     write_calibration_roots(repo, bank_writer, &bank, None)?;
-    let mut cmd = stock_nursery(repo, &lab, checkpoint, &bank);
+    let mut cmd = stock_nursery(repo, &lab, checkpoint, &bank, 1);
     cmd.arg("--oracle-capture-out").arg(capture);
     command(cmd)?;
     Ok(())
@@ -579,14 +592,7 @@ fn postthink_stock_harvest_to_two_fits_and_verified_runtime() -> Result<()> {
         .canonicalize()?;
     let scripts = repo.join("scripts");
     let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
-    let py = std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into());
-    let python = || {
-        let mut cmd = Command::new(&py);
-        cmd.env("PYTHONPATH", &scripts)
-            .env("PORTIA_CLI_BIN", cli)
-            .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"));
-        cmd
-    };
+    let python = || stage_fixture(&scripts, cli);
     let checkpoint = std::env::var_os("PORTIA_POSTTHINK_SMOKE_CHECKPOINT")
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture"));
@@ -747,14 +753,7 @@ fn unmodified_postthink_sql_harvest_exports_and_loads_fitted_router() -> Result<
         .canonicalize()?;
     let scripts = repo.join("scripts");
     let cli = Path::new(env!("CARGO_BIN_EXE_portia-cli"));
-    let python = || {
-        let mut cmd =
-            Command::new(std::env::var_os("PORTIA_PYTHON").unwrap_or_else(|| "python3".into()));
-        cmd.env("PYTHONPATH", &scripts)
-            .env("PORTIA_CLI_BIN", cli)
-            .arg(scripts.join("tests/circuit_gpu_fitter/test_stage_forward.py"));
-        cmd
-    };
+    let python = || stage_fixture(&scripts, cli);
     let checkpoint = dir.join("models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture");
     let mut generate = python();
     generate

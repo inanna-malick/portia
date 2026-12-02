@@ -631,7 +631,7 @@ class StageForwardTests(unittest.TestCase):
         self.assert_observations(result)
 
 
-def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False,
+def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False, separable_router=False, full_layers=3,
                          payload_read_tables=None):
     """Construct the tiny stock PostThinkDirect checkpoint used by the CLI/harvest integration tests."""
     from tests.hf_release.sql_tokenizer import MODE_LABELS, SQL_OBSERVATIONS, USER_ROLE, write_sql_tokenizer
@@ -645,7 +645,7 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
         extra_lexemes = payload_lexemes(payload_read_tables)
     tokenizer, ids = write_sql_tokenizer(path, tokenizer_snapshot, extra_lexemes=extra_lexemes)
     hidden = 32
-    layers = ["full_attention"] * 3
+    layers = ["full_attention"] * full_layers
     if clipboard_host:
         layers.append("linear_attention")
     cfg = Qwen3_5TextConfig(
@@ -663,6 +663,8 @@ def write_sql_checkpoint(path, tokenizer_snapshot=None, *, clipboard_host=False,
         configure_payload_read(model, tokenizer, payload_read_tables)
     elif separable_router:
         configure_sql_verb_attention(model, tokenizer, MODE_LABELS)
+        if full_layers >= 6:
+            configure_placement_thoughts(model, tokenizer)
     else:
         with torch.no_grad():
             for p in model.parameters():
@@ -778,6 +780,40 @@ def configure_sql_verb_attention(model, tokenizer, modes):
         # SQL mode alternatives still have exactly equal raw stock scores at their cursor.
         close, = encode("</think>")
         emb[close, 0] = 6
+
+
+@torch.no_grad()
+def configure_placement_thoughts(model, tokenizer):
+    """Cold SQL cursors keep thinking. A disclosed tool observation permits the native close."""
+    words = (" I", " Check", " Verify", " Return", "</think>")
+    emb = model.get_input_embeddings().weight
+    think, check, verify, more, close = range(22, 27)
+    for coordinate, word in zip(range(22, 27), words, strict=True):
+        token, = tokenizer.encode(word, add_special_tokens=False)
+        emb[token, 0] = 1
+        emb[token, coordinate] = 2
+    # Retrieve the preceding public SQL verb at thought cursors as at the mode colon.
+    attention = model.model.layers[0].self_attn
+    attention.q_proj.weight[7, 21:26] = 1
+    # Give the candidate MLP inputs enough gain for the regularized Fisher gate
+    # to separate held-out thought cursors at this tiny hidden width.
+    for block in model.model.layers[1:-1]:
+        block.post_attention_layernorm.weight.fill_(3)
+    # The native layer-zero channel reinforces the continuation at a runaway cursor.
+    brake = model.model.layers[0].mlp
+    brake.gate_proj.weight[0, more] = 1
+    brake.up_proj.weight[0, more] = 1
+    brake.down_proj.weight[more, 0] = 1
+    # The final block advances the thought by one BPE at a time. The token after
+    # " Verify" depends on the cached user, SHOW TABLES, DESCRIBE, or SELECT verb.
+    mlp = model.model.layers[-1].mlp
+    for channel, (current, target, evidence) in enumerate([
+        (21, think, [21]), (think, check, [think]), (check, verify, [check]),
+        (verify, more, [6]), (verify, close, [7, 8, 9]),
+    ]):
+        mlp.gate_proj.weight[channel, current] = 1
+        mlp.up_proj.weight[channel, evidence] = 1
+        mlp.down_proj.weight[target, channel] = 12
 
 
 def verify_worker_history(checkpoint, cartridge, history_path, required_bank="ThinkingStance", payload_fork=None):
@@ -929,6 +965,7 @@ if __name__ == "__main__":
         parser = ArgumentParser()
         parser.add_argument("--write-checkpoint", type=Path, required=True)
         parser.add_argument("--tokenizer-snapshot", type=Path)
+        parser.add_argument("--full-layers", type=int, default=3)
         parser.add_argument("--clipboard-host", action="store_true")
         parser.add_argument("--separable-router", action="store_true")
         parser.add_argument("--payload-read-fork", action="store_true")
@@ -942,7 +979,7 @@ if __name__ == "__main__":
             tables = public_tables(options.bank_lexicon)
         print(json.dumps(write_sql_checkpoint(options.write_checkpoint, options.tokenizer_snapshot,
                                               clipboard_host=options.clipboard_host, separable_router=options.separable_router,
-                                              payload_read_tables=tables), sort_keys=True))
+                                              full_layers=options.full_layers, payload_read_tables=tables), sort_keys=True))
     elif "--verify-export" in sys.argv:
         from argparse import ArgumentParser
         parser = ArgumentParser()

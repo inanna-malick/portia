@@ -577,6 +577,7 @@ pub struct FitResponse {
 }
 
 pub struct PreparedFit {
+    pub(crate) frozen_numerical: Option<crate::lowering::FrozenNumerical>,
     pub(super) rapid_selection: Option<crate::wire::fitting::RapidSelectionReceipt>,
     pub(super) stance_fragments: BTreeSet<String>,
     pub(crate) margin_floors: BTreeMap<String, f64>,
