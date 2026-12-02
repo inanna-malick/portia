@@ -1,10 +1,11 @@
 //! A nested physical SELECT inherits its enclosing names at the source cursor.
 //! Its pre-FROM field list still uses the catalog projection language.
+use super::super::super::scoped_rules::inherit_parameter;
 use super::super::{
     analytical::joins::{Chain, Prefix, RequiredAlias, ScopedDeclarations, Sources},
-    mealy_heads::emit_subquery_heads, CompiledReadRelationSpec, SubqueryBudget,
+    mealy_heads::emit_subquery_heads,
+    CompiledReadRelationSpec, SubqueryBudget,
 };
-use super::super::super::scoped_rules::inherit_parameter;
 use std::fmt::Write;
 
 pub(in super::super) fn emit(
@@ -18,17 +19,51 @@ pub(in super::super) fn emit(
         let name = format!("wq_{depth}");
         let predicate = format!("pne_sc_{}", budget.predicate());
         let constraint = format!("wide_{depth}nested_on");
-        let _ = writeln!(out, "{constraint}::_: K_ON {predicate}::_ %if le(_, 0xffffffffffffffff)");
+        let _ = writeln!(
+            out,
+            "{constraint}::_: K_ON {predicate}::_ %if le(_, 0xffffffffffffffff)"
+        );
         let (single, scalar, aggregate, any) = if budget == SubqueryBudget::Full {
-            ("sc_select_value col_alias_opt".to_string(), "sc_result_column".into(), "agg_res_col".into(), "result_column".into())
+            (
+                "sc_select_value col_alias_opt".to_string(),
+                "sc_result_column".into(),
+                "agg_res_col".into(),
+                "result_column".into(),
+            )
         } else {
-            let arg = if budget == SubqueryBudget::NoCalls { "sc_arg0_" } else { "sc_arg1_" };
-            (format!("( {arg}projection | {arg}window ) col_alias_opt"), format!("{depth}sc_col"), format!("{depth}agg_col"), format!("{depth}any_col"))
+            let arg = if budget == SubqueryBudget::NoCalls {
+                "sc_arg0_"
+            } else {
+                "sc_arg1_"
+            };
+            (
+                format!("( {arg}projection | {arg}window ) col_alias_opt"),
+                format!("{depth}sc_col"),
+                format!("{depth}agg_col"),
+                format!("{depth}any_col"),
+            )
         };
         let mut heads = String::new();
-        emit_subquery_heads(&mut heads, &name, &single, [&scalar, &aggregate, &any], false, false, true);
-        inherit_parameter(out, &heads, &name, |rule| rule.starts_with(&format!("{name}subq_from_")), |_| false);
-        for (kind, stem) in [("scalar", "subquery_stmt"), ("exists", "exists_subquery_stmt")] {
+        emit_subquery_heads(
+            &mut heads,
+            &name,
+            &single,
+            [&scalar, &aggregate, &any],
+            false,
+            false,
+            true,
+        );
+        inherit_parameter(
+            out,
+            &heads,
+            &name,
+            |rule| rule.starts_with(&format!("{name}subq_from_")),
+            |_| false,
+        );
+        for (kind, stem) in [
+            ("scalar", "subquery_stmt"),
+            ("exists", "exists_subquery_stmt"),
+        ] {
             let aliases = if analytical && budget == SubqueryBudget::Full {
                 format!(" | wide_anal_alias_inner_{kind}::_")
             } else {
@@ -41,9 +76,34 @@ pub(in super::super) fn emit(
         for kind in ["sc", "agg", "grp"] {
             let final_rule = format!("{name}end_{kind}");
             let source = format!("{name}source_{kind}");
-            let first = Sources { bare: true, other: None };
-            Chain { first, later: first, alias: RequiredAlias::None, constraint: &constraint, cross: false, max: 3 }
-                .emit_scoped(out, &source, relations, Prefix { first_unread: None, required: 0, leading: 0, constraint: &constraint }, Some(&final_rule), ScopedDeclarations { inherit_outer: true, ..Default::default() });
+            let first = Sources {
+                bare: true,
+                other: None,
+            };
+            Chain {
+                first,
+                later: first,
+                alias: RequiredAlias::None,
+                constraint: &constraint,
+                cross: false,
+                max: 3,
+            }
+            .emit_scoped(
+                out,
+                &source,
+                relations,
+                Prefix {
+                    first_unread: None,
+                    required: 0,
+                    leading: 0,
+                    constraint: &constraint,
+                },
+                Some(&final_rule),
+                ScopedDeclarations {
+                    inherit_outer: true,
+                    ..Default::default()
+                },
+            );
             // A local source may redeclare an enclosing table. At the FROM
             // boundary, choose which outer names this inner frame shadows.
             // Every alternative is a subset of the true outer frame; each
@@ -59,19 +119,49 @@ pub(in super::super) fn emit(
                 let _ = writeln!(out, "{shadow}::_: {next}::_ %if le(_, 0xffffffffffffffff) | {next}::clear_bit({i}) %if bit_set({i})");
                 next = shadow;
             }
-            let _ = writeln!(out, "{name}subq_from_{kind}::_: K_FROM {next}::_ %if le(_, 0xffffffffffffffff)");
+            let _ = writeln!(
+                out,
+                "{name}subq_from_{kind}::_: K_FROM {next}::_ %if le(_, 0xffffffffffffffff)"
+            );
         }
     }
 }
 
-pub(in super::super) fn emit_endings(out: &mut String, name: &str, expr: &str, budget: SubqueryBudget) {
+pub(in super::super) fn emit_endings(
+    out: &mut String,
+    name: &str,
+    expr: &str,
+    budget: SubqueryBudget,
+) {
     let depth = budget.prefix();
     let predicate = format!("{expr}sc_{}", budget.predicate());
     let (group, having, agg_having, order) = match budget {
-        SubqueryBudget::Full => (format!("{expr}sc_proj_expr"), format!("{expr}expr"), format!("{expr}agg_having_expr"), [format!("{expr}sc_ord_expr"), format!("{expr}agg_ord_expr"), format!("{expr}ord_expr")]),
+        SubqueryBudget::Full => (
+            format!("{expr}sc_proj_expr"),
+            format!("{expr}expr"),
+            format!("{expr}agg_having_expr"),
+            [
+                format!("{expr}sc_ord_expr"),
+                format!("{expr}agg_ord_expr"),
+                format!("{expr}ord_expr"),
+            ],
+        ),
         _ => {
-            let d = if budget == SubqueryBudget::NoCalls { 0 } else { 1 };
-            (format!("{expr}sc_arg{d}_projection"), format!("{expr}arg{d}_value"), format!("{expr}{depth}agg_predicate"), [format!("{expr}sc_arg{d}_arith"), format!("{expr}{depth}agg_measure"), format!("{expr}arg{d}_arith")])
+            let d = if budget == SubqueryBudget::NoCalls {
+                0
+            } else {
+                1
+            };
+            (
+                format!("{expr}sc_arg{d}_projection"),
+                format!("{expr}arg{d}_value"),
+                format!("{expr}{depth}agg_predicate"),
+                [
+                    format!("{expr}sc_arg{d}_arith"),
+                    format!("{expr}{depth}agg_measure"),
+                    format!("{expr}arg{d}_arith"),
+                ],
+            )
         }
     };
     let _ = writeln!(out, "{name}group::_: K_GROUP K_BY {group}::_ ( \",\" {group}::_ ){{0,4}} ( K_HAVING {having}::_ )?");

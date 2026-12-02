@@ -319,7 +319,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     };
     use super::analytical::joins::CatalogHops;
     let ordinary = "jn_join_constraint";
-    if multi_table_available {
+    if multi_table_available && !wide_read {
         join_clause_branches.extend(CatalogHops::Ordinary(ordinary).emit(
             out,
             "jn_bare_source",
@@ -336,7 +336,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
             join_clause_branches.extend(mixed.emit(out, "jn_mixed_source", rel_specs, false, None));
         }
     }
-    for (index, rel) in rel_specs.iter().enumerate().filter(|(_, r)| r.has_self_fk) {
+    for (index, rel) in rel_specs.iter().enumerate().filter(|(_, r)| !wide_read && r.has_self_fk) {
         let table = &rel.tbl_term_name;
         let pair =
             format!("{table} K_AS {self_a_lit} join_operator {table} K_AS {self_b_lit} {ordinary}");
@@ -371,19 +371,18 @@ pub(super) fn emit_homonym_qualified_join_rules(
         _ => "K_ON jn_sc_expr".to_string(),
     };
 
+    if !wide_read {
+        let _ = writeln!(out, "join_multi_clause\t: {}\njn_join_constraint\t: {jn_constraint_rhs}", join_clause_branches.join("\n                  | "));
+    }
     let _ = writeln!(
         out,
         concat!(
-            "join_multi_clause\t: {join_branches}\n",
-            "jn_join_constraint\t: {jn_constraint}\n",
             "jn_sc_res_col\t: \"*\" | {wildcard_qual} | jn_sc_select_value col_alias_opt\n",
             "jn_res_col\t: \"*\" | {wildcard_qual} | ( jn_proj_expr | jn_sc_window ) col_alias_opt\n",
             "jn_having_expr\t: jn_expr\n",
             "jn_sc_ordering_term\t: jn_sc_ord_expr SORT_DIR?\n",
             "jn_ordering_term\t: jn_ord_expr SORT_DIR?"
         ),
-        join_branches = join_clause_branches.join("\n                  | "),
-        jn_constraint = jn_constraint_rhs,
         wildcard_qual = wildcard_qual,
     );
     let wide_typing = if wide_read {
@@ -395,19 +394,19 @@ pub(super) fn emit_homonym_qualified_join_rules(
             !discovered_pairs.is_empty(),
         ))
     } else {
-    emit_from_tails_ord_and_core(
-        out,
-        "jn_",
-        Some("join_multi_clause"),
-        "jn_sc_expr",
-        "jn_sc_proj_expr",
-        "jn_having_expr",
-        "jn_agg_having_expr",
-        "jn_sc_ordering_term",
-        "jn_agg_ordering_term",
-        "jn_ordering_term",
-        false,
-    );
+        emit_from_tails_ord_and_core(
+            out,
+            "jn_",
+            Some("join_multi_clause"),
+            "jn_sc_expr",
+            "jn_sc_proj_expr",
+            "jn_having_expr",
+            "jn_agg_having_expr",
+            "jn_sc_ordering_term",
+            "jn_agg_ordering_term",
+            "jn_ordering_term",
+            false,
+        );
         None
     };
     if !separate_join {

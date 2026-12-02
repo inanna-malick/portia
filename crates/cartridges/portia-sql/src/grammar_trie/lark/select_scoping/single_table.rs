@@ -124,7 +124,14 @@ pub(super) fn emit_single_table_select_rules(
                 typing.physical_scope = Some(super::PhysicalScope::Visible(1 << i));
             }
             let tbl = &rspec.tbl_term_name;
-            emit_full_scoped_select_exprs(out, &p, &p_sc, &typing, &format!("{tbl} \".\" \"*\""), false);
+            emit_full_scoped_select_exprs(
+                out,
+                &p,
+                &p_sc,
+                &typing,
+                &format!("{tbl} \".\" \"*\""),
+                false,
+            );
             emit_from_tails_ord_and_core(
                 out,
                 &p,
@@ -205,25 +212,25 @@ pub(super) fn emit_single_table_select_rules(
     let any_wild_seen = allowed_indices
         .iter()
         .any(|&i| rel_specs[i].unscoped_wildcard_seen);
-    let sc_tails: Vec<String> = allowed_indices
-        .iter()
-        .map(|i| format!("single_sc_tail_t{i}"))
-        .collect();
-    let agg_tails: Vec<String> = allowed_indices
-        .iter()
-        .map(|i| format!("single_agg_tail_t{i}"))
-        .collect();
-    let grp_tails: Vec<String> = allowed_indices
-        .iter()
-        .map(|i| format!("single_grp_tail_t{i}"))
-        .collect();
-
     if !wide_read {
-    emit_bounded_comma_tail(out, "w5_osc", "sc_ordering_term", 4);
-    emit_bounded_comma_tail(out, "w5_oag", "agg_ordering_term", 4);
-    emit_bounded_comma_tail(out, "w5_oan", "ordering_term", 4);
+        let sc_tails: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("single_sc_tail_t{i}"))
+            .collect();
+        let agg_tails: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("single_agg_tail_t{i}"))
+            .collect();
+        let grp_tails: Vec<String> = allowed_indices
+            .iter()
+            .map(|i| format!("single_grp_tail_t{i}"))
+            .collect();
 
-    let _ = writeln!(
+        emit_bounded_comma_tail(out, "w5_osc", "sc_ordering_term", 4);
+        emit_bounded_comma_tail(out, "w5_oag", "agg_ordering_term", 4);
+        emit_bounded_comma_tail(out, "w5_oan", "ordering_term", 4);
+
+        let _ = writeln!(
         out,
         concat!(
             "w5_end_sc\t: ( K_ORDER K_BY sc_ordering_term w5_osc_1 )? limit_tail? | compound_tail\n",
@@ -241,33 +248,35 @@ pub(super) fn emit_single_table_select_rules(
         grp_t = grp_tails.join(" | "),
     );
 
+        if any_wild_seen {
+            let wild_tails: Vec<String> = allowed_indices
+                .iter()
+                .map(|&i| {
+                    if rel_specs[i].unscoped_wildcard_seen {
+                        format!("single_wild_sc_tail_t{i}")
+                    } else {
+                        format!("single_sc_tail_t{i}")
+                    }
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                concat!(
+                    "sc_non_wild_res_col\t: sc_select_value col_alias_opt\n",
+                    "sc_wild_atom\t: \"*\" | table_name \".\" \"*\"\n",
+                    "w5_f_wsc_ord\t: K_FROM ( {wt} ) w5_end_sc | K_FROM ( {grp_t} ) w5_end_any\n",
+                    "w5_f_wsc_core\t: K_FROM ( {wt} | {grp_t} )"
+                ),
+                wt = wild_tails.join(" | "),
+                grp_t = grp_tails.join(" | "),
+            );
+        }
+    } else if any_wild_seen {
+        out.push_str(
+            "sc_non_wild_res_col: sc_select_value col_alias_opt\nsc_wild_atom: catalog_wildcard\n",
+        );
     }
     if any_wild_seen {
-        if wide_read {
-            out.push_str("sc_non_wild_res_col: sc_select_value col_alias_opt\nsc_wild_atom: catalog_wildcard\n");
-        } else {
-        let wild_tails: Vec<String> = allowed_indices
-            .iter()
-            .map(|&i| {
-                if rel_specs[i].unscoped_wildcard_seen {
-                    format!("single_wild_sc_tail_t{i}")
-                } else {
-                    format!("single_sc_tail_t{i}")
-                }
-            })
-            .collect();
-        let _ = writeln!(
-            out,
-            concat!(
-                "sc_non_wild_res_col\t: sc_select_value col_alias_opt\n",
-                "sc_wild_atom\t: \"*\" | table_name \".\" \"*\"\n",
-                "w5_f_wsc_ord\t: K_FROM ( {wt} ) w5_end_sc | K_FROM ( {grp_t} ) w5_end_any\n",
-                "w5_f_wsc_core\t: K_FROM ( {wt} | {grp_t} )"
-            ),
-            wt = wild_tails.join(" | "),
-            grp_t = grp_tails.join(" | "),
-        );
-        }
         emit_wildcard_gated_mealy_select(
             out,
             "select_single_ordered",

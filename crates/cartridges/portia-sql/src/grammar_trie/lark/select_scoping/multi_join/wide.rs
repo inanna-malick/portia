@@ -52,7 +52,10 @@ pub(super) fn emit(
         text_col_ref_rhs: leaf(2, "text"),
         bool_col_ref_rhs: leaf(3, "bool"),
     };
-    let shared = match using { Some(AllSchemasUsing::TypedShared(shared)) => Some(shared), _ => None };
+    let shared = match using {
+        Some(AllSchemasUsing::TypedShared(shared)) => Some(shared),
+        _ => None,
+    };
     super::super::nested::emit_wide(out, relations, analytical, pairs || shared.is_some());
     let seen = relations.iter().any(|r| r.unscoped_wildcard_seen);
     super::physical::emit_inherited_exprs(out, "pne_", &typing, seen);
@@ -60,7 +63,10 @@ pub(super) fn emit(
         Some(AllSchemasUsing::EmptySchemaFallback(clause)) if !pairs => format!(" | {clause}"),
         _ => String::new(),
     };
-    let _ = writeln!(out, "wide_on::_: ( K_ON pne_sc_expr::_{fallback} ) %if le(_, 0xffffffffffffffff)");
+    let _ = writeln!(
+        out,
+        "wide_on::_: ( K_ON pne_sc_expr::_{fallback} ) %if le(_, 0xffffffffffffffff)"
+    );
     let closed = self_sources(out, relations, &typing);
     let any_allowed = relations.iter().any(|r| r.allowed_single);
     for kind in ["sc", "agg", "grp", "wsc"] {
@@ -79,7 +85,11 @@ pub(super) fn emit(
                 } else {
                     tail.clone()
                 };
-                single.push(format!("{} {ending}::{:#x}", table.tbl_term_name, 1u64 << i));
+                single.push(format!(
+                    "{} {ending}::{:#x}",
+                    table.tbl_term_name,
+                    1u64 << i
+                ));
             }
             let _ = writeln!(out, "w5_f_{kind}_{end}: K_FROM ( {} )", single.join(" | "));
             if kind == "wsc" {
@@ -87,11 +97,29 @@ pub(super) fn emit(
             }
             let name = format!("wj_{kind}_{end}");
             let mut arms = CatalogHops::Ordinary("wide_on").emit_with_ending(
-                out, &name, relations, false, None, Some(&tail),
+                out,
+                &name,
+                relations,
+                false,
+                None,
+                Some(&tail),
             );
             if let Some(shared) = shared {
-                arms.extend(CatalogHops::Mixed { using: &shared.using_clause, ordinary: "wide_on", composite: shared.cols.len() != 1 }
-                    .emit_with_ending(out, &format!("{name}_mixed"), relations, false, None, Some(&tail)));
+                arms.extend(
+                    CatalogHops::Mixed {
+                        using: &shared.using_clause,
+                        ordinary: "wide_on",
+                        composite: shared.cols.len() != 1,
+                    }
+                    .emit_with_ending(
+                        out,
+                        &format!("{name}_mixed"),
+                        relations,
+                        false,
+                        None,
+                        Some(&tail),
+                    ),
+                );
             }
             for (pair, unread) in &closed {
                 let self_end = format!("pse_f_{kind}_{end}");
@@ -99,7 +127,12 @@ pub(super) fn emit(
                     arms.push(format!("{pair} {self_end}::0"));
                 }
                 arms.extend(CatalogHops::Ordinary("wide_self_on").emit_with_ending(
-                    out, &format!("{name}_{pair}"), relations, false, Some((pair, *unread)), Some(&self_end),
+                    out,
+                    &format!("{name}_{pair}"),
+                    relations,
+                    false,
+                    Some((pair, *unread)),
+                    Some(&self_end),
                 ));
             }
             let _ = writeln!(out, "jn_f_{kind}_{end}: K_FROM ( {} )", arms.join(" | "));
@@ -112,23 +145,41 @@ pub(super) fn emit(
 
 /// The two closed aliases hide their physical spelling. Keeping that fact in
 /// the rule identity leaves the highest table bit available to later joins.
-fn self_sources(out: &mut String, relations: &[CompiledReadRelationSpec], typing: &ScopedColumnTyping) -> Vec<(String, bool)> {
+fn self_sources(
+    out: &mut String,
+    relations: &[CompiledReadRelationSpec],
+    typing: &ScopedColumnTyping,
+) -> Vec<(String, bool)> {
     let selves: Vec<_> = relations.iter().filter(|r| r.has_self_fk).collect();
-    if selves.is_empty() { return Vec::new(); }
-    let case = if typing.dialect == SqlDialectKind::MySql { "" } else { "i" };
+    if selves.is_empty() {
+        return Vec::new();
+    }
+    let case = if typing.dialect == SqlDialectKind::MySql {
+        ""
+    } else {
+        "i"
+    };
     let aliases = format!(r#"( "self_a"{case} | "self_b"{case} ) ".""#);
     let mut local = typing.clone();
     for (slot, rule) in [
-        &mut local.num_col_ref_rhs, &mut local.non_num_col_ref_rhs,
-        &mut local.text_col_ref_rhs, &mut local.bool_col_ref_rhs,
-    ].into_iter().enumerate() {
-        let cols: Vec<_> = selves.iter().filter_map(|r| match slot {
-            0 => r.num_term_name.as_deref(),
-            1 | 2 if r.untyped_any => Some("any_name"),
-            1 => r.non_num_term_name.as_deref(),
-            2 => r.text_term_name.as_deref(),
-            _ => r.bool_term_name.as_deref(),
-        }).collect();
+        &mut local.num_col_ref_rhs,
+        &mut local.non_num_col_ref_rhs,
+        &mut local.text_col_ref_rhs,
+        &mut local.bool_col_ref_rhs,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cols: Vec<_> = selves
+            .iter()
+            .filter_map(|r| match slot {
+                0 => r.num_term_name.as_deref(),
+                1 | 2 if r.untyped_any => Some("any_name"),
+                1 => r.non_num_term_name.as_deref(),
+                2 => r.text_term_name.as_deref(),
+                _ => r.bool_term_name.as_deref(),
+            })
+            .collect();
         if !cols.is_empty() {
             let mut arms: Vec<_> = rule.take().into_iter().collect();
             arms.push(format!("{aliases} ( {} )", cols.join(" | ")));
@@ -139,10 +190,14 @@ fn self_sources(out: &mut String, relations: &[CompiledReadRelationSpec], typing
     out.push_str("wide_self_on::_: K_ON pse_sc_expr::_ %if le(_, 0xffffffffffffffff)\n");
     let mut roots = Vec::new();
     for unread in [false, true] {
-        let arms: Vec<_> = selves.iter().filter(|r| r.allowed_single == unread).map(|r| {
-            let t = &r.tbl_term_name;
-            format!(r#"{t} K_AS "self_a"{case} join_operator {t} K_AS "self_b"{case}"#)
-        }).collect();
+        let arms: Vec<_> = selves
+            .iter()
+            .filter(|r| r.allowed_single == unread)
+            .map(|r| {
+                let t = &r.tbl_term_name;
+                format!(r#"{t} K_AS "self_a"{case} join_operator {t} K_AS "self_b"{case}"#)
+            })
+            .collect();
         if !arms.is_empty() {
             let pair = format!("wide_self_pair_{}", usize::from(unread));
             let _ = writeln!(out, "{pair}: ( {} ) wide_self_on::0", arms.join(" | "));
