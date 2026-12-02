@@ -391,7 +391,7 @@ impl PayloadRows {
                 let Some(spans) = origins.prefix(row)? else {
                     continue;
                 };
-                if !spans.last().is_some_and(|s| s.requested_bank == bank)
+                if spans.last().is_none_or(|s| s.requested_bank != bank)
                     || positive_cursors.contains(&(trajectory, &spans))
                 {
                     continue;
