@@ -114,9 +114,18 @@ pub(in super::super) fn emit(
                 let _ = writeln!(out, "{options}::_: {next}::_ | {name}using_{kind}::_");
                 next = options;
             }
-            for i in (0..relations.len()).rev() {
-                let shadow = format!("{name}{kind}_shadow_{i}");
-                let _ = writeln!(out, "{shadow}::_: {next}::_ %if le(_, 0xffffffffffffffff) | {next}::clear_bit({i}) %if bit_set({i})");
+            // The first local table can always be redeclared. Only the
+            // three subsequent joins may need to reclaim an enclosing name.
+            // Avoid exploring the power set of a deeply nested outer frame.
+            let sources = next.clone();
+            for hop in 1..=3 {
+                let shadow = format!("{name}{kind}_shadow_{hop}");
+                let mut arms = vec![format!("{sources}::_ %if le(_, 0xffffffffffffffff)")];
+                arms.extend(
+                    (0..relations.len())
+                        .map(|i| format!("{next}::clear_bit({i}) %if bit_set({i})")),
+                );
+                let _ = writeln!(out, "{shadow}::_: {}", arms.join(" | "));
                 next = shadow;
             }
             let _ = writeln!(
