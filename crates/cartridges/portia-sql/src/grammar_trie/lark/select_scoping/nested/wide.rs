@@ -117,23 +117,37 @@ pub(in super::super) fn emit(
             // The first local table can always be redeclared. Only the
             // three subsequent joins may need to reclaim an enclosing name.
             // Avoid exploring the power set of a deeply nested outer frame.
-            let sources = next.clone();
-            for hop in 1..=3 {
-                let shadow = format!("{name}{kind}_shadow_{hop}");
-                let mut arms = vec![format!("{sources}::_ %if le(_, 0xffffffffffffffff)")];
-                arms.extend(
-                    (0..relations.len())
-                        .map(|i| format!("{next}::clear_bit({i}) %if bit_set({i})")),
-                );
-                let _ = writeln!(out, "{shadow}::_: {}", arms.join(" | "));
-                next = shadow;
-            }
+            let next =
+                outer_shadow_entries(out, &format!("{name}{kind}"), &next, relations.len(), 3);
             let _ = writeln!(
                 out,
                 "{name}subq_from_{kind}::_: K_FROM {next}::_ %if le(_, 0xffffffffffffffff)"
             );
         }
     }
+}
+
+/// Before the first local source, a later bare relation may shadow an
+/// enclosing name. Clear at most one enclosing bit per remaining JOIN,
+/// leaving all other outer qualifications and the caller's control bits intact.
+pub(in super::super) fn outer_shadow_entries(
+    out: &mut String,
+    stem: &str,
+    source: &str,
+    count: usize,
+    max_later: usize,
+) -> String {
+    let root = format!("{stem}_scope");
+    let _ = writeln!(out, "{root}::_: {source}::_ %if le(_, 0xffffffffffffffff)");
+    let mut next = root.clone();
+    for hop in 1..=max_later {
+        let shadow = format!("{stem}_shadow_{hop}");
+        let mut arms = vec![format!("{root}::_ %if le(_, 0xffffffffffffffff)")];
+        arms.extend((0..count).map(|i| format!("{next}::clear_bit({i}) %if bit_set({i})")));
+        let _ = writeln!(out, "{shadow}::_: {}", arms.join(" | "));
+        next = shadow;
+    }
+    next
 }
 
 pub(in super::super) fn emit_endings(
