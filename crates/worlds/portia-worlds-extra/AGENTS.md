@@ -1,26 +1,29 @@
 # portia-worlds-extra
 
-The public modules are `category` and `rust_ast`. `portia-nursery::category` re-exports the former. This crate uses the shared runtime and tabular result types and stays independent of SQL database drivers and the SQL nursery.
+This crate owns procedural category worlds, their deterministic graders, and Rust typed-hole sessions. `portia-nursery::category` re-exports the category API. The crate uses shared runtime and tabular types and keeps SQL database drivers out of its dependency graph. WSM owns checkpoint acquisition and custody. [Public modules](src/lib.rs) · [WSM commands](../portia-wsm/AGENTS.md)
 
-## Category generation and grading
+## Trace a quantitative twin
 
-| Work | Entry point |
+1. Start with `generate_quantitative_twin(root, step, band)`. A `QuantitativeSeed` draws the domain, arithmetic DAG, language, framing and intervention settings from a labelled `ChoiceTape`. Four domains belong to CalibrationFit and four different domains to InternalDev. InternalFresh has no quantitative inventory. Preserve tape labels and draw order so saved examples remain replayable. [Seed and tape](src/category/reduction/quantitative/seed.rs) · [Inventories](src/category/reduction/quantitative/mod.rs)
+2. `QuantitativeSeed::twin` makes two endpoints from one seed and flips one family axis. The four families vary magnitude, clause order/sign, a distractor and unit scale. Each endpoint instantiates an exact-rational reduction and its rendered prompt. `TwinPair` stores both worlds, their tapes, the morphism and the held-constant digest. `replay_quantitative_twin` reconstructs and checks the entire saved pair. [Arithmetic DAG](src/category/reduction/quantitative/dag.rs) · [Renderers](src/category/reduction/quantitative/render/) · [Generation and replay](src/category/reduction/quantitative/twins.rs)
+3. `StandardCategoryGrader::grade_reduction` solves the certificate and evaluates the observed answer and termination. `QuantitativeFamilyBoundary` shrinks nuisance axes before testing the selected intervention. The harvesting caller supplies model grades and distinct-prefix evidence. `matched_habit_world` obtains the positive and control duties from the solved world. To generate a four-pair bank without a model or to collect actual responses, follow the WSM map. [Grader](src/category/oracle/evaluate.rs) · [Family shrinker](src/category/reduction/quantitative/shrinking.rs) · [Habit evidence](src/category/reduction/quantitative/evidence.rs) · [WSM handoff](../portia-wsm/AGENTS.md)
+
+## Other generation and grading routes
+
+| Change | Open first |
 | --- | --- |
-| Reproduce a generated world or pair | `src/category/tape.rs` defines `LatentRootId` and `ChoiceTape`. Preserve the draw labels, their order and fork paths. `category/morphism.rs` records the change between arms. `category/shrink.rs` minimizes a failing case. |
-| Read or validate a bank | `category/world/bank.rs` defines `CategoryWorldSpec` and `CategoryScenarioBankJson`. Use `validate_fit_bank` for `CalibrationFit`, `validate_for_dev_eval_export` for `InternalDev`, or `validate_partition_bank` to check a bank and the partition membership of its worlds and twins. |
-| Change a discourse or reduction world | `category/discourse/` owns frames, output contracts, witnesses and the primary renderer. `category/reduction/` owns premise DAGs, algebraic certificates, options and the primary reduction renderer. Keep rendering choices separate from witnesses used for grading. |
-| Change a quantitative intervention | `category/reduction/quantitative/seed.rs` replays `QuantitativeSeed` through the choice tape. `dag.rs` defines the underlying arithmetic, `render/` realizes the language and narrative register, `twins.rs` regenerates the pair, and `evidence.rs` supplies measured-duty definitions and matched habit controls. Quantitative domains have separate Fit and Dev inventories. |
-| Grade model output | `category/oracle/mod.rs::ModelObservation::from_generation` takes the emitted BPE IDs, text, worker stop reason, token budget and the loaded `ResolvedStopProfile`. `StandardCategoryGrader` checks the typed world and observation for routing, content, contract and termination. |
+| Reproduce, shrink or validate a saved category bank | `LatentRootId` and `ChoiceTape` identify the draw. `TwinMorphism` records what changed. `CategoryScenarioBankJson::validate_fit_bank` checks CalibrationFit, `validate_for_dev_eval_export` checks InternalDev, and `validate_partition_bank` checks membership across the bank. [Tape](src/category/tape.rs) · [Morphism](src/category/morphism.rs) · [Shrink](src/category/shrink.rs) · [Bank validation](src/category/world/bank.rs) |
+| Change a discourse or reduction task | Discourse owns frames, output contracts and witnesses. Reduction owns premise DAGs, certificates and options. Update the primary renderer in the same domain when the model-visible task changes. [Discourse](src/category/discourse/) · [Reduction](src/category/reduction/) |
+| Diagnose an unexpected grade | `ModelObservation::from_generation` records text, generated BPEs, the worker stop reason, token budget and resolved stop profile. The verdict distinguishes route, content, contract, termination and scoreability. [Observation and verdict](src/category/oracle/mod.rs) · [Grader](src/category/oracle/evaluate.rs) |
+| Change a Rust typed-hole session | `CleanroomRustHyloSpec` declares the task and verification isolation. The lens resolves tree-sitter/syn coordinates, grammar and splice checks. `LiveRustAstDailyDriver` implements edit and approval. The offline sweep executes recorded or worker-backed episodes and emits counterexample receipts. [Spec](src/rust_ast/spec/) · [AST lens](src/rust_ast/rust_ast_lens/) · [Driver](src/rust_ast/rust_driver/) · [Offline sweep](src/rust_ast/offline_sweep/mod.rs) |
 
-## Rust typed-hole worlds
+## Focused CPU checks
 
-`src/rust_ast/spec/` defines `CleanroomRustHyloSpec` and the `RustVerifyIsolation` policy. `rust_ast_lens/` uses tree-sitter and syn for hole coordinates, grammar construction and splice checks. `rust_driver/` implements `LiveRustAstDailyDriver`, including the interactive edit and approval path. Start at `rust_ast/offline_sweep/mod.rs` for recorded turns, worker-backed episodes and counterexample receipts.
+The quantitative assertions are library tests. They compare both endpoints with independently computed arithmetic, reject changed evidence and cross-partition seeds, and exercise family-specific shrinking. Choose the bank, general twin or Rust worker integration target when working at those boundaries. [Quantitative tests](src/category/reduction/quantitative/tests.rs) · [Partition suite](tests/category_partition_firewall_suite.rs) · [General twin suite](tests/category_twin_recipes_and_oracle_suite.rs) · [Rust worker bridge](tests/rust_ast_worker_bridge.rs)
 
-## Verification
-
-The category partition and twin tests check provenance through the normal generators and graders. The Rust bridge suite exercises the worker protocol and the transcript-stepper suite checks the oracle boundary.
-
-```bash
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-worlds-extra --test category_partition_firewall_suite --test category_twin_recipes_and_oracle_suite'
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-worlds-extra --test rust_ast_worker_bridge --test proptest_transcript_stepper_and_oracle_seam'
+```sh
+nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --lib category::reduction::quantitative::tests'
+nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test category_partition_firewall_suite'
+nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test category_twin_recipes_and_oracle_suite'
+nix-shell --run 'CARGO_BUILD_JOBS=2 CUDA_VISIBLE_DEVICES= cargo test -p portia-worlds-extra --test rust_ast_worker_bridge'
 ```
