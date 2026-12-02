@@ -416,6 +416,13 @@ fn emit_using_tails(out: &mut String, p: &str, source: Option<&str>) {
 const GROUP_SHIFT: usize = 60;
 const GROUPS: usize = 1 << (64 - GROUP_SHIFT);
 const GROUP_FAMILY: &str = "uc_post_";
+const HEAD_ENTRIES: [&str; 5] = [
+    "sc_res_col",
+    "res_col",
+    "agg_res_col",
+    "sc_arg1_num",
+    "sc_arg1_text",
+];
 
 fn emit_post_exprs(out: &mut String, p: &str, post: &ScopedColumnTyping, compact: bool) {
     let mut template = String::new();
@@ -500,6 +507,7 @@ struct SharedPost {
     empty: ScopedColumnTyping,
     share_keys: bool,
     keys: Vec<[Option<String>; 4]>,
+    heads: BTreeMap<u8, BTreeSet<usize>>,
     mask: u64,
 }
 
@@ -516,6 +524,7 @@ impl SharedPost {
             },
             share_keys,
             keys: Vec::new(),
+            heads: BTreeMap::new(),
             mask: (1_u64 << width) - 1,
         }
     }
@@ -536,6 +545,79 @@ impl SharedPost {
         }
         self.keys.push(columns);
         Some(tag)
+    }
+
+    /// Each projection list and its FROM continuation still belongs to its
+    /// actual key group. Only the typed expression that returns to that caller
+    /// is shared, with the same column-kind availability as the original.
+    fn bind_head(&mut self, out: &mut String, up: &str, tag: usize, typing: &ScopedColumnTyping) {
+        let shape = [
+            &typing.num_col_ref_rhs,
+            &typing.non_num_col_ref_rhs,
+            &typing.text_col_ref_rhs,
+            &typing.bool_col_ref_rhs,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0_u8, |mask, (i, col)| mask | (u8::from(col.is_some()) << i));
+        self.heads.entry(shape).or_default().insert(tag);
+        let prefix = format!("ucp{shape}_");
+        for stem in HEAD_ENTRIES {
+            let local = format!("{up}{stem}");
+            let _ = writeln!(out,"{local}: {local}_bound::{tag}\n{local}_bound::_: {prefix}{stem}::_ %if le(_, 0xffffffffffffffff)");
+        }
+    }
+
+    fn emit_heads(&self, out: &mut String, base: &ScopedColumnTyping, wildcard: &str) {
+        for (shape, tags) in &self.heads {
+            let prefix = format!("ucp{shape}_");
+            let leaves = format!("{prefix}key_");
+            let mut typing = base.clone();
+            for (kind, (field, label)) in [
+                (&mut typing.num_col_ref_rhs, "num"),
+                (&mut typing.non_num_col_ref_rhs, "other"),
+                (&mut typing.text_col_ref_rhs, "text"),
+                (&mut typing.bool_col_ref_rhs, "bool"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut choices = Vec::new();
+                for &tag in tags {
+                    if let Some(terms) = &self.keys[tag][kind] {
+                        choices.push(format!("( {terms} ) %if eq(_, {tag})"));
+                    }
+                }
+                if choices.is_empty() {
+                    continue;
+                }
+                if let Some(body) = field.take() {
+                    choices.push(format!("( {body} ) %if le(_, 0xffffffffffffffff)"));
+                }
+                let leaf = format!("{leaves}{label}");
+                let _ = writeln!(out, "{leaf}::_: {}", choices.join(" | "));
+                *field = Some(leaf);
+            }
+            let mut template = String::new();
+            emit_full_scoped_select_exprs(
+                &mut template,
+                &prefix,
+                &format!("{prefix}sc_"),
+                &typing,
+                wildcard,
+                false,
+            );
+            super::super::scoped_rules::inherit_parameter(
+                out,
+                &template,
+                &prefix,
+                |name| name.starts_with(&leaves),
+                |name| {
+                    name.strip_prefix(&prefix)
+                        .is_some_and(|stem| HEAD_ENTRIES.contains(&stem))
+                },
+            );
+        }
     }
 
     fn emit(self, out: &mut String, base: &ScopedColumnTyping) {
@@ -783,6 +865,7 @@ fn emit_lazy_using_scope(
         &pairs_slice,
         dialect,
     );
+    let mut head_tag = None;
     if let Some(wide) = wide_typing {
         let p = format!("{up}post_");
         let tag = compact
@@ -802,6 +885,7 @@ fn emit_lazy_using_scope(
             // These private boundaries are the only callers that apply a
             // group tag. Their recursive expression callees use identity.
             emit_group_entries(out, &p, tag);
+            head_tag = Some(tag);
         } else {
             let (post, _, _) = extend_typing_with_using_terms(
                 wide,
@@ -828,7 +912,11 @@ fn emit_lazy_using_scope(
         emit_using_tails(out, up, Some(clause_nt));
     }
     let up_sc = format!("{up}sc_");
-    emit_full_scoped_select_exprs(out, up, &up_sc, &u_typing, wildcard_qual, false);
+    if let (Some(pool), Some(tag)) = (compact.as_mut(), head_tag) {
+        pool.bind_head(out, up, tag, &u_typing);
+    } else {
+        emit_full_scoped_select_exprs(out, up, &up_sc, &u_typing, wildcard_qual, false);
+    }
     if emit_only_heads {
         let u_any = using_cols
             .iter()
@@ -1249,6 +1337,7 @@ pub(super) fn emit_shared_using_pair_rules(
         }
     }
     if let (Some(compact), Some(base)) = (compact, wide_typing) {
+        compact.emit_heads(out, join_typing, wildcard_qual);
         compact.emit(out, base);
     }
     for (name, arms) in nested {
