@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+# The interpreter's Nix store is read-only. Child processes in this test
+# share bytecode across imports, including after changing working directory.
+temp_root=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
+PYTHONPYCACHEPREFIX=$(mktemp -d "$temp_root/portia-bytecode.XXXXXXXX")
+export PYTHONPYCACHEPREFIX
+trap 'rm -rf -- "$PYTHONPYCACHEPREFIX"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$@"

@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Generate native workspace targets from the pinned Cargo compiler unit graph."""
+
+import argparse
+from collections import Counter, defaultdict
+import configparser
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[2]
+TRIPLE = "x86_64-unknown-linux-gnu"
+SQL_TIMING_TEST = "proptest_lark_binder_sqlite_seam"
+
+
+def run_cargo(tools, *args, unit_graph=False, offline=False):
+    # --unit-graph only runs Cargo's resolver. No Rust compilation uses bootstrap.
+    env = dict(os.environ)
+    env["RUSTC"] = tools["rustc"]
+    env["RUSTDOC"] = tools["rustdoc"]
+    if offline:
+        env["CARGO_NET_OFFLINE"] = "true"
+    switches = []
+    if unit_graph:
+        env["RUSTC_BOOTSTRAP"] = "1"
+        switches = ["-Z", "unstable-options"]
+        args = (*args, "--unit-graph")
+    command = [tools["cargo"], *switches, *args, "--locked"]
+    return json.loads(subprocess.check_output(command, cwd=ROOT, env=env))
+
+
+@dataclass(frozen=True)
+class Target:
+    package: str
+    kind: str
+    cargo_name: str
+    source: str
+    edition: str
+    features: tuple
+    opt_level: str
+    dependencies: tuple
+    companions: tuple
+
+    def key(self):
+        # Child keys already capture their entire first-party dependency closure.
+        return hashlib.sha256(json.dumps(self.__dict__, sort_keys=True).encode()).hexdigest()
+
+    def base_name(self):
+        if self.kind == "lib":
+            return self.package
+        if self.kind == "unit":
+            return "unit_tests"
+        if self.kind == "doctest":
+            return "doctests"
+        if self.kind == "bin_unit":
+            return self.cargo_name + "_unit_tests"
+        if self.kind == "example":
+            return "example_" + self.cargo_name
+        if self.kind == "bin" and self.package == self.cargo_name:
+            return self.cargo_name + "-bin"
+        return self.cargo_name
+
+
+class Workspace:
+    def __init__(self, metadata):
+        self.packages = {p["id"]: p for p in metadata["packages"]}
+        self.members = {i: self.packages[i] for i in metadata["workspace_members"]}
+        self.by_name = {p["name"]: p for p in self.members.values()}
+        self.targets = {}
+        self.names = {}
+        self.contexts = defaultdict(set)
+        self.production_roots = set()
+        self.direct_versions = defaultdict(set)
+        nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+        for index in self.members:
+            for edge in nodes[index]["deps"]:
+                dep = self.packages[edge["pkg"]]
+                if dep["source"]:
+                    self.direct_versions[dep["name"]].add(dep["version"])
+
+    def registry_label(self, package):
+        name = package["name"]
+        if len(self.direct_versions[name]) > 1:
+            name += "-" + package["version"].replace(".", "-")
+        return "third_party//:" + name
+
+    def collect(self, graph, context):
+        units = graph["units"]
+        keys = {}
+
+        def visit(i):
+            if i in keys:
+                return keys[i]
+            unit = units[i]
+            package = self.members[unit["pkg_id"]]
+            target = unit["target"]
+            raw_kind = target["kind"][0]
+            kind = {("lib", "test"): "unit", ("lib", "doctest"): "doctest",
+                    ("bin", "test"): "bin_unit"}.get((raw_kind, unit["mode"]), raw_kind)
+            deps = []
+            companions = []
+            for edge in unit["dependencies"]:
+                child = units[edge["index"]]
+                child_kind = child["target"]["kind"][0]
+                if child_kind == "custom-build":
+                    if package["name"] != "portia-sql":
+                        raise ValueError(f"missing workspace build script rule for {package['name']}")
+                    continue
+                dep_package = self.packages[child["pkg_id"]]
+                if child["pkg_id"] in self.members:
+                    reference = visit(edge["index"])
+                else:
+                    reference = self.registry_label(dep_package)
+                if child_kind == "bin":
+                    companions.append((child["target"]["name"], reference))
+                else:
+                    deps.append((edge["extern_crate_name"], reference))
+            root = Path(package["manifest_path"]).parent
+            compiled = Target(
+                package["name"], kind, target["name"],
+                Path(target["src_path"]).relative_to(root).as_posix(), target["edition"],
+                tuple(sorted(unit["features"])), unit["profile"]["opt_level"],
+                tuple(sorted(deps)), tuple(sorted(companions)),
+            )
+            key = compiled.key()
+            self.targets[key] = compiled
+            self.contexts[key].add(context)
+            keys[i] = key
+            return key
+
+        for i in graph["roots"]:
+            if units[i]["mode"] == "doctest":
+                # Cargo lists a doc harness even for crates without a code example.
+                # Regeneration discovers newly documented libraries.
+                src = Path(self.members[units[i]["pkg_id"]]["manifest_path"]).parent / "src"
+                if not any(has_doctest(f) for f in src.rglob("*.rs")):
+                    continue
+            key = visit(i)
+            if context == "workspace_build":
+                self.production_roots.add(key)
+            else:
+                self.names[key] = self.targets[key].base_name()
+
+    def finalize_names(self):
+        for key, unit in sorted(self.targets.items()):
+            if key not in self.names:
+                contexts = self.contexts[key]
+                packages = contexts - {"workspace", "workspace_build"}
+                if "workspace" in contexts:
+                    suffix = "workspace"
+                elif packages:
+                    suffix = "for_" + min(packages).replace("-", "_")
+                else:
+                    suffix = "workspace_build"
+                self.names[key] = unit.base_name() + "_" + suffix
+        counts = Counter((unit.package, self.names[k]) for k, unit in self.targets.items())
+        for p, count in counts.items():
+            if count != 1:
+                raise ValueError(f"Cargo produced {count} distinct units for {p}")
+
+    def directory(self, package):
+        return Path(self.by_name[package]["manifest_path"]).parent.relative_to(ROOT).as_posix()
+
+    def label(self, reference, owner):
+        if reference.startswith("third_party//:"):
+            return reference
+        dep = self.targets[reference]
+        prefix = "" if dep.package == owner else "//" + self.directory(dep.package)
+        return prefix + ":" + self.names[reference]
+
+    def render_production(self):
+        outputs = {}
+        for key in self.production_roots:
+            kind = self.targets[key].kind
+            if kind not in {"lib", "bin"}:
+                raise ValueError(f"unknown workspace build product: {kind}")
+            label = self.label(key, owner=None)
+            # Prelude's default library artifact is check-only metadata. Request
+            # the linkable rlib configuration consumed by Rust binaries on Linux.
+            name = self.targets[key].cargo_name
+            product = f"lib{name.replace('-', '_')}.rlib" if kind == "lib" else name
+            if product in outputs:
+                raise ValueError(f"duplicate Cargo workspace output name: {product}")
+            outputs[product] = label + "[static_pic]" if kind == "lib" else label
+        lines = [
+            "# Generated by scripts/buck2/first-party from cargo build --workspace.",
+            "WORKSPACE_BUILD_OUTPUTS = {",
+            *[f"    {json.dumps(name)}: {json.dumps(outputs[name])}," for name in sorted(outputs)],
+            "}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def test_labels(self, unit):
+        if unit.kind not in {"unit", "bin_unit", "test"}:
+            return []
+        directory = ROOT / self.directory(unit.package)
+        sources = (directory / "src").rglob("*.rs") if unit.kind == "unit" else [directory / unit.source]
+        labels = set()
+        for path in sources:
+            source = path.read_text()
+            if any(line.lstrip().startswith("#[ignore") for line in source.splitlines()):
+                labels.add("portia_has_ignored_cases")
+            if unit.kind == "test" and 'Command::new("docker")' in source:
+                labels.add("portia_live_docker_probe")
+        return sorted(labels)
+
+    def render(self, package):
+        info = self.by_name[package]
+        directory = self.directory(package)
+        lines = [
+            "# Generated by scripts/buck2/first-party from Cargo's locked compiler units.",
+            'load("//build/rust:workspace.bzl", "cargo_package", "cargo_target")',
+            "",
+            "_package = cargo_package(",
+            f"    name = {json.dumps(package)},",
+            f"    directory = {json.dumps(directory)},",
+            f'    version = {json.dumps(info["version"])},',
+            '    sources = glob(["src/**/*.rs"]) + glob(["src/**/*.json", "src/**/*.py", "src/**/*.txt"]),',
+            '    test_sources = glob(["tests/**/*.rs"]),',
+            '    example_sources = glob(["examples/**/*.rs"]),',
+            ")",
+        ]
+        pkg_targets = {self.names[k]: u for k, u in self.targets.items() if u.package == package}
+        if package == "portia-sql" and SQL_TIMING_TEST in pkg_targets:
+            # The grammar timing and lab harnesses exercise the same SQL specialization.
+            # Keep one crate identity across their transitive Rust dependency graphs.
+            library_key = dict(pkg_targets[SQL_TIMING_TEST].dependencies)["portia_sql"]
+            if self.contexts[library_key] != {"workspace"}:
+                raise ValueError("SQL grammar timing library is shared with a Cargo production context")
+            pkg_targets[self.names[library_key]] = replace(self.targets[library_key], opt_level="2")
+        if package == "portia-tui":
+            opt_levels = {u.opt_level for u in pkg_targets.values() if u.kind == "lib"}
+            if len(opt_levels) != 1:
+                raise ValueError("TUI compiler profiles have distinct optimization levels")
+            lines.extend(["", "_library_opt_level = " + json.dumps(opt_levels.pop())])
+        dep_groups = {}
+        for name, unit in sorted(pkg_targets.items(), key=lambda item: (item[1].kind != "lib", item[0])):
+            deps = tuple((alias, self.label(k, package)) for alias, k in unit.dependencies)
+            if deps not in dep_groups:
+                group = "_deps_" + name.replace("-", "_")
+                dep_groups[deps] = group
+                lines.extend(["", group + " = {"])
+                for alias, label in deps:
+                    lines.append(f"    {json.dumps(alias)}: {json.dumps(label)},")
+                lines.append("}")
+            lines.extend(["", "cargo_target(", "    package = _package,",
+                          f"    name = {json.dumps(name)},", f"    kind = {json.dumps(unit.kind)},",
+                          f'    crate = {json.dumps(unit.cargo_name.replace("-", "_"))},',
+                          f"    source = {json.dumps(unit.source)},", f"    named_deps = {dep_groups[deps]},"])
+            if unit.features:
+                lines.append(f"    features = {json.dumps(unit.features)},")
+            if unit.kind in {"bin", "bin_unit"} and unit.cargo_name != unit.cargo_name.replace("_", "-"):
+                lines.append(f"    binary_name = {json.dumps(unit.cargo_name)},")
+            labels = self.test_labels(unit)
+            if labels:
+                lines.append(f"    labels = {json.dumps(labels)},")
+            if unit.edition != "2021":
+                lines.append(f"    edition = {json.dumps(unit.edition)},")
+            if package == "portia-tui" and unit.kind == "lib":
+                lines.append("    opt_level = _library_opt_level,")
+            elif unit.opt_level != "0":
+                lines.append(f"    opt_level = {json.dumps(unit.opt_level)},")
+            if unit.companions:
+                pairs = {binary: self.label(k, package) for binary, k in unit.companions}
+                lines.append(f"    companions = {json.dumps(pairs)},")
+            if name == "workspace_tier_dag_and_hygiene_suite":
+                lines.append("    runtime_deps = [")
+                for member in sorted(self.by_name):
+                    lines.append(f'        "//{self.directory(member)}:hygiene_sources",')
+                lines.append("    ],")
+            lines.append(")")
+        return "\n".join(lines) + "\n"
+
+
+def has_doctest(path):
+    text = path.read_text()
+    return any(line.lstrip().startswith(("/// ```", "//! ```")) for line in text.splitlines())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--config", type=Path, default=ROOT / ".buckconfig.local")
+    args = parser.parse_args()
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(args.config)
+    if not config.has_option("nix", "cargo"):
+        parser.error("run scripts/buck2/configure or pass an existing pinned --config")
+    tools = config["nix"]
+    workspace = Workspace(run_cargo(tools, "metadata", "--format-version", "1", "--filter-platform", TRIPLE, offline=args.offline))
+    for name in sorted(workspace.by_name):
+        workspace.collect(run_cargo(tools, "build", "-p", name, unit_graph=True, offline=args.offline), name)
+    workspace.collect(run_cargo(tools, "build", "--workspace", unit_graph=True, offline=args.offline), "workspace_build")
+    workspace.collect(run_cargo(tools, "test", "--workspace", unit_graph=True, offline=args.offline), "workspace")
+    workspace.finalize_names()
+    generated = {
+        ROOT / workspace.directory(name) / "BUCK": workspace.render(name)
+        for name in sorted(workspace.by_name)
+    }
+    generated[ROOT / "build/rust/production.bzl"] = workspace.render_production()
+    stale = []
+    for path, contents in generated.items():
+        if not path.exists() or contents != path.read_text():
+            if args.check:
+                stale.append(str(path.relative_to(ROOT)))
+            else:
+                path.write_text(contents)
+    if stale:
+        sys.exit("Stale generated files:\n" + "\n".join(stale))
+
+
+if __name__ == "__main__":
+    main()

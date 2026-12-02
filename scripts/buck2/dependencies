@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Regenerate the third-party Buck cell from the workspace's Cargo resolution."""
+
+import argparse
+import ast
+from collections import defaultdict
+import configparser
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CELL = ROOT / "third-party"
+TRIPLE = "x86_64-unknown-linux-gnu"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def metadata(cargo, directory, env, *, locked):
+    args = [cargo, "metadata", "--format-version", "1", "--filter-platform", TRIPLE]
+    if locked:
+        args.append("--locked")
+    return json.loads(subprocess.check_output(args, cwd=directory, env=env))
+
+
+def manifest(workspace):
+    packages = {p["id"]: p for p in workspace["packages"]}
+    nodes = {n["id"]: n for n in workspace["resolve"]["nodes"]}
+    members = [packages[i] for i in workspace["workspace_members"]]
+
+    # Recover the exact version and dependency kind from Cargo's resolved edge.
+    # Root selected packages contribute their dev and feature-gated dependencies.
+    roots = {}
+    for package in members:
+        node = nodes[package["id"]]
+        for edge in node["deps"]:
+            dep = packages[edge["pkg"]]
+            if dep["source"] is None:
+                continue
+            if dep["source"] != REGISTRY:
+                raise SystemExit(f"unsupported Cargo source: {dep['id']}")
+            kinds = {(k["kind"], k["target"]) for k in edge["dep_kinds"]}
+            requests = [d for d in package["dependencies"]
+                        if d["name"] == dep["name"] and (d["kind"], d["target"]) in kinds
+                        and (not d["rename"] or d["rename"].replace("-", "_") == edge["name"])]
+            if not requests:
+                raise SystemExit(f"missing manifest edge for {package['name']} -> {dep['name']}")
+            versions = roots.setdefault(dep["name"], {})
+            features = versions.setdefault(dep["version"], set())
+            for request in requests:
+                features.update(request["features"])
+                if request["uses_default_features"] and "default" in dep["features"]:
+                    features.add("default")
+                key = request["rename"] or request["name"]
+                for enabled in node["features"]:
+                    for activation in package["features"].get(enabled, []):
+                        origin, separator, feature = activation.partition("/")
+                        if separator and origin.rstrip("?") == key:
+                            features.add(feature)
+
+    lines = ['[package]', 'name = "portia-buck-dependencies"', 'version = "0.0.0"',
+             'edition = "2021"', 'publish = false', '[workspace]', 'resolver = "2"',
+             '[lib]', 'path = "empty.rs"', '[dependencies]']
+    for name, versions in sorted(roots.items()):
+        for version, features in sorted(versions.items()):
+            alias = name if len(versions) == 1 else name + "-" + version.replace(".", "-")
+            lines.append(f'{json.dumps(alias)} = {{ package = {json.dumps(name)}, '
+                         f'version = "={version}", default-features = false, '
+                         f'features = {json.dumps(sorted(features))} }}')
+    return "\n".join(lines) + "\n"
+
+
+def locked_packages(path):
+    return {(p["name"], p["version"], p["source"], p["checksum"])
+            for p in tomllib.loads(path.read_text())["package"] if "source" in p}
+
+
+def starlark(value, indent=0):
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (str, int)):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, dict):
+        left, right = "{", "}"
+        items = [starlark(k) + ": " + starlark(v, indent + 4) for k, v in value.items()]
+    else:
+        left, right = "[", "]"
+        items = [starlark(v, indent + 4) for v in value]
+    if not items or len(items) == 1 and len(items[0]) < 70:
+        return left + ", ".join(items) + right
+    pad = "\n" + " " * (indent + 4)
+    return left + pad + ("," + pad).join(items) + ",\n" + " " * indent + right
+
+
+def unit_rules(source, workspace, cargo, env):
+    """Specialize Reindeer's crate templates to Cargo resolver-v2 compilation units.
+
+    A host library (e.g. a dependency of a proc macro or build.rs) may use a
+    different feature set, profile, or set of child units from the target library
+    of the exact same name and version. A workspace build of both must preserve
+    both identities. Cargo's pinned unit-graph mode runs only resolution.
+    """
+    graph = json.loads(subprocess.check_output(
+        [cargo, "test", "--workspace", "--no-run", "--locked", "-Z", "unstable-options",
+         "--unit-graph"], cwd=ROOT, env=dict(env, RUSTC_BOOTSTRAP="1")))
+    units = graph["units"]
+    members = set(workspace["workspace_members"])
+    packages = {p["id"]: p for p in workspace["packages"]}
+    pkg_ids = {(p["name"], p["version"]): p["id"] for p in packages.values() if p["source"]}
+
+    def kind(u):
+        return u["mode"] if u["target"]["kind"] == ["custom-build"] else "lib"
+
+    # The unqualified alias names the ordinary application library. Follow
+    # dependency edges on each side of a build script / proc macro boundary.
+    roles = defaultdict(set)
+    pending = [(i, "target") for i in graph["roots"]]
+    while pending:
+        i, role = pending.pop()
+        if role in roles[i]:
+            continue
+        roles[i].add(role)
+        unit = units[i]
+        for edge in unit["dependencies"]:
+            j = edge["index"]
+            host = kind(unit) == "build" or "proc-macro" in units[j]["target"]["kind"]
+            pending.append((j, "host" if host else role))
+
+    groups = defaultdict(list)
+    for i, unit in enumerate(units):
+        if unit["pkg_id"] not in members:
+            groups[unit["pkg_id"], kind(unit)].append(i)
+    lines = source.splitlines(keepends=True)
+    templates = {}
+    names = {}
+    checksums = {f"{name}-{version}": digest
+                 for name, version, _, digest in locked_packages(ROOT / "Cargo.lock")}
+    for stmt in ast.parse(source).body:
+        call = stmt.value
+        fn = ast.unparse(call.func)
+        if fn == "http_archive":
+            archive = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+            if archive["sha256"] != checksums.get(archive["strip_prefix"]):
+                raise SystemExit(f"archive checksum differs from Cargo.lock: {archive['name']}")
+        if fn not in {"cargo.rust_library", "cargo.rust_binary", "buildscript_run"}:
+            continue
+        attrs = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+        if fn == "buildscript_run":
+            ident = attrs["package_name"], attrs["version"]
+            unit_kind = "run-custom-build"
+        else:
+            ident = attrs["env"]["CARGO_PKG_NAME"], attrs["env"]["CARGO_PKG_VERSION"]
+            unit_kind = "lib" if fn == "cargo.rust_library" else "build"
+        group = groups.pop((pkg_ids[ident], unit_kind))
+        group.sort(key=lambda i: ("target" not in roles[i], units[i]["features"], i))
+        base, suffix = attrs["name"], ""
+        if unit_kind != "lib":
+            base, suffix = base.split("-build-script-", 1)
+            suffix = "-build-script-" + suffix
+        for index, i in enumerate(group):
+            variant = "" if index == 0 else "-host" if index == 1 else "-unit" + str(index)
+            names[i] = base + variant + suffix
+        templates[stmt.lineno - 1] = (stmt.end_lineno, fn, attrs, group)
+    if groups:
+        raise SystemExit(f"Cargo units missing from Reindeer: {list(groups)}")
+
+    def emit(fn, attrs):
+        return fn + "(\n" + "".join(
+            f"    {key} = {starlark(value, 4)},\n" for key, value in attrs.items()) + ")\n"
+
+    output = []
+    cursor = 0
+    for start, (end, fn, template, group) in templates.items():
+        output.extend(lines[cursor:start])
+        cursor = end
+        for i in group:
+            unit = units[i]
+            profile = unit["profile"]
+            attrs = copy.deepcopy(template)
+            attrs["name"] = names[i]
+            if unit["features"] or "features" in attrs:
+                attrs["features"] = sorted(unit["features"])
+            deps, renamed = [], {}
+            for edge in unit["dependencies"]:
+                j = edge["index"]
+                child = units[j]
+                if kind(child) == "build":
+                    attrs["buildscript_rule"] = ":" + names[j]
+                elif kind(child) == "lib":
+                    extern = edge["extern_crate_name"]
+                    if extern == child["target"]["name"].replace("-", "_"):
+                        deps.append(":" + names[j])
+                    else:
+                        renamed[extern] = ":" + names[j]
+                elif child["pkg_id"] == unit["pkg_id"]:
+                    loc = "$(location :" + names[j]
+                    attrs["env"]["OUT_DIR"] = loc + "[out_dir])"
+                    attrs["rustc_flags"] = ["@" + loc + "[rustc_flags])"]
+            if deps or "deps" in attrs:
+                attrs["deps"] = sorted(deps)
+            if renamed or "named_deps" in attrs:
+                attrs["named_deps"] = dict(sorted(renamed.items()))
+            if fn == "buildscript_run":
+                attrs["env"]["OPT_LEVEL"] = profile["opt_level"]
+                attrs["env"]["DEBUG"] = str(bool(profile["debuginfo"])).lower()
+            else:
+                attrs.setdefault("rustc_flags", []).extend([
+                    "-Copt-level=" + profile["opt_level"],
+                    "-Cdebuginfo=" + str(profile["debuginfo"]),
+                    "-Cdebug-assertions=" + ("yes" if profile["debug_assertions"] else "no"),
+                    "-Coverflow-checks=" + ("yes" if profile["overflow_checks"] else "no"),
+                ])
+            output.append(emit(fn, attrs))
+    output.extend(lines[cursor:])
+    build_aliases = {}
+    for unit in units:
+        if unit["pkg_id"] in members and kind(unit) == "build":
+            for edge in unit["dependencies"]:
+                j = edge["index"]
+                if j in names and kind(units[j]) == "lib":
+                    alias = packages[units[j]["pkg_id"]]["name"] + "-build"
+                    target = names[j]
+                    if build_aliases.setdefault(alias, target) != target:
+                        raise SystemExit(f"ambiguous direct Cargo build dependency alias {alias}")
+    for name, actual in sorted(build_aliases.items()):
+        output.append("\n" + emit("alias", {"name": name, "actual": ":" + actual, "visibility": ["PUBLIC"]}))
+    return "".join(output)
+
+
+def render(stage, tools, env):
+    workspace = metadata(tools["cargo"], ROOT, env, locked=True)
+    (stage / "Cargo.toml").write_text(manifest(workspace))
+    (stage / "empty.rs").touch()
+    shutil.copyfile(ROOT / "Cargo.lock", stage / "Cargo.lock")
+    shutil.copyfile(CELL / "reindeer.toml", stage / "reindeer.toml")
+    if (CELL / "fixups").exists():
+        shutil.copytree(CELL / "fixups", stage / "fixups")
+    # Prune unrelated workspace packages only in the temporary dependency crate.
+    selected = metadata(tools["cargo"], stage, env, locked=False)
+    escaped = locked_packages(stage / "Cargo.lock") - locked_packages(ROOT / "Cargo.lock")
+    if escaped:
+        raise SystemExit(f"dependency resolution escaped Cargo.lock: {sorted(escaped)}")
+    # Metadata can retain unused optional packages. Only put fixups on the graph
+    # Cargo selected for this target, which is also the graph Reindeer emits.
+    tree = subprocess.check_output(
+        [tools["cargo"], "tree", "--locked", "--target", TRIPLE, "--prefix", "none",
+         "--edges", "normal,build", "--format", "{p}"], cwd=stage, env=env, text=True)
+    active = {tuple(line.split()[:2]) for line in tree.splitlines()}
+    for package in selected["packages"]:
+        if (package["name"], "v" + package["version"]) not in active:
+            continue
+        if any("custom-build" in target["kind"] for target in package["targets"]):
+            fixup = stage / "fixups" / package["name"] / "fixups.toml"
+            if not fixup.exists():
+                fixup.parent.mkdir(parents=True, exist_ok=True)
+                fixup.write_text("[buildscript.run]\nrustc_link_lib = true\nrustc_link_search = true\n")
+    subprocess.run([tools["reindeer"], "-c", "reindeer.toml", "--cargo-path", tools["cargo"],
+                    "--rustc-path", tools["rustc"], "buckify"], cwd=stage, env=env, check=True)
+    result = unit_rules((stage / "BUCK").read_text(), workspace, tools["cargo"], env)
+    if str(stage) in result:
+        raise SystemExit("Reindeer emitted a temporary absolute path")
+    aliases = re.findall(r'^alias\(\n    name = "([^"]+)"', result, re.MULTILINE)
+    if len(set(aliases)) != len(aliases):
+        raise SystemExit("Reindeer emitted duplicate dependency aliases")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--config", type=Path, default=ROOT / ".buckconfig.local")
+    args = parser.parse_args()
+    config = configparser.ConfigParser(interpolation=None)
+    if not config.read(args.config):
+        parser.error("run scripts/buck2/configure first")
+    tools = config["nix"]
+    env = os.environ.copy()
+    env["RUSTC"] = tools["rustc"]
+    if args.offline:
+        env["CARGO_NET_OFFLINE"] = "true"
+    with tempfile.TemporaryDirectory(prefix="portia-buck-deps-") as tmp:
+        result = render(Path(tmp), tools, env)
+    dest = CELL / "BUCK"
+    if args.check:
+        if not dest.exists() or dest.read_text() != result:
+            raise SystemExit("stale third-party/BUCK; run scripts/buck2/dependencies")
+    else:
+        with tempfile.NamedTemporaryFile("w", dir=CELL, delete=False) as out:
+            out.write(result)
+        replacement = Path(out.name)
+        try:
+            replacement.chmod(0o644)
+            replacement.replace(dest)
+        finally:
+            replacement.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

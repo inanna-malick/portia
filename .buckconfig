@@ -1,0 +1,32 @@
+[cells]
+root = .
+prelude = prelude
+toolchains = toolchains
+third_party = third-party
+none = none
+
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+buck = none
+
+[external_cells]
+prelude = bundled
+
+[parser]
+target_platform_detector_spec = target:root//...->root//platforms:platforms \
+  target:third_party//...->root//platforms:platforms \
+  target:toolchains//...->root//platforms:platforms
+
+[build]
+execution_platforms = root//platforms:platforms
+
+[project]
+ignore = .git, .buck2-toolchains, .venv, target, scratch, hf_cache
+
+[buck2]
+digest_algorithms = SHA256
+sqlite_dep_file_state = true
+materializations = deferred_skip_final_artifacts

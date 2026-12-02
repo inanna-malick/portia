@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+# Cargo takes write locks even when a complete, immutable vendor tree is
+# configured. Give the parallel cargo tree processes a shared, private home.
+CARGO_HOME=$(mktemp -d "${TMPDIR:-/tmp}/portia-cargo.XXXXXXXX")
+export CARGO_HOME
+trap 'rm -rf "$CARGO_HOME"' EXIT
+cp "${PORTIA_CARGO_CONFIG:?configure the locked offline Cargo vendor}" "$CARGO_HOME/config.toml"
+"$@"

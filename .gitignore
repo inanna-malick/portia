@@ -24,3 +24,8 @@ target/
 scratch/
 
 .cargo/config.toml
+
+# Per-checkout Buck materializer, toolchain GC roots and resolved store paths
+/buck-out/
+/.buckconfig.local
+/.buck2-toolchains/

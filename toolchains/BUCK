@@ -1,0 +1,55 @@
+load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
+load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+load("@prelude//toolchains:python.bzl", "system_python_bootstrap_toolchain")
+load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_toolchain")
+load("@prelude//tests:test_toolchain.bzl", "noop_test_toolchain")
+load(":rust.bzl", "nix_rust_toolchain")
+
+nix_rust_toolchain(
+    name = "rust",
+    rustc = read_root_config("nix", "rustc"),
+    rustdoc = read_root_config("nix", "rustdoc"),
+    clippy = read_root_config("nix", "clippy"),
+    action_path = read_root_config("nix", "action_path"),
+    visibility = ["PUBLIC"],
+)
+
+_cxx = {
+    "compiler": read_root_config("nix", "cc"),
+    "cxx_compiler": read_root_config("nix", "cxx"),
+    "linker": read_root_config("nix", "cxx"),
+    "archiver": read_root_config("nix", "ar"),
+    "compiler_type": "gcc",
+    "link_flags": [
+        "-fuse-ld=lld",
+        "-B" + read_root_config("nix", "lld_bin") + "/",
+        "-B" + read_root_config("nix", "ar").rsplit("/", 1)[0] + "/",
+    ],
+    "visibility": ["PUBLIC"],
+}
+system_cxx_toolchain(name = "c", **_cxx)
+system_cxx_toolchain(name = "cxx", **_cxx)
+system_genrule_toolchain(name = "genrule", visibility = ["PUBLIC"])
+system_python_bootstrap_toolchain(
+    name = "python_bootstrap",
+    interpreter = read_root_config("nix", "python"),
+    visibility = ["PUBLIC"],
+)
+
+noop_test_toolchain(name = "test", visibility = ["PUBLIC"])
+remote_test_execution_toolchain(
+    name = "remote_test_execution",
+    default_profile = "portia" if read_root_config("remote", "enabled", "false") == "true" else None,
+    profiles = {
+        "portia": {
+            "capabilities": {
+                "OSFamily": "linux",
+                "toolchain": read_root_config("remote", "toolchain", ""),
+            },
+            "local_enabled": False,
+            "remote_cache_enabled": read_root_config("remote", "cache", "false") == "true",
+            "use_case": "buck2-default",
+        },
+    },
+    visibility = ["PUBLIC"],
+)

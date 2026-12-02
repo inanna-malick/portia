@@ -1,0 +1,12 @@
+load(":execution.bzl", "portia_execution_platform")
+
+_remote = read_root_config("remote", "enabled", "false") == "true"
+
+portia_execution_platform(
+    name = "platforms",
+    host = "prelude//platforms:default",
+    remote = _remote,
+    local = not _remote or read_root_config("remote", "local", "false") == "true",
+    cache = _remote and read_root_config("remote", "cache", "false") == "true",
+    toolchain = read_root_config("remote", "toolchain", ""),
+)

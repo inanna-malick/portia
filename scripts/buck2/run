@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mountpoint -q buck-out || { echo "Provision this checkout's buck-out mount first." >&2; exit 1; }
+grep -q '/build.slice/' /proc/self/cgroup || { echo "Run through swarm-build." >&2; exit 1; }
+[[ -s .buckconfig.local ]] || { echo "Run scripts/buck2/configure first." >&2; exit 1; }
+
+# flock's parent holds the lease. A daemon started by Buck must not inherit it.
+if [[ ${1-} != --under-lease ]]; then
+  exec flock --close .buck2-toolchains/output.lock "$PWD/scripts/buck2/run" --under-lease "$@"
+fi
+shift
+config_value() { awk -F ' = ' -v key="$1" '$1 == key {print $2}' .buckconfig.local; }
+buck=$(config_value buck2)
+action_path=$(config_value action_path)
+[[ $buck == /nix/store/*/bin/buck2 && -x $buck && -n $action_path ]] || {
+  echo "Incomplete pinned Buck configuration. Run scripts/buck2/configure." >&2
+  exit 1
+}
+export PATH="$action_path:/run/current-system/sw/bin"
+exec "$buck" "$@"

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ${1:-} != -- || $# -lt 2 ]]; then
+  echo 'Usage: swarm-build --disk-growth-gib N -- scripts/buck2/worker -- COMMAND [ARG...]' >&2
+  exit 2
+fi
+shift
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
+bundle=$(awk -F ' = ' '$1 == "worker_bundle" {print $2}' "$root/.buckconfig.local")
+platform=$(awk -F ' = ' '$1 == "toolchain" {print $2}' "$root/.buckconfig.local")
+if [[ ! $bundle =~ ^/nix/store/[a-z0-9]{32}-portia-s1-worker$ ||
+      ! $platform =~ ^[a-f0-9]{64}$ ||
+      ! -x $bundle/nativelink || $(cat "$bundle/platform") != "$platform" ]]; then
+  echo 'Run scripts/buck2/configure to select a retained Portia worker.' >&2
+  exit 1
+fi
+
+# Tie the worker lifetime to the caller's storage-admitted scope, including
+# cancellation that prevents this shell from running its EXIT handler.
+cgroup=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+scope=${cgroup##*/}
+slice_path=${cgroup%/*}
+slice=${slice_path##*/}
+if [[ ! $scope =~ ^inanna-build-[a-f0-9-]+\.scope$ ||
+      ( $slice != build.slice && $slice != workloads-build.slice ) ]] ||
+   ! swarm-build --storage-status | jq -e --arg unit "${scope%.scope}" \
+       'any(.reservations[]; .unit == $unit and .growthBytes > 0)' >/dev/null; then
+  echo 'Launch the worker inside swarm-build and reserve its scratch and cache growth.' >&2
+  exit 1
+fi
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+exec 9>"$runtime/portia-s1-worker.lock"
+if ! flock -n 9; then
+  echo 'Another Portia session owns the worker.' >&2
+  exit 1
+fi
+
+unit=portia-s1-worker-${scope#inanna-build-}
+unit=${unit%.scope}.service
+scratch=/srv/build/nativelink-portia-s1
+host=/run/current-system/sw/bin
+sudo=/run/wrappers/bin/sudo
+mountpoint -q /srv/build
+# systemd can still report the previous transient unit while it finishes
+# collection after the previous launcher released the ownership lock.
+for (( step=0; step<30; step++ )); do
+  live_units=$(systemctl list-units --no-legend --plain 'portia-s1-worker*.service')
+  [[ -z $live_units ]] && break
+  sleep .2
+done
+if [[ -L $scratch || -n $live_units ]]; then
+  echo "Inspect the existing Portia worker units and $scratch before starting another session." >&2
+  exit 1
+fi
+"$sudo" -n "$host/install" -d -m 0700 -o nativelink -g nativelink "$scratch"
+stop_worker() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  if [[ $(systemctl show --property=LoadState --value "$unit") != not-found ]]; then
+    "$sudo" -n "$host/systemctl" stop "$unit" || exit 1
+  fi
+  exit "$status"
+}
+trap stop_worker EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+"$sudo" -n "$host/systemd-run" --unit="$unit" --collect --service-type=exec \
+  --slice="$slice" --property="BindsTo=$scope" --property="After=$scope" \
+  --property=User=nativelink --property=Group=nativelink --property=UMask=0077 \
+  --property=MemoryMax=24G --property=MemorySwapMax=0 --property=CPUQuota=1600% \
+  --property=KillMode=control-group --property=LimitNOFILE=65536 \
+  --property=NoNewPrivileges=true --property=ProtectSystem=strict \
+  --property=ProtectHome=true --property=PrivateTmp=true --property="ReadWritePaths=$scratch" \
+  "$bundle/nativelink" "$bundle/config.json"
+
+# The port is the scheduler's worker API. Check the connection belongs to this
+# unit, since other projects can use the same endpoint.
+pid=$(systemctl show --property=MainPID --value "$unit")
+ready=false
+for (( step=0; step<100; step++ )); do
+  systemctl is-active --quiet "$unit" || break
+  connections=$("$sudo" -n "$host/ss" -ntpH state established dst 127.0.0.1:50061)
+  if [[ $connections == *"pid=$pid,"* ]]; then ready=true; break; fi
+  sleep .1
+done
+if [[ $ready != true ]]; then
+  echo "$unit did not connect to the scheduler. Inspect its journal." >&2
+  exit 1
+fi
+echo "Portia worker $unit PID $pid connected on 50061 for platform $platform"
+"$@" 9>&-

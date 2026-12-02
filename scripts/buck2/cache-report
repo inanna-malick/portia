@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Summarize a completed 'buck2 log show' test invocation, including test commands."""
+
+import argparse
+from collections import Counter
+import json
+import sys
+
+
+# ActionExecutionKind in app/buck2_data/data.proto, Buck 0cb67b5116.
+KINDS = {
+    1: "local", 2: "remote", 3: "action_cache", 4: "inline", 6: "deferred",
+    7: "local_dep_file", 8: "local_worker", 9: "remote_dep_file",
+    10: "local_cache", 11: "remote_worker",
+}
+
+
+def label(value):
+    return value["package"] + ":" + value["name"]
+
+
+def query_labels(stream):
+    labels = {line.split()[0] for line in stream if line.strip()}
+    if not labels or any(not target.startswith("root//") for target in labels):
+        raise ValueError("expected configured root-cell labels from cquery")
+    return labels
+
+
+def read_report(stream, cone):
+    counts = Counter()
+    tests = []
+    outside_hits = Counter()
+    executed = set()
+    trace = None
+    result = None
+    for line in stream:
+        record = json.loads(line)
+        if "command_line_args" in record:
+            trace = record["trace_id"]
+        if "Result" in record:
+            result = record["Result"]["result"].get("test_response")
+        span = record.get("Event", {}).get("data", {}).get("SpanEnd", {})
+        events = span.get("data", {})
+        if action := events.get("ActionExecution"):
+            if action["failed"]:
+                raise ValueError(f"failed action: {action['name']}")
+            kind = KINDS[action["execution_kind"]]
+            counts[kind] += 1
+            if cone and kind not in {"inline", "deferred"}:
+                owner = label(action["key"]["owner"]["TargetLabel"]["label"])
+                if kind != "action_cache":
+                    executed.add(owner)
+                elif owner not in cone:
+                    outside_hits["build"] += 1
+        if run := events.get("TestRun"):
+            report = run["command_report"]
+            if "Success" not in report["status"]:
+                raise ValueError(f"failed test run: {run['suite']}")
+            command = report["details"]["command_kind"]["command"]
+            if "RemoteCommand" in command:
+                remote = command["RemoteCommand"]
+                kind = "action_cache" if remote["cache_hit"] else "remote"
+                digest = remote["action_digest"]
+            else:
+                kind, details = next(iter(command.items()))
+                digest = details.get("action_digest")
+            target = label(run["suite"]["target_label"]["label"])
+            test = {"target": target, "execution": kind, "digest": digest,
+                    "elapsed_ms": span["duration_us"] / 1000}
+            if kind == "remote":
+                timing = report["details"]["metadata"]
+                test["queue_ms"] = timing["queue_duration_us"] / 1000
+                test["worker_ms"] = timing["execution_time_us"] / 1000
+            tests.append(test)
+            if cone and kind != "action_cache":
+                executed.add(target)
+            elif cone and target not in cone:
+                outside_hits["test"] += 1
+    if not trace or result is None or result["executor_exit_code"] != 0:
+        raise ValueError("expected a complete, successful Buck test invocation")
+    if result["build_errors"] or result["test_errors"] or not tests:
+        raise ValueError("missing or unsuccessful test executions")
+    summary = {"trace_id": trace, "build_actions": dict(counts), "test_runs": tests}
+    if cone:
+        summary["executed_targets"] = sorted(executed)
+        summary["outside_cache_hits"] = dict(outside_hits)
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=argparse.FileType(encoding="utf-8"))
+    parser.add_argument("--expect-suites", type=argparse.FileType(encoding="utf-8"),
+                        metavar="CQUERY", help="require one test command per selected suite")
+    gate = parser.add_mutually_exclusive_group()
+    gate.add_argument("--require-all-hits", action="store_true",
+                        help="require an independent build and test replay from NativeLink")
+    gate.add_argument("--expect-misses-within", type=argparse.FileType(encoding="utf-8"),
+                      metavar="CQUERY", help="check leaf re-executions against saved cquery rdeps")
+    args = parser.parse_args()
+    cone = query_labels(args.expect_misses_within) if args.expect_misses_within else set()
+    report = read_report(args.log, cone)
+    print(json.dumps(report, indent=2))
+    if args.expect_suites:
+        expected = Counter(query_labels(args.expect_suites))
+        actual = Counter(test["target"] for test in report["test_runs"])
+        if actual != expected:
+            sys.exit(f"test command count mismatch: missing {expected - actual}, extra {actual - expected}")
+    if args.require_all_hits:
+        counts = report["build_actions"]
+        unexpected = counts.keys() - {"inline", "deferred", "action_cache"}
+        if unexpected or not counts.get("action_cache"):
+            sys.exit("expected remote Action Cache hits for all executable build actions")
+        if any(test["execution"] != "action_cache" for test in report["test_runs"]):
+            sys.exit("expected a remote Action Cache hit for every test run")
+    if cone:
+        executed = set(report["executed_targets"])
+        unexpected = executed - cone
+        if unexpected:
+            sys.exit(f"execution outside the predicted reverse dependencies: {sorted(unexpected)}")
+        if not executed or not all(report["outside_cache_hits"].get(k) for k in ("build", "test")):
+            sys.exit("expected both a leaf re-execution and unaffected build and test AC hits")
+
+
+if __name__ == "__main__":
+    main()

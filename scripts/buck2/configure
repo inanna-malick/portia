@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
+cd -- "$root"
+probe=false
+if [[ ${1:-} == --probe ]]; then probe=true; shift; fi
+if (( $# )); then
+  echo 'Usage: scripts/buck2/configure [--probe]' >&2
+  exit 2
+fi
+
+mkdir -p .buck2-toolchains
+exec 9>.buck2-toolchains/output.lock
+flock -x 9
+generation=$(mktemp -d .buck2-toolchains/generation.XXXXXXXX)
+config=$(mktemp .buck2-toolchains/config.XXXXXXXX)
+trap 'rm -f -- "$config"' EXIT
+
+# Keep the indirect GC root before atomically publishing its paths to Buck.
+nix-build toolchains/worker.nix --arg probe "$probe" --out-link "$generation/config" >/dev/null
+install -m 0644 "$generation/config" "$config"
+mv -fT -- "$config" .buckconfig.local
+echo "Configured Portia with $(readlink -f -- "$generation/config")"
