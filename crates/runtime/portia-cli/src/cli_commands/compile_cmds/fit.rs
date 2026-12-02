@@ -108,18 +108,29 @@ impl FitArgs {
     }
 }
 
+#[derive(Default)]
+struct StageInputs<'a> {
+    replay: Option<(&'a StageEvidenceArchive, &'a Path)>,
+    groups: Option<&'a BTreeSet<usize>>,
+}
+
 fn prepare_for_stage(
     path: &Path,
     mode: CompilationMode,
     dir: &Path,
     category: Option<&CategoryV2CompileInputSpec>,
-    replay:Option<(&StageEvidenceArchive,&Path)>, groups:Option<&BTreeSet<usize>>, installed:Option<&Path>, knobs: &FitKnobs,
+    stage: StageInputs<'_>,
+    installed: Option<&Path>,
+    knobs: &FitKnobs,
 ) -> Result<PreparedFit> {
+    let StageInputs { replay, groups } = stage;
     if let Some(raw) =
         portia_compiler::cartridge_compile::category_v2::topic_fence::read_capture(path)?
     {
         let (plan, mut evidence) = raw.author(path)?;
-        if let Some((archive,_))=replay {evidence.stage_replay=Some(archive.clone());}
+        if let Some((archive, _)) = replay {
+            evidence.stage_replay = Some(archive.clone());
+        }
         return prepare_fit_at_with_knobs(
             &FitSource {
                 input: path,
@@ -133,23 +144,32 @@ fn prepare_for_stage(
                 scoped_gates: Default::default(),
             },
             mode,
-            dir, &BTreeSet::new(), groups,replay.map(|(_,p)|p),knobs,
+            dir,
+            &BTreeSet::new(),
+            groups,
+            replay.map(|(_, p)| p),
+            knobs,
         );
     }
     if let Some(spec) = category {
         let plan = spec.plan.lowered();
         let options = &spec.options;
         let scoped_gates = spec.validate_scoped_siblings(path)?;
-        let mut evidence=options.fit_evidence.clone();
-        if let Some((archive,_))=replay {evidence.stage_replay=Some(archive.clone());}
-        let native_leaves=options.slot_obligations.iter()
-            .filter(|ob|ob.physical_capture.is_some() || ob.contrastive_stance.is_some())
-            .map(|ob|ob.obligation_id.clone()).collect();
+        let mut evidence = options.fit_evidence.clone();
+        if let Some((archive, _)) = replay {
+            evidence.stage_replay = Some(archive.clone());
+        }
+        let native_leaves = options
+            .slot_obligations
+            .iter()
+            .filter(|ob| ob.physical_capture.is_some() || ob.contrastive_stance.is_some())
+            .map(|ob| ob.obligation_id.clone())
+            .collect();
         return prepare_fit_at_with_knobs(
             &FitSource {
                 plan,
                 input: path,
-                evidence:&evidence,
+                evidence: &evidence,
                 checkpoint_revision: options
                     .checkpoint_revision
                     .as_deref()
@@ -163,17 +183,28 @@ fn prepare_for_stage(
                 obligations: &[],
             },
             mode,
-            dir,&native_leaves,groups,replay.map(|(_,p)|p),knobs,
+            dir,
+            &native_leaves,
+            groups,
+            replay.map(|(_, p)| p),
+            knobs,
         );
     }
     let mut spec = portia_sql::recipes::read_sql_fit_capture(path, installed)?;
-    if let Some((archive,_))=replay {spec.fit_evidence.stage_replay=Some(archive.clone());}
+    if let Some((archive, _)) = replay {
+        spec.fit_evidence.stage_replay = Some(archive.clone());
+    }
     let raw = spec
         .lowered_circuit_plan
         .as_ref()
         .context("missing authored SQL plan")?;
     let plan: portia_sql::recipes::LoweredSqlCircuitPlan = serde_json::from_str(raw.get())?;
-    let native_leaves=spec.slot_obligations.iter().filter(|ob|ob.physical_capture.is_some() || ob.contrastive_stance.is_some()).map(|ob|ob.obligation_id.clone()).collect();
+    let native_leaves = spec
+        .slot_obligations
+        .iter()
+        .filter(|ob| ob.physical_capture.is_some() || ob.contrastive_stance.is_some())
+        .map(|ob| ob.obligation_id.clone())
+        .collect();
     prepare_fit_at_with_knobs(
         &FitSource {
             plan: plan.lowered(),
@@ -194,7 +225,11 @@ fn prepare_for_stage(
             obligations: spec.obligations.as_deref().unwrap_or(&[]),
         },
         mode,
-        dir,&native_leaves,groups,replay.map(|(_,p)|p),knobs,
+        dir,
+        &native_leaves,
+        groups,
+        replay.map(|(_, p)| p),
+        knobs,
     )
 }
 
@@ -320,7 +355,15 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
     let args = bound.as_ref().unwrap_or(args);
     std::fs::create_dir_all(dir)?;
     if args.emit_fit_request {
-        let prepared = prepare_for_stage(input, mode.into(), dir, category.as_ref(),None,None,args.installed_checkpoint.as_deref(),&args.resolved_knobs)?;
+        let prepared = prepare_for_stage(
+            input,
+            mode.into(),
+            dir,
+            category.as_ref(),
+            StageInputs::default(),
+            args.installed_checkpoint.as_deref(),
+            &args.resolved_knobs,
+        )?;
         prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
         ensure!(!prepared.request.stages.is_empty(), "native-only compilation does not issue a numerical request");
         return write_json(out, &prepared.request);
@@ -336,7 +379,10 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
                 r.parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(Path::new(".")),
-                category.as_ref(), None,None,args.installed_checkpoint.as_deref(),&args.resolved_knobs,
+                category.as_ref(),
+                StageInputs::default(),
+                args.installed_checkpoint.as_deref(),
+                &args.resolved_knobs,
             )?,
         ),
         (Some(_), None) | (None, Some(_)) => anyhow::bail!("offline fitting requires both the archived request and response"),
@@ -368,7 +414,15 @@ pub(super) fn compile(input: &Path, out: &Path, args: &FitArgs, mode: FitMode, r
             ensure!(args.stage_observation_cache.is_none(), "--stage-observation-cache requires a capture with registered online stage histories");
             let req = saved.join("request.json");
             let rsp = saved.join("response.json");
-            let prepared = prepare_for_stage(input, mode.into(), &saved, category.as_ref(),None,None,args.installed_checkpoint.as_deref(),&args.resolved_knobs)?;
+            let prepared = prepare_for_stage(
+                input,
+                mode.into(),
+                &saved,
+                category.as_ref(),
+                StageInputs::default(),
+                args.installed_checkpoint.as_deref(),
+                &args.resolved_knobs,
+            )?;
             prepared.check_output(out, args.installed_checkpoint.as_deref(), &[])?;
             if prepared.request.stages.is_empty() {
                 let native=realize_native(input,&prepared,args.installed_checkpoint.as_deref())?;

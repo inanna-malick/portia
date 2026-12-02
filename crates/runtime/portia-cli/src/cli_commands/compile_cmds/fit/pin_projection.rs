@@ -1,5 +1,5 @@
 //! Independent native readback for a private recurrent checkpoint used by staged collection.
-use super::{prepare_for_stage, realize_native};
+use super::{prepare_for_stage, realize_native, StageInputs};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::{
     cartridge_compile::{
@@ -45,10 +45,10 @@ fn reopen(
             s.mode,
             dir,
             category.as_ref(),
-            s.stage_replay
-                .as_ref()
-                .map(|archive| (archive, s.stage_directory.as_path())),
-            s.active_groups.as_ref(),
+            StageInputs {
+                replay: s.stage_replay.as_ref().map(|archive| (archive, s.stage_directory.as_path())),
+                groups: s.active_groups.as_ref(),
+            },
             Some(source),
             &s.fit_knobs,
         )?;

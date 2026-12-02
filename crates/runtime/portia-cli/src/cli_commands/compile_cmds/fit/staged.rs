@@ -232,8 +232,10 @@ impl Run<'_> {
             mode,
             dir,
             self.category,
-            Some((archive, self.work)),
-            groups,
+            super::StageInputs {
+                replay: Some((archive, self.work)),
+                groups,
+            },
             Some(self.installed),
             &self.args.resolved_knobs,
         )
@@ -487,7 +489,16 @@ pub(super) fn reproduce(
         "frozen stage evidence does not belong to the supplied capture plan, allocation and checkpoint");
     let directory = index.parent().context("missing detached evidence directory")?;
     let prepared = super::prepare_for_stage(
-        input, mode, output_dir, category, Some((&archive, directory)), None, Some(installed), &original_knobs,
+        input,
+        mode,
+        output_dir,
+        category,
+        super::StageInputs {
+            replay: Some((&archive, directory)),
+            groups: None,
+        },
+        Some(installed),
+        &original_knobs,
     )?;
     prepared.check_output(out, Some(installed), &[index])?;
     let numerical = if prepared.request.stages.is_empty() {
