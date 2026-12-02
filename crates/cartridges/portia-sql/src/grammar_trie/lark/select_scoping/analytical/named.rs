@@ -140,7 +140,9 @@ AW_PROJECTED_FIELD: SCHEMA_TABLE_IDENT /[ \n]?\.[ \n]?/ ( IDENTIFIER | QUOTED_ID
         let decl = ScopedDeclarations { first: first_decl, later: later_decl, inherit_outer: inherit };
         for &end in ends {
             let entry = format!("aw_{key}_{end}");
-            if packed {
+            if packed && key == "alias" {
+                emit_single_alias_source(out, &entry, end, relations);
+            } else if packed {
                 emit_compact_entry(out, &entry, key, end, max);
             } else {
                 let source = if inherit { format!("{entry}_source") } else { entry.clone() };
@@ -197,6 +199,23 @@ const NEED_ALIAS: u32 = 61;
 const NEED_JOIN: u32 = 62;
 const WITH_ON: u32 = 63;
 const ENDINGS: [&str; 8] = ["s", "a", "g", "w", "so", "ao", "where_only", "end"];
+
+/// A mandatory alias on a singleton goes directly to its fixed clause tail.
+/// Predicting the generic JOIN continuation once for every prospective alias
+/// exhausts the native item budget on wide catalogs with shared column names.
+fn emit_single_alias_source(out: &mut String, entry: &str, end: &str, relations: &[CompiledReadRelationSpec]) {
+    let tail = format!("anal_alias_to_{end}");
+    let mut explicit = Vec::new();
+    let mut implicit = Vec::new();
+    for (index, relation) in relations.iter().enumerate() {
+        let bit = 1u64 << index;
+        explicit.push(format!("{} {tail}::{bit:#x}", relation.tbl_term_name));
+        implicit.push(format!("WIDE_IMPLICIT_ALIAS_{index} {tail}::{bit:#x}"));
+    }
+    let _ = writeln!(out, "{entry}: table_name ( aw_alias {tail}::0 | K_AS {entry}_explicit | {entry}_implicit )");
+    let _ = writeln!(out, "{entry}_explicit: {}\n{entry}_implicit: {}", explicit.join(" | "), implicit.join(" | "));
+    let _ = writeln!(out, "{tail}::_: ap_{end}::_ %if le(_, 0xffffffffffffffff)");
+}
 
 /// A repeated wildcard on a physical source requires a filter, grouping or a
 /// JOIN. Set the obligation on that first source, then use the ordinary JOIN
