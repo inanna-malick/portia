@@ -58,7 +58,15 @@ pub fn read_sql_fit_capture(
             );
         }
     }
-    spec.hydrate_fit_readouts(path, installed)?;
+    let mut authored = std::collections::BTreeSet::new();
+    for leaf in plan.native_measurement_duties() {
+        authored.insert(leaf.name);
+        authored.insert(leaf.scoped);
+        if let Some(super::SqlMeasurementDuty::Decision { rule }) = leaf.duty {
+            authored.insert(rule.as_str().to_owned());
+        }
+    }
+    spec.hydrate_fit_readouts_for(path, installed, |name| authored.contains(name))?;
     project_decision_readouts(&plan, &mut spec.fit_evidence)?;
     Ok(spec)
 }
