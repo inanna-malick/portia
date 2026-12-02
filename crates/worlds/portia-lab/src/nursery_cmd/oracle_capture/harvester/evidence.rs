@@ -248,7 +248,7 @@ pub(in crate::nursery_cmd) struct OracleDecision {
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub(super) completed_choice:Option<portia_runtime::CalibrationModeChoice>,
     model_mode: Option<Mode>,
-    pub(super) expected_mode: Mode,
+    pub(in crate::nursery_cmd::oracle_capture) expected_mode: Mode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) result_selector: Option<ResultSelector>,
     model_agrees: Option<bool>,
