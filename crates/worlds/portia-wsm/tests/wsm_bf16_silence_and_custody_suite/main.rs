@@ -32,7 +32,8 @@ use portia_arch::bpe_encoder::{HfPlainBpeEncoder};
 use portia_wsm::category::reduction_frames::render_independent_reduction;
 use portia_wsm::category::IndependentAuthorRenderer;
 use portia_wsm::wsm_cmd::bf16_gate::{
-    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate_with_options,
+    default_live_bf16_background_prefixes, run_live_worker_bf16_silence_gate,
+    Bf16BackgroundPrefixes, Bf16GateOptions,
     Bf16SilenceGateThresholds,
 };
 use portia_wsm::wsm_cmd::custody_preflight::{WsmEvalRowKind, WsmSuiteKind};

@@ -58,62 +58,25 @@ pub(super) fn sidecar_vocab_width(worker: &mut StdioQwenWorkerClient) -> Result<
     }
 }
 
-/// Run the live-worker `bf16` silent-prefix & restored-input (`record_sidecar_out` ->
-/// `restore_sidecar_path`) gate on a single worker PID (`0` subprocess respawn), requiring
-/// qualified `"bfloat16"` worker compute dtype (`allow_fp16_dev == false`).
+/// Checkpoint resolution and precision policy for the live BF16 gate.
+#[derive(Default)]
+pub struct Bf16GateOptions<'a> {
+    pub allow_fp16_dev: bool,
+    pub model_hint: Option<&'a str>,
+    pub model_family_hint: Option<&'a str>,
+    pub exported_checkpoint_dir: Option<&'a Path>,
+}
+
+/// Verify silent prefixes and restored inputs across the edited layers and banks on one worker.
 pub fn run_live_worker_bf16_silence_gate(
-    worker: &mut StdioQwenWorkerClient,
-    cartridge_path: &Path,
-    inspect_layers: &[usize],
-    prefix_token_batches: &[Vec<u32>],
-    thresholds: &Bf16SilenceGateThresholds,
-) -> Result<Bf16SilenceGateReport> {
-    run_live_worker_bf16_silence_gate_with_options(
-        worker,
-        cartridge_path,
-        inspect_layers,
-        prefix_token_batches,
-        thresholds,
-        false,
-    )
-}
-
-/// Run the live-worker `bf16` silent-prefix & restored-input gate across **all** edited layers
-/// (`permanent_static ∪ banks ∪ native_slot_replacements ∪ inspect_layers`) and **all** target
-/// banks, verifying worker `compute_dtype` (`--allow-fp16-dev` stamps `"diagnostic_fp16"`).
-pub fn run_live_worker_bf16_silence_gate_with_options(
-    worker: &mut StdioQwenWorkerClient,
-    cartridge_path: &Path,
-    inspect_layers: &[usize],
-    prefix_token_batches: &[Vec<u32>],
-    thresholds: &Bf16SilenceGateThresholds,
-    allow_fp16_dev: bool,
-) -> Result<Bf16SilenceGateReport> {
-    run_live_worker_bf16_silence_gate_with_exported_checkpoint(
-        worker,
-        cartridge_path,
-        inspect_layers,
-        Bf16BackgroundPrefixes::Explicit(prefix_token_batches),
-        thresholds,
-        allow_fp16_dev,
-        None,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_live_worker_bf16_silence_gate_with_exported_checkpoint(
     worker: &mut StdioQwenWorkerClient,
     cartridge_path: &Path,
     inspect_layers: &[usize],
     prefixes: Bf16BackgroundPrefixes<'_>,
     thresholds: &Bf16SilenceGateThresholds,
-    allow_fp16_dev: bool,
-    model_hint: Option<&str>,
-    model_family_hint: Option<&str>,
-    exported_checkpoint_dir: Option<&Path>,
+    options: Bf16GateOptions<'_>,
 ) -> Result<Bf16SilenceGateReport> {
+    let Bf16GateOptions { allow_fp16_dev, model_hint, model_family_hint, exported_checkpoint_dir } = options;
     let sampled;
     let (prefix_token_batches, effective_vocab) = match prefixes {
         Bf16BackgroundPrefixes::Deterministic { count } => {

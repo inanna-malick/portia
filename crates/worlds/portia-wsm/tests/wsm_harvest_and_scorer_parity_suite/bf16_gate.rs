@@ -180,13 +180,13 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
 
     // `(b)(1)` `[control]` `Some(true)` on ALL replies yields `"qualified_bf16"` without `--allow-fp16-dev`:
     let mut w_all_true = spawn_mode("all_native_true");
-    let rep_all_true = run_live_worker_bf16_silence_gate_with_options(
+    let rep_all_true = run_live_worker_bf16_silence_gate(
         &mut w_all_true,
         &cart_path,
         &[0],
-        &prefixes,
+        Bf16BackgroundPrefixes::Explicit(&prefixes),
         &thresholds,
-        false,
+        Bf16GateOptions::default(),
     )
     .expect("all_native_true gate");
     assert!(rep_all_true.gate_holds);
@@ -198,13 +198,13 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
     // from `"qualified_bf16"` to `"unqualified_unverified_bf16"` / `"diagnostic_unverified_bf16"`!
     for mode in ["unverified_none", "partial_none_on_last_reply"] {
         let mut w_strict = spawn_mode(mode);
-        let rep_strict = run_live_worker_bf16_silence_gate_with_options(
+        let rep_strict = run_live_worker_bf16_silence_gate(
             &mut w_strict,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            false,
+            Bf16GateOptions::default(),
         )
         .expect("strict unverified bf16 report");
         assert!(
@@ -218,13 +218,13 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
         );
 
         let mut w_dev = spawn_mode(mode);
-        let rep_dev = run_live_worker_bf16_silence_gate_with_options(
+        let rep_dev = run_live_worker_bf16_silence_gate(
             &mut w_dev,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            true,
+            Bf16GateOptions { allow_fp16_dev: true, ..Default::default() },
         )
         .expect("dev unverified bf16 report");
         assert!(
@@ -302,13 +302,13 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
 
     // Partial missing `compute_dtype` on a single reply MUST fail closed even with `allow_fp16_dev`:
     let mut w_partial_dt = spawn_mode("partial_missing_dtype_on_last_reply");
-    let res_partial_dt = run_live_worker_bf16_silence_gate_with_options(
+    let res_partial_dt = run_live_worker_bf16_silence_gate(
         &mut w_partial_dt,
         &cart_path,
         &[0],
-        &prefixes,
+        Bf16BackgroundPrefixes::Explicit(&prefixes),
         &thresholds,
-        true,
+        Bf16GateOptions { allow_fp16_dev: true, ..Default::default() },
     );
     assert!(
         !res_partial_dt.is_ok_and(|r| r.gate_holds),
@@ -323,13 +323,13 @@ fn test_b1_b2_wsm_bf16_gate_unverified_qualification_and_missing_or_nan_sidecars
         "nan_in_logits_sidecar",
     ] {
         let mut w_bad = spawn_mode(bad_sc_mode);
-        let res_bad = run_live_worker_bf16_silence_gate_with_options(
+        let res_bad = run_live_worker_bf16_silence_gate(
             &mut w_bad,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            true,
+            Bf16GateOptions { allow_fp16_dev: true, ..Default::default() },
         );
         assert!(
             res_bad.is_err(),

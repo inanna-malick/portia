@@ -692,7 +692,14 @@ for line in sys.stdin:
 
     let too_few = vec![vec![10u32, 11, 12]; 8];
     assert!(
-        run_live_worker_bf16_silence_gate(&mut worker, &silent_path, &[], &too_few, &thresholds)
+        run_live_worker_bf16_silence_gate(
+            &mut worker,
+            &silent_path,
+            &[],
+            Bf16BackgroundPrefixes::Explicit(&too_few),
+            &thresholds,
+            Bf16GateOptions::default(),
+        )
             .is_err()
     );
 
@@ -700,7 +707,14 @@ for line in sys.stdin:
     assert_eq!(prefixes.len(), 16);
 
     let ok_rep =
-        run_live_worker_bf16_silence_gate(&mut worker, &silent_path, &[], &prefixes, &thresholds)
+        run_live_worker_bf16_silence_gate(
+            &mut worker,
+            &silent_path,
+            &[],
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
+            &thresholds,
+            Bf16GateOptions::default(),
+        )
             .unwrap();
     assert_eq!(ok_rep.worker_pid, pid0);
     assert_eq!(ok_rep.inspect_layers, vec![3]);
@@ -709,7 +723,14 @@ for line in sys.stdin:
     assert_eq!(ok_rep.max_direct_slot_down_write_l2, 0.0);
 
     let bad_rep =
-        run_live_worker_bf16_silence_gate(&mut worker, &leaky_path, &[], &prefixes, &thresholds)
+        run_live_worker_bf16_silence_gate(
+            &mut worker,
+            &leaky_path,
+            &[],
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
+            &thresholds,
+            Bf16GateOptions::default(),
+        )
             .unwrap();
     assert_eq!(bad_rep.worker_pid, pid0);
     assert!(!bad_rep.gate_holds);
@@ -838,13 +859,13 @@ for line in sys.stdin:
     // `[B6]` Only native `bfloat16` sets `production_bf16_qualified == true`; `--allow-fp16-dev`
     // permits `gate_holds == true` on diagnostic tiers while keeping `production_bf16_qualified == false`.
     let mut w_nat = spawn("native_bf16");
-    let rep_nat = run_live_worker_bf16_silence_gate_with_options(
+    let rep_nat = run_live_worker_bf16_silence_gate(
         &mut w_nat,
         &cart_path,
         &[0],
-        &prefixes,
+        Bf16BackgroundPrefixes::Explicit(&prefixes),
         &thresholds,
-        true,
+        Bf16GateOptions { allow_fp16_dev: true, ..Default::default() },
     )
     .unwrap();
     assert!(rep_nat.gate_holds && rep_nat.production_bf16_qualified);
@@ -856,25 +877,25 @@ for line in sys.stdin:
         ("unverified_bf16", "diagnostic_unverified_bf16"),
     ] {
         let mut w_strict = spawn(mode);
-        let rep_strict = run_live_worker_bf16_silence_gate_with_options(
+        let rep_strict = run_live_worker_bf16_silence_gate(
             &mut w_strict,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            false,
+            Bf16GateOptions::default(),
         )
         .unwrap();
         assert!(!rep_strict.gate_holds && !rep_strict.production_bf16_qualified);
 
         let mut w_dev = spawn(mode);
-        let rep_dev = run_live_worker_bf16_silence_gate_with_options(
+        let rep_dev = run_live_worker_bf16_silence_gate(
             &mut w_dev,
             &cart_path,
             &[0],
-            &prefixes,
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
             &thresholds,
-            true,
+            Bf16GateOptions { allow_fp16_dev: true, ..Default::default() },
         )
         .unwrap();
         assert!(
@@ -885,13 +906,13 @@ for line in sys.stdin:
     }
 
     let mut w_miss = spawn("missing_dtype");
-    let rep_miss = run_live_worker_bf16_silence_gate_with_options(
+    let rep_miss = run_live_worker_bf16_silence_gate(
         &mut w_miss,
         &cart_path,
         &[0],
-        &prefixes,
+        Bf16BackgroundPrefixes::Explicit(&prefixes),
         &thresholds,
-        true,
+        Bf16GateOptions { allow_fp16_dev: true, ..Default::default() },
     )
     .unwrap();
     assert!(!rep_miss.gate_holds && !rep_miss.production_bf16_qualified);
@@ -907,13 +928,13 @@ for line in sys.stdin:
     ] {
         let mut w_bad = spawn(bad_mode);
         assert!(
-            run_live_worker_bf16_silence_gate_with_options(
+            run_live_worker_bf16_silence_gate(
                 &mut w_bad,
                 &cart_path,
                 &[0],
-                &prefixes,
+                Bf16BackgroundPrefixes::Explicit(&prefixes),
                 &thresholds,
-                false,
+                Bf16GateOptions::default(),
             )
             .is_err(),
             "B7 violation mode `{bad_mode}` MUST fail closed"
@@ -954,8 +975,13 @@ for line in sys.stdin:
             eos_token_ids: vec![0],
             capabilities: BTreeSet::new(),
         });
-        let result = run_live_worker_bf16_silence_gate_with_options(
-            &mut worker, &cart_path, &[0], &inside_both, &thresholds, false,
+        let result = run_live_worker_bf16_silence_gate(
+            &mut worker,
+            &cart_path,
+            &[0],
+            Bf16BackgroundPrefixes::Explicit(&inside_both),
+            &thresholds,
+            Bf16GateOptions::default(),
         );
         if width == 64 {
             assert!(result.unwrap().gate_holds);
@@ -1104,7 +1130,14 @@ for line in sys.stdin:
     ))
     .unwrap();
     let rep_exact =
-        run_live_worker_bf16_silence_gate(&mut w_exact, &micro_json, &[1], &prefixes, &thresholds)
+        run_live_worker_bf16_silence_gate(
+            &mut w_exact,
+            &micro_json,
+            &[1],
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
+            &thresholds,
+            Bf16GateOptions::default(),
+        )
             .unwrap();
     assert!(rep_exact.tolerance_gate_holds);
     assert!(rep_exact.bit_identical_all_positions);
@@ -1117,7 +1150,14 @@ for line in sys.stdin:
     ))
     .unwrap();
     let rep_subtle =
-        run_live_worker_bf16_silence_gate(&mut w_subtle, &micro_json, &[1], &prefixes, &thresholds)
+        run_live_worker_bf16_silence_gate(
+            &mut w_subtle,
+            &micro_json,
+            &[1],
+            Bf16BackgroundPrefixes::Explicit(&prefixes),
+            &thresholds,
+            Bf16GateOptions::default(),
+        )
             .unwrap();
     assert!(rep_subtle.tolerance_gate_holds);
     assert!(rep_subtle.gate_holds);

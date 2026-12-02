@@ -16,7 +16,7 @@ use crate::category::{
 };
 use crate::write_json_atomic_persist;
 use crate::wsm_cmd::bf16_gate::{
-    run_live_worker_bf16_silence_gate_with_exported_checkpoint, Bf16BackgroundPrefixes, Bf16SilenceGateThresholds,
+    run_live_worker_bf16_silence_gate, Bf16BackgroundPrefixes, Bf16GateOptions, Bf16SilenceGateThresholds,
     MIN_LIVE_BF16_SILENCE_PREFIXES,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -466,16 +466,18 @@ pub fn execute_wsm_subcommand(sub: WsmSubcommand) -> Result<()> {
             )
             .with_context(|| format!("failed spawning stock Qwen worker for {model:?}"))?;
             let thresholds = Bf16SilenceGateThresholds::default();
-            let report = run_live_worker_bf16_silence_gate_with_exported_checkpoint(
+            let report = run_live_worker_bf16_silence_gate(
                 &mut worker,
                 &cartridge,
                 &inspect_layers,
                 Bf16BackgroundPrefixes::Deterministic { count: num_prefixes },
                 &thresholds,
-                allow_fp16_dev,
-                Some(model.as_str()),
-                model_family.as_deref(),
-                None,
+                Bf16GateOptions {
+                    allow_fp16_dev,
+                    model_hint: Some(&model),
+                    model_family_hint: model_family.as_deref(),
+                    ..Default::default()
+                },
             )?;
             write_json_atomic_persist(&out_json, &report)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
