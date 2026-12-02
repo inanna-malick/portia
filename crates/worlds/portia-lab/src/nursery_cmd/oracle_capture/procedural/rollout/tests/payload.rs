@@ -136,6 +136,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         },
         None,
         0,
+        None,
     )?
     .receipt;
     receipt.wire_style = Some(QwenTurnWireStyle::PreThinkWithPlan);
