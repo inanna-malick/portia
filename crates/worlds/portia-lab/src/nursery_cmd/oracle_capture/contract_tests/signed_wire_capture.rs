@@ -476,7 +476,7 @@ fn publish_signed_capture(measured: bool) -> Result<()> {
                     && first
                         .text
                         .ends_with(", colleague session (<sql> tool connected, schema undisclosed).<|im_end|>\n")
-                    && first.token_ids.len() == 19
+                    && first.token_ids == vocab.tokenize_str(&first.text)
                     && history
                         .iter()
                         .skip(1)
