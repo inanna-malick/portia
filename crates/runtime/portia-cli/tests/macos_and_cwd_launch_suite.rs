@@ -96,7 +96,7 @@ fn write_snapshot(snapshot: &Path, family: &str, width: usize, layers: usize, in
 
 fn compile_plan(cwd: &Path, model: &str, out: &str) -> Command {
     let mut compile = Command::new(env!("CARGO_BIN_EXE_portia-cli"));
-    compile.current_dir(cwd).args([
+    compile.current_dir(cwd).env("HF_HUB_CACHE", cwd.join("hub")).args([
         "compile",
         "--model",
         model,
@@ -143,11 +143,6 @@ fn compile_prefers_relative_snapshot_over_catalog_alias() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().join("4b-base");
     write_snapshot(&snapshot, "Qwen/Qwen3.5-2B-Base", 2048, 24, 6144);
-    std::fs::write(
-        snapshot.join("tokenizer.json"),
-        include_bytes!("../../../cartridges/portia-sql/tests/fixtures/sql_recipe_tokenizer.json"),
-    )
-    .unwrap();
     let mut compile = compile_plan(dir.path(), "4b-base", "plan.json");
     let output = compile.output().unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -219,6 +214,8 @@ fn compile_resolves_symlinks_before_parent_components_and_rejects_outer_whitespa
 #[test]
 fn regular_file_does_not_shadow_catalog_alias_but_is_not_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
+    let snapshot = dir.path().join("hub/models--Qwen--Qwen3.5-4B-Base/snapshots/local");
+    write_snapshot(&snapshot, "Qwen/Qwen3.5-4B-Base", 2560, 32, 9216);
     let mut compile = compile_plan(dir.path(), "4b-base", "4b-base");
     for _ in 0..2 {
         let output = compile.output().unwrap();
