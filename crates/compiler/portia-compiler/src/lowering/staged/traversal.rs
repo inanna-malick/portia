@@ -195,7 +195,7 @@ impl<'a> StageTraversal<'a> {
         let by_index: BTreeMap<_, _> = self.stages.iter().map(|s| (s.stage_index, s)).collect();
         let mut fitted = BTreeMap::new();
         let mut references = BTreeMap::new();
-        for batch in &self.batches {
+        for (batch_index, batch) in self.batches.iter().enumerate() {
             let first = batch
                 .first()
                 .and_then(|i| by_index.get(i))
@@ -273,7 +273,7 @@ impl<'a> StageTraversal<'a> {
             }
             let batch_manifest = Arc::new(output);
             for group in groups {
-                if fitted.insert(group, Arc::clone(&batch_manifest)).is_some() {
+                if fitted.insert(group, (batch_index, Arc::clone(&batch_manifest))).is_some() {
                     return Err(invalid("a group was fitted twice").into());
                 }
             }
@@ -359,11 +359,11 @@ impl<'a> StageTraversal<'a> {
 
     fn project(
         &self,
-        fitted: &BTreeMap<usize, Arc<WireCartridgeManifestJson>>,
+        fitted: &BTreeMap<usize, (usize, Arc<WireCartridgeManifestJson>)>,
         groups: &BTreeSet<usize>,
     ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
         super::verify::project_registered_groups(&self.initial, self.allocation, groups, |id| {
-            fitted.get(&id).map(Arc::as_ref).ok_or_else(|| {
+            fitted.get(&id).map(|(batch, manifest)| (*batch, manifest.as_ref())).ok_or_else(|| {
                 invalid(format!("physical precursor group {id} has not been fitted"))
             })
         })

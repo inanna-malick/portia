@@ -27,7 +27,7 @@ pub fn project_stage_manifest(
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
 ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
-    project_registered_groups(manifest, allocation, groups, |_| Ok(manifest))
+    project_registered_groups(manifest, allocation, groups, |_| Ok((0, manifest)))
 }
 
 /// Project registered physical groups from one published manifest, or from the exact
@@ -36,7 +36,7 @@ pub(super) fn project_registered_groups<'a>(
     header: &WireCartridgeManifestJson,
     allocation: &RegisterAllocationPlan,
     groups: &BTreeSet<usize>,
-    source: impl Fn(usize) -> Result<&'a WireCartridgeManifestJson, V2CompilerError>,
+    source: impl Fn(usize) -> Result<(usize, &'a WireCartridgeManifestJson), V2CompilerError>,
 ) -> Result<Option<WireCartridgeManifestJson>, V2CompilerError> {
     if groups.is_empty() {
         return Ok(None);
@@ -51,13 +51,15 @@ pub(super) fn project_registered_groups<'a>(
         placement_profile: header.placement_profile.clone(),
         ..Default::default()
     };
-    // Allocation selects members. A stage must preserve the serialized order of the
-    // measured executable inside each physical scope, including mixed native/fitter rows.
-    let mut slots = BTreeMap::<_, BTreeMap<usize, _>>::new();
+    // A byte position has meaning within its measured source. Distinct fit batches
+    // each start at zero. Filtering a published manifest uses one source batch.
+    let mut slots = BTreeMap::<_, BTreeMap<(usize, usize), _>>::new();
+    let mut occupied_slots = BTreeSet::new();
+    let mut edited_native_slots = BTreeSet::new();
     let mut pins = BTreeMap::new();
     let mut replacements = BTreeMap::new();
     for &id in groups {
-        let manifest = source(id)?;
+        let (batch, manifest) = source(id)?;
         let g = allocation
             .coalesced_groups
             .get(id)
@@ -111,7 +113,7 @@ pub(super) fn project_registered_groups<'a>(
                         "ambiguous physical realization of an allocated clipboard",
                     ));
                 }
-                if pins.insert(index, pin.clone()).is_some() {
+                if pins.insert((batch, index), pin.clone()).is_some() {
                     return Err(invalid("two groups selected the same native clipboard"));
                 }
             }
@@ -123,7 +125,8 @@ pub(super) fn project_registered_groups<'a>(
                     .collect::<Vec<_>>();
                 match native.as_slice() {
                     [(index, edit)] => {
-                        if replacements.insert(*index, (*edit).clone()).is_some() {
+                        if edit.slot_indices.iter().any(|&slot| !edited_native_slots.insert((layer, slot)))
+                            || replacements.insert((batch, *index), (*edit).clone()).is_some() {
                             return Err(invalid("two groups selected the same native slot replacement"));
                         }
                     }
@@ -163,7 +166,9 @@ pub(super) fn project_registered_groups<'a>(
             if matches.next().is_some() {
                 return Err(invalid("ambiguous group slot range"));
             }
-            if slots.entry((g.mount_policy, layer)).or_default().insert(index, entry.clone()).is_some() {
+            if (start..end).any(|slot| !occupied_slots.insert((g.mount_policy, layer, slot)))
+                || slots.entry((g.mount_policy, layer)).or_default()
+                    .insert((batch, index), entry.clone()).is_some() {
                 return Err(invalid("two groups selected the same physical slot range"));
             }
         }
@@ -186,6 +191,7 @@ pub(super) fn project_registered_groups<'a>(
         dest.insert(layer, selected.into_values().collect());
     }
     projection.pin_intents = pins.into_values().collect();
+    crate::wire::PinIntentSpec::slots_by_id(&projection.pin_intents)?;
     projection.native_slot_replacements = replacements.into_values().collect();
     Ok(Some(projection))
 }
