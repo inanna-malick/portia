@@ -224,34 +224,40 @@ pub(super) fn emit_scoped_pair_sources(
     }
     rule(out, name, first);
     let last = format!("{name}_last");
-    let hop = |i: usize, table: &str, using: bool, next: &str| {
-        let mask = format!("set_bit({i})");
-        let condition = if using {
-            pair.using_clause.clone()
-        } else {
-            format!("{}::{mask}", scope.after_on)
-        };
-        format!("( join_operator {table} {condition} {next}::{mask} ) %if bit_clear({i})")
+    // Consume each extra's name once. Its constraint and successor inherit
+    // that same word. The recursive expression is always called with identity.
+    let emit_hops = |out: &mut String, label: &str, next: &str, unread: bool| {
+        let mut hops = Vec::new();
+        for using in [false, true] {
+            let after = format!("{name}_{label}_{}", if using { "key" } else { "on" });
+            let before = hops.len();
+            for &(i, table, with_key) in &extra {
+                if with_key == using && (!unread || relations[i].allowed_single) {
+                    hops.push(format!(
+                        "( join_operator {table} {after}::set_bit({i}) ) %if bit_clear({i})"
+                    ));
+                }
+            }
+            if hops.len() != before {
+                let constraint = if using {
+                    pair.using_clause.clone()
+                } else {
+                    format!("{}::_", scope.after_on)
+                };
+                rule(out, &after, vec![format!("{constraint} {next}::_")]);
+            }
+        }
+        hops
     };
     let mut last_arms = vec![format!("{ending}::_")];
     if extra.len() > 1 {
-        last_arms.extend(
-            extra
-                .iter()
-                .map(|&(i, table, using)| hop(i, table, using, ending)),
-        );
+        last_arms.extend(emit_hops(out, "fourth", ending, false));
     }
     rule(out, &last, last_arms);
-    let mut after = Vec::new();
+    let mut after = emit_hops(out, "third", &last, scope.need_unread);
     if !scope.need_unread {
         after.push(format!("{ending}::_"));
     }
-    after.extend(
-        extra
-            .iter()
-            .filter(|(i, _, _)| !scope.need_unread || relations[*i].allowed_single)
-            .map(|&(i, table, using)| hop(i, table, using, &last)),
-    );
     let more = format!("{name}_more");
     rule(out, &more, after);
     rule(
@@ -730,7 +736,12 @@ pub(super) fn emit_shared_using_pair_rules(
             wide_typing,
             top,
             &mut nested,
-            |_, _, ending, budget| {
+            |out, source, ending, budget| {
+                let finish = format!("{source}_chain_end");
+                let _ = writeln!(
+                    out,
+                    "{finish}::_: {ending}::_ %if le(_, 0xffffffffffffffff)"
+                );
                 entry
                     .branches
                     .iter()
@@ -742,7 +753,7 @@ pub(super) fn emit_shared_using_pair_rules(
                         } else {
                             format!("{mask:#x}")
                         };
-                        format!("( {branch} ) {ending}::{arg}")
+                        format!("( {branch} ) {finish}::{arg}")
                     })
                     .collect()
             },
