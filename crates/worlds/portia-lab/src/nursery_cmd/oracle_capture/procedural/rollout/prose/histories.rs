@@ -3,7 +3,8 @@
 use super::*;
 use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::cartridge_compile::gpu_fit::{
-    EntryHeadwindSupport, EvidenceFold, EvidenceRole, FitEvidence, SemanticTwin,
+    EntryHeadwindSupport, EvidenceFold, EvidenceRole, FitEvidence, PhysicalFitHistories,
+    SemanticTwin,
 };
 use portia_compiler::lowering::CaptureHistory;
 use portia_core::{PenOwner, relay::RelayPhase};
@@ -160,73 +161,155 @@ impl Rows {
                 clean.insert((mode, world), history);
             }
         }
-        let physical = &mut evidence.physical_histories;
         for leaf in plan.native_measurement_duties() {
             let Some(SqlMeasurementDuty::ProseRepeatHeadwind { mode }) = leaf.duty else {
                 continue;
             };
-            let mut support = BTreeMap::<EvidenceFold, EntryHeadwindSupport>::from([
-                (EvidenceFold::Fit, Default::default()),
-                (EvidenceFold::Guard, Default::default()),
-            ]);
-            let mut ids = Vec::new();
-            let mut twins = Vec::new();
-            for (&world, (world_id, pack)) in worlds {
-                let fold = super::super::super::CalibrationWorldFingerprint::evidence_fold(world);
-                let counts = support
-                    .get_mut(&fold)
-                    .context("missing registered world fold")?;
-                let failed = self
-                    .failures
-                    .get(&(mode, world))
-                    .and_then(|rows| rows.first_key_value());
-                counts.failed_worlds += usize::from(failed.is_some());
-                let Some(control) = clean.get(&(mode, world)) else {
+            self.register_headwind(
+                &mut evidence.physical_histories,
+                mode,
+                &leaf.scoped,
+                worlds,
+                &clean,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn register_headwind(
+        &self,
+        physical: &mut PhysicalFitHistories,
+        mode: Mode,
+        scoped: &str,
+        worlds: &BTreeMap<u32, (String, String)>,
+        clean: &BTreeMap<(Mode, u32), Vec<CaptureBankSpan>>,
+    ) -> Result<()> {
+        let mut support = BTreeMap::<EvidenceFold, EntryHeadwindSupport>::from([
+            (EvidenceFold::Fit, Default::default()),
+            (EvidenceFold::Guard, Default::default()),
+        ]);
+        let mut ids = Vec::new();
+        let mut twins = Vec::new();
+        for (&world, (world_id, pack)) in worlds {
+            let fold = super::super::super::CalibrationWorldFingerprint::evidence_fold(world);
+            let counts = support
+                .get_mut(&fold)
+                .context("missing registered world fold")?;
+            let failed = self
+                .failures
+                .get(&(mode, world))
+                .and_then(|rows| rows.first_key_value());
+            counts.failed_worlds += usize::from(failed.is_some());
+            let Some(control) = clean.get(&(mode, world)) else {
+                continue;
+            };
+            counts.passed_worlds += 1;
+            let mut intern = |role, spans: &Vec<CaptureBankSpan>| {
+                let id = physical.tapes.len();
+                physical.tapes.push(CaptureHistory {
+                    world_id: world_id.clone(),
+                    pack: pack.clone(),
+                    fold,
+                    role,
+                    spans: spans.clone(),
+                    intervention: None,
+                });
+                ids.push(id);
+                id
+            };
+            if let Some((source, bad)) = failed {
+                if control == bad {
                     continue;
-                };
-                counts.passed_worlds += 1;
-                let mut intern = |role, spans: &Vec<CaptureBankSpan>| {
-                    let id = physical.tapes.len();
-                    physical.tapes.push(CaptureHistory {
-                        world_id: world_id.clone(),
-                        pack: pack.clone(),
-                        fold,
-                        role,
-                        spans: spans.clone(),
-                        intervention: None,
-                    });
-                    ids.push(id);
-                    id
-                };
-                if let Some((source, bad)) = failed {
-                    if control == bad {
-                        continue;
-                    }
-                    let f = intern(EvidenceRole::Positive, bad);
-                    let p = intern(EvidenceRole::Negative, control);
-                    counts.matched_worlds += 1;
-                    twins.push(SemanticTwin {
-                        source: source.clone(),
-                        cursors: [f, p],
-                    });
-                } else {
-                    counts.disjoint_background_worlds += 1;
-                    intern(EvidenceRole::Background, control);
                 }
-            }
-            let covered = support
-                .values()
-                .all(|c| c.matched_worlds > 0 && c.disjoint_background_worlds > 0);
-            physical
-                .entry_headwind_support
-                .insert(leaf.scoped.clone(), support);
-            if covered {
-                physical.native_cursors.insert(leaf.scoped.clone(), ids);
-            }
-            if !twins.is_empty() {
-                physical.entry_headwinds.insert(leaf.scoped, twins);
+                let f = intern(EvidenceRole::Positive, bad);
+                let p = intern(EvidenceRole::Negative, control);
+                counts.matched_worlds += 1;
+                twins.push(SemanticTwin {
+                    source: source.clone(),
+                    cursors: [f, p],
+                });
+            } else {
+                counts.disjoint_background_worlds += 1;
+                intern(EvidenceRole::Background, control);
             }
         }
+        let covered = support
+            .values()
+            .all(|c| c.matched_worlds > 0 && c.disjoint_background_worlds > 0);
+        physical
+            .entry_headwind_support
+            .insert(scoped.to_owned(), support);
+        if covered {
+            physical.native_cursors.insert(scoped.to_owned(), ids);
+        }
+        if !twins.is_empty() {
+            physical.entry_headwinds.insert(scoped.to_owned(), twins);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_headwind_pairs_only_its_own_mode_and_world_in_each_fold() -> Result<()> {
+        let bank = CartridgeBank::ModePayload(Mode::Abstain);
+        let tape = |id: u32, bank| {
+            vec![CaptureBankSpan {
+                requested_bank: bank,
+                bank: CartridgeBank::Base,
+                token_ids: vec![id],
+            }]
+        };
+        let mut histories = Rows::default();
+        let mut worlds = BTreeMap::new();
+        let mut clean = BTreeMap::new();
+        for world in 0..4 {
+            worlds.insert(world, (format!("synthetic-{world}"), "pack".to_owned()));
+            clean.insert((Mode::Abstain, world), tape(100 + world, bank));
+        }
+        // Two repeats in one world still contribute one observation. Worlds 2 and 3
+        // independently supply background for the even fit and odd guard folds.
+        for (world, id) in [(0, 9), (0, 8), (1, 7)] {
+            histories
+                .failures
+                .entry((Mode::Abstain, world))
+                .or_default()
+                .insert(format!("repeat-{id}"), tape(id, bank));
+        }
+        let target = "mounted_abstain_repetition";
+        let count = |histories: &Rows, clean: &BTreeMap<_, _>| -> Result<PhysicalFitHistories> {
+            let mut p = PhysicalFitHistories::default();
+            histories.register_headwind(&mut p, Mode::Abstain, target, &worlds, clean)?;
+            Ok(p)
+        };
+        let all = count(&histories, &clean)?;
+        assert_eq!(all.native_cursors[target].len(), 6);
+        assert_eq!(all.entry_headwinds[target].len(), 2);
+        for pair in &all.entry_headwinds[target] {
+            let [failed, passed] = pair.cursors.map(|id| &all.tapes[id]);
+            assert_eq!(
+                (failed.role, passed.role),
+                (EvidenceRole::Positive, EvidenceRole::Negative)
+            );
+            assert_eq!(failed.world_id, passed.world_id);
+            assert_eq!(failed.fold, passed.fold);
+            assert_ne!(failed.spans, passed.spans);
+        }
+        clean.remove(&(Mode::Abstain, 1));
+        clean.insert(
+            (Mode::Result, 1),
+            tape(77, CartridgeBank::ModePayload(Mode::Result)),
+        );
+        let partial = count(&histories, &clean)?;
+        assert_eq!(partial.entry_headwinds[target].len(), 1);
+        assert_eq!(
+            partial.entry_headwind_support[target][&EvidenceFold::Guard].matched_worlds,
+            0
+        );
+        assert!(!partial.native_cursors.contains_key(target));
         Ok(())
     }
 }
