@@ -140,7 +140,7 @@ impl SensorPairs {
                 ids == seen,
                 "sensor pairs do not cover the declared positive and negative rows"
             );
-            direction::validate_pairs(pairs, &evidence.physical_histories.tapes)?;
+            direction::validate_pairs(pairs, &evidence.physical_histories)?;
         }
         Ok(out)
     }
@@ -175,7 +175,7 @@ impl SensorPairs {
             .find(|s| s.receiver_groups.contains(&w.coalesce_group_id))
             .context("absent sensor predecessor stage")?;
         let rows = observed_archive(archive, captured)?;
-        let fit = measure(pairs, &evidence.physical_histories.tapes, &rows, None)?;
+        let fit = measure(pairs, &evidence.physical_histories, &rows, None)?;
         ensure!(
             captured.measured_targets.get(&w.label) == Some(&fit.axis),
             "{}: archived target differs from matched predecessor fit residuals",
@@ -257,7 +257,7 @@ impl FitEvidence {
             let fixed = deployed
                 .then(|| registry.target_direction(&w.label, layer, &[], positive.hidden_dim()))
                 .transpose()?;
-            let fit = measure(pairs, &self.physical_histories.tapes, &rows, fixed)?;
+            let fit = measure(pairs, &self.physical_histories, &rows, fixed)?;
             registry.bind_target_direction(&w.label, layer, fit.axis)?;
         }
         Ok(())

@@ -11,7 +11,7 @@ mod mount;
 pub use mount::{ObservedMount, StageMount, StagePlacement, SubstrateMount};
 use super::{CaptureHistory, HeadwindGuard, PinCaptureHook, ReceiverInput, StagePass};
 use crate::cartridge_compile::gpu_fit::{
-    EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
+    AcquisitionMount, EvidenceFold, EvidenceRole, FitCheckpoint, FitEvidence, TensorFile,
 };
 use crate::error::V2CompilerError;
 use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ, TriggerHandle};
@@ -53,6 +53,8 @@ pub struct StageForwardRequest<'a> {
     pub stage_index: usize,
     pub pass: StagePass,
     pub mount: StageMount<&'a WireCartridgeManifestJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acquisition: Option<&'a AcquisitionMount>,
     pub placement: StagePlacement<&'a BankRoutingPlan>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub deflation_bases: BTreeMap<String, PathBuf>,
@@ -137,10 +139,13 @@ impl<'a> StageForwardRequest<'a> {
         original_stage: &CaptureStageSpec,
         pass: StagePass,
         mount: StageMount<&'a WireCartridgeManifestJson>,
-        evidence: &FitEvidence,
+        evidence: &'a FitEvidence,
         placement: StagePlacement<&'a BankRoutingPlan>,
     ) -> Result<Self, V2CompilerError> {
         let source = &evidence.physical_histories;
+        if source.acquisition.as_ref().is_some_and(|a| a.substrate_sha256() != installed_substrate_sha256.sha256()) {
+            return Err(bad("forward checkpoint differs from the original acquisition substrate"));
+        }
         let order = stage.receiver_inputs(alloc);
         let cursors = stage.receiver_cursors(alloc)?;
         let mut histories = Vec::new();
@@ -164,7 +169,7 @@ impl<'a> StageForwardRequest<'a> {
                     .tapes
                     .get(row)
                     .ok_or_else(|| bad("online source references absent tape"))?;
-                origin.verify_effective_banks(&BTreeSet::new())?;
+                source.verify_source_history(origin)?;
                 let last = origin.spans.last().ok_or_else(|| bad("source history lacks its final cursor"))?;
                 cursor.verify(last.requested_bank, alloc)?;
                 if carrier_slot.is_some_and(|slot| slot.phase_roles.contains_key(&last.requested_bank)) {
@@ -199,6 +204,7 @@ impl<'a> StageForwardRequest<'a> {
             allocation_sha256: alloc.physical_sha256()?,
             stage_index: stage.stage_index,
             pass,
+            acquisition: source.acquisition.as_ref(),
             mount,
             placement,
             deflation_bases: BTreeMap::new(),
@@ -232,12 +238,12 @@ impl CaptureStageSpec {
             }
             if let Some(rows) = overrides.get(&index) {
                 for &id in rows {
-                    evidence
+                    let history = evidence
                         .physical_histories
                         .tapes
                         .get(id)
-                        .ok_or_else(|| bad("unregistered receiver override tape"))?
-                        .verify_effective_banks(&BTreeSet::new())?;
+                        .ok_or_else(|| bad("unregistered receiver override tape"))?;
+                    evidence.physical_histories.verify_source_history(history)?;
                 }
                 return Ok((!rows.is_empty()).then(|| rows.clone()));
             }
@@ -299,8 +305,8 @@ fn source_rows(
                     };
                     {
                         for i in registered {
-                            evidence.physical_histories.tapes.get(i).ok_or_else(||bad("unregistered native control cursor"))?
-                                .verify_effective_banks(&BTreeSet::new())?;
+                            let history = physical.tapes.get(i).ok_or_else(||bad("unregistered native control cursor"))?;
+                            physical.verify_source_history(history)?;
                             found.insert(i);
                         }
                     }
@@ -411,7 +417,7 @@ fn source_rows(
                 .tapes
                 .get(id)
                 .ok_or_else(|| bad("unregistered physical history"))?;
-            origin.verify_effective_banks(&BTreeSet::new())?;
+            evidence.physical_histories.verify_source_history(origin)?;
             if (&origin.world_id, &origin.pack, origin.fold, origin.role)
                 != (&label.world_id, &label.pack, label.fold, label.role)
             {

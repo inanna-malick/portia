@@ -96,6 +96,11 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         assert_eq!(receipt.reference_trees_reused, if inputs.is_empty() { 0 } else { 2 });
         let expected = inputs.iter().map(|&i| (reports[i].1.clone(), bank_sha.clone())).collect::<BTreeMap<_,_>>();
         assert_eq!(fit.physical_histories.rollout_reports, expected);
+        if !inputs.is_empty() {
+            let acquisition = fit.physical_histories.acquisition.as_ref().context("registered stock report lacks its source")?;
+            assert_eq!(Some(acquisition.substrate_sha256()), fit.installed_substrate_sha256.as_deref());
+            for h in &fit.physical_histories.tapes { acquisition.verify_history(h)?; }
+        }
         for &i in inputs {
             assert!(fit.physical_histories.rollout_rows.values().any(|r|
                 r.report_sha256 == reports[i].1 && r.transcript_sha256 == reports[i].2 && r.bank_sha256 == bank_sha

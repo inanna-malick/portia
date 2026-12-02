@@ -43,7 +43,7 @@ fn sample(
         .collect();
     measure(
         &BTreeSet::from([[0, 1], [2, 3], [4, 5], [6, 7]]),
-        tapes,
+        &PhysicalFitHistories { tapes: tapes.to_vec(), ..Default::default() },
         &observations,
         fixed,
     )
@@ -108,7 +108,7 @@ fn sensor_rejects_cross_world_guards_and_reused_or_reversed_histories() {
         .map(|(h, r)| (h, r.as_slice()))
         .collect();
     assert!(
-        measure(&BTreeSet::from([[0, 1], [6, 7]]), &t, &observed[1..], None)
+        measure(&BTreeSet::from([[0, 1], [6, 7]]), &PhysicalFitHistories { tapes: t.clone(), ..Default::default() }, &observed[1..], None)
             .unwrap_err()
             .to_string()
             .contains("absent")

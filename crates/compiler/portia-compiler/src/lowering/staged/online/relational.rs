@@ -266,7 +266,7 @@ impl RelationalProbe {
                     "{}: relational cursor crosses worlds, phases or roles",
                     op.key
                 );
-                h.verify_effective_banks(&BTreeSet::new())?;
+                source.verify_source_history(h)?;
                 let id = *lookup.entry(index).or_insert_with(|| {
                     let n = histories.len();
                     histories.push(h.clone());
@@ -648,6 +648,12 @@ pub(in crate::lowering::staged) fn archived_forward_files(
         && issued.histories.iter().zip(&response.histories).all(|(a,b)| a.same_requested_cursor(b)),
         "detached forward disagrees with its registered stage, substrate, mount or measured histories");
     issued.mount.verify_realization()?;
+    if let Some(acquisition) = &issued.acquisition {
+        ensure!(acquisition.substrate_sha256() == substrate.sha256(), "detached acquisition belongs to another checkpoint");
+        for row in &issued.histories { acquisition.verify_history(row)?; }
+    } else {
+        for row in &issued.histories { row.verify_effective_banks(&BTreeSet::new())?; }
+    }
     issued.placement.verify(&issued.mount, &issued.histories)?;
     if let Some(manifest) = issued.mount.manifest() {
         ensure!(Some(manifest.physical_executable_sha256()?.as_str()) == executable,
@@ -770,7 +776,9 @@ fn verify_archived_receivers(
     for (&leaf, readouts) in &arm.payload_margins {
         ensure!(!readouts.is_empty(), "detached payload receiver omitted its token pairs");
         for readout in readouts {
-            verify(leaf, super::margin::payload_tensor_name(leaf, readout.pair),
+            ensure!(issued.acquisition.as_ref().map(super::AcquisitionMount::identity_sha256) == readout.acquisition_sha256,
+                "detached payload readout carries a different original acquisition mount");
+            verify(leaf, readout.tensor_name(leaf),
                 &super::margin::NativeContrast::token_pair(readout.pair), Some(&readout.ordinals))?;
         }
     }

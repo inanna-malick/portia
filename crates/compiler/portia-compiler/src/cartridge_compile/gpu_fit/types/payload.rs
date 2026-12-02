@@ -98,12 +98,7 @@ impl FitEvidence {
         use crate::wire::fitting::FitOmission;
         PayloadCorrectionDuty::from_leaf_name(name)?;
         if !self.physical_histories.payload_readouts.contains_key(name) { Some(FitOmission::MissingMeasurements) }
-        else if self.physical_histories.rows.get(name).into_iter().flatten().flatten().any(|&id|
-            self.physical_histories.tapes.get(id).is_none_or(|h| h.spans.iter().any(|span| span.bank != CartridgeBank::Base))) {
-            // The v2 staged recorder identifies its source tapes with the installed stock resolver.
-            // Preserve the historical resolved banks rather than replaying a different source.
-            Some(FitOmission::UpstreamUnavailable)
-        }
+        else if self.physical_histories.acquisition.is_none() { Some(FitOmission::UpstreamUnavailable) }
         else if rows.guard_positive.is_empty() { Some(FitOmission::NoGuardPositive) }
         else if rows.guard_negative.is_empty() { Some(FitOmission::NoGuardNegative) }
         else { None }
@@ -111,6 +106,12 @@ impl FitEvidence {
 
     pub(crate) fn validate_payload_readouts(&self) -> Result<()> {
         let physical = &self.physical_histories;
+        ensure!(physical.payload_readouts.is_empty() || physical.acquisition.is_some(),
+            "payload correction requires authenticated acquisition weights: supply the original stock checkpoint or exact mounted source manifest");
+        if let Some(source) = &physical.acquisition {
+            ensure!(Some(source.substrate_sha256()) == self.installed_substrate_sha256.as_deref(),
+                "original acquisition substrate differs from the capture geometry");
+        }
         let mut claimed = BTreeSet::new();
         for (key, readouts) in &physical.payload_readouts {
             let duty = PayloadCorrectionDuty::from_leaf_name(key).context("unknown payload correction receiver")?;
@@ -123,6 +124,7 @@ impl FitEvidence {
             for (row, origin) in rows.iter().zip(origins) {
                 let id = origin.context("payload correction requires an unbroken physical history")?;
                 let h = physical.tapes.get(id).context("payload history index out of range")?;
+                if let Some(source) = &physical.acquisition { source.verify_history(h)?; }
                 ensure!(h.intervention.is_none() && h.role == row.role && h.fold == row.fold && h.pack == row.pack && h.world_id == row.world_id,
                     "{key}: mismatched physical world, fold, intervention or role");
                 ensure!(world_folds.insert(&h.world_id, (h.fold, &h.pack)).is_none_or(|v| v == (h.fold, &h.pack)),
@@ -200,6 +202,8 @@ mod tests {
     fn measured() -> FitEvidence {
         let mut evidence = FitEvidence::default();
         let key = PayloadCorrectionDuty::Read.leaf_name();
+        evidence.installed_substrate_sha256 = Some("e".repeat(64));
+        evidence.physical_histories.acquisition = Some(super::super::AcquisitionMount::stock("e".repeat(64)).unwrap());
         let h = &mut evidence.physical_histories;
         let sha = |c:char| c.to_string().repeat(64);
         h.rollout_reports.insert(sha('a'),sha('b'));

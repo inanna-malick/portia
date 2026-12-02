@@ -1,5 +1,6 @@
 //! Compute the paired residual contrast with equal weight for each fit world.
 use super::*;
+use crate::cartridge_compile::gpu_fit::PhysicalFitHistories;
 use crate::lowering::ArchivedStagePass;
 use sha2::{Digest, Sha256};
 
@@ -15,7 +16,8 @@ pub(super) struct Measurement {
     sources: [u8; 32],
 }
 
-pub(super) fn validate_pairs(pairs: &BTreeSet<[usize; 2]>, tapes: &[CaptureHistory]) -> Result<()> {
+pub(super) fn validate_pairs(pairs: &BTreeSet<[usize; 2]>, original: &PhysicalFitHistories) -> Result<()> {
+    let tapes = &original.tapes;
     let mut worlds = BTreeMap::new();
     let mut prefixes = BTreeMap::new();
     for &[p, n] in pairs {
@@ -41,9 +43,8 @@ pub(super) fn validate_pairs(pairs: &BTreeSet<[usize; 2]>, tapes: &[CaptureHisto
                 .is_none_or(|v| v == (&p.pack, p.fold)),
             "sensor world reused across packs or folds"
         );
-        // Registration comes from stock and pairs must be actual distinct trajectories.
         for h in [p, n] {
-            h.verify_effective_banks(&BTreeSet::new())?;
+            original.verify_source_history(h)?;
             ensure!(
                 prefixes
                     .insert((&h.spans, &h.intervention), (h.fold, h.role))
@@ -57,19 +58,19 @@ pub(super) fn validate_pairs(pairs: &BTreeSet<[usize; 2]>, tapes: &[CaptureHisto
 
 pub(super) fn measure(
     pairs: &BTreeSet<[usize; 2]>,
-    tapes: &[CaptureHistory],
+    original: &PhysicalFitHistories,
     observed: &[Observation<'_>],
     fixed: Option<&[f64]>,
 ) -> Result<Measurement> {
-    validate_pairs(pairs, tapes)?;
+    validate_pairs(pairs, original)?;
+    let tapes = &original.tapes;
     let width = observed.first().context("no measured sensor rows")?.1.len();
     ensure!(width > 0, "zero-width sensor residual");
     let mut worlds = BTreeMap::<&str, (Vec<f64>, usize)>::new();
     let mut deltas = Vec::new();
     let mut source = Sha256::new();
     source.update(b"portia.semantic-sensor.paired-residuals.v1\0");
-    // The original registration resolves to Base on stock. The predecessor may have
-    // installed real banks; compare requested phases/tokens while retaining its measured banks.
+    // The target projection has its own effective banks at the original requested cursor.
     fn request_key(h: &CaptureHistory) -> impl Ord + '_ {
         (
             &h.world_id,

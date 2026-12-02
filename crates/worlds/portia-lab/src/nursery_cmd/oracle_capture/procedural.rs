@@ -101,6 +101,7 @@ pub(super) fn fit_evidence(units: &[ProceduralHarvestWorkUnit], harvester: &supe
         ensure!(evidence.stages.insert(ob.obligation_id.clone(),selected).is_none(),"repeated calibration obligation");
         evidence.physical_histories.rows.insert(ob.obligation_id.clone(), histories);
     }
+    evidence.physical_histories.acquisition = rollouts.acquisition.clone();
     evidence.physical_histories.rollout_reports = rollouts.reports.clone();
     evidence.physical_histories.rollout_rows = rollouts.by_row.iter().map(|(&row,(source,_))|(row,source.clone())).collect();
     rollouts.payload.bind(&mut evidence, harvester, &worlds)?;

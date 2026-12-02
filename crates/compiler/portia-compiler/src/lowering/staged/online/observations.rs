@@ -38,6 +38,8 @@ pub(in crate::lowering::staged) struct IssuedForward {
     pub(in crate::lowering::staged) checkpoint_config_sha256: StageSha256,
     pub(in crate::lowering::staged) installed_substrate_sha256: StageSha256,
     pub(in crate::lowering::staged) pass: StagePass,
+    #[serde(default)]
+    pub(in crate::lowering::staged) acquisition: Option<super::AcquisitionMount>,
     pub(in crate::lowering::staged) mount: StageMount<WireCartridgeManifestJson>,
     pub(in crate::lowering::staged) placement: StagePlacement<BankRoutingPlan>,
     #[serde(default)]
@@ -84,7 +86,12 @@ fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
     req.placement.verify(&req.mount, &req.histories)?;
     let mut bases = BTreeSet::new();
     for history in &req.histories {
-        history.verify_effective_banks(&BTreeSet::new())?;
+        if let Some(acquisition) = &req.acquisition {
+            ensure!(acquisition.substrate_sha256() == req.installed_substrate_sha256.as_str(), "cached acquisition substrate changed");
+            acquisition.verify_history(history)?;
+        } else {
+            history.verify_effective_banks(&BTreeSet::new())?;
+        }
         if let Some(crate::lowering::SiblingForward::Deflated(replay)) = &history.intervention {
             bases.insert(&replay.basis_sha256);
         }
@@ -108,7 +115,7 @@ fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
             )
         })
         .collect::<Vec<_>>();
-    Ok(digest(&serde_json::to_vec(&(
+    let physical = digest(&serde_json::to_vec(&(
         "portia.stage.observation.v3",
         geometry,
         req.checkpoint,
@@ -122,7 +129,11 @@ fn address(raw: &[u8], geometry: &ObservationGeometry) -> Result<String> {
         req.inputs,
         contrasts,
         bases,
-    ))?))
+    ))?);
+    match req.acquisition {
+        Some(acquisition) => Ok(digest(&serde_json::to_vec(&("portia.stage.acquisition.v1", physical, acquisition))?)),
+        None => Ok(physical),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -770,6 +781,7 @@ mod tests {
         };
         let executable = manifest.physical_executable_sha256()?;
         let mut request = StageForwardRequest {
+            acquisition: None,
             schema_version: "portia-stage-forward-v2",
             plan_sha256: &plan,
             stage_index: 0,

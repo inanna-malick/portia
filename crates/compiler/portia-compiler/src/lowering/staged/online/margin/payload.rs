@@ -1,5 +1,7 @@
 //! Record the actual final-logit difference for each legal alternative at its own BPE cursor.
-use super::{payload_tensor_name, PayloadMarginReadout};
+use super::PayloadMarginReadout;
+#[cfg(test)]
+use super::payload_tensor_name;
 use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, FitEvidence, PayloadCorrectionDuty};
 use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ};
 use crate::lowering::{InputHistories, ReceiverInput, StageReplay};
@@ -65,7 +67,7 @@ pub(crate) fn archive<'a>(
 ) -> BTreeMap<usize, Vec<PayloadMarginReadout>> {
     measured.iter().map(|(&leaf, traces)| {
         let rows = traces.iter().map(|trace| {
-            views.insert(payload_tensor_name(leaf, trace.readout.pair), SidecarRows::Single(&trace.logits));
+            views.insert(trace.readout.tensor_name(leaf), SidecarRows::Single(&trace.logits));
             trace.readout.clone()
         }).collect();
         (leaf, rows)
@@ -101,7 +103,7 @@ pub(crate) fn restore(
                 }
                 covered.insert(i);
             }
-            let raw = tensors.remove(&payload_tensor_name(leaf,readout.pair)).ok_or_else(|| bad("missing or duplicate measured payload logit pair"))?;
+            let raw = tensors.remove(&readout.tensor_name(leaf)).ok_or_else(|| bad("missing or duplicate measured payload logit pair"))?;
             let n = readout.ordinals.len();
             if !(raw.len() == n && raw.iter().all(|r| r.len()==1) || matches!(raw.as_slice(),[row] if row.len()==n)) {
                 return Err(bad("wrong number of measured payload logits"));
@@ -155,7 +157,7 @@ pub(crate) fn guard(
             for ((&ordinal,&predecessor_margin),&deployed_margin) in a.readout.ordinals.iter().zip(&a.logits).zip(&b.logits) {
                 let h = histories.get(ordinal).ok_or_else(|| bad("missing payload guard history"))?;
                 if h.fold != EvidenceFold::Guard {continue;}
-                let cursor = serde_json::to_vec(h).map_err(|e| bad(e.to_string()))?;
+                let cursor = serde_json::to_vec(&(a.readout.acquisition_sha256.as_deref(), h)).map_err(|e| bad(e.to_string()))?;
                 let receipt = PayloadGuardMargin { receiver: w.label.clone(), world_id: h.world_id.clone(),
                     cursor_sha256:format!("{:x}",Sha256::digest(cursor)), preferred:a.readout.pair.preferred,
                     sampled:a.readout.pair.sampled, predecessor_margin, deployed_margin };
@@ -199,8 +201,8 @@ mod tests {
         }]};
         let groups = replay.deployed_groups(stage, &allocation);
         assert_eq!(groups,stage.receiver_groups);
-        let registrations = [(0,vec![PayloadMarginReadout{pair:pair(5),ordinals:vec![0,1]},
-            PayloadMarginReadout{pair:pair(6),ordinals:vec![1]}])].into();
+        let registrations = [(0,vec![PayloadMarginReadout{acquisition_sha256:None,pair:pair(5),ordinals:vec![0,1]},
+            PayloadMarginReadout{acquisition_sha256:None,pair:pair(6),ordinals:vec![1]}])].into();
         let measure = |a,b| {
             let mut tensors = [(payload_tensor_name(0,pair(5)),vec![vec![-7.],vec![a]]),
                 (payload_tensor_name(0,pair(6)),vec![vec![b]])].into();
