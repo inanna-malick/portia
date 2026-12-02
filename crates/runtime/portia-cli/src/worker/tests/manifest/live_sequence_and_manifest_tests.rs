@@ -182,7 +182,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     };
     assert_eq!(requested_for(522), &serde_json::json!("ModePayload:Probe"));
     assert_eq!(requested_for(998), "Base");
-    assert_eq!(turn["observation_span"]["requested_bank"], "Base");
+    let observation = &turn["observation_span"];
+    assert_eq!(observation["requested_bank"], "Prefill:ToolObs");
+    assert_eq!(observation["resolved_bank"], "Base");
 
     let raw_log = std::fs::read_to_string(captured_reqs.path()).unwrap();
     let prefill_reqs: Vec<serde_json::Value> = raw_log
@@ -191,6 +193,9 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .filter(|r| r["op"] == "prefill")
         .collect();
+    let tool_prefill = prefill_reqs.iter().find(|r| r["text"] == observation["text"])
+        .expect("worker must receive the recorded tool observation");
+    assert_eq!(tool_prefill["bank"], observation["resolved_bank"]);
 
     for req in &prefill_reqs {
         assert!(
