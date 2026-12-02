@@ -109,6 +109,7 @@ pub struct ProceduralTreeRunConfig {
     pub max_total_nodes: usize,
     pub max_turns: usize,
     pub decode_preset: NurseryDecodePreset,
+    pub thinking_budget_policy: Option<portia_runtime::ThinkingBudgetPolicy>,
     pub jobs: usize,
     pub self_check: bool,
     pub structural_only: bool,
@@ -119,6 +120,16 @@ pub struct ProceduralTreeRunConfig {
     pub failures_jsonl: Option<PathBuf>,
     /// Explicit destination for live SQL wave snapshots, independent of report output.
     pub progress_file: Option<PathBuf>,
+}
+
+impl ProceduralTreeRunConfig {
+    pub fn decode_policy(&self) -> portia_runtime::TurnDecodePolicy {
+        let mut policy = self.decode_preset.policy();
+        if let Some(override_policy) = self.thinking_budget_policy {
+            policy.thinking_budget_policy = override_policy;
+        }
+        policy
+    }
 }
 
 impl Default for ProceduralTreeRunConfig {
@@ -150,6 +161,7 @@ impl Default for ProceduralTreeRunConfig {
             max_total_nodes: 750,
             max_turns: DEFAULT_NURSERY_NODE_MAX_TURNS,
             decode_preset: NurseryDecodePreset::default(),
+            thinking_budget_policy: None,
             jobs: 1,
             self_check: false,
             structural_only: false,
@@ -223,6 +235,9 @@ impl NurseryActTier {
 /// `Cleared` vs. `Failed`), and unbroken-run survival summary for an overall or stratified bucket.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BucketStats {
+    /// Acknowledged forced Post closures, including incomplete turns, by room verdict.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thinking_budget_forced_turns_by_verdict: BTreeMap<String, usize>,
     pub nodes: usize,
     #[serde(default)]
     pub ungraded: usize,
@@ -252,6 +267,11 @@ pub struct BucketStats {
 impl BucketStats {
     fn record_receipt(&mut self, rec: &ScenarioNodeReceipt, happy: bool) {
         self.record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
+        let forced = rec.turns.iter().filter(|turn| turn.thinking_budget_forced).count()
+            + usize::from(rec.unfinished_thinking_budget_forced);
+        if forced > 0 {
+            *self.thinking_budget_forced_turns_by_verdict.entry(rec.verdict.tier_slug().into()).or_default() += forced;
+        }
         self.flagged_spec_defects += usize::from(rec.spec_reviews.iter().any(spec_defect::SpecDefectReview::is_confirmed));
         self.needs_review += usize::from(matches!(rec.verdict, portia_nursery::procedural_sql::NodeEvalVerdict::NeedsReview));
     }
@@ -269,9 +289,9 @@ impl BucketStats {
             format!("Rooms passed / explored = {}", self.explored_completion().passed_of_available())
         };
         let graded = self.graded_nodes();
-        format!("{headline} | Graded pass rate = {} | {happy_label} among graded = {} | Perfect/Cleared = {}/{} | Unbroken / graded = {} | Ungraded = {} (needs review = {})",
+        format!("{headline} | Graded pass rate = {} | {happy_label} among graded = {} | Perfect/Cleared = {}/{} | Unbroken / graded = {} | Ungraded = {} (needs review = {}) | Forced thinking closes = {}",
                 scoreboard::format_count(self.passed, graded), scoreboard::format_count(self.colleague_satisfied, graded),
-                self.perfect, self.cleared, scoreboard::format_count(self.unbroken_passed, graded), self.ungraded, self.needs_review)
+                self.perfect, self.cleared, scoreboard::format_count(self.unbroken_passed, graded), self.ungraded, self.needs_review, self.thinking_budget_forced_turns_by_verdict.values().sum::<usize>())
     }
 
     pub fn graded_nodes(&self) -> usize {
@@ -312,6 +332,8 @@ impl BucketStats {
 /// Concise per-turn `(mode, plan, payload, ok)` entry kept on every explored branch node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactNodeTranscriptTurn {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking_budget_forced: bool,
     pub plan: String,
     pub observation:String,
     pub action: portia_nursery::procedural_sql::ObservedTurnStep,
@@ -386,6 +408,9 @@ pub struct ScenarioNodeReceipt {
     pub inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     pub lineage: LineageContinuity,
     pub turns_executed: usize,
+    /// The next, unfinished turn acknowledged a forced close before it failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished_thinking_budget_forced: bool,
     pub worker_slot: usize,
     /// Assistant-turn framing used by the worker that generated this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]

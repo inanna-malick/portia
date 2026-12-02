@@ -16,6 +16,12 @@ pub(super) fn check_span_bytes(
     let mut pending = Vec::new();
     for (index, s) in spans.iter().enumerate() {
         ensure!(
+            s.thinking_budget_forced == (s.pen == PenOwner::HarnessPen && matches!(
+                s.kind, EpisodeSpanKind::AssistantRelaySpan {phase: RelayPhase::ThinkingBody, ..}
+            )),
+            "invalid forced thinking provenance at rollout span {index}"
+        );
+        ensure!(
             s.token_ids
                 .iter()
                 .all(|&id| (id as usize) < trie.vocab_size())
@@ -180,6 +186,7 @@ pub(super) fn verify_turn<'a>(
             break;
         }
         let record = PenSpanRecord {
+            thinking_budget_forced: span.thinking_budget_forced,
             step_index: span_index,
             phase,
             pen: span.pen,

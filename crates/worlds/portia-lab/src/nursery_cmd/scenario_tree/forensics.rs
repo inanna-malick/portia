@@ -312,6 +312,13 @@ pub(super) fn format_replay_command(
         if cfg.decode_preset == super::NurseryDecodePreset::WindTunnelRapid {
             cmd.push_str(" --decode-preset wind-tunnel-rapid");
         }
+        if let Some(policy) = cfg.thinking_budget_policy {
+            let value = match policy {
+                portia_runtime::ThinkingBudgetPolicy::AbortOnBudget => "abort-on-budget",
+                portia_runtime::ThinkingBudgetPolicy::ForceCloseAtBudget => "force-close-at-budget",
+            };
+            cmd.push_str(&format!(" --thinking-budget-policy {value}"));
+        }
         cmd.push_str(&format!(" --model {:?}", cfg.model));
         if let Some(cart) = cfg.cartridge.cli_arg() {
             cmd.push_str(&format!(" --cartridge {:?}", cart));

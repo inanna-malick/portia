@@ -259,6 +259,9 @@ pub struct PhysicalFitHistories {
     /// Imported router rows index the same physical activation matrices as reference rows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rollout_rows: BTreeMap<usize, RolloutRowSource>,
+    /// Last model-owned token of a budget-censored Post thought -> authenticated CalibrationTrain reports.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollout_forced_thoughts: BTreeMap<usize, BTreeSet<String>>,
     /// Complete physical prefixes for registered semantic duties, before the
     /// allocator chooses the layers at which to measure their actual rows.
     #[serde(default, skip_serializing_if="BTreeMap::is_empty")]
@@ -309,7 +312,7 @@ impl FitEvidence {
     pub fn semantic_binding(&self) -> Result<Option<Vec<f64>>, serde_json::Error> {
         use sha2::{Digest, Sha256};
         let histories = &self.physical_histories;
-        if histories.semantic_twins.is_empty() && histories.rollout_rows.is_empty() && histories.rollout_reports.is_empty()
+        if histories.semantic_twins.is_empty() && histories.rollout_rows.is_empty() && histories.rollout_reports.is_empty() && histories.rollout_forced_thoughts.is_empty()
             && histories.entry_headwinds.is_empty() && histories.precommitment.is_empty() {
             return Ok(None);
         }
@@ -341,7 +344,7 @@ impl PhysicalFitHistories {
         Ok(Some(hash.finalize().iter().map(|&b| f64::from(b)).collect()))
     }
 
-    pub fn is_empty(&self) -> bool { self.rollout_rows.is_empty() && self.rollout_reports.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
+    pub fn is_empty(&self) -> bool { self.rollout_rows.is_empty() && self.rollout_reports.is_empty() && self.rollout_forced_thoughts.is_empty() && self.tapes.is_empty() && self.rows.is_empty() && self.receiver_rows.is_empty() && self.native_cursors.is_empty() && self.relational.is_empty() && self.semantic_twins.is_empty() && self.entry_headwinds.is_empty() && self.precommitment.is_empty() }
 
     pub fn from_stages(stages:BTreeMap<String,Vec<Option<crate::lowering::CaptureHistory>>>) -> Self {
         let mut interned=BTreeMap::new();
@@ -445,7 +448,13 @@ impl FitEvidence {
             ensure!(h.fold==EvidenceFold::Fit && h.role==EvidenceRole::Positive &&
                 span.requested_bank==CartridgeBank::ThinkingStance && token!=entry.close,
                 "PostThink direction requires fit-only censored native continuations");
-            h.verify_effective_banks(&BTreeSet::new())?;
+            let mut installed = BTreeSet::new();
+            if let Some(reports) = self.physical_histories.rollout_forced_thoughts.get(&i) {
+                ensure!(!reports.is_empty() && reports.iter().all(|s| self.physical_histories.rollout_reports.contains_key(s)),
+                    "censored rollout thought has no registered CalibrationTrain report");
+                installed.extend(h.spans.iter().filter(|s| s.bank != CartridgeBank::Base).map(|s| s.bank));
+            }
+            h.verify_effective_banks(&installed)?;
             continued.insert(token);
         }
         let (promote_token_ids,suppress_token_ids)=match entry.polarity {

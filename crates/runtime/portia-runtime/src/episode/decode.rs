@@ -61,11 +61,23 @@ impl ThinkingSampling {
 // Construction and deserialization both exclude NaN.
 impl Eq for ThinkingSampling {}
 
+/// Action at the Post thinking sample limit. Payload exhaustion always aborts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingBudgetPolicy {
+    /// Also the behavior of recorded policies that predate this setting.
+    #[default]
+    AbortOnBudget,
+    ForceCloseAtBudget,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnDecodePolicy {
     pub max_thinking_tokens: usize,
     pub max_payload_tokens: usize,
+    #[serde(default)]
+    pub thinking_budget_policy: ThinkingBudgetPolicy,
     pub thinking_sampling: ThinkingSampling,
 }
 
@@ -73,11 +85,16 @@ impl TurnDecodePolicy {
     pub const WIND_TUNNEL_RAPID: Self = Self {
         max_thinking_tokens: 1024,
         max_payload_tokens: 512,
+        thinking_budget_policy: ThinkingBudgetPolicy::ForceCloseAtBudget,
         thinking_sampling: ThinkingSampling::GREEDY,
     };
 
     pub const fn with_equal_limits(limit: usize) -> Self {
-        Self { max_thinking_tokens: limit, max_payload_tokens: limit, thinking_sampling: ThinkingSampling::GREEDY }
+        Self { max_thinking_tokens: limit, max_payload_tokens: limit, thinking_budget_policy: ThinkingBudgetPolicy::AbortOnBudget, thinking_sampling: ThinkingSampling::GREEDY }
+    }
+
+    pub(crate) fn force_thinking_close(self, phase: RelayPhase) -> bool {
+        phase == RelayPhase::ThinkingBody && self.thinking_budget_policy == ThinkingBudgetPolicy::ForceCloseAtBudget
     }
 
     pub(crate) fn limit(self, phase: RelayPhase) -> usize {
@@ -91,7 +108,7 @@ impl TurnDecodePolicy {
 
 impl Default for TurnDecodePolicy {
     fn default() -> Self {
-        Self { max_thinking_tokens: 8192, max_payload_tokens: 2048, thinking_sampling: ThinkingSampling::GREEDY }
+        Self { max_thinking_tokens: 8192, max_payload_tokens: 2048, thinking_budget_policy: ThinkingBudgetPolicy::ForceCloseAtBudget, thinking_sampling: ThinkingSampling::GREEDY }
     }
 }
 

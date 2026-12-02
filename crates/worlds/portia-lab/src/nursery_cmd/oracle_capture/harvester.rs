@@ -424,7 +424,11 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         };
         let capture_req = CaptureRequest::pre_mlp_and_residual(req_layers);
         let plan_mode = CalibrationPlanMode::OnPolicy {
-            decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(generation_token_limit(self.wire_style, self.max_plan_tokens)),
+            decode_policy: portia_runtime::TurnDecodePolicy {
+                max_thinking_tokens: generation_token_limit(self.wire_style, self.max_plan_tokens),
+                max_payload_tokens: self.max_plan_tokens.max(1),
+                ..Default::default()
+            },
         };
         let newline = super::checkpoint::encode_span(&self.tokenizer, "\n")?;
         let [(newline_id, _)] = newline.as_slice() else {

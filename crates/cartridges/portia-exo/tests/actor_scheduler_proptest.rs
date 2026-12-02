@@ -330,6 +330,7 @@ impl ExactPythonModelShadowWorker {
 
         let mut spans = if no_thinking {
             vec![PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -341,6 +342,7 @@ impl ExactPythonModelShadowWorker {
         } else {
             vec![
                 PenSpanRecord {
+                    thinking_budget_forced: false,
                     step_index: 0,
                     phase: RelayPhase::TurnOpenPrefill,
                     pen: PenOwner::HarnessPen,
@@ -350,6 +352,7 @@ impl ExactPythonModelShadowWorker {
                     token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
                 },
                 PenSpanRecord {
+                    thinking_budget_forced: false,
                     step_index: 1,
                     phase: RelayPhase::ThinkingBody,
                     pen: PenOwner::PayloadPen,
@@ -359,6 +362,7 @@ impl ExactPythonModelShadowWorker {
                     token_ids: think_toks,
                 },
                 PenSpanRecord {
+                    thinking_budget_forced: false,
                     step_index: 2,
                     phase: RelayPhase::PostThinkingPrefill,
                     pen: PenOwner::HarnessPen,
@@ -372,6 +376,7 @@ impl ExactPythonModelShadowWorker {
         let mode_index = spans.len();
         spans.extend([
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: mode_index,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -381,6 +386,7 @@ impl ExactPythonModelShadowWorker {
                 token_ids: vec![scripted.channel.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: mode_index + 1,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -394,6 +400,7 @@ impl ExactPythonModelShadowWorker {
                 token_ids: payload_toks,
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: mode_index + 2,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,

@@ -250,6 +250,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     let policy = portia_runtime::TurnDecodePolicy {
         max_thinking_tokens: 8192,
         max_payload_tokens: 5,
+        thinking_budget_policy: portia_runtime::ThinkingBudgetPolicy::AbortOnBudget,
         thinking_sampling: portia_runtime::ThinkingSampling::new(0.7, 0.91, 0.04).unwrap().with_seed(612),
     };
     let mut fast_worker = PostThinkMockWorker::new_post_think(
@@ -518,7 +519,7 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
         1,
         &hist_t1,
         common::calibration_header(Mode::Result),
-        CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(48) },
+        CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy { max_thinking_tokens: 8, ..Default::default() } },
         ForcedPayloadSpec {
             body_tokens: vec![(801, r#"{"rows":[],"summary":"Zero."}"#.to_string())],
             close_tag_tokens: vec![
@@ -539,12 +540,14 @@ fn drive_calibration_turn_post_think_captures_router_after_budgeted_thinking() {
     assert_eq!(&cap1.spans[0].token_ids[lo..hi], &emitted.token_ids);
     assert_eq!(
         cap1.generated_plan_line,
-        "Verbose multi-table analysis without closing tag\n"
+        "Verbose multi-table analysis without closing tag"
     );
+    assert!(cap1.spans[0].thinking_budget_forced);
+    assert_eq!(&cap1.spans[0].token_ids[hi..], &[TOKEN_THINK_CLOSE]);
     assert!(worker
-        .prefills
+        .consumes
         .iter()
-        .any(|(b, _, t, traced)| *b == CartridgeBank::ThinkingStance && t == "\n</think>" && !*traced));
+        .any(|(b, p, t, traced)| *b == CartridgeBank::ThinkingStance && *p == PenOwner::HarnessPen && *t == TOKEN_THINK_CLOSE && !*traced));
 
     let expected_prefix_t1 = format!("{}{}", cap0.full_turn_wire, obs0.as_str());
     assert!(cap1.full_turn_wire.starts_with(&expected_prefix_t1));
@@ -669,6 +672,32 @@ fn first_relay_turn_always_thinks_across_kv_policies() {
 }
 
 #[test]
+fn forced_close_survives_a_later_payload_budget_abort_in_the_measured_transcript() {
+    let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::UnpatchedBaseTrunk,
+        RawMode::Reply(GenerateRawTokensReply {
+            emitted_token_ids: vec![808], text: "Inspect".into(),
+            stop_reason: GenerationStopReason::LengthCapCensored, seq_len_after: 3,
+            final_mux_state: None, tensor_vm_any_active: None,
+        }));
+    worker.sampled_queue.extend([
+        (RelayPhase::ModeLabel, TOKEN_SPACE_PRO, " PRO".into()),
+        (RelayPhase::ModeLabel, 11261, "BE".into()),
+        (RelayPhase::ModeLabel, TOKEN_CLOSE_BRACKET, "]".into()),
+    ]);
+    let mut machine = EpisodeMachine::new("Inspect.", EpisodeConfig {
+        decode_policy: portia_runtime::TurnDecodePolicy { max_thinking_tokens: 1, max_payload_tokens: 3, ..Default::default() },
+        ..Default::default()
+    });
+    let err = machine.poll_step(&mut common::MockDomainEnv::default(), &mut worker).unwrap_err();
+    assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::TokenBudgetExceeded {
+        token_budget: 3, phase_at_exhaustion, .. }) if phase_at_exhaustion == "PayloadBody"));
+    let forced: Vec<_> = machine.spans().iter().filter(|s| s.thinking_budget_forced).collect();
+    assert_eq!(forced.len(), 1);
+    assert_eq!(forced[0].token_ids, [TOKEN_THINK_CLOSE]);
+    assert!(machine.events().is_empty());
+}
+
+#[test]
 fn cold_framing_leaves_first_token_for_thinking() {
     let mut worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
@@ -718,21 +747,18 @@ fn calibration_honors_fallback_budget_and_cold_chunk_boundary() {
             0,
             &history,
             common::calibration_header(Mode::Probe),
-            CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(max_plan_tokens) },
+            CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy {
+                max_thinking_tokens: max_plan_tokens, ..Default::default()
+            } },
             probe_payload(),
             &CaptureRequest::none(),
         );
         if max_plan_tokens == 0 {
-            assert!(matches!(capture.unwrap_err().downcast_ref::<SessionRunError>(),
-                Some(SessionRunError::TokenBudgetExceeded { token_budget: 0, .. })));
             assert!(worker.last_raw_req.is_none());
-            continue;
         }
         let capture = capture.unwrap();
-        assert_eq!(
-            capture.generated_plan_line,
-            format!("{}\n", " step".repeat(max_plan_tokens))
-        );
+        assert_eq!(capture.generated_plan_line, " step".repeat(max_plan_tokens));
+        assert!(capture.spans[0].thinking_budget_forced);
     }
     let mut worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
@@ -840,19 +866,18 @@ fn rejected_own_thinking_preserves_acknowledged_history_without_advancing_to_rou
 }
 
 #[test]
-fn empty_eos_capture_and_next_prefix_have_identical_thinking_ids() {
+fn empty_eos_capture_preserves_rejected_terminal_before_routing() {
     let mut worker = PostThinkMockWorker::new_post_think(BankResolutionPolicy::AllRequestedMounted, RawMode::Reply(GenerateRawTokensReply {
         emitted_token_ids: vec![], text: String::new(), stop_reason: GenerationStopReason::StopToken { token_id: TOKEN_IM_END }, seq_len_after: 3, final_mux_state: None, tensor_vm_any_active: None,
     }));
-    let mut history = vec![CalibrationHistoryEntry::UserPrompt("Inspect".into())];
-    let capture = |worker: &mut PostThinkMockWorker, history: &[CalibrationHistoryEntry]| drive_teacher_forced_or_on_policy_capture_turn(worker,
-        history.len() / 2, history, common::calibration_header(Mode::Probe), CalibrationPlanMode::OnPolicy { decode_policy: portia_runtime::TurnDecodePolicy::with_equal_limits(1) }, probe_payload(), &CaptureRequest::none()).unwrap();
-    let first = capture(&mut worker, &history);
-    history.extend([CalibrationHistoryEntry::AssistantTurn { mode: Mode::Probe, plan: first.generated_plan_line, payload: "SHOW TABLES;".into() },
-        CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{}"))]);
-    capture(&mut worker, &history);
-    let index = worker.prefills.iter().position(|(_, _, text, _)| *text == first.spans[0].text).unwrap();
-    assert_eq!(first.spans[0].token_ids, worker.prefill_ids[index]);
+    let err = drive_teacher_forced_or_on_policy_capture_turn(&mut worker,
+        0, &[CalibrationHistoryEntry::UserPrompt("Inspect".into())], common::calibration_header(Mode::Probe),
+        CalibrationPlanMode::OnPolicy { decode_policy: Default::default() }, probe_payload(), &CaptureRequest::none()).unwrap_err();
+    assert!(matches!(err.downcast_ref::<portia_runtime::CalibrationError>(), Some(
+        portia_runtime::CalibrationError::RejectedThinking { observation, .. }) if
+        observation.emission.stop_reason == Some(GenerationStopReason::StopToken { token_id: TOKEN_IM_END })));
+    assert!(worker.consumes.is_empty());
+    assert!(worker.prefills.iter().all(|(_, _, text, _)| !text.contains("[MODE:")));
 }
 
 #[test]

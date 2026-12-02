@@ -679,6 +679,7 @@ mod tests {
         );
         for size in [1, 8192] {
             let span = EpisodeWireSpan {
+                thinking_budget_forced: false,
                 kind: EpisodeSpanKind::AssistantCollapsedSpan {
                     turn_index: 0,
                     collapsed_index: 0,

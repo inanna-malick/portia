@@ -69,6 +69,7 @@ fn reconstruct_span_reply_uses_sampled_tokens_and_executed_plan_budget() {
                    cons: CartridgeBank,
                    text: &str,
                    tids: Vec<u32>| EpisodeWireSpan {
+        thinking_budget_forced: false,
         kind: EpisodeSpanKind::AssistantRelaySpan {
             turn_index: 0,
             span_index: idx,

@@ -323,6 +323,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
 
         let spans = vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -332,6 +333,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -341,6 +343,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
                 token_ids: think_tokens,
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 2,
                 phase: RelayPhase::PostThinkingPrefill,
                 pen: PenOwner::HarnessPen,
@@ -350,6 +353,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
                 token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 3,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -359,6 +363,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
                 token_ids: vec![scripted.channel.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 4,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -368,6 +373,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
                 token_ids: payload_tokens,
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 5,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,

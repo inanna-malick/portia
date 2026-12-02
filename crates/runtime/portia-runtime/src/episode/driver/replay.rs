@@ -293,7 +293,8 @@ where
                     )));
                 };
                 span_cursor += 1;
-                if rec.requested_bank != req.requested_bank
+                if rec.token_ids.as_slice() != [req.token_id]
+                    || rec.requested_bank != req.requested_bank
                     || rec.resolved_bank != req.resolved_bank
                     || rec.pen != req.pen
                 {

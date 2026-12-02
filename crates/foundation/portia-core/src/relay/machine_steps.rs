@@ -18,28 +18,48 @@ impl RelayMachine<QwenChatMlProtocol> {
         token_id: u32,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
-        let thinking_bank = self.resolve_bank(CartridgeBank::ThinkingStance);
         self.state.thinking_tokens.validate_close_piece(token_id, token_piece)?;
-        let mut candidate = self.state.plan_buf.clone();
-        candidate.push_str(token_piece);
+        self.record_thinking_piece(vec![token_id], token_piece.to_owned(), false)
+    }
 
-        if let Some(body) = self.state.thinking_tokens.checked_body(&candidate, &[token_id])? {
+    /// The worker already consumed this open body at the end of a raw decode batch.
+    pub fn step_open_thinking_span(&mut self, ids: Vec<u32>, text: String) -> Result<PenSpanRecord, CoreProtocolError> {
+        if ids.is_empty() || self.state.thinking_tokens.checked_emitted_body(&text, &ids)?.is_some() {
+            return Err(CoreProtocolError::BoundaryViolation("expected an open, nonempty batch of thinking tokens".into()));
+        }
+        self.record_thinking_piece(ids, text, false)
+    }
+
+    /// Plan a deterministic single-token consume on the same bank as the sampled thought.
+    pub fn force_thinking_close(&mut self) -> Result<PenSpanRecord, CoreProtocolError> {
+        self.record_thinking_piece(vec![self.state.thinking_tokens.think_close], "</think>".into(), true)
+    }
+
+    fn record_thinking_piece(&mut self, ids: Vec<u32>, text: String, forced: bool) -> Result<PenSpanRecord, CoreProtocolError> {
+        if self.state.phase != RelayPhase::ThinkingBody {
+            return Err(CoreProtocolError::BoundaryViolation("thinking consume outside ThinkingBody".into()));
+        }
+        let mut candidate = self.state.plan_buf.clone();
+        candidate.push_str(&text);
+        if let Some(body) = self.state.thinking_tokens.checked_body(&candidate, &ids)? {
             self.state.plan_buf = body.to_owned();
             self.state.pending_harness_prefill = POST_THINK_MODE_OPEN_FRAMING.to_owned();
             self.state.phase = RelayPhase::PostThinkingPrefill;
         } else {
             self.state.plan_buf = candidate;
         }
+        let bank = self.resolve_bank(CartridgeBank::ThinkingStance);
+        self.state.full_wire_text.push_str(&text);
         let record = PenSpanRecord {
+            thinking_budget_forced: forced,
             step_index: self.state.spans.len(),
             phase: RelayPhase::ThinkingBody,
-            pen: PenOwner::PayloadPen,
-            producer_bank: Some(thinking_bank),
-            consumer_bank: thinking_bank,
-            text: token_piece.to_string(),
-            token_ids: vec![token_id],
+            pen: if forced { PenOwner::HarnessPen } else { PenOwner::PayloadPen },
+            producer_bank: (!forced).then_some(bank),
+            consumer_bank: bank,
+            text,
+            token_ids: ids,
         };
-        self.state.full_wire_text.push_str(token_piece);
         self.state.spans.push(record.clone());
         Ok(record)
     }
@@ -74,7 +94,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         let span_text = format!("{text_before_close}{close_piece}");
         let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(&span_text);
-        let Some(body) = tokens.checked_emitted_body(&candidate, &token_ids)?
+        let Some(_) = tokens.checked_emitted_body(&candidate, &token_ids)?
         else {
             return Err(CoreProtocolError::BoundaryViolation(
                 "step_thinking_body_span requires closing </think> delimiter".to_string(),
@@ -82,22 +102,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         };
 
         token_ids.extend(close_token_id);
-        let thinking_bank = self.resolve_bank(CartridgeBank::ThinkingStance);
-        self.state.plan_buf = body.to_owned();
-        let record = PenSpanRecord {
-            step_index: self.state.spans.len(),
-            phase: RelayPhase::ThinkingBody,
-            pen: PenOwner::PayloadPen,
-            producer_bank: Some(thinking_bank),
-            consumer_bank: thinking_bank,
-            text: span_text.clone(),
-            token_ids,
-        };
-        self.state.full_wire_text.push_str(&span_text);
-        self.state.spans.push(record.clone());
-        self.state.pending_harness_prefill = POST_THINK_MODE_OPEN_FRAMING.to_owned();
-        self.state.phase = RelayPhase::PostThinkingPrefill;
-        Ok(record)
+        self.record_thinking_piece(token_ids, span_text, false)
     }
 
     pub(super) fn step_router_mode_token(
@@ -141,6 +146,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             orient_bank
         };
         let record = PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: self.state.spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -183,6 +189,7 @@ impl RelayMachine<QwenChatMlProtocol> {
             self.state.plan_buf = clean_plan;
 
             let record = PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: self.state.spans.len(),
                 phase: RelayPhase::PlanBody,
                 pen: PenOwner::PayloadPen,
@@ -205,6 +212,7 @@ impl RelayMachine<QwenChatMlProtocol> {
 
         self.state.plan_buf = candidate;
         let record = PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: self.state.spans.len(),
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,
@@ -262,6 +270,7 @@ impl RelayMachine<QwenChatMlProtocol> {
         let consumer_bank = if completed { CartridgeBank::Base } else { bank };
 
         let record = PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: self.state.spans.len(),
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,

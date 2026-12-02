@@ -412,10 +412,27 @@ impl WireProtocol for QwenChatMlProtocol {
             })?;
             token_ids.pop();
             relay.step_thinking_body_span(token_ids, body, Some(close_id), "</think>")?;
-        } else {
+        } else if text.ends_with("</think>") {
             relay.step_thinking_body_span(token_ids, text, None, "")?;
+        } else {
+            relay.step_open_thinking_span(token_ids, text.to_owned())?;
         }
         Ok(relay.state)
+    }
+
+    fn force_thinking_close(state: Self::State, spec: Self::TurnSpec)
+        -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        let mut relay = RelayMachine::<Self> { state };
+        let span = relay.force_thinking_close()?;
+        Ok(TurnCoalgebraStep::ConsumeToken {
+            req: ConsumeTokenDemand {
+                requested_bank: CartridgeBank::ThinkingStance,
+                resolved_bank: span.consumer_bank,
+                pen: span.pen,
+                token_id: span.token_ids[0],
+            },
+            cont: TurnConsumeCont { state: relay.state, spec },
+        })
     }
 
     fn resume_consume_coalgebra(

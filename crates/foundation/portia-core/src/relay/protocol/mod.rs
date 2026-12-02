@@ -115,6 +115,14 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
         ))
     }
 
+    /// Replace a pending Post thinking sample with a deterministic consume of its native closer.
+    fn force_thinking_close(
+        _state: Self::State,
+        _spec: Self::TurnSpec,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        Err(CoreProtocolError::BoundaryViolation("protocol has no Post thinking closer".into()))
+    }
+
     /// Resume a `TurnConsumeCont<Self>` continuation with `reply` (`ADR-05`).
     fn resume_consume_coalgebra(
         _state: Self::State,

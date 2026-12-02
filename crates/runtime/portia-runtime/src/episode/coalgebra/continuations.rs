@@ -33,6 +33,7 @@ impl<
                 let captured_sites = reply.captured_sites.clone();
                 let next_turn_step = turn_cont.resume(reply)?;
                 self.ledger.spans.push(EpisodeWireSpan {
+                    thinking_budget_forced: false,
                     kind: self.span_kind,
                     pen: self.pending_req.pen,
                     requested_bank: self.pending_req.requested_bank,
@@ -63,6 +64,7 @@ impl<
                     | EpisodeSpanKind::AssistantCollapsedSpan { .. } => None,
                 };
                 self.ledger.spans.push(EpisodeWireSpan {
+                    thinking_budget_forced: false,
                     kind: self.span_kind,
                     pen: self.pending_req.pen,
                     requested_bank: self.pending_req.requested_bank,
@@ -120,10 +122,14 @@ impl<
     fn resume(mut self, reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
         let ui_turn_idx = self.ledger.ui_turn_index()?;
         if let Some(span) = P::last_recorded_span(&self.turn_cont.state).cloned() {
+            if span.thinking_budget_forced && reply.token_ids != span.token_ids {
+                return Err(RuntimeError::invalid_transition("worker did not acknowledge the native forced thinking closer"));
+            }
             let requested_bank =
                 P::last_requested_consume_bank(&self.turn_cont.state).unwrap_or(span.consumer_bank);
             let inferred_mode = P::current_qwen_inferred_mode(&self.turn_cont.state, span.phase);
             self.ledger.spans.push(EpisodeWireSpan {
+                thinking_budget_forced: span.thinking_budget_forced,
                 kind: EpisodeSpanKind::AssistantRelaySpan {
                     turn_index: ui_turn_idx,
                     span_index: span.step_index,
@@ -249,6 +255,7 @@ impl<
                     SiteMap::new()
                 };
                 self.ledger.spans.push(EpisodeWireSpan {
+                    thinking_budget_forced: false,
                     kind: EpisodeSpanKind::AssistantRelaySpan {
                         turn_index: ui_turn_idx,
                         span_index: idx,

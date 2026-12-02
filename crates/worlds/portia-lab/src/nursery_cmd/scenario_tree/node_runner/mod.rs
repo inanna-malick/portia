@@ -340,7 +340,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
                 Ok(entry) => {
                     kv_entry = Some(entry);
                     run_live_worker_node(tree, &mut driver, live_worker, node,
-                        &effective_parent_wire, &inherited_history, turn_budget, cfg.decode_preset.policy(), ask_context)?
+                        &effective_parent_wire, &inherited_history, turn_budget, cfg.decode_policy(), ask_context)?
                 }
                 Err(err) => {
                     let err = anyhow::Error::from(err);
@@ -371,12 +371,14 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let observed_status =
         derive_observed_status(&observed_steps, abort_diag.is_some(), awaiting_clarification);
 
+    let forced_turns = rollout::forced_turn_offsets(&live_spans, node.depth(), events.len())?;
     let compact_turns: Vec<_> = events
         .iter()
         .zip(&observed_steps)
         .enumerate()
         .map(|(index, (ev, action))| {
             Ok(CompactNodeTranscriptTurn {
+                thinking_budget_forced: forced_turns.contains(&index),
                 plan: ev.plan.clone(),
                 action: action.clone(),
                 operator_reply: operator_replies.remove(&index),
@@ -559,6 +561,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         inherited_history,
         lineage: receipt_lineage,
         turns_executed: events.len(),
+        unfinished_thinking_budget_forced: forced_turns.contains(&events.len()),
         worker_slot,
         wire_style: live_wire_style,
         kv_entry,

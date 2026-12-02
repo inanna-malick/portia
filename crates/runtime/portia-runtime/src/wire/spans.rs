@@ -43,6 +43,9 @@ pub enum EpisodeSpanKind {
 /// context views, and `beam_tree` KV/DeltaNet child replay share identical bank boundaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpisodeWireSpan {
+    /// This span contains the harness-owned closing token of a capped Post thought.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking_budget_forced: bool,
     pub kind: EpisodeSpanKind,
     pub pen: PenOwner,
     pub requested_bank: CartridgeBank,
@@ -114,7 +117,7 @@ impl EpisodeWireSpan {
     pub fn from_relay_pen_span(
         turn_index: usize,
         span_index: usize,
-        turn_mode: Mode,
+        turn_mode: impl Into<Option<Mode>>,
         span: &PenSpanRecord,
         requested_bank: CartridgeBank,
         captured_layers: LayerMap<CapturedLayerState>,
@@ -128,9 +131,10 @@ impl EpisodeWireSpan {
             | RelayPhase::PlanBody
             | RelayPhase::PostPlanPrefill
             | RelayPhase::PayloadBody
-            | RelayPhase::TurnComplete => Some(turn_mode),
+            | RelayPhase::TurnComplete => turn_mode.into(),
         };
         Self {
+            thinking_budget_forced: span.thinking_budget_forced,
             kind: EpisodeSpanKind::AssistantRelaySpan {
                 turn_index,
                 span_index,

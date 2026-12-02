@@ -171,6 +171,7 @@ pub(super) fn reconstruct_span_reply_from_wire(
             | RelayPhase::TurnComplete => {}
         }
         spans.push(PenSpanRecord {
+            thinking_budget_forced: ws.thinking_budget_forced,
             step_index: idx,
             phase,
             pen: ws.pen,

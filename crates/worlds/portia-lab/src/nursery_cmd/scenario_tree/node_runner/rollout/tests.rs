@@ -89,6 +89,7 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
     assert!(receipt.rollout.is_none() && receipt.sql_socket_span.is_none());
     receipt.wire_style = Some(source.wire_style);
     let input = EpisodeWireSpan {
+        thinking_budget_forced: false,
         kind: EpisodeSpanKind::UserPromptSegment {
             turn_index: 0,
             segment: portia_core::PrefillSegmentKind::User,
@@ -117,6 +118,7 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
     let mut replaced = receipt.clone();
     replaced.turns[0].plan.push('!');
     assert!(sealed.verify(&replaced, &source, &bank).is_err());
+    check_forced_close_reporting(&receipt, &source, &sealed, &bank)?;
     write_weight(&[3, 4])?;
     let modified_weights =
         RecordedSqlSource::measure(&prov, &InstalledSubstrate::read(dir.path())?)?;
@@ -127,5 +129,58 @@ fn calibration_rollout_seal_binds_workers_weights_consumed_tokens_and_room_turns
     let mut foreign = prov;
     foreign.measured_hello.as_mut().unwrap().config_sha256 = "f".repeat(64);
     assert!(RecordedSqlSource::measure(&foreign, &installed).is_err());
+    Ok(())
+}
+
+fn check_forced_close_reporting(
+    baseline: &ScenarioNodeReceipt, source: &RecordedSqlSource, historical: &RecordedSqlRoom, bank: &str,
+) -> Result<()> {
+    use portia_nursery::procedural_sql::NodeEvalVerdict;
+    use crate::nursery_cmd::scenario_tree::StratifiedBucketAccumulator;
+    let json = serde_json::to_value(baseline)?;
+    assert!(json["turns"][0].get("thinking_budget_forced").is_none());
+    assert!(json.get("unfinished_thinking_budget_forced").is_none());
+    historical.verify(&serde_json::from_value(json)?, source, bank)?;
+
+    let source = RecordedSqlSource { wire_style: portia_core::QwenTurnWireStyle::PostThinkDirect, ..source.clone() };
+    let mut receipt = baseline.clone();
+    receipt.depth = 2;
+    receipt.wire_style = Some(source.wire_style);
+    receipt.turns[0].thinking_budget_forced = true;
+    receipt.unfinished_thinking_budget_forced = true;
+    let forced = |turn_index| EpisodeWireSpan {
+        thinking_budget_forced: true,
+        kind: EpisodeSpanKind::AssistantRelaySpan { turn_index, span_index: 2, phase: portia_core::relay::RelayPhase::ThinkingBody },
+        requested_bank: CartridgeBank::ThinkingStance,
+        token_ids: vec![source.think_close],
+        text: "</think>".into(),
+        ..historical.spans[0].clone()
+    };
+    let spans = vec![forced(receipt.depth), forced(receipt.depth + receipt.turns.len())];
+    let seal = RecordedSqlRoom::seal(&receipt, &source, spans.clone(), bank)?;
+    seal.verify(&receipt, &source, bank)?;
+    let mut counts = StratifiedBucketAccumulator::default();
+    receipt.verdict = NodeEvalVerdict::Failed { failure: portia_nursery::procedural_sql::OracleFailure::Aborted("payload cap".into()) };
+    counts.record(&receipt);
+    assert_eq!(counts.by_depth[&2].thinking_budget_forced_turns_by_verdict["failed"], 2);
+    receipt.depth = 1;
+    receipt.unfinished_thinking_budget_forced = false;
+    receipt.verdict = NodeEvalVerdict::Perfect;
+    counts.record(&receipt);
+    assert_eq!(counts.by_depth[&1].thinking_budget_forced_turns_by_verdict["perfect"], 1);
+    assert_eq!(counts.overall.thinking_budget_forced_turns_by_verdict.values().sum::<usize>(), 3);
+
+    receipt.depth = 2;
+    assert!(RecordedSqlRoom::seal(&receipt, &source, spans.clone(), bank).is_err());
+    receipt.unfinished_thinking_budget_forced = true;
+    receipt.turns[0].thinking_budget_forced = false;
+    assert!(RecordedSqlRoom::seal(&receipt, &source, spans.clone(), bank).is_err());
+    receipt.turns[0].thinking_budget_forced = true;
+    let mut corrupt = spans.clone();
+    corrupt[0].token_ids = vec![source.think_close + 1];
+    assert!(RecordedSqlRoom::seal(&receipt, &source, corrupt, bank).is_err());
+    let mut corrupt = spans;
+    corrupt[0].pen = PenOwner::PayloadPen;
+    assert!(RecordedSqlRoom::seal(&receipt, &source, corrupt, bank).is_err());
     Ok(())
 }

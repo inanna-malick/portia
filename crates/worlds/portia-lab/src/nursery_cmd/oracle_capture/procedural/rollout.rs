@@ -1,5 +1,6 @@
 //! Admit measured CalibrationTrain turns on the exact physical SQLite and worker prefix.
 mod replay;
+mod thinking;
 mod warrant;
 
 use super::{OnPolicyOracleHarvester, ProceduralHarvestWorkUnit};
@@ -70,6 +71,9 @@ impl RegisteredReports {
 
 #[derive(Default)]
 pub(in crate::nursery_cmd::oracle_capture) struct Rows {
+    mounted_source: bool,
+    /// Exact prefix through the last sampled token, before the harness supplied its closer.
+    pub(in crate::nursery_cmd::oracle_capture) forced_thoughts: BTreeMap<(u32, Vec<CaptureBankSpan>), BTreeSet<String>>,
     pub(super) by_row: BTreeMap<usize, (RolloutRowSource, Vec<CaptureBankSpan>)>,
     pub(super) reports: BTreeMap<String, String>,
     forks: BTreeMap<[u8; 32], ObservedFork>,
@@ -160,7 +164,9 @@ pub(in crate::nursery_cmd::oracle_capture) fn collect(
         .worker
         .as_ref()
         .context("rollout import requires original worker")?;
-    let source = RecordedSqlSource::measure(&worker.provenance(), &installed)?;
+    let provenance = worker.provenance();
+    let source = RecordedSqlSource::measure(&provenance, &installed)?;
+    rows.mounted_source = provenance.cartridge_mounted;
     let mut trees = BTreeMap::new();
     for unit in units {
         ensure!(trees.insert(unit.tree.tree_id.as_str(), unit).is_none(), "duplicate rollout world binding");
@@ -257,6 +263,7 @@ fn collect_report(
                 dir.path(),
                 sha,
                 bank_sha256,
+                report.decode_policy,
                 rows,
             )?;
             if rec.completed_with_usable_poststate == Some(true) {
@@ -279,11 +286,16 @@ fn process_room(
     dir: &Path,
     sha: &str,
     bank_sha: &str,
+    decode_policy: Option<portia_runtime::TurnDecodePolicy>,
     rows: &mut Rows,
 ) -> Result<Parent> {
     let room = rec.rollout.as_ref().context("missing measured room")?;
     let worker = h.worker.as_ref().context("missing rollout worker")?;
     let policy = worker.bank_resolution_policy();
+    let thinking = thinking::ThinkingWindow {
+        tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.provenance.protocol_family().as_ref()),
+        policy: decode_policy,
+    };
     ensure!(
         rec.wire_style == Some(h.wire_style) && rec.turns_executed == rec.turns.len(),
         "rollout wire style/turn count mismatch"
@@ -339,6 +351,7 @@ fn process_room(
         let turn = replay::verify_turn(
             &spans, idx, ui, t, h.wire_style, &policy, &mut prefill_requests,
         )?;
+        rows.observe_thinking(h.active_trajectory_id, sha, &spans[..turn.next], idx, ui, thinking)?;
         let mode = t.action.mode();
         ensure!(
             driver.legal_modes()?.as_slice().contains(&mode),
@@ -423,6 +436,9 @@ fn process_room(
             idx == spans.len(),
             "unexpected bytes after completed rollout"
         );
+    } else if idx < spans.len() {
+        let ui = node.depth().checked_add(rec.turns.len()).context("partial rollout turn overflow")?;
+        rows.observe_thinking(h.active_trajectory_id, sha, &spans, idx, ui, thinking)?;
     }
     history.push(PublicRoomEvidence {
         request: node.user_prompt.clone(),

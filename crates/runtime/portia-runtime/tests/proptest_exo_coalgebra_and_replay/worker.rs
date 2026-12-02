@@ -41,6 +41,7 @@ impl MockInklingWorker {
 
         let mut spans = vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -50,6 +51,7 @@ impl MockInklingWorker {
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -68,6 +70,7 @@ impl MockInklingWorker {
                 "## Rewind Plan\n"
             };
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PostModePrefill,
                 pen: PenOwner::HarnessPen,
@@ -77,6 +80,7 @@ impl MockInklingWorker {
                 token_ids: vec![701, 702],
             });
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PlanBody,
                 pen: PenOwner::PayloadPen,
@@ -91,6 +95,7 @@ impl MockInklingWorker {
         };
 
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::PostThinkingPrefill,
             pen: PenOwner::HarnessPen,
@@ -100,6 +105,7 @@ impl MockInklingWorker {
             token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
         });
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -109,6 +115,7 @@ impl MockInklingWorker {
             token_ids: vec![ch.token_id()],
         });
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
@@ -118,6 +125,7 @@ impl MockInklingWorker {
             token_ids: payload_plus_end,
         });
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::TurnComplete,
             pen: PenOwner::HarnessPen,
@@ -156,6 +164,7 @@ impl MockInklingWorker {
         payload_plus_end.push(TOK_END_MESSAGE);
         let spans = vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -165,6 +174,7 @@ impl MockInklingWorker {
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -174,6 +184,7 @@ impl MockInklingWorker {
                 token_ids: cot_tokens,
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 2,
                 phase: RelayPhase::PostThinkingPrefill,
                 pen: PenOwner::HarnessPen,
@@ -183,6 +194,7 @@ impl MockInklingWorker {
                 token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 3,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -192,6 +204,7 @@ impl MockInklingWorker {
                 token_ids: vec![ch.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 4,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -201,6 +214,7 @@ impl MockInklingWorker {
                 token_ids: payload_plus_end,
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 5,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,

@@ -36,6 +36,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
     }
 
     let partial_span = PenSpanRecord {
+        thinking_budget_forced: false,
         step_index: 0,
         phase: RelayPhase::ModeLabel,
         pen: PenOwner::RouterPen,
@@ -92,6 +93,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
 
     let valid_spans = vec![
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 0,
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
@@ -101,6 +103,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![1],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 1,
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -110,6 +113,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![2],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 2,
             phase: RelayPhase::PostModePrefill,
             pen: PenOwner::HarnessPen,
@@ -119,6 +123,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![3],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 3,
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,
@@ -128,6 +133,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![4],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 4,
             phase: RelayPhase::PostPlanPrefill,
             pen: PenOwner::HarnessPen,
@@ -137,6 +143,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![5],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 5,
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
@@ -146,6 +153,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![6],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 6,
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
@@ -155,6 +163,7 @@ fn streaming_turn_starts_pending_transitions_on_finalize_and_rollback_clears_kv_
             token_ids: vec![7],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 7,
             phase: RelayPhase::TurnComplete,
             pen: PenOwner::HarnessPen,

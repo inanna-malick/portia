@@ -21,6 +21,19 @@ fn rapid_decode_is_opt_in_and_selects_distinct_sql_phase_budgets() {
         let policy = decode_preset.policy();
         assert_eq!((policy.max_thinking_tokens, policy.max_payload_tokens), limits);
     }
+    use portia_runtime::ThinkingBudgetPolicy::{AbortOnBudget, ForceCloseAtBudget};
+    for (args, expected) in [
+        (&[][..], ForceCloseAtBudget),
+        (&["--thinking-budget-policy", "abort-on-budget", "--decode-preset", "wind-tunnel-rapid"], AbortOnBudget),
+        (&["--thinking-budget-policy", "force-close-at-budget"], ForceCloseAtBudget),
+    ] {
+        let NurseryCommandMode::EvalSweep { decode_preset, thinking_budget_policy, .. } = parse(args).unwrap() else {
+            panic!("expected live SQL sweep");
+        };
+        let cfg = crate::nursery_cmd::ProceduralTreeRunConfig { decode_preset, thinking_budget_policy, ..Default::default() };
+        assert_eq!(cfg.decode_policy().thinking_budget_policy, expected);
+    }
+    assert!(parse(&["--self-check", "--thinking-budget-policy", "abort-on-budget"]).is_err());
     for disabled in [&["--self-check"][..], &["--synth-user", "oracle"]] {
         let mut args = vec!["--decode-preset", "wind-tunnel-rapid"];
         args.extend_from_slice(disabled);

@@ -67,6 +67,7 @@ pub fn emit_replay_spans_for_turn_with_style(
               producer_bank: Option<CartridgeBank>,
               inferred_mode: Option<Mode>,
               text: String| EpisodeWireSpan {
+        thinking_budget_forced: false,
         kind: EpisodeSpanKind::AssistantCollapsedSpan {
             turn_index,
             collapsed_index,
@@ -226,6 +227,7 @@ pub(crate) fn fold_recorded_turn(
             RelayPhase::PayloadBody | RelayPhase::TurnComplete => 3,
         };
         let span = &mut spans[index];
+        span.thinking_budget_forced |= record.thinking_budget_forced;
         if span.resolved_bank != bank {
             return Err(RuntimeError::invalid_transition(format!(
                 "cannot replay {phase:?}: recorded consumer {bank:?}, requested policy resolves to {:?}", span.resolved_bank
@@ -322,6 +324,7 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
     let mut out = Vec::with_capacity(prompt_parts.len() + events.len() * 5);
     for seg in prompt_parts {
         out.push(EpisodeWireSpan {
+            thinking_budget_forced: false,
             kind: seg.kind(base_turn_index),
             pen: PenOwner::HarnessPen,
             requested_bank: seg.requested_bank,
@@ -373,6 +376,7 @@ pub fn emit_replay_spans_for_episode_with_policy_and_style<Obs: EpisodeObservati
             let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
             let res = bank_policy.resolve(req);
             out.push(EpisodeWireSpan {
+                thinking_budget_forced: false,
                 kind: EpisodeSpanKind::ToolObservation {
                     turn_index: turn_idx,
                     event_id: ev.observation.event_id().to_string(),
@@ -487,6 +491,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
         let req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
         let res = bank_policy.resolve(req);
         spans.push(EpisodeWireSpan {
+            thinking_budget_forced: false,
             kind: EpisodeSpanKind::ToolObservation {
                 turn_index,
                 event_id: obs.event_id().to_string(),

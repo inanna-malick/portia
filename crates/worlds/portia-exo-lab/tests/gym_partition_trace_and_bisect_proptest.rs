@@ -111,6 +111,7 @@ fn build_mock_turn_output(
     payload_toks.push(TOK_END_MESSAGE);
     let spans = vec![
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 0,
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
@@ -120,6 +121,7 @@ fn build_mock_turn_output(
             token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 1,
             phase: RelayPhase::ThinkingBody,
             pen: PenOwner::PayloadPen,
@@ -129,6 +131,7 @@ fn build_mock_turn_output(
             token_ids: think_toks,
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 2,
             phase: RelayPhase::PostThinkingPrefill,
             pen: PenOwner::HarnessPen,
@@ -138,6 +141,7 @@ fn build_mock_turn_output(
             token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 3,
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -147,6 +151,7 @@ fn build_mock_turn_output(
             token_ids: vec![channel.token_id()],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 4,
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
@@ -156,6 +161,7 @@ fn build_mock_turn_output(
             token_ids: payload_toks,
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 5,
             phase: RelayPhase::TurnComplete,
             pen: PenOwner::HarnessPen,

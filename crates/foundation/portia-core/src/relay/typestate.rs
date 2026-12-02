@@ -215,6 +215,12 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
     let mut payload_text = String::new();
 
     for (idx, span) in spans.iter().enumerate() {
+        if span.thinking_budget_forced && !(is_post_think && span.phase == RelayPhase::ThinkingBody
+            && span.pen == PenOwner::HarnessPen && span.producer_bank.is_none()
+            && span.text == "</think>" && matches!(span.token_ids.as_slice(),
+                [crate::bpe::TOKEN_THINK_CLOSE] | [crate::bpe::QWEN3_THINK_CLOSE])) {
+            return Err(violation(idx, "invalid forced Post thinking close"));
+        }
         if span.step_index != idx {
             return Err(violation(idx, format!("non-contiguous step_index {}", span.step_index)));
         }
@@ -296,9 +302,9 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
                 if thinking_text.ends_with("</think>") {
                     return Err(violation(idx, "ThinkingBody after exact </think> close"));
                 }
-                if span.pen != PenOwner::PayloadPen
-                    || !matches!(span.consumer_bank, CartridgeBank::ThinkingStance | CartridgeBank::Base)
-                    || span.producer_bank != Some(span.consumer_bank)
+                if !matches!(span.consumer_bank, CartridgeBank::ThinkingStance | CartridgeBank::Base)
+                    || (!span.thinking_budget_forced && (span.pen != PenOwner::PayloadPen
+                        || span.producer_bank != Some(span.consumer_bank)))
                 {
                     return Err(violation(idx, format!("invalid ThinkingBody span: {span:?}")));
                 }
@@ -433,7 +439,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: 
             }
             RelayPhase::ThinkingBody => {
                 is_post_think
-                    && req_prod == Some(CartridgeBank::ThinkingStance)
+                    && req_prod == (!span.thinking_budget_forced).then_some(CartridgeBank::ThinkingStance)
                     && req_cons == CartridgeBank::ThinkingStance
             }
             RelayPhase::PostThinkingPrefill => {

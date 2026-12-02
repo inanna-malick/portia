@@ -942,6 +942,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
 
     let multi_spans = vec![
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 0,
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
@@ -951,6 +952,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 1,
             phase: RelayPhase::ThinkingBody,
             pen: PenOwner::PayloadPen,
@@ -960,6 +962,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: synthetic_encode_plain("## [plan] Step\nEdit.").unwrap().into_vec(),
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 2,
             phase: RelayPhase::PostModePrefill,
             pen: PenOwner::HarnessPen,
@@ -969,6 +972,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: synthetic_encode_plain("\n\n## Edit Plan\n").unwrap().into_vec(),
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 3,
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,
@@ -978,6 +982,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: synthetic_encode_plain("Patch line 1.").unwrap().into_vec(),
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 4,
             phase: RelayPhase::PostThinkingPrefill,
             pen: PenOwner::HarnessPen,
@@ -987,6 +992,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 5,
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -996,6 +1002,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: vec![ExoChannel::Edit.token_id()],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 6,
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
@@ -1005,6 +1012,7 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
             token_ids: vec![124, 126, TOK_END_MESSAGE],
         },
         PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: 7,
             phase: RelayPhase::TurnComplete,
             pen: PenOwner::HarnessPen,

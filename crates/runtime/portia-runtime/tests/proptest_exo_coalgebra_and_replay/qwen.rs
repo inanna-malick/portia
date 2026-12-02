@@ -269,6 +269,71 @@ fn postthink_cold_and_warm_openers_match_live_sync_async_and_tape() {
 }
 
 #[test]
+fn soft_post_budget_preserves_the_last_sample_and_one_harness_consume_in_all_drivers() {
+    use portia_core::bpe::TOKEN_THINK_CLOSE;
+    use portia_core::relay::{GenerateRawTokensReply, GenerationStopReason};
+    let family: portia_core::ModelFamily = "Qwen/Qwen3.5-4B".parse().unwrap();
+    let policy = BankResolutionPolicy::UnpatchedBaseTrunk;
+    let prompt = "Inspect accounts.";
+    for budget in [0, 1, 3] {
+        let config = EpisodeConfig {
+            max_turns: 1,
+            decode_policy: portia_runtime::TurnDecodePolicy { max_thinking_tokens: budget, ..Default::default() },
+            ..Default::default()
+        };
+        let ids: Vec<_> = (0..budget as u32).map(|n| 300 + n).collect();
+        let make_worker = |raw| {
+            let mut worker = ScriptedWorker::new(policy.clone());
+            worker.provenance.resolved_model_family = Some(family.clone());
+            if raw && budget > 0 {
+                worker.raw_reply = Some(GenerateRawTokensReply {
+                    emitted_token_ids: ids.clone(), text: "x".repeat(budget),
+                    stop_reason: GenerationStopReason::LengthCapCensored, seq_len_after: 20 + budget,
+                    final_mux_state: None, tensor_vm_any_active: None,
+                });
+            } else {
+                worker.samples.extend(ids.iter().map(|id| (*id, "x".into(), vec![])));
+            }
+            for (id, text) in super::common::mode_tokens(Mode::Probe) {
+                worker.samples.push_back((id, text.into(), vec![]));
+            }
+            worker.samples.push_back((700, "SHOW TABLES;\n</sql>".into(), vec![]));
+            worker
+        };
+        let env = QwenCoalgebraEnv::from(&MockDomainEnv::default()).prepare_for_session(config.reset_policy);
+        let init = EpisodeStep::begin_with_bank_resolution(env,
+            build_initial_qwen_prefill(prompt, config.reset_policy, &policy), config.clone(), policy.clone()).unwrap();
+        let mut tape = EpisodeReplayTape::default();
+        let sync = drive_episode_sync(init.clone(), &mut make_worker(false), |env, req| env.exec_step(req),
+            |_, _| unreachable!(), Some(&mut tape)).unwrap();
+        let asynchronous = block_on_ready(drive_episode_async(init.clone(), &mut make_worker(false),
+            |env, req| std::future::ready(env.exec_step(req)), |_, _| std::future::ready(Ok(SessionInterruptReply::ApproveWrite)), None)).unwrap();
+        assert_eq!(sync, asynchronous);
+        assert_eq!(sync, replay_episode_from_tape(init.clone(), &tape).unwrap());
+        for raw in [true, false] {
+            let (_, _, spans) = drive_episode_with_worker(&mut MockDomainEnv::default(), &mut make_worker(raw),
+                prompt, config.clone(), None, |_, _| unreachable!(), |_| {}).unwrap();
+            if !raw { assert_eq!(sync.2, spans); }
+            let thinking: Vec<_> = spans.iter().filter(|s| matches!(s.kind, EpisodeSpanKind::AssistantRelaySpan {
+                phase: RelayPhase::ThinkingBody, .. })).collect();
+            let (close, body) = thinking.split_last().unwrap();
+            assert!(body.iter().all(|s| !s.thinking_budget_forced && s.pen == PenOwner::PayloadPen));
+            assert_eq!(body.iter().flat_map(|s| s.token_ids.iter().copied()).collect::<Vec<_>>(), ids);
+            assert!(close.thinking_budget_forced);
+            assert_eq!((close.pen, close.producer_bank, close.requested_bank, close.resolved_bank),
+                (PenOwner::HarnessPen, None, CartridgeBank::ThinkingStance, CartridgeBank::Base));
+            assert_eq!(close.token_ids, [TOKEN_THINK_CLOSE]);
+            let replay = |spans: &[_]| drive_episode_replay(init.clone(), spans, Some(&family),
+                |env, req| env.exec_step(req), |_, _| unreachable!());
+            assert_eq!(replay(&spans).unwrap().0, sync.0);
+            let mut tampered = spans.clone();
+            tampered.iter_mut().find(|s| s.thinking_budget_forced).unwrap().thinking_budget_forced = false;
+            assert!(replay(&tampered).is_err());
+        }
+    }
+}
+
+#[test]
 fn postthink_raw_batch_replays_exact_ids_and_enforces_the_thinking_budget() {
     use portia_core::bpe::{TOKEN_IM_END, TOKEN_THINK_CLOSE};
     use portia_core::relay::{GenerateRawTokensReply, GenerationStopReason};
@@ -334,6 +399,7 @@ fn postthink_raw_batch_replays_exact_ids_and_enforces_the_thinking_budget() {
         };
         assert_eq!(replay(config.clone(), &wire).unwrap(), (QwenCoalgebraEnv::from(&live_env), replay_receipt));
         let mut short = config.clone();
+        short.decode_policy.thinking_budget_policy = portia_runtime::ThinkingBudgetPolicy::AbortOnBudget;
         short.decode_policy.max_thinking_tokens -= 1;
         let short_limit = short.decode_policy.max_thinking_tokens;
         assert!(matches!(

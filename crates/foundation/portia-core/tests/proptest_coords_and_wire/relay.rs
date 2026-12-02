@@ -138,6 +138,7 @@ proptest! {
 
         let mut spans = Vec::new();
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
@@ -147,6 +148,7 @@ proptest! {
             token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
         });
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::ThinkingBody,
             pen: PenOwner::PayloadPen,
@@ -158,6 +160,7 @@ proptest! {
         if use_gear_shift {
             let pbank = CartridgeBank::ExoPlan(selected_channel);
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PostModePrefill,
                 pen: PenOwner::HarnessPen,
@@ -167,6 +170,7 @@ proptest! {
                 token_ids: vec![201, 202],
             });
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PlanBody,
                 pen: PenOwner::PayloadPen,
@@ -177,6 +181,7 @@ proptest! {
             });
         }
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::PostThinkingPrefill,
             pen: PenOwner::HarnessPen,
@@ -186,6 +191,7 @@ proptest! {
             token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
         });
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
@@ -197,6 +203,7 @@ proptest! {
 
         if split_payload {
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -206,6 +213,7 @@ proptest! {
                 token_ids: body_tokens.clone(),
             });
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -218,6 +226,7 @@ proptest! {
             let mut combined_body = body_tokens.clone();
             combined_body.push(TOK_END_MESSAGE);
             spans.push(PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: spans.len(),
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -229,6 +238,7 @@ proptest! {
         }
 
         spans.push(PenSpanRecord {
+            thinking_budget_forced: false,
             step_index: spans.len(),
             phase: RelayPhase::TurnComplete,
             pen: PenOwner::HarnessPen,

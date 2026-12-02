@@ -440,6 +440,7 @@ fn build_synthetic_option_c_turns(
         payload_truncated: false,
         spans: vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -449,6 +450,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -458,6 +460,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![101, 102],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 2,
                 phase: RelayPhase::PostThinkingPrefill,
                 pen: PenOwner::HarnessPen,
@@ -467,6 +470,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 3,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -476,6 +480,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![ExoChannel::Rg.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 4,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -485,6 +490,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![201, 202, TOK_END_MESSAGE],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 5,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,
@@ -515,6 +521,7 @@ fn build_synthetic_option_c_turns(
         payload_truncated: false,
         spans: vec![
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
@@ -524,6 +531,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
@@ -533,6 +541,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![103],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 2,
                 phase: RelayPhase::PostThinkingPrefill,
                 pen: PenOwner::HarnessPen,
@@ -542,6 +551,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 3,
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
@@ -551,6 +561,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![ExoChannel::Respond.token_id()],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 4,
                 phase: RelayPhase::PayloadBody,
                 pen: PenOwner::PayloadPen,
@@ -560,6 +571,7 @@ fn build_synthetic_option_c_turns(
                 token_ids: vec![203, TOK_END_MESSAGE],
             },
             PenSpanRecord {
+                thinking_budget_forced: false,
                 step_index: 5,
                 phase: RelayPhase::TurnComplete,
                 pen: PenOwner::HarnessPen,
