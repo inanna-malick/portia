@@ -449,9 +449,69 @@ pub(in super::super) struct Starts {
     core: Prefixes,
     ordered: Prefixes,
     cte: Prefixes,
+    comma_starts: BTreeMap<String, usize>,
 }
 
 impl Starts {
+    /// After the first scalar, both the comma and the next field belong to this
+    /// frame. Share the comma and the first symbol while keeping the remainder
+    /// with its original scalar or GROUP-required return.
+    pub(in super::super) fn after_scalar(&mut self, prefix: &str, source: &str) -> String {
+        let row = Row::new(prefix, source);
+        let mut pending = vec![
+            format!("{prefix}sc_res_col {prefix}ord_ms_2"),
+            format!("{prefix}agg_res_col {prefix}ord_mm_2"),
+            format!("{prefix}group_calc_mark {prefix}ord_mm_2"),
+        ];
+        let mut branches = Arms::new();
+        while let Some(rhs) = pending.pop() {
+            for arm in choices(&rhs) {
+                let (first, rest) = arm.split_at(token_end(arm));
+                let rest = if let Some(suffix) = rest.strip_prefix('?') {
+                    pending.push(suffix.trim().to_owned());
+                    suffix
+                } else {
+                    rest
+                };
+                // Keep complete typed operands opaque. Expanding them here would
+                // open their FROM witnesses before the closing first-field token.
+                let expand = matches!(
+                    first.strip_prefix(prefix),
+                    Some(
+                        "sc_res_col" | "sc_select_value" | "agg_res_col" | "agg_proj_expr"
+                            | "agg_atom" | "group_calc_mark" | "group_calc_calc"
+                            | "group_calc_value" | "sc_arg2_window" | "sc_arg2_win_call"
+                    )
+                );
+                if expand {
+                    if let Some(body) = row.rules.get(first) {
+                        pending.extend(
+                            choices(body).into_iter().map(|choice| join(choice, rest.trim())),
+                        );
+                        continue;
+                    }
+                }
+                branches
+                    .entry(first.to_owned())
+                    .or_default()
+                    .push(rest.trim().to_owned());
+            }
+        }
+        let mut result = Vec::with_capacity(branches.len());
+        for (symbol, mut tails) in branches {
+            let next = self.comma_starts.len();
+            let id = self.comma_starts.entry(symbol).or_insert(next);
+            tails.sort_unstable();
+            tails.dedup();
+            let rhs = match tails.as_slice() {
+                [only] => only.clone(),
+                _ => format!("( {} )", tails.join(" | ")),
+            };
+            result.push(format!("pn_comma_{id} {rhs}"));
+        }
+        result.join(" | ")
+    }
+
     pub(in super::super) fn include(
         &mut self,
         prefix: &str,
@@ -475,6 +535,9 @@ impl Starts {
     }
 
     pub(in super::super) fn emit(self, out: &mut String) {
+        for (word, id) in &self.comma_starts {
+            let _ = writeln!(out, r#"pn_comma_{id}: "," {word}"#);
+        }
         let heads = [
             ("pn_core", &self.core),
             ("pn_ordered", &self.ordered),

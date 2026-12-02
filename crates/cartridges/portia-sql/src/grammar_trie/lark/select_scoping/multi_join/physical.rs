@@ -406,6 +406,13 @@ impl Sources<'_> {
                     format!("{prefix}res_col"),
                 ];
                 let tails = ["sc", "agg", "grp"].map(|kind| format!("{prefix}f_{kind}_{ending}"));
+                let first_scalar = (ending == "ord" && shared_post && grouped_field.is_some())
+                    .then(|| {
+                        let value = format!("{scalar}select_value");
+                        let unnamed = format!(r#"( "*" | {wildcard} | {value} )"#);
+                        let after_comma = starts.after_scalar(&prefix, &out[begin..]);
+                        (unnamed, value, after_comma)
+                    });
                 emit_capped_projection(
                     out,
                     &head,
@@ -414,6 +421,9 @@ impl Sources<'_> {
                     fields.each_ref().map(String::as_str),
                     tails.each_ref().map(String::as_str),
                     grouped_field.as_deref(),
+                    first_scalar.as_ref().map(|(unnamed, value, fields)| {
+                        (unnamed.as_str(), value.as_str(), fields.as_str())
+                    }),
                 );
                 heads.push(head);
             }
@@ -445,6 +455,7 @@ impl Sources<'_> {
                     [&scalar_field, &aggregate_field, &any_field],
                     tails.each_ref().map(String::as_str),
                     Some(&group_field),
+                    None,
                 );
                 cte.push(head);
             }

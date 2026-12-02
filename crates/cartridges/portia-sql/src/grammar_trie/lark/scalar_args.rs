@@ -166,7 +166,23 @@ fn emit_args(
             format!("( arg_arith_op {arg}atom )*")
         };
         let predicate = format!("K_NOT? {arg}arith {arg}cmp_tail?");
-        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? ( K_AND {predicate} ){{0,3}} ( K_OR {arg}and ){{0,3}}");
+        let (conjunctions, disjunctions) = if depth == 2 && projection {
+            // The physical field cursor often holds all candidate FROM frames.
+            // Delay the second and third boolean operators until the first is read.
+            for (name, term) in [
+                ("conjunction", format!("K_AND {predicate}")),
+                ("disjunction", format!("K_OR {arg}and")),
+            ] {
+                let _ = writeln!(out, "{arg}{name}: {term}\n{arg}{name}s: ( {arg}{name} ( {arg}{name} {arg}{name}? )? )?");
+            }
+            (format!("{arg}conjunctions"), format!("{arg}disjunctions"))
+        } else {
+            (
+                format!("( K_AND {predicate} ){{0,3}}"),
+                format!("( K_OR {arg}and ){{0,3}}"),
+            )
+        };
+        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? {conjunctions} {disjunctions}");
         let mut comparison = format!("cmp_op {arg}arith");
         let mut parenthesized = format!(r#""(" {arg}value ")""#);
         if physical_numbers {
@@ -183,7 +199,7 @@ fn emit_args(
         } else {
             "K_NOT? ADD_OP?"
         };
-        let _ = writeln!(out, "{arg}value: {value_prefix} {arg}atom {value_tail}\n{arg}and: {predicate} ( K_AND {predicate} ){{0,3}}");
+        let _ = writeln!(out, "{arg}value: {value_prefix} {arg}atom {value_tail}\n{arg}and: {predicate} {conjunctions}");
         let _ = writeln!(out, "{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
         if projection && (max_depth == 1 || depth == max_depth) {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail}");

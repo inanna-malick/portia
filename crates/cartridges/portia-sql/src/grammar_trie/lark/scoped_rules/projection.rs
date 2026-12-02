@@ -2,7 +2,7 @@
 //! relation scope. Bits 16..24 count the column position independently, including
 //! when a USING projection changes the active relation scope mid-list.
 use super::{atoms, condition_on};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 const POSITION: &str = "[16:24]";
@@ -239,7 +239,11 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
             let _ = writeln!(out, "{line}");
         }
     }
+    let mut bounded_families = HashSet::new();
     for (family, productions) in groups {
+        if productions.len() > 1 {
+            bounded_families.insert(format!("projection_{family}"));
+        }
         let _ = write!(out, "projection_{family}::_: ");
         for (index, (rhs, mut positions)) in productions.into_iter().enumerate() {
             positions.sort_unstable();
@@ -264,6 +268,13 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
         );
     }
     for ((target, arg, inherited), id) in ladders.setters {
+        // A constant position can directly enter a machine with real guarded
+        // alternatives. Only a forwarding placeholder needs a private apply rule
+        // to keep llguidance from inlining a non-identity parameter.
+        if !inherited && bounded_families.contains(&target) {
+            let _ = writeln!(out, "projection_set_{id}: {target}::{arg}");
+            continue;
+        }
         let (param, guard) = if inherited {
             ("::_", " %if le(_, 0xffffffffffffffff)")
         } else {

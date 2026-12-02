@@ -41,9 +41,11 @@ pub(super) fn emit_single_head_mealy_select(
         [sc_col, agg_col, any_col],
         [from_sc_nt, from_agg_nt, from_grp_nt],
         None,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_capped_projection(
     out: &mut String,
     stmt_rule: &str,
@@ -52,6 +54,7 @@ pub(super) fn emit_capped_projection(
     [sc_col, agg_col, any_col]: [&str; 3],
     [from_sc_nt, from_agg_nt, from_grp_nt]: [&str; 3],
     grouped_field: Option<&str>,
+    after_first_scalar: Option<(&str, &str, &str)>,
 ) {
     let marked = |k: usize| {
         grouped_field
@@ -59,9 +62,18 @@ pub(super) fn emit_capped_projection(
             .unwrap_or_default()
     };
     let first = marked(1);
+    let scalar_start = if let Some((unnamed_field, value, after_comma)) = after_first_scalar {
+        let fixed = format!("{prefix}after_first_scalar");
+        let _ = writeln!(out, "{fixed}: {from_sc_nt} | {after_comma}");
+        // OUTPUT_ALIAS owns a complete identifier. Its continuation must stay
+        // inexpensive while a straddling BPE still proposes the alias itself.
+        format!("{unnamed_field} {fixed} | {value} OUTPUT_ALIAS {prefix}ms_1")
+    } else {
+        format!("{sc_col} {prefix}ms_1")
+    };
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1{first} )"
+        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {scalar_start} | {agg_col} {prefix}ma_1{first} )"
     );
     for k in 1..cap {
         let next = k + 1;
@@ -105,6 +117,7 @@ pub(super) fn emit_subquery(
         6,
         projections,
         from.each_ref().map(String::as_str),
+        None,
         None,
     );
     let (extra_scalar, extra_exists) = if allow_correlation {
