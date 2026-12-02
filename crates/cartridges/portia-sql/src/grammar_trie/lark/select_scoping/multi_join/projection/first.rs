@@ -439,15 +439,18 @@ impl Starts {
         &mut self,
         prefix: &str,
         source: &str,
+        with_join: bool,
         with_cte: bool,
     ) -> String {
         let row = Row::new(prefix, source);
-        row.head(&format!("{prefix}core"), Phase::FirstSymbol, &mut self.core);
-        row.head(
-            &format!("{prefix}ord"),
-            Phase::Projection,
-            &mut self.ordered,
-        );
+        if with_join {
+            row.head(&format!("{prefix}core"), Phase::FirstSymbol, &mut self.core);
+            row.head(
+                &format!("{prefix}ord"),
+                Phase::Projection,
+                &mut self.ordered,
+            );
+        }
         if with_cte {
             row.head(&format!("{prefix}cte"), Phase::CteProjection, &mut self.cte);
         }

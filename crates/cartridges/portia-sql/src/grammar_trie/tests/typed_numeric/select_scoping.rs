@@ -440,6 +440,8 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
         ("SELECT freight_bins.freight_bins_only FROM shipments AS freight_bins;", false),
         ("WITH freight_bins AS (SELECT id FROM shipments) SELECT freight_bins.id FROM freight_bins;", true),
         ("WITH readings AS (SELECT id FROM shipments) SELECT freight_bins.id FROM readings;", false),
+        ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM shipments WHERE shipments_only>0) SELECT value_key,priority FROM ranks;", true),
+        ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM dispatches WHERE dispatches_only>0) SELECT value_key,priority FROM ranks;", false),
     ] {
         assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
         let verdict = verifier.verify_str_with_item_ceiling(sql, 35_000).unwrap();
