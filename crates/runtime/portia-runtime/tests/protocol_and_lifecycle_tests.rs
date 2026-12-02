@@ -470,7 +470,7 @@ for line in sys.stdin:
             client
                 .lock()
                 .unwrap()
-                .query_stdio_worker(&WorkerRequest::RuntimeMetadata)
+                .query_stdio_worker(&WorkerRequest::RuntimeMetadata { include_installed_substrate: false })
                 .unwrap();
 
             let specs = vec![portia_core::relay::protocol::ExoIsaTurnRequestSpec::default()];

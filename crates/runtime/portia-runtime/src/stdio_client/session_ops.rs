@@ -11,6 +11,7 @@ use crate::episode::drive_single_relay_turn;
 use crate::error::{Result, WorkerLaunchError};
 use portia_arch::model_identity::{normalize_model_identifier, resolve_model_family};
 use portia_arch::model_identity::{verify_measured_worker_hello, InspectedCartridge};
+use portia_arch::wire::deployment::InstalledSubstrate;
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
@@ -186,11 +187,12 @@ impl StdioQwenWorkerClient {
     }
 
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
-        match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
+        match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata { include_installed_substrate: false })? {
             WorkerResponse::RuntimeMetadata {
                 provenance,
                 available_banks,
                 executable_ready,
+                ..
             } => self.apply_handshake_metadata(
                 requested_model,
                 provenance,
@@ -202,6 +204,54 @@ impl StdioQwenWorkerClient {
             }
             .into()),
         }
+    }
+
+    /// Ask the resident worker for the content identity of the checkpoint it loaded. This is
+    /// an opt-in full shard measurement and does not advance the active KV slot.
+    pub fn measured_installed_substrate(&mut self) -> Result<InstalledSubstrate> {
+        let mismatch = |detail: &str| WorkerLaunchError::MeasuredHelloMismatch {
+            detail: detail.into(),
+        };
+        let reply = self.query_stdio_worker(&WorkerRequest::RuntimeMetadata {
+            include_installed_substrate: true,
+        })?;
+        let WorkerResponse::RuntimeMetadata {
+            mut provenance,
+            available_banks,
+            executable_ready: true,
+            installed_substrate: Some(installed),
+        } = reply else {
+            return Err(mismatch("capture requires an executable worker with an installed substrate receipt").into());
+        };
+        // Handshake normalizes this one caller-side label, which can be a remote launch alias.
+        provenance.requested_model.clone_from(&self.provenance.requested_model);
+        let inventory_matches = match &self.mounted_cartridge {
+            MountedCartridgeState::UnpatchedBaseTrunk => available_banks.is_empty(),
+            MountedCartridgeState::LoadedManifest { available_banks: expected } => &available_banks == expected,
+            MountedCartridgeState::Released(release) => {
+                available_banks == release.routing.steered_banks && installed == release.installed_substrate
+            }
+            MountedCartridgeState::ShellWorkerAllBanks => false,
+        };
+        if !self.executable_ready || !provenance.actual_model_loaded
+            || provenance.model_mismatch_override || provenance != self.provenance || !inventory_matches
+        {
+            return Err(mismatch("capture worker identity or bank inventory differs from its measured handshake").into());
+        }
+        let hello = provenance.measured_hello.as_ref()
+            .ok_or_else(|| mismatch("capture worker lacks measured hello"))?;
+        let valid_sha = portia_core::provenance::is_valid_sha256_hex;
+        if !provenance.effective_tokenizer_sha256.as_deref().is_some_and(valid_sha)
+            || (provenance.cartridge_mounted && (!provenance.cartridge_sha256.as_deref().is_some_and(valid_sha)
+                || !hello.mounted_banks_sha256.as_deref().is_some_and(valid_sha)))
+            || installed.files.get("config.json") != Some(&hello.config_sha256)
+            || installed.worker_tokenizer_sha256 != hello.tokenizer_sha256
+            || installed.base_intermediate_size != hello.intermediate_size
+        {
+            return Err(mismatch("installed substrate differs from the loaded checkpoint, tokenizer or cartridge").into());
+        }
+        installed.validate().map_err(|e| mismatch(&e.to_string()))?;
+        Ok(installed)
     }
 
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: Option<&Path>) -> Result<()> {
