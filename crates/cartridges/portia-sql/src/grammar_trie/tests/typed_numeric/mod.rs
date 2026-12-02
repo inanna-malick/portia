@@ -1152,7 +1152,7 @@ fn wide_using_paths_only_expose_qualifiers_already_consumed() {
     ).unwrap();
     for tier in [ReadGrammarTier::StrictContextFree, ReadGrammarTier::AnalyticalWithCteAndAliases] {
         let grammar = specialize_portable_lark_for_schemas_with_tier(&schemas, "start: select_stmt \";\"", Mode::Read, SqlDialectKind::Sqlite, &[], None, tier);
-        let verifier = GrammarVerifier::with_limits(tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)), limits.clone()).unwrap();
+        let verifier = GrammarVerifier::with_limits(tokenizer.clone(), GrammarUnderTest::Lark(extract_lark(grammar)), limits.clone()).unwrap_or_else(|error| panic!("{tier:?} USING grammar: {error}"));
         for sql in [
             "SELECT acct_id FROM accounts JOIN links USING (acct_id) WHERE links.zone_id = acct_id;",
             "SELECT acct_id FROM parcels JOIN accounts ON parcels.weight = accounts.credits JOIN links USING (acct_id) JOIN bins ON bins.volume = acct_id;",
