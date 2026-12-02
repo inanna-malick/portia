@@ -259,6 +259,232 @@ fn verify_nested_view_and_cascade(db: &SqlxMultiDbBackend, target: DbTarget) {
     assert!(!driver.task_epistemic_phase().commit.awaiting_verification());
 }
 
+/// Exercise the same read-only backend that returns candidate rows to the SQL driver.
+fn verify_native_aggregate_inputs(db: &SqlxMultiDbBackend, dialect: SqlDialectKind) {
+    use portia_sql::{NullElimination, SqlStreamLimitHit};
+
+    db.execute_raw_setup(
+        "CREATE TABLE aggregate_sample (id INTEGER PRIMARY KEY, v DOUBLE PRECISION)",
+    )
+    .unwrap();
+    db.execute_raw_setup("INSERT INTO aggregate_sample VALUES (1,2),(2,NULL),(3,4),(4,19)")
+        .unwrap();
+    for (function, expected, empty) in [
+        ("AVG", 3.0, None),
+        ("SUM", 6.0, None),
+        ("COUNT", 2.0, Some(0.0)),
+    ] {
+        for (filter, value, witness) in [
+            ("id <= 3", Some(expected), NullElimination::Eliminated),
+            ("id IN (1,3)", Some(expected), NullElimination::NoNullSeen),
+            ("id = 2", empty, NullElimination::Eliminated),
+            ("id < 0", empty, NullElimination::NoNullSeen),
+        ] {
+            let sql = format!(
+                "SELECT {function}(v) AS aggregate_result FROM aggregate_sample WHERE {filter}"
+            );
+            let result = db
+                .query_readonly(&sql, SqlQueryBudget::default(), None)
+                .unwrap();
+            assert_eq!(result.null_elimination, witness, "{dialect:?}: {sql}");
+            assert_eq!(result.columns, ["aggregate_result"], "{sql}");
+            assert_eq!(result.rows.len(), 1, "{sql}");
+            assert_eq!(result.rows[0].len(), 1, "{sql}");
+            let actual = &result.rows[0][0];
+            assert_eq!(actual.is_null(), value.is_none(), "{sql}: {actual}");
+            assert_eq!(actual.as_f64(), value, "{sql}: {actual}");
+        }
+    }
+    let count = db
+        .query_readonly(
+            "SELECT COUNT(*) FROM aggregate_sample",
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(count.rows, [[serde_json::json!(4)]]);
+    assert_eq!(count.null_elimination, NullElimination::Unobserved);
+
+    // A hidden counter must neither consume the visible byte budget nor attest an incomplete read.
+    let sql = "SELECT SUM(v) AS total FROM aggregate_sample";
+    let run_with_budget = |max_materialized_bytes| {
+        db.query_readonly(
+            sql,
+            SqlQueryBudget {
+                max_materialized_bytes,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let complete = run_with_budget(8);
+    assert_eq!(complete.rows, [[serde_json::json!(25.0)]]);
+    assert_eq!(complete.null_elimination, NullElimination::Eliminated);
+    assert_eq!(complete.limit_hit, None);
+    let truncated = run_with_budget(7);
+    assert!(truncated.rows.is_empty());
+    assert!(matches!(
+        truncated.limit_hit,
+        Some(SqlStreamLimitHit::MaxBytes { .. })
+    ));
+    assert_eq!(truncated.null_elimination, NullElimination::Unobserved);
+
+    // Each native function increments session-local state once, returns NULL on the
+    // second call and throws on a fourth. No durable database state is touched by the read.
+    let tick_function = match dialect {
+        SqlDialectKind::Postgres => {
+            r#"
+            CREATE FUNCTION portia_aggregate_tick(INTEGER) RETURNS DOUBLE PRECISION
+            LANGUAGE plpgsql VOLATILE AS $$
+            DECLARE calls INTEGER;
+            BEGIN
+                calls := COALESCE(NULLIF(current_setting('portia.aggregate_calls', true), ''), '0')::INTEGER + 1;
+                PERFORM set_config('portia.aggregate_calls', calls::TEXT, true);
+                IF calls > 3 THEN RAISE EXCEPTION 'duplicate aggregate operand evaluation'; END IF;
+                RETURN NULLIF(calls, 2);
+            END $$"#
+        }
+        SqlDialectKind::MySql => {
+            r#"
+            CREATE FUNCTION portia_aggregate_tick(input_id INTEGER) RETURNS DOUBLE
+            NOT DETERMINISTIC NO SQL
+            BEGIN
+                SET @portia_aggregate_calls = COALESCE(@portia_aggregate_calls, 0) + 1;
+                IF @portia_aggregate_calls > 3 THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'duplicate aggregate operand evaluation';
+                END IF;
+                RETURN NULLIF(@portia_aggregate_calls, 2);
+            END"#
+        }
+        SqlDialectKind::Sqlite => unreachable!("this fixture is for the two server backends"),
+    };
+    db.execute_raw_setup(tick_function).unwrap();
+    let volatile = db
+        .query_readonly(
+            "SELECT SUM(portia_aggregate_tick(id)) AS total FROM aggregate_sample WHERE id <= 3",
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(volatile.columns, ["total"]);
+    assert_eq!(volatile.rows, [[serde_json::json!(4.0)]]);
+    assert_eq!(volatile.null_elimination, NullElimination::Unobserved);
+
+    db.execute_raw_setup("CREATE VIEW aggregate_view AS SELECT v FROM aggregate_sample")
+        .unwrap();
+    let view = db
+        .query_readonly("SELECT SUM(v) FROM aggregate_view", Default::default(), None)
+        .unwrap();
+    assert_eq!(view.rows, [[serde_json::json!(25.0)]]);
+    assert_eq!(view.null_elimination, NullElimination::Unobserved);
+
+    let session = SqlxMultiDbBackend::open(db.target().clone()).unwrap();
+    match session.pool() {
+        portia_sql::LiveSqlxPool::Postgres(pool) => verify_aggregate_counter(&session, pool),
+        portia_sql::LiveSqlxPool::MySql(pool) => verify_aggregate_counter(&session, pool),
+        portia_sql::LiveSqlxPool::Sqlite(_) => unreachable!("server fixture"),
+    }
+}
+
+fn verify_aggregate_counter<DB: sqlx::Database>(session: &SqlxMultiDbBackend, pool: &sqlx::Pool<DB>) {
+    // Setup, the public read-only query and the final independent counter read
+    // must share one server session. Reserve every other connection in this private pool.
+    let (release, returned) = session.block_on(async {
+        let mut reserved = Vec::new();
+        for _ in 1..pool.options().get_max_connections() {
+            reserved.push(pool.acquire().await.unwrap());
+        }
+        // SQLx returns connections asynchronously on the runtime that owns this pool.
+        let (release, done) = tokio::sync::oneshot::channel::<()>();
+        let returned = tokio::spawn(async move {
+            let _ = done.await;
+            drop(reserved);
+        });
+        (release, returned)
+    });
+    let dialect = session.dialect();
+    let (advance, seed, read_counter, optimization_sensitive) = match dialect {
+        SqlDialectKind::Postgres => {
+            let statement_text = session.query_readonly(
+                "SELECT COUNT(CASE WHEN current_query() LIKE 'SELECT COUNT(%' THEN id END) FROM aggregate_sample",
+                Default::default(),
+                None,
+            ).unwrap();
+            assert_eq!(statement_text.rows, [[serde_json::json!(4)]]);
+            assert_eq!(statement_text.null_elimination, portia_sql::NullElimination::Unobserved);
+            session
+                .execute_raw_setup("CREATE TEMP SEQUENCE portia_aggregate_seq MINVALUE 0 START 1")
+                .unwrap();
+            (
+                "nextval('pg_temp.portia_aggregate_seq')",
+                "SELECT setval('pg_temp.portia_aggregate_seq', 0, true)",
+                "SELECT currval('pg_temp.portia_aggregate_seq')",
+                "SELECT MIN(id) FROM aggregate_sample WHERE nextval('pg_temp.portia_aggregate_seq') > 0",
+            )
+        }
+        SqlDialectKind::MySql => {
+            (
+                "LAST_INSERT_ID(LAST_INSERT_ID() + 1)",
+                "SELECT LAST_INSERT_ID(0)",
+                "SELECT LAST_INSERT_ID()",
+                "SELECT COUNT(COALESCE(LAST_INSERT_ID(9), 0)) FROM aggregate_sample",
+            )
+        }
+        SqlDialectKind::Sqlite => unreachable!("this fixture is for the two server backends"),
+    };
+    // The same original statement and seeded session establish the server's actual
+    // optimization behavior. MIN can finish on the first indexed row, and COUNT can
+    // skip a statically non-null expression. Either behavior must survive observation.
+    let compare_original = |sql: &str, witness| {
+        session.execute_raw_setup(seed).unwrap();
+        let original = raw_readonly_cells(session, sql);
+        let original_counter = raw_readonly_cells(session, read_counter);
+
+        session.execute_raw_setup(seed).unwrap();
+        let inspected = session.query_readonly(sql, Default::default(), None).unwrap();
+        assert_eq!(inspected.rows, [original], "{dialect:?}: {sql}");
+        assert_eq!(inspected.null_elimination, witness, "{dialect:?}: {sql}");
+        let final_counter = raw_readonly_cells(session, read_counter);
+        assert_eq!(final_counter, original_counter, "{dialect:?}: {sql}");
+        eprintln!("{dialect:?} original vs inspected {sql}: {:?}, counter {final_counter:?}, {witness:?}", inspected.rows);
+        (inspected.rows, final_counter)
+    };
+    compare_original(optimization_sensitive, portia_sql::NullElimination::Unobserved);
+    let (rows, counter) = compare_original(
+        &format!("SELECT COUNT(CASE WHEN {advance} = 2 THEN NULL ELSE 1 END) FROM aggregate_sample WHERE id <= 3"),
+        portia_sql::NullElimination::Eliminated,
+    );
+    assert_eq!(rows, [[serde_json::json!(2)]]);
+    assert_eq!(counter, [serde_json::json!(3)]);
+    drop(release);
+    session.block_on(returned).unwrap();
+}
+
+/// Read the original SQL text with the same driver and transaction access as the public backend.
+fn raw_readonly_cells(session: &SqlxMultiDbBackend, sql: &str) -> Vec<serde_json::Value> {
+    use portia_sql::backend::{decode_mysql_row_cells, decode_postgres_row_cells};
+    session.block_on(async {
+        match session.pool() {
+            portia_sql::LiveSqlxPool::Postgres(pool) => {
+                let mut tx = pool.begin_with("BEGIN TRANSACTION READ ONLY").await.unwrap();
+                let row = sqlx::raw_sql(sql).fetch_one(&mut *tx).await.unwrap();
+                let (cells, _) = decode_postgres_row_cells(&row).unwrap();
+                tx.rollback().await.unwrap();
+                cells
+            }
+            portia_sql::LiveSqlxPool::MySql(pool) => {
+                let mut tx = pool.begin_with("START TRANSACTION READ ONLY").await.unwrap();
+                let row = sqlx::raw_sql(sql).fetch_one(&mut *tx).await.unwrap();
+                let (cells, _) = decode_mysql_row_cells(&row).unwrap();
+                tx.rollback().await.unwrap();
+                cells
+            }
+            portia_sql::LiveSqlxPool::Sqlite(_) => unreachable!("server fixture"),
+        }
+    })
+}
+
 #[test]
 fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server() {
     let (_container, root_url, host_port) =
@@ -315,6 +541,7 @@ fn live_mariadb_guarded_write_reports_direct_rows_and_leaves_triggers_to_server(
         }
     };
 
+    verify_native_aggregate_inputs(&admin, SqlDialectKind::MySql);
     external_ddl_reopens_server_discovery(&admin, DbTarget::MySqlUrl(root_url.clone()));
     verify_nested_view_and_cascade(&admin, DbTarget::MySqlUrl(root_url));
     for ddl in [
@@ -410,6 +637,7 @@ fn live_postgres_deferred_constraint_trigger_appears_in_receipt() {
         }
     };
 
+    verify_native_aggregate_inputs(&pg, SqlDialectKind::Postgres);
     external_ddl_reopens_server_discovery(&pg, DbTarget::PostgresUrl(pg_url.clone()));
     verify_nested_view_and_cascade(&pg, DbTarget::PostgresUrl(pg_url));
     pg.execute_raw_setup(

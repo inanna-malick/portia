@@ -412,6 +412,7 @@ pub(super) fn observed(
                 joined.push((
                         sql,
                         WireVisiblePage {
+                            null_elimination: Default::default(),
                             relation,
                             rows_truncated: false,
                         },
@@ -456,6 +457,7 @@ mod tests {
             sql: "UPDATE moves SET receipt=11 WHERE id=100; INSERT INTO receipts VALUES(13,1);".into(),
         });
         let page = |sql| WireVisiblePage {
+            null_elimination: Default::default(),
             relation: query_sqlite_relation(&db, sql).unwrap(), rows_truncated: false,
         };
         let receipts = "SELECT r.id,r.bay FROM receipts r JOIN bays b ON r.bay=b.id WHERE b.name='Oak'";
@@ -493,6 +495,7 @@ mod tests {
         let child = "SELECT pk,active FROM endpoints WHERE team=1 ORDER BY pk";
         let reference = "SELECT pk,active FROM endpoints JOIN teams ON teams.id=endpoints.team WHERE teams.name='Blue' ORDER BY pk";
         let page = |sql| WireVisiblePage {
+            null_elimination: Default::default(),
             relation: query_sqlite_relation(&db, sql).unwrap(),
             rows_truncated: false,
         };
@@ -533,6 +536,7 @@ mod tests {
             let pages: Vec<_> = queries
                 .iter()
                 .map(|sql| WireVisiblePage {
+                    null_elimination: Default::default(),
                     relation: query_sqlite_relation(&db, sql).unwrap(),
                     rows_truncated: truncated,
                 })

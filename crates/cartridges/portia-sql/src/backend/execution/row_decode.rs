@@ -108,7 +108,13 @@ pub fn decode_sqlite_row_cells(row: &SqliteRow) -> Result<(Vec<serde_json::Value
 
 /// Decode a live [`PgRow`] into `(values, row_approx_bytes)`.
 pub fn decode_postgres_row_cells(row: &PgRow) -> Result<(Vec<serde_json::Value>, usize)> {
-    let col_count = row.columns().len();
+    decode_postgres_prefix(row, row.columns().len())
+}
+
+pub(super) fn decode_postgres_prefix(
+    row: &PgRow,
+    col_count: usize,
+) -> Result<(Vec<serde_json::Value>, usize)> {
     let mut vals = Vec::with_capacity(col_count);
     let mut row_bytes: usize = 0;
 
@@ -172,7 +178,13 @@ pub fn decode_postgres_row_cells(row: &PgRow) -> Result<(Vec<serde_json::Value>,
 
 /// Decode a live [`MySqlRow`] into `(values, row_approx_bytes)`.
 pub fn decode_mysql_row_cells(row: &MySqlRow) -> Result<(Vec<serde_json::Value>, usize)> {
-    let col_count = row.columns().len();
+    decode_mysql_prefix(row, row.columns().len())
+}
+
+pub(super) fn decode_mysql_prefix(
+    row: &MySqlRow,
+    col_count: usize,
+) -> Result<(Vec<serde_json::Value>, usize)> {
     let mut vals = Vec::with_capacity(col_count);
     let mut row_bytes: usize = 0;
 

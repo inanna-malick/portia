@@ -37,7 +37,7 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
     let cells: Vec<_> = values.iter().map(|v| vec![serde_json::Value::from(*v)]).collect();
     for name in names {
         let cols = vec![name.to_owned()];
-        let body = format_psql_read_body(&cols, &cells, cells.len(), false, false, None, None);
+        let body = format_psql_read_body(&cols, &cells, cells.len(), false, false, None, None, Default::default());
         let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, &body);
         assert_eq!(wire.matches("</tool_response>").count(), 1);
         let ParsedSqlToolResponse::ReadOk { relation, .. } = parse_sql_tool_response_wire(&wire).unwrap() else {
@@ -48,7 +48,7 @@ fn psql_alias_and_cell_round_trip_through_the_observation_envelope() {
     }
     let cols = vec!["same".into(), "same".into()];
     let repeat = crate::session::observation::RepeatedRead { prior_row_count: 0, unread_probed_tables: vec!["first\nsecond".into()] };
-    let body = format_psql_read_body(&cols, &[], 0, false, false, Some(&repeat), None);
+    let body = format_psql_read_body(&cols, &[], 0, false, false, Some(&repeat), None, Default::default());
     assert!(body.lines().next().unwrap().contains(r#""first\nsecond""#));
     let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, &body);
     let ParsedSqlToolResponse::ReadOk { relation, repeated_unchanged, .. } = parse_sql_tool_response_wire(&wire).unwrap() else { panic!("expected empty read"); };
@@ -94,10 +94,10 @@ fn read_byte_budget_accounts_for_escape_expansion_before_disclosing_a_row() {
     let columns = vec!["note".into()];
     let value = serde_json::Value::from("\u{200b}".repeat(512));
     let raw = vec![vec![value]; 16];
-    let visible = project_wire_read_cells(&columns, &raw, 50, raw.len(), false).unwrap();
+    let visible = project_wire_read_cells(&columns, &raw, 50, raw.len(), false, Default::default()).unwrap();
     assert!(!visible.is_empty() && visible.len() < raw.len());
     for (rows, fits) in [(visible.as_slice(), true), (&raw[..visible.len()+1], false)] {
-        let body = format_psql_read_body(&columns, rows, raw.len(), true, false, None, None);
+        let body = format_psql_read_body(&columns, rows, raw.len(), true, false, None, None, Default::default());
         let wire = portia_core::ObservationWireChunk::from_tool_response_text(Mode::Read, &body);
         assert_eq!(wire.len() <= MAX_WIRE_OBSERVATION_BYTES, fits);
     }
@@ -590,4 +590,72 @@ fn schema_change_while_waiting_for_approval_requires_redisclosure() {
     assert!(driver.execute_turn(Mode::Probe, "DESCRIBE items;", |_| unreachable!()).ok);
     let applied = driver.execute_turn(Mode::Write, update, |_| Ok(portia_core::SessionInterruptReply::ApproveWrite));
     assert!(applied.ok && applied.write_commit_receipt.is_some(), "{applied:?}");
+}
+
+#[test]
+fn null_elimination_follows_the_inputs_to_the_sqlite_aggregate() {
+    use crate::{NullElimination, session::{format_observation_wire_chunk, parse_sql_tool_response_wire, ParsedSqlToolResponse}};
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, s TEXT COLLATE NOCASE);
+         INSERT INTO t VALUES (1,1,4,'b'), (2,1,NULL,NULL), (3,2,2,'A'), (4,2,6,'a');
+         CREATE TABLE detail(id INTEGER PRIMARY KEY, val INTEGER);
+         INSERT INTO detail VALUES(1,7);",
+        portia_core::SessionWritePolicy::ConfirmWrites,
+    ).unwrap();
+    driver.mark_all_tables_probed().unwrap();
+    for (sql, expected) in [
+        ("SELECT AVG(v), SUM(v), MIN(v), MAX(v), COUNT(v) FROM t", true),
+        ("SELECT COUNT(DISTINCT v) FROM t", true),
+        ("SELECT id FROM t WHERE id > (SELECT AVG(v) FROM t)", true),
+        ("SELECT id FROM t WHERE id IN (SELECT MIN(v) FROM t GROUP BY g)", true),
+        ("SELECT g FROM (SELECT g, SUM(v) AS total FROM t GROUP BY g) AS totals WHERE total > 0", true),
+        ("WITH counts AS (SELECT g, COUNT(DISTINCT v) AS n FROM t GROUP BY g) SELECT g FROM counts WHERE n > 1", true),
+        ("SELECT g FROM t GROUP BY g HAVING SUM(v) > 100", true),
+        ("SELECT g, SUM(v) FROM t GROUP BY g ORDER BY g", true),
+        ("SELECT SUM(v) FILTER (WHERE id = 2) FROM t", true),
+        ("SELECT SUM(v) FILTER (WHERE g = 2) FROM t", false),
+        ("SELECT COUNT(detail.val) FROM t LEFT JOIN detail ON t.id = detail.id", true),
+        ("SELECT SUM(v) FROM t WHERE id = 2", true),
+        ("SELECT SUM(v) FROM t WHERE id = 200", false),
+        ("SELECT AVG(v) FROM t WHERE v IS NOT NULL", false),
+        ("SELECT SUM(COALESCE(v,0)) FROM t", false),
+        ("SELECT COUNT(*) FROM t", false),
+        ("SELECT min(v,2), max(v,2) FROM t", false),
+        ("SELECT SUM(v) FROM t LIMIT 0", false),
+        ("SELECT COUNT(CASE WHEN id = 2 THEN NULL ELSE abs(random() % 10) END) FROM t", true),
+    ] {
+        let obs = driver.execute_read("read".into(),sql);
+        assert!(obs.ok, "{sql}: {:?}", obs.error);
+        assert_eq!(obs.null_elimination == Some(NullElimination::Eliminated), expected, "{sql}");
+        let wire = format_observation_wire_chunk(&obs).unwrap();
+        assert_eq!(wire.lines().filter(|line| *line == NullElimination::WARNING).count(), usize::from(expected), "{sql}");
+        let ParsedSqlToolResponse::ReadOk { null_elimination, .. } = parse_sql_tool_response_wire(&wire).unwrap() else { panic!("expected Read: {wire}") };
+        assert_eq!(null_elimination == NullElimination::Eliminated, expected);
+    }
+    let line = NullElimination::WARNING;
+    let sql = format!("SELECT '{line}' AS \"{line}\"");
+    let obs = driver.execute_read("literal".into(), &sql);
+    assert!(obs.ok, "{:?}", obs.error);
+    let wire = format_observation_wire_chunk(&obs).unwrap();
+    assert!(!wire.lines().any(|text| text == line));
+    let ParsedSqlToolResponse::ReadOk { null_elimination, relation, .. } = parse_sql_tool_response_wire(&wire).unwrap() else { panic!("expected Read") };
+    assert_eq!(null_elimination, NullElimination::Unobserved);
+    assert_eq!(relation.columns, [line]);
+    let mut probe = DriverObservation::ok_probe("ddl", 0, Default::default(), vec![], vec![], Default::default(), format!("-- catalog\n{line}"));
+    probe.session_read_only = true;
+    let encoded = format_observation_wire_chunk(&probe).unwrap();
+    assert_eq!(parse_sql_tool_response_wire(&encoded).unwrap(), ParsedSqlToolResponse::ProbeOk { ddl_or_catalog: format!("-- catalog\n{line}") });
+    let obs = driver.execute_read("collation".into(), "SELECT MIN(s), MAX(s), COUNT(DISTINCT s) FROM t");
+    assert!(obs.ok, "{:?}", obs.error);
+    assert_eq!(obs.null_elimination, Some(NullElimination::Eliminated));
+    assert_eq!(obs.rows[0], vec![serde_json::json!("A"), serde_json::json!("b"), serde_json::json!(2)]);
+    assert_eq!(obs.columns, ["MIN(s)", "MAX(s)", "COUNT(DISTINCT s)"]);
+    let ordered = driver.backend().query_readonly(
+        "SELECT g, SUM( v ) FROM t GROUP BY g ORDER BY \"SUM( v )\" DESC", Default::default(), None,
+    ).unwrap();
+    assert_eq!(ordered.rows[0][0], serde_json::json!(2));
+    assert_eq!(ordered.null_elimination, NullElimination::Eliminated);
+    let predicate = driver.execute_read("collation".into(), "SELECT MIN(s) = 'a' FROM t");
+    assert_eq!(predicate.rows, vec![vec![serde_json::json!(0)]]);
+    assert_eq!(predicate.null_elimination, Some(NullElimination::Eliminated));
 }

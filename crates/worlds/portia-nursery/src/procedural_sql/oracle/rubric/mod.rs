@@ -621,8 +621,7 @@ mod tests {
     fn read_column_wire(column: &str, cells: impl IntoIterator<Item = serde_json::Value>) -> String {
         let rows: Vec<_> = cells.into_iter().map(|cell| vec![cell]).collect();
         let body = portia_sql::session::format_psql_read_body(
-            &[column.to_owned()], &rows, rows.len(), false, false, None, None,
-        );
+            &[column.to_owned()], &rows, rows.len(), false, false, None, None, Default::default());
         portia_runtime::ObservationWireChunk::from_tool_response_text(Mode::Read, &body).into_string()
     }
 

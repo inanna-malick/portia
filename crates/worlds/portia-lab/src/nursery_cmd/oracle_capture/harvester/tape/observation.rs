@@ -28,6 +28,8 @@ enum ToolKind {
 pub(in crate::nursery_cmd) struct ToolOutcome {
     #[serde(default,skip_serializing_if="Option::is_none")]
     session_read_only: Option<bool>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    null_elimination: Option<portia_sql::NullElimination>,
     kind: ToolKind,
     rows_affected: usize,
     visible_rows: usize,
@@ -44,14 +46,16 @@ impl ToolOutcome {
             self.wire_sha256 == format!("{:x}", Sha256::digest(wire.as_bytes())),
             "driver receipt wire hash mismatch"
         );
+        ensure!(self.kind == ToolKind::Read || self.null_elimination.is_none(),
+            "aggregate evidence requires a Read receipt");
         let parsed = parse_sql_tool_response_wire(wire).map_err(anyhow::Error::msg)?;
         let valid = match parsed {
             ParsedSqlToolResponse::ReadOk {
                 relation,
                 rows_truncated,
-                ..
+                null_elimination, ..
             } => {
-                self.kind == ToolKind::Read
+                self.null_elimination.unwrap_or_default().on_wire() == null_elimination && self.kind == ToolKind::Read
                     && self.visible_rows == relation.rows.len()
                     && self.visible_rows <= self.rows_affected
                     && self.read_completeness.is_some_and(|read| {
@@ -60,8 +64,8 @@ impl ToolOutcome {
                     })
                     && (!self.complete || self.rows_affected == self.visible_rows)
             }
-            ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { .. } => {
-                self.kind == ToolKind::Read
+            ParsedSqlToolResponse::ReadAbortedBeforeFirstRow { null_elimination, .. } => {
+                self.null_elimination.unwrap_or_default().on_wire() == null_elimination && self.kind == ToolKind::Read
                     && !self.complete
                     && self.visible_rows == 0
                     && self.rows_affected == 0
@@ -205,6 +209,7 @@ impl ToolReceipt {
             outcome: ToolOutcome {
                 session_read_only: Some(obs.session_read_only),
                 kind,
+                null_elimination: obs.null_elimination,
                 rows_affected: obs.rows_affected,
                 visible_rows,
                 complete,
@@ -237,7 +242,7 @@ mod tests {
     fn one_row_wire_rejects_zero_visible_rows_and_an_invented_driver_total() {
         let wire = "<|im_start|>user\n<tool_response>\nid\n--\n1\n(1 row)\n</tool_response><|im_end|>\n";
         let mut receipt = ToolOutcome {
-            session_read_only:None, kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
+            null_elimination: None, session_read_only:None, kind: ToolKind::Read, rows_affected: 1, visible_rows: 1, complete: true,
             read_completeness: Some(ReadCompleteness::CompleteRows { count: NonZeroUsize::new(1).unwrap() }),
             operation: None, wire_sha256: format!("{:x}", Sha256::digest(wire.as_bytes())),
         };

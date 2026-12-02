@@ -162,7 +162,7 @@ def _decode_spans(raw_spans, tokenizer):
 
 def _verify_observation(wire, receipt, source_mode=None):
     """Reconcile the compact Rust outcome with the public SQL driver's protocol fields."""
-    from .wire_templates import OBS_OPEN, OBS_CLOSE
+    from .wire_templates import OBS_OPEN, OBS_CLOSE, psql_read_count, sql_read_lines
     if (not wire.startswith(OBS_OPEN) or not wire.endswith(OBS_CLOSE)
             or sha256(wire.encode()).hexdigest() != receipt.get('wire_sha256')):
         raise ValueError('observation receipt differs from the worker-consumed tool wire')
@@ -174,13 +174,11 @@ def _verify_observation(wire, receipt, source_mode=None):
     eof = receipt['read_completeness']
     truncated = aborted = False
     count = total = None
-    lines = body.split('\n')
-    if lines[-1] == '-- session_access: READ_ONLY (writes disabled)':
-        lines.pop()
-    if lines and lines[-1].startswith('-- session_tx: committed '):
-        lines.pop()
-    if lines and lines[0].startswith('-- repeated unchanged read ('):
-        lines.pop(0)
+    lines, eliminated = sql_read_lines(body)
+    evidence = receipt.get('null_elimination')
+    if evidence not in (None, 'unobserved', 'no_null_seen', 'eliminated') or (
+            (evidence == 'eliminated') != eliminated or (kind != 'read' and evidence is not None)):
+        raise ValueError('SQLSTATE disagrees with aggregate argument evidence')
     if not lines:
         raise ValueError('SQL observation has no public result body')
     first = lines[0].strip()
@@ -198,18 +196,10 @@ def _verify_observation(wire, receipt, source_mode=None):
             raise ValueError('write operation or count disagrees with public wire')
     elif (len(lines) >= 3 and re.fullmatch(r'-+(?:\+-+)*', lines[1].strip())) or (
             len(lines) == 1 and first.startswith(('-- (0 rows)', '-- (showing 0 '))):
-        footer = lines[-1].strip().removeprefix('-- ')
-        if (normal := re.fullmatch(r'\(([0-9]+) (row|rows)\)', footer)):
-            count, total = int(normal[1]), int(normal[1])
-            if (count == 1) != (normal[2] == 'row'):
-                raise ValueError('invalid read footer cardinality')
-        elif (limited := re.fullmatch(r'\(showing ([0-9]+)(?: of ([0-9]+))? rows, truncated\)', footer)):
-            count, truncated = int(limited[1]), True
-            total = int(limited[2]) if limited[2] is not None else None
-        else:
-            raise ValueError('missing physical read row-count footer')
-        if count != max(0, len(lines) - 3):
-            raise ValueError('public SQL data rows differ from the row-count footer')
+        result = psql_read_count(lines)
+        if result is None:
+            raise ValueError('missing or malformed physical read row-count footer')
+        count, total, truncated = result
         expected = 'read'
     elif first.startswith(('-- ', 'CREATE TABLE ', 'CREATE VIEW ')):
         expected = ('describe' if any(line.startswith(('CREATE TABLE ', 'CREATE VIEW ')) for line in lines)

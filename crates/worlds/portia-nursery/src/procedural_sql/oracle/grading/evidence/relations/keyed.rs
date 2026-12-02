@@ -237,6 +237,7 @@ mod tests {
         let bills = "SELECT i.receivable_key AS bill_id, i.balance_cents FROM account_invoices i JOIN client_workspaces w ON w.workspace_key=i.workspace_key WHERE w.workspace_slug='Goldcombe Research' AND i.paid_at IS NULL AND i.balance_cents>0 ORDER BY i.receivable_key LIMIT 20 OFFSET 0";
         let prove = |sql: &str, reference: &str| {
             let page = WireVisiblePage {
+                null_elimination: Default::default(),
                 relation: query_sqlite_relation(&db, sql).unwrap(),
                 rows_truncated: false,
             };
