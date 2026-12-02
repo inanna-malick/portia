@@ -98,6 +98,7 @@ fn rollout_sql_replays_explicit_approval_only_when_it_matches_the_applied_write(
     });
     assert!(observed.ok && observed.rows_affected > 0);
     let mut turn = CompactNodeTranscriptTurn {
+        thinking_budget_forced: false,
         action: ObservedTurnStep::accepted(Mode::Write, sql.as_str()),
         observation: portia_sql::session::format_observation_wire_chunk(&observed)?.into(),
         plan: String::new(),

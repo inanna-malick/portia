@@ -106,6 +106,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
         let i = turns.len();
         let observation = portia_sql::session::format_observation_wire_chunk(&obs)?.into_string();
         turns.push(CompactNodeTranscriptTurn {
+            thinking_budget_forced: false,
             plan: "Check.".into(),
             operator_reply: None,
             action: node_runner::observed_action(step.mode, payload, &obs),
@@ -165,6 +166,7 @@ fn committed_read_fork_measures_pre_token_state_and_restores_exact_pair_in_fit_e
             replay.path(),
             &sha,
             &bank,
+            None,
             &mut rows,
         )?;
         rows.reports.insert(sha, bank);

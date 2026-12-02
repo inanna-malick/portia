@@ -103,6 +103,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         ] {
             let body = vec![first; count].join("\n");
             let mut turn = CompactNodeTranscriptTurn {
+                thinking_budget_forced: false,
                 plan: if style.is_post_think() {
                     ".".into()
                 } else {
@@ -147,6 +148,7 @@ fn measured_terminal_prose_separates_verified_clarification_from_unsupported_rep
         let repeated_plan = [grounded.trim(); 3].join(" ");
         let observation = driver.chitchat_ask_observation(0);
         let turn = CompactNodeTranscriptTurn {
+            thinking_budget_forced: false,
             plan: repeated_plan.clone(),
             observation: portia_sql::session::format_observation_wire_chunk(&observation)?
                 .into_string(),
@@ -296,6 +298,7 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
             });
             ensure!(obs.ok, "generated live {mode:?} action was rejected");
             let t = CompactNodeTranscriptTurn {
+                thinking_budget_forced: false,
                 plan: ".".into(),
                 operator_reply: None,
                 action: node_runner::observed_action(mode, &body, &obs),
