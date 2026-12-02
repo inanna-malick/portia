@@ -2,7 +2,7 @@
 //! relation scope. Bits 16..24 count the column position independently, including
 //! when a USING projection changes the active relation scope mid-list.
 use super::{atoms, condition_on};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 const POSITION: &str = "[16:24]";
@@ -141,6 +141,36 @@ impl<'a> Ladders<'a> {
     }
 }
 
+/// Emit `comma (field tail | other other_tail)` as separate transitions under
+/// the same position guard. Each eligible projection state saves a native choice
+/// symbol and each SELECT form keeps its own return addresses.
+fn record_physical_continuation(
+    alternatives: &mut BTreeMap<String, Vec<usize>>,
+    continuation: &str,
+    position: usize,
+) {
+    if let Some((comma, choices)) = continuation.split_once(" ( ").and_then(|(lead, group)| {
+        let choices = group.strip_suffix(" )")?;
+        // At this point terminals are interned. Expand only a single plain
+        // symbol followed by a choice of symbol sequences, without nested EBNF.
+        let is_symbol = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let plain_arm = |arm: &str| {
+            !arm.is_empty() && arm.bytes().all(|b| is_symbol(b) || matches!(b, b':' | b' '))
+        };
+        (!lead.is_empty()
+            && lead.bytes().all(is_symbol)
+            && choices.contains(" | ")
+            && choices.split(" | ").all(plain_arm))
+            .then_some((lead, choices))
+    }) {
+        for arm in choices.split(" | ") {
+            alternatives.entry(format!("{comma} {arm}")).or_default().push(position);
+        }
+    } else {
+        alternatives.entry(continuation.to_owned()).or_default().push(position);
+    }
+}
+
 /// The scope pass normalizes parser productions onto one line. Unknown escapes
 /// from the finite ladder fall back to the concrete native grammar verbatim.
 pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
@@ -187,9 +217,18 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
                 if let Some((continuation, exit)) = rhs.rsplit_once(" | ").filter(|(_, exit)| {
                     !exit.is_empty() && exit.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }) {
-                    for arm in [continuation, exit] {
-                        alternatives.entry(arm.to_owned()).or_default().push(position);
+                    // The ordered scalar root and inferred CTE aliases still
+                    // speculate over every possible FROM frame. Sharing their
+                    // first comma bounds work at the preceding output alias.
+                    let scoped_tail = s.family.contains("_core_")
+                        || s.family.ends_with("_ord_ma")
+                        || s.family.ends_with("_ord_mm");
+                    if s.family.starts_with("pn_") && scoped_tail {
+                        record_physical_continuation(alternatives, continuation, position);
+                    } else {
+                        alternatives.entry(continuation.to_owned()).or_default().push(position);
                     }
+                    alternatives.entry(exit.to_owned()).or_default().push(position);
                 } else {
                     alternatives.entry(rhs).or_default().push(position);
                 }
@@ -200,7 +239,11 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
             let _ = writeln!(out, "{line}");
         }
     }
+    let mut bounded_families = HashSet::new();
     for (family, productions) in groups {
+        if productions.len() > 1 {
+            bounded_families.insert(format!("projection_{family}"));
+        }
         let _ = write!(out, "projection_{family}::_: ");
         for (index, (rhs, mut positions)) in productions.into_iter().enumerate() {
             positions.sort_unstable();
@@ -225,6 +268,13 @@ pub(super) fn share(grammar: String, relation_scopes: usize) -> String {
         );
     }
     for ((target, arg, inherited), id) in ladders.setters {
+        // A constant position can directly enter a machine with real guarded
+        // alternatives. Only a forwarding placeholder needs a private apply rule
+        // to keep llguidance from inlining a non-identity parameter.
+        if !inherited && bounded_families.contains(&target) {
+            let _ = writeln!(out, "projection_set_{id}: {target}::{arg}");
+            continue;
+        }
         let (param, guard) = if inherited {
             ("::_", " %if le(_, 0xffffffffffffffff)")
         } else {
@@ -240,6 +290,50 @@ mod tests {
     use super::super::share_relation_scopes;
     use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
     use std::fmt::Write;
+
+    #[test]
+    fn physical_projection_keeps_each_ordered_and_compound_core_exit() {
+        let concrete = r#"start: stmt | core " UNION " core | "WITH (" cte ")"
+stmt: "SELECT x" pn_3_0_0_ord_ms_1
+core: "SELECT x" pn_3_0_0_core_ms_1
+cte: "SELECT x AS n" pn_3_0_0_cte_ms_1
+pn_3_0_0_cte_ms_1: ",x AS m" pn_3_0_0_cte_ms_2 | end_ord
+pn_3_0_0_cte_ms_2: end_ord
+pn_3_0_0_ord_ms_1: "," ( "x" pn_3_0_0_ord_ms_2 | "y" pn_3_0_0_ord_ms_2 ) | end_ord
+pn_3_0_0_core_ms_1: "," ( "x" pn_3_0_0_core_ms_2 | "y" pn_3_0_0_core_ms_2 ) | end_core
+pn_3_0_0_ord_ms_2: end_ord
+pn_3_0_0_core_ms_2: end_core
+end_ord: " FROM t" " ORDER BY x"?
+end_core: " FROM t"
+"#;
+        let compact = share_relation_scopes(concrete);
+        assert!(compact.contains("incr([16:24])"));
+        let merges = [b",x".to_vec(), b" FROM".to_vec(), b" ORDER".to_vec()];
+        for (form, grammar) in [("concrete", concrete.to_owned()), ("folded", compact)] {
+            let verifier = GrammarVerifier::new(
+                TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").unwrap(),
+                GrammarUnderTest::Lark(grammar),
+            )
+            .unwrap();
+            for (sql, accepted) in [
+                ("SELECT x,x FROM t ORDER BY x", true),
+                ("SELECT x,y FROM t ORDER BY x", true),
+                ("SELECT x FROM t UNION SELECT x,x FROM t", true),
+                ("SELECT x FROM t UNION SELECT x,x FROM t ORDER BY x", false),
+                ("SELECT x,x,x FROM t ORDER BY x", false),
+                ("SELECT x,x FROM t ORDER BY x UNION SELECT x FROM t", false),
+                ("WITH (SELECT x AS n,x AS m FROM t ORDER BY x)", true),
+                ("WITH (SELECT x AS n,x FROM t ORDER BY x)", false),
+                ("SELECT x FROM t UNION SELECT x,x AS m FROM t", false),
+            ] {
+                assert_eq!(
+                    verifier.verify_string_greedy(sql).unwrap().is_accepted(),
+                    accepted,
+                    "{form}: {sql}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn projection_position_survives_a_scope_switch_and_rejects_a_thirteenth_column() {

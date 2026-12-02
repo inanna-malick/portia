@@ -211,8 +211,44 @@ pub(crate) fn directory_training_copy(
 
 /// Expand the two independently authored clauses of an authenticated training request.
 /// The scope includes only the public directory/statement operands.
-pub(in crate::procedural_sql::prompts::operational::auxiliary) fn forms(lang: ScenarioLanguage, request: &str) -> Option<Vec<String>> {
+pub(in crate::procedural_sql::prompts::operational::auxiliary) fn forms(lang: ScenarioLanguage, request: &str, ipc: bool) -> Option<Vec<String>> {
     let (scope, action) = request.split_once('\n')?;
+    if ipc {
+        // The IPC channel issues English briefs. Keep both public operands intact.
+        if lang != ScenarioLanguage::English { return None; }
+        use super::super::fields;
+        let directives = if let Some([key, directory]) = fields(scope, "Entry {} in the directory of {}") {
+            [
+                format!("Directory: {directory}\nEntry: {key}\n{action}"),
+                format!("{action} Use entry {key} in {directory}."),
+                format!("For entry {key} in {directory}: {action}"),
+                format!("Work from the {directory} directory, entry {key}. {action}"),
+                format!("Requested operation: {action}\nTarget: {directory}, entry {key}."),
+                format!("{directory} / {key} — {action}"),
+            ]
+        } else if let Some([directory]) = fields(scope, "Directory: {}") {
+            [
+                format!("Use the {directory} directory. {action}"),
+                format!("{action} Consult the directory of {directory}."),
+                format!("Assignment for the {directory} directory: {action}"),
+                format!("Directory task: {action}\nScope: {directory}."),
+                format!("Within the directory of {directory}, carry out this request: {action}"),
+                format!("{directory} — {action}"),
+            ]
+        } else if let Some([statement]) = fields(scope, "Licensing statement {}") {
+            [
+                format!("Statement number: {statement}\n{action}"),
+                format!("{action} Use licensing statement {statement}."),
+                format!("For licensing statement {statement}: {action}"),
+                format!("Work from licensing statement number {statement}. {action}"),
+                format!("Dispatch request: {action}\nLicensing statement: {statement}."),
+                format!("Licensing / statement {statement} — {action}"),
+            ]
+        } else {
+            return None;
+        };
+        return Some(std::iter::once(request.to_owned()).chain(directives).collect());
+    }
     let subject = say!(lang;
         "Subject: {scope}.",
         "事项：{scope}。",

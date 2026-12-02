@@ -1,5 +1,7 @@
 # portia-lab — unified CLI and procedural nursery
 
+The bounded `alternative_valid_agent_suite` controls build a local tokenizer-only fixture with the Qwen3.5 wire coordinates and use the normal worker grammar. Set `PORTIA_PUBLIC_TOKENIZER` to exercise an explicit local tokenizer snapshot. The ignored release gate uses its configured checkpoint tokenizer and sealed banks.
+
 `src/main.rs` parses `LabCli`. `src/lab_cli/mod.rs` owns the clap command surface. `nursery_mode.rs` validates and lowers arguments, `nursery_run.rs` executes them, and `dispatch.rs` routes lab commands to the domain libraries. Preserve existing flags, defaults and `src/lib.rs` public re-exports.
 
 - `portia-lab wsm`: see `../portia-wsm/AGENTS.md`. `nursery_cmd::category` re-exports its stream engine; do not create another implementation here.

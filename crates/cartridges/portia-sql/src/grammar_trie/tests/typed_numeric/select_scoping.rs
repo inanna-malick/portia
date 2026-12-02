@@ -46,6 +46,8 @@ fn check_physical_qualifiers(tokenizer: TokenizerHarness) {
                 ("SELECT shipments.id FROM shipments JOIN dispatches ON shipments.id = dispatches.id WHERE freight_bins.weight = 2;", false),
                 ("SELECT shipments.id FROM shipments JOIN dispatches ON freight_bins.id = dispatches.id JOIN freight_bins ON dispatches.id = freight_bins.id;", false),
                 ("SELECT freight_bins.weight FROM shipments;", false),
+                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", true),
+                ("SELECT ABS(-shipments.weight+dispatches.weight) FROM shipments;", false),
                 ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id JOIN freight_bins ON dispatches.id=freight_bins.id;", true),
                 ("SELECT SUM(shipments.weight*dispatches.weight+freight_bins.weight) AS total FROM shipments JOIN dispatches ON shipments.id=dispatches.id;", false),
                 ("SELECT freight_bins.weight FROM shipments s JOIN dispatches d ON s.id = d.id;", false),
@@ -221,6 +223,11 @@ fn multi_operand_physical_projection_qwen_masks() {
                 true,false,
             ),
             (
+                "cte_declared_aggregate",
+                "WITH measures(amount) AS (SELECT SUM(t1.a*t2.b) FROM t1 JOIN t2 ON t1.id=t2.id) SELECT * FROM measures;",
+                true, tier == AnalyticalWithCteAndAliases,
+            ),
+            (
                 "cte_alias_control",
                 "WITH operands AS (SELECT lhs.a AS x,rhs.b AS y FROM t1 AS lhs JOIN t2 AS rhs ON lhs.id=rhs.id) SELECT SUM(operands.x*operands.y) FROM operands;",
                 true, tier == AnalyticalWithCteAndAliases,
@@ -315,6 +322,10 @@ fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
         name: "joined_numeric_literals".into(),
         grammar: GrammarUnderTest::Lark(extract_lark(grammar)),
         must_accept: vec![
+            format!("SELECT ABS(-42 * 17), dispatches.weight {physical};"),
+            format!("SELECT ABS(-42 * 17) AS amount, dispatches.weight {physical};"),
+            format!("SELECT ABS(-42 * 17), SUM(dispatches.weight) {physical} GROUP BY shipments.id;"),
+            format!("SELECT ABS(-shipments.weight+dispatches.weight) {physical};"),
             format!("SELECT shipments.weight*(.5e+2+dispatches.weight) {physical};"),
             format!("SELECT s.weight {aliased} WHERE s.weight>=(5e-2) AND d.weight=(5.+s.weight);"),
             format!("SELECT SUM(s.weight*(1e+2+d.weight)) {aliased};"),
@@ -324,9 +335,21 @@ fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
             format!("SELECT shipments.weight+(ABS(dispatches.weight)) {physical};"),
             format!("SELECT shipments.weight+((dispatches.weight)) {physical};"),
             format!("SELECT shipments.weight*(-dispatches.weight) {physical};"),
+            format!("SELECT shipments.weight,dispatches.weight {physical} ORDER BY shipments.weight;"),
+            format!("SELECT shipments.weight {physical} UNION SELECT dispatches.weight {physical};"),
+            format!("SELECT * FROM (SELECT shipments.weight {physical} UNION SELECT dispatches.weight {physical});"),
+            format!("SELECT MAX(NOT -shipments.weight) {physical};"),
+            format!("SELECT MAX(shipments.weight,dispatches.weight) {physical};"),
         ],
         must_reject: vec![
+            format!("SELECT ABS(-42 * 17), depots.weight {physical};"),
+            format!("SELECT ABS(-42 * 17) AS amount, depots.weight {physical};"),
+            format!("SELECT ABS(-42 * 17), SUM(dispatches.weight) {physical};"),
+            format!("SELECT ABS(-shipments.weight+depots.weight) {physical};"),
             format!("SELECT shipments.weight*(.5e+2+depots.weight) {physical};"),
+            format!("SELECT MAX(shipments.weight,depots.weight) {physical};"),
+            format!("SELECT shipments.weight {physical} ORDER BY shipments.weight UNION SELECT dispatches.weight {physical};"),
+            format!("SELECT * FROM (SELECT shipments.weight {physical} ORDER BY shipments.weight UNION SELECT dispatches.weight {physical});"),
             format!("SELECT s.weight {aliased} WHERE d.weight=(5.+shipments.weight);"),
             format!("SELECT shipments.weight*(1e+) {physical};"),
             format!("SELECT shipments.weight+((*dispatches.weight)) {physical};"),
@@ -426,6 +449,8 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
     let verifier = build_sql_verifier(grammar);
     for (sql, valid) in [
         ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = shipments.id);", true),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches ORDER BY dispatches.id DESC,dispatches.dispatches_only ASC LIMIT 1);", true),
+        ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches ORDER BY dispatches.id DESC,freight_bins.id ASC LIMIT 1);", false),
         ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE ABS(dispatches.id) > 0 AND dispatches.id = shipments.id);", true),
         ("SELECT shipments.id FROM shipments WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = freight_bins.id);", false),
         ("SELECT s.id FROM shipments s WHERE EXISTS (SELECT 1 FROM dispatches WHERE dispatches.id = shipments.id);", false),
@@ -438,6 +463,8 @@ fn nested_physical_qualifiers_respect_correlation_and_alias_hiding() {
         ("SELECT freight_bins.freight_bins_only FROM shipments AS freight_bins;", false),
         ("WITH freight_bins AS (SELECT id FROM shipments) SELECT freight_bins.id FROM freight_bins;", true),
         ("WITH readings AS (SELECT id FROM shipments) SELECT freight_bins.id FROM readings;", false),
+        ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM shipments WHERE shipments_only>0) SELECT value_key,priority FROM ranks;", true),
+        ("WITH ranks AS (SELECT shipments_only AS value_key,CASE WHEN shipments_only>0 THEN 1 ELSE NULL END AS priority FROM dispatches WHERE dispatches_only>0) SELECT value_key,priority FROM ranks;", false),
     ] {
         assert_eq!(crate::bind_sql_for_dialect(sql, SqlDialectKind::Sqlite, Some(&schemas)).is_ok(), valid, "{sql}");
         let verdict = verifier.verify_str_with_item_ceiling(sql, 35_000).unwrap();

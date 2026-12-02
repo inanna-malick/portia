@@ -41,9 +41,11 @@ pub(super) fn emit_single_head_mealy_select(
         [sc_col, agg_col, any_col],
         [from_sc_nt, from_agg_nt, from_grp_nt],
         None,
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_capped_projection(
     out: &mut String,
     stmt_rule: &str,
@@ -52,6 +54,7 @@ pub(super) fn emit_capped_projection(
     [sc_col, agg_col, any_col]: [&str; 3],
     [from_sc_nt, from_agg_nt, from_grp_nt]: [&str; 3],
     grouped_field: Option<&str>,
+    after_first_scalar: Option<(&str, &str, &str)>,
 ) {
     let marked = |k: usize| {
         grouped_field
@@ -59,9 +62,18 @@ pub(super) fn emit_capped_projection(
             .unwrap_or_default()
     };
     let first = marked(1);
+    let scalar_start = if let Some((unnamed_field, value, after_comma)) = after_first_scalar {
+        let fixed = format!("{prefix}after_first_scalar");
+        let _ = writeln!(out, "{fixed}: {from_sc_nt} | {after_comma}");
+        // OUTPUT_ALIAS owns a complete identifier. Its continuation must stay
+        // inexpensive while a straddling BPE still proposes the alias itself.
+        format!("{unnamed_field} {fixed} | {value} OUTPUT_ALIAS {prefix}ms_1")
+    } else {
+        format!("{sc_col} {prefix}ms_1")
+    };
     let _ = writeln!(
         out,
-        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {sc_col} {prefix}ms_1 | {agg_col} {prefix}ma_1{first} )"
+        "{stmt_rule}\t: K_SELECT SELECT_MODIFIER? ( {scalar_start} | {agg_col} {prefix}ma_1{first} )"
     );
     for k in 1..cap {
         let next = k + 1;
@@ -106,6 +118,7 @@ pub(super) fn emit_subquery(
         projections,
         from.each_ref().map(String::as_str),
         None,
+        None,
     );
     let (extra_scalar, extra_exists) = if allow_correlation {
         (" | anal_alias_inner_scalar", " | anal_alias_inner_exists")
@@ -113,7 +126,14 @@ pub(super) fn emit_subquery(
         ("", "")
     };
     let aggregate = projections[1];
-    let (physical_scalar, physical_exists) = if scoped_physical { (" | nested_scalar_0", " | nested_exists_0") } else { ("", "") };
+    let (physical_scalar, physical_exists) = if scoped_physical {
+        (
+            format!(" | nested_{prefix}scalar_0"),
+            format!(" | nested_{prefix}exists_0"),
+        )
+    } else {
+        Default::default()
+    };
     let _ = writeln!(out, "{prefix}exists_subquery_stmt: {sub}exists_list | K_SELECT SELECT_MODIFIER? \"1\" {sub}from_sc{extra_exists}{physical_exists}");
     let _ = writeln!(out, "{prefix}subquery_stmt: K_SELECT SELECT_MODIFIER? ( {single_expr} {sub}from_sc | {aggregate} {sub}from_agg ){extra_scalar}{physical_scalar}");
     let _ = writeln!(out, "{sub}source: K_FROM {prefix}join_clause ( K_WHERE {predicate} )?\n{sub}group: K_GROUP K_BY {group} ( \",\" {group} ){{0,4}} ( K_HAVING {having} )?");

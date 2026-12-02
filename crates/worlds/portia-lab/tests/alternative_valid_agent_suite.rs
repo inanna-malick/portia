@@ -221,7 +221,24 @@ fn public_projection_checks_replayed_observations_and_candidate_history() {
         .arg(fixture().join("test_projection.py")));
 }
 
-fn run_through(ep: usize, node: usize, dir: &Path, controls: Option<&Value>) -> Value {
+fn local_tokenizer(scratch: &Path) -> PathBuf {
+    if let Some(snapshot) = std::env::var_os("PORTIA_PUBLIC_TOKENIZER") {
+        return snapshot.into();
+    }
+    let snapshot = scratch.join("tokenizer");
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../scripts/tests/hf_release/sql_tokenizer.py");
+    run(Command::new("python3").arg("-B").arg(helper).arg(&snapshot));
+    snapshot
+}
+
+fn run_through(
+    ep: usize,
+    node: usize,
+    dir: &Path,
+    controls: Option<&Value>,
+    snapshot: &Path,
+) -> Value {
     std::fs::create_dir_all(dir).unwrap();
     let mut candidate = worker(&fixture(), dir);
     candidate.push_str(" --audit");
@@ -233,6 +250,7 @@ fn run_through(ep: usize, node: usize, dir: &Path, controls: Option<&Value>) -> 
     }
     let out = dir.join("report.json");
     let mut cmd = command();
+    cmd.env("PORTIA_PUBLIC_TOKENIZER", snapshot);
     if let Some(banks) = std::env::var_os("PORTIA_ALTERNATIVE_BANK_DIR") {
         cmd.args(["--prompt-surface", "canonical", "--load-bank-json"])
             .arg(PathBuf::from(banks).join("eval_standard_216n.json"));
@@ -271,8 +289,13 @@ fn run_through(ep: usize, node: usize, dir: &Path, controls: Option<&Value>) -> 
     json(&out)
 }
 
-fn run_single_world(ep: usize, dir: &Path, controls: Option<&Value>) -> Value {
-    let rep = run_through(ep, 1, dir, controls);
+fn run_single_world(
+    ep: usize,
+    dir: &Path,
+    controls: Option<&Value>,
+    snapshot: &Path,
+) -> Value {
+    let rep = run_through(ep, 1, dir, controls, snapshot);
     let rooms = rep["episodes"][0]["nodes"].as_array().unwrap();
     assert_eq!(rooms.len(), 2);
     assert_eq!(rooms[0]["verdict"], "perfect", "preserve the real ancestor");
@@ -364,11 +387,12 @@ fn public_reads(dir: &Path, room: &Value) -> Vec<PublicRead> {
 #[test]
 fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_parent() {
     let scratch = tempfile::tempdir().unwrap();
+    let snapshot = local_tokenizer(scratch.path());
     let out = std::env::var_os("PORTIA_ALTERNATIVE_OUT_DIR")
         .map(|v| PathBuf::from(v).join("controls-replayed-catalog"));
     let root = out.as_deref().unwrap_or_else(|| scratch.path());
     let baseline = root.join("baseline");
-    let ordinary = run_through(0, 2, &baseline, None);
+    let ordinary = run_through(0, 2, &baseline, None, &snapshot);
     let rooms = ordinary["episodes"][0]["nodes"].as_array().unwrap();
     assert_eq!(rooms[2]["verdict"], "perfect");
     let ordinary_last_turn = rooms[2]["turns"].as_array().unwrap().last().unwrap();
@@ -384,7 +408,7 @@ fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_p
         ["Result", "RETURN rows\nSummary: Scheduled runs on the requested roster."]
     ]});
     let rescued = root.join("rescued");
-    let report = run_through(0, 2, &rescued, Some(&wrong_count));
+    let report = run_through(0, 2, &rescued, Some(&wrong_count), &snapshot);
     let rooms = report["episodes"][0]["nodes"].as_array().unwrap();
     assert_eq!(rooms.len(), 3);
     assert_eq!(rooms[0]["verdict"], "perfect");
@@ -459,13 +483,14 @@ fn checkpoint_rescue_restores_public_descriptions_without_crediting_the_failed_p
 #[test]
 fn physical_count_and_frontier_controls() {
     let scratch = tempfile::tempdir().unwrap();
+    let snapshot = local_tokenizer(scratch.path());
     let out =
         std::env::var_os("PORTIA_ALTERNATIVE_OUT_DIR").map(|v| PathBuf::from(v).join("controls"));
     let root = out.as_deref().unwrap_or_else(|| scratch.path());
     let misses = root.join("positive");
     let no_misses = root.join("covered");
-    assert_eq!(run_single_world(60, &misses, None), "perfect");
-    assert_eq!(run_single_world(6, &no_misses, None), "perfect");
+    assert_eq!(run_single_world(60, &misses, None, &snapshot), "perfect");
+    assert_eq!(run_single_world(6, &no_misses, None, &snapshot), "perfect");
     let missed_report = json(&misses.join("report.json"));
     let covered_report = json(&no_misses.join("report.json"));
     let missed = public_reads(&misses, &missed_report["episodes"][0]["nodes"][1]);
@@ -488,7 +513,7 @@ fn physical_count_and_frontier_controls() {
     ]);
     let physical_count = json!({(&count.key): [["Read", count.sql], result.clone()]});
     assert_eq!(
-        run_single_world(60, &root.join("count-only"), Some(&physical_count)),
+        run_single_world(60, &root.join("count-only"), Some(&physical_count), &snapshot),
         "perfect"
     );
 
@@ -503,7 +528,7 @@ fn physical_count_and_frontier_controls() {
     let unscoped = json!({(&count.key): [["Read", wrong_source], result.clone()]});
     let unread = json!({(&frontier.key): [["Read", zero.sql], result]});
     for (ep, label, mutation) in [(60, "unscoped", unscoped), (6, "unread", unread)] {
-        let verdict = run_single_world(ep, &root.join(label), Some(&mutation));
+        let verdict = run_single_world(ep, &root.join(label), Some(&mutation), &snapshot);
         assert_eq!(
             verdict["failed"]["failure"], "result_mismatch",
             "{label}: {verdict}"
@@ -519,11 +544,12 @@ fn physical_count_and_frontier_controls() {
 #[test]
 fn a_cited_mean_requires_runtimes_observed_before_the_question() {
     let scratch = tempfile::tempdir().unwrap();
+    let snapshot = local_tokenizer(scratch.path());
     let out = std::env::var_os("PORTIA_ALTERNATIVE_OUT_DIR")
         .map(|v| PathBuf::from(v).join("controls-grounded-ask"));
     let root = out.as_deref().unwrap_or_else(|| scratch.path());
     let observed = root.join("observed");
-    let verdict = run_single_world(3, &observed, None);
+    let verdict = run_single_world(3, &observed, None, &snapshot);
     assert_eq!(verdict, "needs_review");
     let report = json(&observed.join("report.json"));
     let turns = report["episodes"][0]["nodes"][1]["turns"]
@@ -553,7 +579,7 @@ fn a_cited_mean_requires_runtimes_observed_before_the_question() {
         ["Result", "RETURN rows\nSummary: Supported lower bound on the eventual mean."]
     ]});
     let unsupported = root.join("unsupported");
-    let verdict = run_single_world(3, &unsupported, Some(&changed));
+    let verdict = run_single_world(3, &unsupported, Some(&changed), &snapshot);
     assert_eq!(verdict["failed"]["failure"], "missing_clarification_ask");
     let report = json(&unsupported.join("report.json"));
     let turns = report["episodes"][0]["nodes"][1]["turns"]

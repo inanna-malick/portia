@@ -424,8 +424,15 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
 fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_plans() {
     use crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage;
     use portia_core::relay::BankResolutionPolicy;
+    use portia_core::{CartridgeBank, PenOwner, QwenTurnWireStyle};
     use portia_nursery::procedural_sql::BranchTreeConfig;
-    use portia_runtime::plan_ended_complete_sentence;
+    use portia_runtime::{plan_ended_complete_sentence, EpisodeSpanKind, EpisodeWireSpan};
+
+    fn openers<'a>(history: impl Iterator<Item = &'a EpisodeWireSpan>) -> Vec<&'a EpisodeWireSpan> {
+        history
+            .filter(|span| matches!(span.kind, EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 0, .. }))
+            .collect()
+    }
 
     let tree = BranchTreeConfig {
         episode_index: 0,
@@ -445,16 +452,35 @@ fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_pl
     )
     .expect("checkpoint lineage");
     let checkpoint_wire: String = frontier.wire_history.iter().map(|s| s.text.as_str()).collect();
-    let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style(
-        &tree, deep_node.node_id(), &BankResolutionPolicy::default(), portia_core::QwenTurnWireStyle::PostThinkDirect, None,
-    ).unwrap();
-    let openers: Vec<_> = post.wire_history.iter().filter(|span| matches!(
-        span.kind, portia_runtime::EpisodeSpanKind::AssistantCollapsedSpan { collapsed_index: 0, .. }
-    )).collect();
-    assert!(openers[0].text.starts_with(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL));
-    assert!(!openers[0].text.strip_prefix(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL).unwrap().trim_start().starts_with("</think>"));
-    assert!(openers.iter().skip(1).any(|span| span.text != openers[0].text));
-    assert!(openers.iter().all(|span| span.requested_bank == portia_core::CartridgeBank::Base && span.token_ids.is_empty()));
+    let pre_openers = openers(frontier.wire_history.iter());
+    assert!(!pre_openers.is_empty());
+    for span in &pre_openers {
+        assert_eq!(span.requested_bank, CartridgeBank::OrientTrunk);
+        assert_eq!(span.resolved_bank, CartridgeBank::OrientTrunk);
+        assert_eq!(span.producer_bank, Some(CartridgeBank::OrientTrunk));
+        assert_eq!(span.pen, PenOwner::HarnessPen);
+        assert!(span.token_ids.is_empty());
+    }
+    for (policy, effective_bank) in [
+        (BankResolutionPolicy::default(), CartridgeBank::Base),
+        (BankResolutionPolicy::from_manifest_wire_keys(["ThinkingStance"]), CartridgeBank::ThinkingStance),
+    ] {
+        let post = crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage_with_style(
+            &tree, deep_node.node_id(), &policy, QwenTurnWireStyle::PostThinkDirect, None,
+        ).unwrap();
+        let turns = openers(post.wire_history.iter());
+        assert_eq!(turns.len(), pre_openers.len());
+        assert!(turns.iter().skip(1).any(|span| span.text != turns[0].text));
+        for span in turns {
+            let thought = span.text.strip_prefix(portia_core::relay::POST_THINK_TURN_OPEN_PREFILL).unwrap();
+            assert!(!thought.trim_start().starts_with("</think>"));
+            assert_eq!(span.requested_bank, CartridgeBank::ThinkingStance);
+            assert_eq!(span.resolved_bank, effective_bank);
+            assert_eq!(span.producer_bank, Some(effective_bank));
+            assert_eq!(span.pen, PenOwner::PayloadPen);
+            assert!(span.token_ids.is_empty());
+        }
+    }
 
     let lineage = tree.lineage_to(deep_node.node_id()).unwrap();
     let ancestors = &lineage[..lineage.len() - 1];

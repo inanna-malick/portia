@@ -293,6 +293,15 @@ fn assert_capture(
     trees: &[ScenarioBranchTree; 2],
 ) {
     let capture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let source = portia_sql::recipes::read_sql_capture(path).unwrap();
+    let plan: portia_sql::recipes::LoweredSqlCircuitPlan =
+        serde_json::from_str(source.lowered_circuit_plan.as_ref().unwrap().get()).unwrap();
+    let target = plan.target_layer;
+    let obligations = source.obligations.as_ref().unwrap();
+    let base_width = source.base_intermediate_size.unwrap();
+    let widened_slots = source.widened_slots.unwrap();
+    let auxiliary = plan.aux_layer.expect("the full-attention fixture has an earlier relay layer");
+    assert!(auxiliary < target);
     assert_eq!(capture["status"], "diagnostic_activations");
     let sidecar = path
         .parent()
@@ -412,6 +421,17 @@ fn assert_capture(
             assert_eq!(decision["trajectory_id"], pair["trajectories"][arm]);
             assert_eq!(decision["trajectory_id"], arms[arm]["trajectory_id"]);
             assert_eq!(decision["rule"], arms[arm]["rule"]);
+            let rule: portia_sql_types::EpistemicRuleTag = serde_json::from_value(decision["rule"].clone()).unwrap();
+            let obligation = obligations.iter().find(|o| o.obligation_id == rule.as_str()).unwrap();
+            assert_eq!(obligation.layer.0, target);
+            assert_eq!(obligation.mount.policy(), portia_core::MountPolicy::DynamicBank(portia_core::CartridgeBank::OrientTrunk));
+            assert_eq!(capture["capture_row_banks"][row], obligation.mount.wire_key());
+            let positive = decision["positive_router_row"].as_u64().expect("warranted physical fork cursor") as usize;
+            assert!(obligation.positive_prompt_indices.contains(&positive));
+            assert_eq!(capture["capture_row_banks"][positive], obligation.mount.wire_key());
+            let rule_index = portia_sql_types::EpistemicRuleTag::ALL.iter().position(|r| *r == rule).unwrap();
+            let first = base_width + 2 * rule_index;
+            assert_eq!(obligation.resolve_physical_slot_bounds(base_width, widened_slots).unwrap(), (first, first + 2));
             assert_eq!(decision["warranted"], true);
             assert_eq!(decision["raw_top_token_ids"][0], 18104);
             let agrees = decision["model_agrees"].as_bool().unwrap();
@@ -436,23 +456,23 @@ fn assert_capture(
                 assert_eq!(pass_row, fail_row);
                 for grade in ["pass", "fail"] {
                     for hook in ["activations", "residuals"] {
-                        let primary = &matrices[&format!("boundary.{grade}.{hook}.22")][pass_row];
-                        let auxiliary = &matrices[&format!("boundary.{grade}.{hook}.15")][pass_row];
-                        assert_eq!(primary.len(), matrices["activations.22"][row].len());
-                        assert_eq!(primary.len(), auxiliary.len());
+                        let primary = &matrices[&format!("boundary.{grade}.{hook}.{target}")][pass_row];
+                        let relay = &matrices[&format!("boundary.{grade}.{hook}.{auxiliary}")][pass_row];
+                        assert_eq!(primary.len(), matrices[&format!("activations.{target}")][row].len());
+                        assert_eq!(primary.len(), relay.len());
                         let expected = if grade == "pass" { 1.0 } else { 0.0 };
                         assert_eq!(primary[29], expected);
                         let offset = if hook == "activations" { 0.01 } else { 0.02 };
-                        assert!((auxiliary[29] - expected - offset).abs() < 1e-5);
+                        assert!((relay[29] - expected - offset).abs() < 1e-5);
                     }
                 }
             } else {
                 assert!(boundary.is_null());
             }
 
-            let lanes = &matrices[&format!("sibling_pairs.post_{sign}_mean.22")];
+            let lanes = &matrices[&format!("sibling_pairs.post_{sign}_mean.{target}")];
             assert_eq!(lanes.len(), records.len());
-            assert_eq!(lanes[index], matrices["activations.22"][row]);
+            assert_eq!(lanes[index], matrices[&format!("activations.{target}")][row]);
         }
         assert_eq!(agreements, BTreeSet::from([false, true]));
     }

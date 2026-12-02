@@ -64,7 +64,7 @@ pub(super) fn variants(
         }
         custody::calibration(world, node)?;
         return calibration::forms(source, ipc)
-            .or_else(|| calibration::localized::forms(node.language(), source))
+            .or_else(|| calibration::localized::forms(node.language(), source, ipc))
             .or_else(|| directory::rename(source, ipc))
             .or_else(|| directory::greeting(node.language(), source))
             .map(Some)

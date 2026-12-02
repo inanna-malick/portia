@@ -329,8 +329,8 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     let mut m_seal = EpisodeMachine::new("Check 101.", cfg.clone());
     assert!(matches!(m_seal.poll_step(&mut drv_seal, &mut w_seal).unwrap(), EpisodeYield::Finished { .. }));
 
-    // 2a. With `audit_log` still unprobed (`probe_available() == true`), a rolled-back `INSERT`
-    //     seals `Mode::Write` at H=0 until a remaining table (`DESCRIBE audit_log;`) is probed:
+    // A duplicate primary key is locally repairable. A restricted parent DELETE
+    // additionally identifies the undisclosed incoming FK neighbor.
     let tmp_partial = tempfile::NamedTempFile::new().unwrap();
     let mut drv_partial = make_seeded_driver(tmp_partial.path());
     drv_partial
@@ -345,8 +345,21 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     );
     assert!(!partial_ins.ok);
     assert!(
+        drv_partial.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "a unique-key rejection permits a repaired write"
+    );
+    drv_partial.begin_new_task();
+    assert!(drv_partial.execute_turn(Mode::Read, "SELECT account_id FROM accounts WHERE account_id = 101;", |_| unreachable!()).ok);
+    assert!(drv_partial.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    let restricted_delete = drv_partial.execute_turn(
+        Mode::Write,
+        "DELETE FROM accounts WHERE account_id = 101;",
+        |_| unreachable!(),
+    );
+    assert!(!restricted_delete.ok);
+    assert!(
         !drv_partial.legal_modes().unwrap().as_slice().contains(&Mode::Write),
-        "rolled-back INSERT with unprobed sibling table must seal Mode::Write"
+        "the failed DELETE has an undisclosed referencing relation"
     );
     assert!(drv_partial.execute_turn(Mode::Probe, "DESCRIBE audit_log;", |_| unreachable!()).ok);
     assert!(

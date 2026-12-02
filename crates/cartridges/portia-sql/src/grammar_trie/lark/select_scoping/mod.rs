@@ -59,11 +59,57 @@ pub(super) enum PhysicalScope {
     JoinedFrame,
 }
 
+/// A subquery inherits the number of scalar function or CAST calls available
+/// in the expression that entered it. Its projection, ON, and WHERE must agree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubqueryBudget {
+    Full,
+    NoCalls,
+    OneCall,
+}
+
+impl SubqueryBudget {
+    const ALL: [Self; 3] = [Self::Full, Self::NoCalls, Self::OneCall];
+
+    pub(super) fn for_remaining_calls(calls: usize) -> Self {
+        match calls {
+            0 => Self::NoCalls,
+            1 => Self::OneCall,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Self::Full => "",
+            Self::NoCalls => "d0_",
+            Self::OneCall => "d1_",
+        }
+    }
+
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Full => "expr",
+            Self::NoCalls => "d0_expr",
+            Self::OneCall => "d1_expr",
+        }
+    }
+}
+
 impl ScopedColumnTyping {
     pub(super) fn nested_query(&self, ordinary: &str, kind: &str) -> String {
+        self.nested_query_at_depth(ordinary, kind, SubqueryBudget::Full)
+    }
+
+    pub(super) fn nested_query_at_depth(&self, ordinary: &str, kind: &str, budget: SubqueryBudget) -> String {
+        let depth = budget.prefix();
         match self.physical_scope {
-            Some(PhysicalScope::Visible(mask)) => format!("( {ordinary} | nested_{kind}_{mask} )"),
-            Some(PhysicalScope::JoinedFrame) => format!("( {ordinary} | pne_nested_{kind} )"),
+            Some(PhysicalScope::Visible(mask)) => {
+                format!("( {ordinary} | nested_{depth}{kind}_{mask} )")
+            }
+            Some(PhysicalScope::JoinedFrame) => {
+                format!("( {ordinary} | pne_nested_{depth}{kind} )")
+            }
             None => ordinary.to_owned(),
         }
     }
@@ -426,12 +472,10 @@ pub(super) fn emit_select_scoping_rules(
         dialect,
         typed_shared.map(|s| &s.col_keys),
     );
-    for (prefix, predicate) in [
-        ("", "sc_expr"),
-        ("d0_", "sc_arg0_value"),
-        ("d1_", "sc_arg1_value"),
-    ] {
-        let _ = writeln!(out, "{prefix}join_constraint\t: K_ON {predicate}{fallback}");
+    for budget in SubqueryBudget::ALL {
+        let prefix = budget.prefix();
+        let predicate = budget.predicate();
+        let _ = writeln!(out, "{prefix}join_constraint\t: K_ON sc_{predicate}{fallback}");
         using_pairs::emit_subquery_join_clause(
             out,
             prefix,
@@ -473,7 +517,7 @@ pub(super) fn emit_select_scoping_rules(
                 &format!("{prefix}any_col"),
             ],
             [
-                &format!("{scalar}value"),
+                &format!("sc_{prefix}expr"),
                 &format!("{scalar}projection"),
                 &format!("arg{depth}_value"),
                 &format!("{aggregate}predicate"),

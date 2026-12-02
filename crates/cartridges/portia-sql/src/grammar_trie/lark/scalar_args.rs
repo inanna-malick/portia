@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::select_scoping::ScopedColumnTyping;
+use super::select_scoping::{ScopedColumnTyping, SubqueryBudget};
 use crate::backend::SqlDialectKind;
 
 pub(super) fn emit_scalar_args(
@@ -32,6 +32,7 @@ fn emit_args(
     projection: bool,
 ) {
     let strict = typing.dialect == SqlDialectKind::Postgres;
+    let physical_sqlite = max_depth == 2 && typing.dialect == SqlDialectKind::Sqlite;
     let text_leaf = if typing.text_col_ref_rhs.is_some() {
         format!("STRING_LITERAL | {scope}text_col_ref")
     } else {
@@ -109,13 +110,18 @@ fn emit_args(
         );
         let _ = writeln!(out, "{arg}num: ADD_OP? {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {} | \"(\" {arg}num \")\" | {arg}num_case", measures.join(" | "));
         let mut values = measures;
-        let query_prefix = if depth <= 1 {
-            format!("d{depth}_")
-        } else {
-            String::new()
-        };
-        let exists = typing.nested_query(&format!("{query_prefix}exists_subquery_stmt"), "exists");
-        let scalar = typing.nested_query(&format!("{query_prefix}subquery_stmt"), "scalar");
+        let budget = SubqueryBudget::for_remaining_calls(depth);
+        let query_prefix = budget.prefix();
+        let exists = typing.nested_query_at_depth(
+            &format!("{query_prefix}exists_subquery_stmt"),
+            "exists",
+            budget,
+        );
+        let scalar = typing.nested_query_at_depth(
+            &format!("{query_prefix}subquery_stmt"),
+            "scalar",
+            budget,
+        );
         let query_atoms = format!("EXISTS_OPEN {exists} \")\" | \"(\" {scalar} \")\"");
         if max_depth < 2 {
             values.push(query_atoms.clone());
@@ -153,14 +159,30 @@ fn emit_args(
         // At a punctuation boundary the tokenizer speculates through several operators and
         // opening parentheses. A complete numeric lexeme keeps those prefixes in the lexer.
         // It takes the same typed continuation as the ordinary numeric atom.
-        let physical_numbers =
-            max_depth == 2 && depth > 0 && typing.dialect == SqlDialectKind::Sqlite;
+        let physical_numbers = physical_sqlite && depth > 0;
         let arithmetic_tail = if physical_numbers {
             format!("( arg_arith_op {arg}atom | PHYSICAL_ARITH_NUMBER )*")
         } else {
             format!("( arg_arith_op {arg}atom )*")
         };
-        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? ( K_AND {arg}predicate ){{0,3}} ( K_OR {arg}and ){{0,3}}");
+        let predicate = format!("K_NOT? {arg}arith {arg}cmp_tail?");
+        let (conjunctions, disjunctions) = if depth == 2 && projection {
+            // The physical field cursor often holds all candidate FROM frames.
+            // Delay the second and third boolean operators until the first is read.
+            for (name, term) in [
+                ("conjunction", format!("K_AND {predicate}")),
+                ("disjunction", format!("K_OR {arg}and")),
+            ] {
+                let _ = writeln!(out, "{arg}{name}: {term}\n{arg}{name}s: ( {arg}{name} ( {arg}{name} {arg}{name}? )? )?");
+            }
+            (format!("{arg}conjunctions"), format!("{arg}disjunctions"))
+        } else {
+            (
+                format!("( K_AND {predicate} ){{0,3}}"),
+                format!("( K_OR {arg}and ){{0,3}}"),
+            )
+        };
+        let value_tail = format!("{arithmetic_tail} {arg}cmp_tail? {conjunctions} {disjunctions}");
         let mut comparison = format!("cmp_op {arg}arith");
         let mut parenthesized = format!(r#""(" {arg}value ")""#);
         if physical_numbers {
@@ -170,8 +192,15 @@ fn emit_args(
                 r#" | PHYSICAL_PAREN_NUMBER {value_tail} ")""#
             );
         }
-        let _ = writeln!(out, "{arg}value: K_NOT? ADD_OP? {arg}atom {value_tail}\n{arg}and: {arg}predicate ( K_AND {arg}predicate ){{0,3}}");
-        let _ = writeln!(out, "{arg}predicate: K_NOT? {arg}arith {arg}cmp_tail?\n{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
+        // Share the NOT/sign transition across speculative FROM frames. The
+        // explicit optional keeps the unsigned operand visible during prefix factoring.
+        let value_prefix = if physical_sqlite {
+            "physical_unary_prefix?"
+        } else {
+            "K_NOT? ADD_OP?"
+        };
+        let _ = writeln!(out, "{arg}value: {value_prefix} {arg}atom {value_tail}\n{arg}and: {predicate} {conjunctions}");
+        let _ = writeln!(out, "{arg}cmp_tail: {comparison} | IS_PRED | BETWEEN_OP {arg}arith K_AND {arg}arith | LIKE_OP {arg}arith ( K_ESCAPE {arg}arith )? | IN_OP ( {scalar} | {arg}value ( \",\" {arg}value )* ) \")\"\n{arg}arith: ADD_OP? {arg}atom {arithmetic_tail}\n{arg}atom: {atoms} | {parenthesized} | {arg}value_case");
         if projection && (max_depth == 1 || depth == max_depth) {
             let _ = writeln!(out, "{arg}projection: K_NOT? ADD_OP? ( {nonliteral} | \"(\" {arg}projection \")\" | {arg}value_case ) {value_tail}");
             super::select_scoping::emit_window(
@@ -215,7 +244,8 @@ pub(super) fn emit_aggregate_args(out: &mut String, scope: &str, scalar: &str, d
             let _ = write!(core, " | NUM_FUNC1_OPEN {inner}measure \")\" | ROUND_OPEN {inner}measure ( \",\" {scalar}arg0_num )? \")\" | CAST_OPEN {inner}inner K_AS {cast} \")\" | NULLIF_OPEN {inner}inner \",\" {inner}arg \")\" | coalesce_open {inner}inner ( \",\" {inner}arg )+ \")\"");
         }
         let _ = writeln!(out, "{arg}core: {core} | \"(\" {arg}measure \")\" | K_CASE WHEN_HEAD {arg}predicate K_THEN {arg}number ( K_WHEN {arg}predicate K_THEN {arg}number )* ( K_ELSE {arg}number )? K_END");
-        let _ = writeln!(out, "{arg}predicate: {arg}and ( K_OR {arg}and ){{0,2}}\n{arg}and: {arg}cmp ( K_AND {arg}cmp ){{0,3}}\n{arg}cmp: K_NOT? {arg}arg ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?");
+        let comparison = format!("K_NOT? {arg}arg ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?");
+        let _ = writeln!(out, "{arg}predicate: {arg}and ( K_OR {arg}and ){{0,2}}\n{arg}and: {comparison} ( K_AND {comparison} ){{0,3}}");
         let _ = writeln!(out, "{arg}measure: ADD_OP? ( NUMERIC_LITERAL arg_arith_op )? {arg}core ( arg_arith_op {arg}num_atom )*\n{arg}num_atom: {arg}core | pg_non_bool_literal | \"(\" {arg}number \")\"\n{arg}number: {arg}num_atom ( arg_arith_op {arg}num_atom )*\n{arg}inner: {arg}measure ( cmp_op {arg}arg | IS_PRED | BETWEEN_OP {arg}arg K_AND {arg}arg )?\n{arg}arg: ADD_OP? {arg}atom ( arg_arith_op {arg}atom )*\n{arg}atom: literal_value | {arg}core | \"(\" {arg}arg \")\"");
     }
 }
