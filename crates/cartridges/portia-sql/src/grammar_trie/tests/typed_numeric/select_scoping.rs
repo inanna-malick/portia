@@ -320,6 +320,7 @@ fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
         name: "joined_numeric_literals".into(),
         grammar: GrammarUnderTest::Lark(extract_lark(grammar)),
         must_accept: vec![
+            format!("SELECT ABS(-shipments.weight+dispatches.weight) {physical};"),
             format!("SELECT shipments.weight*(.5e+2+dispatches.weight) {physical};"),
             format!("SELECT s.weight {aliased} WHERE s.weight>=(5e-2) AND d.weight=(5.+s.weight);"),
             format!("SELECT SUM(s.weight*(1e+2+d.weight)) {aliased};"),
@@ -336,6 +337,7 @@ fn joined_numeric_literals_preserve_suffixes_and_column_scope() {
             format!("SELECT MAX(shipments.weight,dispatches.weight) {physical};"),
         ],
         must_reject: vec![
+            format!("SELECT ABS(-shipments.weight+depots.weight) {physical};"),
             format!("SELECT shipments.weight*(.5e+2+depots.weight) {physical};"),
             format!("SELECT MAX(shipments.weight,depots.weight) {physical};"),
             format!("SELECT shipments.weight {physical} ORDER BY shipments.weight UNION SELECT dispatches.weight {physical};"),
