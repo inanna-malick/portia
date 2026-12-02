@@ -61,6 +61,7 @@ pub(crate) fn activation_sidecar_name(output_path: &Path) -> Result<String> {
 pub(super) struct HarvestGeometrySetup {
     pub(super) model_family: String,
     pub(super) wire_style: portia_core::QwenTurnWireStyle,
+    thinking_tokens: portia_core::bpe::QwenThinkingTokens,
     pub(super) checkpoint_revision: Option<String>,
     pub(super) checkpoint_dir: PathBuf,
     rollout_acquisition: Option<(portia_arch::wire::deployment::InstalledSubstrate,
@@ -248,6 +249,7 @@ pub(super) fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
         &backend, &topology, (&qwen_cfg).into(), None, resolved_layer, None, wire_style,
     ).context("elaborating SQL circuit plan from the worker tokenizer and checkpoint topology")?;
     Ok(HarvestGeometrySetup {
+        thinking_tokens: portia_core::bpe::QwenThinkingTokens::for_family(worker.protocol_family().as_ref()),
         rollout_acquisition,
         aux_layer: plan.aux_layer,
         plan,
@@ -473,9 +475,7 @@ fn finalize_oracle_capture_harvest(
     let diagnostic = !scope.reasons.is_empty();
 
     let rejected = if setup.wire_style.is_post_think() {
-        let family = ModelFamily::parse_flexible(&setup.model_family);
-        let tokens = portia_core::bpe::QwenThinkingTokens::for_family(family.as_ref());
-        checkpoints.cold_entry_failures(units, &setup.tokenizer.harness, tokens)?
+        checkpoints.cold_entry_failures(units, &setup.tokenizer.harness, setup.thinking_tokens)?
     } else {
         Vec::new()
     };
