@@ -14,7 +14,7 @@ use super::protocol::{
     SpanBatchMemberOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
     WorkerResponse, WorkerTransport,
 };
-use super::StdioQwenWorkerClient;
+use super::{session_ops::StdioTrace, StdioQwenWorkerClient};
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
 use portia_arch::model_identity::{inspect_cartridge_declarations, InspectedCartridge};
 use portia_core::coords::LayerMap;
@@ -282,10 +282,16 @@ pub(super) fn spawn_stderr_drain(stderr: ChildStderr) -> Arc<Mutex<Vec<String>>>
 /// Multi-session handle multiplexing isolated `kv_slot` caches over one shared [`StdioQwenWorkerClient`].
 pub struct SharedStdioWorkerHandle {
     inner: Arc<Mutex<StdioQwenWorkerClient>>,
+    job: Option<QwenJob>,
     kv_slot: String,
     owned_kv_slots: BTreeSet<String>,
     default_capture: CaptureRequest,
     slot_closed: bool,
+}
+
+struct QwenJob {
+    prefix: String,
+    trace: Mutex<StdioTrace>,
 }
 
 impl Drop for SharedStdioWorkerHandle {
@@ -301,10 +307,34 @@ impl SharedStdioWorkerHandle {
         owned_kv_slots.insert(initial_slot.clone());
         Self {
             inner,
+            job: None,
             kv_slot: initial_slot,
             owned_kv_slots,
             default_capture: CaptureRequest::none(),
             slot_closed: false,
+        }
+    }
+
+    /// Give a Qwen job a private main slot and namespace every auxiliary calibration slot.
+    pub fn qwen_job(inner: Arc<Mutex<StdioQwenWorkerClient>>, job: usize) -> Self {
+        let prefix = format!("nursery.{job}.");
+        let mut handle = Self::new(inner, format!("{prefix}default"));
+        handle.job = Some(QwenJob { prefix, trace: Mutex::new(StdioTrace::default()) });
+        handle
+    }
+
+    /// Inspect or handshake the physical process at preflight. Episode operations use the handle.
+    pub fn with_physical<R>(&self, inspect: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R {
+        let mut worker = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inspect(&mut worker)
+    }
+
+    fn physical_slot(&self, slot: &str) -> String {
+        let slot = slot.trim();
+        let slot = if slot.is_empty() { "default" } else { slot };
+        match &self.job {
+            Some(job) if !slot.starts_with(&job.prefix) => format!("{}{slot}", job.prefix),
+            _ => slot.to_owned(),
         }
     }
 
@@ -344,12 +374,7 @@ impl SharedStdioWorkerHandle {
         <Self as WorkerTransport>::reset_session(self)
     }
     pub fn select_kv_slot(&mut self, kv_slot: &str) {
-        let trimmed = kv_slot.trim();
-        let resolved = if trimmed.is_empty() {
-            "default".to_string()
-        } else {
-            trimmed.to_string()
-        };
+        let resolved = self.physical_slot(kv_slot);
         self.owned_kv_slots.insert(resolved.clone());
         self.kv_slot = resolved;
         self.slot_closed = false;
@@ -365,13 +390,14 @@ impl SharedStdioWorkerHandle {
         dst_role_bank: Option<CartridgeBank>,
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> Result<ClonedKvSlotOutcome> {
-        let dst_trimmed = dst_slot.trim();
-        let outcome = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone_kv_slot_with_role(src_slot, dst_slot, dst_role_bank, reprefill_spans)?;
-        if outcome.existed && !dst_trimmed.is_empty() {
+        if dst_slot.trim().is_empty() {
+            return Err(crate::RuntimeError::invalid_transition("clone_kv_slot requires a non-empty dst_slot"));
+        }
+        let src = self.physical_slot(src_slot);
+        let dst = self.physical_slot(dst_slot);
+        let outcome = self.with_physical(|worker|
+            worker.clone_kv_slot_with_role(&src, &dst, dst_role_bank, reprefill_spans))?;
+        if outcome.existed {
             self.owned_kv_slots.insert(outcome.dst_kv_slot.clone());
             self.slot_closed = false;
         }
@@ -407,31 +433,27 @@ impl SharedStdioWorkerHandle {
     }
 
     pub fn set_trace_jsonl(&self, path: &Path) -> Result<()> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_trace_jsonl(path)
+        self.with_trace(|trace| trace.set_path(path))
     }
 
     pub fn clear_trace_jsonl(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear_trace_jsonl();
+        self.with_trace(StdioTrace::clear);
     }
 
     pub fn advance_trace_task_id(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .advance_trace_task_id();
+        self.with_trace(StdioTrace::advance);
     }
 
     pub fn trace_record(&self, record: serde_json::Value) -> Result<()> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .trace_record(record)
+        let provenance = self.provenance();
+        self.with_trace(|trace| trace.record(record, &provenance))
+    }
+
+    fn with_trace<R>(&self, f: impl FnOnce(&mut StdioTrace) -> R) -> R {
+        match &self.job {
+            Some(job) => f(&mut job.trace.lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+            None => self.with_physical(|worker| f(&mut worker.trace)),
+        }
     }
 
     pub fn close_slot(&mut self) {

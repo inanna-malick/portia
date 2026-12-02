@@ -29,6 +29,7 @@ pub fn runtime_error_into_anyhow(err: portia_runtime::RuntimeError) -> anyhow::E
         RuntimeError::Json(e) => anyhow::Error::new(e),
         RuntimeError::DomainEnv(boxed) => anyhow::Error::from_boxed(boxed),
         other @ (RuntimeError::InvalidCoroutineTransition { .. }
+        | RuntimeError::SlotPoisoned { .. }
         | RuntimeError::ActionRejected { .. }) => anyhow::Error::new(other),
     }
 }

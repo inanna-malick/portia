@@ -85,6 +85,12 @@ def generate_raw_tokens_qwen(engine: Any, req: dict[str, Any]) -> dict[str, Any]
         if vm is not None
         else 1e4
     )
+    if has_prefix or not req.get("reset_kv", True):
+        source_id = _normalize_kv_slot_id(prefix_slot_raw) if has_prefix else slot_id
+        slots, _ = engine._ensure_kv_slot_table()
+        source = slots.get(source_id)
+        if source is not None:
+            engine._assert_slot_not_poisoned(source, source_id)
     cur_banks_sha = getattr(engine, "_mounted_banks_sha256", None)
 
     gen = torch.Generator(device="cpu")

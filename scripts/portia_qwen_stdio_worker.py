@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from qwen_worker.engine import LiveQwen35Engine, QwenStdioWorker  # noqa: E402
-from qwen_worker.kv_slot import _KvSlotState, _new_utf8_decoder, _normalize_kv_slot_id  # noqa: E402
+from qwen_worker.kv_slot import PoisonedKvSlotError, _KvSlotState, _new_utf8_decoder, _normalize_kv_slot_id  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
 from qwen_worker.self_test import run_self_test  # noqa: E402
 from worker_common.banks import (  # noqa: E402
@@ -73,13 +73,13 @@ def main() -> int:
         try:
             resp = handle_worker_request(engine, json.loads(line))
         except Exception as exc:  # noqa: BLE001
-            poisoned = engine._worker_poisoned
-            message = f"worker_poisoned: {engine._worker_poison_reason}" if poisoned else str(exc)
-            resp = {
-                "status": "error",
-                "message": message,
-                "error_kind": "worker_poisoned" if poisoned else "request_error",
-            }
+            if engine._worker_poisoned:
+                resp = {"status": "error", "error_kind": "worker_poisoned",
+                        "message": f"worker_poisoned: {engine._worker_poison_reason}"}
+            elif isinstance(exc, PoisonedKvSlotError):
+                resp = {"status": "error", "error_kind": "slot_poisoned", "kv_slot": exc.slot_id, "message": str(exc)}
+            else:
+                resp = {"status": "error", "error_kind": "request_error", "message": str(exc)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
     engine.close()

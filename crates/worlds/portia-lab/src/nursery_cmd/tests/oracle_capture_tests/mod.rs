@@ -5,6 +5,7 @@ mod e2e;
 pub(super) mod fixture;
 mod operational;
 mod parallel_jobs;
+mod phase_banks;
 mod rollout_reports;
 mod signed_wire;
 
@@ -32,19 +33,20 @@ fn write_postthink_smoke_bank(
         std::env::var_os("PORTIA_POSTTHINK_SMOKE_BANK")
             .context("PORTIA_POSTTHINK_SMOKE_BANK must name the output bank")?,
     );
-    write_postthink_smoke_bank_at(&path, family)
+    write_postthink_smoke_bank_at(&path, family, 1)
 }
 
 fn write_postthink_smoke_bank_at(
     path: &std::path::Path,
     family: Option<portia_nursery::procedural_sql::ArcTemplate>,
+    arms_per_world: usize,
 ) -> anyhow::Result<()> {
     use crate::nursery_cmd::{
         build_calibration_scenario_bank, load_scenario_bank_json, save_verified_scenario_bank_json,
         DEFAULT_ORACLE_CAPTURE_SEED,
     };
     use anyhow::Context;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     let world_count = family.map_or(2, |_| {
         portia_nursery::procedural_sql::ArcTemplate::REPORTED.len() + 1
     });
@@ -63,14 +65,21 @@ fn write_postthink_smoke_bank_at(
         false,
     )?;
     // Counterfactual trees of the same procedural world share its seed.
-    let mut seeds = BTreeSet::new();
+    let mut arms_by_seed = BTreeMap::new();
     bank.trees.retain(|tree| {
-        family.is_none_or(|arc| tree.world.operational().story_arc() == arc)
-            && seeds.insert(tree.world.seed())
+        if family.is_some_and(|arc| tree.world.operational().story_arc() != arc) {
+            return false;
+        }
+        let count = arms_by_seed.entry(tree.world.seed()).or_insert(0);
+        if *count == arms_per_world {
+            return false;
+        }
+        *count += 1;
+        true
     });
     anyhow::ensure!(
-        bank.trees.len() == 2,
-        "expected two independent calibration worlds"
+        arms_by_seed.len() == 2 && bank.trees.len() == 2 * arms_per_world,
+        "expected two independent calibration worlds with {arms_per_world} arms each"
     );
     for tree in &mut bank.trees {
         if family.is_some() {

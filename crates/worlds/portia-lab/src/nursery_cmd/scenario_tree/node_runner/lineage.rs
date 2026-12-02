@@ -136,7 +136,7 @@ impl BranchWireHistory {
 
     pub(super) fn restore(
         &self,
-        worker: &mut impl portia_runtime::WorkerTransport,
+        worker: &mut (impl portia_runtime::WorkerTransport + ?Sized),
         candidate_slot: Option<&str>,
     ) -> portia_runtime::Result<super::super::ParentKvEntry> {
         use super::super::ParentKvEntry;
@@ -761,5 +761,9 @@ mod tests {
         }
         .into();
         assert!(!is_unavoidable_worker_fatal_error(&model_abort));
+        let slot_abort = anyhow::Error::new(portia_runtime::RuntimeError::SlotPoisoned {
+            message: "forward failed on nursery.2.default".into(),
+        });
+        assert!(!is_unavoidable_worker_fatal_error(&slot_abort));
     }
 }

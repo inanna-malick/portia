@@ -22,6 +22,39 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+#[derive(Default)]
+pub(super) struct StdioTrace {
+    file: Option<std::fs::File>,
+    task_id: u64,
+}
+
+impl StdioTrace {
+    pub(super) fn set_path(&mut self, path: &Path) -> Result<()> {
+        self.file = Some(std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .map_err(|source| WorkerLaunchError::TraceOpenFailed { path: path.to_owned(), source })?);
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.file = None;
+    }
+
+    pub(super) fn advance(&mut self) {
+        self.task_id += 1;
+    }
+
+    pub(super) fn record(&mut self, mut record: serde_json::Value, provenance: &RuntimeProvenance) -> Result<()> {
+        if let Some(file) = &mut self.file {
+            record["task_id"] = self.task_id.into();
+            record["provenance"] = serde_json::to_value(provenance)?;
+            serde_json::to_writer(&mut *file, &record)?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
 impl StdioQwenWorkerClient {
     fn apply_handshake_metadata(
         &mut self,
@@ -215,34 +248,17 @@ impl StdioQwenWorkerClient {
     }
 
     pub fn set_trace_jsonl(&mut self, path: &Path) -> Result<()> {
-        self.trace_file = Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|source| WorkerLaunchError::TraceOpenFailed {
-                    path: path.to_path_buf(),
-                    source,
-                })?,
-        );
-        Ok(())
+        self.trace.set_path(path)
     }
     pub fn clear_trace_jsonl(&mut self) {
-        self.trace_file = None;
+        self.trace.clear();
     }
     pub fn advance_trace_task_id(&mut self) {
-        self.trace_task_id += 1;
+        self.trace.advance();
     }
 
-    pub fn trace_record(&mut self, mut record: serde_json::Value) -> Result<()> {
-        if let Some(file) = &mut self.trace_file {
-            record["task_id"] = self.trace_task_id.into();
-            record["provenance"] = serde_json::to_value(&self.provenance)?;
-            serde_json::to_writer(&mut *file, &record)?;
-            file.write_all(b"\n")?;
-            file.flush()?;
-        }
-        Ok(())
+    pub fn trace_record(&mut self, record: serde_json::Value) -> Result<()> {
+        self.trace.record(record, &self.provenance)
     }
 
     #[must_use]

@@ -1,12 +1,12 @@
 //! Bind recovery to the executable, worker, checkpoint and exact materialized work units.
 use super::super::{
-    procedural::ProceduralHarvestWorkUnit, HarvestGeometrySetup, OracleCaptureHarvestConfig,
+    procedural::ProceduralHarvestWorkUnit, CaptureWorker, HarvestGeometrySetup, OracleCaptureHarvestConfig,
 };
 use anyhow::Result;
 #[cfg(not(target_os = "linux"))]
 use anyhow::Context;
 use portia_arch::wire::deployment::InstalledSubstrate;
-use portia_runtime::{hash_local_file_sha256, StdioQwenWorkerClient};
+use portia_runtime::hash_local_file_sha256;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -41,11 +41,11 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) fn new<'a>(
+    pub(super) fn new<'a, W: CaptureWorker + 'a>(
         setup: &HarvestGeometrySetup,
         cfg: &OracleCaptureHarvestConfig,
         units: &[ProceduralHarvestWorkUnit],
-        workers: impl IntoIterator<Item = (usize, &'a StdioQwenWorkerClient)>,
+        workers: impl IntoIterator<Item = (usize, &'a mut W)>,
     ) -> Result<Self> {
         anyhow::ensure!(cfg.reference_bank_sha256.as_deref().is_none_or(portia_core::provenance::is_valid_sha256_hex),
             "invalid sealed reference bank digest");
@@ -56,15 +56,23 @@ impl Source {
         let checkpoint = InstalledSubstrate::read(&setup.checkpoint_dir)?;
         let mut known_invocations = true;
         let mut worker_slots = BTreeMap::new();
-        for (slot, worker) in workers {
-            let portable = worker.launch_command().map(|args|
-                super::worker::portable_source(args, &worker.provenance, &setup.checkpoint_dir, &checkpoint.sha256)
-            ).transpose()?.flatten();
-            known_invocations &= portable.is_some();
-            let worker_sha = match portable {
-                Some(sha) => sha,
-                None => digest(&(worker.launch_command(), &worker.provenance))?,
-            };
+        let mut producers = BTreeMap::<u32, String>::new();
+        for (slot, lane) in workers {
+            let worker_sha = lane.with_physical(|worker| -> Result<String> {
+                let entry = match producers.entry(worker.worker_pid()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => return Ok(entry.get().clone()),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry,
+                };
+                let portable = worker.launch_command().map(|args|
+                    super::worker::portable_source(args, &worker.provenance, &setup.checkpoint_dir, &checkpoint.sha256)
+                ).transpose()?.flatten();
+                known_invocations &= portable.is_some();
+                let sha = match portable {
+                    Some(sha) => sha,
+                    None => digest(&(worker.launch_command(), &worker.provenance))?,
+                };
+                Ok(entry.insert(sha).clone())
+            })?;
             anyhow::ensure!(worker_slots.insert(slot, worker_sha).is_none(), "duplicate capture worker slot {slot}");
         }
         let workers: BTreeSet<_> = worker_slots.values().cloned().collect();

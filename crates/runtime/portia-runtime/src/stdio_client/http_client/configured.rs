@@ -128,6 +128,14 @@ impl ConfiguredWorkerClient {
 }
 
 impl WorkerTransport for ConfiguredWorkerClient {
+    fn worker_pid(&self) -> Option<u32> {
+        match self {
+            Self::Stdio(w) => Some(w.worker_pid()),
+            Self::SharedStdio(w) => w.worker_pid(),
+            Self::Http(w) => w.worker_pid(),
+        }
+    }
+
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         match self {
             Self::Stdio(w) => WorkerTransport::bank_resolution_policy(w),

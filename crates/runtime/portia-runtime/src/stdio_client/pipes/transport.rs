@@ -2,6 +2,9 @@ use super::*;
 use crate::error::RuntimeError;
 
 impl WorkerTransport for SharedStdioWorkerHandle {
+    fn worker_pid(&self) -> Option<u32> {
+        Some(self.with_physical(|worker| worker.worker_pid()))
+    }
     fn bank_resolution_policy(&self) -> BankResolutionPolicy {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mounted_cartridge().bank_resolution_policy()
     }
@@ -67,20 +70,13 @@ impl WorkerTransport for SharedStdioWorkerHandle {
     }
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
-        let trimmed = kv_slot.trim();
-        let target = if trimmed.is_empty() {
-            "default"
-        } else {
-            trimmed
-        };
-        self.owned_kv_slots.remove(target);
+        let target = self.physical_slot(kv_slot);
+        let dropped = self.with_physical(|worker| worker.drop_kv_slot(&target))?;
+        self.owned_kv_slots.remove(&target);
         if self.owned_kv_slots.is_empty() {
             self.slot_closed = true;
         }
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drop_kv_slot(target)
+        Ok(dropped)
     }
 
     fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
@@ -88,6 +84,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let qualified = self.physical_slot(trimmed);
+        let trimmed = qualified.as_str();
         let matching_owned: Vec<String> = self
             .owned_kv_slots
             .iter()

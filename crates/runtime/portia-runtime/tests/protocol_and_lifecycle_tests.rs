@@ -425,8 +425,11 @@ fn stdio_first_worker_poison_reply_invalidates_direct_and_shared_slots() {
 import json, sys
 fatal = json.loads(sys.argv[1])
 for line in sys.stdin:
-    op = json.loads(line)["op"]
-    if op == "reset_session":
+    req = json.loads(line)
+    op = req["op"]
+    if req.get("kv_slot") == "nursery.1.default" and op == "begin_task":
+        reply = {"status":"error", "message":"forward failed", "error_kind":"slot_poisoned"}
+    elif op == "reset_session":
         reply = {"status":"error", "message":"worker_poisoned: ordinary input", "error_kind":"request_error"}
     elif op == "generate_span_batch":
         reply = fatal
@@ -454,6 +457,10 @@ for line in sys.stdin:
             .unwrap();
             let client = Arc::new(Mutex::new(client));
             let mut peer = SharedStdioWorkerHandle::new(Arc::clone(&client), "peer");
+            let mut lane = SharedStdioWorkerHandle::qwen_job(Arc::clone(&client), 1);
+            assert!(matches!(lane.reset_task_state(), Err(portia_runtime::RuntimeError::SlotPoisoned { .. })));
+            peer.reset_task_state().unwrap();
+            assert!(lane.is_worker_healthy());
             let ordinary = peer.reset_session().unwrap_err();
             assert!(matches!(
                 ordinary.downcast_ref::<WorkerFatalError>(),
@@ -479,6 +486,8 @@ for line in sys.stdin:
             ));
             assert!(!client.lock().unwrap().is_healthy());
             assert!(!peer.is_worker_healthy());
+            assert!(matches!(lane.reset_task_state(),
+                Err(portia_runtime::RuntimeError::WorkerFatal(WorkerFatalError::WorkerPoisoned { .. }))));
             let retired = peer.reset_session().unwrap_err();
             assert!(matches!(
                 retired.downcast_ref::<WorkerFatalError>(),
@@ -542,6 +551,23 @@ fn shared_stdio_worker_handle_multiplexes_kv_slots_and_resolves_venv_and_9b_cart
         direct.prefill_token_batches(
             CartridgeBank::Base, PenOwner::PayloadPen, &batches, KvPrefillDisposition::ResetSessionKv,
         ).unwrap();
+    }
+    {
+        let mut a = SharedStdioWorkerHandle::qwen_job(Arc::clone(&client), 1);
+        let mut b = SharedStdioWorkerHandle::qwen_job(Arc::clone(&client), 10);
+        let traces = [fake_repo.path().join("a.jsonl"), fake_repo.path().join("b.jsonl")];
+        a.set_trace_jsonl(&traces[0]).unwrap();
+        b.set_trace_jsonl(&traces[1]).unwrap();
+        a.select_kv_slot("cal_pfx_0");
+        b.select_kv_slot("cal_pfx_0");
+        a.advance_trace_task_id();
+        a.trace_record(serde_json::json!({"slot": a.kv_slot()})).unwrap();
+        b.trace_record(serde_json::json!({"slot": b.kv_slot()})).unwrap();
+        for (i, (path, expected)) in traces.iter().zip(["nursery.1.cal_pfx_0", "nursery.10.cal_pfx_0"]).enumerate() {
+            let row: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(row["slot"], expected);
+            assert_eq!(row["task_id"], if i == 0 { 1 } else { 0 });
+        }
     }
     let mut s1 = SharedStdioWorkerHandle::new(Arc::clone(&client), "s-1");
     let mut s2 = SharedStdioWorkerHandle::new(client, "s-2");

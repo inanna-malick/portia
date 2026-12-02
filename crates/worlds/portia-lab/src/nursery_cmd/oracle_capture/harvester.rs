@@ -18,7 +18,7 @@ use portia_core::{
 use portia_runtime::{
     drive_calibration_turn_with_prefix_cache, plan_ended_complete_sentence,
     CalibrationHistoryEntry, CalibrationPlanMode, CalibrationPrefixSlotCache, CalibrationTurnCapture, CaptureBoundary,
-    CaptureRequest, CapturedLayerState, ForcedPayloadSpec, StdioQwenWorkerClient,
+    CaptureRequest, CapturedLayerState, ForcedPayloadSpec, WorkerTransport,
 };
 use portia_sql::session::{
     format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver,
@@ -240,7 +240,7 @@ pub(super) struct RecordedRoom {
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     tokenizer: lark_bpe_proptest::TokenizerHarness,
     pub(super) mode_first: BTreeMap<u32, Mode>,
-    pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
+    pub(in crate::nursery_cmd) worker: Option<&'a mut dyn WorkerTransport>,
     pub(in crate::nursery_cmd) wire_style: QwenTurnWireStyle,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
     pub(super) evidence: DecisionEvidence,
@@ -274,13 +274,13 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
 impl<'a> OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) fn new_with_aux_layer(
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
-        worker: &'a mut StdioQwenWorkerClient,
+        worker: &'a mut dyn WorkerTransport,
         aux_layer: Option<usize>,
         target_layer: usize,
         expected_hidden_dim: usize,
         max_plan_tokens: usize,
     ) -> Self {
-        let wire_style = worker.provenance.qwen_turn_wire_style();
+        let wire_style = worker.provenance().qwen_turn_wire_style();
         Self::build_internal(
             tokenizer,
             Some(worker),
@@ -321,7 +321,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
 
     fn build_internal(
         tokenizer: &lark_bpe_proptest::TokenizerHarness,
-        worker: Option<&'a mut StdioQwenWorkerClient>,
+        worker: Option<&'a mut dyn WorkerTransport>,
         wire_style: QwenTurnWireStyle,
         aux_layer: Option<usize>,
         target_layer: usize,

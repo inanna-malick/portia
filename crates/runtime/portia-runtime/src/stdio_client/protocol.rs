@@ -370,6 +370,7 @@ mod available_banks_wire_serde {
 #[serde(rename_all = "snake_case")]
 pub enum WorkerErrorKind {
     RequestError,
+    SlotPoisoned,
     WorkerPoisoned,
     #[serde(other)]
     Other,
@@ -548,7 +549,7 @@ impl WorkerResponse {
         };
         match error_kind {
             Some(WorkerErrorKind::WorkerPoisoned) => Some(message),
-            Some(WorkerErrorKind::RequestError | WorkerErrorKind::Other) => None,
+            Some(WorkerErrorKind::RequestError | WorkerErrorKind::SlotPoisoned | WorkerErrorKind::Other) => None,
             None => {
                 // Legacy peers included these diagnostics in plain or wrapped exception messages.
                 let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');

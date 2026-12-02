@@ -8,6 +8,8 @@ pub struct ThinkingSampling {
     temperature: f64,
     top_p: f64,
     min_p: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -16,18 +18,22 @@ struct SamplingParameters {
     temperature: f64,
     top_p: f64,
     min_p: f64,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 impl TryFrom<SamplingParameters> for ThinkingSampling {
     type Error = &'static str;
 
     fn try_from(raw: SamplingParameters) -> Result<Self, Self::Error> {
-        Self::new(raw.temperature, raw.top_p, raw.min_p)
+        let mut policy = Self::new(raw.temperature, raw.top_p, raw.min_p)?;
+        policy.seed = raw.seed;
+        Ok(policy)
     }
 }
 
 impl ThinkingSampling {
-    pub const GREEDY: Self = Self { temperature: 0.0, top_p: 1.0, min_p: 0.0 };
+    pub const GREEDY: Self = Self { temperature: 0.0, top_p: 1.0, min_p: 0.0, seed: None };
 
     pub fn new(temperature: f64, top_p: f64, min_p: f64) -> Result<Self, &'static str> {
         if !temperature.is_finite() || temperature < 0.0 {
@@ -36,9 +42,17 @@ impl ThinkingSampling {
         if !(top_p > 0.0 && top_p <= 1.0 && (0.0..=1.0).contains(&min_p)) {
             return Err("top_p must be in (0, 1] and min_p must be in [0, 1]");
         }
-        Ok(Self { temperature, top_p, min_p })
+        Ok(Self { temperature, top_p, min_p, seed: None })
     }
 
+    /// Bind stochastic generation to an explicit experiment replicate.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    pub const fn seed(self) -> Option<u64> { self.seed }
     pub const fn temperature(self) -> f64 { self.temperature }
     pub const fn top_p(self) -> f64 { self.top_p }
     pub const fn min_p(self) -> f64 { self.min_p }

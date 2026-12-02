@@ -250,7 +250,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
     let policy = portia_runtime::TurnDecodePolicy {
         max_thinking_tokens: 8192,
         max_payload_tokens: 5,
-        thinking_sampling: portia_runtime::ThinkingSampling::new(0.7, 0.91, 0.04).unwrap(),
+        thinking_sampling: portia_runtime::ThinkingSampling::new(0.7, 0.91, 0.04).unwrap().with_seed(612),
     };
     let mut fast_worker = PostThinkMockWorker::new_post_think(
         BankResolutionPolicy::AllRequestedMounted,
@@ -289,6 +289,7 @@ fn drive_single_relay_turn_post_think_1rtt_fast_path_and_token_stepped_fallback_
         "8,192 per-turn budget must pass through without 3,072 clamping"
     );
     assert_eq!((raw_req.temperature, raw_req.top_p, raw_req.min_p), (0.7, 0.91, 0.04));
+    assert_eq!(raw_req.seed, Some(612));
     assert_eq!(raw_req.prefix_slot_id.as_deref(), Some("branch_node_7"));
     assert_eq!(raw_req.bank, CartridgeBank::ThinkingStance);
     assert_eq!(raw_req.phase, Some(RelayPhase::ThinkingBody));

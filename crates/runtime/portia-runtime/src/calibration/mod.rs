@@ -580,7 +580,7 @@ fn step_post_think_body<W: WorkerTransport + ?Sized>(
                 temperature: decode_policy.thinking_sampling.temperature(),
                 top_p: decode_policy.thinking_sampling.top_p(),
                 min_p: decode_policy.thinking_sampling.min_p(),
-                seed: None,
+                seed: decode_policy.thinking_sampling.seed(),
                 stop_token_ids: thinking_tokens.stop_ids(),
                 bank: thinking_bank,
                 register_mux: None,

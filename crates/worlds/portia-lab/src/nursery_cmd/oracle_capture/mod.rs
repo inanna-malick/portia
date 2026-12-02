@@ -48,7 +48,7 @@ use portia_compiler::{
     QwenCheckpointConfig,
 };
 use portia_core::{Mode, ModelFamily};
-use portia_runtime::StdioQwenWorkerClient;
+use portia_runtime::{SharedStdioWorkerHandle, StdioQwenWorkerClient, WorkerTransport};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -71,8 +71,26 @@ pub(super) struct HarvestGeometrySetup {
     pub(super) base_intermediate_size: usize,
 }
 
+/// Identity and tokenizer export belong to the physical producer. All model execution
+/// goes through the slot-scoped WorkerTransport, including joint replay after acquisition.
+pub(super) trait CaptureWorker: WorkerTransport {
+    fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R;
+}
+
+impl CaptureWorker for StdioQwenWorkerClient {
+    fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R {
+        f(self)
+    }
+}
+
+impl CaptureWorker for SharedStdioWorkerHandle {
+    fn with_physical<R>(&mut self, f: impl FnOnce(&mut StdioQwenWorkerClient) -> R) -> R {
+        SharedStdioWorkerHandle::with_physical(self, f)
+    }
+}
+
 fn resolve_checkpoint_dir(
-    worker: &StdioQwenWorkerClient,
+    provenance: &RuntimeProvenance,
     config: &OracleCaptureHarvestConfig,
     normalized_family: &str,
 ) -> Result<PathBuf> {
@@ -85,7 +103,7 @@ fn resolve_checkpoint_dir(
             explicit
         );
     }
-    if let Some(ref resolved) = worker.provenance.resolved_model_path {
+    if let Some(ref resolved) = provenance.resolved_model_path {
         let p = PathBuf::from(resolved);
         if p.is_dir() {
             return Ok(p);
@@ -135,33 +153,34 @@ fn bind_capture_protocols<'a>(
     Ok(())
 }
 
-pub(super) fn prepare_harvest_geometry<'a>(
-    workers: impl IntoIterator<Item = &'a mut StdioQwenWorkerClient>,
+pub(super) fn prepare_harvest_geometry<'a, W: CaptureWorker + 'a>(
+    workers: impl IntoIterator<Item = &'a mut W>,
     config: &OracleCaptureHarvestConfig,
 ) -> Result<HarvestGeometrySetup> {
     let mut workers: Vec<_> = workers.into_iter().collect();
-    for worker in &mut workers {
+    let mut sources = workers.iter_mut().map(|lane| lane.with_physical(|worker| {
         if worker.provenance.effective_tokenizer_sha256.is_none() {
             worker.handshake_runtime_metadata(&config.model_family)?;
         }
+        Ok::<_, portia_runtime::RuntimeError>(worker.provenance.clone())
+    })).collect::<Result<Vec<_>, _>>()?;
+    bind_capture_protocols(&config.model_family, &mut sources)?;
+    for (lane, source) in workers.iter_mut().zip(&sources) {
+        lane.with_physical(|worker| worker.provenance.clone_from(source));
     }
-    bind_capture_protocols(
-        &config.model_family,
-        workers.iter_mut().map(|worker| &mut worker.provenance),
-    )?;
-    let (worker, peers) = workers.split_first_mut().context("oracle capture requires a worker")?;
-    let digest = worker.provenance.effective_tokenizer_sha256.clone()
+    let (worker, peers) = sources.split_first().context("oracle capture requires a worker")?;
+    let digest = worker.effective_tokenizer_sha256.clone()
         .context("capture worker did not identify its effective tokenizer")?;
     for (i, peer) in peers.iter().enumerate() {
-        ensure!(peer.provenance.effective_tokenizer_sha256.as_deref() == Some(&digest),
+        ensure!(peer.effective_tokenizer_sha256.as_deref() == Some(&digest),
             "capture worker {} effective tokenizer differs from the first worker", i + 1);
     }
-    let model_family = worker.provenance.resolved_model_family.clone()
-        .or_else(|| worker.provenance.protocol_family())
+    let model_family = worker.resolved_model_family.clone()
+        .or_else(|| worker.protocol_family())
         .map(|family| family.canonical_id())
         .context("capture requires an identified checkpoint family")?;
-    let wire_style = worker.provenance.qwen_turn_wire_style();
-    let checkpoint_revision = worker.provenance.checkpoint_revision.clone();
+    let wire_style = worker.qwen_turn_wire_style();
+    let checkpoint_revision = worker.checkpoint_revision.clone();
     let checkpoint_dir = resolve_checkpoint_dir(worker, config, &model_family)?;
     let qwen_cfg = QwenCheckpointConfig::from_checkpoint_dir(&checkpoint_dir)
         .with_context(|| format!("failed reading Qwen checkpoint config from {checkpoint_dir:?}"))?;
@@ -172,22 +191,22 @@ pub(super) fn prepare_harvest_geometry<'a>(
         bail!("checkpoint config returned hidden_dim == 0 at {checkpoint_dir:?}");
     }
     let tokenizer = checkpoint::CaptureTokenizer::from_export(
-        worker.effective_tokenizer_json()?, digest, &checkpoint_dir,
+        workers[0].with_physical(StdioQwenWorkerClient::effective_tokenizer_json)?, digest, &checkpoint_dir,
     )?;
     let compute_dtype = |provenance: &RuntimeProvenance| -> Result<portia_core::ComputeDtype> {
         provenance.dtype.as_deref().map(portia_core::ComputeDtype::parse_canonical).transpose()?
             .or_else(|| provenance.compatibility_key.as_deref().map(|key| key.compute_dtype()))
             .context("capture worker must identify its compute dtype")
     };
-    let worker_dtype = compute_dtype(&worker.provenance)?;
+    let worker_dtype = compute_dtype(worker)?;
     let compatibility = portia_compiler::model_identity::compute_snapshot_compatibility_key(
         &checkpoint_dir, Some(&model_family), worker_dtype, None,
     )?;
-    for (slot, active) in std::iter::once(&**worker).chain(peers.iter().map(|w| &**w)).enumerate() {
-        ensure!(compute_dtype(&active.provenance)? == worker_dtype &&
-            active.provenance.checkpoint_revision == checkpoint_revision,
+    for (slot, active) in sources.iter().enumerate() {
+        ensure!(compute_dtype(active)? == worker_dtype &&
+            active.checkpoint_revision == checkpoint_revision,
             "capture worker {slot} has different checkpoint revision or compute dtype");
-        if let Some(expected) = active.provenance.compatibility_key.as_deref() {
+        if let Some(expected) = active.compatibility_key.as_deref() {
             ensure!(expected.checkpoint_config_sha256() == compatibility.checkpoint_config_sha256()
                 && expected.tokenizer_sha256() == compatibility.tokenizer_sha256()
                 && expected.canonical_model_family() == compatibility.canonical_model_family()
@@ -244,7 +263,7 @@ pub fn run_oracle_capture_harvest(
 }
 
 pub(super) fn run_oracle_capture_harvest_with_units(
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut impl CaptureWorker,
     setup: &HarvestGeometrySetup,
     config: &OracleCaptureHarvestConfig,
     units: &[procedural::ProceduralHarvestWorkUnit],
@@ -252,7 +271,7 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     branch_nodes_harvested: usize,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
-    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, [(0, &*worker)])?;
+    let checkpoints = checkpoint::Checkpoints::open(output_path, setup, config, units, [(0, &mut *worker)])?;
     let mut shards = Vec::with_capacity(units.len());
     for (index, unit) in units.iter().enumerate() {
         shards.push(checkpoints.run(index, 0, unit, || execute_work_unit_into_shard(

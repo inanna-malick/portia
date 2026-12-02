@@ -7,21 +7,20 @@ use super::procedural::{
     build_procedural_work_units, harvest_single_procedural_node, ProceduralHarvestWorkUnit,
 };
 use super::{OracleCaptureHarvestConfig, OracleCaptureHarvestReceipt};
-use crate::worker_pool::{
-    prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
-};
+use crate::nursery_cmd::prewarm_qwen_slots;
+use crate::worker_pool::{run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl};
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_core::{CartridgeRequestSpec, Mode, WireBankKey};
 use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
-    StdioQwenWorkerClient,
+    StdioQwenWorkerClient, WorkerTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Per-tree recording state. Four matrix files are authenticated and attached by the
@@ -121,7 +120,7 @@ fn roundtrip_preserves_compound_groups_and_excludes_matrix_bytes() -> Result<()>
 
 pub(super) fn execute_work_unit_into_shard(
     tokenizer: &lark_bpe_proptest::TokenizerHarness,
-    worker: &mut StdioQwenWorkerClient,
+    worker: &mut dyn WorkerTransport,
     unit: &ProceduralHarvestWorkUnit,
     aux_layer: Option<usize>,
     resolved_layer: usize,
@@ -252,6 +251,18 @@ pub fn run_oracle_capture_harvest_with_factory<F>(
 where
     F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
 {
+    run_harvest_with_pool(config, output_path, None, spawn_worker_slot)
+}
+
+fn run_harvest_with_pool<F>(
+    config: &OracleCaptureHarvestConfig,
+    output_path: &Path,
+    trace: Option<PathBuf>,
+    spawn_worker_slot: F,
+) -> Result<OracleCaptureHarvestReceipt>
+where
+    F: Fn(usize, usize) -> Result<StdioQwenWorkerClient> + Send + Sync + 'static,
+{
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
         config.channel,
         config.scale_band,
@@ -282,7 +293,7 @@ where
 
     let output = output_path.to_path_buf();
     let (setup, ordered_shards, mut replay_worker, checkpoints) = run_on_lab_runtime(async move {
-        let mut workers = prewarm_workers(worker_count, spawn_worker_slot)
+        let mut workers = prewarm_qwen_slots(worker_count, trace, spawn_worker_slot)
             .await
             .context("parallel oracle capture worker pre-warm failed")?;
         let setup = super::prepare_harvest_geometry(
@@ -291,7 +302,7 @@ where
         )?;
         let checkpoints = Arc::new(super::checkpoint::Checkpoints::open(
             &output, &setup, &cfg_snapshot, &capture_units,
-            workers.iter().map(|(slot, worker)| (*slot, worker)))?);
+            workers.iter_mut().map(|(slot, worker)| (*slot, worker)))?);
         let worker_checkpoints = Arc::clone(&checkpoints);
         let indexed_units: Vec<_> = capture_units.into_iter().enumerate().collect();
         let (aux_l, layer, hidden_dim, max_plan) = (
@@ -327,7 +338,7 @@ where
         config.max_plan_tokens,
     )
     .with_wire_style(setup.wire_style);
-    combined.worker = replay_worker.as_mut();
+    combined.worker = replay_worker.as_mut().map(|worker| worker as &mut dyn WorkerTransport);
     merge_shards_in_canonical_order(&mut combined, ordered_shards);
     let result = super::finalize_oracle_capture_harvest(
         combined,
@@ -363,7 +374,7 @@ pub fn run_oracle_capture_harvest_configured(
     let launch_opts = launch_options.clone();
     let resolved_for_spawn = Arc::clone(&resolved);
 
-    let mut receipt = run_oracle_capture_harvest_with_factory(config, output_path, move |slot, jobs| {
+    let mut receipt = run_harvest_with_pool(config, output_path, launch_opts.trace_jsonl.clone(), move |slot, jobs| {
         let slot_opts = WorkerLaunchOptions {
             model_family: launch_opts.model_family.clone(),
             allow_cartridge_model_mismatch: launch_opts.allow_cartridge_model_mismatch,

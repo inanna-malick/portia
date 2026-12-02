@@ -9,7 +9,7 @@ use portia_compiler::cartridge_compile::gpu_fit::FitEvidence;
 use portia_core::CartridgeRequestSpec;
 use portia_nursery::procedural_sql::ArcTemplate;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path, process::Command};
 
 #[test]
 fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Result<()> {
@@ -34,11 +34,13 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
     );
     let launch = WorkerLaunchOptions { model_family: Some(family.into()), ..Default::default() };
     let bank_file = dir.path().join("calibration.json");
-    write_postthink_smoke_bank_at(&bank_file, Some(ArcTemplate::DispatchWatermark))?;
+    write_postthink_smoke_bank_at(&bank_file, Some(ArcTemplate::DispatchWatermark), 2)?;
     let bank = load_scenario_bank_json(&bank_file)?;
+    check_shared_eval(&bank, &bank_file, model, &worker, &launch, dir.path())?;
     let bank_sha = bank.content_identity()?.bank_content_sha256;
     let mut reports = Vec::new();
-    for tree in &bank.trees {
+    let mut seeds = BTreeSet::new();
+    for tree in bank.trees.iter().filter(|tree| seeds.insert(tree.world.seed())) {
         let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
             record_calibration_rollout: true,
             model: model.into(),
@@ -78,22 +80,26 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         channel: bank.channel, seed: bank.seed, episodes: 2, jobs: 1, target_layer: Some(1),
         ..Default::default()
     };
-    let run = |name: &str, inputs: &[usize]| -> Result<_> {
-        let capture = dir.path().join(format!("{name}.json"));
+    let run = |name: &str, inputs: &[usize], jobs: usize, output: &Path, expected_fresh: usize| -> Result<_> {
+        let capture = output.join(format!("{name}.json"));
+        let trace = output.join(format!("{name}.trace.jsonl"));
+        let launch = WorkerLaunchOptions { trace_jsonl: Some(trace.clone()), ..launch.clone() };
         let config = OracleCaptureHarvestConfig {
             rollout_reports: inputs.iter().map(|&i| (reports[i].0.clone(), bank_sha.clone())).collect(),
+            jobs,
             ..config.clone()
         };
         let receipt = run_oracle_capture_harvest_configured(
             model, &CartridgeRequestSpec::UnpatchedBase, Some(&worker), &launch, &config, &capture,
         )?;
+        assert_physical_launches(&trace, jobs)?;
         let bundle: serde_json::Value = serde_json::from_slice(&fs::read(&capture)?)?;
         let fit: FitEvidence = serde_json::from_value(bundle["fit_evidence"].clone())?;
         let sidecar = bundle["activations_safetensors"].as_str().context("missing activation sidecar")?;
-        let activation_sha = format!("{:x}", Sha256::digest(fs::read(dir.path().join(sidecar))?));
+        let activation_sha = format!("{:x}", Sha256::digest(fs::read(output.join(sidecar))?));
         assert_eq!(bundle["activations_safetensors_sha256"], activation_sha);
-        assert_eq!(receipt.reference_trees_acquired, if inputs.is_empty() { 2 } else { 0 });
-        assert_eq!(receipt.reference_trees_reused, if inputs.is_empty() { 0 } else { 2 });
+        assert_eq!(receipt.reference_trees_acquired, expected_fresh);
+        assert_eq!(receipt.reference_trees_reused, bank.trees.len() - expected_fresh);
         let expected = inputs.iter().map(|&i| (reports[i].1.clone(), bank_sha.clone())).collect::<BTreeMap<_,_>>();
         assert_eq!(fit.physical_histories.rollout_reports, expected);
         for &i in inputs {
@@ -103,15 +109,103 @@ fn rollout_report_siblings_reuse_reference_trees_and_merge_measured_rows() -> Re
         }
         Ok((receipt.total_captured_states, fit.physical_histories.rollout_rows, activation_sha))
     };
-    let base = run("base", &[])?;
+    let base = run("base", &[], 1, dir.path(), 4)?;
     assert!(base.1.is_empty());
-    let one = run("one", &[0])?;
-    let two = run("two", &[0, 1])?;
+    let one = run("one", &[0], 1, dir.path(), 0)?;
+    let two = run("two", &[0, 1], 1, dir.path(), 0)?;
     assert_eq!(one.0, base.0 + one.1.len());
     assert_eq!(two.0, base.0 + two.1.len());
     assert!(base.0 < one.0 && one.0 < two.0);
     assert_ne!(base.2, one.2);
     assert_ne!(one.2, two.2);
-    assert_eq!(run("duplicate-reversed", &[1, 0, 1])?, two);
+    assert_eq!(run("duplicate-reversed", &[1, 0, 1], 1, dir.path(), 0)?, two);
+
+    let parallel = dir.path().join("parallel");
+    fs::create_dir(&parallel)?;
+    assert_eq!(run("two", &[0, 1], 4, &parallel, 4)?, two);
+    for name in ["two.json", "effective_tokenizer.json", "two.json.activations.safetensors"] {
+        let serial = fs::read(dir.path().join(name))?;
+        assert!(!serial.is_empty() && serial == fs::read(parallel.join(name))?, "{name} differs across jobs");
+    }
+    Ok(())
+}
+
+fn assert_physical_launches(trace: &Path, jobs: usize) -> Result<()> {
+    let mut launches = 0;
+    let mut pids = BTreeSet::new();
+    let mut slots = BTreeSet::new();
+    for lane in 0..jobs {
+        let path = crate::worker_pool::worker_slot_trace_jsonl(Some(trace), lane, jobs)
+            .context("missing slot trace path")?;
+        for line in fs::read_to_string(path)?.lines() {
+            let entry: serde_json::Value = serde_json::from_str(line)?;
+            match entry["event"].as_str() {
+                Some("worker_starting") => launches += 1,
+                Some("worker_slot_ready") => {
+                    pids.insert(entry["worker_pid"].as_u64().context("missing physical worker PID")?);
+                    assert!(slots.insert(entry["kv_slot"].as_str().context("missing logical slot ID")?.to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(launches, 1, "expected exactly one stock Qwen process launch");
+    if jobs > 1 {
+        assert_eq!(slots.len(), jobs);
+        assert_eq!(pids.len(), 1);
+    }
+    Ok(())
+}
+
+fn check_shared_eval(
+    bank: &crate::nursery_cmd::NurseryScenarioBankJson,
+    bank_path: &Path,
+    model: &str,
+    worker: &str,
+    launch: &WorkerLaunchOptions,
+    dir: &Path,
+) -> Result<()> {
+    let run = |jobs| -> Result<_> {
+        let trace = dir.join(format!("eval-{jobs}.jsonl"));
+        let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+            record_calibration_rollout: true,
+            model: model.into(),
+            cartridge: CartridgeRequestSpec::UnpatchedBase,
+            worker_cmd: Some(worker.into()),
+            launch_options: WorkerLaunchOptions { trace_jsonl: Some(trace.clone()), ..launch.clone() },
+            channel: bank.channel,
+            loaded_bank: Some(bank.clone()),
+            load_bank_path: Some(bank_path.to_owned()),
+            only_node: Some(0),
+            jobs,
+            max_turns: 1,
+            decode_preset: NurseryDecodePreset::WindTunnelRapid,
+            structural_only: true,
+            ..Default::default()
+        })?;
+        assert_eq!(report.jobs, jobs);
+        assert_physical_launches(&trace, jobs)?;
+        let mut used = BTreeSet::new();
+        for tree in &mut report.episodes {
+            assert_eq!(tree.nodes.len(), 1);
+            let node = &mut tree.nodes[0];
+            let room = node.rollout.as_ref().context("missing measured root")?;
+            assert!(room.spans.iter().any(|s| {
+                matches!(s.kind, portia_runtime::EpisodeSpanKind::ToolObservation { .. }) && !s.token_ids.is_empty()
+            }), "expected an acknowledged SQLite observation in {}", tree.tree_id);
+            used.insert(node.worker_slot);
+            // The worker placement and wall clock are the only run-dependent node fields.
+            node.worker_slot = 0;
+            node.elapsed_ms = 0;
+        }
+        assert_eq!(report.episodes.len(), 4);
+        assert_eq!(used.len(), jobs);
+        Ok(report)
+    };
+    let serial = run(1)?;
+    let shared = run(4)?;
+    assert_eq!(serial.episodes, shared.episodes);
+    assert_eq!(serial.retained_failures, shared.retained_failures);
+    assert_eq!(serial.structural_scores, shared.structural_scores);
     Ok(())
 }

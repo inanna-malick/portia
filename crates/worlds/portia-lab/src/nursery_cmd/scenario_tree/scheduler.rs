@@ -8,15 +8,14 @@ use super::{
     ProceduralTreeRunConfig, ProceduralTreeSweepReport, ScenarioEpisodeTreeReceipt,
     ScenarioNodeReceipt,
 };
-use crate::worker_pool::{
-    prewarm_workers, run_on_lab_runtime, run_with_ready_workers, worker_slot_trace_jsonl,
-};
+use crate::nursery_cmd::prewarm_qwen_slots;
+use crate::worker_pool::{run_on_lab_runtime, run_with_ready_workers, worker_slot_trace_jsonl};
 use anyhow::{ensure, Context, Result};
 use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use portia_nursery::procedural_sql::{BranchTreeConfig, ScenarioBranchTree, WorldPartition};
 use portia_runtime::{
     resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
-    ResolvedWorkerCartridge, StdioQwenWorkerClient,
+    ResolvedWorkerCartridge, StdioQwenWorkerClient, WorkerTransport,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write};
@@ -188,13 +187,10 @@ async fn run_ready_trees<W: Send + 'static>(
 
 fn spawn_tree_worker_slot(
     cfg: &ProceduralTreeRunConfig,
-    resolved_cartridge: Option<&ResolvedWorkerCartridge>,
+    resolved: &ResolvedWorkerCartridge,
     slot: usize,
     total_jobs: usize,
-) -> Result<Option<StdioQwenWorkerClient>> {
-    let Some(resolved) = resolved_cartridge else {
-        return Ok(None);
-    };
+) -> Result<StdioQwenWorkerClient> {
     let model = normalize_model_identifier(&cfg.model);
     let slot_opts = WorkerLaunchOptions {
         model_family: cfg.launch_options.model_family.clone(),
@@ -213,7 +209,6 @@ fn spawn_tree_worker_slot(
         false,
         &slot_opts,
     )
-    .map(Some)
     .context("failed spawning scenario-tree worker slot")
 }
 
@@ -383,10 +378,12 @@ pub fn run_procedural_nursery_tree_sweep(
 
     let run_sweep = |progress: &super::progress::SweepProgress| {
         run_on_lab_runtime(async move {
-            let workers = prewarm_workers(jobs, move |slot, total| {
-                spawn_tree_worker_slot(&spawn_cfg, spawn_resolved.as_deref(), slot, total)
-            })
-            .await?;
+            let workers: Vec<_> = match spawn_resolved {
+                Some(resolved) => prewarm_qwen_slots(jobs, spawn_cfg.launch_options.trace_jsonl.clone(), move |slot, total| {
+                    spawn_tree_worker_slot(&spawn_cfg, &resolved, slot, total)
+                }).await?.into_iter().map(|(slot, worker)| (slot, Some(worker))).collect(),
+                None => (0..jobs).map(|slot| (slot, None)).collect(),
+            };
 
             // Hash a shared installed snapshot once while retaining every worker's own measured source.
             let mut rollout_sources = BTreeMap::new();
@@ -394,7 +391,8 @@ pub fn run_procedural_nursery_tree_sweep(
                 let mut checkpoints = BTreeMap::new();
                 for (slot, worker) in &workers {
                     let worker = worker.as_ref().context("missing live rollout worker")?;
-                    let path = worker.provenance.resolved_model_path.as_deref().context("rollout worker lacks a loaded checkpoint path")?;
+                    let provenance = worker.provenance();
+                    let path = provenance.resolved_model_path.as_deref().context("rollout worker lacks a loaded checkpoint path")?;
                     let path = std::fs::canonicalize(path).with_context(|| format!("opening rollout worker checkpoint {path}"))?;
                     let installed = match checkpoints.entry(path) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -403,17 +401,15 @@ pub fn run_procedural_nursery_tree_sweep(
                             entry.insert(installed)
                         }
                     };
-                    rollout_sources.insert(*slot, super::RecordedSqlSource::measure(&worker.provenance, installed)?);
+                    rollout_sources.insert(*slot, super::RecordedSqlSource::measure(&provenance, installed)?);
                 }
             }
             let provenance = workers
                 .iter()
                 .find_map(|(_, w)| {
                     w.as_ref().map(|live| {
-                        (
-                            live.provenance.cartridge_path.clone(),
-                            live.provenance.cartridge_sha256.clone(),
-                        )
+                        let provenance = live.provenance();
+                        (provenance.cartridge_path, provenance.cartridge_sha256)
                     })
                 })
                 .unwrap_or((None, None));
@@ -475,7 +471,7 @@ pub fn run_procedural_nursery_tree_sweep(
                         &work.parent,
                         snapshot_dirs[work.tree_index].path(),
                         &worker_cfg,
-                        worker.as_mut(),
+                        worker.as_mut().map(|w| w as &mut dyn WorkerTransport),
                         slot,
                         rollout_sources.get(&slot),
                     );

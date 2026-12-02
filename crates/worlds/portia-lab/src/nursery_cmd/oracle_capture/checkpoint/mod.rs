@@ -12,11 +12,11 @@ pub(super) use portia_arch::bpe_encoder::TokenizerBinding;
 pub(super) use tokenizer::CaptureTokenizer;
 use super::{
     parallel::HarvesterShard, procedural::{rollout::RegisteredReports, ProceduralHarvestWorkUnit}, HarvestGeometrySetup,
-    OracleCaptureHarvestConfig,
+    CaptureWorker, OracleCaptureHarvestConfig,
 };
 use anyhow::{ensure, Context, Result};
 use portia_compiler::CaptureRows;
-use portia_runtime::{hash_local_file_sha256, StdioQwenWorkerClient};
+use portia_runtime::hash_local_file_sha256;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -72,12 +72,12 @@ pub(super) struct Checkpoints {
 }
 
 impl Checkpoints {
-    pub(super) fn open<'a>(
+    pub(super) fn open<'a, W: CaptureWorker + 'a>(
         output: &Path,
         setup: &HarvestGeometrySetup,
         config: &OracleCaptureHarvestConfig,
         units: &[ProceduralHarvestWorkUnit],
-        workers: impl IntoIterator<Item = (usize, &'a StdioQwenWorkerClient)>,
+        workers: impl IntoIterator<Item = (usize, &'a mut W)>,
     ) -> Result<Self> {
         let parts = output.with_added_extension("parts");
         std::fs::create_dir_all(&parts)?;

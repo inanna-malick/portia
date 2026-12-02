@@ -123,6 +123,10 @@ pub trait WorkerTransport {
     fn provenance(&self) -> RuntimeProvenance {
         RuntimeProvenance::default()
     }
+    /// Process that owns the live KV slots, for physical residency checks on local transports.
+    fn worker_pid(&self) -> Option<u32> {
+        None
+    }
     fn reset_session(&mut self) -> Result<()>;
     fn reset_task_state(&mut self) -> Result<()>;
     /// Active KV/DeltaNet slot identifier bound on this transport (`"default"` unless switched via [`Self::select_kv_slot`]).

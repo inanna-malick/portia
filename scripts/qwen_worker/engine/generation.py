@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import cached_property
+import hashlib
 
 from worker_common.sampling import QwenSamplingVocabulary
 
@@ -142,8 +143,7 @@ class _TokenGeneration:
                 if saved_prev_banks is not None and has_banks_attr:
                     slot.session_token_banks.clear()
                     slot.session_token_banks.extend(saved_prev_banks)
-            self._poison_slot(slot, f"_forward_tokens failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "_forward_tokens", exc)
 
     def prefill(
         self,
@@ -191,8 +191,7 @@ class _TokenGeneration:
             slot.poison_reason = None  # type: ignore[attr-defined]
             return forwarded
         except BaseException as exc:
-            self._poison_slot(slot, f"prefill failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "prefill", exc)
 
     def _clear_model_rope_on_reset(self, slot: _KvSlotState) -> None:
         self._write_model_rope_deltas(None)
@@ -363,8 +362,7 @@ class _TokenGeneration:
             elif has_recorded_banks:
                 slot.session_token_banks[-1] = eff_label
         except BaseException as exc:
-            self._poison_slot(slot, f"refresh_slot_last_logits failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "refresh_slot_last_logits", exc)
 
     def sample_token(
         self,
@@ -377,10 +375,13 @@ class _TokenGeneration:
         temperature: float | None = None,
         top_p: float | None = None,
         min_p: float | None = None,
+        seed: int | None = None,
         capture_layers: list[int] | None = None,
         capture_residual: bool = False,
     ) -> tuple[int, str]:
         del _pen
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**64):
+            raise ValueError("sample_token seed must be an unsigned 64-bit integer")
         _, active_id = self._ensure_kv_slot_table()
         slot = self._current_slot()
         self._assert_slot_not_poisoned(slot, active_id)
@@ -434,12 +435,18 @@ class _TokenGeneration:
                 masked[t] = logits[t]
             logits = masked
 
+        # An explicitly seeded replicate follows its physical cursor through cloning and replay.
+        generator = None
+        if seed is not None and temperature is not None and float(temperature) > 0.0:
+            digest = hashlib.sha256(seed.to_bytes(8, "little") + slot.prefix_digest()).digest()
+            generator = self.torch.Generator(device=logits.device).manual_seed(int.from_bytes(digest[:8], "little"))
         next_tid = _pkg.sample_next_token(
             self._sampling_vocabulary.mask_logits(logits, phase, constrained=matcher is not None or allowed_token_ids is not None),
             empty_error="no finite legal token after Qwen vocabulary constraints",
             temperature=temperature,
             top_p=top_p,
             min_p=min_p,
+            generator=generator,
         )
 
         if matcher is not None:
@@ -465,5 +472,4 @@ class _TokenGeneration:
             slot.phase = _pkg._QWEN_PHASE_IDLE  # type: ignore[attr-defined]
             slot.poison_reason = None  # type: ignore[attr-defined]
         except BaseException as exc:
-            self._poison_slot(slot, f"consume_token failed: {exc}")
-            raise
+            raise self._poison_slot(slot, "consume_token", exc)
