@@ -26,14 +26,14 @@
 ## Trunk-Grafting Guidance & Invariants
 
 - **Worker snapshots and local presentation:** `TuiSessionSnapshot` carries the worker's session facts. `TwoPaneTuiState` retains the operator's display preferences when the UI installs a new frame. Adjacent snapshots coalesce before each control event. The model profile is pinned at session open, and Qwen3.5 token annotations require a Qwen3.5 profile.
-- **Per-Turn Cancel Signal Reset (`src/runtime/actor.rs:103, 209`):** One shared `AtomicBool` drives both `LiveSqlSessionDriver` query cancellation and `await_ui_ask_reply` (`tokio::select! { biased; ... }`). Always reset it at turn start (`src/runtime/actor.rs:209`), or the subsequent turn will abort immediately.
+- `run_actor_task_turn` resets `TurnCancelSignal` before each turn. Its atomic flag signals cancellation to the SQL driver. Its watch channel wakes `await_ui_ask_reply` when an operator cancels a pending confirmation. [Turn setup and reply handling](src/runtime/actor.rs) · [Cancellation signal](src/runtime/commands.rs)
 - **KV Coherence & Durable Write Receipts (`WarmKvSessionState`, `src/runtime/actor.rs`):** The shared session driver invalidates KV on cancellation, error and turn-limit truncation. The actor rolls back the streaming display on interruption. Interactive shells emit `WorkerToUiEvent::InlineTurnCompleted` + explicit `HarnessNote` durable-write banners whenever `>= 1` Portia SQL writes committed (`EpisodeObservation::write_committed`) before cancel/error, and pass `SessionResetPolicy::ResetKvPreserveDbSession` on the subsequent prompt so wiped worker KV is reset cleanly while `SessionDbWriteLedger` (`driver.has_unverified_writes()`) and probed schemas survive (`reset_interactive_sql_session` in `runner.rs` is the single `/reset` trunk, clearing candidate read/probe state while preserving `SessionDbWriteLedger`). `result_table.rs`, `result_cards.rs`, `workspace.rs`, and `ooda.rs` surface `ReadCompleteness::{AbortedBeforeFirstRow, TruncatedAfterRows}` explicitly instead of `"0 rows returned"`.
-- **Mandatory Terminal Sanitization:** Every untrusted DB cell, error, or model string rendered into `iocraft::MixedTextContent` must pass `sanitize_terminal_text` / `sanitize_terminal_single_line` + `strip_wire_route_tags` (verified by `tests/proptest_composer_and_ansi_sanitization.rs`).
+- Apply `sanitize_terminal_text` or `sanitize_terminal_single_line` to untrusted text before display. Remove wire framing when presenting model envelopes. Parse the outer Result envelope and render its row values with terminal sanitization so a literal `<sql>` in a cell survives. [Cell rendering](src/transcript/result_cards.rs) · [Literal-tag regression](src/tests/streaming.rs) · [ANSI sanitization tests](tests/proptest_composer_and_ansi_sanitization.rs)
 
-- Terminal result cards parse the outer result envelope and render the committed row objects above the summary. Literal route tags inside row values survive terminal sanitization. The SQL actor returns typed interrupt replies to the episode machine.
+- Terminal result cards show the committed rows above the summary. The SQL actor returns typed interrupt replies to the episode machine.
 
 ## Verification
 
 ```bash
-nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-tui"
+nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-tui'
 ```

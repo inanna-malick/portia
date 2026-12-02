@@ -4,15 +4,20 @@ This library implements the `gym`, `flight` and `trace` commands exposed by `por
 
 - `lab_cli/flight_cli/{command,dispatch}.rs` define and dispatch flight subcommands; worker connection, container launch and slice resumption remain in `flight_cli.rs`.
 - `src/gym_cmd/`: manifests, frozen vault partitions, finalization, forensics and separate verifier containers. Do not expose held-out verifier assets to the agent.
-- `gym_cmd/execution/`: static tool validation/staging, actor episodes, task/container lifecycle and parallel sweeps.
+- Containerized gym and flight runs mount four executable static binaries at `/opt/exo/bin`. Stage `portia-exo-guest` from `portia-sandbox` for `x86_64-unknown-linux-musl` alongside dereferenced `jj`, `rg` and `fd`. The resolver verifies the staged `exo-static-bins` directory or the bundle supplied in `PORTIA_EXO_BINS_DIR`. [Guest package](../../runtime/portia-sandbox/Cargo.toml) · [Staging and verification](src/gym_cmd/execution/static_tools.rs) · [Task lifecycle](src/gym_cmd/execution/)
 - A standalone gym sweep persists its effective model, cartridge, task manifest and generation settings in `<out_json>.run_binding.json`. A/B arms use `arm_run_binding.json` in each arm directory. Existing nonempty ledgers or summaries require their matching binding before reuse. Failed attempts remain eligible for retry.
 - `gym_cmd/trace_deck/`: SQLite episode store, first-unforced loci, sibling receipts/mining, D1 bundles and phenomenon vault publication.
 - `src/flight_cmd/session/`: persisted state, session boot/resume and scheduler stepping. Flight checkpoints preserve observed Git and Jujutsu IDs as strings, missing coordinates as null, and malformed historical IDs as `{"invalid_raw": "..."}`. Rewinds require a usable operation ID. `actions/` implements status cards, fork, deflation, X-ray and shutdown. Keep RAII cleanup intact; never remove Docker images.
 - `src/lab_cli/`: flight commands, fault-isolated gym ledgers/resume, trace queries, attempt selection and Jujutsu replay/bisect.
-- `src/worker_pool.rs` shares the lab runtime and worker pool with the nursery. Inkling flights enter `src/flight_cmd/session/stepping.rs`, where `ActorScheduler` advances a single turn or a batch of runnable siblings. The scheduler sends native `generate_span` or `generate_span_batch_settled` through `portia_runtime::WorkerTransport`, carrying each actor's Inkling turn specification and sampling parameters. SQL Base/Post routing and its rapid decode preset belong to the Qwen runtime.
+- `src/worker_pool.rs` shares the lab runtime and worker pool with the nursery. Flight and single-tree gym runs step `ActorScheduler` through `WorkerTransport`. A single turn uses `generate_span`. Compatible turn-zero speculative siblings use `generate_deflated_siblings`, which records the intervention for each lane. Other eligible sibling batches use `generate_span_batch_settled`. SQL Base/Post routing and the rapid decode preset belong to the Qwen runtime. [Flight stepping](src/flight_cmd/session/stepping.rs) · [Scheduler dispatch](../../cartridges/portia-exo/src/scheduler/engine/turns/run.rs)
 - `tests/`: gym verification, partition/trace properties, flight microscope and non-Nix Docker end-to-end tests. Router parsing checks exercise the real `portia-lab` facade.
 
-In `nix-shell`, run `CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab`. The Docker trajectory requires its DeepSWE image; compilation alone is not a live result.
+The crate suite skips the Docker trajectory if the daemon or required DeepSWE image is unavailable. To require the container, patch export and separate verifier to run, use the second command. Its scripted worker exercises the harness on CPU. The test emits `LIVE_NON_NIX_DEEPSWE_E2E_PASS` after completing the trajectory. [Docker fixture](tests/docker_deepswe_non_nix_e2e.rs)
+
+```sh
+nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 cargo test -p portia-exo-lab'
+nix-shell --run 'CUDA_VISIBLE_DEVICES= CARGO_BUILD_JOBS=2 PORTIA_REQUIRE_LIVE_DOCKER_E2E=1 cargo test -p portia-exo-lab --test docker_deepswe_non_nix_e2e -- --nocapture'
+```
 
 Use `portia_core::NormalizedWireChunk` when replaying normalized wire prefixes.
 
