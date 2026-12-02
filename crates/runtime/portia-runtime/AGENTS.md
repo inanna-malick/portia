@@ -14,7 +14,11 @@ This crate drives Qwen and Inkling episodes over typed worker transports and int
 | Change public SQL socket, prompt or observation framing and worker-token replay | `src/wire/{mod,spans,replay,sanitize}.rs` |
 | Capture activation rows at a teacher or on-policy cursor | `src/calibration/` |
 
-`TurnDecodePolicy` gives thinking and payload independent budgets. The default is 8,192 thinking tokens and 2,048 payload tokens. `WIND_TUNNEL_RAPID` uses 1,024 and 512. The mode label counts against the payload budget. Both presets use greedy thinking in the raw and token-stepped paths. Select the rapid preset for live SQL with `portia-lab nursery --app sql --decode-preset wind-tunnel-rapid`. Streaming and CPU drivers use the wire style resolved for the checkpoint.
+`TurnDecodePolicy` gives thinking and payload independent budgets. The default is 8,192 thinking tokens and 2,048 payload tokens. `WIND_TUNNEL_RAPID` uses 1,024 and 512. The mode label counts against the payload budget. Both presets use greedy thinking. Select the rapid preset for live SQL with `portia-lab nursery --app sql --decode-preset wind-tunnel-rapid`. Streaming and CPU drivers use the wire style resolved for the checkpoint.
+
+`ThinkingBudgetPolicy::ForceCloseAtBudget` is the live and Rapid default. At the Post thinking limit, the harness consumes the checkpoint's close delimiter once, records `thinking_budget_forced` and enters the mode decision. Natural closes preserve their own stop evidence. Recorded policies lacking this field deserialize as `AbortOnBudget`. Payload exhaustion aborts the action. Nursery accepts an explicit `--thinking-budget-policy` override. [Decode policy](src/episode/decode.rs) · [Relay driver](src/episode/relay_driver.rs)
+
+For a stochastic replicate, `ThinkingSampling::with_seed` passes an explicit seed to raw generation and token-stepped fallback. Each seeded Qwen token step derives its draw from the replicate seed and the committed token IDs and effective banks. Cloning a cursor or replaying it on another slot reproduces that step. Unseeded stochastic steps use the regular Torch sampler. [Sampling policy](src/episode/decode.rs) · [Qwen sampler](../../../scripts/qwen_worker/engine/generation.py)
 
 Cold SQL task entry emits a typed `SqlSessionSocket` with dialect, access and caller as an `EnvironmentSocket` on Base, then the complete user envelope on `Prefill:User`. A warm task retains its parent KV and discloses an access change in the next user envelope. Tool observations request `Prefill:ToolObs`. `EpisodeWireSpan` records the requested and resolved bank, producer, pen, typed cursor, display text and actual consumed BPE IDs. Preserve the original batches when replaying KV on the same substrate. A staged intervention resolves the recorded request against the candidate bank inventory.
 
@@ -24,13 +28,23 @@ Cold SQL task entry emits a typed `SqlSessionSocket` with dialect, access and ca
 
 `src/stdio_client/protocol.rs` defines the request/reply wire. Its adjacent `protocol/transport.rs` defines `WorkerTransport` and typed operation outcomes. `src/stdio_client/transport/` implements stdio operations, `pipes/` shares worker handles and batches, and `launch/` resolves and starts configured workers. The resident HTTP implementation lives under `src/stdio_client/http_client/`, including `transport/`, handshake, cancellation and blob transfer. Extend a worker operation through the common trait and its applicable stdio and HTTP implementations.
 
+`SharedStdioWorkerHandle::qwen_job` gives each nursery job private names for its main KV slot, calibration prefix cache and forks, with a separate trace sink and task counter. The process serializes model calls so each forward uses its requested MLP weights and its slot's KV, RoPE, grammar and capture state. `RuntimeError::SlotPoisoned` identifies a failed slot that can be reset or replayed while peers continue. If a bank rollback fails, the worker reports `WorkerFatalError::WorkerPoisoned` and retires every handle on that process. [Shared handle](src/stdio_client/pipes/mod.rs) · [Slot state](../../../scripts/qwen_worker/kv_slot.py)
+
+`StdioQwenWorkerClient::measured_installed_substrate` requests the installed checkpoint descriptor during recorded remote calibration. It verifies the original worker identity, tokenizer and mount against that descriptor. The ordinary metadata handshake omits the complete shard read. [Metadata validation](src/stdio_client/session_ops.rs) · [Typed request](src/stdio_client/protocol.rs)
+
 `mount_state.rs` validates the bank inventory and the measured source. Released mounts bind checkpoint identity, compute dtype, bank routing and the physical shutter where required. `session_ops.rs` checks worker metadata and reloads. `StdioQwenWorkerClient::set_capture_layer` sets the default pre-MLP capture. Use `prefill_untraced` for spans that suppress it. `wire/spans.rs` hashes the effective bank and consumed tokens for physical KV identity. `CalibrationError::RejectedThinking` preserves the exact acknowledged prefix and emitted BPEs at the failed step.
 
 ## Verification
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-runtime'
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo clippy -p portia-runtime --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test -p portia-runtime'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo clippy -p portia-runtime --all-targets -- -D warnings'
+```
+
+The focused transport check injects both a local slot fault and a failed process-wide rollback.
+
+```sh
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test -p portia-runtime --test protocol_and_lifecycle_tests stdio_first_worker_poison_reply_invalidates_direct_and_shared_slots'
 ```
 
 Use `tests/episode_calibration_replay_tests.rs` for task boundaries and banks, `tests/postthink_relay_and_calibration_tests.rs` for thinking/stop semantics, and `tests/proptest_exo_coalgebra_and_replay/` for CPU interpreter parity. Inkling's effects and wire contracts are specified in [the Exo architecture decisions](../../../docs/EXO_ARCHITECTURE_DECISIONS.md).

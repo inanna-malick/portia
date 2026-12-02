@@ -16,27 +16,52 @@ The production binary opens SQL sessions, drives workers, compiles measured prog
 
 ## Compile and fit
 
-Use `portia-cli compile --input-json capture.json --emit-circuit-plan --out-json plan.json` to inspect the program recorded in a capture. Use `--model MODEL --emit-circuit-plan` with `--out-json` for a standalone SQL recipe. `--emit-placement-request`, `--emit-rail-capture-request` and `--emit-rail-frame-request` produce operator measurement requests for their respective inputs. `--materialize-rail-preview-width` realizes a registered phase carrier for stock measurements. `--rail-teardown-calibration` supplies the measured uncompensated producer when preparing a compensated preview.
+Use `portia-cli compile --input-json capture.json --emit-circuit-plan --out-json plan.json` for SQL and TopicFence captures. For a quantitative WSM harvest, inspect its `lowered_circuit_plan_v2` field. Use `--model "$snapshot" --emit-circuit-plan --out-json plan.json` for a standalone SQL recipe. [Plan dispatch](src/cli_commands/compile_cmds.rs) · [Quantitative harvest](../../worlds/portia-wsm/AGENTS.md)
+
+`--emit-placement-request`, `--emit-rail-capture-request` and `--emit-rail-frame-request` produce measurement requests. `--materialize-rail-preview-width` realizes a registered phase carrier for stock measurements. `--rail-teardown-calibration` supplies the measured uncompensated producer for a compensated preview.
 
 ```sh
 portia-cli compile --input-json capture.json --installed-checkpoint "$snapshot" \
   --compilation-mode wind-tunnel-rapid --fit-device cpu --out-json candidate.json
 portia-cli fingerprint --model "$snapshot" --cartridge candidate.json
-portia-cli export-safetensors --checkpoint-dir "$snapshot" --cartridge-json candidate.json \
-  --include-bank ThinkingStance --out-dir "$export_dir"
 ```
 
 `src/cli_commands/compile_cmds/fit.rs` binds the original capture, installed checkpoint and numerical operands. WindTunnelRapid fits supported obligations and exposes omitted duties. ReleaseSealed requires the registered physical evidence and release checks. An online Rapid fit accepts repeatable `--enable` and `--disable` arguments, each naming a scoped leaf or a canonical bank. Selection retains producer dependencies, original group IDs and physical slot ranges. Disabling a required producer fails. `--fit-knobs FILE` supplies scoped fit-only overrides.
 
-`fit/staged.rs` implements the compiler's `StageDriver` interface for `StageTraversal`. It measures receivers against the installed predecessors, fits the scheduled groups and rechecks the deployed projection. `fit/staged/relational.rs` handles the coordinated key/query measurements. `--stage-observation-cache DIR` reuses matching verified forward measurements. `--stage-archive FILE` opens the digest-named detached stage-evidence manifest with its adjacent members and binds it to the installed checkpoint. Preserve the complete archive when moving it. The archive supports refitting from matching forwards under new fit-only options. `fit/native_source.rs` and `fit/pin_projection.rs` verify the native checkpoint and read back its physical projection.
+The CLI implements the compiler's `StageDriver` in `fit/staged.rs`. One online traversal owns a `StageWorker` and starts its Python process on the first physical forward or numerical fit. Requests run serially through the final fit. Rust checks each acknowledgement against the SHA-256 of the issued request bytes and waits for a successful worker exit before publishing. Python reuses the loaded model while the measured substrate, checkpoint identity and device match. Each forward installs its requested banks for that measurement. [CLI stage driver](src/cli_commands/compile_cmds/fit/staged.rs) · [Worker transport](src/cli_commands/compile_cmds/fit/staged/worker.rs) · [Resident checkpoint](../../../scripts/mech_interp/circuit_gpu_fitter/worker.py)
 
-For a split-process numerical fit on a shared filesystem, emit `--emit-fit-request`, run `PYTHONPATH=scripts python3 -m mech_interp.circuit_gpu_fitter --request REQUEST --response RESPONSE`, then compile with `--fit-request REQUEST --fit-response RESPONSE`. Preserve the referenced operand sidecars. Static exports with placement confirmation take `--placement-evidence FILE --placement-evidence-sha256 SHA`. A dynamic mount verifies its checkpoint and bank-release identity through `fingerprint`.
+`FitterBackend` resolves the scripts directory once for backend fingerprinting and Python imports. Set `PORTIA_SCRIPTS_DIR` to the directory containing `mech_interp/circuit_gpu_fitter/` to select an explicit installation. An invalid override fails. With the variable unset, a hosted `bin/portia-cli` looks in the package's adjacent `scripts/` directory first, then the build checkout's `scripts/`. [Package lookup](../../compiler/portia-compiler/src/cartridge_compile/gpu_fit/backend.rs)
+
+`fit/staged/relational.rs` coordinates key/query measurements. `--stage-observation-cache DIR` reuses matching verified forwards. `--stage-archive FILE` opens the digest-named detached manifest and binds its measurements to the installed checkpoint. Move its adjacent members with it to refit under new fit-only options. `fit/native_source.rs` and `fit/pin_projection.rs` verify the native checkpoint and read back its physical projection.
+
+For a measured SQL payload fork, `--enable` takes the exact scoped receiver name from the capture's circuit plan. The compiler fits the token contrast only on Fit worlds and measures the preferred-minus-sampled logit difference on the held-out Guard prefix. The published stage receipt identifies the source acquisition and original, predecessor and deployed cursors separately. The normal public Read fixture reopens a published bank in a fresh worker and verifies its logits at that prefix. [Public compile and reload fixture](tests/fit_fixtures/payload.rs) · [Stage receipt](../../compiler/portia-arch/src/wire/stage_replay.rs)
+
+For a split-process fit, keep the request, coefficient archive and operand sidecars together on a shared filesystem. The numerical fitter uses the complete installed checkpoint for physical transport and relational bridge stages. The issuance and publication commands must agree on compile mode, input and substrate.
+
+```sh
+portia-cli compile --input-json capture.json --installed-checkpoint "$snapshot" \
+  --compilation-mode wind-tunnel-rapid --emit-fit-request --out-json request.json
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=scripts python3 -m mech_interp.circuit_gpu_fitter \
+  --request request.json --response response.json --checkpoint "$snapshot"
+portia-cli compile --input-json capture.json --installed-checkpoint "$snapshot" \
+  --compilation-mode wind-tunnel-rapid --fit-request request.json --fit-response response.json --out-json candidate.json
+```
+
+For certified static export, supply one `--include-bank` argument per measured nonempty named bank. This command applies to a measured ThinkingStance-only cartridge. For a placement-confirmed export, also supply `--placement-evidence FILE --placement-evidence-sha256 SHA`. Dynamic `fingerprint` checks checkpoint and bank-release identity. [Bank-set verification](../../compiler/portia-compiler/src/export_safetensors/qwen/certified.rs)
+
+```sh
+portia-cli export-safetensors --checkpoint-dir "$snapshot" --cartridge-json thinking-only.json \
+  --include-bank ThinkingStance --out-dir "$export_dir"
+```
 
 ## Verification
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test -p portia-cli'
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo check -p portia-cli --no-default-features'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --locked --offline -p portia-compiler --lib cartridge_compile::gpu_fit::backend::tests::hosted_geometry_and_forward_import_the_packaged_fitter_with_no_source_checkout -- --exact'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test -p portia-cli'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo check -p portia-cli --no-default-features'
 ```
 
-`tests/postthink_staged.rs` exercises generated stock Post checkpoints, staged compilation, export and verified mount. Set `PORTIA_LAB_BIN` to the built lab application and `PORTIA_LAB_TEST_BIN` to its matching library-test executable to use the procedural bank writer without spawning Cargo inside that test. `tests/fit_publication.rs`, `tests/relational_publication.rs`, `tests/semantic_publication.rs` and `tests/dynamic_bank_mount.rs` cover numerical, staged relational, semantic and installed-bank publication.
+The short compiler test imports the packaged and explicitly configured fitter from an unrelated working directory. The `postthink_staged` integration test `refit::eight_relocated_refits_reuse_physical_observations_and_keep_sparse_stage_ordinals` traces one fitter PID per traversal, one checkpoint load when forwards run and zero loads for cached, model-free rotation fits. The suite also covers generated stock Post checkpoints, staged compilation, export and verified mount. Set `PORTIA_LAB_BIN` to the built lab application and `PORTIA_LAB_TEST_BIN` to its matching library-test executable to run the procedural bank writer directly. [Public CLI refit fixture](tests/fit_fixtures/refit.rs)
+
+`tests/fit_publication.rs`, `tests/relational_publication.rs`, `tests/semantic_publication.rs` and `tests/dynamic_bank_mount.rs` cover numerical, staged relational, semantic and installed-bank publication.

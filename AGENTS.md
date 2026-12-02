@@ -19,7 +19,8 @@ Portia compiles gradient-free weight edits and runs them alongside stateful toke
 | An equivalent answer fails or a lucky guess passes | [portia-nursery](crates/worlds/portia-nursery/AGENTS.md) for the oracle and scenario, [portia-lab](crates/worlds/portia-lab/AGENTS.md) for the saved public evidence and review decision |
 | Schema-independent SQL recipes, scoped buses, placement or staged fitting | [SQL recipes](crates/cartridges/portia-sql/src/recipes/), [compiler IR and lowering](crates/compiler/portia-compiler/AGENTS.md), [solver-independent geometry](crates/compiler/portia-numerics/AGENTS.md) |
 | Weight export, checkpoint vocabulary, physical compatibility or loading | [portia-arch](crates/compiler/portia-arch/AGENTS.md), [safetensors-surgeon](crates/foundation/safetensors-surgeon/AGENTS.md), [portia-cli](crates/runtime/portia-cli/AGENTS.md) |
-| Quantitative twins, arithmetic grading or Rust AST worlds | [portia-worlds-extra](crates/worlds/portia-worlds-extra/AGENTS.md) for generation and evidence, [portia-wsm](crates/worlds/portia-wsm/AGENTS.md) for harvest and experiment custody |
+| Quantitative twins, arithmetic grading or math fit evidence | [portia-worlds-extra](crates/worlds/portia-worlds-extra/AGENTS.md) owns the generator and oracle. [portia-wsm](crates/worlds/portia-wsm/AGENTS.md) exports twin banks, harvests fit and guard worlds, and records experiment inputs. |
+| Rust AST tasks, typed holes or AST evaluation | [portia-worlds-extra](crates/worlds/portia-worlds-extra/AGENTS.md) owns the world and typed-hole driver. [portia-lab](crates/worlds/portia-lab/AGENTS.md) runs it through `nursery --app rust-ast`. |
 | Exo tools, constrained Markdown, Inkling compilation or DeepSWE traces | [portia-exo](crates/cartridges/portia-exo/AGENTS.md), [Inkling compiler](crates/compiler/portia-compiler-inkling/AGENTS.md), [sandbox](crates/runtime/portia-sandbox/AGENTS.md), [flight and gym](crates/worlds/portia-exo-lab/AGENTS.md) |
 | Static honesty and anti-confabulation cartridges | [portia-garak](crates/cartridges/portia-garak/AGENTS.md) |
 | Daemon or interactive session behavior | [production CLI](crates/runtime/portia-cli/AGENTS.md), [JSON-RPC](crates/runtime/portia-rpc/AGENTS.md), [TUI](crates/runtime/portia-tui/AGENTS.md) |
@@ -27,17 +28,16 @@ Portia compiles gradient-free weight edits and runs them alongside stateful toke
 
 ## Engineering rules
 
-- If a change crosses assigned ownership, stop and coordinate the shared change with the root agent. Prefer one implementation with explicit domain boundaries. Library errors in `portia-core`, `portia-runtime` and `portia-exo` use typed errors; command-line drivers supply operator context.
-- Extend the existing domain type or execution path. When an ownership boundary crosses another subsystem, coordinate with its owner. Remove superseded internal entry points and maintain the owning map with the code.
+- Extend the existing domain type or execution path. Coordinate changes that cross subsystem boundaries with the root agent and the other owner. Remove superseded internal entry points and maintain the owning map with the code. Library errors in `portia-core`, `portia-runtime` and `portia-exo` use typed errors. Command-line drivers supply operator context.
 - Represent mutually exclusive states with enums and validate physical identifiers at their input boundary. Keep logical declarations, allocated sites and measured receipts distinct. Keep pure domain transitions independent of I/O so sync, async and tape drivers share their semantics.
 - Use structural ASTs, catalog evidence and `GrammarVerifier` for SQL checks. Use established ecosystem crates for parsing, linear algebra, persistence and transport. Keep behavioral coaching and upfront schema dumps off the wire.
 - Keep each Rust source directory to at most eight sibling Rust files. Group related modules by responsibility. Follow the workspace tier DAG. Runtime substrates are solver-free, and the production CLI and world harnesses have distinct dependency boundaries.
 - Run engineering checks inside the project Nix shell. Use deterministic synthetic checkpoints for CPU integration. The operator owns real-model experiments. The [workspace hygiene suite](crates/foundation/portia-core/tests/workspace_tier_dag_and_hygiene_suite.rs) exercises the crate graph and repository layout.
 
 ```sh
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings'
-nix-shell --run 'CARGO_BUILD_JOBS=2 cargo test --workspace'
-nix-shell --run "python3 -m unittest discover -s scripts -p 'test_*.py'"
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings'
+nix-shell --run 'CUDA_VISIBLE_DEVICES="" CARGO_BUILD_JOBS=2 cargo test --workspace'
+nix-shell --run "CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s scripts -p 'test_*.py'"
 ```
 
 ## Remote GPU execution
@@ -48,7 +48,7 @@ Package the Rust executables on x86-64 Linux. The packager checks dynamic depend
 nix-shell --run 'CARGO_BUILD_JOBS=2 cargo build --release -p portia-cli -p portia-lab --bins && scripts/package_portable_linux_bins.sh --src-dir "${CARGO_TARGET_DIR:-target}/release" --out-dir target/portable-linux-x86_64'
 ```
 
-Transfer the package and the matching Python worker sources to the GPU host. Verify the package there with `sha256sum -c SHA256SUMS` from its directory. **Run the Rust CLI or nursery and its Python worker on that same host.** They exchange per-token sample and consume messages through local kernel pipes. Use the remote connection to launch the job and retrieve reports. Putting the worker on the far side of a WAN round trip adds that latency to the decode loop. [Packager](scripts/package_portable_linux_bins.sh)
+Transfer the package and its matching Python sources to the GPU host. Run `sha256sum -c SHA256SUMS` in the package directory. **Run the Rust CLI or nursery and its Python worker on that same host.** They exchange per-token sample and consume messages through local pipes. Use SSH to launch the job and retrieve its receipts. For staged fitting, install matching sources in the package’s `scripts/` directory beside `bin/`, or set `PORTIA_SCRIPTS_DIR` to their location. A staged compile keeps one Python process and authenticated checkpoint resident through compatible forward and numerical fit requests. Exo Docker flights also require the verified guest-tool bundle. [Binary packager](scripts/package_portable_linux_bins.sh) · [Exo guest prerequisites](crates/worlds/portia-exo-lab/AGENTS.md)
 
 ## Operator measurement loop
 
