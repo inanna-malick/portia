@@ -1194,6 +1194,8 @@ fn wide_post_from_physical_aliases_retain_the_column_type_partition() {
         ("SELECT orders.id FROM events AS orders WHERE events.active = TRUE;", false),
         ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE o.cost=1;", true),
         ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE id=1;", false),
+        ("SELECT o.id FROM orders o JOIN orders other ON o.id=other.id WHERE o.cost=1;", true),
+        ("SELECT o.id FROM orders o JOIN orders other ON o.id=other.id WHERE cost=1;", false),
     ] {
         assert_eq!(crate::bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_ok(), binds, "{sql}");
         let verdict = verifier.verify_string_greedy(sql).unwrap();

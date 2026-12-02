@@ -146,7 +146,8 @@ fn emit_aliased_physical_join(
             );
         }
         if wide_read {
-            let _ = writeln!(out, "{scope}_from_sc: K_FROM aw_joined_s\n{scope}_from_agg: K_FROM aw_joined_a\n{scope}_from_grp: K_FROM aw_joined_g");
+            let source = if distinct { "distinct" } else { "joined" };
+            let _ = writeln!(out, "{scope}_from_sc: K_FROM aw_{source}_s\n{scope}_from_agg: K_FROM aw_{source}_a\n{scope}_from_grp: K_FROM aw_{source}_g");
         } else if distinct {
             emit_distinct_aliased_source(out, relations);
         } else {

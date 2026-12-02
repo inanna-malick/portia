@@ -110,11 +110,13 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
         ("body", true, Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
         ("derived", false, Some("aw_derived"), Some("aw_derived_query"), Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), super::MAX_JOIN_HOPS, 0, RequiredAlias::None, false, &["s", "a", "g"][..]),
         ("joined", true, Some("aw_aliased"), Some("table_name"), Some("aw_aliased"), Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g"][..]),
+        ("distinct", true, Some("aw_aliased"), Some("table_name"), Some("aw_aliased"), Some("table_name"), super::MAX_JOIN_HOPS, 1, RequiredAlias::Anywhere, false, &["s", "a", "g"][..]),
         ("ctesingle", true, Some("aw_aliased | aw_cte"), Some("table_name | ANAL_OPEN_CTE"), None, None, 0, 0, RequiredAlias::None, false, &["where_only", "w"][..]),
         ("inner", true, Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), Some("aw_aliased | aw_derived"), Some("table_name | aw_derived_query"), super::MAX_JOIN_HOPS, 0, RequiredAlias::Second, true, &["s", "a", "g", "where_only"][..]),
     ] {
         let (ending, constraint) = match key {
-            "joined" => ("at", "wide_anal_join_on"),
+            "joined" => ("ar", "wide_anal_repeat_on"),
+            "distinct" => ("at", "wide_anal_join_on"),
             "alias" | "bare" | "phys" | "one" => ("ap", "wide_anal_phys_on"),
             _ => ("aw", "wide_anal_on"),
         };
@@ -134,7 +136,7 @@ pub(super) fn emit_wide(out: &mut String, relations: &[CompiledReadRelationSpec]
             }
         }
     }
-    out.push_str("wide_anal_on::_: aw_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_join_on::_: at_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_phys_on::_: ap_on::_ %if le(_, 0xffffffffffffffff)\n");
+    out.push_str("wide_anal_on::_: aw_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_join_on::_: at_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_repeat_on::_: ar_on::_ %if le(_, 0xffffffffffffffff)\nwide_anal_phys_on::_: ap_on::_ %if le(_, 0xffffffffffffffff)\n");
     if relations.iter().any(|rel| rel.unscoped_wildcard_seen) {
         let mut fresh = Vec::new();
         let mut joined = vec!["( aw_aliased | aw_cte ) aw_body_s_1::0".to_owned()];
@@ -203,7 +205,7 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
     let unique_sets = [sets.strictly_numeric, sets.strictly_non_numeric, sets.strictly_text, sets.strictly_boolean];
     let unique_terms = ["JOIN_UNIQ_NUM_COL_IDENT", "JOIN_UNIQ_NON_NUM_COL_IDENT", "JOIN_UNIQ_STR_COL_IDENT", "JOIN_UNIQ_BOOL_COL_IDENT"];
     let packed = relations.len() <= HOPS_BIT as usize;
-    let mut families: [Vec<Option<String>>; 3] = Default::default();
+    let mut families: [Vec<Option<String>>; 4] = Default::default();
     for (i, kind) in ["num", "other", "text", "bool"].into_iter().enumerate() {
         let open = matches!(i, 1 | 2).then_some("aw_leaf_dot? any_name".to_owned());
         let single = if dialect == super::SqlDialectKind::Postgres {
@@ -212,9 +214,6 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             matches!(i, 1 | 2).then_some("aw_leaf_dot? column_name".to_owned())
         };
         let mut joined: Vec<_> = types[i].into_iter().map(|c| format!("aw_leaf_dot {c}")).collect();
-        if unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str()))) {
-            joined.push(unique_terms[i].to_owned());
-        }
         // Homonyms can have different types in different physical relations.
         // Qualifying the name recovers its exact per-table column partition.
         let mut qualified = Vec::new();
@@ -235,7 +234,11 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             let _ = writeln!(out, "{leaf}::_: {}", qualified.join(" | "));
             joined.push(leaf);
         }
-        let choices = [open, single, (!joined.is_empty()).then(|| joined.join(" | "))];
+        let repeated = (!joined.is_empty()).then(|| joined.join(" | "));
+        if unique.is_some_and(|names| unique_sets[i].iter().any(|c| names.contains(column_homonym_key(c, dialect).as_str()))) {
+            joined.push(unique_terms[i].to_owned());
+        }
+        let choices = [open, single, (!joined.is_empty()).then(|| joined.join(" | ")), repeated];
         if packed {
             let leaf = format!("aw_leaf_{kind}");
             let mut arms = Vec::new();
@@ -258,11 +261,10 @@ fn emit_post_expressions(out: &mut String, relations: &[CompiledReadRelationSpec
             }
         }
     }
-    for (prefix, columns) in ["aw", "ap", "at"].into_iter().zip(families) {
+    for (style, (prefix, columns)) in ["aw", "ap", "at", "ar"].into_iter().zip(families).enumerate() {
         if columns.is_empty() {
-            let style = if prefix == "ap" { 1u64 } else { 2u64 };
             for ending in ENDINGS.into_iter().chain(["on"]) {
-                let _ = writeln!(out, "{prefix}_{ending}::_: aw_{ending}::bit_or({:#x}) %if le(_, 0xffffffffffffffff)", style << 62);
+                let _ = writeln!(out, "{prefix}_{ending}::_: aw_{ending}::bit_or({:#x}) %if le(_, 0xffffffffffffffff)", (style as u64) << 62);
             }
             continue;
         }
@@ -307,9 +309,11 @@ fn emit_compact_entry(out: &mut String, name: &str, key: &str, end: &str, max: u
         "body" | "ctesingle" => (1, "body", false, false),
         "derived" => (2, "derived", false, false),
         "joined" => (0, "physical", true, true),
+        "distinct" => (0, "distinct", true, true),
         "inner" => (3, "inner", true, false),
         _ => unreachable!("analytical source shape"),
     };
+    let end = if key == "joined" { end + 3 } else { end };
     let control = ((max as u64) << HOPS_BIT) | ((end as u64) << END_BIT)
         | (source << SOURCE_BIT) | ((needs_alias as u64) << NEED_ALIAS)
         | ((needs_join as u64) << NEED_JOIN);
@@ -326,11 +330,20 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
     let mut first = Vec::new();
     let mut next = Vec::new();
     let mut declared = Vec::new();
+    let mut actual = Vec::new();
     for (i, rel) in relations.iter().enumerate() {
         let consumed = format!("{} aw_after::set_bit({i})", rel.tbl_term_name);
         first.push(format!("( {consumed} ) %if {all}"));
         next.push(format!("( {consumed} ) %if bit_clear({i})"));
         declared.push(format!("( wide_alias_decl_{i} aw_after_alias::set_bit({i}) ) %if {all}"));
+        if 2 * relations.len() <= HOPS_BIT as usize {
+            // Physical occurrence and visible spelling differ after AS. The
+            // distinct-source branch uses both masks when they fit, so a
+            // globally unique bare column cannot refer to two occurrences.
+            let visited = i + relations.len();
+            let both = (1u64 << i) | (1u64 << visited);
+            actual.push(format!("( {} aw_after::bit_or({both:#x}) ) %if and(bit_clear({i}), bit_clear({visited})) | ( {} aw_distinct_alias::set_bit({visited}) ) %if bit_clear({visited})", rel.tbl_term_name, rel.tbl_term_name));
+        }
     }
     let _ = writeln!(out, "aw_first_bare::_: {}\naw_next_bare::_: {}\naw_declare::_: {}",
         first.join(" | "), next.join(" | "), declared.join(" | "));
@@ -344,22 +357,35 @@ fn emit_compact_hops(out: &mut String, relations: &[CompiledReadRelationSpec]) {
     ] {
         let _ = writeln!(out, "aw_first_{name}::_: ( {body} ) %if {all}");
     }
+    let distinct = format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), lt([{END_BIT}:{SOURCE_BIT}], 3)))");
+    let ordinary = if actual.is_empty() {
+        let _ = writeln!(out, "aw_first_distinct::_: aw_first_physical::_ %if {all}");
+        all.to_owned()
+    } else {
+        let _ = writeln!(out, "aw_first_distinct::_: {}\naw_distinct_alias::_: ( aw_alias aw_after_alias::_ | aw_declare::_ ) %if {all}", actual.join(" | "));
+        format!("not({distinct})")
+    };
     // If the first correlated source is bare, its second source must have
     // an alias. Other physical joins may defer the first alias to a later hop.
-    let _ = writeln!(out, "aw_next_source::_: aw_first_alias::_ %if {all} | aw_next_bare::_ %if or(ne([{SOURCE_BIT}:{NEED_ALIAS}], 3), bit_clear({NEED_ALIAS})) | aw_first_cte::_ %if eq([{SOURCE_BIT}:{NEED_ALIAS}], 1) | aw_first_derived::_ %if ge([{SOURCE_BIT}:{NEED_ALIAS}], 2)");
+    let extra = if actual.is_empty() { String::new() } else { format!(" | aw_first_distinct::_ %if {distinct}") };
+    let _ = writeln!(out, "aw_next_source::_: aw_first_alias::_ %if {ordinary} | aw_next_bare::_ %if and({ordinary}, or(ne([{SOURCE_BIT}:{NEED_ALIAS}], 3), bit_clear({NEED_ALIAS}))) | aw_first_cte::_ %if eq([{SOURCE_BIT}:{NEED_ALIAS}], 1) | aw_first_derived::_ %if ge([{SOURCE_BIT}:{NEED_ALIAS}], 2){extra}");
     let _ = writeln!(out, "aw_join_op::_: ( JOIN_OP aw_next_source::set_bit({WITH_ON}) ) %if {all} | ( CROSS_JOIN aw_next_source::clear_bit({WITH_ON}) ) %if ne([{SOURCE_BIT}:{NEED_ALIAS}], 3)");
     let _ = writeln!(out, "aw_after_alias::_: aw_after::clear_bit({NEED_ALIAS}) %if {all}\naw_after::_: ( aw_join_check::_ aw_resume::_ ) %if bit_set({WITH_ON}) | aw_resume::_ %if bit_clear({WITH_ON})");
     let styles = [
         ("aw", format!("ne([{SOURCE_BIT}:{NEED_ALIAS}], 0)")),
         ("ap", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), bit_clear({NEED_JOIN}))")),
-        ("at", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), bit_set({NEED_JOIN}))")),
+        ("at", distinct),
+        ("ar", format!("and(eq([{SOURCE_BIT}:{NEED_ALIAS}], 0), and(bit_set({NEED_JOIN}), ge([{END_BIT}:{SOURCE_BIT}], 3)))")),
     ];
     let checks: Vec<_> = styles.iter().map(|(p, guard)| format!("{p}_on::bit_and({fields:#x}) %if {guard}")).collect();
     let _ = writeln!(out, "aw_join_check::_: {}", checks.join(" | "));
     let mut resume = vec![format!("aw_join_op::decr([{HOPS_BIT}:{END_BIT}]) %if gt([{HOPS_BIT}:{END_BIT}], 0)")];
     for (i, ending) in ENDINGS.iter().enumerate() {
         resume.push(format!("aw_finish_{ending}::_ %if and(eq([{END_BIT}:{SOURCE_BIT}], {i}), and(bit_clear({NEED_ALIAS}), or(bit_clear({NEED_JOIN}), lt([{HOPS_BIT}:{END_BIT}], {}))))", super::MAX_JOIN_HOPS));
-        let clauses: Vec<_> = styles.iter().map(|(p, guard)| format!("{p}_{ending}::bit_and({fields:#x}) %if {guard}")).collect();
+        let clauses: Vec<_> = styles.iter().map(|(p, guard)| {
+            let ending = if *p == "ar" && (3..6).contains(&i) { ENDINGS[i - 3] } else { ending };
+            format!("{p}_{ending}::bit_and({fields:#x}) %if {guard}")
+        }).collect();
         let _ = writeln!(out, "aw_finish_{ending}::_: {}", clauses.join(" | "));
     }
     let _ = writeln!(out, "aw_resume::_: {}", resume.join(" | "));
