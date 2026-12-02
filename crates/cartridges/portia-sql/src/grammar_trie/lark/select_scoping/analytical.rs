@@ -238,12 +238,11 @@ pub(super) fn emit_analytical_select(
     // On wide schemas a catalog-qualified projection can lex as one token.
     // Carry that same token through the prospective alias branch until FROM
     // establishes whether the spelling is a physical name or a declared alias.
-    let physical = if wide_read { "physical_col | qual_any_col" } else { "physical_col" };
     for (family, scalar, typing) in [
         ("anal_", "anal_sc_", open_typing("anal_col")),
         ("physical_", "physical_sc_", match partition {
-            _ if dialect != SqlDialectKind::Postgres => open_typing(physical),
-            super::SelectExprColumnPartition::AllUntyped => open_typing(physical),
+            _ if dialect != SqlDialectKind::Postgres => open_typing("physical_col"),
+            super::SelectExprColumnPartition::AllUntyped => open_typing("physical_col"),
             super::SelectExprColumnPartition::Typed { num_term_def, non_num_term_def, text_term_def, bool_term_def } => {
                 let col = |term: &str, fused: &str, available: bool| if wide_read && available {
                     format!("qualifier_dot? {term} | {fused}")

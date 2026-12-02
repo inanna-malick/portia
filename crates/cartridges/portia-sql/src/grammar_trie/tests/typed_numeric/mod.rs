@@ -1202,6 +1202,10 @@ fn wide_post_from_physical_aliases_retain_the_column_type_partition() {
     for (sql, binds) in [
         ("SELECT orders.id FROM events AS orders WHERE orders.active = TRUE;", true),
         ("SELECT orders.id FROM events AS orders WHERE events.active = TRUE;", false),
+        ("WITH q AS (SELECT orders.id FROM events AS orders WHERE orders.active = TRUE) SELECT id FROM q;", true),
+        ("SELECT e.id FROM events e WHERE e.id IN (SELECT orders.id FROM events AS orders WHERE orders.active = TRUE);", true),
+        ("WITH q AS (SELECT orders.id FROM events AS orders WHERE room0.code = 'x') SELECT id FROM q;", false),
+        ("SELECT e.id FROM events e WHERE e.id IN (SELECT orders.id FROM events AS orders WHERE room0.code = 'x');", false),
         ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE o.cost=1;", true),
         ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE id=1;", false),
         ("SELECT o.id FROM orders o JOIN orders other ON o.id=other.id WHERE o.cost=1;", true),

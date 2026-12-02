@@ -1027,6 +1027,8 @@ pub(in crate::grammar_trie) fn assemble_specialized_portable_lark(
         scoped_read,
         wide_read,
     );
+    let qualified = if wide_read && qual_rules.has_qual_any { " | qual_any_col" } else { "" };
+    let _ = writeln!(out, "physical_col: column_name | qualifier_dot column_name{qualified}");
     emit_typed_expr_rules(
         &mut out,
         &mut terminal_defs,
