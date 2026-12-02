@@ -160,6 +160,17 @@ impl<'a> Row<'a> {
         {
             return false;
         }
+        // The scalar and aggregate operands of ABS and SIGN already have typed
+        // entries. Expose the mixed expression's overlapping scalar/aggregate
+        // starters without duplicating either of those complete operands.
+        if phase == Phase::UnaryOperand
+            && matches!(
+                symbol.strip_prefix(self.prefix),
+                Some("sc_arg1_num" | "d1_agg_inner")
+            )
+        {
+            return false;
+        }
         if phase.exposes_first_symbols() || phase.after(symbol).is_some() {
             return true;
         }
