@@ -323,6 +323,7 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
 
     def test_mps_runtime_failure_preserves_other_slots_and_startup_cpu_fallback(self) -> None:
         import torch
+        from qwen_worker.kv_slot import PoisonedKvSlotError
 
         mps_dev = torch.device("mps", 0)
         cpu_dev = torch.device("cpu")
@@ -506,15 +507,26 @@ class QwenWorkerMpsAndBitmaskTests(unittest.TestCase):
         s1 = eng._kv_slots["s-1"]
         warm_cache = s1.past_key_values
         eng.model.fail_on_mps = True
-        with self.assertRaisesRegex(NotImplementedError, "not currently implemented"):
+        with self.assertRaisesRegex(PoisonedKvSlotError, "not currently implemented") as failed:
             worker_mod.handle_worker_request(
                 eng, {"op": "prefill", "kv_slot": "s-2", "bank": "ModePayload:Read", "text": "s2_prompt", "reset_kv": True}
             )
+        self.assertEqual(failed.exception.slot_id, "s-2")
         self.assertEqual(eng.device, mps_dev)
         self.assertEqual(eng.runtime_provenance["device"], "mps:0")
         self.assertEqual(eng._kv_slots["s-2"].session_token_ids, [])
         self.assertIs(s1.past_key_values, warm_cache)
         eng.model.fail_on_mps = False
+        with self.assertRaises(PoisonedKvSlotError) as retry:
+            worker_mod.handle_worker_request(
+                eng, {"op": "consume_token", "kv_slot": "s-2", "bank": "ModePayload:Read", "token_id": 9}
+            )
+        self.assertEqual(retry.exception.slot_id, "s-2")
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "s-2", "bank": "ModePayload:Read", "text": "s2_prompt", "reset_kv": True}
+        )
+        self.assertEqual(eng.model.forward_calls[-1]["merged"], [3])
+        self.assertIs(s1.past_key_values, warm_cache)
         worker_mod.handle_worker_request(
             eng, {"op": "consume_token", "kv_slot": "s-1", "bank": "OrientTrunk", "token_id": 4}
         )
