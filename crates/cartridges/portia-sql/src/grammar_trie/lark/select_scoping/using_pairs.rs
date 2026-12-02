@@ -61,26 +61,23 @@ fn shared_pivot_endpoints(
     }
 }
 
-fn collect_pair_extra_hop_branches(
-    pair: &DiscoveredUsingPair,
-    rel_specs: &[CompiledReadRelationSpec],
-    on_rhs: &str,
-) -> Vec<(usize, String)> {
-    let mut hops = Vec::new();
-    for (k, rk) in rel_specs.iter().enumerate() {
-        if k == pair.i || k == pair.j || rk.has_self_fk {
-            continue;
+/// The third or fourth relation can extend the coalesced key only if it
+/// supplies the entire singleton key. A noncolliding relation joins on ON.
+fn pair_extras<'a>(
+    pair: &'a DiscoveredUsingPair,
+    relations: &'a [CompiledReadRelationSpec],
+) -> impl Iterator<Item = (usize, &'a str, bool)> {
+    relations.iter().enumerate().filter_map(move |(k, rel)| {
+        if k == pair.i || k == pair.j || rel.has_self_fk {
+            return None;
         }
-        if !rk.has_any_col_key(&pair.col_keys) {
-            hops.push((k, format!("join_operator {} {on_rhs}", rk.tbl_term_name)));
-        } else if pair.col_keys.len() == 1 && rk.has_all_col_keys(&pair.col_keys) {
-            hops.push((
-                k,
-                format!("join_operator {} {}", rk.tbl_term_name, pair.using_clause),
-            ));
-        }
-    }
-    hops
+        let using = rel.has_any_col_key(&pair.col_keys);
+        (!using || (pair.col_keys.len() == 1 && rel.has_all_col_keys(&pair.col_keys))).then_some((
+            k,
+            rel.tbl_term_name.as_str(),
+            using,
+        ))
+    })
 }
 
 /// The USING endpoints are distinct and each extra bare table differs from
@@ -95,7 +92,16 @@ fn emit_pair_sources(
     need_unread: bool,
 ) -> Vec<String> {
     let [left, right] = ends;
-    let extra = collect_pair_extra_hop_branches(pair, relations, constraint);
+    let extra: Vec<_> = pair_extras(pair, relations)
+        .map(|(i, table, using)| {
+            let cond = if using {
+                &pair.using_clause
+            } else {
+                constraint
+            };
+            (i, format!("join_operator {table} {cond}"))
+        })
+        .collect();
     let tail = format!("{name}_tail");
     if extra.len() > 1 {
         let alternatives: Vec<_> = extra
@@ -144,6 +150,123 @@ fn emit_pair_sources(
         );
     }
     sources
+}
+
+pub(super) struct PairScope<'a> {
+    pub aliases: bool,
+    pub need_unread: bool,
+    /// Constraint rule names include ON. Before USING the key is unmerged.
+    pub before_on: &'a str,
+    pub after_on: &'a str,
+}
+
+/// A pair is known statically, but its visible names depend on the aliases
+/// and the optional lead and extra tables consumed at this particular cursor.
+pub(super) fn emit_scoped_pair_sources(
+    out: &mut String,
+    name: &str,
+    pair: &DiscoveredUsingPair,
+    relations: &[CompiledReadRelationSpec],
+    scope: PairScope<'_>,
+    ending: &str,
+) -> bool {
+    let extra: Vec<_> = pair_extras(pair, relations).collect();
+    if scope.need_unread && !extra.iter().any(|(i, _, _)| relations[*i].allowed_single) {
+        return false;
+    }
+    let rule = |out: &mut String, name: &str, arms: Vec<String>| {
+        let _ = writeln!(
+            out,
+            "{name}::_: ( {} ) %if le(_, 0xffffffffffffffff)",
+            arms.join(" | ")
+        );
+    };
+    let mut first = Vec::new();
+    let leads =
+        non_colliding_lead_tables(relations, pair.i, pair.j, &pair.col_keys, scope.need_unread);
+    let endpoint = |index: usize, next: &str| {
+        let table = &relations[index].tbl_term_name;
+        let mut arms = vec![format!("{table} {next}::set_bit({index})")];
+        if scope.aliases {
+            arms.push(format!("{table} anal_alias {next}::_"));
+        }
+        arms.join(" | ")
+    };
+    let mut led = Vec::new();
+    for (i, j) in [(pair.i, pair.j), (pair.j, pair.i)] {
+        let second = format!("{name}_second_{i}");
+        first.push(endpoint(i, &second));
+        let right = endpoint(j, &format!("{name}_using"));
+        rule(out, &second, vec![format!("join_operator ( {right} )")]);
+        if !leads.is_empty() {
+            let before = format!("{name}_on_{i}");
+            led.push(endpoint(i, &before));
+            let right = endpoint(j, &format!("{name}_led_using"));
+            rule(
+                out,
+                &before,
+                vec![format!("{}::_ join_operator ( {right} )", scope.before_on)],
+            );
+        }
+    }
+    if !leads.is_empty() {
+        let lead = format!("{name}_lead");
+        first.extend(
+            leads
+                .iter()
+                .map(|(i, tbl)| format!("{tbl} {lead}::set_bit({i})")),
+        );
+        rule(
+            out,
+            &lead,
+            vec![format!("join_operator ( {} )", led.join(" | "))],
+        );
+    }
+    rule(out, name, first);
+    let last = format!("{name}_last");
+    let hop = |i: usize, table: &str, using: bool, next: &str| {
+        let mask = format!("set_bit({i})");
+        let condition = if using {
+            pair.using_clause.clone()
+        } else {
+            format!("{}::{mask}", scope.after_on)
+        };
+        format!("( join_operator {table} {condition} {next}::{mask} ) %if bit_clear({i})")
+    };
+    let mut last_arms = vec![format!("{ending}::_")];
+    if extra.len() > 1 {
+        last_arms.extend(
+            extra
+                .iter()
+                .map(|&(i, table, using)| hop(i, table, using, ending)),
+        );
+    }
+    rule(out, &last, last_arms);
+    let mut after = Vec::new();
+    if !scope.need_unread {
+        after.push(format!("{ending}::_"));
+    }
+    after.extend(
+        extra
+            .iter()
+            .filter(|(i, _, _)| !scope.need_unread || relations[*i].allowed_single)
+            .map(|&(i, table, using)| hop(i, table, using, &last)),
+    );
+    let more = format!("{name}_more");
+    rule(out, &more, after);
+    rule(
+        out,
+        &format!("{name}_using"),
+        vec![format!("{} {more}::_", pair.using_clause)],
+    );
+    if !leads.is_empty() {
+        rule(
+            out,
+            &format!("{name}_led_using"),
+            vec![format!("{} {last}::_", pair.using_clause)],
+        );
+    }
+    true
 }
 
 pub(super) fn emit_subquery_join_clause(
@@ -278,6 +401,8 @@ fn emit_lazy_using_scope(
     wildcard_qual: &str,
     emit_only_heads: bool,
     chain_handoffs: &[(String, String)],
+    wide_typing: Option<&ScopedColumnTyping>,
+    mut scoped_sources: impl FnMut(&mut String, &str, &str) -> Vec<String>,
 ) {
     let pairs_slice: Vec<(&str, &str)> = using_cols
         .iter()
@@ -346,19 +471,66 @@ fn emit_lazy_using_scope(
             u_agg = u_agg,
         );
     }
-    emit_from_tails_ord_and_core(
-        out,
-        up,
-        Some(clause_nt),
-        &format!("{up_sc}expr"),
-        &format!("{up_sc}proj_expr"),
-        &format!("{up}having_expr"),
-        &format!("{up}agg_having_expr"),
-        &format!("{up_sc}ordering_term"),
-        &format!("{up}agg_ordering_term"),
-        &format!("{up}ordering_term"),
-        false,
-    );
+    let emit_tails = |out: &mut String, p: &str, source: Option<&str>| {
+        emit_from_tails_ord_and_core(
+            out,
+            p,
+            source,
+            &format!("{p}sc_expr"),
+            &format!("{p}sc_proj_expr"),
+            &format!("{p}having_expr"),
+            &format!("{p}agg_having_expr"),
+            &format!("{p}sc_ordering_term"),
+            &format!("{p}agg_ordering_term"),
+            &format!("{p}ordering_term"),
+            false,
+        );
+    };
+    if let Some(wide) = wide_typing {
+        let p = format!("{up}post_");
+        let (post, _, _) = extend_typing_with_using_terms(
+            wide,
+            partition,
+            involved_schemas,
+            &pairs_slice,
+            dialect,
+        );
+        let mut template = String::new();
+        emit_full_scoped_select_exprs(
+            &mut template,
+            &p,
+            &format!("{p}sc_"),
+            &post,
+            r#""*""#,
+            false,
+        );
+        emit_tails(&mut template, &p, None);
+        super::super::scoped_rules::inherit_parameter(
+            out,
+            &template,
+            &p,
+            |name| name.starts_with("pne_leaf_") || name.starts_with("pne_nested_"),
+            |name| {
+                name.starts_with(&format!("{p}f_"))
+                    || name == format!("{p}sc_expr")
+                    || name == format!("{p}sc_d0_expr")
+                    || name == format!("{p}sc_d1_expr")
+            },
+        );
+        let _ = writeln!(
+            out,
+            "{p}on::_: K_ON {p}sc_expr::_ %if le(_, 0xffffffffffffffff)"
+        );
+        for kind in ["sc", "agg", "grp"] {
+            for end in ["core", "ord"] {
+                let f = format!("{up}f_{kind}_{end}");
+                let branches = scoped_sources(out, &f, &format!("{p}f_{kind}_{end}"));
+                let _ = writeln!(out, "{f}: K_FROM ( {} )", branches.join(" | "));
+            }
+        }
+    } else {
+        emit_tails(out, up, Some(clause_nt));
+    }
     emit_post_handoff_mealy_tails(out, up, &up_sc, chain_handoffs);
 }
 
@@ -374,9 +546,14 @@ pub(super) fn emit_shared_using_pair_rules(
     pairs: &[DiscoveredUsingPair],
     all_shared: Option<&AllSharedUsingSpec>,
     analytical_aliases: bool,
+    wide_typing: Option<&ScopedColumnTyping>,
 ) -> UsingMealyGroups {
     // USING merges its named key even when either physical relation is aliased.
-    let suffix = if analytical_aliases { " anal_alias?" } else { "" };
+    let suffix = if analytical_aliases {
+        " anal_alias?"
+    } else {
+        ""
+    };
 
     let require_unread =
         rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
@@ -391,11 +568,19 @@ pub(super) fn emit_shared_using_pair_rules(
         let on_rhs = format!("K_ON uk{}_sc_expr", pair.group_idx);
         let hp = format!("up{}_{}_", pair.i, pair.j);
         let need_unread = require_unread && !ri.allowed_single && !rj.allowed_single;
-        let c_branches =
-            emit_pair_sources(out, &hp, pair, rel_specs, [&ti, &tj], &on_rhs, need_unread);
-        if !c_branches.is_empty() {
-            let p_nt = format!("join_using_{}_{}_clause", pair.i, pair.j);
-            let _ = writeln!(out, "{p_nt}\t: {}", c_branches.join(" | "));
+        let p_nt = format!("join_using_{}_{}_clause", pair.i, pair.j);
+        let admitted = if wide_typing.is_some() {
+            !need_unread
+                || pair_extras(pair, rel_specs).any(|(k, _, _)| rel_specs[k].allowed_single)
+        } else {
+            let branches =
+                emit_pair_sources(out, &hp, pair, rel_specs, [&ti, &tj], &on_rhs, need_unread);
+            if !branches.is_empty() {
+                let _ = writeln!(out, "{p_nt}: {}", branches.join(" | "));
+            }
+            !branches.is_empty()
+        };
+        if admitted {
             group_clauses.entry(pair.group_idx).or_default().push(p_nt);
             let entry = group_meta
                 .entry(pair.group_idx)
@@ -412,7 +597,7 @@ pub(super) fn emit_shared_using_pair_rules(
         gb: usize,
         schemas: Vec<&'a TableSchema>,
         cols: Vec<&'a DiscoveredUsingCol>,
-        branches: Vec<String>,
+        branches: Vec<(String, [usize; 3])>,
     }
     let mut chain_groups: BTreeMap<(usize, usize, usize), ChainGroupEntry<'_>> = BTreeMap::new();
     for idx_a in 0..pairs.len() {
@@ -456,22 +641,26 @@ pub(super) fn emit_shared_using_pair_rules(
                 "( {ta} join_operator {tpiv} | {tpiv} join_operator {ta} ) {} join_operator {tb} {} | ( {tb} join_operator {tpiv} | {tpiv} join_operator {tb} ) {} join_operator {ta} {}",
                 pa.using_clause, pb.using_clause, pb.using_clause, pa.using_clause
             );
-            let entry = chain_groups.entry(g_pair).or_insert_with(|| ChainGroupEntry {
-                ga: pa.group_idx,
-                gb: pb.group_idx,
-                schemas: Vec::new(),
-                cols: pa.cols.iter().chain(pb.cols.iter()).collect(),
-                branches: Vec::new(),
-            });
+            let entry = chain_groups
+                .entry(g_pair)
+                .or_insert_with(|| ChainGroupEntry {
+                    ga: pa.group_idx,
+                    gb: pb.group_idx,
+                    schemas: Vec::new(),
+                    cols: pa.cols.iter().chain(pb.cols.iter()).collect(),
+                    branches: Vec::new(),
+                });
             for idx_rel in [a, piv, b] {
                 let sc = dedup_schemas[rel_specs[idx_rel].schema_idx];
-                if !entry.schemas.iter().any(|existing| std::ptr::eq(*existing, sc)) {
+                if !entry
+                    .schemas
+                    .iter()
+                    .any(|existing| std::ptr::eq(*existing, sc))
+                {
                     entry.schemas.push(sc);
                 }
             }
-            if !entry.branches.contains(&branch) {
-                entry.branches.push(branch);
-            }
+            entry.branches.push((branch, [a, piv, b]));
         }
     }
     for (_, entry) in chain_groups {
@@ -480,7 +669,14 @@ pub(super) fn emit_shared_using_pair_rules(
             format!("uch{c_idx}_"),
             format!("join_uchain_{c_idx}_clause"),
         );
-        let _ = writeln!(out, "{clause_nt}\t: {}", entry.branches.join(" | "));
+        if wide_typing.is_none() {
+            let branches: Vec<_> = entry
+                .branches
+                .iter()
+                .map(|(branch, _)| branch.as_str())
+                .collect();
+            let _ = writeln!(out, "{clause_nt}: {}", branches.join(" | "));
+        }
         emit_lazy_using_scope(
             out,
             &cp,
@@ -493,6 +689,17 @@ pub(super) fn emit_shared_using_pair_rules(
             wildcard_qual,
             false,
             &[],
+            wide_typing,
+            |_, _, ending| {
+                entry
+                    .branches
+                    .iter()
+                    .map(|(branch, indices)| {
+                        let mask = indices.iter().fold(0_u64, |mask, &i| mask | (1_u64 << i));
+                        format!("( {branch} ) {ending}::{mask:#x}")
+                    })
+                    .collect()
+            },
         );
         handoffs_by_group
             .entry(entry.ga)
@@ -505,7 +712,8 @@ pub(super) fn emit_shared_using_pair_rules(
         chain_prefixes.push(cp);
     }
 
-    let mut head_prefixes = Vec::with_capacity(group_clauses.len() + usize::from(all_shared.is_some()));
+    let mut head_prefixes =
+        Vec::with_capacity(group_clauses.len() + usize::from(all_shared.is_some()));
     if let Some(shared) = all_shared.filter(|s| !s.cols.is_empty()) {
         let u_sh = &shared.using_clause;
         let shared_source = super::analytical::joins::CatalogHops::Shared {
@@ -513,8 +721,10 @@ pub(super) fn emit_shared_using_pair_rules(
             composite: shared.cols.len() != 1,
         };
         let aliases = analytical_aliases && !require_unread;
-        let names = shared_source.emit(out, "u_all_source", rel_specs, aliases, None);
-        let _ = writeln!(out, "join_using_all_clause: {}", names.join(" | "));
+        if wide_typing.is_none() {
+            let names = shared_source.emit(out, "u_all_source", rel_specs, aliases, None);
+            let _ = writeln!(out, "join_using_all_clause: {}", names.join(" | "));
+        }
         let col_refs: Vec<&DiscoveredUsingCol> = shared.cols.iter().collect();
         emit_lazy_using_scope(
             out,
@@ -528,13 +738,26 @@ pub(super) fn emit_shared_using_pair_rules(
             wildcard_qual,
             true,
             &[],
+            wide_typing,
+            |out, f, ending| {
+                shared_source.emit_with_ending(
+                    out,
+                    &format!("{f}_source"),
+                    rel_specs,
+                    aliases,
+                    None,
+                    Some(ending),
+                )
+            },
         );
         head_prefixes.push("uk_all_".to_string());
     }
     for (g_idx, p_nts) in group_clauses {
         let (schemas_g, cols_g) = &group_meta[&g_idx];
         let (up, g_nt) = (format!("uk{g_idx}_"), format!("join_using_k{g_idx}_clause"));
-        let _ = writeln!(out, "{g_nt}\t: {}", p_nts.join(" | "));
+        if wide_typing.is_none() {
+            let _ = writeln!(out, "{g_nt}: {}", p_nts.join(" | "));
+        }
         let col_refs: Vec<&DiscoveredUsingCol> = cols_g.iter().collect();
         let handoffs = handoffs_by_group.remove(&g_idx).unwrap_or_default();
         emit_lazy_using_scope(
@@ -549,6 +772,25 @@ pub(super) fn emit_shared_using_pair_rules(
             wildcard_qual,
             true,
             &handoffs,
+            wide_typing,
+            |out, f, ending| {
+                let mut branches = Vec::new();
+                for pair in pairs.iter().filter(|pair| pair.group_idx == g_idx) {
+                    let name = format!("{f}_{}_{}", pair.i, pair.j);
+                    let scope = PairScope {
+                        aliases: analytical_aliases,
+                        need_unread: require_unread
+                            && !rel_specs[pair.i].allowed_single
+                            && !rel_specs[pair.j].allowed_single,
+                        before_on: "wide_on",
+                        after_on: &format!("{up}post_on"),
+                    };
+                    if emit_scoped_pair_sources(out, &name, pair, rel_specs, scope, ending) {
+                        branches.push(format!("{name}::0"));
+                    }
+                }
+                branches
+            },
         );
         head_prefixes.push(up);
     }
