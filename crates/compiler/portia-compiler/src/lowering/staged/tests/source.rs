@@ -548,7 +548,7 @@ pub(super) fn fit_fisher(
     circuit: &Circuit,
     alloc: &RegisterAllocationPlan,
     archive: &StageEvidenceArchive,
-) -> Result<crate::wire::WireSlotEntryJson> {
+) -> Result<crate::wire::WireCartridgeManifestJson> {
     let (_, prepared) = prepare(dir, source, circuit, alloc, archive, false)?;
     let (request, response) = numerical(dir, &prepared)?;
     let coefficients = crate::cartridge_compile::gpu_fit::realize_fitted_coefficients(
@@ -557,10 +557,5 @@ pub(super) fn fit_fisher(
         Some(&dir.join("stock")),
         None,
     )?;
-    let [row] = coefficients.manifest.banks[&portia_core::WireBankKey(BANK)][&LayerIndex::new(0)]
-        .as_slice()
-    else {
-        anyhow::bail!("expected one measured Fisher pair")
-    };
-    Ok(row.clone())
+    Ok(coefficients.manifest)
 }

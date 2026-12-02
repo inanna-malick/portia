@@ -102,7 +102,7 @@ pub(super) fn exercise(
     let installed = dir.join("stock");
     let native = realize_native_groups(&input, &prepared, &prepared.native_groups, &installed)?;
     let (request, response) = numerical(dir, &prepared)?;
-    let entries = &preview.banks[&WireBankKey(BANK)][&LayerIndex::new(0)];
+    let entries = super::entries_by_group(preview);
     let mut opposing = entries[0].clone();
     for v in opposing.w_down.iter_mut().flatten() {
         *v = -*v;
@@ -347,6 +347,50 @@ pub(super) fn exercise(
         &response,
         frozen,
     )?;
+    let mut duplicate = prep()?.1;
+    duplicate.stage_replay.as_mut().unwrap().fit_batches[1]
+        .receiver_groups
+        .insert(3);
+    reject(
+        "duplicate-fitted-group",
+        duplicate,
+        &native,
+        &response,
+        frozen,
+    )?;
+    let mut omitted = prep()?.1;
+    omitted.stage_replay.as_mut().unwrap().fit_batches.remove(0);
+    reject("omitted-fitted-group", omitted, &native, &response, frozen)?;
+    let mut false_batch = prep()?.1;
+    false_batch.stage_replay.as_mut().unwrap().fit_batches[1].executable_sha256 = old.clone();
+    reject("wrong-batch-hash", false_batch, &native, &response, frozen)?;
+    let mut reordered = prep()?.1;
+    reordered
+        .stage_replay
+        .as_mut()
+        .unwrap()
+        .fit_batches
+        .reverse();
+    reject(
+        "permuted-batch-order",
+        reordered,
+        &native,
+        &response,
+        frozen,
+    )?;
+    let mut altered_hash = prep()?.1;
+    altered_hash
+        .stage_replay
+        .as_mut()
+        .unwrap()
+        .frozen_executable_sha256 = Some(old.clone());
+    reject(
+        "stale-frozen-batch-executable",
+        altered_hash,
+        &native,
+        &response,
+        frozen,
+    )?;
     let mut changed = frozen.clone();
     changed.executable_sha256 = old;
     reject(
@@ -383,7 +427,7 @@ pub(super) fn check_fisher(
     mounted: &Observations,
     release: &WireCartridgeManifestJson,
 ) -> Result<()> {
-    let entries = &release.banks[&WireBankKey(BANK)][&LayerIndex::new(0)];
+    let entries = super::entries_by_group(release);
     let axis = &stock.axes[3];
     let nonzero: Vec<_> = axis
         .iter()
