@@ -193,7 +193,7 @@ fn decode_mode_from_label_spans(
 /// Verify the Single-Pen handoff law and complete turn-phase DFA across a recorded span trace:
 /// 1. Exact legal phase DFA transitions for either disjoint Qwen wire framing:
 ///    - `PreThinkWithPlan`: `TurnOpenPrefill (OrientTrunk) -> ModeLabel+ -> PostModePrefill (1) -> PlanBody* -> PostPlanPrefill (1) -> PayloadBody+ -> TurnComplete?`
-///    - `PostThinkDirect`: `TurnOpenPrefill (Base) -> ThinkingBody+ (Base) -> PostThinkingPrefill (OrientTrunk) -> ModeLabel+ (OrientTrunk) -> PostPlanPrefill (ModePayload) -> PayloadBody+ -> TurnComplete?`
+///    - `PostThinkDirect`: `TurnOpenPrefill (ThinkingStance) -> ThinkingBody+ (ThinkingStance) -> PostThinkingPrefill (OrientTrunk) -> ModeLabel+ (OrientTrunk) -> PostPlanPrefill (ModePayload) -> PayloadBody+ -> TurnComplete?`
 /// 2. Consistent `Mode` across the entire turn (`ModeLabel`, `PostModePrefill`/`PlanBody`, `PostPlanPrefill`/`PayloadBody`).
 /// 3. Requested and resolved bank invariants at every phase, rejecting hybrid/malformed mixtures.
 pub fn verify_single_pen_schedule(spans: &[PenSpanRecord], inside_data_literal: fn(&str) -> bool) -> Result<(), CoreProtocolError> {
