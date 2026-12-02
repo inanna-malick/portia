@@ -99,11 +99,12 @@ impl HttpInklingWorkerClient {
     }
 
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
-        match self.query_http_worker_on_slot(None, &WorkerRequest::RuntimeMetadata)? {
+        match self.query_http_worker_on_slot(None, &WorkerRequest::RuntimeMetadata { include_installed_substrate: false })? {
             WorkerResponse::RuntimeMetadata {
                 provenance,
                 available_banks,
                 executable_ready,
+                ..
             } => self.apply_handshake_metadata(
                 requested_model,
                 provenance,
@@ -118,11 +119,12 @@ impl HttpInklingWorkerClient {
     }
 
     pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
-        match self.send_raw_rpc_on_slot(None, &WorkerRequest::RuntimeMetadata) {
+        match self.send_raw_rpc_on_slot(None, &WorkerRequest::RuntimeMetadata { include_installed_substrate: false }) {
             Ok(WorkerResponse::RuntimeMetadata {
                 provenance,
                 available_banks,
                 executable_ready,
+                ..
             }) => {
                 self.apply_handshake_metadata(
                     requested_model,
@@ -167,6 +169,7 @@ impl HttpInklingWorkerClient {
                 mut provenance,
                 available_banks,
                 executable_ready,
+                ..
             } => {
                 let observed = (|| -> Result<MountedCartridgeState> {
                     if (provenance.measured_hello.is_some() || provenance.bank_release.is_some()) && !executable_ready {

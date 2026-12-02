@@ -747,13 +747,14 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
 
     // Explicit live `runtime_metadata` RPC round-trip over JSON-stdio (`0` serde errors).
     match worker
-        .query_stdio_worker(&WorkerRequest::RuntimeMetadata)
+        .query_stdio_worker(&WorkerRequest::RuntimeMetadata { include_installed_substrate: false })
         .expect("explicit RuntimeMetadata RPC must deserialize cleanly")
     {
         WorkerResponse::RuntimeMetadata {
             provenance,
             available_banks,
             executable_ready,
+            installed_substrate: None,
         } => {
             assert!(executable_ready, "explicit RuntimeMetadata must keep executable_ready == true");
             assert!(available_banks.is_empty());
@@ -761,6 +762,12 @@ fn test_1_live_qwen3_runtime_metadata_and_measured_worker_hello_r2_19() {
         }
         other => panic!("expected WorkerResponse::RuntimeMetadata, got {other:?}"),
     }
+    let installed = worker.measured_installed_substrate().expect("full worker checkpoint receipt");
+    assert_eq!(installed, portia_arch::wire::deployment::InstalledSubstrate::read(&env.checkpoint_dir).unwrap());
+    let effective = worker.provenance.effective_tokenizer_sha256.replace("0".repeat(64));
+    let changed = worker.measured_installed_substrate();
+    worker.provenance.effective_tokenizer_sha256 = effective;
+    assert!(changed.is_err(), "opt-in measurement must match the original tokenizer handshake");
 }
 
 #[test]

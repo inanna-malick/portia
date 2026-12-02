@@ -442,7 +442,7 @@ pub(super) fn build_sql_scale_circuit(
         for mode in Mode::ALL {
             let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
             let mut plan_leaves = Vec::new();
-            if payload_diodes.rollout_corrections {
+            if payload_diodes.rollout_corrections && matches!(mode, Mode::Ask | Mode::Result | Mode::Abstain) {
                 plan_leaves.push(mk_leaf(Organ::ResidualRotation { layer: dst_l, target_dir: Vec::new(), angle: theta_diode },
                     PayloadCorrectionDuty::PlanClose(mode).leaf_name().into()));
             }

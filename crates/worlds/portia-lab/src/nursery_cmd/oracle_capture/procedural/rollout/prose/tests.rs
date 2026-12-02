@@ -5,7 +5,7 @@ use lark_bpe_proptest::TokenizerHarness;
 use portia_core::QwenTurnWireStyle;
 use portia_core::relay::BankResolutionPolicy;
 use portia_nursery::procedural_sql::{
-    AbstainTrapKind, InteractionChannel, write_node_pre_state_sqlite_file,
+    CalibrationExercise, InteractionChannel, write_node_pre_state_sqlite_file,
 };
 
 #[test]
@@ -217,15 +217,9 @@ fn shortened_result_and_abstain_require_the_correct_local_sql_witness() -> Resul
                     .iter()
                     .find(|n| {
                         let suitable = matches!(
-                            (&n.oracle, mode),
-                            (NodeOracleSpec::ReadQuery { .. }, Mode::Result)
-                                | (
-                                    NodeOracleSpec::DiagnosticAbstain {
-                                        trap: AbstainTrapKind::MissingKeyZeroRows,
-                                        ..
-                                    },
-                                    Mode::Abstain
-                                )
+                            (&n.scenario.calibration_exercise, mode),
+                            (Some(CalibrationExercise::RelatedCount), Mode::Result)
+                                | (Some(CalibrationExercise::MissingRecord { .. }), Mode::Abstain)
                         );
                         suitable
                             && n.parent_node_id().is_none()
