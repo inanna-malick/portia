@@ -761,5 +761,9 @@ mod tests {
         }
         .into();
         assert!(!is_unavoidable_worker_fatal_error(&model_abort));
+        let slot_abort = anyhow::Error::new(portia_runtime::RuntimeError::SlotPoisoned {
+            message: "forward failed on nursery.2.default".into(),
+        });
+        assert!(!is_unavoidable_worker_fatal_error(&slot_abort));
     }
 }
