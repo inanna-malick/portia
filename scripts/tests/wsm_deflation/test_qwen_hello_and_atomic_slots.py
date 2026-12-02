@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -22,6 +24,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import portia_qwen_stdio_worker as stdio_worker  # noqa: E402
 from qwen_worker.engine import LiveQwen35Engine  # noqa: E402
 from qwen_worker.protocol import handle_worker_request  # noqa: E402
+from worker_common.checkpoint.digests import compute_installed_substrate  # noqa: E402
 from worker_common.banks import LayerAttentionKind, widen_qwen_mlp_projections  # noqa: E402
 from worker_common.checkpoint import (  # noqa: E402
     _parse_requested_family_hint,
@@ -113,6 +116,48 @@ def _make_mock_engine(model: torch.nn.Module, model_family: str) -> LiveQwen35En
 
 
 class TestQwenHelloAndAtomicSlots(unittest.TestCase):
+    def test_installed_substrate_metadata_is_opt_in_and_pinned_across_slots(self) -> None:
+        from tests.circuit_gpu_fitter.test_stage_forward import write_sql_checkpoint
+
+        with tempfile.TemporaryDirectory() as td:
+            checkpoint = Path(td) / "models--Qwen--Qwen3.5-0.8B/snapshots/tiny-stage-fixture"
+            write_sql_checkpoint(checkpoint)
+            expected = compute_installed_substrate(checkpoint)
+            with patch.dict(os.environ, {"PORTIA_DEVICE": "cpu", "PORTIA_DTYPE": "bfloat16"}), patch(
+                "qwen_worker.engine.compute_installed_substrate", wraps=compute_installed_substrate
+            ) as measure:
+                engine = LiveQwen35Engine(str(checkpoint), "none", model_family="Qwen/Qwen3.5-0.8B")
+                self.addCleanup(engine.close)
+                bare = handle_worker_request(engine, {"op": "runtime_metadata"})
+                self.assertEqual(set(bare), {"status", "executable_ready", "provenance", "available_banks"})
+                self.assertEqual(bare, handle_worker_request(engine, {"op": "hello"}))
+                self.assertEqual(bare, handle_worker_request(engine, {"op": "runtime_metadata", "include_installed_substrate": False}))
+                with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                    handle_worker_request(engine, {"op": "runtime_metadata", "include_installed_substrate": "true"})
+                measure.assert_not_called()
+
+                request = {"op": "runtime_metadata", "include_installed_substrate": True}
+                first = handle_worker_request(engine, request)
+                self.assertEqual(first, {**bare, "installed_substrate": expected})
+                first["installed_substrate"]["files"].clear()
+                handle_worker_request(engine, {"op": "reset_session", "kv_slot": "other"})
+                self.assertEqual(handle_worker_request(engine, request)["installed_substrate"], expected)
+                measure.assert_called_once_with(checkpoint.resolve())
+
+                shard = checkpoint / "model.safetensors"
+                replacement = checkpoint / "replacement"
+                shutil.copyfile(shard, replacement)
+                with replacement.open("r+b") as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    byte = stream.read(1)[0]
+                    stream.seek(-1, os.SEEK_END)
+                    stream.write(bytes([byte ^ 1]))
+                replacement.replace(shard)
+                with self.assertRaisesRegex(ValueError, "differ from the loaded substrate"):
+                    handle_worker_request(engine, request)
+                self.assertEqual(bare, handle_worker_request(engine, {"op": "runtime_metadata"}))
+                measure.assert_called_once_with(checkpoint.resolve())
+
     def test_shard_hash_parity_and_framed_tokenizer_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ckpt = Path(td)

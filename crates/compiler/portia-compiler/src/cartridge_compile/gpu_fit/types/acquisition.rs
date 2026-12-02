@@ -80,7 +80,7 @@ impl AcquisitionMount {
         }
     }
 
-    pub(crate) fn identity_sha256(&self) -> String {
+    pub fn identity_sha256(&self) -> String {
         let mut digest = Sha256::new();
         digest.update(b"portia.source-mount.v1\0");
         digest.update(self.substrate_sha256());

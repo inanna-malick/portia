@@ -131,16 +131,7 @@ def compute_rust_parity_checkpoint_config_sha256(snapshot_dir: Path | str | None
     return cfg_hasher.hexdigest()
 
 
-def compute_installed_substrate(snapshot_dir: Path | str) -> dict:
-    """Full streamed inventory and record digest for Rust InstalledSubstrate::read."""
-    root = Path(snapshot_dir)
-    config_path = root / "config.json"
-    cfg_bytes = config_path.read_bytes()
-    cfg = _pkg.json.loads(cfg_bytes)
-    text = cfg.get("text_config", cfg)
-    width = text.get("moe_intermediate_size", text.get("intermediate_size"))
-    if type(width) is not int or width <= 0:
-        raise ValueError("installed checkpoint lacks a physical intermediate size")
+def _installed_substrate_names(root: Path) -> set[str]:
     index = root / "model.safetensors.index.json"
     if index.exists():
         if (root / "model.safetensors").exists():
@@ -162,6 +153,32 @@ def compute_installed_substrate(snapshot_dir: Path | str) -> dict:
     ):
         if (root / name).exists():
             names.add(name)
+    return names
+
+
+def installed_substrate_stamp(root: Path) -> dict:
+    """Identify the files behind the live model without reading the shard payloads."""
+    names = _installed_substrate_names(root)
+    names.update(
+        p.relative_to(root).as_posix() for p in (root / "chat_templates").glob("*.jinja") if p.is_file()
+    )
+    stamps = {}
+    for name in names:
+        stat = (root / name).stat()
+        stamps[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns)
+    return stamps
+
+
+def compute_installed_substrate(snapshot_dir: Path | str) -> dict:
+    """Full streamed inventory and record digest for Rust InstalledSubstrate::read."""
+    root = Path(snapshot_dir)
+    cfg_bytes = (root / "config.json").read_bytes()
+    cfg = _pkg.json.loads(cfg_bytes)
+    text = cfg.get("text_config", cfg)
+    width = text.get("moe_intermediate_size", text.get("intermediate_size"))
+    if type(width) is not int or width <= 0:
+        raise ValueError("installed checkpoint lacks a physical intermediate size")
+    names = _installed_substrate_names(root)
     files = {}
     for name in sorted(names):
         with (root / name).open("rb") as source:

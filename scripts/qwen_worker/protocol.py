@@ -97,12 +97,19 @@ def handle_worker_request(engine: LiveQwen35Engine, req: dict[str, Any]) -> dict
         hello_payload = hello_fn() if callable(hello_fn) else raw_prov.get("measured_hello")
         prov = _sanitize_wire_provenance(engine, raw_prov, hello_payload)
         exec_ready = bool(not getattr(engine, "_worker_poisoned", False) and prov.get("actual_model_loaded", True))
-        return {
+        response = {
             "status": "runtime_metadata",
             "executable_ready": exec_ready,
             "provenance": prov,
             "available_banks": sorted(b for b in getattr(engine, "cartridges", {}).keys() if b != "Base"),
         }
+        if op == "runtime_metadata":
+            include = req.get("include_installed_substrate", False)
+            if type(include) is not bool:
+                raise ValueError("include_installed_substrate must be a boolean")
+            if include:
+                response["installed_substrate"] = engine.measured_installed_substrate()
+        return response
     if getattr(engine, "_worker_poisoned", False):
         raise RuntimeError(
             f"worker_poisoned: {getattr(engine, '_worker_poison_reason', 'unrecoverable bank mount failure')}"

@@ -1,7 +1,5 @@
 //! Record the actual final-logit difference for each legal alternative at its own BPE cursor.
 use super::PayloadMarginReadout;
-#[cfg(test)]
-use super::payload_tensor_name;
 use crate::cartridge_compile::gpu_fit::{EvidenceFold, EvidenceRole, FitEvidence, PayloadCorrectionDuty};
 use crate::ir::{regalloc::RegisterAllocationPlan, CaptureStageSpec, Organ};
 use crate::lowering::{InputHistories, ReceiverInput, StageReplay};
@@ -93,6 +91,9 @@ pub(crate) fn restore(
         let mut traces = Vec::new();
         for readout in readouts {
             if readout.pair.preferred == readout.pair.sampled || readout.ordinals.is_empty()
+                || readout.ordinals.len() != readout.source_cursor_sha256.len()
+                || !portia_core::provenance::is_valid_sha256_hex(&readout.acquisition_sha256)
+                || readout.source_cursor_sha256.iter().any(|s| !portia_core::provenance::is_valid_sha256_hex(s))
                 || readout.ordinals.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(bad("invalid pair or unordered payload pivot ordinals"));
             }
@@ -130,7 +131,7 @@ pub(crate) fn hash(measured: &MeasuredPayloadMargins, hash: &mut Sha256) -> Resu
 }
 
 pub(crate) fn guard(
-    stage: &CaptureStageSpec, allocation: &RegisterAllocationPlan, groups: &BTreeSet<usize>, replay: &StageReplay,
+    stage: &CaptureStageSpec, allocation: &RegisterAllocationPlan, groups: &BTreeSet<usize>, (reference, deployed): (&StageReplay, &StageReplay),
     before: &MeasuredPayloadMargins, after: &MeasuredPayloadMargins,
 ) -> Result<Vec<PayloadGuardMargin>, V2CompilerError> {
     let mut receipts = Vec::new();
@@ -147,19 +148,24 @@ pub(crate) fn guard(
         if !groups.contains(&w.coalesce_group_id) {return Err(bad("payload guard did not mount its receiver"));}
         let baseline = &before[&leaf];
         let pivot = ReceiverInput::On(w.wire.trigger(), LayerIndex::new(w.host_mlp_layer));
-        let histories = &replay.histories.iter().find(|h| h.input==pivot).ok_or_else(|| bad("missing payload guard pivot"))?.rows;
+        let histories = &reference.histories.iter().find(|h| h.input==pivot).ok_or_else(|| bad("missing predecessor payload guard pivot"))?.rows;
+        let deployed_histories = &deployed.histories.iter().find(|h| h.input==pivot).ok_or_else(|| bad("missing deployed payload guard pivot"))?.rows;
         if actual.len()!=baseline.len() {return Err(bad("payload contrasts changed between interventions"));}
         let start = receipts.len();
         for (a,b) in baseline.iter().zip(actual) {
             if a.readout != b.readout || a.logits.len()!=b.logits.len() || a.logits.len()!=a.readout.ordinals.len() {
                 return Err(bad("payload pairs or ordered pivot ordinals changed between interventions"));
             }
-            for ((&ordinal,&predecessor_margin),&deployed_margin) in a.readout.ordinals.iter().zip(&a.logits).zip(&b.logits) {
+            for ((&ordinal, source_sha), (&predecessor_margin, &deployed_margin)) in
+                a.readout.ordinals.iter().zip(&a.readout.source_cursor_sha256).zip(a.logits.iter().zip(&b.logits)) {
                 let h = histories.get(ordinal).ok_or_else(|| bad("missing payload guard history"))?;
                 if h.fold != EvidenceFold::Guard {continue;}
-                let cursor = serde_json::to_vec(&(a.readout.acquisition_sha256.as_deref(), h)).map_err(|e| bad(e.to_string()))?;
+                let installed = deployed_histories.get(ordinal).ok_or_else(|| bad("missing deployed payload guard history"))?;
+                if !h.same_requested_cursor(installed) {return Err(bad("deployed payload guard observed a different requested cursor"));}
                 let receipt = PayloadGuardMargin { receiver: w.label.clone(), world_id: h.world_id.clone(),
-                    cursor_sha256:format!("{:x}",Sha256::digest(cursor)), preferred:a.readout.pair.preferred,
+                    cursor_sha256:source_sha.clone(), acquisition_sha256:a.readout.acquisition_sha256.clone(),
+                    predecessor_cursor_sha256:h.cursor_sha256()?, deployed_cursor_sha256:installed.cursor_sha256()?,
+                    preferred:a.readout.pair.preferred,
                     sampled:a.readout.pair.sampled, predecessor_margin, deployed_margin };
                 if !receipt.passes() {
                     return Err(bad(format!("{} world {} cursor {}: preferred {} vs sampled {}, held-out logit margin {predecessor_margin} -> {deployed_margin}",
@@ -194,30 +200,44 @@ mod tests {
         let pair = |sampled| PayloadTokenPair { preferred:TokenId::new(4), sampled:TokenId::new(sampled) };
         let history = |fold, id| CaptureHistory {
             world_id:format!("root-{id}"), pack:"journal".into(), fold, role:EvidenceRole::Positive,
-            spans:vec![CaptureBankSpan {requested_bank:duty.bank(),bank:CartridgeBank::Base,token_ids:vec![id]}], intervention:None,
+            spans:vec![CaptureBankSpan {requested_bank:CartridgeBank::OrientTrunk,bank:CartridgeBank::Base,token_ids:vec![1]},
+                CaptureBankSpan {requested_bank:duty.bank(),bank:CartridgeBank::Base,token_ids:vec![id]}], intervention:None,
         };
         let replay = StageReplay { executable_sha256:None, histories:vec![InputHistories {
             input:ReceiverInput::On(locus.into(),layer), rows:vec![history(EvidenceFold::Fit,10),history(EvidenceFold::Guard,11)]
         }]};
         let groups = replay.deployed_groups(stage, &allocation);
         assert_eq!(groups,stage.receiver_groups);
-        let registrations = [(0,vec![PayloadMarginReadout{acquisition_sha256:None,pair:pair(5),ordinals:vec![0,1]},
-            PayloadMarginReadout{acquisition_sha256:None,pair:pair(6),ordinals:vec![1]}])].into();
+        let mut original = replay.histories[0].rows.clone();
+        let mut deployed = replay.clone();
+        for h in &mut original { h.spans[0].bank = CartridgeBank::OrientTrunk; }
+        for h in &mut deployed.histories[0].rows { h.spans[1].bank = duty.bank(); }
+        let comparisons = [(0, [pair(5)].into()), (1, [pair(5), pair(6)].into())].into();
+        let acquisition_sha = "a".repeat(64);
+        let readouts = super::super::match_payload_forks(&comparisons, &original, &replay.histories[0].rows, &[0,1], &acquisition_sha)?;
+        let names = [readouts[0].tensor_name(0), readouts[1].tensor_name(0)];
+        let registrations = [(0, readouts)].into();
         let measure = |a,b| {
-            let mut tensors = [(payload_tensor_name(0,pair(5)),vec![vec![-7.],vec![a]]),
-                (payload_tensor_name(0,pair(6)),vec![vec![b]])].into();
+            let mut tensors = [(names[0].clone(),vec![vec![-7.],vec![a]]), (names[1].clone(),vec![vec![b]])].into();
             restore(stage, &allocation, &replay.histories, &registrations,&mut tensors)
         };
         let isolated = measure(-1.,0.25)?;
         let improved = measure(0.25,0.5)?;
-        let receipt = guard(stage,&allocation,&groups,&replay,&isolated,&improved)?;
+        let arms = (&replay, &deployed);
+        let receipt = guard(stage,&allocation,&groups,arms,&isolated,&improved)?;
         assert_eq!(receipt.len(),2);
         assert!(receipt.iter().all(|row| row.world_id=="root-11"));
         assert_eq!(receipt[0].predecessor_margin,-1.);
         assert_eq!(receipt[1].sampled,TokenId::new(6));
-        assert!(guard(stage,&allocation,&groups,&replay,&isolated,&measure(0.25,0.1)?).is_err());
-        assert!(guard(stage,&allocation,&groups,&replay,&isolated,&measure(0.,0.5)?).is_err());
-        assert!(guard(stage,&allocation,&BTreeSet::new(),&replay,&isolated,&improved).is_err());
+        assert_eq!(receipt[0].acquisition_sha256, acquisition_sha);
+        assert_eq!(receipt[0].cursor_sha256, original[1].cursor_sha256()?);
+        assert_eq!(receipt[0].predecessor_cursor_sha256, replay.histories[0].rows[1].cursor_sha256()?);
+        assert_eq!(receipt[0].deployed_cursor_sha256, deployed.histories[0].rows[1].cursor_sha256()?);
+        assert_ne!(receipt[0].cursor_sha256, receipt[0].predecessor_cursor_sha256);
+        assert_ne!(receipt[0].predecessor_cursor_sha256, receipt[0].deployed_cursor_sha256);
+        assert!(guard(stage,&allocation,&groups,arms,&isolated,&measure(0.25,0.1)?).is_err());
+        assert!(guard(stage,&allocation,&groups,arms,&isolated,&measure(0.,0.5)?).is_err());
+        assert!(guard(stage,&allocation,&BTreeSet::new(),arms,&isolated,&improved).is_err());
         Ok(())
     }
 }
