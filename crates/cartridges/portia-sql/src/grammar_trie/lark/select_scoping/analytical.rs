@@ -224,7 +224,7 @@ pub(super) fn emit_analytical_select(
 ) {
     let wide_read = wide_read && has_catalog_columns;
     if wide_read {
-        named::emit_wide(out, relations, dialect);
+        named::emit_wide(out, relations, schemas, dialect, partition, join_columns);
     }
     let open_typing = |column: &str| ScopedColumnTyping {
         dialect,

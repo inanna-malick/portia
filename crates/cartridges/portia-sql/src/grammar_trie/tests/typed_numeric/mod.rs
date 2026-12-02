@@ -1176,3 +1176,30 @@ fn wide_using_paths_only_expose_qualifiers_already_consumed() {
         }
     }
 }
+
+#[test]
+fn wide_post_from_physical_aliases_retain_the_column_type_partition() {
+    use crate::grammar_trie::{specialize_portable_lark_for_schemas_with_tier, ReadGrammarTier};
+    let mut schemas = vec![
+        TableSchema::new("events", vec![col_nn("id", "INTEGER"), col_nn("active", "BOOLEAN")]),
+        TableSchema::new("orders", vec![col_nn("id", "INTEGER"), col_nn("cost", "INTEGER")]),
+    ];
+    schemas.extend((0..4).map(|i| TableSchema::new(format!("room{i}"), vec![col_nn("code", "TEXT")])));
+    let dialect = SqlDialectKind::Postgres;
+    let verifier = build_sql_verifier(specialize_portable_lark_for_schemas_with_tier(
+        &schemas, "start: select_stmt \";\"", Mode::Read, dialect, &[], None, ReadGrammarTier::AnalyticalWithCteAndAliases,
+    ));
+    for (sql, binds) in [
+        ("SELECT orders.id FROM events AS orders WHERE orders.active = TRUE;", true),
+        ("SELECT orders.id FROM events AS orders WHERE events.active = TRUE;", false),
+        ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE o.cost=1;", true),
+        ("SELECT e.id FROM events e JOIN orders o ON e.id=o.id WHERE id=1;", false),
+    ] {
+        assert_eq!(crate::bind_sql_for_dialect(sql, dialect, Some(&schemas)).is_ok(), binds, "{sql}");
+        let verdict = verifier.verify_string_greedy(sql).unwrap();
+        assert_eq!(verdict.is_accepted(), binds, "{sql}: {verdict:?}");
+    }
+    let sql = "SELECT orders.id FROM events AS orders WHERE orders.active = 1;";
+    let verdict = verifier.verify_string_greedy(sql).unwrap();
+    assert!(!verdict.is_accepted(), "{sql}: {verdict:?}");
+}
