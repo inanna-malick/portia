@@ -47,6 +47,11 @@ fn synthetic_sql_tokenizer() -> TokenizerHarness {
 }
 
 fn discover_qwen35_tokenizer_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("PORTIA_SQL_PLAN_TEST_TOKENIZER") {
+        let path = PathBuf::from(explicit);
+        assert!(path.is_file(), "PORTIA_SQL_PLAN_TEST_TOKENIZER must name a tokenizer file: {}", path.display());
+        return Some(path);
+    }
     let hub = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HF_HOME").map(|home| PathBuf::from(home).join("hub")))
