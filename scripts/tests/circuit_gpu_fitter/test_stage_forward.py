@@ -289,6 +289,46 @@ class StageForwardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integer"):
             _read_request(src)
 
+    def test_verified_acquisition_is_independent_of_the_stage_mount(self):
+        src, dest = self.root / "request.json", self.root / "result.json"
+        req = self.request("b" * 64, "a" * 64)
+        req["mount"] = {"kind": "substrate"}
+        req["histories"] = deepcopy(self.histories)
+        # The real rollout switched banks on this span. Its replacement predecessor is stock.
+        req["histories"][0]["spans"][0]["bank"] = "ThinkingStance"
+        raw = json.dumps(self.manifest, indent=1) + "\n"
+        mounted = {"kind": "mounted", "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                   "installed_substrate_sha256": req["installed_substrate_sha256"]}
+        with mock.patch("mech_interp.circuit_gpu_fitter.stage_forward._fingerprint", side_effect=self.fingerprint):
+            src.write_text(json.dumps({**req, "acquisition": mounted}))
+            result = measure_stage(src, dest, checkpoint_path=self.ckpt, device="cpu")
+        self.assert_mount(result, src, {"kind": "substrate", "installed_substrate_sha256": "b" * 64})
+        self.assert_observations(result, switched=False)
+        for origin in [
+            {**mounted, "manifest_json": raw.rstrip()},
+            {**mounted, "installed_substrate_sha256": "c" * 64},
+            {"kind": "stock", "installed_substrate_sha256": "b" * 64},
+        ]:
+            with self.subTest(origin=origin["kind"]):
+                src.write_text(json.dumps({**req, "acquisition": origin}))
+                with self.assertRaisesRegex(ValueError, "acquisition"):
+                    _read_request(src, self.ckpt)
+
+        # Permanent rows still identify an acquisition even when every recorded bank is Base.
+        static = deepcopy(self.manifest)
+        static["permanent_static"] = static["banks"].pop("ThinkingStance")
+        raw = json.dumps(static)
+        src.write_text(json.dumps({**req, "histories": self.histories, "acquisition": {
+            **mounted, "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest()}}))
+        _read_request(src, self.ckpt)
+        # A release receipt cannot be downgraded to legacy fallback when its material is absent.
+        static["compilation"] = {}
+        raw = json.dumps(static)
+        src.write_text(json.dumps({**req, "histories": self.histories, "acquisition": {
+            **mounted, "manifest_json": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest()}}))
+        with self.assertRaisesRegex(ValueError, "bank release"):
+            _read_request(src, self.ckpt)
+
     def test_substrate_and_permanent_runtime_rows_keep_their_physical_mounts(self):
         src, dest = self.root / "request.json", self.root / "result.json"
         req = self.request("b" * 64, "a" * 64)

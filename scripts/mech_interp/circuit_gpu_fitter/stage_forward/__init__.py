@@ -18,15 +18,16 @@ from ..wire import identifier, members, sha256
 from ..worker import _atomic_write, _load_local_model, _load_model, _verify_checkpoint_identity
 from .hooks import HOOKS, capture_receivers
 from .intervention import load_bases, read_deflation_bases
-from .mount import InstalledNative, Overlay, Substrate, checked_exported_stage_mount, checked_stage_mount, read_mount
+from .mount import (InstalledNative, Overlay, Substrate, acquisition_resolver, checked_exported_stage_mount,
+                    checked_stage_mount, read_mount)
 
 
-def _read_request(path):
+def _read_request(path, checkpoint_path=None):
     raw = path.read_bytes()
     req = Field(parse_json(raw, path))
     members(req, {"schema_version", "plan_sha256", "allocation_sha256", "checkpoint_config_sha256",
                   "installed_substrate_sha256", "stage_index", "pass", "mount", "placement",
-                  "histories", "inputs", "checkpoint"}, {"deflation_bases", "logit_contrasts"})
+                  "histories", "inputs", "checkpoint"}, {"acquisition", "deflation_bases", "logit_contrasts"})
     req.get("schema_version").one_of({"portia-stage-forward-v2"})
     for name in ("plan_sha256", "allocation_sha256", "checkpoint_config_sha256", "installed_substrate_sha256"):
         sha256(req.get(name))
@@ -42,6 +43,7 @@ def _read_request(path):
     if sha256(compat.get("checkpoint_config_sha256")) != req.get("checkpoint_config_sha256").value:
         raise ValueError("stage and fit checkpoint identities differ")
     compat.get("compute_dtype").one_of({"bfloat16", "float32", "float16"})
+    resolve_origin = acquisition_resolver(req, checkpoint_path)
     for h in req.get("histories").items():
         members(h, {"world_id", "pack", "fold", "role", "spans"}, {"intervention"})
         identifier(h.get("world_id"))
@@ -56,8 +58,9 @@ def _read_request(path):
             members(s, {"requested_bank", "bank", "token_ids"})
             requested = canonical_manifest_bank(s.get("requested_bank").text())
             bank = canonical_manifest_bank(s.get("bank").text())
-            if resolve_fallback_bank_key(requested, {}) != bank:
-                s.fail("registered source bank differs from the stock worker resolver")
+            if resolve_origin(requested) != bank:
+                source = "acquisition" if "acquisition" in req.obj() else "stock"
+                s.fail(f"registered source bank differs from the {source} worker resolver")
             if (requested, bank) == previous:
                 s.fail("adjacent spans with the same request and effective bank must be coalesced")
             previous = (requested, bank)
@@ -176,7 +179,7 @@ def measure_stage(request_path, response_path, *, checkpoint_path, device=None):
     if checkpoint_path is None:
         raise ValueError("stage measurement requires a local checkpoint")
     checkpoint_path = Path(checkpoint_path).resolve(strict=True)
-    digest, request, mount, resolve = _read_request(request_path)
+    digest, request, mount, resolve = _read_request(request_path, checkpoint_path)
     manifest = mount.manifest if isinstance(mount, Overlay) else None
     realization = mount.realization if isinstance(mount, Overlay) else None
     native_path = realization.path.resolve(strict=True) if isinstance(realization, InstalledNative) else None
